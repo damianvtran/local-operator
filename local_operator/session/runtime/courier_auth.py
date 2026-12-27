@@ -77,12 +77,12 @@ _TCP_TABLE_OWNER_PID_LISTEN = 5
 
 
 class CourierRemoteError(ValueError):
-    """Typed refusal returned by the runtime for a couriered location op.
+    """Typed refusal returned by the runtime for a couriered location op."""
 
-    Subclasses ``ValueError`` (never ``OSError``/``TimeoutError``) so HTTP layers do
-    not misclassify a remote policy refusal as a dead socket or timeout. Carries
-    only the bounded machine ``code`` and an HTTP status hint — never frame bodies.
-    """
+    # Typed refusal returned by the runtime for a couriered location op.
+    # Subclasses ``ValueError`` (never ``OSError``/``TimeoutError``) so HTTP layers do
+    # not misclassify a remote policy refusal as a dead socket or timeout. Carries
+    # only the bounded machine ``code`` and an HTTP status hint — never frame bodies.
 
     def __init__(self, code: str, http_status: int = 422) -> None:
         clean_code = str(code or "location_refused")[:80]
@@ -105,12 +105,11 @@ def canonical_fields(
     op: str,
     frame: Mapping[str, Any],
 ) -> list[str]:
-    """Exact canonical string tuple signed by both daemon and runtime.
-
-    One helper shared by both sides so the two canonicalizations can never drift.
-    Only the op-relevant field participates: ``nonce`` on ``location_provide`` and
-    ``reason`` on ``location_cancel``; the unused slot canonicalizes to ``""``.
-    """
+    """Exact canonical string tuple signed by both daemon and runtime."""
+    # Exact canonical string tuple signed by both daemon and runtime.
+    # One helper shared by both sides so the two canonicalizations can never drift.
+    # Only the op-relevant field participates: ``nonce`` on ``location_provide`` and
+    # ``reason`` on ``location_cancel``; the unused slot canonicalizes to ``""``.
     dev_raw = frame.get("relay_auth_device_id")
     nonce_raw = frame.get("nonce")
     reason_raw = frame.get("reason")
@@ -134,11 +133,10 @@ def hmac_proof(
     op: str,
     frame: Mapping[str, Any],
 ) -> str | None:
-    """HMAC-SHA256 hex over NUL-joined canonical fields, or ``None`` if malformed.
-
-    Rejects any field containing an embedded NUL (so a field cannot be spliced
-    into a neighbour's position) and requires a 32-byte key and non-empty nonce.
-    """
+    """HMAC-SHA256 hex over NUL-joined canonical fields, or ``None`` if malformed."""
+    # HMAC-SHA256 hex over NUL-joined canonical fields, or ``None`` if malformed.
+    # Rejects any field containing an embedded NUL (so a field cannot be spliced
+    # into a neighbour's position) and requires a 32-byte key and non-empty nonce.
     if not isinstance(key, bytes) or len(key) != 32 or not conn_nonce:
         return None
     fields = canonical_fields(conn_nonce=conn_nonce, pid=pid, op=op, frame=frame)
@@ -158,6 +156,7 @@ def verify_proof(
     proof: Any,
 ) -> bool:
     """Constant-time verification of a caller-supplied ``courier_proof``."""
+    # Constant-time verification of a caller-supplied ``courier_proof``.
     if not isinstance(proof, str) or len(proof) != 64 or not conn_nonce:
         return False
     expected = hmac_proof(key, conn_nonce=conn_nonce, pid=pid, op=op, frame=frame)
@@ -191,11 +190,27 @@ def windows_pipe_path(config_dir: Path | str) -> str:
 
 
 def daemon_loopback_port(config_dir: Path | str | None = None) -> int | None:
-    """Resolve the daemon's loopback HTTP port from LOP mobile config or default.
+    """Resolve daemon loopback HTTP port from LOP config or default."""
 
-    NEVER taken from a caller frame: a caller-supplied port would let a phishing
-    socket point the runtime at a listener the attacker also controls.
-    """
+    # Resolve daemon loopback HTTP port from LOP config or default.
+    # NEVER take the port from a caller frame: a caller-supplied port would let
+    # a phishing socket point the runtime at a listener the attacker controls.
+    # ``ConfigManager`` persists settings under ``values:`` (nested ``mobile.port``
+    # or dotted key ``"mobile.port"``), while legacy/hand-written configs put
+    # ``mobile_port`` / ``mobile.port`` at top level; accept both, top-level first.
+    def _from_section(sec: Any) -> int | None:
+        if not isinstance(sec, Mapping):
+            return None
+        mob = sec.get("mobile")
+        for cand in (
+            sec.get("mobile_port"),
+            mob.get("port") if isinstance(mob, Mapping) else None,
+            sec.get("mobile.port"),
+        ):
+            if isinstance(cand, int) and not isinstance(cand, bool) and 1 <= cand <= 65535:
+                return cand
+        return None
+
     try:
         root = Path(config_dir) if config_dir is not None else _default_config_dir()
         cfg_path = root / "config.yml"
@@ -204,19 +219,18 @@ def daemon_loopback_port(config_dir: Path | str | None = None) -> int | None:
 
             data = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
             if isinstance(data, Mapping):
-                for cand in (
-                    data.get("mobile_port"),
-                    (
-                        (data.get("mobile") or {}).get("port")
-                        if isinstance(data.get("mobile"), Mapping)
-                        else None
-                    ),
-                ):
-                    if isinstance(cand, int) and not isinstance(cand, bool) and 1 <= cand <= 65535:
-                        return cand
+                found = _from_section(data)
+                if found is None:
+                    found = _from_section(data.get("values"))
+                if found is not None:
+                    return found
     except Exception:  # noqa: BLE001 — unreadable config falls back to default port
         pass
     return DEFAULT_DAEMON_PORT
+
+
+def _valid_port(port: Any) -> bool:
+    return isinstance(port, int) and not isinstance(port, bool) and 1 <= port <= 65535
 
 
 def _default_config_dir() -> Path:
@@ -231,12 +245,11 @@ def _default_config_dir() -> Path:
 
 
 def parse_proc_net_tcp_inodes(text: str, port: int) -> set[str]:
-    """Parse ``/proc/net/tcp`` text for ``LISTEN`` sockets bound to ``port``.
-
-    Returns the socket inode strings (column 10). Pure helper so unit tests can
-    drive exact ``/proc`` layouts without root privileges.
-    """
-    if not isinstance(port, int) or isinstance(port, bool) or not (1 <= port <= 65535):
+    """Parse ``/proc/net/tcp`` text for ``LISTEN`` sockets bound to ``port``."""
+    # Parse ``/proc/net/tcp`` text for ``LISTEN`` sockets bound to ``port``.
+    # Returns the socket inode strings (column 10). Pure helper so unit tests can
+    # drive exact ``/proc`` layouts without root privileges.
+    if not _valid_port(port):
         return set()
     out: set[str] = set()
     for line in text.splitlines():
@@ -272,12 +285,11 @@ def _linux_tcp_socket_inodes(port: int) -> set[str]:
 
 
 def _linux_inode_owners(inodes: set[str], proc_root: str = "/proc") -> set[int]:
-    """Return PIDs owning ``socket:[<inode>]`` descriptors for ``inodes``.
-
-    Per-entry ``OSError`` (vanished fd/process, or another uid's unreadable fd
-    directory) is skipped; caller still requires a single consistent owner PID
-    and returns ``None`` when no process matched or several disagree.
-    """
+    """Return PIDs owning ``socket:[<inode>]`` descriptors for ``inodes``."""
+    # Return PIDs owning ``socket:[<inode>]`` descriptors for ``inodes``.
+    # Per-entry ``OSError`` (vanished fd/process, or another uid's unreadable fd
+    # directory) is skipped; caller still requires a single consistent owner PID
+    # and returns ``None`` when no process matched or several disagree.
     if not inodes:
         return set()
     targets = {f"socket:[{ino}]" for ino in inodes}
@@ -337,11 +349,10 @@ def _darwin_tcp_listener_pids(port: int) -> set[int]:
 
 
 def _parse_windows_tcp_table_buffer(raw: bytes) -> list[tuple[int, int, int]]:
-    """Decode ``MIB_TCPTABLE_OWNER_PID`` bytes into ``(state, local_port, pid)`` rows.
-
-    Pure ``struct`` decoder so unit tests on POSIX exercise the exact byte layout
-    of the Windows API response. ``dwLocalPort`` is stored big-endian in a DWORD.
-    """
+    """Decode ``MIB_TCPTABLE_OWNER_PID`` bytes into ``(state, local_port, pid)`` rows."""
+    # Decode ``MIB_TCPTABLE_OWNER_PID`` bytes into ``(state, local_port, pid)`` rows.
+    # Pure ``struct`` decoder so unit tests on POSIX exercise the exact byte layout
+    # of the Windows API response. ``dwLocalPort`` is stored big-endian in a DWORD.
     if len(raw) < 4:
         return []
     (count,) = struct.unpack_from("<I", raw, 0)
@@ -358,6 +369,7 @@ def _parse_windows_tcp_table_buffer(raw: bytes) -> list[tuple[int, int, int]]:
 
 def _windows_tcp_table_rows() -> list[tuple[int, int, int]] | None:
     """Query ``iphlpapi.GetExtendedTcpTable`` via ctypes (Windows only, fail closed)."""
+    # Query ``iphlpapi.GetExtendedTcpTable`` via ctypes (Windows only, fail closed).
     if os.name != "nt":
         return None
     try:
@@ -399,7 +411,8 @@ def windows_tcp_listener_owner_pid(
     port: int, table: list[tuple[int, int, int]] | None = None
 ) -> int | None:
     """Single unique PID owning a LISTEN socket on ``port`` from Windows table."""
-    if not isinstance(port, int) or isinstance(port, bool) or not (1 <= port <= 65535):
+    # Single unique PID owning a LISTEN socket on ``port`` from Windows table.
+    if not _valid_port(port):
         return None
     rows = _windows_tcp_table_rows() if table is None else table
     if rows is None:
@@ -414,7 +427,8 @@ def windows_tcp_listener_owner_pid(
 
 def tcp_listener_owner_pid(port: int) -> int | None:
     """Kernel/OS-verified unique owner PID of the loopback TCP listener on ``port``."""
-    if not isinstance(port, int) or isinstance(port, bool) or not (1 <= port <= 65535):
+    # Kernel/OS-verified unique owner PID of the loopback TCP listener on ``port``.
+    if not _valid_port(port):
         return None
     if sys.platform.startswith("linux"):
         owners = _linux_inode_owners(_linux_tcp_socket_inodes(port))
@@ -457,11 +471,13 @@ def _named_pipe_peer_pid(
 
 def named_pipe_server_pid(handle: int | None, kernel32: Any | None = None) -> int | None:
     """Client-side kernel PID of a named pipe's server (``GetNamedPipeServerProcessId``)."""
+    # Client-side kernel PID of a named pipe's server (``GetNamedPipeServerProcessId``).
     return _named_pipe_peer_pid(handle, "GetNamedPipeServerProcessId", kernel32)
 
 
 def named_pipe_client_pid(handle: int | None, kernel32: Any | None = None) -> int | None:
     """Server-side kernel PID of a named pipe's client (``GetNamedPipeClientProcessId``)."""
+    # Server-side kernel PID of a named pipe's client (``GetNamedPipeClientProcessId``).
     return _named_pipe_peer_pid(handle, "GetNamedPipeClientProcessId", kernel32)
 
 
@@ -471,11 +487,10 @@ def named_pipe_client_pid(handle: int | None, kernel32: Any | None = None) -> in
 
 
 def store_courier_key(daemon: Any, pid: int, start_time: int, key: bytes) -> None:
-    """Insert one verified key into daemon RAM keyed by ``(pid, start_time)``.
-
-    Never touches ``SessionEntry`` fields or ``SessionRecord``. Bounded to
-    ``MAX_COURIER_KEYS`` with insertion-order eviction of the oldest entry.
-    """
+    """Insert one verified key into daemon RAM keyed by ``(pid, start_time)``."""
+    # Insert one verified key into daemon RAM keyed by ``(pid, start_time)``.
+    # Never touches ``SessionEntry`` fields or ``SessionRecord``. Bounded to
+    # ``MAX_COURIER_KEYS`` with insertion-order eviction of the oldest entry.
     keys = getattr(daemon, "_location_courier_keys", None)
     if not isinstance(keys, dict):
         keys = {}
@@ -492,6 +507,7 @@ def store_courier_key(daemon: Any, pid: int, start_time: int, key: bytes) -> Non
 
 def lookup_courier_key(daemon: Any, pid: int, start_time: int) -> bytes | None:
     """Fetch the key bound to the exact live process generation, if present."""
+    # Fetch the key bound to the exact live process generation, if present.
     keys = getattr(daemon, "_location_courier_keys", None)
     if not isinstance(keys, dict):
         return None
@@ -511,11 +527,10 @@ def verify_and_store_registration(
     peer_pid: int | None,
     peer_start_time: int | None,
 ) -> bool:
-    """Validate one bootstrap payload against kernel peer PID and live table entry.
-
-    Pure decision + RAM store helper shared by POSIX UDS and Windows named pipe
-    paths, and directly unit-testable without sockets.
-    """
+    """Validate one bootstrap payload against kernel peer PID and live table entry."""
+    # Validate one bootstrap payload against kernel peer PID and live table entry.
+    # Pure decision + RAM store helper shared by POSIX UDS and Windows named pipe
+    # paths, and directly unit-testable without sockets.
     try:
         if not isinstance(peer_pid, int) or peer_pid <= 0 or peer_start_time is None:
             return False
@@ -565,13 +580,12 @@ def verify_and_store_registration(
 
 
 def bind_posix_bootstrap(config_dir: Path | str) -> tuple[socket.socket, int, str, int] | None:
-    """Acquire ``flock`` then bind the daemon UDS socket (``0600``), never stealing a live one.
-
-    Order is load-bearing: acquire exclusive non-blocking ``flock`` on the sibling
-    ``.lock`` FIRST; only a process holding that lock may unlink a stale socket
-    inode. Returns ``(bound_socket, lock_fd, sock_path, bound_inode)`` or ``None``
-    when another live daemon holds the lock.
-    """
+    """Acquire ``flock`` then bind the daemon UDS socket (``0600``), never stealing a live one."""
+    # Acquire ``flock`` then bind the daemon UDS socket (``0600``), never stealing a live one.
+    # Order is load-bearing: acquire exclusive non-blocking ``flock`` on the sibling
+    # ``.lock`` FIRST; only a process holding that lock may unlink a stale socket
+    # inode. Returns ``(bound_socket, lock_fd, sock_path, bound_inode)`` or ``None``
+    # when another live daemon holds the lock.
     if os.name == "nt":
         return None
     import fcntl
@@ -609,6 +623,7 @@ def bind_posix_bootstrap(config_dir: Path | str) -> tuple[socket.socket, int, st
 
 def cleanup_posix_bootstrap_files(sock_path: str, lock_fd: int | None, bound_inode: int) -> None:
     """Unlink socket (inode-checked) while still holding lock, then release fd."""
+    # Unlink socket (inode-checked) while still holding lock, then release fd.
     with contextlib.suppress(OSError):
         if int(os.stat(sock_path).st_ino) == int(bound_inode):
             os.unlink(sock_path)
@@ -623,13 +638,12 @@ def cleanup_posix_bootstrap_files(sock_path: str, lock_fd: int | None, bound_ino
 
 
 def handle_windows_pipe_payload(daemon: Any, payload: Any, client_pid: int | None) -> bool:
-    """Verify a Windows named-pipe register payload against kernel client PID.
-
-    Pure logic seam (unit-tested with mocks on POSIX): refuses when ``client_pid``
-    is missing or ``payload['pid'] != client_pid`` (e.g. a ``cmd`` child claiming
-    the runtime's pid), then delegates generation/session/key checks to
-    ``verify_and_store_registration``.
-    """
+    """Verify a Windows named-pipe register payload against kernel client PID."""
+    # Verify a Windows named-pipe register payload against kernel client PID.
+    # Pure logic seam (unit-tested with mocks on POSIX): refuses when ``client_pid``
+    # is missing or ``payload['pid'] != client_pid`` (e.g. a ``cmd`` child claiming
+    # the runtime's pid), then delegates generation/session/key checks to
+    # ``verify_and_store_registration``.
     from local_operator.secrets.peer import process_info
 
     if client_pid is None or client_pid <= 0:
@@ -646,11 +660,11 @@ def handle_windows_pipe_payload(daemon: Any, payload: Any, client_pid: int | Non
 
 
 class WindowsCourierPipeServer:
-    """Named-pipe bootstrap server for ``MobileDaemon`` on Windows.
+    """Named-pipe bootstrap server for ``MobileDaemon`` on Windows."""
 
-    Runs blocking Win32 pipe calls on one daemon-owned thread so the asyncio
-    loop never blocks; key custody checks mirror the POSIX UDS path.
-    """
+    # Named-pipe bootstrap server for ``MobileDaemon`` on Windows.
+    # Runs blocking Win32 pipe calls on one daemon-owned thread so the asyncio
+    # loop never blocks; key custody checks mirror the POSIX UDS path.
 
     PIPE_ACCESS_DUPLEX = 0x00000003
     PIPE_TYPE_BYTE = 0x00000000
@@ -774,7 +788,8 @@ async def _write_reply_and_close(writer: asyncio.StreamWriter, ok: bool) -> None
 async def handle_bootstrap_stream(
     daemon: Any, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
 ) -> None:
-    """Serve one daemon bootstrap connection (POSIX UDS). Never logs payload/key."""
+    """Serve one daemon bootstrap connection (POSIX UDS)."""
+    # Serve one daemon bootstrap connection (POSIX UDS). Never logs payload/key.
     try:
         if os.name == "nt":
             await _write_reply_and_close(writer, False)
@@ -826,6 +841,29 @@ def _read_line_bounded(sock: socket.socket, limit: int = MAX_BOOTSTRAP_BYTES) ->
     return bytes(buf).split(b"\n", 1)[0]
 
 
+def _register_payload_bytes(session_id: str, key: bytes) -> bytes:
+    # Shared by POSIX UDS and Windows pipe pushes so both paths sign/send the
+    # exact same compact JSON line and never drift on fields or encoding.
+    from local_operator.secrets.peer import process_info
+
+    me = process_info(os.getpid())
+    payload = {
+        "type": "register",
+        "pid": os.getpid(),
+        "start_time": int(me.start_time) if me is not None else None,
+        "session_id": str(session_id),
+        "key_hex": key.hex(),
+    }
+    return (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+
+
+def _reply_ok(raw: bytes) -> bool:
+    if not raw:
+        return False
+    reply = json.loads(raw.split(b"\n", 1)[0].decode("utf-8"))
+    return isinstance(reply, dict) and reply.get("ok") is True
+
+
 def push_key_to_daemon(
     *,
     key: bytes,
@@ -835,20 +873,18 @@ def push_key_to_daemon(
     socket_path: str | None = None,
     timeout: float = PUSH_TIMEOUT_S,
 ) -> bool:
-    """Push ``key`` to the local daemon ONLY after kernel two-sided PID verification.
-
-    Client-side, BEFORE writing ``key_hex``: reads ``u_pid`` from
-    ``peer_identity(client_sock)`` on the raw socket and ``t_pid`` from
-    ``tcp_listener_owner_pid(daemon_loopback_port)`` (resolved from LOP mobile
-    config or ``daemon_port`` override — NEVER from caller frame JSON), and
-    requires both non-``None`` and ``u_pid == t_pid`` plus the live process's
-    ``start_time`` matching the kernel peer's generation. If an attacker bound a
-    fake UDS socket, ``u_pid`` is the attacker's pid while ``t_pid`` is the real
-    daemon's pid (the attacker cannot bind the daemon's loopback TCP port), so
-    this returns ``False`` having written ZERO payload bytes.
-
-    Never logs ``key_hex``, raw socket bodies, or exception ``repr``.
-    """
+    """Push ``key`` to the local daemon ONLY after kernel two-sided PID verification."""
+    # Push ``key`` to the local daemon ONLY after kernel two-sided PID verification.
+    # Client-side, BEFORE writing ``key_hex``: reads ``u_pid`` from
+    # ``peer_identity(client_sock)`` on the raw socket and ``t_pid`` from
+    # ``tcp_listener_owner_pid(daemon_loopback_port)`` (resolved from LOP mobile
+    # config or ``daemon_port`` override — NEVER from caller frame JSON), and
+    # requires both non-``None`` and ``u_pid == t_pid`` plus the live process's
+    # ``start_time`` matching the kernel peer's generation. If an attacker bound a
+    # fake UDS socket, ``u_pid`` is the attacker's pid while ``t_pid`` is the real
+    # daemon's pid (the attacker cannot bind the daemon's loopback TCP port), so
+    # this returns ``False`` having written ZERO payload bytes.
+    # Never logs ``key_hex``, raw socket bodies, or exception ``repr``.
     if not isinstance(key, bytes) or len(key) != 32:
         return False
     if os.name == "nt":
@@ -859,7 +895,7 @@ def push_key_to_daemon(
     from local_operator.secrets.peer import peer_identity, process_info
 
     port = daemon_port if daemon_port is not None else daemon_loopback_port(config_dir)
-    if not isinstance(port, int) or isinstance(port, bool) or not (1 <= port <= 65535):
+    if port is None or not _valid_port(port):
         return False
     path = socket_path or posix_socket_path(config_dir)
     sock: socket.socket | None = None
@@ -875,23 +911,11 @@ def push_key_to_daemon(
         live = process_info(u_pid)
         if live is None or int(live.start_time) != int(ident.start_time):
             return False
-        me = process_info(os.getpid())
-        payload = {
-            "type": "register",
-            "pid": os.getpid(),
-            "start_time": int(me.start_time) if me is not None else None,
-            "session_id": str(session_id),
-            "key_hex": key.hex(),
-        }
-        wire = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+        wire = _register_payload_bytes(session_id, key)
         if len(wire) > MAX_BOOTSTRAP_BYTES:
             return False
         sock.sendall(wire)
-        raw_reply = _read_line_bounded(sock)
-        if not raw_reply:
-            return False
-        reply = json.loads(raw_reply.decode("utf-8"))
-        return isinstance(reply, dict) and reply.get("ok") is True
+        return _reply_ok(_read_line_bounded(sock))
     except Exception:  # noqa: BLE001 — best-effort background push; never raise payload repr
         return False
     finally:
@@ -908,12 +932,13 @@ def _push_key_windows(
     daemon_port: int | None = None,
 ) -> bool:
     """Windows named-pipe push with ``GetNamedPipeServerProcessId`` + TCP owner check."""
+    # Windows named-pipe push with ``GetNamedPipeServerProcessId`` + TCP owner check.
     if os.name != "nt":
         return False
     from local_operator.secrets.peer import process_info
 
     port = daemon_port if daemon_port is not None else daemon_loopback_port(config_dir)
-    if not isinstance(port, int) or isinstance(port, bool) or not (1 <= port <= 65535):
+    if port is None or not _valid_port(port):
         return False
     windll = getattr(ctypes, "windll", None)
     if windll is None:
@@ -942,15 +967,9 @@ def _push_key_windows(
         info = process_info(u_pid)
         if info is None:
             return False
-        me = process_info(os.getpid())
-        payload = {
-            "type": "register",
-            "pid": os.getpid(),
-            "start_time": int(me.start_time) if me is not None else None,
-            "session_id": str(session_id),
-            "key_hex": key.hex(),
-        }
-        data = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+        data = _register_payload_bytes(session_id, key)
+        if not data or len(data) > MAX_BOOTSTRAP_BYTES:
+            return False
         written = ctypes.c_ulong(0)
         if not kernel32.WriteFile(
             ctypes.c_void_p(handle), data, len(data), ctypes.byref(written), None
@@ -960,8 +979,7 @@ def _push_key_windows(
         read_n = ctypes.c_ulong(0)
         if not kernel32.ReadFile(ctypes.c_void_p(handle), buf, 256, ctypes.byref(read_n), None):
             return False
-        reply = json.loads(bytes(buf[: int(read_n.value)]).split(b"\n", 1)[0].decode("utf-8"))
-        return isinstance(reply, dict) and reply.get("ok") is True
+        return _reply_ok(bytes(buf[: int(read_n.value)]))
     except Exception:  # noqa: BLE001
         return False
     finally:

@@ -827,3 +827,36 @@ async def test_location_cancel_dispatch_maps_refusals_honestly(
             await broker.aclose()
     finally:
         await live.close(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "doc,expected",
+    [
+        ({"values": {"mobile_port": 41777}}, 41777),
+        ({"values": {"mobile": {"port": 41778}}}, 41778),
+        ({"values": {"mobile.port": 41779}}, 41779),
+        ({"mobile_port": 41780, "values": {"mobile_port": 41777}}, 41780),
+        ({"mobile": {"port": 41781}}, 41781),
+        ({"values": {"mobile_port": 0}}, courier_auth.DEFAULT_DAEMON_PORT),
+        ({"values": {"mobile_port": -1}}, courier_auth.DEFAULT_DAEMON_PORT),
+        ({"values": {"mobile_port": 65536}}, courier_auth.DEFAULT_DAEMON_PORT),
+        ({"values": {"mobile_port": True}}, courier_auth.DEFAULT_DAEMON_PORT),
+        ({"values": {"mobile_port": False}}, courier_auth.DEFAULT_DAEMON_PORT),
+        ({"values": {"mobile_port": "41777"}}, courier_auth.DEFAULT_DAEMON_PORT),
+        ({"values": {"mobile_port": None}}, courier_auth.DEFAULT_DAEMON_PORT),
+        ({"values": {"mobile_port": 4.5}}, courier_auth.DEFAULT_DAEMON_PORT),
+        ({"values": {"mobile": {"port": 0}}}, courier_auth.DEFAULT_DAEMON_PORT),
+        ({"values": {"mobile": {"port": True}}}, courier_auth.DEFAULT_DAEMON_PORT),
+        ({"values": {"mobile": {"port": "41778"}}}, courier_auth.DEFAULT_DAEMON_PORT),
+        ({"values": {"mobile_port": 0}, "mobile_port": "bad"}, courier_auth.DEFAULT_DAEMON_PORT),
+        ({"values": [41777]}, courier_auth.DEFAULT_DAEMON_PORT),
+        ({"values": "41777"}, courier_auth.DEFAULT_DAEMON_PORT),
+    ],
+)
+def test_daemon_loopback_port_reads_values_mapping_and_rejects_invalid(
+    tmp_path: Path, doc: dict[str, Any], expected: int
+) -> None:
+    import yaml
+
+    (tmp_path / "config.yml").write_text(yaml.safe_dump(doc), encoding="utf-8")
+    assert courier_auth.daemon_loopback_port(tmp_path) == expected

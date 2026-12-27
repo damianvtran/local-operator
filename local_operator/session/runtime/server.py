@@ -203,22 +203,20 @@ def _stamp_ask_answer(
     minted: bool = True,
     attested: Callable[[], bool] | None = None,
 ) -> str:
-    """Stamp one wire ask answer's surface (``asks.surfaces``) and log the decision.
-
-    WHY THE LOG (incident a-48e3, 2026-11-16): the operator answered on his
-    desktop card, the runtime stamped ``unverified`` because that backend did
-    not start this runtime and so held no operator capability, and afterwards
-    nothing but the stamp itself recorded which connection had answered. One
-    INFO line per stamp makes "who answered, and could they prove it" readable
-    after the fact. Connection facts only: never the answer's content, never
-    the proof.
-
-    ``minted``/``attested`` are F2's inputs (``stamp_answer_surface``): the
-    Part C minted-here rule and the app-signature attestation. ``proof=`` in
-    the line names which one carried the stamp (``app-signature``, ``cap`` or
-    ``none``), so an inherited ask stamped ``unverified`` despite a cap reads
-    as such.
-    """
+    """Stamp one wire ask answer's surface (``asks.surfaces``) and log the decision."""
+    # Stamp one wire ask answer's surface (``asks.surfaces``) and log the decision.
+    # WHY THE LOG (incident a-48e3, 2026-11-16): the operator answered on his
+    # desktop card, the runtime stamped ``unverified`` because that backend did
+    # not start this runtime and so held no operator capability, and afterwards
+    # nothing but the stamp itself recorded which connection had answered. One
+    # INFO line per stamp makes "who answered, and could they prove it" readable
+    # after the fact. Connection facts only: never the answer's content, never
+    # the proof.
+    # ``minted``/``attested`` are F2's inputs (``stamp_answer_surface``): the
+    # Part C minted-here rule and the app-signature attestation. ``proof=`` in
+    # the line names which one carried the stamp (``app-signature``, ``cap`` or
+    # ``none``), so an inherited ask stamped ``unverified`` despite a cap reads
+    # as such.
     used: list[bool] = []
 
     def _attested() -> bool:
@@ -599,47 +597,42 @@ _REMOTE_HISTORY_BIND_WAIT_S = 2.0
 
 
 def _frame_line_bytes(frame: dict[str, Any], *, payload: bytes | None = None) -> int:
-    """Encoded bytes this frame occupies on the wire, with the delimiter counted.
-
-    ONE definition, deliberately: the same arithmetic decides what the ceiling
-    may emit, what the relay guard must degrade, and what compaction may merge
-    — on THIS module's send path. Two spellings of it is how a producer's
-    "sendable" drifts from a reader's "readable", the failure this whole family
-    of guards exists to prevent.
-
-    It is NOT yet the only spelling in the tree, and saying it was would be a
-    claim this file cannot keep. ``session/frontend_state.py`` derives the same
-    number inline twice — its result-envelope reserve, and ``oversized_frame_report``'s
-    ``+1`` — against the very limit this module hands it as an argument, and it
-    cannot import this name because ``runtime.server`` imports THAT module, so the
-    import would close a cycle (its own comment at ``MODEL_CATALOGUE_FLOOR_ROWS``
-    pins the value for exactly that reason). Nothing is broken today: the
-    arithmetic is identical. Unifying those two onto one rule — by hosting it
-    where both can import it — is a follow-up, not something this docstring can
-    assert into being.
-
-    Counting the newline is CONSERVATIVE, not a requirement of the readers. The
-    boundary was probed against an asyncio ``StreamReader`` created with a buffer
-    limit of ``L`` — the limit is a property of the reader (``open_connection(limit=…)``),
-    not an argument to ``readline()``: a payload of exactly ``L`` bytes plus its
-    ``\\n`` is RETURNED, and only a payload longer than ``L`` raises
-    ``ValueError("Separator is found, but chunk is longer than limit")``. Keeping
-    the delimiter in the count buys one byte of margin on a boundary where being
-    wrong costs the whole connection, which is worth more than the byte; it is
-    not a claim about where the limit sits.
-
-    ``payload`` is for a caller that has ALREADY encoded the frame: ``_send_to``
-    serializes to write, so measuring it here would serialize every frame twice
-    on the per-client repaint path — measured at 2.3 ms for a 188 KB frame on
-    this host, against 1.3 us for a small one. Reusing the bytes keeps the rule
-    in ONE place without paying for it twice.
-
-    Without ``payload`` the count is taken from the ``json.dumps`` string
-    itself: with its default ``ensure_ascii=True`` the serialization is pure
-    ASCII, so its character count is exactly its UTF-8 byte count and no
-    ``.encode()`` is allocated just to be measured. Do not pass
-    ``ensure_ascii=False`` without restoring the encoded-byte count.
-    """
+    """Encoded bytes this frame occupies on the wire, with the delimiter counted."""
+    # Encoded bytes this frame occupies on the wire, with the delimiter counted.
+    # ONE definition, deliberately: the same arithmetic decides what the ceiling
+    # may emit, what the relay guard must degrade, and what compaction may merge
+    # — on THIS module's send path. Two spellings of it is how a producer's
+    # "sendable" drifts from a reader's "readable", the failure this whole family
+    # of guards exists to prevent.
+    # It is NOT yet the only spelling in the tree, and saying it was would be a
+    # claim this file cannot keep. ``session/frontend_state.py`` derives the same
+    # number inline twice — its result-envelope reserve, and ``oversized_frame_report``'s
+    # ``+1`` — against the very limit this module hands it as an argument, and it
+    # cannot import this name because ``runtime.server`` imports THAT module, so the
+    # import would close a cycle (its own comment at ``MODEL_CATALOGUE_FLOOR_ROWS``
+    # pins the value for exactly that reason). Nothing is broken today: the
+    # arithmetic is identical. Unifying those two onto one rule — by hosting it
+    # where both can import it — is a follow-up, not something this docstring can
+    # assert into being.
+    # Counting the newline is CONSERVATIVE, not a requirement of the readers. The
+    # boundary was probed against an asyncio ``StreamReader`` created with a buffer
+    # limit of ``L`` — the limit is a property of the reader (``open_connection(limit=…)``),
+    # not an argument to ``readline()``: a payload of exactly ``L`` bytes plus its
+    # ``\n`` is RETURNED, and only a payload longer than ``L`` raises
+    # ``ValueError("Separator is found, but chunk is longer than limit")``. Keeping
+    # the delimiter in the count buys one byte of margin on a boundary where being
+    # wrong costs the whole connection, which is worth more than the byte; it is
+    # not a claim about where the limit sits.
+    # ``payload`` is for a caller that has ALREADY encoded the frame: ``_send_to``
+    # serializes to write, so measuring it here would serialize every frame twice
+    # on the per-client repaint path — measured at 2.3 ms for a 188 KB frame on
+    # this host, against 1.3 us for a small one. Reusing the bytes keeps the rule
+    # in ONE place without paying for it twice.
+    # Without ``payload`` the count is taken from the ``json.dumps`` string
+    # itself: with its default ``ensure_ascii=True`` the serialization is pure
+    # ASCII, so its character count is exactly its UTF-8 byte count and no
+    # ``.encode()`` is allocated just to be measured. Do not pass
+    # ``ensure_ascii=False`` without restoring the encoded-byte count.
     if payload is None:
         return len(json.dumps(frame)) + 1
     return len(payload) + 1
@@ -681,20 +674,18 @@ def _cached_wire_payload(frame: dict[str, Any]) -> bytes | None:
 
 
 def _frame_size_without_delta(frame: dict[str, Any]) -> int:
-    """Encoded size of ``frame`` counting its ``delta`` as empty (plus the "\\n").
-
-    Compaction needs a candidate frame's encoded length, but the expensive part
-    of a ``message_update`` is the accumulated ``message`` — hundreds of KB that
-    a merge does not change. Measuring the whole frame per merge is what made
-    compaction quadratic (67.4 MB and 152 ms for one 64-frame pass). Splitting
-    the measurement lets the caller add the delta's escaped bytes itself, which
-    is exact because JSON escaping is per-character: the encoded length of
-    ``a + b`` is the encoded length of ``a`` plus that of ``b``.
-
-    The delta is blanked rather than removed so the key, its quotes and its
-    comma are all still counted — only the VALUE's bytes are the caller's to
-    add.
-    """
+    """Encoded size of ``frame`` counting its ``delta`` as empty (plus the "\n")."""
+    # Encoded size of ``frame`` counting its ``delta`` as empty (plus the "\n").
+    # Compaction needs a candidate frame's encoded length, but the expensive part
+    # of a ``message_update`` is the accumulated ``message`` — hundreds of KB that
+    # a merge does not change. Measuring the whole frame per merge is what made
+    # compaction quadratic (67.4 MB and 152 ms for one 64-frame pass). Splitting
+    # the measurement lets the caller add the delta's escaped bytes itself, which
+    # is exact because JSON escaping is per-character: the encoded length of
+    # ``a + b`` is the encoded length of ``a`` plus that of ``b``.
+    # The delta is blanked rather than removed so the key, its quotes and its
+    # comma are all still counted — only the VALUE's bytes are the caller's to
+    # add.
     data = frame.get("data")
     if not isinstance(data, dict) or "delta" not in data:
         return _frame_line_bytes(frame)
@@ -705,17 +696,16 @@ def _frame_size_without_delta(frame: dict[str, Any]) -> int:
 
 
 def _merged_frame_head(frame: Mapping[str, Any], data: dict[str, Any]) -> dict[str, Any]:
-    """The compacted head one merge leaves: ``frame``'s routing, ``data``'s text.
-
-    Built from the INCOMING frame rather than from the head it replaces, and
-    that is the whole reason this is a function rather than a literal: a frame
-    carries routing the merged text says nothing about. ``aside_delta`` is
-    addressed by its ``req`` — drop it and the viewer's pump has no stream to
-    deliver the fragment to, so a merged chunk would be discarded on arrival
-    while the frame counted as delivered. The event families describe no
-    routing beyond their payload, so their head stays the ``op``+``data`` pair
-    it always was.
-    """
+    """The compacted head one merge leaves: ``frame``'s routing, ``data``'s text."""
+    # The compacted head one merge leaves: ``frame``'s routing, ``data``'s text.
+    # Built from the INCOMING frame rather than from the head it replaces, and
+    # that is the whole reason this is a function rather than a literal: a frame
+    # carries routing the merged text says nothing about. ``aside_delta`` is
+    # addressed by its ``req`` — drop it and the viewer's pump has no stream to
+    # deliver the fragment to, so a merged chunk would be discarded on arrival
+    # while the frame counted as delivered. The event families describe no
+    # routing beyond their payload, so their head stays the ``op``+``data`` pair
+    # it always was.
     if frame.get("op") == "aside_delta":
         return {"op": "aside_delta", "req": frame.get("req"), "data": data}
     return {"op": "event", "data": data}
@@ -737,48 +727,43 @@ _FIT_SHED_RESERVE_BYTES = 4 * 1024
 def _reference_image_payloads(
     value: Any, store: AttachmentStore, *, key: str, floor: int
 ) -> tuple[Any, int]:
-    """Copy ``value`` with oversized inline image payloads replaced by references.
-
-    ``key`` and ``floor`` are the durable encoder's own ``ATTACHMENT_KEY`` and
-    ``_ATTACHMENT_FLOOR_BYTES``, imported rather than restated: the live pass
-    must externalize exactly the blocks the transcript would, under exactly the
-    key it writes, or a viewer resolves one shape and a resume the other.
-
-    Returns ``(value_or_copy, moved)``. The input is NEVER mutated: one producer
-    frame is handed to every recipient by :meth:`RuntimeServer._relay_on_loop`,
-    so a pass that rewrote it in place would have the first connection decide
-    what every later connection sends — and the later connection would then
-    enqueue a reference for a frame nobody measured. Only the spine that
-    actually changed is copied, which is ``filter_update_trajectories``'s
-    precedent for the same reason.
-
-    An image block is identified by carrying a LONG ``data`` string alongside
-    either the ``image``/``audio`` type or a ``mime_type``, rather than by
-    ``data`` alone the way the durable encoder does it. The durable encoder
-    has to key on ``data`` because it dumps with ``exclude_defaults`` and so
-    loses the block's discriminant; the live wire dumps the models whole, so
-    the discriminant is right there to check. Audio rides the same pass — a
-    recording is heavier than any screenshot, so leaving it inline while
-    images externalize would be the one payload this machinery exists for
-    staying large — and the block it returns KEEPS its ``type``, which is what
-    keeps the receiving side (``attached._inline_attachment_references``)
-    from re-inlining it as an image.
-
-    That NARROWS the exposure of a tool's free-form ``details`` payload rather
-    than removing it, and the difference is worth stating: a ``details`` blob
-    carrying BOTH a long ``data`` string and a string ``mime_type`` is still
-    rewritten into a reference (and resolves back to the same bytes on every in
-    repo client, so it is harmless today). It is unreachable in this tree for
-    the reason QA checked rather than by construction — the only ``details``
-    producer that emits ``mime_type`` is ``read``'s image path, which carries no
-    ``data``. A future producer that puts a mime type beside a payload under
-    ``data`` should expect this pass to see it as an image block.
-
-    A store that refuses the write (read-only home, full disk) leaves the
-    payload inline. The frame then stays large and the guard degrades it
-    honestly; a half-reference with no resolvable digest would instead render
-    as an unavailable image on every client.
-    """
+    """Copy ``value`` with oversized inline image payloads replaced by references."""
+    # Copy ``value`` with oversized inline image payloads replaced by references.
+    # ``key`` and ``floor`` are the durable encoder's own ``ATTACHMENT_KEY`` and
+    # ``_ATTACHMENT_FLOOR_BYTES``, imported rather than restated: the live pass
+    # must externalize exactly the blocks the transcript would, under exactly the
+    # key it writes, or a viewer resolves one shape and a resume the other.
+    # Returns ``(value_or_copy, moved)``. The input is NEVER mutated: one producer
+    # frame is handed to every recipient by :meth:`RuntimeServer._relay_on_loop`,
+    # so a pass that rewrote it in place would have the first connection decide
+    # what every later connection sends — and the later connection would then
+    # enqueue a reference for a frame nobody measured. Only the spine that
+    # actually changed is copied, which is ``filter_update_trajectories``'s
+    # precedent for the same reason.
+    # An image block is identified by carrying a LONG ``data`` string alongside
+    # either the ``image``/``audio`` type or a ``mime_type``, rather than by
+    # ``data`` alone the way the durable encoder does it. The durable encoder
+    # has to key on ``data`` because it dumps with ``exclude_defaults`` and so
+    # loses the block's discriminant; the live wire dumps the models whole, so
+    # the discriminant is right there to check. Audio rides the same pass — a
+    # recording is heavier than any screenshot, so leaving it inline while
+    # images externalize would be the one payload this machinery exists for
+    # staying large — and the block it returns KEEPS its ``type``, which is what
+    # keeps the receiving side (``attached._inline_attachment_references``)
+    # from re-inlining it as an image.
+    # That NARROWS the exposure of a tool's free-form ``details`` payload rather
+    # than removing it, and the difference is worth stating: a ``details`` blob
+    # carrying BOTH a long ``data`` string and a string ``mime_type`` is still
+    # rewritten into a reference (and resolves back to the same bytes on every in
+    # repo client, so it is harmless today). It is unreachable in this tree for
+    # the reason QA checked rather than by construction — the only ``details``
+    # producer that emits ``mime_type`` is ``read``'s image path, which carries no
+    # ``data``. A future producer that puts a mime type beside a payload under
+    # ``data`` should expect this pass to see it as an image block.
+    # A store that refuses the write (read-only home, full disk) leaves the
+    # payload inline. The frame then stays large and the guard degrades it
+    # honestly; a half-reference with no resolvable digest would instead render
+    # as an unavailable image on every client.
     if isinstance(value, dict):
         data = value.get("data")
         if (
@@ -812,21 +797,19 @@ def _reference_image_payloads(
 
 
 def _strip_input_from_relay_frame(frame: dict[str, Any]) -> dict[str, Any]:
-    """Shed the carriage keys from one relayed frame, copying only on change.
-
-    The per-frame counterpart of ``history_window.strip_input_metadata`` for the
-    RELAY chokepoint (``_enqueue_client_frame``), where an ``event`` or
-    ``frontend_update`` frame fans out to every recipient: the same frame
-    object is shared, so a strip for one viewer must never mutate it for the
-    others — each touched nested dict is REBUILT, never popped in place, and a
-    frame with nothing to strip is returned as the same object.
-
-    Only the two known carriers are checked (a message event's own ``message``,
-    and a frontend update's ``changes["live_events"]`` entries) rather than
-    the frame recursively: this runs on EVERY relayed frame for a viewer that
-    has not negotiated the carriage, and a full walk would tax every token
-    delta to protect keys only messages carry.
-    """
+    """Shed the carriage keys from one relayed frame, copying only on change."""
+    # Shed the carriage keys from one relayed frame, copying only on change.
+    # The per-frame counterpart of ``history_window.strip_input_metadata`` for the
+    # RELAY chokepoint (``_enqueue_client_frame``), where an ``event`` or
+    # ``frontend_update`` frame fans out to every recipient: the same frame
+    # object is shared, so a strip for one viewer must never mutate it for the
+    # others — each touched nested dict is REBUILT, never popped in place, and a
+    # frame with nothing to strip is returned as the same object.
+    # Only the two known carriers are checked (a message event's own ``message``,
+    # and a frontend update's ``changes["live_events"]`` entries) rather than
+    # the frame recursively: this runs on EVERY relayed frame for a viewer that
+    # has not negotiated the carriage, and a full walk would tax every token
+    # delta to protect keys only messages carry.
     from local_operator.session.history_window import INPUT_WIRE_MESSAGE_FIELDS
 
     def without_input(message: dict[str, Any]) -> dict[str, Any]:
@@ -916,15 +899,14 @@ def _without_sync_inline_ui(payload: dict[str, Any]) -> dict[str, Any]:
 def _map_tool_results(
     value: Any, transform: Callable[[dict[str, Any]], dict[str, Any]]
 ) -> tuple[Any, int]:
-    """Copy ``value`` rewriting every payload-bearing ``tool_execution_end`` result.
-
-    ``transform`` must return a NEW dict: the caller's input frame is shared with
-    every recipient of the relay, exactly as above. Recursing rather than
-    reaching for known paths is what makes this work for both envelopes the
-    chokepoint sees — an ``event`` frame carries the end directly, a
-    ``frontend_update`` carries one inside ``changes["live_events"]`` or a job's
-    ``job_trajectory_appends``.
-    """
+    """Copy ``value`` rewriting every payload-bearing ``tool_execution_end`` result."""
+    # Copy ``value`` rewriting every payload-bearing ``tool_execution_end`` result.
+    # ``transform`` must return a NEW dict: the caller's input frame is shared with
+    # every recipient of the relay, exactly as above. Recursing rather than
+    # reaching for known paths is what makes this work for both envelopes the
+    # chokepoint sees — an ``event`` frame carries the end directly, a
+    # ``frontend_update`` carries one inside ``changes["live_events"]`` or a job's
+    # ``job_trajectory_appends``.
     if isinstance(value, dict):
         if value.get("type") == "tool_execution_end" and isinstance(value.get("result"), dict):
             return {**value, "result": transform(value["result"])}, 1
@@ -947,37 +929,33 @@ def _map_tool_results(
 
 
 def _shed_tool_result_payloads(frame: dict[str, Any], cap_bytes: int) -> dict[str, Any]:
-    """Bound the result payloads of the tool ends in ``frame``, on a copy.
-
-    The share is RESIDUAL, measured the way :func:`_frame_size_without_delta`
-    measures: the frame is re-measured with every such result's payload blanked
-    (empty ``content``, ``details`` None) and what is left under ``cap_bytes`` is
-    what the payloads may spend. A fixed budget would be wrong in both
-    directions here — the frame's other content (a compacted transcript row, a
-    deep roster) is not this pass's to spend, and what it leaves varies by
-    orders of magnitude.
-
-    The bounding itself is ``frontend_state._bound_live_result_in_place``, the
-    same machinery the in-flight seed uses, so a card that sheds here and a card
-    that sheds on reconnect elide the same thing and say the same thing about
-    it. The event is never dropped: the EVENT is what settles the card, which is
-    why the seed keeps its rows too.
-
-    Two fallbacks, in order, before the frame is handed to the guard. The
-    residual share can only buy each row its legible text floor if it is at
-    least that large, and below it the bound overshoots by the floor it just
-    promised; when the bounded frame still does not fit, an EMPTIED result is
-    tried, because a settled card with nothing in it still beats the notice,
-    which loses the event and with it the settling. Only a frame with no tool
-    end at all — or one too large regardless of them — reaches the guard.
-
-    The emptied form is tried in BOTH places the bounded one can fail, including
-    the band where the share itself is non-positive. There the whole frame is
-    within ``_FIT_SHED_RESERVE_BYTES`` of the line: the bounded form cannot be
-    afforded, but the frame that fits is exactly the emptied one, and returning
-    the original instead degraded a delta that had a settled-card form available
-    (`degraded: True`, which costs the viewer a full re-sync).
-    """
+    """Bound the result payloads of the tool ends in ``frame``, on a copy."""
+    # Bound the result payloads of the tool ends in ``frame``, on a copy.
+    # The share is RESIDUAL, measured the way :func:`_frame_size_without_delta`
+    # measures: the frame is re-measured with every such result's payload blanked
+    # (empty ``content``, ``details`` None) and what is left under ``cap_bytes`` is
+    # what the payloads may spend. A fixed budget would be wrong in both
+    # directions here — the frame's other content (a compacted transcript row, a
+    # deep roster) is not this pass's to spend, and what it leaves varies by
+    # orders of magnitude.
+    # The bounding itself is ``frontend_state._bound_live_result_in_place``, the
+    # same machinery the in-flight seed uses, so a card that sheds here and a card
+    # that sheds on reconnect elide the same thing and say the same thing about
+    # it. The event is never dropped: the EVENT is what settles the card, which is
+    # why the seed keeps its rows too.
+    # Two fallbacks, in order, before the frame is handed to the guard. The
+    # residual share can only buy each row its legible text floor if it is at
+    # least that large, and below it the bound overshoots by the floor it just
+    # promised; when the bounded frame still does not fit, an EMPTIED result is
+    # tried, because a settled card with nothing in it still beats the notice,
+    # which loses the event and with it the settling. Only a frame with no tool
+    # end at all — or one too large regardless of them — reaches the guard.
+    # The emptied form is tried in BOTH places the bounded one can fail, including
+    # the band where the share itself is non-positive. There the whole frame is
+    # within ``_FIT_SHED_RESERVE_BYTES`` of the line: the bounded form cannot be
+    # afforded, but the frame that fits is exactly the emptied one, and returning
+    # the original instead degraded a delta that had a settled-card form available
+    # (`degraded: True`, which costs the viewer a full re-sync).
     from local_operator.session.frontend_state import _bound_live_result_in_place
 
     emptied, count = _map_tool_results(
@@ -1109,28 +1087,25 @@ def fit_frame_for_wire(frame: dict[str, Any], cap_bytes: int) -> dict[str, Any]:
 
 
 def _compose_reuses_key(retained: dict[str, Any], incoming: dict[str, Any]) -> bool:
-    """Whether ``incoming`` is a DIFFERENT call that reused a compose key.
-
-    ``argument_bytes`` is the running size of the arguments dictated so far, so
-    within one call it only ever grows. A decrease therefore cannot happen on
-    the call that is already holding the slot — it proves the key was recycled
-    by a new call, and folding the two together would splice one call's
-    progress onto another's row.
-
-    This is the second half of the step-boundary defence, and it is deliberately
-    independent of the first: the boundary reset needs a ``turn_start`` to be
-    present in the SAME compaction batch, which holds for a viewer stalled
-    across a step but not for one whose queue happens to contain only compose
-    frames from either side of it. Monotonicity needs no boundary frame at all.
-    Both are cheap, and the failure they guard — a snapshot folded backwards
-    past an execution start — is the exact stranded row this fold exists to
-    remove.
-
-    Missing or non-integer counts are treated as NOT a reuse: the fold is the
-    safe default here (an equal or absent count is what an un-throttled repeat
-    of the same call looks like), and refusing on every malformed frame would
-    reopen the overflow this method exists to close.
-    """
+    """Whether ``incoming`` is a DIFFERENT call that reused a compose key."""
+    # Whether ``incoming`` is a DIFFERENT call that reused a compose key.
+    # ``argument_bytes`` is the running size of the arguments dictated so far, so
+    # within one call it only ever grows. A decrease therefore cannot happen on
+    # the call that is already holding the slot — it proves the key was recycled
+    # by a new call, and folding the two together would splice one call's
+    # progress onto another's row.
+    # This is the second half of the step-boundary defence, and it is deliberately
+    # independent of the first: the boundary reset needs a ``turn_start`` to be
+    # present in the SAME compaction batch, which holds for a viewer stalled
+    # across a step but not for one whose queue happens to contain only compose
+    # frames from either side of it. Monotonicity needs no boundary frame at all.
+    # Both are cheap, and the failure they guard — a snapshot folded backwards
+    # past an execution start — is the exact stranded row this fold exists to
+    # remove.
+    # Missing or non-integer counts are treated as NOT a reuse: the fold is the
+    # safe default here (an equal or absent count is what an un-throttled repeat
+    # of the same call looks like), and refusing on every malformed frame would
+    # reopen the overflow this method exists to close.
     previous = (retained.get("data") or {}).get("argument_bytes")
     current = (incoming.get("data") or {}).get("argument_bytes")
     if not isinstance(previous, int) or not isinstance(current, int):
@@ -1409,19 +1384,18 @@ _SYNC_PRIORITY_OPS = frozenset({"ping", "stop", "stop_if_idle", "abort", "steer"
 
 
 class _StopRefused(ValueError):
-    """A stop refusal that names its cause as a machine token.
+    """A stop refusal that names its cause as a machine token."""
 
-    ``stop_if_idle`` is the idle-only verb, and the refusals it raises are the
-    only ones whose WHY the caller acts on differently: work in flight is worth
-    retrying, a missing idle-only capability never is. So the cause rides the
-    error frame as its own field instead of being parsed back out of the
-    sentence — the sentence may be translated or reworded, the cause may not
-    (agent review round 1 R2's "stable tokens" rule).
-
-    Deliberately NOT folded into ``wire.errors.*``'s ``error_code``: that
-    vocabulary is the desktop plane's closed category set that released clients
-    switch on by equality, and these four tokens are not part of it.
-    """
+    # A stop refusal that names its cause as a machine token.
+    # ``stop_if_idle`` is the idle-only verb, and the refusals it raises are the
+    # only ones whose WHY the caller acts on differently: work in flight is worth
+    # retrying, a missing idle-only capability never is. So the cause rides the
+    # error frame as its own field instead of being parsed back out of the
+    # sentence — the sentence may be translated or reworded, the cause may not
+    # (agent review round 1 R2's "stable tokens" rule).
+    # Deliberately NOT folded into ``wire.errors.*``'s ``error_code``: that
+    # vocabulary is the desktop plane's closed category set that released clients
+    # switch on by equality, and these four tokens are not part of it.
 
     def __init__(self, reason: str, message: str) -> None:
         super().__init__(message)
@@ -1429,25 +1403,22 @@ class _StopRefused(ValueError):
 
 
 def _idle_refusal_reason(handle: Any) -> str:
-    """The idle-latch's recorded cause for refusing ``stop_if_idle``.
-
-    ``begin_retire`` records the reason ``may_refresh`` gave as it refuses, so
-    this reads the SAME sample that made the decision. Re-probing here would be
-    a second ``is_busy`` read against state that has moved on since.
-
-    Anything unexpected — a host that records nothing, an unknown reason
-    string — is reported as work in flight, which is the answer that says "this
-    may clear on its own" rather than the one that says "never retry".
-
-    THE ONE RECORDED REASON THAT IS NOT WORK IN FLIGHT IS CHECKED FIRST: a
-    handle that has already committed to its own disposal records "already
-    disposing" (:meth:`ServingSessionHandle.begin_retire`). It is leaving, not
-    busy, and folding that into ``busy`` told the operator to retry once the
-    session was idle — advice about a session that will be gone before the
-    retry (R3 / Q-1). Its own token, so the ladder reports the skip it already
-    reports for a record whose ``leaving`` field is set
-    (``control.REASON_LEAVING``).
-    """
+    """The idle-latch's recorded cause for refusing ``stop_if_idle``."""
+    # The idle-latch's recorded cause for refusing ``stop_if_idle``.
+    # ``begin_retire`` records the reason ``may_refresh`` gave as it refuses, so
+    # this reads the SAME sample that made the decision. Re-probing here would be
+    # a second ``is_busy`` read against state that has moved on since.
+    # Anything unexpected — a host that records nothing, an unknown reason
+    # string — is reported as work in flight, which is the answer that says "this
+    # may clear on its own" rather than the one that says "never retry".
+    # THE ONE RECORDED REASON THAT IS NOT WORK IN FLIGHT IS CHECKED FIRST: a
+    # handle that has already committed to its own disposal records "already
+    # disposing" (:meth:`ServingSessionHandle.begin_retire`). It is leaving, not
+    # busy, and folding that into ``busy`` told the operator to retry once the
+    # session was idle — advice about a session that will be gone before the
+    # retry (R3 / Q-1). Its own token, so the ladder reports the skip it already
+    # reports for a record whose ``leaving`` field is set
+    # (``control.REASON_LEAVING``).
     refusal = str(getattr(handle, "_retire_refusal", "") or "")
     if "already disposing" in refusal:
         return "leaving"
@@ -1744,14 +1715,13 @@ def _defers_reply(frame: dict[str, Any]) -> bool:
 
 
 def _is_switch_frame(frame: Any) -> bool:
-    """Whether ``frame`` is a model/effort switch that rides the switch lane.
-
-    The slash command is resolved through the registry's alias table
-    (``primary_slash_name``) because the owner's dispatcher resolves it the same
-    way before it runs (``run_slash_authoritative``): a client sending the
-    advertised alias ``/models`` reaches the same ``/model`` branch, and must
-    reach it through the same lane (review round 1, R1-3).
-    """
+    """Whether ``frame`` is a model/effort switch that rides the switch lane."""
+    # Whether ``frame`` is a model/effort switch that rides the switch lane.
+    # The slash command is resolved through the registry's alias table
+    # (``primary_slash_name``) because the owner's dispatcher resolves it the same
+    # way before it runs (``run_slash_authoritative``): a client sending the
+    # advertised alias ``/models`` reaches the same ``/model`` branch, and must
+    # reach it through the same lane (review round 1, R1-3).
     if not isinstance(frame, dict):
         return False
     op = frame.get("op")
@@ -1995,36 +1965,33 @@ async def _announce_cwd_move_on(
     *,
     hop_fallback: Callable[..., Awaitable[Any]],
 ) -> bool:
-    """Paint ``text`` and journal it on ``handle``'s session; say if the journal LANDED.
-
-    THE SAME PAIR ``note_update_failed`` uses, for the same reason: a hold
-    nobody hears about is the silent failure the hold exists to prevent.
-    ``queue_notice`` paints on every attached viewer (after the running
-    turn's answer when one is running), and ``journal_incident`` lands in the
-    live context — parked to the next boundary mid-turn — and the transcript,
-    so the next open replays it when nobody was watching.
-
-    BOTH RUN ON THE LOOP THAT OWNS THE SESSION, never on a runtime's own
-    thread: ``journal_incident`` takes the transcript's lock, which is bound
-    to the session's loop, and taking it from the registrant thread failed
-    the session's OWN turn persistence ("bound to a different event loop",
-    QA round 3, Q5 — intermittent, 1/5 runs on an embedded ``OperatorApp``).
-    A handle that offers ``call_on_session`` is asked to run the call there:
-    ``TuiSessionHandle`` (whose loop is the app's and which publishes no
-    ``session_loop``, so the ordinary hop would run it INLINE here) and
-    ``ServingSessionHandle`` (which hops to its published loop, or runs inline
-    for a caller already on it). Any other handle — a reduced host — goes
-    through ``hop_fallback``: the runtime's ordinary hop, or
-    :func:`_call_inline` for a boot that is on the session's loop already.
-
-    THE ANSWER IS THE JOURNAL'S, not the paint's: the journal is the copy the
-    MODEL reads, and the caller's "already announced" memo may only be written
-    for a notice that exists (agent review round 1, MAJOR-1). Landed means the
-    session had the method, the call did not raise, and it did not answer
-    ``False`` — ``Session.journal_incident`` answers ``False`` for a disposed
-    session or a failed transcript write; a host whose journal returns nothing
-    is taken at its word. Never raises.
-    """
+    """Paint ``text`` and journal it on ``handle``'s session; say if the journal LANDED."""
+    # Paint ``text`` and journal it on ``handle``'s session; say if the journal LANDED.
+    # THE SAME PAIR ``note_update_failed`` uses, for the same reason: a hold
+    # nobody hears about is the silent failure the hold exists to prevent.
+    # ``queue_notice`` paints on every attached viewer (after the running
+    # turn's answer when one is running), and ``journal_incident`` lands in the
+    # live context — parked to the next boundary mid-turn — and the transcript,
+    # so the next open replays it when nobody was watching.
+    # BOTH RUN ON THE LOOP THAT OWNS THE SESSION, never on a runtime's own
+    # thread: ``journal_incident`` takes the transcript's lock, which is bound
+    # to the session's loop, and taking it from the registrant thread failed
+    # the session's OWN turn persistence ("bound to a different event loop",
+    # QA round 3, Q5 — intermittent, 1/5 runs on an embedded ``OperatorApp``).
+    # A handle that offers ``call_on_session`` is asked to run the call there:
+    # ``TuiSessionHandle`` (whose loop is the app's and which publishes no
+    # ``session_loop``, so the ordinary hop would run it INLINE here) and
+    # ``ServingSessionHandle`` (which hops to its published loop, or runs inline
+    # for a caller already on it). Any other handle — a reduced host — goes
+    # through ``hop_fallback``: the runtime's ordinary hop, or
+    # :func:`_call_inline` for a boot that is on the session's loop already.
+    # THE ANSWER IS THE JOURNAL'S, not the paint's: the journal is the copy the
+    # MODEL reads, and the caller's "already announced" memo may only be written
+    # for a notice that exists (agent review round 1, MAJOR-1). Landed means the
+    # session had the method, the call did not raise, and it did not answer
+    # ``False`` — ``Session.journal_incident`` answers ``False`` for a disposed
+    # session or a failed transcript write; a host whose journal returns nothing
+    # is taken at its word. Never raises.
     hop = getattr(handle, "call_on_session", None)
 
     async def on_session(name: str, *args: Any, **kwargs: Any) -> bool:
@@ -2066,21 +2033,19 @@ async def _record_cwd_move_hold(
     *,
     hop_fallback: Callable[..., Awaitable[Any]],
 ) -> bool:
-    """Announce one hold, then record it on the marker — in that order.
-
-    JOURNAL FIRST, MARKER SECOND, and the order is the fix rather than a
-    preference: the marker's ``blocked_reason`` is the "already announced" memo
-    every later tick and every later boot trusts. Written first (as it was), a
-    journal that then failed left a marker claiming a notice nobody ever
-    received, and that memo silenced the hold for good (agent review round 1,
-    MAJOR-1). The cost of this order is the opposite failure — a notice whose
-    marker write then fails is repeated by the next process — and a repeated
-    true sentence is the cheaper of the two.
-
-    The marker write names ``intent``'s request, so a request that replaced it
-    while the journal was awaited is not marked with a reason it was never
-    announced under (``cwd_move.mark_blocked``).
-    """
+    """Announce one hold, then record it on the marker — in that order."""
+    # Announce one hold, then record it on the marker — in that order.
+    # JOURNAL FIRST, MARKER SECOND, and the order is the fix rather than a
+    # preference: the marker's ``blocked_reason`` is the "already announced" memo
+    # every later tick and every later boot trusts. Written first (as it was), a
+    # journal that then failed left a marker claiming a notice nobody ever
+    # received, and that memo silenced the hold for good (agent review round 1,
+    # MAJOR-1). The cost of this order is the opposite failure — a notice whose
+    # marker write then fails is repeated by the next process — and a repeated
+    # true sentence is the cheaper of the two.
+    # The marker write names ``intent``'s request, so a request that replaced it
+    # while the journal was awaited is not marked with a reason it was never
+    # announced under (``cwd_move.mark_blocked``).
     from local_operator.session import cwd_move
     from local_operator.tools.builtin import sessions_move_hold_sentence
 
@@ -2172,16 +2137,15 @@ async def hold_unreachable_cwd_move_at_boot(handle: Any, session_id: str) -> boo
 
 
 def _running_loop() -> asyncio.AbstractEventLoop | None:
-    """The loop this thread is running, or ``None`` on a plain thread.
-
-    The single spelling of "which loop am I on" for the two places on
-    ``RuntimeServer`` that must answer it — ``_on_runtime_loop`` (is the caller
-    THIS runtime's owner?) and ``_handle_call_on_session_loop`` (is the caller
-    already on the SESSION's?). A bare ``get_running_loop()`` in either would
-    raise on a plain thread, and both have legitimate plain-thread callers:
-    ``announce_stop`` documents one, and any synchronous wrapper around a
-    handle call is another.
-    """
+    """The loop this thread is running, or ``None`` on a plain thread."""
+    # The loop this thread is running, or ``None`` on a plain thread.
+    # The single spelling of "which loop am I on" for the two places on
+    # ``RuntimeServer`` that must answer it — ``_on_runtime_loop`` (is the caller
+    # THIS runtime's owner?) and ``_handle_call_on_session_loop`` (is the caller
+    # already on the SESSION's?). A bare ``get_running_loop()`` in either would
+    # raise on a plain thread, and both have legitimate plain-thread callers:
+    # ``announce_stop`` documents one, and any synchronous wrapper around a
+    # handle call is another.
     try:
         return asyncio.get_running_loop()
     except RuntimeError:
@@ -2189,16 +2153,15 @@ def _running_loop() -> asyncio.AbstractEventLoop | None:
 
 
 async def _maybe_await(result: Any) -> Any:
-    """``result``, awaited first if it is awaitable.
-
-    A handle method may be a plain ``def`` returning a value (``subscribe``
-    hands back an unsubscribe closure) or an ``async def`` (``subscribe_frontend``
-    hands back a subscription). The code that HOPS a call has to preserve
-    whichever shape it was given, and it must not impose one on the other: a
-    hop that returned a coroutine object to be awaited by the caller would run
-    the body on the wrong loop, and a hop that insisted on an awaitable would
-    break the synchronous half of the same protocol.
-    """
+    """``result``, awaited first if it is awaitable."""
+    # ``result``, awaited first if it is awaitable.
+    # A handle method may be a plain ``def`` returning a value (``subscribe``
+    # hands back an unsubscribe closure) or an ``async def`` (``subscribe_frontend``
+    # hands back a subscription). The code that HOPS a call has to preserve
+    # whichever shape it was given, and it must not impose one on the other: a
+    # hop that returned a coroutine object to be awaited by the caller would run
+    # the body on the wrong loop, and a hop that insisted on an awaitable would
+    # break the synchronous half of the same protocol.
     if inspect.isawaitable(result):
         return await result
     return result
@@ -2305,31 +2268,28 @@ def _settings_request_kw(fn: Any, frame: dict[str, Any]) -> dict[str, Any]:
 
 
 def _switch_reports_outcome(handle: Any, frame: dict[str, Any]) -> bool:
-    """Whether the handle method this switch frame reaches publishes its outcome.
-
-    WHY (PR #3697 review R1-M2, TUI-hosted owners). A ``defer_ok`` switch is
-    acked ``queued`` BEFORE its body runs, so the only place its refusal can
-    reach the requester is the ``settings_result(s)`` the body publishes for its
-    ``request_id``. A handle whose switch methods do not take ``request_id``
-    (the TUI host, ``mobile.tui_handle.TuiSessionHandle``, which applies a
-    switch through the app's slash commands and so cannot tell a refusal from
-    a landing; an older owner; a test double) would publish nothing, and the
-    early ack would read as a silent success. Such a switch keeps the historic
-    synchronous reply instead — slower while the owner is busy, never false.
-
-    Mirrors the method choice in ``_on_request``'s ``set_model``/``set_effort``/
-    ``slash_result`` arms; probed with the same ``_accepts_kw`` that decides
-    whether ``request_id`` is passed, so "acked queued" and "will publish" can
-    never disagree.
-
-    Independent ``if`` arms, NOT an ``elif`` chain: an ``elif`` is nested in the
-    previous arm's ``orelse``, so the authority-seam pin
-    (``test_the_authority_op_set_matches_the_dispatch_source``), which walks
-    each ``if op == ...`` body, would credit ``set_model``/``set_effort`` with
-    the ``slash_result`` arm's ``run_slash_authoritative`` probe. Kept flat so
-    each op is attributed only what its own arm touches: a switch never reaches
-    the slash sink, and this function only probes, never calls.
-    """
+    """Whether the handle method this switch frame reaches publishes its outcome."""
+    # Whether the handle method this switch frame reaches publishes its outcome.
+    # WHY (PR #3697 review R1-M2, TUI-hosted owners). A ``defer_ok`` switch is
+    # acked ``queued`` BEFORE its body runs, so the only place its refusal can
+    # reach the requester is the ``settings_result(s)`` the body publishes for its
+    # ``request_id``. A handle whose switch methods do not take ``request_id``
+    # (the TUI host, ``mobile.tui_handle.TuiSessionHandle``, which applies a
+    # switch through the app's slash commands and so cannot tell a refusal from
+    # a landing; an older owner; a test double) would publish nothing, and the
+    # early ack would read as a silent success. Such a switch keeps the historic
+    # synchronous reply instead — slower while the owner is busy, never false.
+    # Mirrors the method choice in ``_on_request``'s ``set_model``/``set_effort``/
+    # ``slash_result`` arms; probed with the same ``_accepts_kw`` that decides
+    # whether ``request_id`` is passed, so "acked queued" and "will publish" can
+    # never disagree.
+    # Independent ``if`` arms, NOT an ``elif`` chain: an ``elif`` is nested in the
+    # previous arm's ``orelse``, so the authority-seam pin
+    # (``test_the_authority_op_set_matches_the_dispatch_source``), which walks
+    # each ``if op == ...`` body, would credit ``set_model``/``set_effort`` with
+    # the ``slash_result`` arm's ``run_slash_authoritative`` probe. Kept flat so
+    # each op is attributed only what its own arm touches: a switch never reaches
+    # the slash sink, and this function only probes, never calls.
     op = frame.get("op")
     target: Any = None
     if op == "set_model":
@@ -2345,23 +2305,21 @@ def _switch_reports_outcome(handle: Any, frame: dict[str, Any]) -> bool:
 
 
 def _accepts_kw(fn: Any, name: str) -> bool:
-    """Whether ``fn`` takes the keyword ``name``.
-
-    Cached because it is asked on every routed slash command and
-    ``inspect.signature`` is not cheap. Keyed by the underlying function so
-    bound methods of the same class share one answer. A handle whose signature
-    cannot be read (a C callable, an exotic mock) is treated as not accepting
-    it: the caller then uses the narrow call, which every implementation has
-    always supported.
-
-    Generalised from a ``locality``-only probe when ``slash_consumers`` became
-    the second optional keyword on the same call. A handle is an INJECTED
-    collaborator — the TUI's, the runtime's, and several test doubles all
-    implement ``run_slash_authoritative`` — so each new keyword must stay
-    optional in the protocol rather than force a lockstep change across every
-    implementation. Two independent probes rather than one combined answer:
-    a handle may well accept one keyword and not the other.
-    """
+    """Whether ``fn`` takes the keyword ``name``."""
+    # Whether ``fn`` takes the keyword ``name``.
+    # Cached because it is asked on every routed slash command and
+    # ``inspect.signature`` is not cheap. Keyed by the underlying function so
+    # bound methods of the same class share one answer. A handle whose signature
+    # cannot be read (a C callable, an exotic mock) is treated as not accepting
+    # it: the caller then uses the narrow call, which every implementation has
+    # always supported.
+    # Generalised from a ``locality``-only probe when ``slash_consumers`` became
+    # the second optional keyword on the same call. A handle is an INJECTED
+    # collaborator — the TUI's, the runtime's, and several test doubles all
+    # implement ``run_slash_authoritative`` — so each new keyword must stay
+    # optional in the protocol rather than force a lockstep change across every
+    # implementation. Two independent probes rather than one combined answer:
+    # a handle may well accept one keyword and not the other.
     target = getattr(fn, "__func__", fn)
     by_name = _KEYWORD_SUPPORT.get(target)
     if by_name is not None:
@@ -2395,23 +2353,21 @@ async def _answer_attachment_kwargs(
     wire_images: Any,
     answers: Mapping[str, Sequence[str]],
 ) -> dict[str, Any]:
-    """Decode an ``ask_respond`` frame's ``images`` into ``{"attachments": ...}``.
-
-    Every refusal here is a ``ValueError`` -- the dispatch turns it into an
-    ``error`` frame and the viewer shows the sentence on the answer card -- and
-    every one leaves the ask OPEN, because it is raised before the handle is
-    called. Refused, never dropped (see the call site for why).
-
-    * only a first answer carries images: a revision is text-only (an answer's
-      images are immutable once sent), so ``ask_revise`` + images is refused
-      even if a sender skipped its own check;
-    * the handle must take the keyword (``_takes_ask_attachments``) -- a handle
-      that predates it would ignore the images, so this is the owner-side twin of
-      the sender's capability gate for a frame that arrived anyway;
-    * a question's images are decoded with ``image_blocks_in_thread`` (sniffed,
-      bounded, off the loop) and ALL of them must survive: ``image_blocks``
-      drops what it cannot decode, so a short result is the signal to refuse.
-    """
+    """Decode an ``ask_respond`` frame's ``images`` into ``{"attachments": ...}``."""
+    # Decode an ``ask_respond`` frame's ``images`` into ``{"attachments": ...}``.
+    # Every refusal here is a ``ValueError`` -- the dispatch turns it into an
+    # ``error`` frame and the viewer shows the sentence on the answer card -- and
+    # every one leaves the ask OPEN, because it is raised before the handle is
+    # called. Refused, never dropped (see the call site for why).
+    # * only a first answer carries images: a revision is text-only (an answer's
+    # images are immutable once sent), so ``ask_revise`` + images is refused
+    # even if a sender skipped its own check;
+    # * the handle must take the keyword (``_takes_ask_attachments``) -- a handle
+    # that predates it would ignore the images, so this is the owner-side twin of
+    # the sender's capability gate for a frame that arrived anyway;
+    # * a question's images are decoded with ``image_blocks_in_thread`` (sniffed,
+    # bounded, off the loop) and ALL of them must survive: ``image_blocks``
+    # drops what it cannot decode, so a short result is the signal to refuse.
     if op != "ask_respond":
         raise ValueError("a revision carries text only; images cannot be changed once sent")
     if not isinstance(wire_images, list):
@@ -2448,15 +2404,14 @@ async def _answer_attachment_kwargs(
 
 
 def _is_phone_relay(conn: _ClientConn) -> bool:
-    """Whether this connection is this machine's phone relay, and nothing else.
-
-    The phone relay is the one non-local hop whose far end can be PROVED per answer
-    (a device signature), so the proof path must not open for any other relayed
-    connection. Auth-time facts only: ``origin`` is in no version of the mesh relay's
-    forwarded allowlist (``network/dial.AUTH_FIELDS``), so a peer cannot present it,
-    and a mesh dial names its ``peer``. This says where a frame came from, never that
-    it is genuine: any local process can dial this way, and none can sign.
-    """
+    """Whether this connection is this machine's phone relay, and nothing else."""
+    # Whether this connection is this machine's phone relay, and nothing else.
+    # The phone relay is the one non-local hop whose far end can be PROVED per answer
+    # (a device signature), so the proof path must not open for any other relayed
+    # connection. Auth-time facts only: ``origin`` is in no version of the mesh relay's
+    # forwarded allowlist (``network/dial.AUTH_FIELDS``), so a peer cannot present it,
+    # and a mesh dial names its ``peer``. This says where a frame came from, never that
+    # it is genuine: any local process can dial this way, and none can sign.
     return (
         conn.kind == "daemon"
         and conn.locality == "remote"
@@ -2499,22 +2454,21 @@ def _takes_document_files(handle: Any) -> bool:
 
 
 def _takes_input_mode(handle: Any) -> bool:
-    """Whether ``handle``'s ``prompt`` AND ``steer`` take BOTH carriage keywords.
-
-    The answer must match what the DISPATCH will DO, because the string it
-    gates makes a claim about the row: the dispatch passes each keyword only
-    when the literal parameter name is present
-    (``inspect.signature(h.prompt).parameters`` in ``_dispatch``), so a
-    ``**kwargs``-only method would silently DROP the metadata and must not be
-    advertised. Deliberately not ``_accepts_kw`` for exactly that reason:
-    VAR_KEYWORD counts as accepting there, which is right for its
-    slash-keyword callers and wrong for this claim. BOTH NAMES ARE PROBED, on
-    both ops, because the token advertises the whole carriage: a handle that
-    took ``input_mode`` but silently dropped ``input_path`` would advertise a
-    capability it cannot honour — the silent loss the token exists to prevent
-    (review round 1, M1). An unreadable or missing method answers no, which is
-    the conservative side.
-    """
+    """Whether ``handle``'s ``prompt`` AND ``steer`` take BOTH carriage keywords."""
+    # Whether ``handle``'s ``prompt`` AND ``steer`` take BOTH carriage keywords.
+    # The answer must match what the DISPATCH will DO, because the string it
+    # gates makes a claim about the row: the dispatch passes each keyword only
+    # when the literal parameter name is present
+    # (``inspect.signature(h.prompt).parameters`` in ``_dispatch``), so a
+    # ``**kwargs``-only method would silently DROP the metadata and must not be
+    # advertised. Deliberately not ``_accepts_kw`` for exactly that reason:
+    # VAR_KEYWORD counts as accepting there, which is right for its
+    # slash-keyword callers and wrong for this claim. BOTH NAMES ARE PROBED, on
+    # both ops, because the token advertises the whole carriage: a handle that
+    # took ``input_mode`` but silently dropped ``input_path`` would advertise a
+    # capability it cannot honour — the silent loss the token exists to prevent
+    # (review round 1, M1). An unreadable or missing method answers no, which is
+    # the conservative side.
     for name in ("prompt", "steer"):
         method = getattr(handle, name, None)
         if method is None:
@@ -2529,17 +2483,16 @@ def _takes_input_mode(handle: Any) -> bool:
 
 
 def _takes_delivery(handle: Any) -> bool:
-    """Whether ``handle``'s ``prompt`` AND ``steer`` take the ``delivery`` keyword.
-
-    Same literal-parameter rule as :func:`_takes_input_mode` and for the same
-    reason: the dispatch passes the keyword only when the literal parameter
-    name is present, so a ``**kwargs``-only method would silently DROP the
-    mode and must not be advertised. BOTH OPS ARE PROBED because the prompt
-    arm is the busy-session fallback that steers under the same command id:
-    a handle that took ``delivery`` on ``steer`` alone would advertise a
-    ``prompt`` that hands the mode to a fallback which ignores it. An
-    unreadable or missing method answers no, the conservative side.
-    """
+    """Whether ``handle``'s ``prompt`` AND ``steer`` take the ``delivery`` keyword."""
+    # Whether ``handle``'s ``prompt`` AND ``steer`` take the ``delivery`` keyword.
+    # Same literal-parameter rule as :func:`_takes_input_mode` and for the same
+    # reason: the dispatch passes the keyword only when the literal parameter
+    # name is present, so a ``**kwargs``-only method would silently DROP the
+    # mode and must not be advertised. BOTH OPS ARE PROBED because the prompt
+    # arm is the busy-session fallback that steers under the same command id:
+    # a handle that took ``delivery`` on ``steer`` alone would advertise a
+    # ``prompt`` that hands the mode to a fallback which ignores it. An
+    # unreadable or missing method answers no, the conservative side.
     for name in ("prompt", "steer"):
         method = getattr(handle, name, None)
         if method is None:
@@ -2554,17 +2507,16 @@ def _takes_delivery(handle: Any) -> bool:
 
 
 def _takes_ask_attachments(handle: Any) -> bool:
-    """Whether ``handle``'s ``ask_respond`` takes the ``attachments`` keyword.
-
-    Gates the ``ask-attachments-v1`` capability on what the DISPATCH will DO, for
-    ``_takes_input_mode``'s reason: the dispatch passes the keyword only when the
-    literal parameter name is present, so a ``**kwargs``-only method would
-    swallow the images and must not be advertised. Here the stakes are higher
-    than for the carriage metadata -- a handle that advertised the string and
-    dropped the pictures would record the text of a TERMINAL answer and lose the
-    attachments with nothing to say so. An unreadable or missing method answers
-    no, the conservative side.
-    """
+    """Whether ``handle``'s ``ask_respond`` takes the ``attachments`` keyword."""
+    # Whether ``handle``'s ``ask_respond`` takes the ``attachments`` keyword.
+    # Gates the ``ask-attachments-v1`` capability on what the DISPATCH will DO, for
+    # ``_takes_input_mode``'s reason: the dispatch passes the keyword only when the
+    # literal parameter name is present, so a ``**kwargs``-only method would
+    # swallow the images and must not be advertised. Here the stakes are higher
+    # than for the carriage metadata -- a handle that advertised the string and
+    # dropped the pictures would record the text of a TERMINAL answer and lose the
+    # attachments with nothing to say so. An unreadable or missing method answers
+    # no, the conservative side.
     method = getattr(handle, "ask_respond", None)
     if method is None:
         return False
@@ -2685,18 +2637,17 @@ def _operator_actor_for_surface(surface: str) -> str:
 
 
 def _ack_frame_parts(outcome: Any) -> tuple[str, dict[str, Any]]:
-    """The ``(detail, extra)`` an op's answer contributes to its ack frame.
-
-    ``AckDetail`` is the wrapper for state the caller must verify; a bare
-    ``str`` means "no extra state". The third shape is the one worth naming: the
-    session's own ``PeerReceiveDetail`` is ALREADY a ``str`` subclass carrying
-    ``.delivery``, so a handle that returns it instead of wrapping it in
-    ``AckDetail`` looks correct at every call site and used to lose the carriage
-    SILENTLY -- the frame went out without ``delivery`` and the sender then
-    classified a duplicate as an ordinary delivery (measured in QA round 1,
-    observation 2). The wrong thing was one keystroke from the right one, so the
-    frame reads the ATTRIBUTE rather than the type.
-    """
+    """The ``(detail, extra)`` an op's answer contributes to its ack frame."""
+    # The ``(detail, extra)`` an op's answer contributes to its ack frame.
+    # ``AckDetail`` is the wrapper for state the caller must verify; a bare
+    # ``str`` means "no extra state". The third shape is the one worth naming: the
+    # session's own ``PeerReceiveDetail`` is ALREADY a ``str`` subclass carrying
+    # ``.delivery``, so a handle that returns it instead of wrapping it in
+    # ``AckDetail`` looks correct at every call site and used to lose the carriage
+    # SILENTLY -- the frame went out without ``delivery`` and the sender then
+    # classified a duplicate as an ordinary delivery (measured in QA round 1,
+    # observation 2). The wrong thing was one keystroke from the right one, so the
+    # frame reads the ATTRIBUTE rather than the type.
     if isinstance(outcome, AckDetail):
         return outcome.detail, {"attention": outcome.attention, **outcome.fields}
     if isinstance(outcome, StampedReceipt):
@@ -2840,19 +2791,17 @@ def _input_surface_for(*, declared_origin: str, kind: str, locality: str, surfac
 def _note_answer_surface(
     handle: Any, ask_id: str | None, authority: _ConnectionAuthority
 ) -> Callable[[], None]:
-    """Tell the session which surface answered (ADR 0009 R10), when it can hear it.
-
-    Probed like every optional handle capability: a test double or an older
-    owner without ``note_answer_surface`` is left exactly as it was. A direct
-    ``_dispatch`` with no connection (``input_surface == ""``) notes nothing.
-
-    Returns the note's UNDO, which :func:`_answer_noting_surface` runs when the
-    answer is refused (review round 1, m2). The note has to land BEFORE the
-    answer: the answer op itself starts delivery (``reconcile_asks``) on the
-    session's loop, so a note made after it returns can arrive after the
-    ``ask_response`` row was drained. Undo-on-refusal keeps that ordering while
-    a refused answer no longer relabels the run.
-    """
+    """Tell the session which surface answered (ADR 0009 R10), when it can hear it."""
+    # Tell the session which surface answered (ADR 0009 R10), when it can hear it.
+    # Probed like every optional handle capability: a test double or an older
+    # owner without ``note_answer_surface`` is left exactly as it was. A direct
+    # ``_dispatch`` with no connection (``input_surface == ""``) notes nothing.
+    # Returns the note's UNDO, which :func:`_answer_noting_surface` runs when the
+    # answer is refused (review round 1, m2). The note has to land BEFORE the
+    # answer: the answer op itself starts delivery (``reconcile_asks``) on the
+    # session's loop, so a note made after it returns can arrive after the
+    # ``ask_response`` row was drained. Undo-on-refusal keeps that ordering while
+    # a refused answer no longer relabels the run.
     note = getattr(handle, "note_answer_surface", None)
     if not authority.input_surface or not callable(note):
         return _no_answer_surface_undo
@@ -2944,18 +2893,17 @@ def _ask_answer_stamp(
 
 
 def _stamp_peer_sender(raw: Any, authority: "_ConnectionAuthority") -> dict[str, Any]:
-    """The sender dict a ``peer_message`` card carries, device stamped by the OWNER.
-
-    The frame's sender is ADVISORY (a session id and name the sending side read
-    off its own registry): it is display only. The device is a different kind of
-    fact — it decides where a reply goes — so it comes from the connection, never
-    the frame. Any frame-supplied device key is dropped first, for a local dial
-    too (a local caller must not be able to dress a note up as a mesh peer's),
-    and a remote connection then gets the link's identity plus the
-    ``remote_origin`` stamp a relayed ``prompt`` already carries. ``pid`` and
-    ``cwd`` of a remote sender name things on ANOTHER machine, which nothing
-    here can act on, so they are dropped rather than shown as if local.
-    """
+    """The sender dict a ``peer_message`` card carries, device stamped by the OWNER."""
+    # The sender dict a ``peer_message`` card carries, device stamped by the OWNER.
+    # The frame's sender is ADVISORY (a session id and name the sending side read
+    # off its own registry): it is display only. The device is a different kind of
+    # fact — it decides where a reply goes — so it comes from the connection, never
+    # the frame. Any frame-supplied device key is dropped first, for a local dial
+    # too (a local caller must not be able to dress a note up as a mesh peer's),
+    # and a remote connection then gets the link's identity plus the
+    # ``remote_origin`` stamp a relayed ``prompt`` already carries. ``pid`` and
+    # ``cwd`` of a remote sender name things on ANOTHER machine, which nothing
+    # here can act on, so they are dropped rather than shown as if local.
     sender = dict(raw) if isinstance(raw, Mapping) else {}
     sender.pop(MESH_SENDER_DEVICE_ID_KEY, None)
     sender.pop(MESH_SENDER_DEVICE_NAME_KEY, None)
@@ -2986,22 +2934,20 @@ _LOCAL_AUTHORITY = _ConnectionAuthority()
 
 
 def _authority_kwargs(method: Any, authority: _ConnectionAuthority) -> dict[str, Any]:
-    """``locality``/``capabilities`` for a handle method that can accept them.
-
-    ONE helper rather than a probe at each call site, because the two views of a
-    connection's authority have to travel TOGETHER: a dispatch that forwarded
-    ``locality`` and dropped ``capabilities`` leaves the owner's own dispatch
-    unable to weigh a verb it is about to RUN. That is the exact shape of round
-    1's V2 — the resolved set never reached the verb — and it recurred one
-    carrier over, at the un-imaged half of the ``slash`` op, where a
-    ``drive`` member's ``/archive`` was executed by the owner's own dispatcher
-    under a default ``locality="local"``.
-
-    Both keywords stay OPTIONAL in the protocol for the reason ``_accepts_kw``
-    documents: a handle is an injected collaborator, so a double that has not
-    been updated is called the narrow way it always was rather than forced into
-    a lockstep change.
-    """
+    """``locality``/``capabilities`` for a handle method that can accept them."""
+    # ``locality``/``capabilities`` for a handle method that can accept them.
+    # ONE helper rather than a probe at each call site, because the two views of a
+    # connection's authority have to travel TOGETHER: a dispatch that forwarded
+    # ``locality`` and dropped ``capabilities`` leaves the owner's own dispatch
+    # unable to weigh a verb it is about to RUN. That is the exact shape of round
+    # 1's V2 — the resolved set never reached the verb — and it recurred one
+    # carrier over, at the un-imaged half of the ``slash`` op, where a
+    # ``drive`` member's ``/archive`` was executed by the owner's own dispatcher
+    # under a default ``locality="local"``.
+    # Both keywords stay OPTIONAL in the protocol for the reason ``_accepts_kw``
+    # documents: a handle is an injected collaborator, so a double that has not
+    # been updated is called the narrow way it always was rather than forced into
+    # a lockstep change.
     kwargs: dict[str, Any] = {}
     if _accepts_kw(method, "locality"):
         kwargs["locality"] = authority.locality
@@ -3604,17 +3550,16 @@ def _accepts_keyword(fn: Any, name: str) -> bool:
 
 
 def _serve_peer_bounded_history(payload: dict[str, Any], sync: Any, locality: str) -> Any:
-    """Swap in the bounded page for a NON-LOCAL viewer whose exact page escalated.
-
-    ``full_required`` means "replay the transcript locally": exact for a viewer
-    on this machine, impossible for one on another device, whose facade then
-    refused the bind — and with it every mesh ``send``/``peek`` riding that
-    viewer — because ONE newest row was larger than a page. The session captured
-    the same cut's bounded page beside the exact one
-    (``FrontendSync._peer_display_history``); a local connection never sees it,
-    so a local viewer's frame is byte-for-byte what it was. The caller's strip
-    helpers run after this, so capability gating applies to the swapped page too.
-    """
+    """Swap in the bounded page for a NON-LOCAL viewer whose exact page escalated."""
+    # Swap in the bounded page for a NON-LOCAL viewer whose exact page escalated.
+    # ``full_required`` means "replay the transcript locally": exact for a viewer
+    # on this machine, impossible for one on another device, whose facade then
+    # refused the bind — and with it every mesh ``send``/``peek`` riding that
+    # viewer — because ONE newest row was larger than a page. The session captured
+    # the same cut's bounded page beside the exact one
+    # (``FrontendSync._peer_display_history``); a local connection never sees it,
+    # so a local viewer's frame is byte-for-byte what it was. The caller's strip
+    # helpers run after this, so capability gating applies to the swapped page too.
     bounded = getattr(sync, "_peer_display_history", None)
     if locality != "local" and bounded is not None:
         payload["display_history"] = bounded.model_dump(mode="json")
@@ -4583,20 +4528,18 @@ class RuntimeServer:
         return self._publisher is not None
 
     def _settle_publication(self) -> None:
-        """Open the publication latch, from the runtime's own loop.
-
-        Called on EVERY way out of ``_serve``'s boot prologue, a failed bind
-        included: a caller waiting here must be released by a runtime that will
-        never serve as well as by one that is about to, or it waits out its
-        whole bound for an answer ``_serve`` already has. Which of the two it
-        was is ``_publisher``'s business, not this latch's.
-
-        The gates are taken OUT of the list under the lock before they are
-        opened, so a second settle (a re-entered prologue cannot happen today,
-        but a latch that only works once is a latch nobody can reuse) cannot
-        open them twice, and a late waiter cannot be added to a list no one will
-        walk again.
-        """
+        """Open the publication latch, from the runtime's own loop."""
+        # Open the publication latch, from the runtime's own loop.
+        # Called on EVERY way out of ``_serve``'s boot prologue, a failed bind
+        # included: a caller waiting here must be released by a runtime that will
+        # never serve as well as by one that is about to, or it waits out its
+        # whole bound for an answer ``_serve`` already has. Which of the two it
+        # was is ``_publisher``'s business, not this latch's.
+        # The gates are taken OUT of the list under the lock before they are
+        # opened, so a second settle (a re-entered prologue cannot happen today,
+        # but a latch that only works once is a latch nobody can reuse) cannot
+        # open them twice, and a late waiter cannot be added to a list no one will
+        # walk again.
         with self._publication_lock:
             self._publication_settled = True
             gates, self._publication_gates = self._publication_gates, []
@@ -4886,27 +4829,25 @@ class RuntimeServer:
         await asyncio.gather(*(self._send_to(conn, frame) for conn in viewers))
 
     def _write_now(self, frame: dict[str, Any]) -> None:
-        """Buffer one frame to every viewer without awaiting a drain.
-
-        PRECONDITION: must run ON the runtime's event loop. Both callers
-        satisfy it — the in-process branch is already there, and the
-        thread-hosted branch hands this to the loop with
-        ``call_soon_threadsafe`` — and it is what makes skipping
-        ``conn.send_lock`` sound: no other coroutine can be mid-write at that
-        instant, so a partially-written frame is impossible, and taking the
-        lock would require awaiting, which the synchronous caller cannot do.
-        Called from any other thread the lock-free write would be unsafe
-        (round-4 NIT-2: the guarantee belongs to the call site, not the
-        method, and saying so is what stops the next reuse from breaking it).
-
-        This is the ONE write that does not go through :meth:`_send_to`, and it
-        may only stay that way because ``stopping`` is constant-size by
-        construction — a few hundred bytes regardless of session state.
-        ``retiring`` does NOT come through here: it carries free-text fields and
-        is sent via :meth:`_send_to`, under the ceiling, like everything else.
-        Reusing this for anything that can grow would put an unreadable line on
-        the wire with no ceiling in front of it.
-        """
+        """Buffer one frame to every viewer without awaiting a drain."""
+        # Buffer one frame to every viewer without awaiting a drain.
+        # PRECONDITION: must run ON the runtime's event loop. Both callers
+        # satisfy it — the in-process branch is already there, and the
+        # thread-hosted branch hands this to the loop with
+        # ``call_soon_threadsafe`` — and it is what makes skipping
+        # ``conn.send_lock`` sound: no other coroutine can be mid-write at that
+        # instant, so a partially-written frame is impossible, and taking the
+        # lock would require awaiting, which the synchronous caller cannot do.
+        # Called from any other thread the lock-free write would be unsafe
+        # (round-4 NIT-2: the guarantee belongs to the call site, not the
+        # method, and saying so is what stops the next reuse from breaking it).
+        # This is the ONE write that does not go through :meth:`_send_to`, and it
+        # may only stay that way because ``stopping`` is constant-size by
+        # construction — a few hundred bytes regardless of session state.
+        # ``retiring`` does NOT come through here: it carries free-text fields and
+        # is sent via :meth:`_send_to`, under the ceiling, like everything else.
+        # Reusing this for anything that can grow would put an unreadable line on
+        # the wire with no ceiling in front of it.
         for conn in list(self._clients.values()):
             try:
                 conn.writer.write(json.dumps(frame).encode() + b"\n")
@@ -5002,17 +4943,16 @@ class RuntimeServer:
             self._unsubscribe_events = None
 
     def _wake_close_wait(self) -> None:
-        """Wake the thread-mode serve loop parked on its close event.
-
-        Safe from any thread, like every other caller of ``_request_close``:
-        ``call_soon_threadsafe`` is the only thread-safe way to touch another
-        loop's objects, and on the loop's own thread it merely schedules for the
-        next iteration. Both guards are load-bearing rather than defensive —
-        ``_close_event`` is None outside thread mode and until ``_closed_wait``
-        publishes it, and a loop that has already stopped raises ``RuntimeError``
-        from ``call_soon_threadsafe``. The 2.0 s join in ``close()`` covers both,
-        so this must never raise into a close.
-        """
+        """Wake the thread-mode serve loop parked on its close event."""
+        # Wake the thread-mode serve loop parked on its close event.
+        # Safe from any thread, like every other caller of ``_request_close``:
+        # ``call_soon_threadsafe`` is the only thread-safe way to touch another
+        # loop's objects, and on the loop's own thread it merely schedules for the
+        # next iteration. Both guards are load-bearing rather than defensive —
+        # ``_close_event`` is None outside thread mode and until ``_closed_wait``
+        # publishes it, and a loop that has already stopped raises ``RuntimeError``
+        # from ``call_soon_threadsafe``. The 2.0 s join in ``close()`` covers both,
+        # so this must never raise into a close.
         event = self._close_event
         loop = self._loop
         if event is None or loop is None or loop.is_closed():
@@ -5026,60 +4966,55 @@ class RuntimeServer:
     async def _handle_call_on_session_loop(
         self, call: Callable[..., Any], /, *args: Any, **kwargs: Any
     ) -> Any:
-        """Run one SYNCHRONOUS handle call on the loop that owns the session.
-
-        The ``SessionHandle`` protocol has always specified this shape — *"every
-        method is awaited on the RUNTIME'S loop … the implementor guarantees any
-        hop the session needs"* — and ``ServingSessionHandle`` now keeps that
-        promise for its own asynchronous surface with ``@_on_session_loop``. A
-        ``def`` cannot: there is nowhere in a synchronous method to await, and
-        blocking on the other loop is exactly what this change forbids. So the
-        few ``def``s whose work belongs to the session's loop are hopped HERE,
-        by their caller, and this helper is the whole of that path:
-
-        * ``subscribe`` / ``subscribe_events`` — the two boot registrations,
-          whose bodies fold history and seed the projection's clocks and state;
-        * ``is_pristine`` / ``may_refresh`` / ``begin_retire`` / ``request_stop``
-          — the retire and kill-switch probes, where ``begin_retire`` in
-          particular is a latch whose value is that it commits in the same
-          synchronous step that checks, so it is hopped as ONE call rather than
-          sampled and then committed;
-        * ``has_admitted_command`` — the dedupe probe, which reads the
-          transcript;
-        * ``register_secret_redaction`` / ``cancel_subagents_count`` — the two
-          ``_dispatch`` arms that write session state. Added in review: the
-          first writes the redaction set the bash and eval redactors read, and
-          the second runs ``Session.cancel_subagents``, whose task creation and
-          loop-bound ``AsyncJobManager`` abort belong to the session's loop — on
-          the runtime's thread the cancel's execution ran on the wrong loop and
-          the manager swallowed its own cross-loop ``RuntimeError`` at WARNING
-          while the op still acked success. The completion the ``await task``
-          tracks is the manager's own, so what is lost is the caller's — the
-          count the user reads is not evidence the cancel ran where the job
-          lives.
-
-        ``reannounce_pending`` is the one named method that does NOT come
-        through here, deliberately: one of its four in-tree callers
-        (``_drop_client``) is synchronous, so it cannot await a hop, and it is a
-        read-then-NOTIFY whose notify path is the registrant's own
-        thread-safe-by-design callback surface (the same shape the TUI kind has
-        always used). See ``ServingSessionHandle.reannounce_pending``.
-
-        Hop, never block: ``run_coroutine_threadsafe`` plus ``await
-        asyncio.wrap_future`` — never ``.result()``, which would freeze the
-        runtime's loop for as long as the session's is busy and re-create the
-        coupling this whole change removes. An awaitable RESULT is awaited on
-        the session's loop too, so a caller may pass an ``async def`` handle
-        method (the TUI's ``request_stop`` is one) and receive its value.
-
-        A no-op in the two cases where there is nothing to hop: the caller is
-        already on the session's loop (an in-process host, where the note above
-        stays true), or the handle publishes no loop at all. That second case is
-        what keeps this additive — a handle that owns its own hopping (the TUI's,
-        which uses Textual's ``call_from_thread``) declares no ``session_loop``
-        and keeps the behaviour it shipped with, and a reduced test host is
-        driven inline exactly as before.
-        """
+        """Run one SYNCHRONOUS handle call on the loop that owns the session."""
+        # Run one SYNCHRONOUS handle call on the loop that owns the session.
+        # The ``SessionHandle`` protocol has always specified this shape — *"every
+        # method is awaited on the RUNTIME'S loop … the implementor guarantees any
+        # hop the session needs"* — and ``ServingSessionHandle`` now keeps that
+        # promise for its own asynchronous surface with ``@_on_session_loop``. A
+        # ``def`` cannot: there is nowhere in a synchronous method to await, and
+        # blocking on the other loop is exactly what this change forbids. So the
+        # few ``def``s whose work belongs to the session's loop are hopped HERE,
+        # by their caller, and this helper is the whole of that path:
+        # * ``subscribe`` / ``subscribe_events`` — the two boot registrations,
+        # whose bodies fold history and seed the projection's clocks and state;
+        # * ``is_pristine`` / ``may_refresh`` / ``begin_retire`` / ``request_stop``
+        # — the retire and kill-switch probes, where ``begin_retire`` in
+        # particular is a latch whose value is that it commits in the same
+        # synchronous step that checks, so it is hopped as ONE call rather than
+        # sampled and then committed;
+        # * ``has_admitted_command`` — the dedupe probe, which reads the
+        # transcript;
+        # * ``register_secret_redaction`` / ``cancel_subagents_count`` — the two
+        # ``_dispatch`` arms that write session state. Added in review: the
+        # first writes the redaction set the bash and eval redactors read, and
+        # the second runs ``Session.cancel_subagents``, whose task creation and
+        # loop-bound ``AsyncJobManager`` abort belong to the session's loop — on
+        # the runtime's thread the cancel's execution ran on the wrong loop and
+        # the manager swallowed its own cross-loop ``RuntimeError`` at WARNING
+        # while the op still acked success. The completion the ``await task``
+        # tracks is the manager's own, so what is lost is the caller's — the
+        # count the user reads is not evidence the cancel ran where the job
+        # lives.
+        # ``reannounce_pending`` is the one named method that does NOT come
+        # through here, deliberately: one of its four in-tree callers
+        # (``_drop_client``) is synchronous, so it cannot await a hop, and it is a
+        # read-then-NOTIFY whose notify path is the registrant's own
+        # thread-safe-by-design callback surface (the same shape the TUI kind has
+        # always used). See ``ServingSessionHandle.reannounce_pending``.
+        # Hop, never block: ``run_coroutine_threadsafe`` plus ``await
+        # asyncio.wrap_future`` — never ``.result()``, which would freeze the
+        # runtime's loop for as long as the session's is busy and re-create the
+        # coupling this whole change removes. An awaitable RESULT is awaited on
+        # the session's loop too, so a caller may pass an ``async def`` handle
+        # method (the TUI's ``request_stop`` is one) and receive its value.
+        # A no-op in the two cases where there is nothing to hop: the caller is
+        # already on the session's loop (an in-process host, where the note above
+        # stays true), or the handle publishes no loop at all. That second case is
+        # what keeps this additive — a handle that owns its own hopping (the TUI's,
+        # which uses Textual's ``call_from_thread``) declares no ``session_loop``
+        # and keeps the behaviour it shipped with, and a reduced test host is
+        # driven inline exactly as before.
         loop = getattr(self._handle, "session_loop", None)
         if loop is None or loop.is_closed() or loop is _running_loop():
             # THE CLOSED-LOOP CASE RUNS INLINE, deliberately, and it is what
@@ -5108,35 +5043,32 @@ class RuntimeServer:
         return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(_invoke(), loop))
 
     def _open_mcp_wiring_gate(self) -> None:
-        """Tell the session's deferred MCP wiring that the record is published.
-
-        The latch lives on the HANDLE (``ServingSessionHandle.
-        mcp_publication_gate``), read the same way this class reads every other
-        optional handle capability — ``subscribe_events``, ``refresh_attention``,
-        ``is_busy`` — so a handle that has none is inert rather than an error.
-        That covers every registrant constructed for a viewer or a test, and it
-        is why the gate is a handle attribute rather than a RuntimeServer
-        parameter: the runtime did not create the session and has no other
-        business naming its wiring.
-
-        WHAT THE LATCH IS, AND WHAT IT GUARANTEES: it is a
-        :class:`~local_operator.session.runtime.publication.PublicationGate`,
-        which binds the loop its waiting task runs on and hops with
-        ``call_soon_threadsafe`` when it is opened from anywhere else. So this
-        method is correct from the runtime's own thread (thread mode, via
-        ``start()``) as well as from the session's — the cross-thread case is
-        the latch's business rather than a caller's, which is the point of
-        using that class instead of a bare ``asyncio.Event``.
-
-        WHY IT EXISTS: the deferred wiring task's first instruction is a
-        synchronous import of the MCP SDK. A task starts at the loop's next free
-        instant, which in ``process.amain`` is the inbox drain BEFORE this
-        publisher runs, so on a machine with a server declared the import took
-        the loop for its full duration inside the pre-publication window and the
-        record waited behind it (measured +2.3 s, 14 of 14 runs). Setting the
-        latch here moves the wiring to the far side of publication, which is
-        what ``serving.spawn_owned_session`` states the design already promised.
-        """
+        """Tell the session's deferred MCP wiring that the record is published."""
+        # Tell the session's deferred MCP wiring that the record is published.
+        # The latch lives on the HANDLE (``ServingSessionHandle.
+        # mcp_publication_gate``), read the same way this class reads every other
+        # optional handle capability — ``subscribe_events``, ``refresh_attention``,
+        # ``is_busy`` — so a handle that has none is inert rather than an error.
+        # That covers every registrant constructed for a viewer or a test, and it
+        # is why the gate is a handle attribute rather than a RuntimeServer
+        # parameter: the runtime did not create the session and has no other
+        # business naming its wiring.
+        # WHAT THE LATCH IS, AND WHAT IT GUARANTEES: it is a
+        # :class:`~local_operator.session.runtime.publication.PublicationGate`,
+        # which binds the loop its waiting task runs on and hops with
+        # ``call_soon_threadsafe`` when it is opened from anywhere else. So this
+        # method is correct from the runtime's own thread (thread mode, via
+        # ``start()``) as well as from the session's — the cross-thread case is
+        # the latch's business rather than a caller's, which is the point of
+        # using that class instead of a bare ``asyncio.Event``.
+        # WHY IT EXISTS: the deferred wiring task's first instruction is a
+        # synchronous import of the MCP SDK. A task starts at the loop's next free
+        # instant, which in ``process.amain`` is the inbox drain BEFORE this
+        # publisher runs, so on a machine with a server declared the import took
+        # the loop for its full duration inside the pre-publication window and the
+        # record waited behind it (measured +2.3 s, 14 of 14 runs). Setting the
+        # latch here moves the wiring to the far side of publication, which is
+        # what ``serving.spawn_owned_session`` states the design already promised.
         gate = getattr(self._handle, "mcp_publication_gate", None)
         if gate is not None:
             gate.set()
@@ -5154,16 +5086,14 @@ class RuntimeServer:
             loop.close()
 
     async def _start_attest_listener(self) -> None:
-        """Bind ``<config>/run/attest/<session_id>.sock`` on macOS (F2).
-
-        The path is the app's dial contract (``app_attest.ATTEST_RUN_DIRNAME``),
-        pinned by ``test_the_runtime_binds_the_contract_path``.
-
-        Under this runtime's own config root (the one the record is published
-        in), so an isolated config never shares a listener with the operator's.
-        Any failure is logged and leaves ``_attest`` unset: answers then stamp
-        as they did before this listener existed, which is fail-closed.
-        """
+        """Bind ``<config>/run/attest/<session_id>.sock`` on macOS (F2)."""
+        # Bind ``<config>/run/attest/<session_id>.sock`` on macOS (F2).
+        # The path is the app's dial contract (``app_attest.ATTEST_RUN_DIRNAME``),
+        # pinned by ``test_the_runtime_binds_the_contract_path``.
+        # Under this runtime's own config root (the one the record is published
+        # in), so an isolated config never shares a listener with the operator's.
+        # Any failure is logged and leaves ``_attest`` unset: answers then stamp
+        # as they did before this listener existed, which is fail-closed.
         from local_operator.asks import app_attest
 
         if not app_attest.supported():
@@ -5423,17 +5353,16 @@ class RuntimeServer:
             await self._shutdown_on_loop()
 
     async def _closed_wait(self) -> None:
-        """Park until the close latch flips, woken by :meth:`_request_close`.
-
-        This used to re-check the latch on a 200 ms ``sleep``, so ``close()`` —
-        which joins this thread — inherited the remainder of whatever interval
-        it landed in as pure latency, on every close. The event is created HERE,
-        on the loop that awaits it, and published to the cross-thread writer
-        immediately before parking; a close that beat the publication has
-        already set ``_closed``, so the loop condition below is false and it
-        never parks. The timeout is the backstop, not the read path; see
-        ``_CLOSE_WAIT_BACKSTOP_S``.
-        """
+        """Park until the close latch flips, woken by :meth:`_request_close`."""
+        # Park until the close latch flips, woken by :meth:`_request_close`.
+        # This used to re-check the latch on a 200 ms ``sleep``, so ``close()`` —
+        # which joins this thread — inherited the remainder of whatever interval
+        # it landed in as pure latency, on every close. The event is created HERE,
+        # on the loop that awaits it, and published to the cross-thread writer
+        # immediately before parking; a close that beat the publication has
+        # already set ``_closed``, so the loop condition below is false and it
+        # never parks. The timeout is the backstop, not the read path; see
+        # ``_CLOSE_WAIT_BACKSTOP_S``.
         event = asyncio.Event()
         self._close_event = event
         while not self._closed.is_set():
@@ -5469,59 +5398,55 @@ class RuntimeServer:
             self._in_flight_idle.set()
 
     async def _await_in_flight_requests(self) -> None:
-        """Let admitted requests answer before the sockets they answer on close.
-
-        WHY THIS IS A FENCE AND NOT A COURTESY. The ``stop`` op is answered by a
-        host hook that tears its own runtime down: ``TuiSessionHandle.request_stop``
-        schedules the app's teardown, the teardown closes the registrant, and
-        :meth:`_shutdown_impl` drops every client — including the one waiting
-        for the ack of the op that is doing the stopping. Losing that race turns
-        a successful graceful stop into a client-side ``OwnerAckTimeout``, and
-        the ladder then escalates to the signal rung on a session that had
-        already ended politely. Measured on 2026-09-19 with a trace of
-        ``_send_to``/``_shutdown_impl``/``_drop_client``: the shutdown ran at
-        +1.035 s and dropped the connection with reason ``runtime shutdown``
-        BEFORE the ack was written, and the client read
-        ``ConnectionError('runtime closed the connection')``.
-
-        THE RACE IS NOT NEW — the guarantee was. Until ``mobile/tui_handle``
-        stopped blocking its own loop on the hop into Textual, the serving loop
-        was held by that hop for the whole dispatch, so the teardown (which
-        needs this loop to progress) could not overtake the ack. That was
-        accidental, and removing it was the point of the change; this restores
-        the guarantee deliberately, as the thing the runtime actually owes its
-        client: **a request it has admitted is answered before the socket
-        closes.**
-
-        BOUNDED, because what this waits for may be another thread's event loop
-        (a hop into Textual): a genuinely wedged app must not turn ``close``
-        into a hang. After the grace the shutdown proceeds and drops the
-        connection — the pre-existing behaviour — with a warning naming how many
-        requests were still open.
-
-        THE GRACE IS BOUNDED AGAINST THE CLIENT, NOT AGAINST THE CALLER, and
-        that distinction is the whole reason the two numbers differ. Every
-        client speaking to this socket gives a reply 15 s
-        (``attach_client.ACK_TIMEOUT_S``), so five seconds is what gets an ack
-        out while staying well inside its patience. A thread-hosted runtime's
-        own caller waits less — ``aclose_remote`` awaits ``close``, whose join
-        of the runtime thread is 2 s (``daemon=True``) — so THIS WAIT CAN
-        OUTLIVE THE CALLER THAT ASKED FOR THE SHUTDOWN, and that is safe rather
-        than an oversight: ``close`` already documents returning with the thread
-        still finishing its own teardown, the thread owns this fence, and what
-        the ack needs in order to land is the LOOP still running — not the
-        caller still waiting. Matching the grace to the join instead would trade
-        a live client's reply for the caller's tidiness. Measured in composition
-        (``aclose_remote`` → ``close``, a real thread-hosted runtime with one
-        admitted ``stop`` parked in its hook): a 1.5 s park — inside the grace —
-        has the caller return at 1.51 s with the ack already written and nothing
-        left in flight; a 6.0 s park — beyond both bounds — has the caller return
-        at its 2.00 s join while the fence runs on to its grace, warns, and then
-        proceeds to drop the connection. In that second case the parked op is
-        left to unwind on its own, exactly as it was before this fence existed
-        (``_dispatch_frame`` documents why op tasks are never cancelled), so the
-        composition costs nothing that was not already spent.
-        """
+        """Let admitted requests answer before the sockets they answer on close."""
+        # Let admitted requests answer before the sockets they answer on close.
+        # WHY THIS IS A FENCE AND NOT A COURTESY. The ``stop`` op is answered by a
+        # host hook that tears its own runtime down: ``TuiSessionHandle.request_stop``
+        # schedules the app's teardown, the teardown closes the registrant, and
+        # :meth:`_shutdown_impl` drops every client — including the one waiting
+        # for the ack of the op that is doing the stopping. Losing that race turns
+        # a successful graceful stop into a client-side ``OwnerAckTimeout``, and
+        # the ladder then escalates to the signal rung on a session that had
+        # already ended politely. Measured on 2026-09-19 with a trace of
+        # ``_send_to``/``_shutdown_impl``/``_drop_client``: the shutdown ran at
+        # +1.035 s and dropped the connection with reason ``runtime shutdown``
+        # BEFORE the ack was written, and the client read
+        # ``ConnectionError('runtime closed the connection')``.
+        # THE RACE IS NOT NEW — the guarantee was. Until ``mobile/tui_handle``
+        # stopped blocking its own loop on the hop into Textual, the serving loop
+        # was held by that hop for the whole dispatch, so the teardown (which
+        # needs this loop to progress) could not overtake the ack. That was
+        # accidental, and removing it was the point of the change; this restores
+        # the guarantee deliberately, as the thing the runtime actually owes its
+        # client: **a request it has admitted is answered before the socket
+        # closes.**
+        # BOUNDED, because what this waits for may be another thread's event loop
+        # (a hop into Textual): a genuinely wedged app must not turn ``close``
+        # into a hang. After the grace the shutdown proceeds and drops the
+        # connection — the pre-existing behaviour — with a warning naming how many
+        # requests were still open.
+        # THE GRACE IS BOUNDED AGAINST THE CLIENT, NOT AGAINST THE CALLER, and
+        # that distinction is the whole reason the two numbers differ. Every
+        # client speaking to this socket gives a reply 15 s
+        # (``attach_client.ACK_TIMEOUT_S``), so five seconds is what gets an ack
+        # out while staying well inside its patience. A thread-hosted runtime's
+        # own caller waits less — ``aclose_remote`` awaits ``close``, whose join
+        # of the runtime thread is 2 s (``daemon=True``) — so THIS WAIT CAN
+        # OUTLIVE THE CALLER THAT ASKED FOR THE SHUTDOWN, and that is safe rather
+        # than an oversight: ``close`` already documents returning with the thread
+        # still finishing its own teardown, the thread owns this fence, and what
+        # the ack needs in order to land is the LOOP still running — not the
+        # caller still waiting. Matching the grace to the join instead would trade
+        # a live client's reply for the caller's tidiness. Measured in composition
+        # (``aclose_remote`` → ``close``, a real thread-hosted runtime with one
+        # admitted ``stop`` parked in its hook): a 1.5 s park — inside the grace —
+        # has the caller return at 1.51 s with the ack already written and nothing
+        # left in flight; a 6.0 s park — beyond both bounds — has the caller return
+        # at its 2.00 s join while the fence runs on to its grace, warns, and then
+        # proceeds to drop the connection. In that second case the parked op is
+        # left to unwind on its own, exactly as it was before this fence existed
+        # (``_dispatch_frame`` documents why op tasks are never cancelled), so the
+        # composition costs nothing that was not already spent.
         idle = self._in_flight_idle
         if idle is None or not self._in_flight_requests:
             return
@@ -5614,15 +5539,14 @@ class RuntimeServer:
             self._publisher = None
 
     async def _cancel_deferred_switches(self) -> None:
-        """Cancel switches still queued behind the session loop, and join them.
-
-        CANCELLED, NOT AWAITED. A queued switch is parked on a session loop that
-        is busy by definition (that is why it was queued), and shutdown cannot
-        wait out a turn step. Its client already holds the ``queued`` ack, so
-        nothing is left unanswered; the cancellation reaches the hop's remote
-        body (``serving._on_session_loop``'s documented propagation), so a
-        switch never lands on a session after its runtime has gone.
-        """
+        """Cancel switches still queued behind the session loop, and join them."""
+        # Cancel switches still queued behind the session loop, and join them.
+        # CANCELLED, NOT AWAITED. A queued switch is parked on a session loop that
+        # is busy by definition (that is why it was queued), and shutdown cannot
+        # wait out a turn step. Its client already holds the ``queued`` ack, so
+        # nothing is left unanswered; the cancellation reaches the hop's remote
+        # body (``serving._on_session_loop``'s documented propagation), so a
+        # switch never lands on a session after its runtime has gone.
         pending = [task for task in self._deferred_switches if not task.done()]
         if not pending:
             return
@@ -5869,19 +5793,17 @@ class RuntimeServer:
     # -- connections -----------------------------------------------------------
 
     def _frontend_relay(self, conn: _ClientConn, token: int) -> Callable[[Any], None]:
-        """A canonical-delta relay STAMPED with the bind generation it belongs to.
-
-        One factory for both bind attempts (on-loop and off-loop) so the two
-        cannot drift in what they put on the wire — the frame is built here, in
-        the only place that builds it.
-
-        The stamp is the whole mechanism behind ``_ClientConn.bind_token``: an
-        attach that outlives the grace is served off-loop, but the shielded
-        on-loop bind it abandoned still lands in the store and still calls this
-        callback. Its token is stale by then, so it returns early — without the
-        check the SAME connection would receive every delta twice, and a client
-        reading an exact-``+1`` stream treats a duplicate as a gap and redials.
-        """
+        """A canonical-delta relay STAMPED with the bind generation it belongs to."""
+        # A canonical-delta relay STAMPED with the bind generation it belongs to.
+        # One factory for both bind attempts (on-loop and off-loop) so the two
+        # cannot drift in what they put on the wire — the frame is built here, in
+        # the only place that builds it.
+        # The stamp is the whole mechanism behind ``_ClientConn.bind_token``: an
+        # attach that outlives the grace is served off-loop, but the shielded
+        # on-loop bind it abandoned still lands in the store and still calls this
+        # callback. Its token is stale by then, so it returns early — without the
+        # check the SAME connection would receive every delta twice, and a client
+        # reading an exact-``+1`` stream treats a duplicate as a gap and redials.
 
         def on_update(update: Any) -> None:
             if conn.bind_token != token:
@@ -5892,23 +5814,21 @@ class RuntimeServer:
         return on_update
 
     async def _bind_with_grace(self, bind_task: asyncio.Task[Any]) -> Any | None:
-        """The on-loop bind's subscription if it answers inside the grace, else ``None``.
-
-        ``None`` means HAND OFF, never "failed": the caller binds off-loop
-        instead (``_serve_frontend_sync``), which is the whole point of the grace.
-        A genuine bind failure is NOT swallowed here — it is re-raised out of
-        ``bind_task.result()`` so the caller drops the connection exactly as it
-        always did.
-
-        A METHOD RATHER THAN AN INLINE ``wait_for`` because of the second exit.
-        ``wait_for`` expiring cancels the SHIELD it created, not the task it
-        shielded, so when the timeout's own callback runs before the shield's
-        completion callback the awaiting task is told the grace expired while
-        ``bind_task`` is ALREADY DONE and holding a live subscription. Handing off
-        there would bind this connection twice and then release the landed one,
-        and it would mark a HEALTHY owner window-less — the display window being
-        the one thing the on-loop path carries that the off-loop one cannot.
-        """
+        """The on-loop bind's subscription if it answers inside the grace, else ``None``."""
+        # The on-loop bind's subscription if it answers inside the grace, else ``None``.
+        # ``None`` means HAND OFF, never "failed": the caller binds off-loop
+        # instead (``_serve_frontend_sync``), which is the whole point of the grace.
+        # A genuine bind failure is NOT swallowed here — it is re-raised out of
+        # ``bind_task.result()`` so the caller drops the connection exactly as it
+        # always did.
+        # A METHOD RATHER THAN AN INLINE ``wait_for`` because of the second exit.
+        # ``wait_for`` expiring cancels the SHIELD it created, not the task it
+        # shielded, so when the timeout's own callback runs before the shield's
+        # completion callback the awaiting task is told the grace expired while
+        # ``bind_task`` is ALREADY DONE and holding a live subscription. Handing off
+        # there would bind this connection twice and then release the landed one,
+        # and it would mark a HEALTHY owner window-less — the display window being
+        # the one thing the on-loop path carries that the off-loop one cannot.
         try:
             return await asyncio.wait_for(asyncio.shield(bind_task), _ONLOOP_BIND_GRACE_S)
         except TimeoutError:
@@ -5922,41 +5842,38 @@ class RuntimeServer:
         frame: dict[str, Any],
         subscribe_frontend: Callable[..., Any],
     ) -> None:
-        """Bind one viewer and queue its canonical ``frontend_sync`` frame.
-
-        A per-connection task rather than inline work in ``_on_connection``; the
-        reason it is deferred at all is at its creation site. It owns three
-        invariants:
-
-        * **The frame order is the frame order it always was.** Registration and
-          snapshot capture still happen atomically inside the handle call, the
-          sync frame is queued *before* ``frontend_ready`` opens, and every
-          update that lands while this task is in flight waits in
-          ``conn.frontend_pending`` — so a repaint cannot overtake the state it is
-          a delta against. The task changes WHEN the bind runs, never the
-          sequence of frames it produces.
-        * **A failed bind does not leave a half-open connection.** Inline, a raise
-          here escaped ``_on_connection`` — there is no caller to catch it, this is
-          a ``client_connected_cb`` — so asyncio logged it as an unhandled
-          exception in the callback while the connection stayed registered, never
-          read and never dropped. As a task it has an owner: the failure drops the
-          connection and releases its subscription.
-        * **A busy local owner does not hold the bind.** The on-loop bind is given
-          ``_ONLOOP_BIND_GRACE_S``; past it this task binds OFF-LOOP through
-          ``subscribe_frontend_nowait`` and queues the sync without a display
-          window. What that buys is the whole point of the path — measured 15.0 s
-          of control attach against a blocked owner, for a bind whose register
-          half never needed that loop at all. Negotiated remote history instead
-          keeps the owner-loop capture for a bounded wait: the windowless local
-          replay fallback is not valid on a different device's disk.
-
-        ``subscribe_frontend`` arrives as a PARAMETER, resolved and
-        capability-checked at the creation site: dropping a connection whose
-        handle cannot bind belongs on the connection path, where the socket still
-        exists to be closed, not inside a task. The off-loop capability is read
-        here instead, and its ABSENCE is not a refusal: a single-plane handle (the
-        TUI kind) simply keeps today's behaviour and waits the hop out.
-        """
+        """Bind one viewer and queue its canonical ``frontend_sync`` frame."""
+        # Bind one viewer and queue its canonical ``frontend_sync`` frame.
+        # A per-connection task rather than inline work in ``_on_connection``; the
+        # reason it is deferred at all is at its creation site. It owns three
+        # invariants:
+        # * **The frame order is the frame order it always was.** Registration and
+        # snapshot capture still happen atomically inside the handle call, the
+        # sync frame is queued *before* ``frontend_ready`` opens, and every
+        # update that lands while this task is in flight waits in
+        # ``conn.frontend_pending`` — so a repaint cannot overtake the state it is
+        # a delta against. The task changes WHEN the bind runs, never the
+        # sequence of frames it produces.
+        # * **A failed bind does not leave a half-open connection.** Inline, a raise
+        # here escaped ``_on_connection`` — there is no caller to catch it, this is
+        # a ``client_connected_cb`` — so asyncio logged it as an unhandled
+        # exception in the callback while the connection stayed registered, never
+        # read and never dropped. As a task it has an owner: the failure drops the
+        # connection and releases its subscription.
+        # * **A busy local owner does not hold the bind.** The on-loop bind is given
+        # ``_ONLOOP_BIND_GRACE_S``; past it this task binds OFF-LOOP through
+        # ``subscribe_frontend_nowait`` and queues the sync without a display
+        # window. What that buys is the whole point of the path — measured 15.0 s
+        # of control attach against a blocked owner, for a bind whose register
+        # half never needed that loop at all. Negotiated remote history instead
+        # keeps the owner-loop capture for a bounded wait: the windowless local
+        # replay fallback is not valid on a different device's disk.
+        # ``subscribe_frontend`` arrives as a PARAMETER, resolved and
+        # capability-checked at the creation site: dropping a connection whose
+        # handle cannot bind belongs on the connection path, where the socket still
+        # exists to be closed, not inside a task. The off-loop capability is read
+        # here instead, and its ABSENCE is not a refusal: a single-plane handle (the
+        # TUI kind) simply keeps today's behaviour and waits the hop out.
         # Declared before the ``try`` so the failure path can hand the bind task
         # to ``_release_when_landed`` even when the raise happened before it was
         # created (a capability check, a sync-payload build).
@@ -6348,18 +6265,16 @@ class RuntimeServer:
             conn.frontend_sync_pending = False
 
     async def _announce_bind_failure(self, conn: _ClientConn, exc: BaseException) -> None:
-        """Tell a viewer its connection could not be bound, before closing it.
-
-        The frame is unsolicited (no ``req``) because the failure belongs to the
-        CONNECTION, not to a request: it is the same shape as the ``stopping``
-        and ``retiring`` announcements, and it is carried the same way — the
-        client turns it into the reason string it reports when the socket closes
-        moments later, so the person reads "owner could not prepare this
-        session's interface" instead of "owner exited".
-
-        Best-effort: a failure to announce must never stop the drop that
-        follows, and the send path drops the client itself when the write fails.
-        """
+        """Tell a viewer its connection could not be bound, before closing it."""
+        # Tell a viewer its connection could not be bound, before closing it.
+        # The frame is unsolicited (no ``req``) because the failure belongs to the
+        # CONNECTION, not to a request: it is the same shape as the ``stopping``
+        # and ``retiring`` announcements, and it is carried the same way — the
+        # client turns it into the reason string it reports when the socket closes
+        # moments later, so the person reads "owner could not prepare this
+        # session's interface" instead of "owner exited".
+        # Best-effort: a failure to announce must never stop the drop that
+        # follows, and the send path drops the client itself when the write fails.
         # EVERYTHING HERE IS GUARDED (review M1 / QA Q1): the caller drops the
         # connection only after this returns, so a raise from rendering the
         # exception (a broken ``__str__``) or from the scrub would skip that
@@ -6401,14 +6316,13 @@ class RuntimeServer:
             return type(exc).__name__
 
     def _redacted_bind_failure_text(self, text: str) -> str:
-        """``text`` with known secret values and credential shapes masked.
-
-        The exception text LEAVES THIS PROCESS (to a viewer, possibly on another
-        device) and lands on disk, so it gets the same side-effect-free passes
-        ``supplements._metadata_text`` uses: the runtime's retrieved-secret
-        ledger, then the shape scrubber. Not the session's tool-result redactor,
-        which also writes report rows into the transcript.
-        """
+        """``text`` with known secret values and credential shapes masked."""
+        # ``text`` with known secret values and credential shapes masked.
+        # The exception text LEAVES THIS PROCESS (to a viewer, possibly on another
+        # device) and lands on disk, so it gets the same side-effect-free passes
+        # ``supplements._metadata_text`` uses: the runtime's retrieved-secret
+        # ledger, then the shape scrubber. Not the session's tool-result redactor,
+        # which also writes report rows into the transcript.
         import sys
 
         from local_operator.redaction_shapes import scrub_shapes
@@ -6461,31 +6375,28 @@ class RuntimeServer:
             logger.debug("bind-failure record write failed", exc_info=True)
 
     def _release_when_landed(self, bind_task: asyncio.Task[Any]) -> None:
-        """Release a bind's eventual subscription once nothing will receive it.
-
-        Two callers, one contract. ``_drop_client`` cancels this connection's
-        bind task, and the reason a cancelled bind cannot leave a live subscriber
-        is STRUCTURAL rather than argued: the bind is shielded, so the cancel
-        cannot abort it half-registered (``_serve_frontend_sync``), and this runs
-        on the cancellation path to release whatever did register. The off-loop
-        fallback reaches here having SUPERSEDED the same bind (``conn.bind_token``)
-        — the shielded attempt still lands, and its subscription is just as
-        unreachable. ``_drop_client``'s ordering follows from it — cancel first,
-        then release the recorded subscription, so nothing is released twice.
-
-        A DONE-CALLBACK rather than an await, and the difference matters twice
-        over. ``_drop_client`` runs from the reader loop and from shutdown, so
-        awaiting the bind there would park the teardown — and the loop with it —
-        for as long as the abandoned hop takes, up to a whole hop budget, which is
-        exactly the coupling this change exists to remove. And a callback cannot be
-        skipped: a second cancellation racing the first would interrupt an await at
-        the moment the release has to happen, while a callback registered on the
-        task survives it.
-
-        The task is held in ``self._abandoned_binds`` until it lands, because
-        nothing else awaits it now: an unreferenced task can be collected
-        mid-flight, and then its release never fires.
-        """
+        """Release a bind's eventual subscription once nothing will receive it."""
+        # Release a bind's eventual subscription once nothing will receive it.
+        # Two callers, one contract. ``_drop_client`` cancels this connection's
+        # bind task, and the reason a cancelled bind cannot leave a live subscriber
+        # is STRUCTURAL rather than argued: the bind is shielded, so the cancel
+        # cannot abort it half-registered (``_serve_frontend_sync``), and this runs
+        # on the cancellation path to release whatever did register. The off-loop
+        # fallback reaches here having SUPERSEDED the same bind (``conn.bind_token``)
+        # — the shielded attempt still lands, and its subscription is just as
+        # unreachable. ``_drop_client``'s ordering follows from it — cancel first,
+        # then release the recorded subscription, so nothing is released twice.
+        # A DONE-CALLBACK rather than an await, and the difference matters twice
+        # over. ``_drop_client`` runs from the reader loop and from shutdown, so
+        # awaiting the bind there would park the teardown — and the loop with it —
+        # for as long as the abandoned hop takes, up to a whole hop budget, which is
+        # exactly the coupling this change exists to remove. And a callback cannot be
+        # skipped: a second cancellation racing the first would interrupt an await at
+        # the moment the release has to happen, while a callback registered on the
+        # task survives it.
+        # The task is held in ``self._abandoned_binds`` until it lands, because
+        # nothing else awaits it now: an unreferenced task can be collected
+        # mid-flight, and then its release never fires.
         self._abandoned_binds.add(bind_task)
 
         def release(completed: asyncio.Task[Any]) -> None:
@@ -6508,19 +6419,18 @@ class RuntimeServer:
     async def _on_connection(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
-        """One control connection. Auth is the first frame: ``{"key": ...}``
-        within a short deadline, constant-time compared. Anything else closes
-        without a reply — an open port that answers wrong keys with errors is
-        an oracle, however small.
-
-        Protocol v2 carries N connections: one ``daemon`` plus up to
-        ``ATTACH_MAX_CLIENTS`` ``attach`` followers. A new daemon dial still
-        REPLACES the old one (that is its reconnect story, preserved from the
-        single-writer era); a further attach dial past the cap evicts the
-        least-recently-seen attach client. Connection close is detected by
-        the reader loop's ``finally``; the cap only guards leaked-but-open
-        sockets liveness detection cannot see.
-        """
+        """One control connection."""
+        # One control connection. Auth is the first frame: ``{"key": ...}``
+        # within a short deadline, constant-time compared. Anything else closes
+        # without a reply — an open port that answers wrong keys with errors is
+        # an oracle, however small.
+        # Protocol v2 carries N connections: one ``daemon`` plus up to
+        # ``ATTACH_MAX_CLIENTS`` ``attach`` followers. A new daemon dial still
+        # REPLACES the old one (that is its reconnect story, preserved from the
+        # single-writer era); a further attach dial past the cap evicts the
+        # least-recently-seen attach client. Connection close is detected by
+        # the reader loop's ``finally``; the cap only guards leaked-but-open
+        # sockets liveness detection cannot see.
         peer = writer.get_extra_info("peername")
         try:
             line = await asyncio.wait_for(reader.readline(), timeout=5.0)
@@ -6921,54 +6831,49 @@ class RuntimeServer:
             self._drop_client(conn, reason="reader eof")
 
     def _dispatch_frame(self, conn: _ClientConn, frame: dict[str, Any]) -> None:
-        """Run one admitted request OFF this connection's reader loop.
-
-        WHY THE READER NO LONGER AWAITS IT. The reader used to
-        ``await self._on_request(...)``, which made a connection strictly serial
-        — right for ORDERING (two mutations must not interleave) but wrong for
-        LIVENESS: while one op is parked inside a hop into the session's loop,
-        the reader cannot read the next frame, so everything else that client
-        sent waits behind it. Measured over a real socket (review round 1, UX
-        U3): a parked ``steer`` left ``ping`` on that same connection unanswered
-        for 8-15 s — the one request a surface speaks to ask "are you there",
-        queued behind a mutation. New connections were never affected (a fresh
-        dial, its ping and its refusals all answered in 0.00 s), so "always
-        connectable" held while "prioritize the health check" did not.
-
-        ORDERING IS PRESERVED BY CHAINING, not by concurrency: each op waits for
-        the one admitted before it, so a connection's frames still run one at a
-        time and in arrival order. What changes is only that the READER stays
-        free while it waits, and therefore keeps answering whatever else that
-        client sends.
-
-        The chain link is waited on with :func:`asyncio.wait`, which REPORTS a
-        task's outcome rather than raising it: the earlier op's failure is its
-        own business (``_on_request`` answers its own errors with an error
-        frame), and an ordering link must never be an error channel that takes
-        the next request down with it.
-
-        ``ping`` and ``abort`` are exempt from the chain (see
-        :data:`_UNCHAINED_OPS`; ``abort`` for the Stop queued behind a parked
-        ``prompt``, the stall that then aborted the NEXT turn). The rest of this
-        paragraph is argued from ``ping`` but holds for every exempt op. A health
-        check queued behind a mutation answers the wrong question, and measured
-        (review round 1, UX U3) it did exactly that — 8-15 s of silence on a
-        connection whose only sin was a parked ``steer``. An exempt op also does
-        NOT become the chain head, and that is load-bearing rather than tidiness:
-        the head is what the next mutation waits on, so letting a ping (which
-        finishes at once) take it would let the mutation admitted after the ping
-        overtake the one still in flight — reproduced before this line existed,
-        where a parked ``steer`` was overtaken by the next ``steer`` because a
-        ``ping`` had been admitted in between. The head therefore stays with the
-        last CHAINED op, and the chain is transitive: waiting on the head is
-        waiting on everything admitted before it.
-
-        Cancellation is deliberately NOT propagated to these tasks. An op parked
-        on a dead connection is left to unwind on its own, exactly as before
-        this change (``_drop_client``'s ``phone_watchers`` note depends on that:
-        an evicted daemon parked inside ``_on_request`` returns on its own), and
-        ``conn.op_tasks`` holds the strong references meanwhile.
-        """
+        """Run one admitted request OFF this connection's reader loop."""
+        # Run one admitted request OFF this connection's reader loop.
+        # WHY THE READER NO LONGER AWAITS IT. The reader used to
+        # ``await self._on_request(...)``, which made a connection strictly serial
+        # — right for ORDERING (two mutations must not interleave) but wrong for
+        # LIVENESS: while one op is parked inside a hop into the session's loop,
+        # the reader cannot read the next frame, so everything else that client
+        # sent waits behind it. Measured over a real socket (review round 1, UX
+        # U3): a parked ``steer`` left ``ping`` on that same connection unanswered
+        # for 8-15 s — the one request a surface speaks to ask "are you there",
+        # queued behind a mutation. New connections were never affected (a fresh
+        # dial, its ping and its refusals all answered in 0.00 s), so "always
+        # connectable" held while "prioritize the health check" did not.
+        # ORDERING IS PRESERVED BY CHAINING, not by concurrency: each op waits for
+        # the one admitted before it, so a connection's frames still run one at a
+        # time and in arrival order. What changes is only that the READER stays
+        # free while it waits, and therefore keeps answering whatever else that
+        # client sends.
+        # The chain link is waited on with :func:`asyncio.wait`, which REPORTS a
+        # task's outcome rather than raising it: the earlier op's failure is its
+        # own business (``_on_request`` answers its own errors with an error
+        # frame), and an ordering link must never be an error channel that takes
+        # the next request down with it.
+        # ``ping`` and ``abort`` are exempt from the chain (see
+        # :data:`_UNCHAINED_OPS`; ``abort`` for the Stop queued behind a parked
+        # ``prompt``, the stall that then aborted the NEXT turn). The rest of this
+        # paragraph is argued from ``ping`` but holds for every exempt op. A health
+        # check queued behind a mutation answers the wrong question, and measured
+        # (review round 1, UX U3) it did exactly that — 8-15 s of silence on a
+        # connection whose only sin was a parked ``steer``. An exempt op also does
+        # NOT become the chain head, and that is load-bearing rather than tidiness:
+        # the head is what the next mutation waits on, so letting a ping (which
+        # finishes at once) take it would let the mutation admitted after the ping
+        # overtake the one still in flight — reproduced before this line existed,
+        # where a parked ``steer`` was overtaken by the next ``steer`` because a
+        # ``ping`` had been admitted in between. The head therefore stays with the
+        # last CHAINED op, and the chain is transitive: waiting on the head is
+        # waiting on everything admitted before it.
+        # Cancellation is deliberately NOT propagated to these tasks. An op parked
+        # on a dead connection is left to unwind on its own, exactly as before
+        # this change (``_drop_client``'s ``phone_watchers`` note depends on that:
+        # an evicted daemon parked inside ``_on_request`` returns on its own), and
+        # ``conn.op_tasks`` holds the strong references meanwhile.
         # ``isinstance`` FIRST, and it is load-bearing rather than defensive: a
         # frame that parses as a bare JSON scalar (``12345``, ``null``,
         # ``"str"`` — reachable when an oversized line is discarded and its
@@ -7068,14 +6973,13 @@ class RuntimeServer:
         frame: dict[str, Any],
         previous: asyncio.Task[None] | None,
     ) -> None:
-        """Accept without waiting on the session loop, then apply in switch order.
-
-        The chain retains this task until application completes: A→B and later
-        prompts cannot overtake the mutation. Only acceptance is detached from
-        the body's completion; it trails the body's dispatch (comment below).
-        The server owns queued bodies across socket closure and cancels
-        them at shutdown; outcomes arrive through ``settings_result``.
-        """
+        """Accept without waiting on the session loop, then apply in switch order."""
+        # Accept without waiting on the session loop, then apply in switch order.
+        # The chain retains this task until application completes: A→B and later
+        # prompts cannot overtake the mutation. Only acceptance is detached from
+        # the body's completion; it trails the body's dispatch (comment below).
+        # The server owns queued bodies across socket closure and cancels
+        # them at shutdown; outcomes arrive through ``settings_result``.
         # HOP FIRST, RECEIPT SECOND, and the receipt still never waits on the
         # session loop. ``queued`` promises "applies at the next step": work a
         # client puts on the session loop AFTER reading the ack must run after
@@ -7149,14 +7053,13 @@ class RuntimeServer:
             self._release_request()
 
     def _op_settled(self, conn: _ClientConn, completed: asyncio.Task[None]) -> None:
-        """Retire a dispatched op and consume its outcome.
-
-        The strong reference goes away here, and an exception is LOGGED rather
-        than left for the garbage collector: ``_on_request`` answers its own
-        failures with an error frame, so anything that escapes it is a bug in
-        the dispatch path, and an unretrieved task exception would surface much
-        later as an asyncio "never retrieved" warning naming no connection.
-        """
+        """Retire a dispatched op and consume its outcome."""
+        # Retire a dispatched op and consume its outcome.
+        # The strong reference goes away here, and an exception is LOGGED rather
+        # than left for the garbage collector: ``_on_request`` answers its own
+        # failures with an error frame, so anything that escapes it is a bug in
+        # the dispatch path, and an unretrieved task exception would surface much
+        # later as an asyncio "never retrieved" warning naming no connection.
         conn.op_tasks.discard(completed)
         if completed.cancelled():
             return
@@ -7507,19 +7410,18 @@ class RuntimeServer:
             logger.warning("could not journal the failed update", exc_info=True)
 
     def _bridge_card_may_engage(self, frame: Mapping[str, Any]) -> bool:
-        """The ONE exception to the unengaged peer gate: a Team Bridge card to
-        the member's designated chief of staff, when their ACCEPTED consent
-        discloses that a message may engage it (live E2E F8).
-
-        Only a frame stamped ``custom_type=team_bridge_message`` is considered;
-        the type is validated against the allowlist further down this op, so a
-        forged value is still refused there. The decision itself is
-        ``team_bridge.engagement.designated_session_may_be_engaged``, read from
-        this runtime's own config root: enabled, a live enrollment naming THIS
-        session, and an accepted consent version in the explicit engaging set.
-        Anything else keeps the ordinary refusal. Imported in-function, inside
-        the refusal branch, so the happy path pays nothing.
-        """
+        """The ONE exception to the unengaged peer gate: a Team Bridge card to."""
+        # The ONE exception to the unengaged peer gate: a Team Bridge card to
+        # the member's designated chief of staff, when their ACCEPTED consent
+        # discloses that a message may engage it (live E2E F8).
+        # Only a frame stamped ``custom_type=team_bridge_message`` is considered;
+        # the type is validated against the allowlist further down this op, so a
+        # forged value is still refused there. The decision itself is
+        # ``team_bridge.engagement.designated_session_may_be_engaged``, read from
+        # this runtime's own config root: enabled, a live enrollment naming THIS
+        # session, and an accepted consent version in the explicit engaging set.
+        # Anything else keeps the ordinary refusal. Imported in-function, inside
+        # the refusal branch, so the happy path pays nothing.
 
         if frame.get("custom_type") != "team_bridge_message":
             return False
@@ -7607,17 +7509,16 @@ class RuntimeServer:
         self._republish()
 
     def _note_session_cwd(self, session_id: str, cwd: str | None) -> None:
-        """Keep the session's ``cwd.json`` in step with the cwd this runtime publishes.
-
-        WHY HERE: the discovery record is the one place this runtime states the
-        directory it works in, but it is unlinked when the process exits — so an idle
-        session's cwd vanished with its runtime and a later move planned nothing
-        (``creation.CWD_RECORD_NAME`` has the retest that found it). Written at boot
-        and on each heartbeat beside the record, only when the (session, cwd) pair
-        changed: the memo keeps the 15 s beat from re-reading the file, and a write
-        that failed (deferred, not-yet-materialised directory) is retried next beat
-        because the memo is set only on success. Never raises.
-        """
+        """Keep the session's ``cwd.json`` in step with the cwd this runtime publishes."""
+        # Keep the session's ``cwd.json`` in step with the cwd this runtime publishes.
+        # WHY HERE: the discovery record is the one place this runtime states the
+        # directory it works in, but it is unlinked when the process exits — so an idle
+        # session's cwd vanished with its runtime and a later move planned nothing
+        # (``creation.CWD_RECORD_NAME`` has the retest that found it). Written at boot
+        # and on each heartbeat beside the record, only when the (session, cwd) pair
+        # changed: the memo keeps the 15 s beat from re-reading the file, and a write
+        # that failed (deferred, not-yet-materialised directory) is retried next beat
+        # because the memo is set only on success. Never raises.
         try:
             key = (str(session_id or ""), str(cwd or ""))
             if not key[0] or not key[1] or getattr(self, "_cwd_noted", None) == key:
@@ -7633,23 +7534,20 @@ class RuntimeServer:
             logger.debug("session runtime: could not record the session cwd", exc_info=True)
 
     def _republish(self) -> None:
-        """Refresh the discovery record with the current live state.
-
-        Through ``RecordPublisher.heartbeat``, which is already the one way
-        this process rewrites its record — a second publish path here would be
-        a second thing that can disagree about the record's contents.
-
-        Best-effort: publishing is one small staged write and rename, performed
-        by the publisher's own thread (never on the calling loop), and a
-        failure costs a marker rather than a session. Called on every
-        transition rather than left to the 15 s heartbeat because the value of
-        these fields is that they are current when somebody looks.
-
-        The no-op below when the publisher is not installed yet cannot lose
-        anything a reader can see — ``_serve`` publishes the record only AFTER
-        installing the publisher, so a record that exists implies this call
-        finds one to write through.
-        """
+        """Refresh the discovery record with the current live state."""
+        # Refresh the discovery record with the current live state.
+        # Through ``RecordPublisher.heartbeat``, which is already the one way
+        # this process rewrites its record — a second publish path here would be
+        # a second thing that can disagree about the record's contents.
+        # Best-effort: publishing is one small staged write and rename, performed
+        # by the publisher's own thread (never on the calling loop), and a
+        # failure costs a marker rather than a session. Called on every
+        # transition rather than left to the 15 s heartbeat because the value of
+        # these fields is that they are current when somebody looks.
+        # The no-op below when the publisher is not installed yet cannot lose
+        # anything a reader can see — ``_serve`` publishes the record only AFTER
+        # installing the publisher, so a record that exists implies this call
+        # finds one to write through.
         publisher = getattr(self, "_publisher", None)
         if publisher is None:
             return
@@ -7684,14 +7582,13 @@ class RuntimeServer:
         return publisher.settled() if (publisher := self._publisher) is not None else None
 
     def _republish_now(self) -> None:
-        """``_republish``, returning only once the write has been attempted.
-
-        For the ONE-SHOT lifecycle edges (``started``, ``leaving``, the update
-        window) whose callers go on to act on the record being readable: a drain
-        that refuses the next attach, a handover measured in one second. Each
-        happens a handful of times in a process's life, so it keeps its original
-        write-through; everything that repeats goes through ``_republish``.
-        """
+        """``_republish``, returning only once the write has been attempted."""
+        # ``_republish``, returning only once the write has been attempted.
+        # For the ONE-SHOT lifecycle edges (``started``, ``leaving``, the update
+        # window) whose callers go on to act on the record being readable: a drain
+        # that refuses the next attach, a handover measured in one second. Each
+        # happens a handful of times in a process's life, so it keeps its original
+        # write-through; everything that repeats goes through ``_republish``.
         self._republish()
         try:
             settled = self.record_settled()
@@ -7701,19 +7598,17 @@ class RuntimeServer:
             logger.debug("could not settle the session record", exc_info=True)
 
     def _republish_identity(self) -> None:
-        """Carry a changed model or title from the projection into the record.
-
-        `lop sessions` reads the RECORD, and only the 15 s heartbeat used to
-        copy these two fields into it, so a `/model` switch showed the old model
-        for up to a heartbeat — and ``_republish`` above does not carry them at
-        all. Called from every coalesced push, so the comparison is the steady
-        cost and a record write happens only on an actual change.
-
-        ``session_id`` moves WITH the title: after ``/resume`` or ``/new`` on a
-        TUI host the projection carries both, and writing the title alone paired
-        the new conversation's name with the old id until the heartbeat — an id
-        someone copies from `lop sessions` to resume the wrong conversation.
-        """
+        """Carry a changed model or title from the projection into the record."""
+        # Carry a changed model or title from the projection into the record.
+        # `lop sessions` reads the RECORD, and only the 15 s heartbeat used to
+        # copy these two fields into it, so a `/model` switch showed the old model
+        # for up to a heartbeat — and ``_republish`` above does not carry them at
+        # all. Called from every coalesced push, so the comparison is the steady
+        # cost and a record write happens only on an actual change.
+        # ``session_id`` moves WITH the title: after ``/resume`` or ``/new`` on a
+        # TUI host the projection carries both, and writing the title alone paired
+        # the new conversation's name with the old id until the heartbeat — an id
+        # someone copies from `lop sessions` to resume the wrong conversation.
         publisher = getattr(self, "_publisher", None)
         if publisher is None:
             return
@@ -7759,36 +7654,33 @@ class RuntimeServer:
         )
 
     def _visible_attach_surfaces(self) -> set[str]:
-        """Which KINDS of surface are actually being LOOKED AT right now.
-
-        The difference between this and :meth:`notification_surfaces` is the
-        whole of rung 1 of the notification ladder. This one answers "is a
-        person reading this session"; that one answers "could a banner reach
-        them somewhere on this machine". Using the reachability predicate as a
-        SUPPRESSION predicate is what made "this machine can banner" read as "a
-        human is reading X": with the panel on X and the window behind another
-        app, every OS surface went quiet while nobody was looking.
-
-        A DESKTOP CONNECTION'S VISIBILITY IS NO LONGER THE RENDERER'S
-        ``document.visibilityState``. That value says nothing sound about the
-        window: a window behind another app is "visible", and a window Electron
-        is throttling can report "hidden" while the user is reading it. So when
-        a machine-wide delivery presence exists, ITS window state is the
-        authority, and it can both grant and deny. When no presence exists — an
-        older app, or none at all — the per-session flag below stands
-        unchanged, which is what keeps this additive: an old UI's behaviour is
-        byte-identical, and only a new one's occluded-window case changes (a
-        banner IS raised, per the design's matrix).
-
-        A TERMINAL ATTACH IS COUNTED ONLY WHILE IT IS DISPLAYING THIS SESSION,
-        for the same reason the desktop leg consults window state rather than
-        the socket. A multiplexing TUI retains the outgoing session's
-        connection when the user switches away, so a live attach stopped
-        meaning "on screen" and a gate parked behind one waited in silence for
-        a card painted into a viewer showing something else. ``viewer_watch``
-        carries that fact; a client that never sends it stays counted, so an
-        older viewer behaves exactly as before.
-        """
+        """Which KINDS of surface are actually being LOOKED AT right now."""
+        # Which KINDS of surface are actually being LOOKED AT right now.
+        # The difference between this and :meth:`notification_surfaces` is the
+        # whole of rung 1 of the notification ladder. This one answers "is a
+        # person reading this session"; that one answers "could a banner reach
+        # them somewhere on this machine". Using the reachability predicate as a
+        # SUPPRESSION predicate is what made "this machine can banner" read as "a
+        # human is reading X": with the panel on X and the window behind another
+        # app, every OS surface went quiet while nobody was looking.
+        # A DESKTOP CONNECTION'S VISIBILITY IS NO LONGER THE RENDERER'S
+        # ``document.visibilityState``. That value says nothing sound about the
+        # window: a window behind another app is "visible", and a window Electron
+        # is throttling can report "hidden" while the user is reading it. So when
+        # a machine-wide delivery presence exists, ITS window state is the
+        # authority, and it can both grant and deny. When no presence exists — an
+        # older app, or none at all — the per-session flag below stands
+        # unchanged, which is what keeps this additive: an old UI's behaviour is
+        # byte-identical, and only a new one's occluded-window case changes (a
+        # banner IS raised, per the design's matrix).
+        # A TERMINAL ATTACH IS COUNTED ONLY WHILE IT IS DISPLAYING THIS SESSION,
+        # for the same reason the desktop leg consults window state rather than
+        # the socket. A multiplexing TUI retains the outgoing session's
+        # connection when the user switches away, so a live attach stopped
+        # meaning "on screen" and a gate parked behind one waited in silence for
+        # a card painted into a viewer showing something else. ``viewer_watch``
+        # carries that fact; a client that never sends it stays counted, so an
+        # older viewer behaves exactly as before.
         # SNAPSHOT BEFORE ITERATING. ``_clients`` is mutated by the runtime's
         # own loop on every connect and disconnect, and this predicate is now
         # reached from the SESSION's loop too (the handle's ``_republish`` and
@@ -7812,27 +7704,24 @@ class RuntimeServer:
         }
 
     def _desktop_visible(self, conn: _ClientConn) -> bool:
-        """Whether this session is on a desktop window somebody is looking at.
-
-        See :meth:`_visible_attach_surfaces` for why the machine-wide answer
-        wins where it exists and the renderer's flag is the fallback where it
-        does not.
-
-        AN EMPTY ``session_id`` IS NOT EVIDENCE AGAINST THIS SESSION. The
-        publisher blanks the field whenever it cannot vouch for which
-        conversation the window shows (``server/utils/desktop_presence.py``), and
-        a renderer-report lapse blanks it too, so denial on an empty name reads
-        absence of evidence as evidence against — which is precisely what told
-        the operator's own focused, visible app that nobody was at a screen.
-        The per-connection flag is the per-session answer, and it is set by a
-        heartbeat that names THIS session's subscription, so falling through to
-        it is also the pre-presence behaviour the docstring above promises an
-        older app: byte-identical for an old UI.
-
-        The denied direction is preserved where the record IS evidence: an app
-        naming a DIFFERENT conversation still denies, which is what stops it
-        suppressing a background session's banner while showing someone else.
-        """
+        """Whether this session is on a desktop window somebody is looking at."""
+        # Whether this session is on a desktop window somebody is looking at.
+        # See :meth:`_visible_attach_surfaces` for why the machine-wide answer
+        # wins where it exists and the renderer's flag is the fallback where it
+        # does not.
+        # AN EMPTY ``session_id`` IS NOT EVIDENCE AGAINST THIS SESSION. The
+        # publisher blanks the field whenever it cannot vouch for which
+        # conversation the window shows (``server/utils/desktop_presence.py``), and
+        # a renderer-report lapse blanks it too, so denial on an empty name reads
+        # absence of evidence as evidence against — which is precisely what told
+        # the operator's own focused, visible app that nobody was at a screen.
+        # The per-connection flag is the per-session answer, and it is set by a
+        # heartbeat that names THIS session's subscription, so falling through to
+        # it is also the pre-presence behaviour the docstring above promises an
+        # older app: byte-identical for an old UI.
+        # The denied direction is preserved where the record IS evidence: an app
+        # naming a DIFFERENT conversation still denies, which is what stops it
+        # suppressing a background session's banner while showing someone else.
         try:
             from local_operator.session.runtime.presence import desktop_presence
 
@@ -7849,38 +7738,34 @@ class RuntimeServer:
         return presence.attended and presence.session_id == session_id
 
     def _desktop_attach_recent(self) -> bool:
-        """Whether a desktop heartbeat was heard within the lease window (C1).
-
-        The session-scoped sibling of :meth:`_desktop_lease_live`: same 45 s
-        ``DESKTOP_WATCH_LEASE_S`` window, renewed by every accepted
-        ``desktop_watch``, cleared by ``desktop_withdraw`` — and deliberately
-        NOT cleared when the connection carrying it is dropped, which is the
-        whole point (a fully-closed app leaves it honest after the TTL;
-        a dropped-but-live pane does not).
-        """
+        """Whether a desktop heartbeat was heard within the lease window (C1)."""
+        # Whether a desktop heartbeat was heard within the lease window (C1).
+        # The session-scoped sibling of :meth:`_desktop_lease_live`: same 45 s
+        # ``DESKTOP_WATCH_LEASE_S`` window, renewed by every accepted
+        # ``desktop_watch``, cleared by ``desktop_withdraw`` — and deliberately
+        # NOT cleared when the connection carrying it is dropped, which is the
+        # whole point (a fully-closed app leaves it honest after the TTL;
+        # a dropped-but-live pane does not).
         seen = self._desktop_attach_seen
         return seen > 0.0 and time.monotonic() - seen < DESKTOP_WATCH_LEASE_S
 
     def _desktop_record_shows_this_session(self) -> bool:
-        """Whether the app's own record says it is SHOWING this conversation (C3).
-
-        The narrow reading, and both narrowings are decisions rather than
-        accidents:
-
-        * ``session_id`` must be NON-EMPTY and equal to THIS session's.
-          An empty name grants nothing — on this machine the record reads
-          ``session_id: ""`` while the operator IS watching (the UI withdraws
-          the name on every transient stream end), so granting on the empty
-          string would make every session on the machine claim an attached
-          interface. A name for ANOTHER conversation is not evidence for this
-          one either.
-        * ``has_window`` must hold: a windowless app is showing nothing, and
-          the record's own reader already enforces that when it builds
-          ``session_id`` — re-checked here so the two readers cannot drift.
-
-        Read only by :meth:`attached_surfaces`; ``_desktop_visible`` (Tier B)
-        keeps its own §2.3 fallback untouched.
-        """
+        """Whether the app's own record says it is SHOWING this conversation (C3)."""
+        # Whether the app's own record says it is SHOWING this conversation (C3).
+        # The narrow reading, and both narrowings are decisions rather than
+        # accidents:
+        # * ``session_id`` must be NON-EMPTY and equal to THIS session's.
+        # An empty name grants nothing — on this machine the record reads
+        # ``session_id: ""`` while the operator IS watching (the UI withdraws
+        # the name on every transient stream end), so granting on the empty
+        # string would make every session on the machine claim an attached
+        # interface. A name for ANOTHER conversation is not evidence for this
+        # one either.
+        # * ``has_window`` must hold: a windowless app is showing nothing, and
+        # the record's own reader already enforces that when it builds
+        # ``session_id`` — re-checked here so the two readers cannot drift.
+        # Read only by :meth:`attached_surfaces`; ``_desktop_visible`` (Tier B)
+        # keeps its own §2.3 fallback untouched.
         try:
             from local_operator.session.runtime.presence import desktop_presence
 
@@ -8090,15 +7975,14 @@ class RuntimeServer:
         return None
 
     def _note_attended(self) -> None:
-        """Tell the session a local human surface just arrived (R-3's re-arm half).
-
-        A greeting withheld at fire time goes back to ``requested``, and the
-        engine arms ``requested`` only on a reconcile. A runtime that is still
-        warm when the person comes back would otherwise sit on the request until
-        its next persist, so the arrival itself asks for one. Fire-and-forget on
-        the session's loop; a handle without the hook (every non-Aida session's
-        handle answers it as a no-op) costs nothing.
-        """
+        """Tell the session a local human surface just arrived (R-3's re-arm half)."""
+        # Tell the session a local human surface just arrived (R-3's re-arm half).
+        # A greeting withheld at fire time goes back to ``requested``, and the
+        # engine arms ``requested`` only on a reconcile. A runtime that is still
+        # warm when the person comes back would otherwise sit on the request until
+        # its next persist, so the arrival itself asks for one. Fire-and-forget on
+        # the session's loop; a handle without the hook (every non-Aida session's
+        # handle answers it as a no-op) costs nothing.
         hook = getattr(self._handle, "aida_attended", None)
         if not callable(hook) or not self.attended_surfaces():
             return
@@ -8199,29 +8083,27 @@ class RuntimeServer:
         return frozenset(watching)
 
     def _location_authority_admitted(self, frame: dict[str, Any], conn: _ClientConn) -> bool:
-        """Admission gate for location fix/cancel ops on EVERY connection kind.
-
-        Why separate from ``AUTHORITY_OPS``: ``location_cancel*`` and
-        ``location_provide_local`` are NOT authority-loosening transitions in
-        ``harness.approval.AUTHORITY_OPS`` (pinning ``derived == AUTHORITY_OPS``
-        in ``test_approval_authority_seam``), yet an unproven bare ``attach``
-        socket must never settle a parked location prompt or cancel one.
-
-        Admitted callers:
-        - This runtime's spawn-capability proof (``operator_cap``), e.g. trusted
-          local desktop/bridge host or the daemon courier running in that spawner
-          process (``operator_cap`` is memory-only and never in the run record).
-          Proving it once also binds ``conn.daemon_location_authority`` for the
-          life of this authenticated connection.
-        - Never ``conn.kind == "daemon"`` alone: ``kind`` is self-asserted by any
-          socket holding the on-disk ``control_key``.
-        - ``location_provide`` carrying a verified hardware-key/operator
-          signature on this exact frame and fix digest. Records the verified
-          ``(request_id, operator_sig)`` pair in RAM (consumed once by
-          ``_dispatch``) so ``operator_cert.device_id`` is trusted ONLY for a
-          signature-verified frame, never a body/cert field attached to a
-          capability-only frame.
-        """
+        """Admission gate for location fix/cancel ops on EVERY connection kind."""
+        # Admission gate for location fix/cancel ops on EVERY connection kind.
+        # Why separate from ``AUTHORITY_OPS``: ``location_cancel*`` and
+        # ``location_provide_local`` are NOT authority-loosening transitions in
+        # ``harness.approval.AUTHORITY_OPS`` (pinning ``derived == AUTHORITY_OPS``
+        # in ``test_approval_authority_seam``), yet an unproven bare ``attach``
+        # socket must never settle a parked location prompt or cancel one.
+        # Admitted callers:
+        # - This runtime's spawn-capability proof (``operator_cap``), e.g. trusted
+        # local desktop/bridge host or the daemon courier running in that spawner
+        # process (``operator_cap`` is memory-only and never in the run record).
+        # Proving it once also binds ``conn.daemon_location_authority`` for the
+        # life of this authenticated connection.
+        # - Never ``conn.kind == "daemon"`` alone: ``kind`` is self-asserted by any
+        # socket holding the on-disk ``control_key``.
+        # - ``location_provide`` carrying a verified hardware-key/operator
+        # signature on this exact frame and fix digest. Records the verified
+        # ``(request_id, operator_sig)`` pair in RAM (consumed once by
+        # ``_dispatch``) so ``operator_cert.device_id`` is trusted ONLY for a
+        # signature-verified frame, never a body/cert field attached to a
+        # capability-only frame.
         capability = request_proof_ok(
             supplied=frame.get("operator_cap"),
             held=self._operator_cap,
@@ -8279,15 +8161,14 @@ class RuntimeServer:
     def _schedule_courier_key_push(
         self, *, immediate: bool = False, conn_writer: Any = None
     ) -> None:
-        """Coalesced single-flight push of the courier key to the local daemon.
-
-        Never blocks the event loop or ``_serve`` startup on the daemon being up:
-        all socket/``lsof``/``/proc`` work runs in ``asyncio.to_thread``. Each new
-        daemon connection's writer pushes immediately once (self-heal on redial);
-        repeated projection/prompt churn after a success is rate-limited to one
-        push per 3 s, while failed pushes (daemon not up yet) retry on a bounded
-        sub-second backoff and wake immediately on ``immediate=True``.
-        """
+        """Coalesced single-flight push of the courier key to the local daemon."""
+        # Coalesced single-flight push of the courier key to the local daemon.
+        # Never blocks the event loop or ``_serve`` startup on the daemon being up:
+        # all socket/``lsof``/``/proc`` work runs in ``asyncio.to_thread``. Each new
+        # daemon connection's writer pushes immediately once (self-heal on redial);
+        # repeated projection/prompt churn after a success is rate-limited to one
+        # push per 3 s, while failed pushes (daemon not up yet) retry on a bounded
+        # sub-second backoff and wake immediately on ``immediate=True``.
         try:
             if self._closed.is_set():
                 return
@@ -8383,28 +8264,25 @@ class RuntimeServer:
                 task.cancel()
 
     def _authority_admitted(self, frame: dict[str, Any], conn: _ClientConn) -> bool:
-        """Whether this frame may reach an authority-INCREASING sink.
-
-        True for every frame that is not in :data:`_AUTHORITY_OPS` — the
-        overwhelming majority of traffic, and the set whose authorization really
-        is the record key alone. For an increasing frame, the answer comes from
-        :func:`local_operator.harness.approval.admit_increasing`, which consults
-        BOTH sources: THIS CONNECTION's proof of the runtime's spawn capability,
-        and a verified OPERATOR or DEVICE signature (issue #1310 revision 2; the
-        run-scoped supervisor credential joins them in stage E).
-
-        The connection is taken rather than reached for because both sources are
-        bound to it: the client's nonce came in on the auth frame that created
-        ``conn`` and the salt was minted for it, so a capability proof is only
-        ever valid where it was produced — and a challenge is minted per
-        connection for the same reason, so a signature harvested on one socket
-        cannot be presented on another.
-
-        The classification is by OP plus the fields that op carries, and it is
-        deliberately NOT by the handle method or by the resulting value: a frame
-        is judged before anything is dispatched, so a refused request cannot
-        have had a partial effect on the way to being refused.
-        """
+        """Whether this frame may reach an authority-INCREASING sink."""
+        # Whether this frame may reach an authority-INCREASING sink.
+        # True for every frame that is not in :data:`_AUTHORITY_OPS` — the
+        # overwhelming majority of traffic, and the set whose authorization really
+        # is the record key alone. For an increasing frame, the answer comes from
+        # :func:`local_operator.harness.approval.admit_increasing`, which consults
+        # BOTH sources: THIS CONNECTION's proof of the runtime's spawn capability,
+        # and a verified OPERATOR or DEVICE signature (issue #1310 revision 2; the
+        # run-scoped supervisor credential joins them in stage E).
+        # The connection is taken rather than reached for because both sources are
+        # bound to it: the client's nonce came in on the auth frame that created
+        # ``conn`` and the salt was minted for it, so a capability proof is only
+        # ever valid where it was produced — and a challenge is minted per
+        # connection for the same reason, so a signature harvested on one socket
+        # cannot be presented on another.
+        # The classification is by OP plus the fields that op carries, and it is
+        # deliberately NOT by the handle method or by the resulting value: a frame
+        # is judged before anything is dispatched, so a refused request cannot
+        # have had a partial effect on the way to being refused.
         if frame.get("op") in (
             "location_provide",
             "location_provide_local",
@@ -8491,22 +8369,21 @@ class RuntimeServer:
     def _presence_window_s(
         self, action: str, request_id: str, anchor: OperatorAnchor | None
     ) -> int:
-        """Effective Touch ID presence window (seconds) for this action, or `0`.
-
-        Returns `0` unless ALL hold: a usable anchor whose backend is
-        ``secure-enclave`` with ``presence is True`` (Touch ID is enrolled as this
-        Mac's operator presence backend), `window_action_allowed(action,
-        request_id)` — so non-site Team Bridge `bridge_decide` decisions
-        (`approve`/`deny` words on `ask#question#word`) ARE covered, while `answer`
-        phone-ask proofs and `site:v1:` extension-verified cards stay on the main
-        key because an external verifier checks `operator_sig` against the main
-        anchor point — and a positive configured `operator.presence_window_s`
-        (default 900, clamped `[0, 900]`). Because BOTH the `operator_challenge` ack and
-        `_operator_signature_check` call this same helper, setting
-        `operator.presence_window_s: 0` disables warm-window acceptance on this
-        live runtime on the very next check — already-minted grants stop being
-        honoured without waiting for expiry.
-        """
+        """Effective Touch ID presence window (seconds) for this action, or `0`."""
+        # Effective Touch ID presence window (seconds) for this action, or `0`.
+        # Returns `0` unless ALL hold: a usable anchor whose backend is
+        # ``secure-enclave`` with ``presence is True`` (Touch ID is enrolled as this
+        # Mac's operator presence backend), `window_action_allowed(action,
+        # request_id)` — so non-site Team Bridge `bridge_decide` decisions
+        # (`approve`/`deny` words on `ask#question#word`) ARE covered, while `answer`
+        # phone-ask proofs and `site:v1:` extension-verified cards stay on the main
+        # key because an external verifier checks `operator_sig` against the main
+        # anchor point — and a positive configured `operator.presence_window_s`
+        # (default 900, clamped `[0, 900]`). Because BOTH the `operator_challenge` ack and
+        # `_operator_signature_check` call this same helper, setting
+        # `operator.presence_window_s: 0` disables warm-window acceptance on this
+        # live runtime on the very next check — already-minted grants stop being
+        # honoured without waiting for expiry.
         if (
             anchor is None
             or anchor.backend != "secure-enclave"
@@ -8525,24 +8402,22 @@ class RuntimeServer:
     def _operator_signature_check(
         self, frame: dict[str, Any], conn: _ClientConn
     ) -> tuple[bool | None, str]:
-        """``(verdict, challenge)``: ``True``/``False`` when a signature was
-        offered, ``None`` when not; the challenge it consumed (``""`` when none
-        was), which a site approval's proof needs because the extension
-        re-verifies the same signed message.
-
-        THE CHALLENGE IS CONSUMED HERE, before verification, and that is the
-        replay defence rather than a detail: a popped challenge cannot be
-        presented a second time, so a captured signature (and the ``operator_sig``
-        that carries it) has exactly one use. Pop-then-fail also means a client
-        whose signature was refused must ask for a NEW challenge, which it does
-        on its next attempt — the alternative, verifying first and popping on
-        success, would let a flood of replays re-verify forever and would let a
-        race present one challenge twice.
-
-        A missing challenge is a refusal rather than "not offered": a frame that
-        CARRIES a signature is claiming authority, and a claim with no live
-        challenge behind it is exactly what a replay looks like.
-        """
+        """``(verdict, challenge)``: ``True``/``False`` when a signature was."""
+        # ``(verdict, challenge)``: ``True``/``False`` when a signature was
+        # offered, ``None`` when not; the challenge it consumed (``""`` when none
+        # was), which a site approval's proof needs because the extension
+        # re-verifies the same signed message.
+        # THE CHALLENGE IS CONSUMED HERE, before verification, and that is the
+        # replay defence rather than a detail: a popped challenge cannot be
+        # presented a second time, so a captured signature (and the ``operator_sig``
+        # that carries it) has exactly one use. Pop-then-fail also means a client
+        # whose signature was refused must ask for a NEW challenge, which it does
+        # on its next attempt — the alternative, verifying first and popping on
+        # success, would let a flood of replays re-verify forever and would let a
+        # race present one challenge twice.
+        # A missing challenge is a refusal rather than "not offered": a frame that
+        # CARRIES a signature is claiming authority, and a claim with no live
+        # challenge behind it is exactly what a replay looks like.
         target = signature_target(frame)
         if target is None:
             return None, ""
@@ -8614,16 +8489,14 @@ class RuntimeServer:
     async def _phone_answer_proof(
         self, op: str, frame: dict[str, Any], conn: _ClientConn
     ) -> tuple[bool, str]:
-        """``(signed, reason)`` for one ask answer; ``(False, "")`` when not the phone's.
-
-        DECIDES A LABEL, NEVER ADMISSION. An ask answer is an ordinary op, so
-        nothing here may raise or refuse: every failure is a reason token, the
-        answer is applied, and it is recorded as ``remote``.
-
-        THE CHALLENGE IS SPENT FIRST, before any check that could fail, for
-        :meth:`_operator_signature_check`'s reason: a presented signature has
-        exactly one use whatever becomes of it.
-        """
+        """``(signed, reason)`` for one ask answer; ``(False, "")`` when not the phone's."""
+        # ``(signed, reason)`` for one ask answer; ``(False, "")`` when not the phone's.
+        # DECIDES A LABEL, NEVER ADMISSION. An ask answer is an ordinary op, so
+        # nothing here may raise or refuse: every failure is a reason token, the
+        # answer is applied, and it is recorded as ``remote``.
+        # THE CHALLENGE IS SPENT FIRST, before any check that could fail, for
+        # :meth:`_operator_signature_check`'s reason: a presented signature has
+        # exactly one use whatever becomes of it.
         if op not in answer_proof.OP_TO_ACT or not _is_phone_relay(conn):
             return False, ""
         signature = frame.get("operator_sig")
@@ -8713,28 +8586,26 @@ class RuntimeServer:
         )
 
     def _device_cert_point(self, certificate: object, anchor: Any) -> bytes | None:
-        """The device point behind a certificate, verified once per TTL.
-
-        A SHORT TTL rather than a permanent cache, and lazily rather than at
-        startup, for the two facts the design names: most sessions never see a
-        device frame, and a certificate can be REVOKED (an edit to the root-owned
-        anchor) — an unlimited cache would keep honouring a revoked phone for the
-        lifetime of a session that can run for days. The cache is keyed by the
-        certificate string, so a different certificate is always verified rather
-        than matched against a stale answer.
-
-        TWO WINDOWS, ONE ENTRY. What the anchor decides survives the entry for
-        ``ANCHOR_REFRESH_S`` at most: an ADMITTED point is re-checked against the
-        anchor on every use (so a revocation or a de-listing made after that entry was
-        filled takes effect within one anchor window, not only on a restart — the
-        anchor it is checked against is the caller's snapshot, refreshed every
-        ``ANCHOR_REFRESH_S``), and a REFUSAL expires after the same window rather than after
-        ``_DEVICE_CERT_TTL_S``, because listing is the transition a HUMAN causes and
-        the phone has to be admitted within the time the confirming copy promises
-        (agent review round 1, m2). Only the expensive half — the operator signature
-        and the expiry, which cannot change — is reused for the full certificate
-        TTL.
-        """
+        """The device point behind a certificate, verified once per TTL."""
+        # The device point behind a certificate, verified once per TTL.
+        # A SHORT TTL rather than a permanent cache, and lazily rather than at
+        # startup, for the two facts the design names: most sessions never see a
+        # device frame, and a certificate can be REVOKED (an edit to the root-owned
+        # anchor) — an unlimited cache would keep honouring a revoked phone for the
+        # lifetime of a session that can run for days. The cache is keyed by the
+        # certificate string, so a different certificate is always verified rather
+        # than matched against a stale answer.
+        # TWO WINDOWS, ONE ENTRY. What the anchor decides survives the entry for
+        # ``ANCHOR_REFRESH_S`` at most: an ADMITTED point is re-checked against the
+        # anchor on every use (so a revocation or a de-listing made after that entry was
+        # filled takes effect within one anchor window, not only on a restart — the
+        # anchor it is checked against is the caller's snapshot, refreshed every
+        # ``ANCHOR_REFRESH_S``), and a REFUSAL expires after the same window rather than after
+        # ``_DEVICE_CERT_TTL_S``, because listing is the transition a HUMAN causes and
+        # the phone has to be admitted within the time the confirming copy promises
+        # (agent review round 1, m2). Only the expensive half — the operator signature
+        # and the expiry, which cannot change — is reused for the full certificate
+        # TTL.
         if not isinstance(certificate, str) or not certificate:
             return None
         if anchor is None:
@@ -8795,44 +8666,39 @@ class RuntimeServer:
         return point
 
     def _connection_may_loosen(self, frame: dict[str, Any], conn: _ClientConn) -> bool | None:
-        """Whether THIS connection has PROVEN it may loosen this session's gate.
-
-        ``True``, or ``None`` for "it has not said", which the sentence builders
-        read as the conservative branch. Never ``False``: a follower and a
-        capable console must not be indistinguishable by accident, and the
-        distinction that matters is "proved" vs "did not".
-
-        WHY NOT ``_authority_admitted`` ON A SYNTHETIC FRAME. That predicate
-        reads the proof off the ``frame`` it is handed, and a frame constructed
-        here has none — so it answered a constant ``False`` and told a console
-        that had just loosened the gate that loosening "has to come from the
-        window that started it" (agent review round 3, R3-1 = UX U10 = QA Q6:
-        measured on production objects, on both the desktop and the phone).
-        Passing the REQUEST frame instead is not a fix either: the request is
-        ordinary, so an ordinary op would answer "may loosen" for a follower.
-
-        What CAN be verified here is the HANDSHAKE proof: HMAC over THIS
-        connection's nonce and salt, computable only by a process holding the
-        capability. A client that spawned this runtime has both; a follower, an
-        impostor holding the rewritten record, and a relay forwarding someone
-        else's frames do not — the proof is bound to the connection's own nonce
-        and salt, so another connection's proof does not verify here.
-
-        AND THE OPERATOR SOURCE (revision 2). A LOCAL connection to a runtime with
-        a usable anchor may loosen too — it asks for a challenge, signs it, and
-        the signature costs one presence gesture. That is precisely the capability
-        this revision restores, so reporting ``None`` here would tell an attached
-        pane that loosening has to come from the window that started the session
-        while the pane is about to do it successfully.
-
-        ``local`` was once the whole of the condition, and the paragraph that said so
-        described stage D as unlanded (it was read by exactly the person reasoning
-        about a phone's refusal, so it is corrected rather than left: UX round 6,
-        U8). Stage D IS on this branch, and what widened is one call down: see
-        ``_local_operator_available``, which answers ``True`` for a REMOTE
-        connection whose device certificate verifies under the anchor — the phone,
-        whose authority does not depend on who spawned the runtime.
-        """
+        """Whether THIS connection has PROVEN it may loosen this session's gate."""
+        # Whether THIS connection has PROVEN it may loosen this session's gate.
+        # ``True``, or ``None`` for "it has not said", which the sentence builders
+        # read as the conservative branch. Never ``False``: a follower and a
+        # capable console must not be indistinguishable by accident, and the
+        # distinction that matters is "proved" vs "did not".
+        # WHY NOT ``_authority_admitted`` ON A SYNTHETIC FRAME. That predicate
+        # reads the proof off the ``frame`` it is handed, and a frame constructed
+        # here has none — so it answered a constant ``False`` and told a console
+        # that had just loosened the gate that loosening "has to come from the
+        # window that started it" (agent review round 3, R3-1 = UX U10 = QA Q6:
+        # measured on production objects, on both the desktop and the phone).
+        # Passing the REQUEST frame instead is not a fix either: the request is
+        # ordinary, so an ordinary op would answer "may loosen" for a follower.
+        # What CAN be verified here is the HANDSHAKE proof: HMAC over THIS
+        # connection's nonce and salt, computable only by a process holding the
+        # capability. A client that spawned this runtime has both; a follower, an
+        # impostor holding the rewritten record, and a relay forwarding someone
+        # else's frames do not — the proof is bound to the connection's own nonce
+        # and salt, so another connection's proof does not verify here.
+        # AND THE OPERATOR SOURCE (revision 2). A LOCAL connection to a runtime with
+        # a usable anchor may loosen too — it asks for a challenge, signs it, and
+        # the signature costs one presence gesture. That is precisely the capability
+        # this revision restores, so reporting ``None`` here would tell an attached
+        # pane that loosening has to come from the window that started the session
+        # while the pane is about to do it successfully.
+        # ``local`` was once the whole of the condition, and the paragraph that said so
+        # described stage D as unlanded (it was read by exactly the person reasoning
+        # about a phone's refusal, so it is corrected rather than left: UX round 6,
+        # U8). Stage D IS on this branch, and what widened is one call down: see
+        # ``_local_operator_available``, which answers ``True`` for a REMOTE
+        # connection whose device certificate verifies under the anchor — the phone,
+        # whose authority does not depend on who spawned the runtime.
         if self._local_operator_available(frame, conn):
             return True
         if self._operator_cap is None:
@@ -8854,42 +8720,38 @@ class RuntimeServer:
         return True
 
     def _local_operator_available(self, frame: dict[str, Any], conn: _ClientConn) -> bool:
-        """Whether THIS connection could carry out a loosening by signing.
-
-        Reads the anchor through the runtime's own cache, so the answer is the
-        same anchor the seam will verify against and cannot drift from it. The
-        server's own capability is deliberately NOT consulted: it is the
-        SPAWNER's proof, and the point of the revision is that a connection
-        without it can still hold authority.
-
-        THREE ANSWERS, and the third is what stage D widened — this predicate is
-        the single line the earlier revision named as the one that would:
-
-        * LOCAL, on a host with a usable anchor: yes. One presence gesture, and
-          an attached pane or the desktop backend is precisely the capability
-          this revision restores.
-        * REMOTE without a paired device: no. The relay cannot mint a signature,
-          and answering yes would put ``/approvals auto`` in a report on a
-          surface that cannot carry it out — the dead end UX round 2 removed.
-        * REMOTE with a device certificate that VERIFIES under the anchor: yes.
-          That is the phone, and it is the whole point of the stage: its
-          authority does not depend on who spawned the runtime.
-        """
+        """Whether THIS connection could carry out a loosening by signing."""
+        # Whether THIS connection could carry out a loosening by signing.
+        # Reads the anchor through the runtime's own cache, so the answer is the
+        # same anchor the seam will verify against and cannot drift from it. The
+        # server's own capability is deliberately NOT consulted: it is the
+        # SPAWNER's proof, and the point of the revision is that a connection
+        # without it can still hold authority.
+        # THREE ANSWERS, and the third is what stage D widened — this predicate is
+        # the single line the earlier revision named as the one that would:
+        # * LOCAL, on a host with a usable anchor: yes. One presence gesture, and
+        # an attached pane or the desktop backend is precisely the capability
+        # this revision restores.
+        # * REMOTE without a paired device: no. The relay cannot mint a signature,
+        # and answering yes would put ``/approvals auto`` in a report on a
+        # surface that cannot carry it out — the dead end UX round 2 removed.
+        # * REMOTE with a device certificate that VERIFIES under the anchor: yes.
+        # That is the phone, and it is the whole point of the stage: its
+        # authority does not depend on who spawned the runtime.
         del frame
         if conn.locality == "local":
             return self._anchor_cache.get().usable
         return self._paired_device_can_sign(conn)
 
     def _paired_device_can_sign(self, conn: _ClientConn) -> bool:
-        """Whether this connection declared a device certificate the anchor vouches for.
-
-        Goes through ``_device_cert_point`` rather than a verification of its own,
-        and that is the load-bearing part: that helper is where the certificate is
-        checked under the anchored key, where the anchor's REVOCATION list is
-        consulted, and where the TTL cache lives. A second verification path here
-        could answer "yes" for a phone the seam would then refuse — the same class
-        of drift the refusal copy's single-sentence rule exists to prevent.
-        """
+        """Whether this connection declared a device certificate the anchor vouches for."""
+        # Whether this connection declared a device certificate the anchor vouches for.
+        # Goes through ``_device_cert_point`` rather than a verification of its own,
+        # and that is the load-bearing part: that helper is where the certificate is
+        # checked under the anchored key, where the anchor's REVOCATION list is
+        # consulted, and where the TTL cache lives. A second verification path here
+        # could answer "yes" for a phone the seam would then refuse — the same class
+        # of drift the refusal copy's single-sentence rule exists to prevent.
         loaded = self._anchor_cache.get()
         anchor = loaded.anchor if loaded.usable else None
         if anchor is None or not conn.device_certificate:
@@ -8897,27 +8759,24 @@ class RuntimeServer:
         return self._device_cert_point(conn.device_certificate, anchor) is not None
 
     def _expire_challenges(self, conn: _ClientConn, now: float) -> None:
-        """Drop this connection's spent-by-time challenges before minting another.
-
-        Pruning on MINT rather than on a timer: there is no background task here
-        on purpose (a runtime that woke on a timer to sweep a per-connection map
-        would be paying for every idle viewer), and the failure mode pruning
-        prevents — a client that asks and never signs — is bounded by
-        ``_MAX_CHALLENGES_PER_CONN`` in any case.
-
-        The runtime-wide map is pruned on the same two events (a mint and a
-        consume), and it needs no timer for the same reason: every entry it holds
-        is one of the entries in some connection's map, so anything it can forget
-        has already been forgotten here, and any VALUABLE entry has a deadline.
-
-        THE RE-INSERTION BELOW CANNOT GROW THAT MAP (agent review round 7, N-2),
-        which is worth the half-sentence because it reads as though it could: it
-        refreshes deadlines only for entries ALREADY COUNTED AT MINT — a challenge
-        in this connection's map was inserted into the runtime map by the mint that
-        created it, under the ``_MAX_LIVE_CHALLENGES`` check — and the second loop
-        drops the expired ones. So the map's size is what the bound says it is,
-        whether or not this runs.
-        """
+        """Drop this connection's spent-by-time challenges before minting another."""
+        # Drop this connection's spent-by-time challenges before minting another.
+        # Pruning on MINT rather than on a timer: there is no background task here
+        # on purpose (a runtime that woke on a timer to sweep a per-connection map
+        # would be paying for every idle viewer), and the failure mode pruning
+        # prevents — a client that asks and never signs — is bounded by
+        # ``_MAX_CHALLENGES_PER_CONN`` in any case.
+        # The runtime-wide map is pruned on the same two events (a mint and a
+        # consume), and it needs no timer for the same reason: every entry it holds
+        # is one of the entries in some connection's map, so anything it can forget
+        # has already been forgotten here, and any VALUABLE entry has a deadline.
+        # THE RE-INSERTION BELOW CANNOT GROW THAT MAP (agent review round 7, N-2),
+        # which is worth the half-sentence because it reads as though it could: it
+        # refreshes deadlines only for entries ALREADY COUNTED AT MINT — a challenge
+        # in this connection's map was inserted into the runtime map by the mint that
+        # created it, under the ``_MAX_LIVE_CHALLENGES`` check — and the second loop
+        # drops the expired ones. So the map's size is what the bound says it is,
+        # whether or not this runs.
         stale = [key for key, (_, deadline) in conn.operator_challenges.items() if deadline < now]
         for key in stale:
             conn.operator_challenges.pop(key, None)
@@ -9929,20 +9788,18 @@ class RuntimeServer:
         )
 
     async def _retire_if_pristine(self, *, leaving: _ClientConn) -> str:
-        """Stop this runtime iff nothing has ever happened in its session.
-
-        The caller (``_on_request``) has already established that no OTHER
-        viewer is attached; this half answers "is there anything here worth
-        keeping". Split out so the observer check reads next to the connection
-        it inspects while the disposal ordering stays beside the ``stop`` op it
-        mirrors. Both checks are repeated after the one await below.
-
-        Every failure path RETURNS rather than raises, and every one of them
-        keeps the runtime alive. A wrong "retire" ends a session the user may
-        still want; a wrong "keep" costs one idle process for the few seconds
-        the residency drain needs to notice nobody is attached. Those are not
-        symmetric, so the uncertain answer is always "keep".
-        """
+        """Stop this runtime iff nothing has ever happened in its session."""
+        # Stop this runtime iff nothing has ever happened in its session.
+        # The caller (``_on_request``) has already established that no OTHER
+        # viewer is attached; this half answers "is there anything here worth
+        # keeping". Split out so the observer check reads next to the connection
+        # it inspects while the disposal ordering stays beside the ``stop`` op it
+        # mirrors. Both checks are repeated after the one await below.
+        # Every failure path RETURNS rather than raises, and every one of them
+        # keeps the runtime alive. A wrong "retire" ends a session the user may
+        # still want; a wrong "keep" costs one idle process for the few seconds
+        # the residency drain needs to notice nobody is attached. Those are not
+        # symmetric, so the uncertain answer is always "keep".
         h = self._handle
         pristine = getattr(h, "is_pristine", None)
         if not callable(pristine):
@@ -10014,35 +9871,32 @@ class RuntimeServer:
         return "retired"
 
     async def _refresh_if_idle(self) -> str:
-        """Retire this runtime for the build on disk iff it is idle and stale.
-
-        The viewer-driven twin of the reaper's ``process._refresh_for``, with
-        the stagger removed (see the dispatch comment). Every failure path
-        RETURNS ``kept: …`` rather than raising, and every one keeps the
-        runtime alive — the same asymmetry ``_retire_if_pristine`` records: a
-        wrong "retire" aborts nothing (the predicate is idle by construction)
-        but costs the user a cold start they did not need, a wrong "keep"
-        costs the reaper's next check.
-
-        TWO ANSWERS ARE MORE PRECISE THAN THE QUESTION THEY REPLACE, because
-        the caller reads this answer as a STATE rather than as a verdict:
-
-        * A runtime that is ALREADY DRAINING its own exit says so instead of
-          reporting the ``kept: busy`` its work in flight would otherwise
-          produce. Those are different facts — "still working, moves when it
-          ends" versus "leaving whatever you do next" — and only the second
-          is true of a signalled runtime inside ``SIGNAL_DRAIN_S``.
-        * ``kept: build on disk matches`` is NOT returned for an install that
-          has moved but not settled. This is the answer ``lop refresh`` needs
-          most precisely: its own documentation says its first run is
-          ``lop-update``, so the operator calls it INSIDE the settle window,
-          and calling that "already current" (with a zero exit status) tells a
-          rotating script the fleet is done when every member of it is about
-          to be retired (D1/M2, PR #1141). ``_build_changed`` deliberately
-          folds "same stamp" and "not settled yet" into ``None`` — it answers
-          "may I act" — so ``pending_build`` asks the settle question
-          separately and the two cases answer differently.
-        """
+        """Retire this runtime for the build on disk iff it is idle and stale."""
+        # Retire this runtime for the build on disk iff it is idle and stale.
+        # The viewer-driven twin of the reaper's ``process._refresh_for``, with
+        # the stagger removed (see the dispatch comment). Every failure path
+        # RETURNS ``kept: …`` rather than raising, and every one keeps the
+        # runtime alive — the same asymmetry ``_retire_if_pristine`` records: a
+        # wrong "retire" aborts nothing (the predicate is idle by construction)
+        # but costs the user a cold start they did not need, a wrong "keep"
+        # costs the reaper's next check.
+        # TWO ANSWERS ARE MORE PRECISE THAN THE QUESTION THEY REPLACE, because
+        # the caller reads this answer as a STATE rather than as a verdict:
+        # * A runtime that is ALREADY DRAINING its own exit says so instead of
+        # reporting the ``kept: busy`` its work in flight would otherwise
+        # produce. Those are different facts — "still working, moves when it
+        # ends" versus "leaving whatever you do next" — and only the second
+        # is true of a signalled runtime inside ``SIGNAL_DRAIN_S``.
+        # * ``kept: build on disk matches`` is NOT returned for an install that
+        # has moved but not settled. This is the answer ``lop refresh`` needs
+        # most precisely: its own documentation says its first run is
+        # ``lop-update``, so the operator calls it INSIDE the settle window,
+        # and calling that "already current" (with a zero exit status) tells a
+        # rotating script the fleet is done when every member of it is about
+        # to be retired (D1/M2, PR #1141). ``_build_changed`` deliberately
+        # folds "same stamp" and "not settled yet" into ``None`` — it answers
+        # "may I act" — so ``pending_build`` asks the settle question
+        # separately and the two cases answer differently.
         from local_operator import buildwatch
         from local_operator.session.runtime import process as process_mod
 
@@ -10110,20 +9964,18 @@ class RuntimeServer:
         to: str = "",
         exclusive_owner: _ClientConn | None = None,
     ) -> str:
-        """Retire this runtime iff it is idle, announcing ``reason_label``.
-
-        The shared body of the two viewer-driven retirements — a stale build
-        (``refresh_if_idle``) and a directory change (``retire_now``). They
-        differ only in what makes the retirement OWED, which each caller
-        establishes before calling; everything after that decision is the same
-        ordering and must stay so, because a second copy of it is how one path
-        grows a re-check the other lacks.
-
-        Every failure path RETURNS ``kept: …`` rather than raising, and every
-        one keeps the runtime alive. The asymmetry ``_retire_if_pristine``
-        records holds here too: a wrong "retire" costs a cold start nobody
-        asked for, a wrong "keep" costs one more check.
-        """
+        """Retire this runtime iff it is idle, announcing ``reason_label``."""
+        # Retire this runtime iff it is idle, announcing ``reason_label``.
+        # The shared body of the two viewer-driven retirements — a stale build
+        # (``refresh_if_idle``) and a directory change (``retire_now``). They
+        # differ only in what makes the retirement OWED, which each caller
+        # establishes before calling; everything after that decision is the same
+        # ordering and must stay so, because a second copy of it is how one path
+        # grows a re-check the other lacks.
+        # Every failure path RETURNS ``kept: …`` rather than raising, and every
+        # one keeps the runtime alive. The asymmetry ``_retire_if_pristine``
+        # records holds here too: a wrong "retire" costs a cold start nobody
+        # asked for, a wrong "keep" costs one more check.
         h = self._handle
         may_refresh = getattr(h, "may_refresh", None)
         if not callable(may_refresh):
@@ -10197,14 +10049,13 @@ class RuntimeServer:
     # -- the queued move (design note §5.4) ---------------------------------
 
     def _queue_move_op(self, conn: _ClientConn, frame: dict[str, Any]) -> dict[str, Any]:
-        """The ``queue_move`` op body: install/refresh the intent, report the stage.
-
-        Idempotent by construction — re-sending the intent is the same intent
-        (the driver re-delivers after a runtime restart; see
-        ``network/move_queue.py``) — and deliberately cheap: it only records the
-        intent and makes sure the watcher exists. The work happens at the
-        boundary, in :meth:`_queued_move_watch`.
-        """
+        """The ``queue_move`` op body: install/refresh the intent, report the stage."""
+        # The ``queue_move`` op body: install/refresh the intent, report the stage.
+        # Idempotent by construction — re-sending the intent is the same intent
+        # (the driver re-delivers after a runtime restart; see
+        # ``network/move_queue.py``) — and deliberately cheap: it only records the
+        # intent and makes sure the watcher exists. The work happens at the
+        # boundary, in :meth:`_queued_move_watch`.
         if conn.kind != "attach" or id(conn.writer) not in self._clients:
             # Same shape gate as ``desktop_watch``: the queue's sender is a
             # live attach connection (this device's relay). A refusal travels
@@ -10235,17 +10086,16 @@ class RuntimeServer:
         }
 
     def _ensure_queued_move_watcher(self) -> None:
-        """Start the watcher if it is not already running (idempotent).
-
-        TWO CALLERS, TWO THREADS. The boot path and the ``queue_move`` op run on
-        the runtime's own loop; :func:`notify_move_queued` arrives from the tool
-        call that just wrote the marker, on the SESSION's loop (or a plain
-        thread, for a host that drives tools synchronously). The task must land
-        on the RUNTIME's loop either way, because everything the watcher awaits
-        (``announce_retiring``, the handle hops) is bound to it — a task created
-        on the caller's loop would announce through closures this runtime never
-        publishes on.
-        """
+        """Start the watcher if it is not already running (idempotent)."""
+        # Start the watcher if it is not already running (idempotent).
+        # TWO CALLERS, TWO THREADS. The boot path and the ``queue_move`` op run on
+        # the runtime's own loop; :func:`notify_move_queued` arrives from the tool
+        # call that just wrote the marker, on the SESSION's loop (or a plain
+        # thread, for a host that drives tools synchronously). The task must land
+        # on the RUNTIME's loop either way, because everything the watcher awaits
+        # (``announce_retiring``, the handle hops) is bound to it — a task created
+        # on the caller's loop would announce through closures this runtime never
+        # publishes on.
         task = self._queued_move_task
         if task is not None and not task.done():
             return
@@ -10290,50 +10140,45 @@ class RuntimeServer:
             _HOSTED_RUNTIMES.pop(self._record.session_id, None)
 
     async def _apply_queued_cwd_move(self) -> str:
-        """Consume a QUEUED cwd intent at an idle boundary; say why if not.
-
-        THE SAME ACT AS A NETWORK MOVE with a different payload, so it rides the
-        one Trigger this runtime already has (this watcher, announce_retiring,
-        request_stop) rather than a second retirement path. Everything mesh-shaped
-        is skipped: no ``move_pending`` frame, no ``to_device``/``to_name``, no
-        ``to=`` on the announce -- the frame carries ``cwd`` and no peer.
-
-        THE CHECKS RUN IN THIS ORDER, and the order is the point:
-
-        1. CAPABILITY. A host that cannot restart this runtime cannot act on a move
-           at all. The tool refuses such a request at the CALL
-           (``_cwd_move_predicted_hold``); a marker still reaching here was queued
-           by another host, so it is held rather than acted on.
-        2. THE BOUNDARY, ``may_refresh`` — the one predicate that already answers
-           "is this runtime doing nothing it would lose" (a live turn, a parked
-           gate, a goal loop, subagents, background jobs, the wake window). Busy is
-           not a hold and records nothing: the intent simply stays queued.
-        3. THE DESTINATION STILL EXISTS. It was checked at enqueue, but a turn can
-           delete it afterwards, and retiring toward it booted a successor in a
-           directory that was gone (QA round 2, Q2; agent review round 2, m-d).
-        4. THE RETIREMENT, in one of two forms. When an attached viewer declares
-           ``cwd_adoption`` it follows the move, so the session simply retires. When
-           NOTHING can follow, the destination is written as the session's RECORDED
-           TRUTH first (``cwd_move.accept_handoff``) and the runtime retires second,
-           so the next engage of any kind boots there. Before this the viewer-less
-           case was a hold (``no_capable_viewer``) that aged out after thirty
-           minutes with the cwd unchanged: a headless session could never move
-           itself at all.
-        5. THE LATCH, which re-checks idleness in the same synchronous step. A
-           refused latch rolls a written handoff back to ``queued``: work arrived,
-           this runtime is staying, and the next engage must not act on a move it
-           is still here to make.
-
-        ONLY TWO HOLD REASONS SURVIVE, both transient and both re-judged on the
-        next tick: a destination that went away, and a boundary that could not be
-        read. Each is written once per reason, logged, and ANNOUNCED — painted for
-        the user and journalled for the agent's next turn. Nothing is left to
-        lapse: a request ends committed, or at an explicit reason.
-
-        Returns ``"retiring"`` when it latched and announced, ``"waiting"`` when
-        an intent exists but cannot be acted on yet, ``""`` when there is nothing
-        to do.
-        """
+        """Consume a QUEUED cwd intent at an idle boundary; say why if not."""
+        # Consume a QUEUED cwd intent at an idle boundary; say why if not.
+        # THE SAME ACT AS A NETWORK MOVE with a different payload, so it rides the
+        # one Trigger this runtime already has (this watcher, announce_retiring,
+        # request_stop) rather than a second retirement path. Everything mesh-shaped
+        # is skipped: no ``move_pending`` frame, no ``to_device``/``to_name``, no
+        # ``to=`` on the announce -- the frame carries ``cwd`` and no peer.
+        # THE CHECKS RUN IN THIS ORDER, and the order is the point:
+        # 1. CAPABILITY. A host that cannot restart this runtime cannot act on a move
+        # at all. The tool refuses such a request at the CALL
+        # (``_cwd_move_predicted_hold``); a marker still reaching here was queued
+        # by another host, so it is held rather than acted on.
+        # 2. THE BOUNDARY, ``may_refresh`` — the one predicate that already answers
+        # "is this runtime doing nothing it would lose" (a live turn, a parked
+        # gate, a goal loop, subagents, background jobs, the wake window). Busy is
+        # not a hold and records nothing: the intent simply stays queued.
+        # 3. THE DESTINATION STILL EXISTS. It was checked at enqueue, but a turn can
+        # delete it afterwards, and retiring toward it booted a successor in a
+        # directory that was gone (QA round 2, Q2; agent review round 2, m-d).
+        # 4. THE RETIREMENT, in one of two forms. When an attached viewer declares
+        # ``cwd_adoption`` it follows the move, so the session simply retires. When
+        # NOTHING can follow, the destination is written as the session's RECORDED
+        # TRUTH first (``cwd_move.accept_handoff``) and the runtime retires second,
+        # so the next engage of any kind boots there. Before this the viewer-less
+        # case was a hold (``no_capable_viewer``) that aged out after thirty
+        # minutes with the cwd unchanged: a headless session could never move
+        # itself at all.
+        # 5. THE LATCH, which re-checks idleness in the same synchronous step. A
+        # refused latch rolls a written handoff back to ``queued``: work arrived,
+        # this runtime is staying, and the next engage must not act on a move it
+        # is still here to make.
+        # ONLY TWO HOLD REASONS SURVIVE, both transient and both re-judged on the
+        # next tick: a destination that went away, and a boundary that could not be
+        # read. Each is written once per reason, logged, and ANNOUNCED — painted for
+        # the user and journalled for the agent's next turn. Nothing is left to
+        # lapse: a request ends committed, or at an explicit reason.
+        # Returns ``"retiring"`` when it latched and announced, ``"waiting"`` when
+        # an intent exists but cannot be acted on yet, ``""`` when there is nothing
+        # to do.
         # ONLY AN IN-FLIGHT MESH MOVE BLOCKS: a stood-down one leaves the stage at
         # ``cancelled`` (or a terminal record phase) for the relay's ``queue_move``
         # reply to read, and treating that as in-flight made every later cwd move
@@ -10547,45 +10392,40 @@ class RuntimeServer:
             return ""
 
     def _cwd_move_predicted_hold(self) -> str:
-        """The reason this runtime could NEVER act on a cwd move, or ``""``.
-
-        ASKED AT THE CALL as well as at the idle point: :func:`notify_move_queued`
-        answers a tool call with this, so a host that cannot restart the session
-        anywhere refuses the request immediately instead of queueing one that can
-        only ever sit there. Busy and a vanished destination are facts of the idle
-        point and are judged there.
-
-        NO VIEWER IS NOT A HOLD ANY MORE. Before the durable handoff, "nobody can
-        follow" made a move impossible, so this used to record ``no_capable_viewer``
-        and wait for expiry. The destination is now written to the session's marker
-        and the next engage of any kind boots there, so the same fact only decides
-        WHICH retirement shape is taken — see :meth:`_apply_queued_cwd_move`.
-        """
+        """The reason this runtime could NEVER act on a cwd move, or ``""``."""
+        # The reason this runtime could NEVER act on a cwd move, or ``""``.
+        # ASKED AT THE CALL as well as at the idle point: :func:`notify_move_queued`
+        # answers a tool call with this, so a host that cannot restart the session
+        # anywhere refuses the request immediately instead of queueing one that can
+        # only ever sit there. Busy and a vanished destination are facts of the idle
+        # point and are judged there.
+        # NO VIEWER IS NOT A HOLD ANY MORE. Before the durable handoff, "nobody can
+        # follow" made a move impossible, so this used to record ``no_capable_viewer``
+        # and wait for expiry. The destination is now written to the session's marker
+        # and the next engage of any kind boots there, so the same fact only decides
+        # WHICH retirement shape is taken — see :meth:`_apply_queued_cwd_move`.
         return _cwd_move_host_hold(self._handle)
 
     def _cwd_move_successor_guaranteed(self) -> bool:
-        """Whether some live viewer will adopt the destination and re-engage.
-
-        THE PRECONDITION OF THE WHOLE ACT (agent review round 1, B2). Retiring a
-        session toward a directory nothing will spawn into is how a move leaves a
-        session that boots, retires and exits on every open. A viewer proves it
-        can follow by declaring ``cwd_adoption`` in its auth frame — the same
-        additive-key negotiation every other capability uses — so an older build,
-        a phone viewer and a headless runtime are all honestly "nobody can take
-        this" instead of a guess about what another process does on disconnect.
-
-        EVENTUAL, NOT EAGER (agent review round 2, m-c): a viewer that is parked
-        (a sidebar facade with no refresh callback) adopts the destination on its
-        next engage rather than at once, so the session may sit cold in between.
-        It still converges on the destination and never loops.
-
-        NO VIEWER IS THE ORDINARY HEADLESS CASE, and it no longer blocks anything:
-        it selects the HANDOFF retirement instead (the destination is written to
-        the marker before the runtime stops, so the next engage boots there). This
-        predicate is therefore a routing question — does somebody follow me now,
-        or does the durable record carry the move until the next engage — and not
-        the precondition it used to be.
-        """
+        """Whether some live viewer will adopt the destination and re-engage."""
+        # Whether some live viewer will adopt the destination and re-engage.
+        # THE PRECONDITION OF THE WHOLE ACT (agent review round 1, B2). Retiring a
+        # session toward a directory nothing will spawn into is how a move leaves a
+        # session that boots, retires and exits on every open. A viewer proves it
+        # can follow by declaring ``cwd_adoption`` in its auth frame — the same
+        # additive-key negotiation every other capability uses — so an older build,
+        # a phone viewer and a headless runtime are all honestly "nobody can take
+        # this" instead of a guess about what another process does on disconnect.
+        # EVENTUAL, NOT EAGER (agent review round 2, m-c): a viewer that is parked
+        # (a sidebar facade with no refresh callback) adopts the destination on its
+        # next engage rather than at once, so the session may sit cold in between.
+        # It still converges on the destination and never loops.
+        # NO VIEWER IS THE ORDINARY HEADLESS CASE, and it no longer blocks anything:
+        # it selects the HANDOFF retirement instead (the destination is written to
+        # the marker before the runtime stops, so the next engage boots there). This
+        # predicate is therefore a routing question — does somebody follow me now,
+        # or does the durable record carry the move until the next engage — and not
+        # the precondition it used to be.
         for conn in list(self._clients.values()):
             if conn.kind == "attach" and conn.cwd_adoption:
                 return True
@@ -10594,20 +10434,18 @@ class RuntimeServer:
     async def _note_cwd_move_blocked(
         self, root: Path, cwd_move: Any, intent: Any, reason: str
     ) -> None:
-        """Record, log and ANNOUNCE a hold, once per reason per request.
-
-        THE MARKER IS THE MEMO. The consumer re-reads the intent every tick, so
-        "already recorded" is ``intent.blocked_reason == reason`` on the request
-        in hand — a new request starts with no reason and is announced afresh,
-        which a runtime-wide memo got wrong (agent review round 2, m-a). The
-        watcher ticks twice a second; nothing here runs again until the reason
-        changes.
-
-        THE MEMO IS WRITTEN BEHIND THE JOURNAL, never ahead of it
-        (:func:`_record_cwd_move_hold`), so it cannot claim a notice that was
-        never recorded. What bounds the retries that order would otherwise
-        allow is ``_cwd_move_hold_attempted``, below.
-        """
+        """Record, log and ANNOUNCE a hold, once per reason per request."""
+        # Record, log and ANNOUNCE a hold, once per reason per request.
+        # THE MARKER IS THE MEMO. The consumer re-reads the intent every tick, so
+        # "already recorded" is ``intent.blocked_reason == reason`` on the request
+        # in hand — a new request starts with no reason and is announced afresh,
+        # which a runtime-wide memo got wrong (agent review round 2, m-a). The
+        # watcher ticks twice a second; nothing here runs again until the reason
+        # changes.
+        # THE MEMO IS WRITTEN BEHIND THE JOURNAL, never ahead of it
+        # (:func:`_record_cwd_move_hold`), so it cannot claim a notice that was
+        # never recorded. What bounds the retries that order would otherwise
+        # allow is ``_cwd_move_hold_attempted``, below.
         if intent.blocked_reason == reason:
             return
         attempt = (str(intent.request_id), reason)
@@ -10642,56 +10480,53 @@ class RuntimeServer:
         )
 
     async def _announce_cwd_move(self, text: str, raw: str) -> bool:
-        """Tell the USER now and the AGENT at its next turn. Never raises.
-
-        The pair, its loop discipline and the meaning of the answer are
-        :func:`_announce_cwd_move_on`'s — shared with the boot pass
-        (:func:`hold_unreachable_cwd_move_at_boot`), which announces the same
-        hold before this runtime exists. Here the reduced-host fallback is the
-        runtime's ordinary hop to the session's loop.
-        """
+        """Tell the USER now and the AGENT at its next turn."""
+        # Tell the USER now and the AGENT at its next turn. Never raises.
+        # The pair, its loop discipline and the meaning of the answer are
+        # :func:`_announce_cwd_move_on`'s — shared with the boot pass
+        # (:func:`hold_unreachable_cwd_move_at_boot`), which announces the same
+        # hold before this runtime exists. Here the reduced-host fallback is the
+        # runtime's ordinary hop to the session's loop.
         return await _announce_cwd_move_on(
             self._handle, text, raw, hop_fallback=self._handle_call_on_session_loop
         )
 
     async def _queued_move_watch(self) -> None:
-        """Watch for the queued move's safe point; then pause, announce, retire.
-
-        THE SEQUENCE (design note §5.4), and each step's reason:
-
-        1. THE RECORD GATES EVERYTHING. A ``--cancel-queued``, a fold by the
-           relay, or a commit that overtook this runtime all read the same way:
-           the intent is dead and this stands down. Re-read before every step,
-           so a cancel is still honoured while the move is ``finishing``.
-        2. THE BOUNDARY is ``is_busy`` — the design's own predicate (a live
-           turn, a parked gate, a running goal loop, live subagents and
-           background jobs). The queue refuses to drain turns; it waits for
-           one to end.
-        3. THE LATCH (``begin_retire``) runs its check and its commit as ONE
-           hop, and from there every admission refuses: this is the design's
-           ``paused`` — "quiesced: no new turns admitted".
-        4. THE CLAIM (``move_queue.claim_pause``) writes ``paused`` on the
-           record under the same lock ``--cancel-queued`` takes. It is the
-           cancel point of no return, and doing it in THIS order (latch, then
-           claim) is what makes the cancel race correct: a cancel that wins
-           the lock leaves the claim unwritable, and the latch is then
-           released with ``end_retire`` so the session serves again — a
-           latched runtime left holding a cancelled move would refuse every
-           admission for the rest of its life.
-        5. ANNOUNCE + WINDOW. ``move_pending`` goes to every attached client,
-           then the bounded window (``network.move.attach_window_s``, default
-           30 s) runs. Skipped entirely when NO attach client is registered:
-           there is nobody the window could be for, and every other case pays
-           30 s for an empty room. (A client that attaches during the window
-           is admitted — no fence is held, by design — and hears the
-           retirement below like everyone else.)
-        6. RETIRE: the ordinary ``retiring`` announcement, carrying
-           ``reason: "moved"`` and the destination's name in ``to`` — the
-           frame a client turns into ``MOVED_REASON``, going cold WITHOUT the
-           local re-engage a build refresh would justify — then the ordinary
-           stop request. The copy that follows is the relay's
-           (``network/move_queue.py``); this runtime's part ends here.
-        """
+        """Watch for the queued move's safe point; then pause, announce, retire."""
+        # Watch for the queued move's safe point; then pause, announce, retire.
+        # THE SEQUENCE (design note §5.4), and each step's reason:
+        # 1. THE RECORD GATES EVERYTHING. A ``--cancel-queued``, a fold by the
+        # relay, or a commit that overtook this runtime all read the same way:
+        # the intent is dead and this stands down. Re-read before every step,
+        # so a cancel is still honoured while the move is ``finishing``.
+        # 2. THE BOUNDARY is ``is_busy`` — the design's own predicate (a live
+        # turn, a parked gate, a running goal loop, live subagents and
+        # background jobs). The queue refuses to drain turns; it waits for
+        # one to end.
+        # 3. THE LATCH (``begin_retire``) runs its check and its commit as ONE
+        # hop, and from there every admission refuses: this is the design's
+        # ``paused`` — "quiesced: no new turns admitted".
+        # 4. THE CLAIM (``move_queue.claim_pause``) writes ``paused`` on the
+        # record under the same lock ``--cancel-queued`` takes. It is the
+        # cancel point of no return, and doing it in THIS order (latch, then
+        # claim) is what makes the cancel race correct: a cancel that wins
+        # the lock leaves the claim unwritable, and the latch is then
+        # released with ``end_retire`` so the session serves again — a
+        # latched runtime left holding a cancelled move would refuse every
+        # admission for the rest of its life.
+        # 5. ANNOUNCE + WINDOW. ``move_pending`` goes to every attached client,
+        # then the bounded window (``network.move.attach_window_s``, default
+        # 30 s) runs. Skipped entirely when NO attach client is registered:
+        # there is nobody the window could be for, and every other case pays
+        # 30 s for an empty room. (A client that attaches during the window
+        # is admitted — no fence is held, by design — and hears the
+        # retirement below like everyone else.)
+        # 6. RETIRE: the ordinary ``retiring`` announcement, carrying
+        # ``reason: "moved"`` and the destination's name in ``to`` — the
+        # frame a client turns into ``MOVED_REASON``, going cold WITHOUT the
+        # local re-engage a build refresh would justify — then the ordinary
+        # stop request. The copy that follows is the relay's
+        # (``network/move_queue.py``); this runtime's part ends here.
         try:
             await self._queued_move_run()
         except asyncio.CancelledError:
@@ -10719,17 +10554,16 @@ class RuntimeServer:
             self._queued_move_stage = ""
 
     async def _queued_move_run(self) -> None:
-        """One pass's loop body — split from the wrapper for the try/finally above.
-
-        THE CWD INTENT IS POLLED, NOT SAMPLED (agent review round 1, B1; UX round
-        1, U1). A tool call queues a move MID-TURN, so the first tick after it is
-        always "not at a boundary yet": a watcher that returned there would leave
-        the intent to whatever later start happened to occur, which in practice
-        was the next process boot. A queued intent therefore keeps this loop
-        alive until it is acted on, cancelled, expired or the runtime goes away,
-        and the plain "nothing queued" case still returns on the first tick — the
-        cost this loop is allowed to pay in an idle runtime is exactly zero.
-        """
+        """One pass's loop body — split from the wrapper for the try/finally above."""
+        # One pass's loop body — split from the wrapper for the try/finally above.
+        # THE CWD INTENT IS POLLED, NOT SAMPLED (agent review round 1, B1; UX round
+        # 1, U1). A tool call queues a move MID-TURN, so the first tick after it is
+        # always "not at a boundary yet": a watcher that returned there would leave
+        # the intent to whatever later start happened to occur, which in practice
+        # was the next process boot. A queued intent therefore keeps this loop
+        # alive until it is acted on, cancelled, expired or the runtime goes away,
+        # and the plain "nothing queued" case still returns on the first tick — the
+        # cost this loop is allowed to pay in an idle runtime is exactly zero.
         from pathlib import Path
 
         from local_operator.network import move_queue
@@ -10894,22 +10728,19 @@ class RuntimeServer:
             return
 
     async def _already_admitted(self, op: str, frame: dict[str, Any]) -> bool:
-        """Is this a retry of a turn the transcript already carries?
-
-        Only ``prompt`` carries a durable, append-only identity, so only it can
-        be answered from the transcript. ``steer`` is deliberately excluded:
-        its idempotency is the handle's own reservation map, and a steer is not
-        an append-only user row to match against.
-
-        Optional capability, probed — a reduced handle without it simply never
-        reports a duplicate, which is the pre-idempotency behaviour; the same
-        probe failing for any other reason answers ``False`` for the same
-        reason (never fail a turn over a dedupe probe).
-
-        ASYNC, and hopped, because the read is the transcript's and the
-        transcript belongs to the session's loop — the same rule as the retire
-        probes below, through the same helper.
-        """
+        """Is this a retry of a turn the transcript already carries?."""
+        # Is this a retry of a turn the transcript already carries?
+        # Only ``prompt`` carries a durable, append-only identity, so only it can
+        # be answered from the transcript. ``steer`` is deliberately excluded:
+        # its idempotency is the handle's own reservation map, and a steer is not
+        # an append-only user row to match against.
+        # Optional capability, probed — a reduced handle without it simply never
+        # reports a duplicate, which is the pre-idempotency behaviour; the same
+        # probe failing for any other reason answers ``False`` for the same
+        # reason (never fail a turn over a dedupe probe).
+        # ASYNC, and hopped, because the read is the transcript's and the
+        # transcript belongs to the session's loop — the same rule as the retire
+        # probes below, through the same helper.
         if op != "prompt":
             return False
         command_id = str(frame.get("command_id") or "")
@@ -10932,21 +10763,19 @@ class RuntimeServer:
         *,
         deliver: Callable[[str], None] | None = None,
     ) -> str | AckDetail | ProfileActionReply:
-        """``_dispatch`` with THIS connection's authority, for a seam that takes it.
-
-        The probe rather than a plain call for the reason ``_accepts_kw`` exists:
-        test rigs replace ``_dispatch`` outright to raise a chosen exception and
-        exercise the error-frame machinery (``test_server_registry_error_count``),
-        and those doubles take the two arguments the method took before a
-        connection's authority had to travel with the frame. A double is an
-        injected collaborator, not a caller to be migrated — the fallback below is
-        the identical call every one of them has always received.
-
-        ``deliver`` rides the same probe, and for the same reason: it is the one
-        ``complete_aside`` stream sink, built by the CALLER so the target
-        connection and the request id stay the caller's facts. A double that
-        predates it must keep being called with the arguments it takes.
-        """
+        """``_dispatch`` with THIS connection's authority, for a seam that takes it."""
+        # ``_dispatch`` with THIS connection's authority, for a seam that takes it.
+        # The probe rather than a plain call for the reason ``_accepts_kw`` exists:
+        # test rigs replace ``_dispatch`` outright to raise a chosen exception and
+        # exercise the error-frame machinery (``test_server_registry_error_count``),
+        # and those doubles take the two arguments the method took before a
+        # connection's authority had to travel with the frame. A double is an
+        # injected collaborator, not a caller to be migrated — the fallback below is
+        # the identical call every one of them has always received.
+        # ``deliver`` rides the same probe, and for the same reason: it is the one
+        # ``complete_aside`` stream sink, built by the CALLER so the target
+        # connection and the request id stay the caller's facts. A double that
+        # predates it must keep being called with the arguments it takes.
         kwargs: dict[str, Any] = {}
         if _accepts_kw(self._dispatch, "authority"):
             # THE ASK-ANSWER PROOF (forged-surface fix). An ask answer is an
@@ -11050,20 +10879,18 @@ class RuntimeServer:
         loc_transport_verified: bool = False,
         loc_local_operator: bool = False,
     ) -> str | AckDetail | ProfileActionReply:
-        """Run one control op and return its receipt.
-
-        ``authority`` is the CONNECTION's, carried into the payload seam so a gate
-        can weigh the caller rather than assume the loopback reading (round 1's V2
-        survived its first fix by exactly that assumption).
-
-        ``deliver`` is the frame sink for the ONE op that answers with a STREAM
-        rather than a single receipt (``complete_aside``). It exists so the
-        dispatcher keeps holding no ``conn`` — see ``_on_request``'s note on the
-        relay toggles, which are handled there for the same reason — while the
-        chunks still reach the connection that ASKED. The CALLER builds it, so
-        the target connection and the request id stay the caller's facts, and the
-        dispatcher is handed one opaque callable.
-        """
+        """Run one control op and return its receipt."""
+        # Run one control op and return its receipt.
+        # ``authority`` is the CONNECTION's, carried into the payload seam so a gate
+        # can weigh the caller rather than assume the loopback reading (round 1's V2
+        # survived its first fix by exactly that assumption).
+        # ``deliver`` is the frame sink for the ONE op that answers with a STREAM
+        # rather than a single receipt (``complete_aside``). It exists so the
+        # dispatcher keeps holding no ``conn`` — see ``_on_request``'s note on the
+        # relay toggles, which are handled there for the same reason — while the
+        # chunks still reach the connection that ASKED. The CALLER builds it, so
+        # the target connection and the request id stay the caller's facts, and the
+        # dispatcher is handed one opaque callable.
         from local_operator.mobile.types import has_image_refs, validate_control_frame
 
         # G5 rule 1: no op ever reads a frame-supplied mesh origin stamp.
@@ -12222,25 +12049,23 @@ class RuntimeServer:
         peer_cycle_capable: bool = False,
         actor: str | None = None,
     ) -> Any:
-        """Structured-answer ops: the return value becomes the ``result`` data.
-
-        ``actor`` is the connection's ``operator-<surface>`` token (the one
-        ``job_cancel`` stamps as ``by=``), read off the connection by the reader
-        loop for the same reason ``locality`` is; a routed ``/jobs cancel`` on a
-        task row stamps it as the record's ``ended_by``.
-
-        ``consumers`` is the calling connection's declared
-        ``slash_consumers`` set (``None`` when the auth frame omitted it),
-        carried here for the same reason ``locality`` is: it is a property of
-        the CONNECTION, not of the frame, and only the handle can act on it.
-        ``audit_capable`` is a third of the same kind — whether this viewer
-        negotiated ``display-history-audit-v1`` — and it decides whether a
-        display page may carry the audit fields at all. ``entry_times_capable`` is
-        its twin for ``display-history-entry-times-v1``: whether a page may carry
-        the ``{entry id: ts}`` join. ``input_capable`` is
-        the fourth: whether this viewer negotiated ``input-mode-v1``, which
-        decides whether the two message-level carriage keys may ride a page.
-        """
+        """Structured-answer ops: the return value becomes the ``result`` data."""
+        # Structured-answer ops: the return value becomes the ``result`` data.
+        # ``actor`` is the connection's ``operator-<surface>`` token (the one
+        # ``job_cancel`` stamps as ``by=``), read off the connection by the reader
+        # loop for the same reason ``locality`` is; a routed ``/jobs cancel`` on a
+        # task row stamps it as the record's ``ended_by``.
+        # ``consumers`` is the calling connection's declared
+        # ``slash_consumers`` set (``None`` when the auth frame omitted it),
+        # carried here for the same reason ``locality`` is: it is a property of
+        # the CONNECTION, not of the frame, and only the handle can act on it.
+        # ``audit_capable`` is a third of the same kind — whether this viewer
+        # negotiated ``display-history-audit-v1`` — and it decides whether a
+        # display page may carry the audit fields at all. ``entry_times_capable`` is
+        # its twin for ``display-history-entry-times-v1``: whether a page may carry
+        # the ``{entry id: ts}`` join. ``input_capable`` is
+        # the fourth: whether this viewer negotiated ``input-mode-v1``, which
+        # decides whether the two message-level carriage keys may ride a page.
         h = self._handle
         if op == "fork_snapshot":
             # Fork destinations are resumed from this machine's session store.
@@ -12776,25 +12601,23 @@ class RuntimeServer:
     def _enqueue_client_frame(
         self, conn: _ClientConn, frame: dict[str, Any], *, drop_on_overflow: bool = True
     ) -> bool:
-        """Queue one state/event frame on the connection's sole ordered FIFO.
-
-        ORDERING IS THE POINT of routing a frame through here rather than
-        writing it directly: this FIFO feeds one drain task, the connection's
-        single writer, so two frames enqueued in order are written in order no
-        matter how the scheduler interleaves the producers. ``_send_to`` has no
-        such property — it serialises on ``send_lock``, but it cannot order
-        itself against frames still QUEUED — which is why the ``complete_aside``
-        receipt, whose chunks arrive through this FIFO, is enqueued here rather
-        than written (see the ack branch in ``_on_request``).
-
-        Returns whether the frame is now accounted for. ``True``: it is on the
-        FIFO — or the overflow drop removed the connection, which takes the
-        frame with it, so the caller must NOT write it anywhere else either
-        way. ``False`` is reachable only with ``drop_on_overflow=False`` and
-        means the FIFO stayed full even after a lossless fold: the frame was
-        NOT queued. The aside receipt must then be sent another way; a daemon
-        sidecar can be skipped without disrupting its ordinary projections.
-        """
+        """Queue one state/event frame on the connection's sole ordered FIFO."""
+        # Queue one state/event frame on the connection's sole ordered FIFO.
+        # ORDERING IS THE POINT of routing a frame through here rather than
+        # writing it directly: this FIFO feeds one drain task, the connection's
+        # single writer, so two frames enqueued in order are written in order no
+        # matter how the scheduler interleaves the producers. ``_send_to`` has no
+        # such property — it serialises on ``send_lock``, but it cannot order
+        # itself against frames still QUEUED — which is why the ``complete_aside``
+        # receipt, whose chunks arrive through this FIFO, is enqueued here rather
+        # than written (see the ack branch in ``_on_request``).
+        # Returns whether the frame is now accounted for. ``True``: it is on the
+        # FIFO — or the overflow drop removed the connection, which takes the
+        # frame with it, so the caller must NOT write it anywhere else either
+        # way. ``False`` is reachable only with ``drop_on_overflow=False`` and
+        # means the FIFO stayed full even after a lossless fold: the frame was
+        # NOT queued. The aside receipt must then be sent another way; a daemon
+        # sidecar can be skipped without disrupting its ordinary projections.
         # THE chokepoint for both relay frame types: ``frontend_update`` and
         # ``event`` both arrive here, so guarding once covers both and no
         # future relay caller can bypass it by forgetting to check. (The
@@ -12875,39 +12698,36 @@ class RuntimeServer:
             pass
 
     def _aside_delta_sink(self, conn: _ClientConn, req: Any) -> Callable[[str], None]:
-        """The per-request sink ``complete_aside`` streams its chunks through.
-
-        TWO FACTS ARE LOAD-BEARING, and they are the ones ``_relay_event``
-        documents one method up:
-
-        * the frame goes to the CONNECTION THAT ASKED, NEVER to the fan-out.
-          An aside is a private question ("explain this model"); its text is not
-          the session's event stream, so ``_clients`` is not consulted and a
-          second viewer of the same conversation sees nothing of it HERE. That
-          claim is scoped to this hop on purpose: the next one — a host
-          forwarding to its renderers — is a fan-out of its own, and it is
-          addressed for the same reason
-          (``DesktopSessionBridge.publish_to_subscription``); a reader who takes
-          this paragraph as a statement about the whole path would be reading it
-          one hop too far.
-        * the callback fires on the SESSION's loop, not this one:
-          ``ServingSessionHandle.complete_aside`` is marshalled there whole, so
-          the ``on_delta`` calls inside ``Session.complete_aside`` run on that
-          thread. The one write below hops back with ``call_soon_threadsafe``
-          (a direct ``conn.event_queue.put_nowait`` from here would be a
-          cross-thread mutation of an ``asyncio.Queue``). The hop preserves
-          emission order AMONG chunks — single producer — but its EXECUTION can
-          lag the op's completion: on 3.13 the completion wakeup can pass
-          callbacks appended earlier from this thread, so the receipt cannot
-          infer "my chunks are queued" from having returned. That inference is
-          the counted flush instead: each send increments here, the enqueue
-          callback releases it, and ``_await_aside_flush`` waits for zero.
-
-        The frame is built fresh per chunk rather than mutated in place because
-        ``_enqueue_client_frame`` runs the wire size fit over it, and a shared
-        nested ``data`` dict is exactly the aliasing a future fit pass could
-        rewrite under a frame already queued.
-        """
+        """The per-request sink ``complete_aside`` streams its chunks through."""
+        # The per-request sink ``complete_aside`` streams its chunks through.
+        # TWO FACTS ARE LOAD-BEARING, and they are the ones ``_relay_event``
+        # documents one method up:
+        # * the frame goes to the CONNECTION THAT ASKED, NEVER to the fan-out.
+        # An aside is a private question ("explain this model"); its text is not
+        # the session's event stream, so ``_clients`` is not consulted and a
+        # second viewer of the same conversation sees nothing of it HERE. That
+        # claim is scoped to this hop on purpose: the next one — a host
+        # forwarding to its renderers — is a fan-out of its own, and it is
+        # addressed for the same reason
+        # (``DesktopSessionBridge.publish_to_subscription``); a reader who takes
+        # this paragraph as a statement about the whole path would be reading it
+        # one hop too far.
+        # * the callback fires on the SESSION's loop, not this one:
+        # ``ServingSessionHandle.complete_aside`` is marshalled there whole, so
+        # the ``on_delta`` calls inside ``Session.complete_aside`` run on that
+        # thread. The one write below hops back with ``call_soon_threadsafe``
+        # (a direct ``conn.event_queue.put_nowait`` from here would be a
+        # cross-thread mutation of an ``asyncio.Queue``). The hop preserves
+        # emission order AMONG chunks — single producer — but its EXECUTION can
+        # lag the op's completion: on 3.13 the completion wakeup can pass
+        # callbacks appended earlier from this thread, so the receipt cannot
+        # infer "my chunks are queued" from having returned. That inference is
+        # the counted flush instead: each send increments here, the enqueue
+        # callback releases it, and ``_await_aside_flush`` waits for zero.
+        # The frame is built fresh per chunk rather than mutated in place because
+        # ``_enqueue_client_frame`` runs the wire size fit over it, and a shared
+        # nested ``data`` dict is exactly the aliasing a future fit pass could
+        # rewrite under a frame already queued.
 
         def send(delta: str) -> None:
             loop = self._loop
@@ -12967,17 +12787,16 @@ class RuntimeServer:
                 event.set()
 
     async def _await_aside_flush(self, conn: _ClientConn, req: Any) -> None:
-        """Block the receipt until every counted chunk of ``req`` is in the FIFO.
-
-        THE COUNTER IS THE TRUTH; the waker is only a waker, and it is
-        registered BEFORE the re-check, so a release landing between check and
-        wait cannot be missed. Both sides of that race run on this loop — the
-        sink's increments all happen before the op returns, while this wait
-        starts after — and the double-check holds the same lock the release
-        does, so no interleaving of the two can lose a wakeup. The wait itself
-        is bounded by work already scheduled on this loop (non-blocking
-        enqueues), never by the network.
-        """
+        """Block the receipt until every counted chunk of ``req`` is in the FIFO."""
+        # Block the receipt until every counted chunk of ``req`` is in the FIFO.
+        # THE COUNTER IS THE TRUTH; the waker is only a waker, and it is
+        # registered BEFORE the re-check, so a release landing between check and
+        # wait cannot be missed. Both sides of that race run on this loop — the
+        # sink's increments all happen before the op returns, while this wait
+        # starts after — and the double-check holds the same lock the release
+        # does, so no interleaving of the two can lose a wakeup. The wait itself
+        # is bounded by work already scheduled on this loop (non-blocking
+        # enqueues), never by the network.
         with conn.aside_flush_lock:
             if not conn.pending_aside_deltas.get(req):
                 return
@@ -13004,18 +12823,16 @@ class RuntimeServer:
         )
 
     def _relay_on_loop(self, data: dict[str, Any]) -> None:
-        """Fan one serialized AgentEvent out to event-subscribed attach clients.
-
-        Folding into the live-turn tracker and snapshotting the recipient set
-        happen SYNCHRONOUSLY here — that, plus the seed block in
-        ``_on_connection``, is what makes a mid-turn join gapless (see the
-        comment there). Each connection owns one bounded FIFO writer: a slow
-        follower cannot delay healthy peers or accumulate tasks indefinitely,
-        while a healthy follower receives every frame in emission order.
-
-        A daemon can opt in to the validated sidecar alone; it never receives
-        raw events and its existing projection stream is unchanged.
-        """
+        """Fan one serialized AgentEvent out to event-subscribed attach clients."""
+        # Fan one serialized AgentEvent out to event-subscribed attach clients.
+        # Folding into the live-turn tracker and snapshotting the recipient set
+        # happen SYNCHRONOUSLY here — that, plus the seed block in
+        # ``_on_connection``, is what makes a mid-turn join gapless (see the
+        # comment there). Each connection owns one bounded FIFO writer: a slow
+        # follower cannot delay healthy peers or accumulate tasks indefinitely,
+        # while a healthy follower receives every frame in emission order.
+        # A daemon can opt in to the validated sidecar alone; it never receives
+        # raw events and its existing projection stream is unchanged.
         if self._closed.is_set():
             return
         # A muted connection (``EVENT_MUTE_CAPABILITY``) is filtered PER EVENT,
@@ -13075,106 +12892,98 @@ class RuntimeServer:
                 self._enqueue_client_frame(conn, frame)
 
     def _compact_event_queue(self, conn: _ClientConn) -> bool:
-        """Fold the delta-grade and compose frame families in place.
-
-        Merges runs of same-stream ``message_update``, ``reasoning_delta`` and
-        ``aside_delta`` frames, and keeps only the NEWEST ``tool_call_compose``
-        per ``tool_call_id``. Which frames belong to one stream is
-        :func:`mergeable_frame_key`'s rule (it delegates to
-        :func:`mergeable_delta_key` for the event families), and it is the only
-        family-specific thing here apart from the head it rebuilds: the size
-        accounting below is delta-sized and therefore family-agnostic.
-
-        ``aside_delta`` IS A THIRD DELTA FAMILY AND THE SAME ARITHMETIC COVERS
-        IT. One ``complete_aside`` streams a fragment per token, all but the last
-        of which are pure progress — the aside's authoritative text is the POST
-        receipt — so an unmergeable aside run is the reasoning family's failure
-        mode again, on the surface whose slow reader is the phone: with
-        ``_EVENT_QUEUE_MAX`` at 64 a stalled quick-ask takes
-        ``event queue overflow`` instead of being compacted. The fold itself
-        needs no special case for it: the same ``delta`` is concatenated, in
-        arrival order, and only frames from the SAME request fold together (the
-        request id is the stream — see :func:`mergeable_frame_key`).
-
-        All three are lossless by construction. For ``message_update`` the later
-        event's ``message`` already contains the earlier one's text, and
-        concatenating ``delta`` preserves the append contract UIs rely on. For
-        ``reasoning_delta`` there is no accumulated payload at all — the frame
-        carries one fragment, a ``message_id`` both frames agree on, and the
-        same concatenation reproduces the two fragments in arrival order; this
-        matters as much as it does for text, because reasoning arrives once per
-        token, and a long-thinking turn is thousands of frames, so without the
-        fold a stalled viewer's FIFO fills with incompressible reasoning frames
-        and is dropped — the same failure the compose fold below was written
-        for. ``aside_delta`` is that case again, one fragment per token of an
-        answer the viewer is watching arrive. For
-        ``tool_call_compose`` the argument is the one ``_fold_live_event``
-        (``frontend_state.py``) already relies on for the reconnect seed: a
-        compose frame is a SNAPSHOT of a call being dictated (``tool_name``,
-        CUMULATIVE ``argument_bytes``, ``intent``), never a delta, so an older
-        frame carries nothing the newer one lacks. Returns whether any room was
-        freed. Runs synchronously on the runtime loop, so the drain task cannot
-        observe a half-compacted queue.
-
-        WHY THE COMPOSE FOLD EXISTS. Without it these frames are
-        incompressible — each carries a distinct ``tool_call_id`` and a growing
-        ``argument_bytes`` — so a viewer stalled during a tool-argument
-        dictation fills its whole FIFO with frames compaction cannot touch,
-        frees nothing, and is dropped with ``event queue overflow``. That is
-        not hypothetical: at three concurrent calls the measured compose rate
-        is 16.0 frames/s, which overflows ``_EVENT_QUEUE_MAX`` in ~4.0 s —
-        BEFORE ``_TUI_SEND_TIMEOUT_S`` (5.0 s) can be reached, so the timeout
-        raised from 1.0 s specifically to stop dropping stalled TUI viewers was
-        bypassed for exactly the multi-call case it was meant to protect. The
-        dropped viewer re-attaches, its seed re-mounts the composing rows, and
-        nothing ever adopts or retires them: the user sees several tool cards
-        frozen at one identical elapsed time on calls that in fact ran fine.
-        Folding bounds the queue at ONE entry per in-flight call regardless of
-        how long the dictation runs, which closes the class; raising
-        ``_EVENT_QUEUE_MAX`` would only buy a linear factor against an
-        unbounded dictation and re-open the memory question the bound exists
-        for.
-
-        THE COMPOSE FOLD REPLACES IN PLACE AND NEVER APPENDS. The newer frame
-        takes the retained slot's FIFO position, and the fold is abandoned for
-        a call as soon as any OTHER frame for that same ``tool_call_id`` goes
-        by (``tool_execution_start``/``_update``/``_end``). Both halves are
-        load-bearing: appending would let a compose frame arrive after the
-        start that ends composition, and folding across an intervening start
-        would move a compose frame BACK past it. Either way the viewer adopts
-        out of order and can re-mount a composing row for a call that is
-        already executing — the stranded row this fold exists to prevent.
-
-        A COMPOSE KEY IS ONLY UNIQUE WITHIN ONE MODEL STEP, so two further
-        guards keep a recycled key from folding across one. The id may be a
-        placeholder (``compose:{index}``) derived from ``tool_states``, which
-        ``harness/loop.py`` scopes to a single ``_model_turn`` — one STEP of a
-        turn, not the whole run — so ``compose:0`` recurs on every tool-calling
-        step. A step boundary (``turn_start``/``turn_end``) clears every slot,
-        and independently a fold is refused when ``argument_bytes`` goes
-        BACKWARDS, which cannot happen within a call and so proves the key was
-        reused. Only clearing on ``agent_start``/``agent_end`` guarded the run
-        boundary while leaving the step boundary — the common one — open
-        (review R1).
-
-        A MERGE THAT WOULD NOT FIT IS REFUSED, and that check cannot be
-        skipped on the grounds that everything in this queue already passed
-        ``relay_frame_or_degraded``. It did — individually. Merging is the one
-        operation here that makes a frame BIGGER than anything the guard was
-        shown, so it can assemble individually-legal frames into an
-        unreadable one downstream of the only guard: 20 frames of 908,157 B
-        merged to 1,060,157 B and killed a real pump, and at 1 KiB deltas a
-        full 64-frame queue merged to 1,109,802 B — within 20 KB of the frame
-        that killed the operator's socket. The trigger is precisely the burst
-        this method exists to absorb.
-
-        REFUSED, not degraded, because refusing is lossless: both frames are
-        individually sendable, so keeping them apart costs one queue slot and
-        no content, while degrading would throw away deltas the viewer needs.
-        Refusing can leave nothing compacted, and that is the honest answer —
-        the caller then drops a client it genuinely cannot serve, which is the
-        documented slow-reader path rather than a silently broken socket.
-        """
+        """Fold the delta-grade and compose frame families in place."""
+        # Fold the delta-grade and compose frame families in place.
+        # Merges runs of same-stream ``message_update``, ``reasoning_delta`` and
+        # ``aside_delta`` frames, and keeps only the NEWEST ``tool_call_compose``
+        # per ``tool_call_id``. Which frames belong to one stream is
+        # :func:`mergeable_frame_key`'s rule (it delegates to
+        # :func:`mergeable_delta_key` for the event families), and it is the only
+        # family-specific thing here apart from the head it rebuilds: the size
+        # accounting below is delta-sized and therefore family-agnostic.
+        # ``aside_delta`` IS A THIRD DELTA FAMILY AND THE SAME ARITHMETIC COVERS
+        # IT. One ``complete_aside`` streams a fragment per token, all but the last
+        # of which are pure progress — the aside's authoritative text is the POST
+        # receipt — so an unmergeable aside run is the reasoning family's failure
+        # mode again, on the surface whose slow reader is the phone: with
+        # ``_EVENT_QUEUE_MAX`` at 64 a stalled quick-ask takes
+        # ``event queue overflow`` instead of being compacted. The fold itself
+        # needs no special case for it: the same ``delta`` is concatenated, in
+        # arrival order, and only frames from the SAME request fold together (the
+        # request id is the stream — see :func:`mergeable_frame_key`).
+        # All three are lossless by construction. For ``message_update`` the later
+        # event's ``message`` already contains the earlier one's text, and
+        # concatenating ``delta`` preserves the append contract UIs rely on. For
+        # ``reasoning_delta`` there is no accumulated payload at all — the frame
+        # carries one fragment, a ``message_id`` both frames agree on, and the
+        # same concatenation reproduces the two fragments in arrival order; this
+        # matters as much as it does for text, because reasoning arrives once per
+        # token, and a long-thinking turn is thousands of frames, so without the
+        # fold a stalled viewer's FIFO fills with incompressible reasoning frames
+        # and is dropped — the same failure the compose fold below was written
+        # for. ``aside_delta`` is that case again, one fragment per token of an
+        # answer the viewer is watching arrive. For
+        # ``tool_call_compose`` the argument is the one ``_fold_live_event``
+        # (``frontend_state.py``) already relies on for the reconnect seed: a
+        # compose frame is a SNAPSHOT of a call being dictated (``tool_name``,
+        # CUMULATIVE ``argument_bytes``, ``intent``), never a delta, so an older
+        # frame carries nothing the newer one lacks. Returns whether any room was
+        # freed. Runs synchronously on the runtime loop, so the drain task cannot
+        # observe a half-compacted queue.
+        # WHY THE COMPOSE FOLD EXISTS. Without it these frames are
+        # incompressible — each carries a distinct ``tool_call_id`` and a growing
+        # ``argument_bytes`` — so a viewer stalled during a tool-argument
+        # dictation fills its whole FIFO with frames compaction cannot touch,
+        # frees nothing, and is dropped with ``event queue overflow``. That is
+        # not hypothetical: at three concurrent calls the measured compose rate
+        # is 16.0 frames/s, which overflows ``_EVENT_QUEUE_MAX`` in ~4.0 s —
+        # BEFORE ``_TUI_SEND_TIMEOUT_S`` (5.0 s) can be reached, so the timeout
+        # raised from 1.0 s specifically to stop dropping stalled TUI viewers was
+        # bypassed for exactly the multi-call case it was meant to protect. The
+        # dropped viewer re-attaches, its seed re-mounts the composing rows, and
+        # nothing ever adopts or retires them: the user sees several tool cards
+        # frozen at one identical elapsed time on calls that in fact ran fine.
+        # Folding bounds the queue at ONE entry per in-flight call regardless of
+        # how long the dictation runs, which closes the class; raising
+        # ``_EVENT_QUEUE_MAX`` would only buy a linear factor against an
+        # unbounded dictation and re-open the memory question the bound exists
+        # for.
+        # THE COMPOSE FOLD REPLACES IN PLACE AND NEVER APPENDS. The newer frame
+        # takes the retained slot's FIFO position, and the fold is abandoned for
+        # a call as soon as any OTHER frame for that same ``tool_call_id`` goes
+        # by (``tool_execution_start``/``_update``/``_end``). Both halves are
+        # load-bearing: appending would let a compose frame arrive after the
+        # start that ends composition, and folding across an intervening start
+        # would move a compose frame BACK past it. Either way the viewer adopts
+        # out of order and can re-mount a composing row for a call that is
+        # already executing — the stranded row this fold exists to prevent.
+        # A COMPOSE KEY IS ONLY UNIQUE WITHIN ONE MODEL STEP, so two further
+        # guards keep a recycled key from folding across one. The id may be a
+        # placeholder (``compose:{index}``) derived from ``tool_states``, which
+        # ``harness/loop.py`` scopes to a single ``_model_turn`` — one STEP of a
+        # turn, not the whole run — so ``compose:0`` recurs on every tool-calling
+        # step. A step boundary (``turn_start``/``turn_end``) clears every slot,
+        # and independently a fold is refused when ``argument_bytes`` goes
+        # BACKWARDS, which cannot happen within a call and so proves the key was
+        # reused. Only clearing on ``agent_start``/``agent_end`` guarded the run
+        # boundary while leaving the step boundary — the common one — open
+        # (review R1).
+        # A MERGE THAT WOULD NOT FIT IS REFUSED, and that check cannot be
+        # skipped on the grounds that everything in this queue already passed
+        # ``relay_frame_or_degraded``. It did — individually. Merging is the one
+        # operation here that makes a frame BIGGER than anything the guard was
+        # shown, so it can assemble individually-legal frames into an
+        # unreadable one downstream of the only guard: 20 frames of 908,157 B
+        # merged to 1,060,157 B and killed a real pump, and at 1 KiB deltas a
+        # full 64-frame queue merged to 1,109,802 B — within 20 KB of the frame
+        # that killed the operator's socket. The trigger is precisely the burst
+        # this method exists to absorb.
+        # REFUSED, not degraded, because refusing is lossless: both frames are
+        # individually sendable, so keeping them apart costs one queue slot and
+        # no content, while degrading would throw away deltas the viewer needs.
+        # Refusing can leave nothing compacted, and that is the honest answer —
+        # the caller then drops a client it genuinely cannot serve, which is the
+        # documented slow-reader path rather than a silently broken socket.
         frames: list[dict[str, Any]] = []
         while True:
             try:
@@ -13433,21 +13242,19 @@ class RuntimeServer:
     def _projection_recipients(
         self, *, include_unwatched_daemons: bool = False
     ) -> list[_ClientConn]:
-        """Who still wants projection *repaints*.
-
-        A client that declared ``events`` AND ``frontend_state`` is a full-TUI
-        viewer: it consumes ``frontend_sync`` / ``frontend_update`` / ``event``
-        and discards projections (``AttachedSession._dial`` installs
-        ``lambda _projection: None``). Pushing 100–900 KB × ~20 Hz onto that
-        socket is what filled the kernel buffer and tripped ``_SEND_TIMEOUT_S``.
-        The welcome (``_push_to``) still goes to everyone — ``AttachClient.connect``
-        reads it as the identity check. Daemon and legacy v3/v4-only attach
-        clients keep receiving repaints byte-for-byte.
-
-        Desktop uses the same two flags and the same no-op projection
-        callback (confirmed: ``desktop_sessions.py`` consumes events +
-        frontend_state, nothing keys on ``op == "projection"`` after welcome).
-        """
+        """Who still wants projection *repaints*."""
+        # Who still wants projection *repaints*.
+        # A client that declared ``events`` AND ``frontend_state`` is a full-TUI
+        # viewer: it consumes ``frontend_sync`` / ``frontend_update`` / ``event``
+        # and discards projections (``AttachedSession._dial`` installs
+        # ``lambda _projection: None``). Pushing 100–900 KB × ~20 Hz onto that
+        # socket is what filled the kernel buffer and tripped ``_SEND_TIMEOUT_S``.
+        # The welcome (``_push_to``) still goes to everyone — ``AttachClient.connect``
+        # reads it as the identity check. Daemon and legacy v3/v4-only attach
+        # clients keep receiving repaints byte-for-byte.
+        # Desktop uses the same two flags and the same no-op projection
+        # callback (confirmed: ``desktop_sessions.py`` consumes events +
+        # frontend_state, nothing keys on ``op == "projection"`` after welcome).
         return [
             conn
             for conn in list(self._clients.values())
@@ -13554,15 +13361,14 @@ class RuntimeServer:
             logger.warning("session runtime: post-switch refresh failed", exc_info=True)
 
     async def _push(self, *, force_unwatched: bool = False) -> None:
-        """Broadcast projection repaints, preserving daemon bytes exactly.
-
-        Full-TUI attach clients are skipped (see ``_projection_recipients``).
-        Phone daemon frames stay byte-identical. ``force_unwatched=True`` is
-        reserved for explicit ``op == "snapshot"`` requests and explicit
-        daemon-initiated RPCs so an unwatched watch-gated daemon still receives
-        its requested projection while unsolicited background repaints stay
-        suppressed.
-        """
+        """Broadcast projection repaints, preserving daemon bytes exactly."""
+        # Broadcast projection repaints, preserving daemon bytes exactly.
+        # Full-TUI attach clients are skipped (see ``_projection_recipients``).
+        # Phone daemon frames stay byte-identical. ``force_unwatched=True`` is
+        # reserved for explicit ``op == "snapshot"`` requests and explicit
+        # daemon-initiated RPCs so an unwatched watch-gated daemon still receives
+        # its requested projection while unsolicited background repaints stay
+        # suppressed.
         # FIRST, ahead of the no-recipients return: a detached owner has nobody
         # to repaint, but `lop sessions` still reads its record.
         self._republish_identity()
@@ -13625,16 +13431,15 @@ class RuntimeServer:
             await self._push_unwatched_status_meta()
 
     def _projection_payload(self) -> dict[str, Any]:
-        """The broadcast frame, capped to the soft size limit.
-
-        The daemon's control reader drops any line past 1 MB, so an oversized
-        projection is a silently lost repaint — and a flood of them starves
-        the daemon loop for every other session. ``cap_projection_frame``
-        degrades optional payload tiers (subagent text previews, transcript
-        expand details, then the transcript tail) until the frame fits, so a
-        busy deep-roster session degrades gracefully instead of wedging the
-        whole relay. The projection itself is never mutated.
-        """
+        """The broadcast frame, capped to the soft size limit."""
+        # The broadcast frame, capped to the soft size limit.
+        # The daemon's control reader drops any line past 1 MB, so an oversized
+        # projection is a silently lost repaint — and a flood of them starves
+        # the daemon loop for every other session. ``cap_projection_frame``
+        # degrades optional payload tiers (subagent text previews, transcript
+        # expand details, then the transcript tail) until the frame fits, so a
+        # busy deep-roster session degrades gracefully instead of wedging the
+        # whole relay. The projection itself is never mutated.
         from local_operator.mobile.projection import cap_projection_frame
 
         # RE-DATE BEFORE SERIALIZING, through the fold the EVENTS REACH. The
@@ -13681,21 +13486,19 @@ class RuntimeServer:
         return ordinary
 
     async def _push_to(self, conn: _ClientConn) -> None:
-        """The welcome form of a push: one frame to one connection.
-
-        The ONE frame that may also carry the operator capability's handshake
-        proof (issue #1310) — deliberately here and not in ``_projection_frame``,
-        which every repaint goes through: the proof is per CONNECTION and belongs
-        to the frame that decides whether the client will present anything at
-        all. A client that sees no proof (this runtime holds no capability, or
-        the client offered no nonce) presents nothing, which is the fail-closed
-        reading of a runtime nobody handed one to.
-
-        WHICH frame is the welcome is ``_welcome_frame``'s decision, not this
-        method's: a full-TUI/desktop attach reads the projection for its
-        identity and discards the payload, and that payload is built and capped
-        inline on the serving loop.
-        """
+        """The welcome form of a push: one frame to one connection."""
+        # The welcome form of a push: one frame to one connection.
+        # The ONE frame that may also carry the operator capability's handshake
+        # proof (issue #1310) — deliberately here and not in ``_projection_frame``,
+        # which every repaint goes through: the proof is per CONNECTION and belongs
+        # to the frame that decides whether the client will present anything at
+        # all. A client that sees no proof (this runtime holds no capability, or
+        # the client offered no nonce) presents nothing, which is the fail-closed
+        # reading of a runtime nobody handed one to.
+        # WHICH frame is the welcome is ``_welcome_frame``'s decision, not this
+        # method's: a full-TUI/desktop attach reads the projection for its
+        # identity and discards the payload, and that payload is built and capped
+        # inline on the serving loop.
         conn.sending_welcome = True
         try:
             frame = dict(self._welcome_frame(conn))
@@ -13725,20 +13528,18 @@ class RuntimeServer:
             conn.sending_welcome = False
 
     def _welcome_frame(self, conn: _ClientConn) -> dict[str, Any]:
-        """The welcome for THIS connection: identity-only, or the full projection.
-
-        The split is by who READS the payload, which is a property of the client
-        rather than of the daemon. A connection that asked for the canonical
-        frontend AND the raw event stream is a full terminal or the desktop, and
-        the only client of that shape builds ``AttachClient`` with
-        ``on_projection = lambda _projection: None`` — it consumes the welcome
-        for identity and nothing else. Phone and daemon connections asked for
-        no canonical frontend, are the clients that render the projection, and
-        keep their welcome byte-identical.
-
-        ``None`` from ``_slim_welcome_frame`` (a reduced handle with no seed)
-        falls back to the full projection rather than guessing at identity.
-        """
+        """The welcome for THIS connection: identity-only, or the full projection."""
+        # The welcome for THIS connection: identity-only, or the full projection.
+        # The split is by who READS the payload, which is a property of the client
+        # rather than of the daemon. A connection that asked for the canonical
+        # frontend AND the raw event stream is a full terminal or the desktop, and
+        # the only client of that shape builds ``AttachClient`` with
+        # ``on_projection = lambda _projection: None`` — it consumes the welcome
+        # for identity and nothing else. Phone and daemon connections asked for
+        # no canonical frontend, are the clients that render the projection, and
+        # keep their welcome byte-identical.
+        # ``None`` from ``_slim_welcome_frame`` (a reduced handle with no seed)
+        # falls back to the full projection rather than guessing at identity.
         if conn.wants_events and conn.wants_frontend:
             slim = self._slim_welcome_frame()
             if slim is not None:
@@ -13746,43 +13547,39 @@ class RuntimeServer:
         return self._projection_frame(conn, self._projection_payload())
 
     def _slim_welcome_frame(self) -> dict[str, Any] | None:
-        """The identity-only welcome, or ``None`` when the handle has no seed.
-
-        WHY IT EXISTS. ``_projection_payload`` builds and CAPS a whole projection
-        for the welcome, and the attach clients above read none of it — every byte
-        past the identity is serialized, walked by the cap tiers and discarded.
-        On the fixtures that is 0.7 ms of CPU, which is NOT why this exists: it
-        exists because ``_push_to`` calls it INLINE on the serving loop, once per
-        connection, and a field dump has caught ``cap_projection_frame`` on that
-        thread's stack (``lop-mobile-registrant`` ← ``_push_to`` ←
-        ``_on_connection``, runtime-stall-42983.log). A frame nobody reads is not
-        worth any chance of that.
-
-        THE PAYLOAD IS ``_identity_projection()``, the SAME object the send
-        ceiling substitutes when a projection cannot be written at all — one
-        notion of "identity only" rather than two that drift, and it keeps the
-        empty collections that make the frame a valid projection of its own op
-        for a client rebuilding it field by field.
-
-        The client accepts this op (``attach_client`` treats ``welcome`` exactly
-        as it treats ``projection``); an older client that only knew the
-        projection op never reaches here.
-        """
+        """The identity-only welcome, or ``None`` when the handle has no seed."""
+        # The identity-only welcome, or ``None`` when the handle has no seed.
+        # WHY IT EXISTS. ``_projection_payload`` builds and CAPS a whole projection
+        # for the welcome, and the attach clients above read none of it — every byte
+        # past the identity is serialized, walked by the cap tiers and discarded.
+        # On the fixtures that is 0.7 ms of CPU, which is NOT why this exists: it
+        # exists because ``_push_to`` calls it INLINE on the serving loop, once per
+        # connection, and a field dump has caught ``cap_projection_frame`` on that
+        # thread's stack (``lop-mobile-registrant`` ← ``_push_to`` ←
+        # ``_on_connection``, runtime-stall-42983.log). A frame nobody reads is not
+        # worth any chance of that.
+        # THE PAYLOAD IS ``_identity_projection()``, the SAME object the send
+        # ceiling substitutes when a projection cannot be written at all — one
+        # notion of "identity only" rather than two that drift, and it keeps the
+        # empty collections that make the frame a valid projection of its own op
+        # for a client rebuilding it field by field.
+        # The client accepts this op (``attach_client`` treats ``welcome`` exactly
+        # as it treats ``projection``); an older client that only knew the
+        # projection op never reaches here.
         if getattr(self._handle, "session_projection_seed", None) is None:
             return None
         return {"op": "welcome", "data": self._identity_projection()}
 
     def _relay_key_material(self) -> tuple[bytes, str] | None:
-        """``(K_relay, device_id)``, derived ONCE per runtime and cached (M-10).
-
-        The device seed is read, derived from and discarded inside
-        ``origin.relay_key_for``: this runtime only ever holds the purpose-bound
-        key. Only a SUCCESS is cached — an install paired after this runtime
-        started is picked up on the next relayed connection — and a rotation after
-        caching leaves the old key here, so the relay's new proof fails and the
-        stamp reads unverified (fail-closed, never stale-true). The root is this
-        runtime's own ``config_dir()``, the root its relay shares.
-        """
+        """``(K_relay, device_id)``, derived ONCE per runtime and cached (M-10)."""
+        # ``(K_relay, device_id)``, derived ONCE per runtime and cached (M-10).
+        # The device seed is read, derived from and discarded inside
+        # ``origin.relay_key_for``: this runtime only ever holds the purpose-bound
+        # key. Only a SUCCESS is cached — an install paired after this runtime
+        # started is picked up on the next relayed connection — and a rotation after
+        # caching leaves the old key here, so the relay's new proof fails and the
+        # stamp reads unverified (fail-closed, never stale-true). The root is this
+        # runtime's own ``config_dir()``, the root its relay shares.
         cached = getattr(self, "_relay_key_cache", None)
         if cached is not None:
             return cast("tuple[bytes, str]", cached)
@@ -13803,24 +13600,21 @@ class RuntimeServer:
         return material[1] if material is not None else ""
 
     def _relay_attest_reply(self, conn: _ClientConn, frame: Any) -> dict[str, Any] | None:
-        """Handle a ``relay_attest`` on the reader loop; ``None`` for any other frame.
-
-        G6 (mesh-origin-stamp §3.1). Runs on the connection's READER, before the
-        frame is scheduled, because it mutates per-connection state and the
-        dispatcher deliberately holds no ``conn`` (the ``event_mute`` rule).
-
-        POSITION IS PINNED (M-9): accepted ONLY as the first frame after the
-        welcome, on a connection that was offered a salt. Anywhere else it is
-        REFUSED with no state change — so a viewer's frame pumped through the
-        owner's relay after its attest, or a second attempt, can neither verify
-        nor un-verify a connection. One attempt per connection, pass or fail.
-
-        ``verified`` on the stamp is ``proof_ok AND block.peer_verified``: the
-        block is recomputed from the auth frame's ``peer`` and ``capabilities``
-        exactly as the relay built it (``origin.canonical_block``), so a proof over
-        any other identity, link or ``peer_verified`` fails. Logged as facts only,
-        never the proof.
-        """
+        """Handle a ``relay_attest`` on the reader loop; ``None`` for any other frame."""
+        # Handle a ``relay_attest`` on the reader loop; ``None`` for any other frame.
+        # G6 (mesh-origin-stamp §3.1). Runs on the connection's READER, before the
+        # frame is scheduled, because it mutates per-connection state and the
+        # dispatcher deliberately holds no ``conn`` (the ``event_mute`` rule).
+        # POSITION IS PINNED (M-9): accepted ONLY as the first frame after the
+        # welcome, on a connection that was offered a salt. Anywhere else it is
+        # REFUSED with no state change — so a viewer's frame pumped through the
+        # owner's relay after its attest, or a second attempt, can neither verify
+        # nor un-verify a connection. One attempt per connection, pass or fail.
+        # ``verified`` on the stamp is ``proof_ok AND block.peer_verified``: the
+        # block is recomputed from the auth frame's ``peer`` and ``capabilities``
+        # exactly as the relay built it (``origin.canonical_block``), so a proof over
+        # any other identity, link or ``peer_verified`` fails. Logged as facts only,
+        # never the proof.
         first = conn.awaiting_first_frame
         conn.awaiting_first_frame = False
         if not isinstance(frame, dict) or frame.get("op") != mesh_origin.RELAY_ATTEST_OP:
@@ -13865,15 +13659,14 @@ class RuntimeServer:
         }
 
     def _welcome_operator_proof(self, conn: _ClientConn) -> str | None:
-        """This connection's handshake proof, or ``None`` when there is none to give.
-
-        MUTUAL, and that direction is the point: the console must be able to
-        tell a real runtime from an endpoint that merely has the record's
-        ``control_port`` written into it. A rewritten record points the console
-        at an impostor, and an impostor cannot compute this proof — it does not
-        hold the capability — so the console presents nothing. See
-        ``harness/approval._proof`` for the attack this closes.
-        """
+        """This connection's handshake proof, or ``None`` when there is none to give."""
+        # This connection's handshake proof, or ``None`` when there is none to give.
+        # MUTUAL, and that direction is the point: the console must be able to
+        # tell a real runtime from an endpoint that merely has the record's
+        # ``control_port`` written into it. A rewritten record points the console
+        # at an impostor, and an impostor cannot compute this proof — it does not
+        # hold the capability — so the console presents nothing. See
+        # ``harness/approval._proof`` for the attack this closes.
         if not conn.operator_nonce or not conn.operator_salt:
             return None
         if self._operator_cap is None:
@@ -13888,35 +13681,32 @@ class RuntimeServer:
         await asyncio.gather(*(self._send_to(conn, frame) for conn in list(self._clients.values())))
 
     async def _send_to(self, conn: _ClientConn, frame: dict[str, Any]) -> None:
-        """One frame to one connection. A failed send drops ONLY that client
-        from the registry (never retried — the reader loop will observe the
-        close and its finally is a no-op second removal).
-
-        THE CEILING. Every frame the runtime emits reaches the socket through
-        here (``_write_now``'s ``stopping`` announcement is the one exception and
-        is constant-size by construction; ``retiring`` carries free-text fields
-        and goes through here like everything else), so the line limit is
-        enforced here rather than trusted to each family's own guard. A frame
-        past ``_MAX_LINE_BYTES`` is not merely large: the peer dials with the
-        SAME limit, its ``readline`` raises, and its pump dies — the viewer
-        then paints "owner sent a frame too large to read" and the session
-        cannot be opened at all. ``cap_projection_frame`` is a SOFT cap that
-        degrades optional tiers and can still return an over-limit payload
-        (measured at 1,254,249 B against this limit on a 256-sibling roster),
-        so the hard bound has to live at the write.
-
-        The check costs one length comparison, not a second serialization: the
-        frame is encoded here to be written, and ``_frame_line_bytes`` is handed
-        those bytes so the ONE definition of the wire-size rule is used without
-        dumping the frame twice on the ~30/s repaint path. What replaces an
-        oversized frame depends on what the frame IS — see
-        :meth:`_readable_frame`.
-
-        ON THE RUNTIME'S OWN LOOP, and that is enforced rather than assumed: the
-        writer and the lock below are loop-owned objects, so a foreign loop
-        cannot finish this coroutine once the lock is contended. The why, and the
-        CI failure it is there to prevent, are at the guard.
-        """
+        """One frame to one connection."""
+        # One frame to one connection. A failed send drops ONLY that client
+        # from the registry (never retried — the reader loop will observe the
+        # close and its finally is a no-op second removal).
+        # THE CEILING. Every frame the runtime emits reaches the socket through
+        # here (``_write_now``'s ``stopping`` announcement is the one exception and
+        # is constant-size by construction; ``retiring`` carries free-text fields
+        # and goes through here like everything else), so the line limit is
+        # enforced here rather than trusted to each family's own guard. A frame
+        # past ``_MAX_LINE_BYTES`` is not merely large: the peer dials with the
+        # SAME limit, its ``readline`` raises, and its pump dies — the viewer
+        # then paints "owner sent a frame too large to read" and the session
+        # cannot be opened at all. ``cap_projection_frame`` is a SOFT cap that
+        # degrades optional tiers and can still return an over-limit payload
+        # (measured at 1,254,249 B against this limit on a 256-sibling roster),
+        # so the hard bound has to live at the write.
+        # The check costs one length comparison, not a second serialization: the
+        # frame is encoded here to be written, and ``_frame_line_bytes`` is handed
+        # those bytes so the ONE definition of the wire-size rule is used without
+        # dumping the frame twice on the ~30/s repaint path. What replaces an
+        # oversized frame depends on what the frame IS — see
+        # :meth:`_readable_frame`.
+        # ON THE RUNTIME'S OWN LOOP, and that is enforced rather than assumed: the
+        # writer and the lock below are loop-owned objects, so a foreign loop
+        # cannot finish this coroutine once the lock is contended. The why, and the
+        # CI failure it is there to prevent, are at the guard.
         if not self._on_runtime_loop():
             # CROSS-LOOP PRECONDITION, checked rather than trusted. Both objects
             # the send touches belong to the runtime's loop: ``conn.writer`` is a
@@ -14014,23 +13804,20 @@ class RuntimeServer:
     def _readable_frame(
         self, conn: _ClientConn, frame: dict[str, Any], size: int
     ) -> tuple[dict[str, Any] | None, str | None]:
-        """What to write instead of an unreadable frame: ``(frame, close_reason)``.
-
-        By op family, because the honest answer depends on what the frame MEANS
-        to the peer — and on whether there is anybody waiting for it:
-
-        * replaceable state the peer re-receives anyway → substitute it;
-        * an answer to a request → tell the requester it cannot be sent;
-        * a frame that is the BASE of a stream the peer cannot be told about →
-          substitute, then close, because a peer waiting on a frame that is
-          never coming reports the owner as slow/unresponsive 15 s later, which
-          is exactly the misdiagnosis this whole class of bug is made of;
-        * already-degraded relay traffic → degrade again (a belt);
-        * anything else → drop the frame and keep the connection.
-
-        ``None`` as the frame means "write nothing"; the connection survives
-        unless ``close_reason`` is set.
-        """
+        """What to write instead of an unreadable frame: ``(frame, close_reason)``."""
+        # What to write instead of an unreadable frame: ``(frame, close_reason)``.
+        # By op family, because the honest answer depends on what the frame MEANS
+        # to the peer — and on whether there is anybody waiting for it:
+        # * replaceable state the peer re-receives anyway → substitute it;
+        # * an answer to a request → tell the requester it cannot be sent;
+        # * a frame that is the BASE of a stream the peer cannot be told about →
+        # substitute, then close, because a peer waiting on a frame that is
+        # never coming reports the owner as slow/unresponsive 15 s later, which
+        # is exactly the misdiagnosis this whole class of bug is made of;
+        # * already-degraded relay traffic → degrade again (a belt);
+        # * anything else → drop the frame and keep the connection.
+        # ``None`` as the frame means "write nothing"; the connection survives
+        # unless ``close_reason`` is set.
         op = frame.get("op")
         if op in ("projection", "welcome"):
             if not conn.sending_welcome:
@@ -14143,18 +13930,17 @@ class RuntimeServer:
         return None, None
 
     def _identity_projection(self) -> dict[str, Any]:
-        """The smallest projection that still identifies the session.
-
-        A welcome's non-negotiable job is the client's identity check: the
-        projection names the conversation the owner is REALLY hosting, and
-        ``AttachClient.connect`` refuses anything else or anything malformed.
-        The rest of a projection is render payload — no terminal client
-        consumes it (``_projection_frame`` returns it untouched and the TUI's
-        projection callback is a no-op) and every other viewer receives the
-        canonical snapshot on the ``frontend_sync`` that follows immediately.
-        Empty collections rather than omitted keys, so the frame stays a valid
-        projection of its own op for a client that rebuilds it field by field.
-        """
+        """The smallest projection that still identifies the session."""
+        # The smallest projection that still identifies the session.
+        # A welcome's non-negotiable job is the client's identity check: the
+        # projection names the conversation the owner is REALLY hosting, and
+        # ``AttachClient.connect`` refuses anything else or anything malformed.
+        # The rest of a projection is render payload — no terminal client
+        # consumes it (``_projection_frame`` returns it untouched and the TUI's
+        # projection callback is a no-op) and every other viewer receives the
+        # canonical snapshot on the ``frontend_sync`` that follows immediately.
+        # Empty collections rather than omitted keys, so the frame stays a valid
+        # projection of its own op for a client that rebuilds it field by field.
         seed = self._handle.session_projection_seed
 
         def identity(field: str, fallback: str = "") -> str:

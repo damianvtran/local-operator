@@ -417,11 +417,10 @@ class LocationBroker:
             pass
 
     def _known_mobile_device_ids(self) -> list[str]:
-        """Canonical device ids of paired non-revoked phones + known sensor rows.
-
-        Includes devices whose SSE socket is currently disconnected so a
-        cold-started phone is still targetable instead of failing fast.
-        """
+        """Canonical device ids of paired non-revoked phones + known sensor rows."""
+        # Canonical device ids of paired non-revoked phones + known sensor rows.
+        # Includes devices whose SSE socket is currently disconnected so a
+        # cold-started phone is still targetable instead of failing fast.
         out: list[str] = []
         try:
             store = consent_mod.load_receipts(self.config_dir) or {}
@@ -452,6 +451,7 @@ class LocationBroker:
 
     def _all_capable_phones(self) -> list[dict[str, Any]]:
         """Connected devices advertising ``location_sensor_v1`` (deduped)."""
+        # Connected devices advertising ``location_sensor_v1`` (deduped).
         merged: dict[str, dict[str, Any]] = {}
         for dev_id, row in read_phone_sensors(self.config_dir).items():
             if isinstance(row, dict) and row.get("connected", True) is not False:
@@ -645,14 +645,13 @@ class LocationBroker:
     # -- cross-process epoch / revocation polling ------------------------------
 
     def _consent_device_key(self, req: _LocationRequest) -> str:
-        """Receipt storage key for ``req`` (namespaced per surface, never host fallback).
-
-        ``req.target_device_id`` stays the raw wire match value (``browserId``
-        for web prompts so UI ``prompt.target_device_id === browserId`` holds,
-        and verified ``install_id`` for phones). Consent receipts for web live
-        under ``"web:" + browserId`` so a browser grant never shares storage
-        with a phone install or this Mac's host receipt.
-        """
+        """Receipt storage key for ``req`` (namespaced per surface, never host fallback)."""
+        # Receipt storage key for ``req`` (namespaced per surface, never host fallback).
+        # ``req.target_device_id`` stays the raw wire match value (``browserId``
+        # for web prompts so UI ``prompt.target_device_id === browserId`` holds,
+        # and verified ``install_id`` for phones). Consent receipts for web live
+        # under ``"web:" + browserId`` so a browser grant never shares storage
+        # with a phone install or this Mac's host receipt.
         if req.target_surface == "web":
             tid_w = str(req.target_device_id or "").strip()
             return f"web:{tid_w}" if tid_w else ""
@@ -1032,6 +1031,7 @@ class LocationBroker:
 
     def _record_cleanup(self, req: _LocationRequest, *, event: str) -> None:
         """Append a coord-free audit row to location/<session_id>.jsonl (no GPS)."""
+        # Append a coord-free audit row to location/<session_id>.jsonl (no GPS).
         try:
             ldir = location_dir(self.config_dir)
             ldir.mkdir(parents=True, exist_ok=True)
@@ -1347,6 +1347,7 @@ class LocationBroker:
 
     def _promote_request(self, req: _LocationRequest) -> None:
         """Upgrade a pending external request into the current turn's inline capture."""
+        # Upgrade a pending external request into the current turn's inline capture.
         if req.inline_deadline_mono is None or self._mono() >= req.inline_deadline_mono:
             req.inline_deadline_mono = self._mono() + (
                 self.inline_consent_timeout_s
@@ -1365,12 +1366,11 @@ class LocationBroker:
         consent_timeout_s: float = CONSENT_INLINE_TIMEOUT_S,
         capture_timeout_s: float = CAPTURE_INLINE_TIMEOUT_S,
     ) -> dict[str, Any] | None:
-        """Bounded inline wait with separate consent and capture budgets.
-
-        Emits immediately on phase transitions (``waiting_consent`` ->
-        ``capturing_gps``) and at most every ``PROGRESS_SLICE_S`` (5s, 0.2 Hz
-        << 0.25 Hz limit) steady-state. Never writes coordinates to progress.
-        """
+        """Bounded inline wait with separate consent and capture budgets."""
+        # Bounded inline wait with separate consent and capture budgets.
+        # Emits immediately on phase transitions (``waiting_consent`` ->
+        # ``capturing_gps``) and at most every ``PROGRESS_SLICE_S`` (5s, 0.2 Hz
+        # << 0.25 Hz limit) steady-state. Never writes coordinates to progress.
         last_phase = ""
         last_emit = -1e9
         t0 = self._mono()
@@ -1811,13 +1811,12 @@ class LocationBroker:
         )
 
     def _maybe_deliver_wake(self, req: _LocationRequest, handle: str | None = None) -> None:
-        """Deliver a late fix into the session once when inline delivery missed it.
-
-        Works for targeted web, mobile (``remote``) and desktop captures so a
-        user who approves just after the inline budget still gets automatic
-        continuation without sending another message. Never delivers twice,
-        never while an inline waiter holds it, never after user Stop/cancel.
-        """
+        """Deliver a late fix into the session once when inline delivery missed it."""
+        # Deliver a late fix into the session once when inline delivery missed it.
+        # Works for targeted web, mobile (``remote``) and desktop captures so a
+        # user who approves just after the inline budget still gets automatic
+        # continuation without sending another message. Never delivers twice,
+        # never while an inline waiter holds it, never after user Stop/cancel.
         if (
             req.wake_delivered
             or req.inline_delivered

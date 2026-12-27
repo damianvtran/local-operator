@@ -183,20 +183,18 @@ STREAM_CLEANUP_FAILED = "stream cleanup failed"
 
 
 async def _cleanup_stream(close: Callable[..., Any] | None) -> None:
-    """Run one stream cleanup, reporting a failure instead of raising it.
-
-    Every phone stream cleans up in two places, and both can be running with an
-    exception already in flight: the response's ``finally`` (a cancellation
-    parked on ``send``) and the body generator's own ``finally`` (a plain client
-    disconnect cancels the generator mid-await, where the response never sees
-    the failure). The second shape is why the generator routes through here too
-    — an exception escaping its cleanup replaces the request's CancelledError
-    and surfaces as uvicorn's "Exception in ASGI application" for what is only
-    a failed detach. ``CancelledError`` is a BaseException and still propagates.
-
-    Both shapes are accepted because the two callers differ: a route detaches
-    its subscriber synchronously, while the response closes an async generator.
-    """
+    """Run one stream cleanup, reporting a failure instead of raising it."""
+    # Run one stream cleanup, reporting a failure instead of raising it.
+    # Every phone stream cleans up in two places, and both can be running with an
+    # exception already in flight: the response's ``finally`` (a cancellation
+    # parked on ``send``) and the body generator's own ``finally`` (a plain client
+    # disconnect cancels the generator mid-await, where the response never sees
+    # the failure). The second shape is why the generator routes through here too
+    # — an exception escaping its cleanup replaces the request's CancelledError
+    # and surfaces as uvicorn's "Exception in ASGI application" for what is only
+    # a failed detach. ``CancelledError`` is a BaseException and still propagates.
+    # Both shapes are accepted because the two callers differ: a route detaches
+    # its subscriber synchronously, while the response closes an async generator.
     if close is None:
         return
     try:
@@ -520,15 +518,14 @@ def _upstream_voice_profile_error_message(exc: APIError) -> str:
 
 
 def _voice_profile_api_error_response(exc: APIError) -> tuple[int, str, dict[str, Any]]:
-    """Map an upstream Radient voice-profile ``APIError`` onto ``(status, code, body)``.
-
-    Mirrors ``server/routes/stt.py::_raise_voice_profile_api_error`` so mobile
-    receives the exact promoted quality codes (``enrollment_too_short``,
-    ``enrollment_low_snr``, ``enrollment_clipped``,
-    ``enrollment_multi_speaker_detected``, ``sample_limit_reached``,
-    ``voice_profile_not_found``, ``personal_auth_required``,
-    ``isolation_unavailable``) and optional ``sample_index``.
-    """
+    """Map an upstream Radient voice-profile ``APIError`` onto ``(status, code, body)``."""
+    # Map an upstream Radient voice-profile ``APIError`` onto ``(status, code, body)``.
+    # Mirrors ``server/routes/stt.py::_raise_voice_profile_api_error`` so mobile
+    # receives the exact promoted quality codes (``enrollment_too_short``,
+    # ``enrollment_low_snr``, ``enrollment_clipped``,
+    # ``enrollment_multi_speaker_detected``, ``sample_limit_reached``,
+    # ``voice_profile_not_found``, ``personal_auth_required``,
+    # ``isolation_unavailable``) and optional ``sample_index``.
     from local_operator.stt.voice_lock import (
         CODE_ISOLATION_UNAVAILABLE,
         extract_radient_enrollment_error,
@@ -608,15 +605,14 @@ async def _mobile_voice_lock_radient_client(
 async def _read_voice_profile_sample_upload(
     request: Request,
 ) -> tuple[tuple[str, bytes, str] | None, tuple[int, str, dict[str, Any]] | None]:
-    """Read one voice-profile calibration audio clip strictly in bounded RAM.
-
-    Enforces a two-layer 10 MiB hard ceiling (declared ``Content-Length``
-    pre-check + counted ``request.stream()`` + :class:`_BoundedMemoryFile`
-    replacing Starlette's ``SpooledTemporaryFile``) so biometric audio never
-    rolls over to ``/tmp`` (RFC §5.2 B4). Accepts multipart audio field
-    ``audio`` or ``file`` and validates normalized MIME type against
-    :data:`STT_MIME_ALLOWLIST`.
-    """
+    """Read one voice-profile calibration audio clip strictly in bounded RAM."""
+    # Read one voice-profile calibration audio clip strictly in bounded RAM.
+    # Enforces a two-layer 10 MiB hard ceiling (declared ``Content-Length``
+    # pre-check + counted ``request.stream()`` + :class:`_BoundedMemoryFile`
+    # replacing Starlette's ``SpooledTemporaryFile``) so biometric audio never
+    # rolls over to ``/tmp`` (RFC §5.2 B4). Accepts multipart audio field
+    # ``audio`` or ``file`` and validates normalized MIME type against
+    # :data:`STT_MIME_ALLOWLIST`.
     from starlette.datastructures import UploadFile as StarletteUploadFile
     from starlette.formparsers import MultiPartException, MultiPartParser
 
@@ -741,14 +737,13 @@ async def _read_transcription_session_chunk_upload(
     tuple[dict[str, str], str, bytes, str] | None,
     tuple[int, str, dict[str, Any]] | None,
 ]:
-    """Read one chunked transcription session upload strictly in bounded RAM.
-
-    Enforces :data:`STT_MAX_UPLOAD_BYTES` via declared ``Content-Length``,
-    counted streaming, and :class:`_BoundedMemoryFile` (zero ``/tmp`` rollover).
-    Accepts either ``audio`` (Mobile Web) or ``file`` (Native Mobile) as the
-    multipart upload part name, validates MIME against :data:`STT_MIME_ALLOWLIST`,
-    and returns ``(fields, filename, payload, media_type)``.
-    """
+    """Read one chunked transcription session upload strictly in bounded RAM."""
+    # Read one chunked transcription session upload strictly in bounded RAM.
+    # Enforces :data:`STT_MAX_UPLOAD_BYTES` via declared ``Content-Length``,
+    # counted streaming, and :class:`_BoundedMemoryFile` (zero ``/tmp`` rollover).
+    # Accepts either ``audio`` (Mobile Web) or ``file`` (Native Mobile) as the
+    # multipart upload part name, validates MIME against :data:`STT_MIME_ALLOWLIST`,
+    # and returns ``(fields, filename, payload, media_type)``.
     from starlette.datastructures import UploadFile as StarletteUploadFile
     from starlette.formparsers import MultiPartException, MultiPartParser
 
@@ -872,29 +867,27 @@ STT_CLIENT_KINDS = frozenset({"web", "app"})
 
 
 def _stt_log_text(value: str, limit: int = 200) -> str:
-    """Caller-influenced text made safe to place in ONE log record.
-
-    ``media_type`` is the uploaded part's own ``Content-Type`` and ``detail`` is
-    a transport failure's sentence: both are caller text. A newline inside one
-    forges a second record — python-multipart accepts a bare LF in a part-header
-    value, so ``Content-Type: audio/x\\nFAKE status=200`` used to render as two
-    lines, the second reading as a successful call in a grep of ``mobile.log``.
-    Non-printables become spaces rather than escapes: a log file is read, never
-    round-tripped, so a literal ``\\n`` would be noise, not fidelity.
-    """
+    """Caller-influenced text made safe to place in ONE log record."""
+    # Caller-influenced text made safe to place in ONE log record.
+    # ``media_type`` is the uploaded part's own ``Content-Type`` and ``detail`` is
+    # a transport failure's sentence: both are caller text. A newline inside one
+    # forges a second record — python-multipart accepts a bare LF in a part-header
+    # value, so ``Content-Type: audio/x\nFAKE status=200`` used to render as two
+    # lines, the second reading as a successful call in a grep of ``mobile.log``.
+    # Non-printables become spaces rather than escapes: a log file is read, never
+    # round-tripped, so a literal ``\n`` would be noise, not fidelity.
     printable = "".join(ch if ch.isprintable() else " " for ch in value)
     return printable.strip()[:limit]
 
 
 def _stt_client_kind(declared: Any, user_agent: str) -> str:
-    """The coarse client class for the transcription refusal line.
-
-    ``declared`` is the request's own ``client`` field when the body parsed (a
-    pre-parse refusal has none). The User-Agent fallback exists so a 413 that
-    never read the body still says which surface hit the cap; React Native's
-    fetch sends ``okhttp``/``CFNetwork`` and a browser sends ``Mozilla/5.0``,
-    so two substrings separate the shipped surfaces without a UA database.
-    """
+    """The coarse client class for the transcription refusal line."""
+    # The coarse client class for the transcription refusal line.
+    # ``declared`` is the request's own ``client`` field when the body parsed (a
+    # pre-parse refusal has none). The User-Agent fallback exists so a 413 that
+    # never read the body still says which surface hit the cap; React Native's
+    # fetch sends ``okhttp``/``CFNetwork`` and a browser sends ``Mozilla/5.0``,
+    # so two substrings separate the shipped surfaces without a UA database.
     value = declared.strip().lower() if isinstance(declared, str) else ""
     if value in STT_CLIENT_KINDS:
         return value
@@ -948,14 +941,13 @@ _BOOT_BUILD_STAMPED = False
 
 
 def _boot_build() -> Any:
-    """This daemon's boot build, memoised on first read.
-
-    Called from ``MobileDaemon.__init__`` so the normal case stamps at process
-    start, before any install can replace the tree. A seam that somehow runs
-    first stamps there and then, which can only ever make the comparison MORE
-    conservative (a stamp taken after the swap equals the install, so the
-    failure stays an ordinary traceback).
-    """
+    """This daemon's boot build, memoised on first read."""
+    # This daemon's boot build, memoised on first read.
+    # Called from ``MobileDaemon.__init__`` so the normal case stamps at process
+    # start, before any install can replace the tree. A seam that somehow runs
+    # first stamps there and then, which can only ever make the comparison MORE
+    # conservative (a stamp taken after the swap equals the install, so the
+    # failure stays an ordinary traceback).
     global _BOOT_BUILD, _BOOT_BUILD_STAMPED
     if not _BOOT_BUILD_STAMPED:
         _BOOT_BUILD_STAMPED = True
@@ -986,11 +978,12 @@ def _log_import_failure(exc: BaseException, module: str, *, where: str) -> None:
 
 
 def _custom_snapshot_cache():
-    """The daemon-wide newest-wins custom-snapshot cache (see
-    :class:`.durable.CustomSnapshotCache`). Deliberately separate from the
-    fold cache: a deep roster asks every child transcript for its todo
-    snapshot, and routing those reads through the bounded fold cache would
-    evict the ROOT's fold — re-folding a 50 MB transcript on the next open."""
+    """The daemon-wide newest-wins custom-snapshot cache (see."""
+    # The daemon-wide newest-wins custom-snapshot cache (see
+    # :class:`.durable.CustomSnapshotCache`). Deliberately separate from the
+    # fold cache: a deep roster asks every child transcript for its todo
+    # snapshot, and routing those reads through the bounded fold cache would
+    # evict the ROOT's fold — re-folding a 50 MB transcript on the next open.
     global _CUSTOM_SNAPSHOT_CACHE
     if _CUSTOM_SNAPSHOT_CACHE is None:
         from local_operator.mobile.durable import CustomSnapshotCache
@@ -1030,13 +1023,13 @@ _STATIC_DIR = Path(__file__).parent / "static"
 
 
 def _mark_data_uri() -> str:
-    """The mark as a data URI — the login page and the SPA header inline it
-    rather than fetch ``/mark.png``, because over an identity-proxied tunnel
-    (Cloudflare Access) that fetch is itself gated: the pre-auth login page's
-    <img> got a 302-to-IdP HTML body and rendered the broken-image glyph.
-    An inline URI needs no request, so it renders behind Access and on the
-    unauthenticated login screen alike. 7 KB; one copy in each surface.
-    """
+    """The mark as a data URI — the login page and the SPA header inline it."""
+    # The mark as a data URI — the login page and the SPA header inline it
+    # rather than fetch ``/mark.png``, because over an identity-proxied tunnel
+    # (Cloudflare Access) that fetch is itself gated: the pre-auth login page's
+    # <img> got a 302-to-IdP HTML body and rendered the broken-image glyph.
+    # An inline URI needs no request, so it renders behind Access and on the
+    # unauthenticated login screen alike. 7 KB; one copy in each surface.
     import base64
 
     data = base64.b64encode((_STATIC_DIR / "mark.png").read_bytes()).decode()
@@ -1044,16 +1037,15 @@ def _mark_data_uri() -> str:
 
 
 def _query_flag(request: Request, name: str) -> bool:
-    """One boolean query parameter, spelled the way the phone's client spells it.
-
-    The desktop plane gets this from FastAPI's ``Query(default=False)``; this
-    plane parses by hand, so the accepted spellings are written down:
-    ``true``/``1`` (what ``URLSearchParams``-built clients send), plus the
-    three synonyms the HTML form world also uses. Everything else — an empty
-    value, a misspelling, ``"false"`` — is ABSENT, which is the safe direction
-    for every flag here: a caller that did not clearly ask for the extra read
-    gets today's answer.
-    """
+    """One boolean query parameter, spelled the way the phone's client spells it."""
+    # One boolean query parameter, spelled the way the phone's client spells it.
+    # The desktop plane gets this from FastAPI's ``Query(default=False)``; this
+    # plane parses by hand, so the accepted spellings are written down:
+    # ``true``/``1`` (what ``URLSearchParams``-built clients send), plus the
+    # three synonyms the HTML form world also uses. Everything else — an empty
+    # value, a misspelling, ``"false"`` — is ABSENT, which is the safe direction
+    # for every flag here: a caller that did not clearly ask for the extra read
+    # gets today's answer.
     value = str(request.query_params.get(name, "")).strip().lower()
     return value in ("1", "true", "yes", "on")
 
@@ -1100,6 +1092,11 @@ class SessionEntry:
         # the exact writer in ``daemon._location_courier_nonces`` before use.
         # NEVER stores a courier key (keys live only in daemon RAM map).
         self.location_courier_nonce: str = ""
+        # Serializes courier self-heal redials per session so concurrent phone
+        # location calls never close each other's freshly dialed sockets.
+        # Created lazily on first async use so entries built outside a running
+        # event loop never bind a lock to the wrong loop.
+        self._courier_redial_lock: asyncio.Lock | None = None
         self.authority_bearing = False
         self.ready = asyncio.Event()
         self.next_dial_at: float = 0.0
@@ -1253,69 +1250,63 @@ def _rank_row(
     pending_kind: str,
     provisional: bool = False,
 ) -> tuple[tuple[int, int, float, str], bool, bool]:
-    """``(rank, active, running)`` for one merged summary, taken from the SHARED home.
-
-    WHY THIS EXISTS AT ALL — the jitter it removes. The phone used to sort on a
-    key it derived here, out of whatever the merge happened to hold, while the
-    terminal and the desktop app both sort on ``catalog.entry_for(...).rank``.
-    Two homes for one order is exactly the drift this codebase forbids
-    elsewhere, and it produced a list the operator could watch move:
-
-    * **Membership was the live-entry test, not the shared ``active`` rule.**
-      ``section`` came from "a live SessionEntry exists", but the shared rule is
-      ``pending or unseen or live_state``. So a durable-only conversation that
-      finished while nobody was watching carried an unseen receipt, ranked tier
-      1 in the catalogue, and still landed under Previous here — the two
-      surfaces disagreeing about which list a row is in.
-    * **A brand-new session tied at birth zero.** ``created_at`` fell back to
-      ``self._creation_dates.get(session_id, 0.0)`` for a live session whose
-      durable row had not been built yet, so a just-started conversation sorted
-      below every real birth and JUMPED to the top the moment the 1 s durable
-      refresh resolved its date. Two rows sharing that 0.0 also swapped places
-      on the id tie-break, which is a different order on every poll whose set of
-      unresolved ids changed.
-    * **``busy`` was the projection's ``streaming``, not the record's state.**
-      Those are different facts — ``streaming`` is what the phone's fold has
-      seen, ``busy`` is the runtime's own published flag — and the terminal and
-      desktop rank on the latter. A session whose fold has not yet observed a
-      turn start (a mid-turn attach, a frame that arrived before the projection
-      did) therefore ranked one tier differently here than in the sidebar. It is
-      the same class of defect as the two above: a ranking input read from
-      whatever local state happened to be in hand instead of from the shared
-      source.
-
-    So this builds the SAME :class:`~local_operator.resume.SessionRow` the
-    catalogue's own decorator builds, hands it the same attention state, and
-    asks :func:`~local_operator.session.catalog.entry_for` for the key. The
-    ``live_state`` mapping below is ``decorate_rows``'s, deliberately — that
-    function is the other reader of a record's liveness, and a second spelling
-    of ``busy``/``attached``/``idle`` is the drift this change removes.
-
-    ``pending`` prefers the RECORD (what the catalogue reads) and falls back to
-    the live projection's gate for the window where the record has not caught
-    up, so a phone-visible gate is never unranked.
-
-    ``provisional`` is the PHONE-WOKEN window: a ``/wake`` accepted by this
-    daemon but whose runtime has not yet been discovered (``retain_provisional_active``
-    holds the marker for one scan interval). That row has no ``SessionEntry`` yet,
-    so the shared ``active`` rule would file it under Previous and it would pop
-    into Active a moment later — the same jump this change exists to remove,
-    arriving by another route. It is ranked as a live ``idle`` row instead, which
-    is what it is about to become and what the wake path's own comment promises
-    the list shows. Deliberately ranked as ``idle`` rather than as whatever the
-    sidebar would say: the sidebar has no equivalent window because its wake
-    transition is not observed the same way, so there is no second mode to
-    match — the honest statement of a row in this window is "active and doing
-    nothing yet".
-
-    ONE DELIBERATE DIVERGENCE FROM THE SIDEBAR, stated rather than hidden: the
-    catalogue's key carries a ``wake_rank`` band inside Previous, and these
-    summaries carry no wake data at all (``decorate_rows`` reads the wake index;
-    the mobile durable rows come from ``recent_session_rows``, which does not).
-    So the wake band is a constant here. See ``CatalogEntry.rank``'s docstring,
-    which names this asymmetry itself. Order within Active and Previous is
-    otherwise identical to the sidebar's, because it is the same key.
-    """
+    """``(rank, active, running)`` for one merged summary, taken from the SHARED home."""
+    # ``(rank, active, running)`` for one merged summary, taken from the SHARED home.
+    # WHY THIS EXISTS AT ALL — the jitter it removes. The phone used to sort on a
+    # key it derived here, out of whatever the merge happened to hold, while the
+    # terminal and the desktop app both sort on ``catalog.entry_for(...).rank``.
+    # Two homes for one order is exactly the drift this codebase forbids
+    # elsewhere, and it produced a list the operator could watch move:
+    # * **Membership was the live-entry test, not the shared ``active`` rule.**
+    # ``section`` came from "a live SessionEntry exists", but the shared rule is
+    # ``pending or unseen or live_state``. So a durable-only conversation that
+    # finished while nobody was watching carried an unseen receipt, ranked tier
+    # 1 in the catalogue, and still landed under Previous here — the two
+    # surfaces disagreeing about which list a row is in.
+    # * **A brand-new session tied at birth zero.** ``created_at`` fell back to
+    # ``self._creation_dates.get(session_id, 0.0)`` for a live session whose
+    # durable row had not been built yet, so a just-started conversation sorted
+    # below every real birth and JUMPED to the top the moment the 1 s durable
+    # refresh resolved its date. Two rows sharing that 0.0 also swapped places
+    # on the id tie-break, which is a different order on every poll whose set of
+    # unresolved ids changed.
+    # * **``busy`` was the projection's ``streaming``, not the record's state.**
+    # Those are different facts — ``streaming`` is what the phone's fold has
+    # seen, ``busy`` is the runtime's own published flag — and the terminal and
+    # desktop rank on the latter. A session whose fold has not yet observed a
+    # turn start (a mid-turn attach, a frame that arrived before the projection
+    # did) therefore ranked one tier differently here than in the sidebar. It is
+    # the same class of defect as the two above: a ranking input read from
+    # whatever local state happened to be in hand instead of from the shared
+    # source.
+    # So this builds the SAME :class:`~local_operator.resume.SessionRow` the
+    # catalogue's own decorator builds, hands it the same attention state, and
+    # asks :func:`~local_operator.session.catalog.entry_for` for the key. The
+    # ``live_state`` mapping below is ``decorate_rows``'s, deliberately — that
+    # function is the other reader of a record's liveness, and a second spelling
+    # of ``busy``/``attached``/``idle`` is the drift this change removes.
+    # ``pending`` prefers the RECORD (what the catalogue reads) and falls back to
+    # the live projection's gate for the window where the record has not caught
+    # up, so a phone-visible gate is never unranked.
+    # ``provisional`` is the PHONE-WOKEN window: a ``/wake`` accepted by this
+    # daemon but whose runtime has not yet been discovered (``retain_provisional_active``
+    # holds the marker for one scan interval). That row has no ``SessionEntry`` yet,
+    # so the shared ``active`` rule would file it under Previous and it would pop
+    # into Active a moment later — the same jump this change exists to remove,
+    # arriving by another route. It is ranked as a live ``idle`` row instead, which
+    # is what it is about to become and what the wake path's own comment promises
+    # the list shows. Deliberately ranked as ``idle`` rather than as whatever the
+    # sidebar would say: the sidebar has no equivalent window because its wake
+    # transition is not observed the same way, so there is no second mode to
+    # match — the honest statement of a row in this window is "active and doing
+    # nothing yet".
+    # ONE DELIBERATE DIVERGENCE FROM THE SIDEBAR, stated rather than hidden: the
+    # catalogue's key carries a ``wake_rank`` band inside Previous, and these
+    # summaries carry no wake data at all (``decorate_rows`` reads the wake index;
+    # the mobile durable rows come from ``recent_session_rows``, which does not).
+    # So the wake band is a constant here. See ``CatalogEntry.rank``'s docstring,
+    # which names this asymmetry itself. Order within Active and Previous is
+    # otherwise identical to the sidebar's, because it is the same key.
     from local_operator.resume import SessionRow
     from local_operator.session.catalog import entry_for
 
@@ -1352,42 +1343,39 @@ def _rank_row(
 
 
 def _advertisable_counts(entry: SessionEntry | None) -> tuple[int | None, int | None]:
-    """This entry's ``(running, queued)`` children, or ``(None, None)``.
-
-    WHY THE DAEMON DECIDES THIS AND NOT THE CLIENT. The phone's summary carries
-    no status CODE (see ``types.ts``), so a client drawing a mark from the
-    counts alone keeps advertising delegated work for a session the terminal and
-    the desktop are calling "Leaving…" or "Not answering" — the phone's row and
-    the tooltip beside it disagreeing about the same session (UX round 1, U1;
-    the counts pre-dated the mark, but the mark made the misreport twice as
-    loud). The counts are a CLAIM ABOUT A LIVE RUNTIME, and this daemon is the
-    only party that can say whether the runtime is still there to make it:
-
-    * ``entry.ended`` — the conversation is over; nothing it says is current any
-      more, and the row is kept only so the phone can still open it;
-    * ``entry.degraded`` — the relay's own dial is down (``_dial`` sets it on a
-      failed connect, the reader loop on a dropped one), so the daemon has not
-      confirmed anything about this session for as long as the redial backoff
-      has been running;
-    * a beat older than ``HEARTBEAT_TIMEOUT_S``, or no beat at all — the owner
-      has stopped reporting. THE SAME CONSTANT ``registry.classify`` uses,
-      deliberately: a row the catalogue calls ``wedged`` must not be one the
-      phone draws a count for, and two independent timeouts would let exactly
-      that happen in the gap between them. (A record's beat defaults to now, so
-      this arm only fires on a record that really stopped, or one that was
-      never stamped — which is an unknown, not a fresh fact.)
-    * ``leaving`` — the runtime has committed to exiting and is finishing the
-      work in flight. Its children ARE running, but the phrase is the fact to
-      lead with, exactly as ``SessionRow.delegating`` gates on it so the
-      terminal, the desktop and this list cannot say three different things
-      about one draining session (its children run under a parent that is
-      leaving; the session is on its way out).
-
-    ``None`` IS THE WIRE'S "NOT REPORTED", never ``0``. The client hides the
-    mark AND the chip on it, which is the same rule the absent-field case
-    already follows (an older runtime that has no such field, a durable-only
-    row with no live entry): one unknown, one rendering, on every path.
-    """
+    """This entry's ``(running, queued)`` children, or ``(None, None)``."""
+    # This entry's ``(running, queued)`` children, or ``(None, None)``.
+    # WHY THE DAEMON DECIDES THIS AND NOT THE CLIENT. The phone's summary carries
+    # no status CODE (see ``types.ts``), so a client drawing a mark from the
+    # counts alone keeps advertising delegated work for a session the terminal and
+    # the desktop are calling "Leaving…" or "Not answering" — the phone's row and
+    # the tooltip beside it disagreeing about the same session (UX round 1, U1;
+    # the counts pre-dated the mark, but the mark made the misreport twice as
+    # loud). The counts are a CLAIM ABOUT A LIVE RUNTIME, and this daemon is the
+    # only party that can say whether the runtime is still there to make it:
+    # * ``entry.ended`` — the conversation is over; nothing it says is current any
+    # more, and the row is kept only so the phone can still open it;
+    # * ``entry.degraded`` — the relay's own dial is down (``_dial`` sets it on a
+    # failed connect, the reader loop on a dropped one), so the daemon has not
+    # confirmed anything about this session for as long as the redial backoff
+    # has been running;
+    # * a beat older than ``HEARTBEAT_TIMEOUT_S``, or no beat at all — the owner
+    # has stopped reporting. THE SAME CONSTANT ``registry.classify`` uses,
+    # deliberately: a row the catalogue calls ``wedged`` must not be one the
+    # phone draws a count for, and two independent timeouts would let exactly
+    # that happen in the gap between them. (A record's beat defaults to now, so
+    # this arm only fires on a record that really stopped, or one that was
+    # never stamped — which is an unknown, not a fresh fact.)
+    # * ``leaving`` — the runtime has committed to exiting and is finishing the
+    # work in flight. Its children ARE running, but the phrase is the fact to
+    # lead with, exactly as ``SessionRow.delegating`` gates on it so the
+    # terminal, the desktop and this list cannot say three different things
+    # about one draining session (its children run under a parent that is
+    # leaving; the session is on its way out).
+    # ``None`` IS THE WIRE'S "NOT REPORTED", never ``0``. The client hides the
+    # mark AND the chip on it, which is the same rule the absent-field case
+    # already follows (an older runtime that has no such field, a durable-only
+    # row with no live entry): one unknown, one rendering, on every path.
     # ``ended`` IS DEFENSIVE, and kept deliberately rather than dropped as dead
     # code: the ONLY caller today filters ended entries while building ``active``
     # (``_merge_summaries``: ``if entry.ended: continue``), so this arm cannot
@@ -1418,24 +1406,22 @@ def _advertisable_counts(entry: SessionEntry | None) -> tuple[int | None, int | 
 
 
 def _advertisable_background(entry: SessionEntry | None) -> dict[str, Any]:
-    """``jobs_running``, ``waiting_on`` and ``background_work`` for one relayed row.
-
-    THE SAME ORTHOGONAL RUNNING FACT the desktop list and feed publish
-    (``resume.SessionRow.background_work``, derived HERE by that one property
-    over this record's counts rather than restated), so a phone files a parent
-    whose turn ended while its children run exactly where the desktop does
-    (operator report, 2026-11-07). The mobile app adopts it on its own track; a
-    client that does not know the keys renders as before.
-
-    THE VOUCHING GATES ARE :func:`_advertisable_counts`' MINUS ``leaving``. A
-    degraded dial, an ended entry or a stale beat is a session this daemon
-    cannot speak for, so every value is unknown (``None``/``False``). A build
-    drain is different: the runtime is staying up precisely BECAUSE this work is
-    still running, so the flag stays true through it — the desktop and the TUI
-    now say so too, which retires the "terminal says Leaving…" disagreement that
-    gate guarded against for the flag. The subagent pair keeps its own gate
-    unchanged; the phone's existing chip reads it.
-    """
+    """``jobs_running``, ``waiting_on`` and ``background_work`` for one relayed row."""
+    # ``jobs_running``, ``waiting_on`` and ``background_work`` for one relayed row.
+    # THE SAME ORTHOGONAL RUNNING FACT the desktop list and feed publish
+    # (``resume.SessionRow.background_work``, derived HERE by that one property
+    # over this record's counts rather than restated), so a phone files a parent
+    # whose turn ended while its children run exactly where the desktop does
+    # (operator report, 2026-11-07). The mobile app adopts it on its own track; a
+    # client that does not know the keys renders as before.
+    # THE VOUCHING GATES ARE :func:`_advertisable_counts`' MINUS ``leaving``. A
+    # degraded dial, an ended entry or a stale beat is a session this daemon
+    # cannot speak for, so every value is unknown (``None``/``False``). A build
+    # drain is different: the runtime is staying up precisely BECAUSE this work is
+    # still running, so the flag stays true through it — the desktop and the TUI
+    # now say so too, which retires the "terminal says Leaving…" disagreement that
+    # gate guarded against for the flag. The subagent pair keeps its own gate
+    # unchanged; the phone's existing chip reads it.
     unknown: dict[str, Any] = {"jobs_running": None, "waiting_on": None, "background_work": False}
     if entry is None or entry.ended or entry.degraded:
         return unknown
@@ -1459,20 +1445,19 @@ def _advertisable_background(entry: SessionEntry | None) -> dict[str, Any]:
 
 
 def _tags_stats(root: Path) -> tuple[Any, ...]:
-    """A fingerprint of the two places a tag write lands, carried by every
-    shape of :func:`_tags_marker` (see there for why the token alone is not
-    enough). STATS ONLY: this runs on the scan tick and must never walk the
-    assignment directory.
-
-    The directory's own ``st_mtime_ns`` moves when a same-directory
-    ``os.replace`` lands in it, which is how every assignment write in the
-    store is performed; the inode and size of ``categories.json`` cover a
-    rewrite that lands inside one clock tick. The residue is the same one
-    ``_refresh_pins_if_changed`` states for the pin file: two same-size
-    replaces inside a single mtime tick on a filesystem that recycles inodes
-    can fingerprint equal, and the next write that moves size or inode is what
-    picks the change up. Bounded to that burst, never unbounded.
-    """
+    """A fingerprint of the two places a tag write lands, carried by every."""
+    # A fingerprint of the two places a tag write lands, carried by every
+    # shape of :func:`_tags_marker` (see there for why the token alone is not
+    # enough). STATS ONLY: this runs on the scan tick and must never walk the
+    # assignment directory.
+    # The directory's own ``st_mtime_ns`` moves when a same-directory
+    # ``os.replace`` lands in it, which is how every assignment write in the
+    # store is performed; the inode and size of ``categories.json`` cover a
+    # rewrite that lands inside one clock tick. The residue is the same one
+    # ``_refresh_pins_if_changed`` states for the pin file: two same-size
+    # replaces inside a single mtime tick on a filesystem that recycles inodes
+    # can fingerprint equal, and the next write that moves size or inode is what
+    # picks the change up. Bounded to that burst, never unbounded.
 
     def stat(path: Path) -> tuple[int, int, int] | None:
         try:
@@ -1485,27 +1470,23 @@ def _tags_stats(root: Path) -> tuple[Any, ...]:
 
 
 def _tags_marker(root: Path) -> tuple[Any, ...]:
-    """The equality marker for the shared tag store on this tick.
-
-    Two shapes, and the stats component exists in BOTH because older readers
-    and writers coexist with this build:
-
-    * ``("revision", token, stats)`` -- the store's own change token, bumped
-      by every real ``write_categories``/``set_entity_tags`` mutation (see
-      ``session.session_tags``). No false move from a no-op rewrite.
-    * ``("stats", stats)`` -- a store with no revision file yet, which is
-      either one no build with the marker has written or one another build
-      is writing.
-
-    THE STATS ARE COMPARED EVEN WHEN THE TOKEN EXISTS. An older build that
-    replaces an assignment without knowing about the token would otherwise be
-    invisible forever once any marker-aware write created the file -- the
-    fallback would end at the first marker. Two stats per scan tick, and still
-    no directory walk; a no-op write moves neither the token nor the stats.
-
-    Either shape is compared for equality only: a marker is never an order and
-    never a timestamp a reader may reason about.
-    """
+    """The equality marker for the shared tag store on this tick."""
+    # The equality marker for the shared tag store on this tick.
+    # Two shapes, and the stats component exists in BOTH because older readers
+    # and writers coexist with this build:
+    # * ``("revision", token, stats)`` -- the store's own change token, bumped
+    # by every real ``write_categories``/``set_entity_tags`` mutation (see
+    # ``session.session_tags``). No false move from a no-op rewrite.
+    # * ``("stats", stats)`` -- a store with no revision file yet, which is
+    # either one no build with the marker has written or one another build
+    # is writing.
+    # THE STATS ARE COMPARED EVEN WHEN THE TOKEN EXISTS. An older build that
+    # replaces an assignment without knowing about the token would otherwise be
+    # invisible forever once any marker-aware write created the file -- the
+    # fallback would end at the first marker. Two stats per scan tick, and still
+    # no directory walk; a no-op write moves neither the token nor the stats.
+    # Either shape is compared for equality only: a marker is never an order and
+    # never a timestamp a reader may reason about.
     from local_operator.session.session_tags import read_tags_revision
 
     stats = _tags_stats(root)
@@ -1516,19 +1497,17 @@ def _tags_marker(root: Path) -> tuple[Any, ...]:
 
 
 def _read_tags_projection(root: Path) -> dict[str, dict[str, Any]]:
-    """One snapshot of every conversation's tag assignment, names resolved.
-
-    The registry is read ONCE and every assignment file is projected against
-    that same list, so two names on a row can never come from two different
-    registry generations. Unknown/deleted category ids are pruned by
-    ``read_entity_tags`` rather than surfaced, which is why an operator who
-    deletes a category never sees an error on the phone.
-
-    Bounded by the store's own cap: at most 32 categories, and a session
-    directory grows one assignment file per TAGGED conversation, so this walk
-    is far smaller than the session listing it decorates. It runs ONLY when
-    the marker moved; ``SessionTable.tags_snapshot`` owns that cache.
-    """
+    """One snapshot of every conversation's tag assignment, names resolved."""
+    # One snapshot of every conversation's tag assignment, names resolved.
+    # The registry is read ONCE and every assignment file is projected against
+    # that same list, so two names on a row can never come from two different
+    # registry generations. Unknown/deleted category ids are pruned by
+    # ``read_entity_tags`` rather than surfaced, which is why an operator who
+    # deletes a category never sees an error on the phone.
+    # Bounded by the store's own cap: at most 32 categories, and a session
+    # directory grows one assignment file per TAGGED conversation, so this walk
+    # is far smaller than the session listing it decorates. It runs ONLY when
+    # the marker moved; ``SessionTable.tags_snapshot`` owns that cache.
     from local_operator.session.session_tags import read_categories, read_entity_tags
 
     categories = read_categories(root)
@@ -1744,30 +1723,27 @@ class SessionTable:
         self.invalidate_durable_rows()
 
     async def _refresh_durable_rows(self) -> dict[str, Any] | None:
-        """Single-flight TTL refresh of the durable listing rows.
-
-        Runs ``recent_session_rows`` OFF the event loop: it stats and reads a
-        hundred session directories, which measured 300 ms to several seconds
-        under contention — blocking work that froze every SSE stream on this
-        loop while it ran. A concurrent caller joins the in-flight task
-        instead of starting a second scan.
-
-        ``strict=True``, because this listing is MEMBERSHIP on the phone: the
-        client replaces its conversation list with this frame, so a store that
-        cannot be walked must not be published as "you have no conversations".
-        The scan raises instead, and the failure is answered with the last
-        listing that WAS read (``_durable_rows_last_good``) plus the marker
-        ``listing_degraded`` reports — never with an empty list. That is the
-        same contract the desktop route states for its own refusal: keep the
-        rows you have and retry; the difference is only that this side holds
-        the rows, so it can honour it itself.
-
-        Returns ``None`` when there is nothing to serve: the read failed and no
-        listing has ever been read on this daemon (a cold start against a store
-        that cannot be opened). The caller falls back to an empty listing, which
-        is the only answer left -- and the marker says so, so a client can tell
-        it apart from a store with no conversations in it.
-        """
+        """Single-flight TTL refresh of the durable listing rows."""
+        # Single-flight TTL refresh of the durable listing rows.
+        # Runs ``recent_session_rows`` OFF the event loop: it stats and reads a
+        # hundred session directories, which measured 300 ms to several seconds
+        # under contention — blocking work that froze every SSE stream on this
+        # loop while it ran. A concurrent caller joins the in-flight task
+        # instead of starting a second scan.
+        # ``strict=True``, because this listing is MEMBERSHIP on the phone: the
+        # client replaces its conversation list with this frame, so a store that
+        # cannot be walked must not be published as "you have no conversations".
+        # The scan raises instead, and the failure is answered with the last
+        # listing that WAS read (``_durable_rows_last_good``) plus the marker
+        # ``listing_degraded`` reports — never with an empty list. That is the
+        # same contract the desktop route states for its own refusal: keep the
+        # rows you have and retry; the difference is only that this side holds
+        # the rows, so it can honour it itself.
+        # Returns ``None`` when there is nothing to serve: the read failed and no
+        # listing has ever been read on this daemon (a cold start against a store
+        # that cannot be opened). The caller falls back to an empty listing, which
+        # is the only answer left -- and the marker says so, so a client can tell
+        # it apart from a store with no conversations in it.
         from local_operator.paths import config_dir
         from local_operator.session.errors import SessionStoreUnavailable
 
@@ -2065,49 +2041,45 @@ class SessionTable:
         rows: list[dict[str, Any]],
         revision: tuple[int, int, int] | None,
     ) -> dict[str, Any]:
-        """The ONE unread-aggregate implementation behind both read surfaces.
-
-        ``GET /api/attention/unread`` (the badge route) and the top-level
-        ``unread`` block on the list payload are built from THIS result of THIS
-        build, so they cannot disagree [ADR 0006 §1.1/§1.2 @5acb2331, and its
-        equality test: the route count equals the number of rows carrying
-        ``unseen: true`` in the ``/api/sessions`` body captured in the same
-        pass].
-
-        ``rows`` -- the merged listing this build is publishing, in its final
-        order -- IS the population, and each half is filtered in ONE place: the
-        durable rows carry the scan's own verdict, and the live half passes
-        ``_live_generation_is_user_facing``, which asks the SAME one function of
-        a live-only id's marker (``resume.is_user_session_origin``; the scan
-        asks it of every marker it parses). So a conversation the listing does
-        not paint is a conversation this method cannot count, BY CONSTRUCTION --
-        there is deliberately no second filter here, and no store-side census,
-        which on a real machine counts subagent receipts and ``agent/<id>``
-        namespaces the app never shows [ADR §1.2's "one predicate, named once";
-        review round 1 MAJOR-1]. The per-id ``_durable_user_session_dir``
-        re-derivation this used to run is gone with it: §1.2 names that detail
-        check (transcript + name + origin) as NOT the predicate, because it
-        would put a durable-but-detail-less row -- a mail-spool conversation
-        with no transcript yet -- in one set and not the other.
-
-        ``degraded`` seeds from the build's WHOLE read verdict
-        (``listing_degraded``: the durable walk AND the attention read), never
-        from the attention read alone [review round 1, MINOR-2]: a listing
-        built over a failed durable walk is serving last-good rows, or none, and
-        ``count: 0`` beside it would clear the operator's badge on a listing
-        that was never fully read. The absences are load-bearing: ``count`` must
-        never be 0 on a degraded build (a store that could not be read is not an
-        empty pile [docs/ATTENTION.md]), and ``revision``/``conversations`` are
-        absent for the same reason -- this shape claims nothing it could not
-        read, and every client's remedy for "unknown" is the one §1.4 states:
-        do not touch the badge.
-
-        Each included row also carries push/ack-sync S2's ``push_handle``
-        (ADR §4), minted in ONE batched key read per build -- the one I/O
-        this method does, which is why it is async. See
-        :mod:`local_operator.mobile.push_handles` for the mint, the key
-        refusal, and the documented rotation.
-        """
+        """The ONE unread-aggregate implementation behind both read surfaces."""
+        # The ONE unread-aggregate implementation behind both read surfaces.
+        # ``GET /api/attention/unread`` (the badge route) and the top-level
+        # ``unread`` block on the list payload are built from THIS result of THIS
+        # build, so they cannot disagree [ADR 0006 §1.1/§1.2 @5acb2331, and its
+        # equality test: the route count equals the number of rows carrying
+        # ``unseen: true`` in the ``/api/sessions`` body captured in the same
+        # pass].
+        # ``rows`` -- the merged listing this build is publishing, in its final
+        # order -- IS the population, and each half is filtered in ONE place: the
+        # durable rows carry the scan's own verdict, and the live half passes
+        # ``_live_generation_is_user_facing``, which asks the SAME one function of
+        # a live-only id's marker (``resume.is_user_session_origin``; the scan
+        # asks it of every marker it parses). So a conversation the listing does
+        # not paint is a conversation this method cannot count, BY CONSTRUCTION --
+        # there is deliberately no second filter here, and no store-side census,
+        # which on a real machine counts subagent receipts and ``agent/<id>``
+        # namespaces the app never shows [ADR §1.2's "one predicate, named once";
+        # review round 1 MAJOR-1]. The per-id ``_durable_user_session_dir``
+        # re-derivation this used to run is gone with it: §1.2 names that detail
+        # check (transcript + name + origin) as NOT the predicate, because it
+        # would put a durable-but-detail-less row -- a mail-spool conversation
+        # with no transcript yet -- in one set and not the other.
+        # ``degraded`` seeds from the build's WHOLE read verdict
+        # (``listing_degraded``: the durable walk AND the attention read), never
+        # from the attention read alone [review round 1, MINOR-2]: a listing
+        # built over a failed durable walk is serving last-good rows, or none, and
+        # ``count: 0`` beside it would clear the operator's badge on a listing
+        # that was never fully read. The absences are load-bearing: ``count`` must
+        # never be 0 on a degraded build (a store that could not be read is not an
+        # empty pile [docs/ATTENTION.md]), and ``revision``/``conversations`` are
+        # absent for the same reason -- this shape claims nothing it could not
+        # read, and every client's remedy for "unknown" is the one §1.4 states:
+        # do not touch the badge.
+        # Each included row also carries push/ack-sync S2's ``push_handle``
+        # (ADR §4), minted in ONE batched key read per build -- the one I/O
+        # this method does, which is why it is async. See
+        # :mod:`local_operator.mobile.push_handles` for the mint, the key
+        # refusal, and the documented rotation.
         verdict = list(self.listing_degraded())
         if verdict or revision is None:
             if not verdict:
@@ -2287,27 +2259,25 @@ class SessionTable:
     def _merge_summaries(
         self, durable: dict[str, Any], tags: dict[str, dict[str, Any]] | None = None
     ) -> list[dict[str, Any]]:
-        """Merge cached durable rows with fresh live state into summary rows.
-
-        Split out of ``summaries`` so the cache layer and the row shape are
-        separately testable, and NOT pure in-memory work any more, with the one
-        exception named: a LIVE-ONLY entry -- an id the durable scan did not
-        return -- is checked against ``_live_generation_is_user_facing`` before
-        it is merged, so the listing PAINTS exactly the set the unread
-        aggregate COUNTS (push/ack-sync S1 remediation, review round 1
-        MAJOR-1; that helper states the one-predicate rule and why a missing
-        or unreadable marker is the user's own). An id the scan DID return
-        skips the check: it is user-facing by the scan's own verdict, and
-        re-reading its marker would be a second syscall for an answer already
-        in hand.
-
-        ``tags`` is the projection to decorate rows with; the caller passes the
-        table's cached snapshot (warming it off the loop first), while the
-        default is for direct callers and does the marker read itself. Either
-        way a row ALWAYS carries ``tags``/``primary`` -- untagged is ``[]`` and
-        ``None`` -- so a client never has to distinguish "no tags" from "this
-        build does not send them".
-        """
+        """Merge cached durable rows with fresh live state into summary rows."""
+        # Merge cached durable rows with fresh live state into summary rows.
+        # Split out of ``summaries`` so the cache layer and the row shape are
+        # separately testable, and NOT pure in-memory work any more, with the one
+        # exception named: a LIVE-ONLY entry -- an id the durable scan did not
+        # return -- is checked against ``_live_generation_is_user_facing`` before
+        # it is merged, so the listing PAINTS exactly the set the unread
+        # aggregate COUNTS (push/ack-sync S1 remediation, review round 1
+        # MAJOR-1; that helper states the one-predicate rule and why a missing
+        # or unreadable marker is the user's own). An id the scan DID return
+        # skips the check: it is user-facing by the scan's own verdict, and
+        # re-reading its marker would be a second syscall for an answer already
+        # in hand.
+        # ``tags`` is the projection to decorate rows with; the caller passes the
+        # table's cached snapshot (warming it off the loop first), while the
+        # default is for direct callers and does the marker read itself. Either
+        # way a row ALWAYS carries ``tags``/``primary`` -- untagged is ``[]`` and
+        # ``None`` -- so a client never has to distinguish "no tags" from "this
+        # build does not send them".
         if tags is None:
             tags = self.tags_snapshot()
         active: dict[str, SessionEntry] = {}
@@ -2640,36 +2610,34 @@ class SessionTable:
 
 
 class _OutcomeReader:
-    """``bootstrap_transcript``'s reads, without a writer-locked ``Transcript``.
+    """``bootstrap_transcript``'s reads, without a writer-locked ``Transcript``."""
 
-    WHY. Both relay callers of ``bootstrap_transcript`` (the restart sweep and
-    the discovered-death classification) used to construct a full
-    ``Transcript`` per session: that takes the session's WRITER lock (waiting up
-    to 5 s when it is held) and JSON-decodes the whole journal into memory --
-    to answer two one-row questions (``latest_custom`` and
-    ``latest_custom_entry``) plus ``.directory``. Under load that is the lock a
-    booting runtime waits on, and the operator's ``mobile.log`` carried 165
-    "stayed locked for 5.0s" lines from exactly these opens, clustered right
-    after relay restarts. ``read_latest_custom_entry`` answers the same
-    questions by a backward walk over complete lines, with no lock and no
-    resident journal, and its docstring pins row-for-row agreement with the
-    resident object for well-formed journals.
-
-    The readable path is resolved EAGERLY (``read_only``, so a pure reader
-    never restores an archive in place): an archive this build cannot read
-    raises here, at construction, exactly where ``Transcript(...)`` raised, so
-    the sweep's per-session skip-and-log contract is unchanged.
-
-    THE LEGACY-BASELINE BRANCH needs the whole history. A conversation with no
-    eligible marker and no ``completion_token`` makes ``bootstrap_transcript``
-    call ``build_llm_history()`` and ``entries()`` to find its final assistant
-    turn (``attention._import_transcript_outcome``). Those cannot be answered
-    by a one-row backward walk, so ONLY that branch opens a full transcript --
-    ``read_only``, so still no writer lock and no archive restore -- once, on
-    first use. Without them the branch raised ``AttributeError``, which the
-    bootstrap's broad guard logged as a traceback warning and the ``complete``
-    baseline was never published (agent review round 1, R1-2).
-    """
+    # ``bootstrap_transcript``'s reads, without a writer-locked ``Transcript``.
+    # WHY. Both relay callers of ``bootstrap_transcript`` (the restart sweep and
+    # the discovered-death classification) used to construct a full
+    # ``Transcript`` per session: that takes the session's WRITER lock (waiting up
+    # to 5 s when it is held) and JSON-decodes the whole journal into memory --
+    # to answer two one-row questions (``latest_custom`` and
+    # ``latest_custom_entry``) plus ``.directory``. Under load that is the lock a
+    # booting runtime waits on, and the operator's ``mobile.log`` carried 165
+    # "stayed locked for 5.0s" lines from exactly these opens, clustered right
+    # after relay restarts. ``read_latest_custom_entry`` answers the same
+    # questions by a backward walk over complete lines, with no lock and no
+    # resident journal, and its docstring pins row-for-row agreement with the
+    # resident object for well-formed journals.
+    # The readable path is resolved EAGERLY (``read_only``, so a pure reader
+    # never restores an archive in place): an archive this build cannot read
+    # raises here, at construction, exactly where ``Transcript(...)`` raised, so
+    # the sweep's per-session skip-and-log contract is unchanged.
+    # THE LEGACY-BASELINE BRANCH needs the whole history. A conversation with no
+    # eligible marker and no ``completion_token`` makes ``bootstrap_transcript``
+    # call ``build_llm_history()`` and ``entries()`` to find its final assistant
+    # turn (``attention._import_transcript_outcome``). Those cannot be answered
+    # by a one-row backward walk, so ONLY that branch opens a full transcript --
+    # ``read_only``, so still no writer lock and no archive restore -- once, on
+    # first use. Without them the branch raised ``AttributeError``, which the
+    # bootstrap's broad guard logged as a traceback warning and the ``complete``
+    # baseline was never published (agent review round 1, R1-2).
 
     def __init__(self, directory: Path) -> None:
         from local_operator.session.compression import transcript_for_read
@@ -2703,37 +2671,34 @@ class _OutcomeReader:
 
 
 def _classify_discovered_death(session_id: str, *, reaped_owner: Any | None = None) -> None:
-    """Publish the durable outcome for a runtime the scan just found dead.
-
-    WHY THE DAEMON HAS TO DO THIS. Every other writer of a session's durable
-    outcome needs either a process that still exists or an open that happens
-    after the fact: the dying runtime writes its OWN marker (so a SIGTERM is
-    covered and a SIGKILL is not), a watching viewer journals what it witnessed,
-    and ``Session.__init__`` classifies on the next open. A daemon-OWNED session
-    killed while nobody watched therefore had NO record at all — no notice on the
-    phone, no ``completion_kind`` for the list, and no outcome for the frame's
-    ``stop_reason`` to be filled from (UX round 1, U1/U5).
-
-    The same import, on the same worker thread, as ``_bootstrap_mobile_attention``
-    already runs for up to 100 directories at boot — this is that sweep moved to
-    the moment the death is DISCOVERED, which is the only new thing about it.
-    The caller bounds it to one call per discovered death and to a daemon that
-    dials (an observer daemon's contract is to write nothing), and
-    ``bootstrap_transcript`` itself publishes nothing while a live owner holds
-    the record — which is what makes the successor race harmless: a runtime that
-    retired has already republished, so this classifies nothing and the
-    successor's own outcome stands.
-
-    ``reaped_owner`` is the dead record ``registry.scan`` reported, handed on to
-    the classification so a caller that classified after its own sweep still
-    carries the record — ``scan`` MOVES a dead record into the run namespace's
-    ``reaped/`` sidecar rather than deleting it (and the classifier reads that
-    sidecar too), so this is now belt-and-braces rather than the only road to
-    an answer. Without it a caller whose sweep was what proved the pid dead
-    has nothing left to hand over, and a future ``scan`` that moved a record
-    somewhere this reader does not look would erase the evidence for the very
-    death it just discovered (review round 2, MINOR-1).
-    """
+    """Publish the durable outcome for a runtime the scan just found dead."""
+    # Publish the durable outcome for a runtime the scan just found dead.
+    # WHY THE DAEMON HAS TO DO THIS. Every other writer of a session's durable
+    # outcome needs either a process that still exists or an open that happens
+    # after the fact: the dying runtime writes its OWN marker (so a SIGTERM is
+    # covered and a SIGKILL is not), a watching viewer journals what it witnessed,
+    # and ``Session.__init__`` classifies on the next open. A daemon-OWNED session
+    # killed while nobody watched therefore had NO record at all — no notice on the
+    # phone, no ``completion_kind`` for the list, and no outcome for the frame's
+    # ``stop_reason`` to be filled from (UX round 1, U1/U5).
+    # The same import, on the same worker thread, as ``_bootstrap_mobile_attention``
+    # already runs for up to 100 directories at boot — this is that sweep moved to
+    # the moment the death is DISCOVERED, which is the only new thing about it.
+    # The caller bounds it to one call per discovered death and to a daemon that
+    # dials (an observer daemon's contract is to write nothing), and
+    # ``bootstrap_transcript`` itself publishes nothing while a live owner holds
+    # the record — which is what makes the successor race harmless: a runtime that
+    # retired has already republished, so this classifies nothing and the
+    # successor's own outcome stands.
+    # ``reaped_owner`` is the dead record ``registry.scan`` reported, handed on to
+    # the classification so a caller that classified after its own sweep still
+    # carries the record — ``scan`` MOVES a dead record into the run namespace's
+    # ``reaped/`` sidecar rather than deleting it (and the classifier reads that
+    # sidecar too), so this is now belt-and-braces rather than the only road to
+    # an answer. Without it a caller whose sweep was what proved the pid dead
+    # has nothing left to hand over, and a future ``scan`` that moved a record
+    # somewhere this reader does not look would erase the evidence for the very
+    # death it just discovered (review round 2, MINOR-1).
     from local_operator.session.attention import bootstrap_transcript
 
     directory = _durable_user_session_dir(session_id)
@@ -2825,29 +2790,26 @@ _PHONE_SLASH_DESCRIPTIONS = {
 
 
 def _slash_receipt(outcome: Any, command: str) -> tuple[str, str, bool]:
-    """``(detail, tone, refused)`` for one routed slash outcome — the phone's line.
-
-    THE RUNTIME'S OWN WORDS FIRST. ``text`` is written for a person and is what
-    every other surface prints, so it passes through unchanged.
-
-    A ``block`` outcome carries ROWS INSTEAD (``/context``'s two-slot rows,
-    ``/team``'s and ``/agent``'s three-slot rows), and they are folded rather than
-    dropped — a command that ran and said nothing reads as a dead tap, which is
-    the defect this surface exists to remove (issue #1869). The fold takes EVERY
-    row of arity >= 2 as ``row[0]: row[1]``: the third slot is the TUI's own
-    description text and would triple the line, and keying on an exact arity is
-    what dropped every real listing, since no producer emits two-slot rows for a
-    roster (review round 1, R1-1; QA Q1). ``/mcp`` with servers configured carries
-    NEITHER text nor rows — its roster is a live panel on the terminal, which the
-    runtime says by putting the line in ``text``.
-
-    ``tone`` is the container, and ``refused`` is the outcome saying it did not do
-    the thing. One classification serves both readers: the composer paints the
-    neutral surface for a receipt and keeps the draft when ``refused``, so a
-    mistyped argument costs one word rather than the whole command (UX round 1,
-    U3), and the success wash is reserved for the outcomes the runtime names as a
-    completed mutation (design round 1, D1).
-    """
+    """``(detail, tone, refused)`` for one routed slash outcome — the phone's line."""
+    # ``(detail, tone, refused)`` for one routed slash outcome — the phone's line.
+    # THE RUNTIME'S OWN WORDS FIRST. ``text`` is written for a person and is what
+    # every other surface prints, so it passes through unchanged.
+    # A ``block`` outcome carries ROWS INSTEAD (``/context``'s two-slot rows,
+    # ``/team``'s and ``/agent``'s three-slot rows), and they are folded rather than
+    # dropped — a command that ran and said nothing reads as a dead tap, which is
+    # the defect this surface exists to remove (issue #1869). The fold takes EVERY
+    # row of arity >= 2 as ``row[0]: row[1]``: the third slot is the TUI's own
+    # description text and would triple the line, and keying on an exact arity is
+    # what dropped every real listing, since no producer emits two-slot rows for a
+    # roster (review round 1, R1-1; QA Q1). ``/mcp`` with servers configured carries
+    # NEITHER text nor rows — its roster is a live panel on the terminal, which the
+    # runtime says by putting the line in ``text``.
+    # ``tone`` is the container, and ``refused`` is the outcome saying it did not do
+    # the thing. One classification serves both readers: the composer paints the
+    # neutral surface for a receipt and keeps the draft when ``refused``, so a
+    # mistyped argument costs one word rather than the whole command (UX round 1,
+    # U3), and the success wash is reserved for the outcomes the runtime names as a
+    # completed mutation (design round 1, D1).
     if not isinstance(outcome, dict):
         return f"ran /{command}", "neutral", False
     text = str(outcome.get("text") or "").strip()
@@ -2887,13 +2849,12 @@ def _slash_receipt(outcome: Any, command: str) -> tuple[str, str, bool]:
 
 
 def _child_job_owner(daemon: "MobileDaemon", job_id: str) -> str | None:
-    """The session id whose published roster lists ``job_id``, or ``None``.
-
-    POSITIVE evidence only (docs/SUBAGENT_COMPOSER.md §3.7 lineage): a job the
-    relay cannot place anywhere answers ``None`` and the runtime decides — a
-    just-launched child may not have reached a projection yet, and refusing
-    on that absence would be a false ``foreign_job``.
-    """
+    """The session id whose published roster lists ``job_id``, or ``None``."""
+    # The session id whose published roster lists ``job_id``, or ``None``.
+    # POSITIVE evidence only (docs/SUBAGENT_COMPOSER.md §3.7 lineage): a job the
+    # relay cannot place anywhere answers ``None`` and the runtime decides — a
+    # just-launched child may not have reached a projection yet, and refusing
+    # on that absence would be a false ``foreign_job``.
     if not job_id:
         return None
     for entry in daemon.table.entries.values():
@@ -2928,26 +2889,23 @@ _SKILL_DESCRIPTION_CHARS = 160
 
 
 def _skill_cwd(daemon: "MobileDaemon", session_id: str) -> Path:
-    """The directory a session's skills are discovered from.
-
-    THE SESSION'S DIRECTORY, NOT THE RELAY'S. A relay may serve several sessions
-    started in different checkouts, and ``$name`` must resolve against the tree
-    the conversation is working in — the same answer the TUI gets from its own
-    process cwd because there the two are one process.
-
-    Three sources, in this order, and each one is a different kind of fact:
-
-    1. ``entry.record.cwd`` — the live runtime's cwd, copied into the record
-       from the handle's projection seed by the 15-second republish, so a
-       session that MOVED is followed once its runtime restarts there (a bound
-       ``/move`` retires the runtime and publishes a successor's record). This
-       is the answer while the session is live.
-    2. ``session_files.service.session_cwd`` — the durable record, for a session
-       whose runtime has exited (``desktop.json`` at create, else the code-request
-       ledger). Without it a cold phone would discover the RELAY's skills.
-    3. ``Path.home()`` — the honest fallback. A silent relay-cwd here would make
-       the catalogue depend on where ``lop mobile serve`` was started.
-    """
+    """The directory a session's skills are discovered from."""
+    # The directory a session's skills are discovered from.
+    # THE SESSION'S DIRECTORY, NOT THE RELAY'S. A relay may serve several sessions
+    # started in different checkouts, and ``$name`` must resolve against the tree
+    # the conversation is working in — the same answer the TUI gets from its own
+    # process cwd because there the two are one process.
+    # Three sources, in this order, and each one is a different kind of fact:
+    # 1. ``entry.record.cwd`` — the live runtime's cwd, copied into the record
+    # from the handle's projection seed by the 15-second republish, so a
+    # session that MOVED is followed once its runtime restarts there (a bound
+    # ``/move`` retires the runtime and publishes a successor's record). This
+    # is the answer while the session is live.
+    # 2. ``session_files.service.session_cwd`` — the durable record, for a session
+    # whose runtime has exited (``desktop.json`` at create, else the code-request
+    # ledger). Without it a cold phone would discover the RELAY's skills.
+    # 3. ``Path.home()`` — the honest fallback. A silent relay-cwd here would make
+    # the catalogue depend on where ``lop mobile serve`` was started.
     entry = _entry_for_session(daemon, session_id)
     if entry is not None:
         recorded = str(getattr(entry.record, "cwd", "") or "")
@@ -2968,15 +2926,14 @@ def _skill_cwd(daemon: "MobileDaemon", session_id: str) -> Path:
 
 
 def _session_skill_roots(daemon: "MobileDaemon", session_id: str) -> list[Path]:
-    """The discovery roots this session's ``$name`` vocabulary is read from.
-
-    ``default_skill_roots`` walks UP from the session cwd and appends the home,
-    ecosystem and packaged roots, so the relay sees exactly the set the TUI
-    would from that directory — including the packaged catalogue every build
-    ships. One helper rather than a cwd passed around: the catalogue route and
-    the expansion must answer the same question, and two call sites computing
-    roots is how a skill appears in the picker and does not fire.
-    """
+    """The discovery roots this session's ``$name`` vocabulary is read from."""
+    # The discovery roots this session's ``$name`` vocabulary is read from.
+    # ``default_skill_roots`` walks UP from the session cwd and appends the home,
+    # ecosystem and packaged roots, so the relay sees exactly the set the TUI
+    # would from that directory — including the packaged catalogue every build
+    # ships. One helper rather than a cwd passed around: the catalogue route and
+    # the expansion must answer the same question, and two call sites computing
+    # roots is how a skill appears in the picker and does not fire.
     from local_operator.skills.api import default_skill_roots
 
     return default_skill_roots(_skill_cwd(daemon, session_id))
@@ -3053,20 +3010,18 @@ def _session_folder_exists(session_id: str) -> bool:
 
 
 def _notification_row_session_id(row: Any) -> str:
-    """The conversation a notification row belongs to, or "" when it names none.
-
-    THE ROW CARRIES ITS CONVERSATION AS A NESTED OBJECT — the desktop answer's
-    shape (`{"session": {"id": ..., "title": ...}}`) — so a top-level
-    `session_id` read yields "" and silently marks every item unsendable. That
-    mistake was paid for once on the ASKS wire and again on this route's DETAIL
-    handler (QA Q4 on #2968): the list row said `durable: True` for a session
-    while the same item's detail said `false`, so a client that honours those
-    flags (the phone's "Open conversation") disabled it on every item.
-
-    ONE FUNCTION, BOTH ROUTES: two spellings of this lookup is how the list and
-    the detail came to disagree. The fallback to a top-level `session_id` is for
-    an older writer's row, never the primary read.
-    """
+    """The conversation a notification row belongs to, or "" when it names none."""
+    # The conversation a notification row belongs to, or "" when it names none.
+    # THE ROW CARRIES ITS CONVERSATION AS A NESTED OBJECT — the desktop answer's
+    # shape (`{"session": {"id": ..., "title": ...}}`) — so a top-level
+    # `session_id` read yields "" and silently marks every item unsendable. That
+    # mistake was paid for once on the ASKS wire and again on this route's DETAIL
+    # handler (QA Q4 on #2968): the list row said `durable: True` for a session
+    # while the same item's detail said `false`, so a client that honours those
+    # flags (the phone's "Open conversation") disabled it on every item.
+    # ONE FUNCTION, BOTH ROUTES: two spellings of this lookup is how the list and
+    # the detail came to disagree. The fallback to a top-level `session_id` is for
+    # an older writer's row, never the primary read.
     if not isinstance(row, dict):
         return ""
     facts = row.get("session")
@@ -3098,16 +3053,15 @@ DURABLE_WINDOW_ROWS = 100
 
 
 def _durable_window_rows(directory: Path) -> list[Any]:
-    """The newest :data:`DURABLE_WINDOW_ROWS` ordinary rows, plus the temporary ones among them.
-
-    Temporary rows ride ON TOP of the window rather than inside it (review
-    R1-m2): counted inside, every temporary chat pushed the oldest ordinary
-    chat off the home list, including for a client that never asked for
-    temporary rows. The scan is newest-first with temporary rows interleaved,
-    so the limit grows by the temporary rows it met until the ordinary count
-    is whole or the store runs out. Temporary chats are few and short-lived,
-    so this is one scan in practice; the loop is bounded regardless.
-    """
+    """The newest :data:`DURABLE_WINDOW_ROWS` ordinary rows, plus the temporary ones among them."""
+    # The newest :data:`DURABLE_WINDOW_ROWS` ordinary rows, plus the temporary ones among them.
+    # Temporary rows ride ON TOP of the window rather than inside it (review
+    # R1-m2): counted inside, every temporary chat pushed the oldest ordinary
+    # chat off the home list, including for a client that never asked for
+    # temporary rows. The scan is newest-first with temporary rows interleaved,
+    # so the limit grows by the temporary rows it met until the ordinary count
+    # is whole or the store runs out. Temporary chats are few and short-lived,
+    # so this is one scan in practice; the loop is bounded regardless.
     from local_operator.resume import recent_session_rows
 
     limit = DURABLE_WINDOW_ROWS
@@ -3208,35 +3162,31 @@ _IDENTITY_MEMO_GUARD = threading.Lock()
 
 
 def _durable_identity(directory: Path) -> _DurableIdentity:
-    """:class:`_DurableIdentity` for the session stored at ``directory``.
-
-    Blocking (stats and, on a miss, reads the journal): call it off the event
-    loop. Best effort by contract — a store this cannot read costs the row its
-    model/cwd/effort, never the listing or the projection it decorates.
-
-    The memo key is the JOURNAL's stat only. The marker and wake index can in
-    principle change without a journal append, but both are written alongside
-    owner activity that appends to the journal, and a stale cwd on a cold row
-    is cosmetic; keying on three files would triple the per-row stats.
-
-    THE KEY IS THE PHYSICAL SOURCE'S STAT (``transcript_source``: the plain
-    journal, else the ARCHIVE), checked before anything is decompressed (agent
-    review round 1, M1). Keying on ``transcript_for_read``'s answer instead
-    stat'd the decompressed CACHE copy: every hit still opened the decoder, and
-    with more than ``CACHE_MAX_ENTRIES`` (64) compressed sessions among the
-    listing's 100 rows the 1 s refresh evicted and re-materialised copies with
-    fresh inodes, so every row missed and decompressed again on every refresh.
-    An archive does not change once written, so it is now read at most once per
-    daemon lifetime and costs one stat per refresh after that.
-
-    NEVER RE-INFLATES (M2): every journal read below is ``read_only``. When an
-    archive's cache copy cannot be made (low disk, unwritable cache) the journal
-    facts are skipped — the row keeps the marker/wake-index cwd — and the answer
-    is not memoised, so the model appears once space frees up. The fallback the
-    non-read-only resolver takes there, ``restore_for_write``, would publish the
-    plain journal back into every listed session for good, without the writer
-    lock, on exactly the low-disk device compression exists for.
-    """
+    """:class:`_DurableIdentity` for the session stored at ``directory``."""
+    # :class:`_DurableIdentity` for the session stored at ``directory``.
+    # Blocking (stats and, on a miss, reads the journal): call it off the event
+    # loop. Best effort by contract — a store this cannot read costs the row its
+    # model/cwd/effort, never the listing or the projection it decorates.
+    # The memo key is the JOURNAL's stat only. The marker and wake index can in
+    # principle change without a journal append, but both are written alongside
+    # owner activity that appends to the journal, and a stale cwd on a cold row
+    # is cosmetic; keying on three files would triple the per-row stats.
+    # THE KEY IS THE PHYSICAL SOURCE'S STAT (``transcript_source``: the plain
+    # journal, else the ARCHIVE), checked before anything is decompressed (agent
+    # review round 1, M1). Keying on ``transcript_for_read``'s answer instead
+    # stat'd the decompressed CACHE copy: every hit still opened the decoder, and
+    # with more than ``CACHE_MAX_ENTRIES`` (64) compressed sessions among the
+    # listing's 100 rows the 1 s refresh evicted and re-materialised copies with
+    # fresh inodes, so every row missed and decompressed again on every refresh.
+    # An archive does not change once written, so it is now read at most once per
+    # daemon lifetime and costs one stat per refresh after that.
+    # NEVER RE-INFLATES (M2): every journal read below is ``read_only``. When an
+    # archive's cache copy cannot be made (low disk, unwritable cache) the journal
+    # facts are skipped — the row keeps the marker/wake-index cwd — and the answer
+    # is not memoised, so the model appears once space frees up. The fallback the
+    # non-read-only resolver takes there, ``restore_for_write``, would publish the
+    # plain journal back into every listed session for good, without the writer
+    # lock, on exactly the low-disk device compression exists for.
     from local_operator.session import compression
 
     stat_key: tuple[int, int, int, int] | None = None
@@ -3324,18 +3274,17 @@ def _read_durable_identity(directory: Path, *, journal_readable: bool = True) ->
 
 
 def _buys_last_user(entry: SessionEntry) -> bool:
-    """Whether this live entry's row pays a ``last_user_at`` transcript read.
-
-    RUNNING ROWS ONLY, mirroring the two sibling listings
-    (``server/utils/desktop_sessions.py``: ``entry.running``;
-    ``network/relay.py``: busy, wedged or a pending gate): the value orders the
-    Running section and nothing else, and a cold read can walk up to
-    ``last_user.COLD_SCAN_CAP_BYTES`` of transcript, so paying it for every
-    idle resident runtime would buy a number no reader consumes. "Running" here
-    is what the phone itself can see: the record says busy or holds a gate, or
-    the live projection is streaming or waiting on an approval. An ended entry
-    never pays -- its row is not live.
-    """
+    """Whether this live entry's row pays a ``last_user_at`` transcript read."""
+    # Whether this live entry's row pays a ``last_user_at`` transcript read.
+    # RUNNING ROWS ONLY, mirroring the two sibling listings
+    # (``server/utils/desktop_sessions.py``: ``entry.running``;
+    # ``network/relay.py``: busy, wedged or a pending gate): the value orders the
+    # Running section and nothing else, and a cold read can walk up to
+    # ``last_user.COLD_SCAN_CAP_BYTES`` of transcript, so paying it for every
+    # idle resident runtime would buy a number no reader consumes. "Running" here
+    # is what the phone itself can see: the record says busy or holds a gate, or
+    # the live projection is streaming or waiting on an approval. An ended entry
+    # never pays -- its row is not live.
     if entry.ended:
         return False
     record = entry.record
@@ -3346,13 +3295,12 @@ def _buys_last_user(entry: SessionEntry) -> bool:
 
 
 def _read_last_user_times(session_ids: list[str]) -> dict[str, float]:
-    """``{session_id: last_user_at}`` for ``session_ids``; unknowns are omitted.
-
-    Blocking (a memoised transcript tail read per id), so the listing build
-    calls it through ``asyncio.to_thread``. ``last_user_at`` never raises and
-    answers ``None`` for a transcript with no user message, which the row then
-    reports as ``None`` by absence from this map.
-    """
+    """``{session_id: last_user_at}`` for ``session_ids``; unknowns are omitted."""
+    # ``{session_id: last_user_at}`` for ``session_ids``; unknowns are omitted.
+    # Blocking (a memoised transcript tail read per id), so the listing build
+    # calls it through ``asyncio.to_thread``. ``last_user_at`` never raises and
+    # answers ``None`` for a transcript with no user message, which the row then
+    # reports as ``None`` by absence from this map.
     from local_operator.paths import config_dir
     from local_operator.session.last_user import last_user_at
 
@@ -3366,25 +3314,23 @@ def _read_last_user_times(session_ids: list[str]) -> dict[str, float]:
 
 
 def _live_generation_is_user_facing(session_id: str) -> bool:
-    """Whether a LIVE session id names a conversation the user can be shown.
-
-    THE SAME RULE THE DURABLE SCAN APPLIES, asked through the SAME function
-    (``resume.is_user_session_origin``) -- and that sameness is the point
-    (push/ack-sync S1 remediation, review round 1 MAJOR-1): a live runtime's
-    record carries no origin, so its session directory's marker is the only
-    truth, and while the two halves asked different questions the listing could
-    PAINT a live entry the aggregate excluded (an ``agent-shell`` /
-    ``agent-config`` runtime registers a mobile record like any other) -- or
-    count a row the list did not paint. One predicate, called by both halves,
-    is what makes the painted set and the counted set ONE set by construction.
-
-    A DIRECTORY THAT IS GONE IS NOT A ROW: a conversation whose directory no
-    longer exists is not offered (ADR §1.2's own exclusion), and its receipt is
-    a receipt for something that no longer exists. A directory that exists but
-    carries no READABLE marker is the user's own -- the fail-safe direction
-    :func:`session_origin` documents -- so only a marker that was read and is
-    not in ``USER_ORIGINS`` hides.
-    """
+    """Whether a LIVE session id names a conversation the user can be shown."""
+    # Whether a LIVE session id names a conversation the user can be shown.
+    # THE SAME RULE THE DURABLE SCAN APPLIES, asked through the SAME function
+    # (``resume.is_user_session_origin``) -- and that sameness is the point
+    # (push/ack-sync S1 remediation, review round 1 MAJOR-1): a live runtime's
+    # record carries no origin, so its session directory's marker is the only
+    # truth, and while the two halves asked different questions the listing could
+    # PAINT a live entry the aggregate excluded (an ``agent-shell`` /
+    # ``agent-config`` runtime registers a mobile record like any other) -- or
+    # count a row the list did not paint. One predicate, called by both halves,
+    # is what makes the painted set and the counted set ONE set by construction.
+    # A DIRECTORY THAT IS GONE IS NOT A ROW: a conversation whose directory no
+    # longer exists is not offered (ADR §1.2's own exclusion), and its receipt is
+    # a receipt for something that no longer exists. A directory that exists but
+    # carries no READABLE marker is the user's own -- the fail-safe direction
+    # :func:`session_origin` documents -- so only a marker that was read and is
+    # not in ``USER_ORIGINS`` hides.
     from local_operator.paths import config_dir
     from local_operator.resume import is_user_session_origin, session_origin
 
@@ -3404,28 +3350,26 @@ _COLD_TODO_CHILD_LIMIT = 96
 def _durable_projection(
     session_id: str, *, lapsed_visible_ms: int | None = None, root: Path | None = None
 ) -> SessionProjection | None:
-    """Fold a user conversation and its routable child lineage from disk.
-
-    Reads through the daemon's incremental fold cache (:mod:`.durable`): the
-    first open of a session pays one full fold, every later open reads only
-    the bytes appended since. The projection object itself is rebuilt on
-    every call (callers mutate and fence it), so what is cached is the fold,
-    not the projection.
-
-    THE OPEN-FRAME SEAM (first-paint lanes T2/T3). This function is where the
-    phone's first frame is assembled: the fold's replay, then
-    ``ProjectionFold.fold_history``, then ``_cap_tail``. The desktop's
-    ``open_frame: 1`` page builder (``docs/DESKTOP_API.md``,
-    ``local_operator/session/open_frame.py``; docs-only at the time of
-    writing) serves the same question — the rows a surface paints, with the
-    turn facts and the bookkeeping stripped — so the day it lands, THIS is the
-    call to replace: the run facts would come from the server instead of being
-    re-derived here, and the phone would negotiate on the ``open_frame`` key
-    the relay already lifts from ``server/features.py``. Nothing here depends
-    on that landing: the fold's own boundary (``DurableFoldState.keep_start_id``)
-    is the anchor a bounded-suffix fold needs, so lane T3 can bound this read
-    without touching the shape above it.
-    """
+    """Fold a user conversation and its routable child lineage from disk."""
+    # Fold a user conversation and its routable child lineage from disk.
+    # Reads through the daemon's incremental fold cache (:mod:`.durable`): the
+    # first open of a session pays one full fold, every later open reads only
+    # the bytes appended since. The projection object itself is rebuilt on
+    # every call (callers mutate and fence it), so what is cached is the fold,
+    # not the projection.
+    # THE OPEN-FRAME SEAM (first-paint lanes T2/T3). This function is where the
+    # phone's first frame is assembled: the fold's replay, then
+    # ``ProjectionFold.fold_history``, then ``_cap_tail``. The desktop's
+    # ``open_frame: 1`` page builder (``docs/DESKTOP_API.md``,
+    # ``local_operator/session/open_frame.py``; docs-only at the time of
+    # writing) serves the same question — the rows a surface paints, with the
+    # turn facts and the bookkeeping stripped — so the day it lands, THIS is the
+    # call to replace: the run facts would come from the server instead of being
+    # re-derived here, and the phone would negotiate on the ``open_frame`` key
+    # the relay already lifts from ``server/features.py``. Nothing here depends
+    # on that landing: the fold's own boundary (``DurableFoldState.keep_start_id``)
+    # is the anchor a bounded-suffix fold needs, so lane T3 can bound this read
+    # without touching the shape above it.
     from local_operator.mobile.projection import (
         SUBAGENT_ERROR_CHARS,
         SUBAGENT_OUTCOME_CHARS,
@@ -3668,29 +3612,27 @@ OVERSIZED_CONTROL_WINDOW_S = 30.0
 
 
 class _OversizedControlFrames:
-    """Report the RATE of unreadable control frames, not each frame.
+    """Report the RATE of unreadable control frames, not each frame."""
 
-    Every one of these costs a session its live projection — a skipped frame
-    leaves ``entry.projection`` stale, so the phone falls back to the durable
-    disk fold and stops updating live — which makes the rate the signal worth an
-    operator's attention. One line per frame is not a stronger signal, it is a
-    buried one: measured on the operator's machine, 6,104,351 of these records
-    were 78% of a 420 MB log file, and the other records in that file (the
-    schedule, the MCP client, a stalled runtime) could not be read past them.
-
-    The first sighting is always reported on its own, so a one-off is never lost;
-    after that a run collapses into one line per window carrying the window count
-    and a monotonic total.
-
-    A flood that stops mid-window states neither figure by itself: the counts sit
-    in memory until that pid queues another frame. That is the trade this makes,
-    and it is worth naming rather than papering over — the stopped flood has
-    already been seen once (its first sighting is unconditional) and its
-    unreported residue is bounded by a single window, while the behaviour it
-    replaces buried the file 6,104,351 times over. Flushing a stopped window would
-    need a timer task inside the daemon, which is more machinery than the
-    diagnostic is worth.
-    """
+    # Report the RATE of unreadable control frames, not each frame.
+    # Every one of these costs a session its live projection — a skipped frame
+    # leaves ``entry.projection`` stale, so the phone falls back to the durable
+    # disk fold and stops updating live — which makes the rate the signal worth an
+    # operator's attention. One line per frame is not a stronger signal, it is a
+    # buried one: measured on the operator's machine, 6,104,351 of these records
+    # were 78% of a 420 MB log file, and the other records in that file (the
+    # schedule, the MCP client, a stalled runtime) could not be read past them.
+    # The first sighting is always reported on its own, so a one-off is never lost;
+    # after that a run collapses into one line per window carrying the window count
+    # and a monotonic total.
+    # A flood that stops mid-window states neither figure by itself: the counts sit
+    # in memory until that pid queues another frame. That is the trade this makes,
+    # and it is worth naming rather than papering over — the stopped flood has
+    # already been seen once (its first sighting is unconditional) and its
+    # unreported residue is bounded by a single window, while the behaviour it
+    # replaces buried the file 6,104,351 times over. Flushing a stopped window would
+    # need a timer task inside the daemon, which is more machinery than the
+    # diagnostic is worth.
 
     #: Ceiling on tracked pids. A long-lived daemon sees one entry per session it
     #: has ever dialled — ~32 MB at 100k pids — so the oldest is forgotten rather
@@ -3745,15 +3687,14 @@ _OVERSIZED_CONTROL_FRAMES = _OversizedControlFrames()
 
 
 def _adopt_operator_handshake(entry: SessionEntry, frame: dict[str, Any]) -> None:
-    """Verify the runtime's proof that it holds the capability this relay holds.
-
-    The welcome is the only frame that carries it (see
-    ``RuntimeServer._welcome_operator_proof``), and it is checked BEFORE any
-    authority-increasing request is written for this connection. A record
-    rewritten to point this dial at an impostor gets no proof, so nothing is
-    presented to it — the harness/approval ``_proof`` rationale, applied to the
-    relay's own socket rather than only to the attach client's.
-    """
+    """Verify the runtime's proof that it holds the capability this relay holds."""
+    # Verify the runtime's proof that it holds the capability this relay holds.
+    # The welcome is the only frame that carries it (see
+    # ``RuntimeServer._welcome_operator_proof``), and it is checked BEFORE any
+    # authority-increasing request is written for this connection. A record
+    # rewritten to point this dial at an impostor gets no proof, so nothing is
+    # presented to it — the harness/approval ``_proof`` rationale, applied to the
+    # relay's own socket rather than only to the attach client's.
     # A REPAINT CARRIES NEITHER KEY; a handshake attempt carries at least one.
     # That, and not the salt's SHAPE, is what separates them — and the difference
     # is security-relevant rather than cosmetic: a frame with ``operator_salt``
@@ -3811,14 +3752,13 @@ def _operator_request_proof(entry: SessionEntry, op: str, fields: dict[str, Any]
 
 
 def _operator_handshake(entry: SessionEntry, op: str) -> str | None:
-    """The handshake proof that lets a REPORT pick the true sentence.
-
-    ``None`` on every ordinary op — leaving the frame byte-identical to what an
-    older runtime served — and on every connection whose runtime never proved it
-    holds the same capability. Only ``slash_result`` asks for it, because that is
-    the op that builds a report whose wording depends on whether the READER may
-    loosen (agent review round 3, R3-1 = UX U10).
-    """
+    """The handshake proof that lets a REPORT pick the true sentence."""
+    # The handshake proof that lets a REPORT pick the true sentence.
+    # ``None`` on every ordinary op — leaving the frame byte-identical to what an
+    # older runtime served — and on every connection whose runtime never proved it
+    # holds the same capability. Only ``slash_result`` asks for it, because that is
+    # the op that builds a report whose wording depends on whether the READER may
+    # loosen (agent review round 3, R3-1 = UX U10).
     if op != "slash_result" or not entry.authority_bearing or entry.operator_cap is None:
         return None
     return handshake_proof(
@@ -3827,14 +3767,13 @@ def _operator_handshake(entry: SessionEntry, op: str) -> str | None:
 
 
 def _optional_capabilities() -> dict[str, Any]:
-    """Capabilities a build may or may not carry, keyed for the phone.
-
-    ``library`` is the global asset catalog; ``librarian`` is the organizing
-    agent that lives on top of it. Both are read from the installed tree rather
-    than a constant so a packaged build without the module advertises nothing —
-    the web's footer then hides the destination instead of rendering a screen
-    whose every request would 404.
-    """
+    """Capabilities a build may or may not carry, keyed for the phone."""
+    # Capabilities a build may or may not carry, keyed for the phone.
+    # ``library`` is the global asset catalog; ``librarian`` is the organizing
+    # agent that lives on top of it. Both are read from the installed tree rather
+    # than a constant so a packaged build without the module advertises nothing —
+    # the web's footer then hides the destination instead of rendering a screen
+    # whose every request would 404.
     flags: dict[str, Any] = {}
     try:
         from local_operator.mobile.library import is_available, librarian_available
@@ -3863,23 +3802,20 @@ def _lapsed_window(config_dir: Path) -> int:
 def _notifications_block(
     sessions: list[dict[str, Any]] | None = None, status_only: dict[str, _StatusAsks] | None = None
 ) -> dict[str, Any] | None:
-    """The list payload's ``notifications`` block: the inbox badge, one read.
-
-    A SIBLING of ``unread`` on the list payload, for that block's own reason: a
-    missing key must read as "this relay has no inbox", never as a zero the
-    phone could paint over a perfectly real badge. So a store that cannot be
-    read answers ``None`` -- and the caller OMITS the key entirely (Q4-2).
-
-    ``{}`` was the old answer and it was the wrong shape twice over: the frame
-    says absent-means-unknown, and an empty object is a PRESENT block whose
-    numbers happen to be missing -- a renderer walking the documented keys reads
-    zero. Omitting the key leaves exactly one spelling of "cannot tell".
-
-    The numbers are the desktop's own (``notifications.items.counts``), never
-    recomputed here: ``waiting_unread_count`` is the ask half of the badge and
-    ``waiting_count`` is every pending ask, and a second implementation of that
-    split is a second thing that can disagree with the reel.
-    """
+    """The list payload's ``notifications`` block: the inbox badge, one read."""
+    # The list payload's ``notifications`` block: the inbox badge, one read.
+    # A SIBLING of ``unread`` on the list payload, for that block's own reason: a
+    # missing key must read as "this relay has no inbox", never as a zero the
+    # phone could paint over a perfectly real badge. So a store that cannot be
+    # read answers ``None`` -- and the caller OMITS the key entirely (Q4-2).
+    # ``{}`` was the old answer and it was the wrong shape twice over: the frame
+    # says absent-means-unknown, and an empty object is a PRESENT block whose
+    # numbers happen to be missing -- a renderer walking the documented keys reads
+    # zero. Omitting the key leaves exactly one spelling of "cannot tell".
+    # The numbers are the desktop's own (``notifications.items.counts``), never
+    # recomputed here: ``waiting_unread_count`` is the ask half of the badge and
+    # ``waiting_count`` is every pending ask, and a second implementation of that
+    # split is a second thing that can disagree with the reel.
     from local_operator.notifications import items as inbox
     from local_operator.paths import config_dir
 
@@ -3933,26 +3869,24 @@ def _notifications_frame(
 
 
 def _feature_flags() -> dict[str, Any]:
-    """The lifted feature-flag dict for the mobile capabilities payload.
-
-    The reader is cf9f's ``server/features.py``, imported lazily (the module is
-    server-tier; the daemon must stay importable without it). ONLY ITS STATIC
-    HALF IS MEMOISED -- every key there is a build fact -- while the live half
-    is resolved on EVERY call. Memoising the merged map instead is what pinned
-    ``remote_compute`` at the value it had on the first list request: a phone
-    kept advertising the remote destination after the operator switched it off,
-    and that switch is the consent gate for sending work off the device, so the
-    stale direction is the dangerous one (``features.py`` promises withdrawal at
-    the next negotiation).
-
-    An absent module or symbol reads as an EMPTY dict -- deliberately, because
-    the wire's contract for a missing feature is "this build does not have it",
-    and a mobile-side literal restating a server key (``input_mode: 1``) would be
-    a second spelling of a fact one hand owns. A failure in the live half fails
-    CLOSED the same way: an unreadable reader advertises no live key rather than
-    the last one it managed to read. QA asserts equality against the symbol,
-    never a number.
-    """
+    """The lifted feature-flag dict for the mobile capabilities payload."""
+    # The lifted feature-flag dict for the mobile capabilities payload.
+    # The reader is cf9f's ``server/features.py``, imported lazily (the module is
+    # server-tier; the daemon must stay importable without it). ONLY ITS STATIC
+    # HALF IS MEMOISED -- every key there is a build fact -- while the live half
+    # is resolved on EVERY call. Memoising the merged map instead is what pinned
+    # ``remote_compute`` at the value it had on the first list request: a phone
+    # kept advertising the remote destination after the operator switched it off,
+    # and that switch is the consent gate for sending work off the device, so the
+    # stale direction is the dangerous one (``features.py`` promises withdrawal at
+    # the next negotiation).
+    # An absent module or symbol reads as an EMPTY dict -- deliberately, because
+    # the wire's contract for a missing feature is "this build does not have it",
+    # and a mobile-side literal restating a server key (``input_mode: 1``) would be
+    # a second spelling of a fact one hand owns. A failure in the live half fails
+    # CLOSED the same way: an unreadable reader advertises no live key rather than
+    # the last one it managed to read. QA asserts equality against the symbol,
+    # never a number.
     global _FEATURE_FLAGS_MEMO
     if _FEATURE_FLAGS_MEMO is None:
         try:
@@ -4012,19 +3946,17 @@ def _prepare_continuation_frame(record: _CapabilityCarrier, frame: dict[str, Any
 
 
 def _strip_unsupported_annotation(record: _CapabilityCarrier, frame: dict[str, Any]) -> None:
-    """Drop the input-mode annotation for an owner that cannot store it.
-
-    THE RELAY'S HALF OF THE CARRIAGE GATE (mobile STT): the web always sends its
-    provenance; the RELAY forwards it only if the owner's record advertised
-    ``input-mode-v1``, and the attach client enforces the same rule on its own
-    connections — the phone never gates, because it cannot see the record and
-    gating on the HTTP ``features`` key is deliberately not the contract.
-
-    Absence is the legacy reading: a stripped field lands exactly as today's
-    messages always did, which is why the carriage needs no PROTOCOL_VERSION
-    bump. An UNKNOWN capability fails closed (strip): an older runtime cannot
-    honour the annotation, and neither can a tree that predates the constant.
-    """
+    """Drop the input-mode annotation for an owner that cannot store it."""
+    # Drop the input-mode annotation for an owner that cannot store it.
+    # THE RELAY'S HALF OF THE CARRIAGE GATE (mobile STT): the web always sends its
+    # provenance; the RELAY forwards it only if the owner's record advertised
+    # ``input-mode-v1``, and the attach client enforces the same rule on its own
+    # connections — the phone never gates, because it cannot see the record and
+    # gating on the HTTP ``features`` key is deliberately not the contract.
+    # Absence is the legacy reading: a stripped field lands exactly as today's
+    # messages always did, which is why the carriage needs no PROTOCOL_VERSION
+    # bump. An UNKNOWN capability fails closed (strip): an older runtime cannot
+    # honour the annotation, and neither can a tree that predates the constant.
     if INPUT_MODE_CAPABILITY and INPUT_MODE_CAPABILITY in record.capabilities:
         return
     frame.pop("input_mode", None)
@@ -4237,12 +4169,14 @@ async def _dial(daemon: "MobileDaemon", entry: SessionEntry) -> None:
             op = frame.get("op")
             if op in ("projection", "welcome"):
                 _adopt_operator_handshake(entry, frame)
-                _loc_nonce = str(frame.get("location_courier_nonce") or "")
-                entry.location_courier_nonce = _loc_nonce
-                if _loc_nonce and entry.writer is writer:
-                    daemon._location_courier_nonces[record.pid] = (writer, _loc_nonce)
-                else:
-                    daemon._location_courier_nonces.pop(record.pid, None)
+                # Ordinary projection repaints omit ``location_courier_nonce``;
+                # only a frame carrying a non-empty string (welcome / handshake)
+                # may set or rotate the live socket's nonce and bound pair.
+                # Never clear a live binding because a repaint omitted the key.
+                _loc_raw = frame.get("location_courier_nonce")
+                if isinstance(_loc_raw, str) and _loc_raw and entry.writer is writer:
+                    entry.location_courier_nonce = _loc_raw
+                    daemon._location_courier_nonces[record.pid] = (writer, _loc_raw)
                 try:
                     data = frame.get("data") or {}
                     incoming = await asyncio.to_thread(_projection_from_json, data, record)
@@ -4325,7 +4259,11 @@ async def _dial(daemon: "MobileDaemon", entry: SessionEntry) -> None:
             entry.writer = None
             entry.ready.clear()
             entry.location_courier_nonce = ""
-            daemon._location_courier_nonces.pop(record.pid, None)
+            # Belt-and-suspenders: only pop a pair that still belongs to THIS
+            # closing writer, so teardown never evicts a newer socket's binding.
+            _pair_now = daemon._location_courier_nonces.get(record.pid)
+            if _pair_now is not None and _pair_now[0] is writer:
+                daemon._location_courier_nonces.pop(record.pid, None)
             entry._live_inline_ui.clear()
             entry._inline_ui_seeded = False
         entry.next_dial_at = time.monotonic() + REDIAL_BACKOFF_S
@@ -4566,16 +4504,15 @@ def _transcript_entry_json(entry: Any) -> dict[str, Any]:
 
 
 def _projection_frame(projection: SessionProjection) -> dict[str, Any]:
-    """The daemon's serialization boundary: one capped frame dict.
-
-    Both wire paths must agree on size. The registrant caps before broadcast
-    (see ``RuntimeServer._projection_payload``); the daemon serves the SAME
-    projection shape over SSE and republishes durable rebuilds, so it caps at
-    every serialization site too — a durable fold of a long session can embed
-    80 rows x 8 KB tool outputs, which no socket or phone renderer wants
-    whole. Degradation is tiered and lossless for the collapsed view (see
-    ``cap_projection_frame``); the retained projection object is untouched.
-    """
+    """The daemon's serialization boundary: one capped frame dict."""
+    # The daemon's serialization boundary: one capped frame dict.
+    # Both wire paths must agree on size. The registrant caps before broadcast
+    # (see ``RuntimeServer._projection_payload``); the daemon serves the SAME
+    # projection shape over SSE and republishes durable rebuilds, so it caps at
+    # every serialization site too — a durable fold of a long session can embed
+    # 80 rows x 8 KB tool outputs, which no socket or phone renderer wants
+    # whole. Degradation is tiered and lossless for the collapsed view (see
+    # ``cap_projection_frame``); the retained projection object is untouched.
     from local_operator.harness.rows import completion_notice, retained_failure_notice
     from local_operator.mobile.projection import (
         cap_projection_frame,
@@ -4716,14 +4653,12 @@ _SIGNATURE_FIELDS = ("operator_sig", "operator_key_id", "operator_cert")
 
 
 def _ask_proof_here() -> dict[str, Any]:
-    """The ``ask_proof`` block from this computer's anchor (stopped row or ``/api/asks`` row).
-
-    Computed off a runtime, from the anchor a session would load.
-
-    The function a runtime publishes from, over the anchor one would load, so the block
-    does not change meaning when the conversation wakes. ``load_anchor`` can raise on a
-    path that is not a file (see :func:`_device_refusal`), which is no usable key.
-    """
+    """The ``ask_proof`` block from this computer's anchor (stopped row or ``/api/asks`` row)."""
+    # The ``ask_proof`` block from this computer's anchor (stopped row or ``/api/asks`` row).
+    # Computed off a runtime, from the anchor a session would load.
+    # The function a runtime publishes from, over the anchor one would load, so the block
+    # does not change meaning when the conversation wakes. ``load_anchor`` can raise on a
+    # path that is not a file (see :func:`_device_refusal`), which is no usable key.
     from local_operator.operator.trust import load_anchor
 
     try:
@@ -4748,18 +4683,17 @@ def _stopped_ask_refusal(session_id: str, ask_id: str) -> str:
 
 
 def _weigh_signature(op: str, body: dict[str, Any]) -> "tuple[JSONResponse | None, str]":
-    """``(refusal, dropped)`` for the phone signature a command body may carry.
-
-    AN ASK ANSWER IS NEVER REFUSED OVER ITS PROOF, which is where it parts from every
-    other signed op: there the signature IS the authority, so a phone this computer
-    does not admit is answered 403 (:func:`_device_refusal`); here it only decides
-    the label, and refusing would cost the person their answer to a question the
-    agent is waiting on. So the proof is removed from ``body``, the answer goes on,
-    and ``dropped`` is the ``answer_proof`` token saying why (``""`` = nothing was
-    dropped). That covers a revoked or unconfirmed phone and fields the frame
-    validator would have refused. A dismissal is never signed, so any it carries go
-    unremarked.
-    """
+    """``(refusal, dropped)`` for the phone signature a command body may carry."""
+    # ``(refusal, dropped)`` for the phone signature a command body may carry.
+    # AN ASK ANSWER IS NEVER REFUSED OVER ITS PROOF, which is where it parts from every
+    # other signed op: there the signature IS the authority, so a phone this computer
+    # does not admit is answered 403 (:func:`_device_refusal`); here it only decides
+    # the label, and refusing would cost the person their answer to a question the
+    # agent is waiting on. So the proof is removed from ``body``, the answer goes on,
+    # and ``dropped`` is the ``answer_proof`` token saying why (``""`` = nothing was
+    # dropped). That covers a revoked or unconfirmed phone and fields the frame
+    # validator would have refused. A dismissal is never signed, so any it carries go
+    # unremarked.
     if op not in _ASK_ANSWER_OPS:
         return _device_refusal(body.get("operator_cert")), ""
     if not any(field in body for field in _SIGNATURE_FIELDS):
@@ -4780,15 +4714,14 @@ def _weigh_signature(op: str, body: dict[str, Any]) -> "tuple[JSONResponse | Non
 
 
 def _ask_proof_reply(op: str, reply: Mapping[str, Any], reason: str) -> dict[str, Any]:
-    """``{"answer_proof": ...}`` for an ask answer's HTTP reply, ``{}`` for other ops.
-
-    THE LABEL THAT WAS RECORDED, so the phone never has to infer whether its answer
-    counts from whether it signed. The runtime's own block wins, except that a proof
-    THIS relay dropped reached the runtime as no proof at all, so its "unsigned" is
-    replaced by the reason the phone can act on. With no block (an older runtime, or
-    the wake path, which cannot sign) the answer did not count, and the label is
-    whatever the ack named, empty when it named none.
-    """
+    """``{"answer_proof": ...}`` for an ask answer's HTTP reply, ``{}`` for other ops."""
+    # ``{"answer_proof": ...}`` for an ask answer's HTTP reply, ``{}`` for other ops.
+    # THE LABEL THAT WAS RECORDED, so the phone never has to infer whether its answer
+    # counts from whether it signed. The runtime's own block wins, except that a proof
+    # THIS relay dropped reached the runtime as no proof at all, so its "unsigned" is
+    # replaced by the reason the phone can act on. With no block (an older runtime, or
+    # the wake path, which cannot sign) the answer did not count, and the label is
+    # whatever the ack named, empty when it named none.
     if op not in answer_proof.OP_TO_ACT:
         return {}
     reported = reply.get("answer_proof")
@@ -4899,42 +4832,38 @@ _OPERATOR_DEVICE_UNCONFIRMED = (
 
 
 def _device_refusal(certificate: Any) -> "JSONResponse | None":
-    """A 403 for a command presenting a device certificate the anchor does not admit.
-
-    THE TWO-LIST GAP. ``lop operator devices --revoke`` writes the relay's own
-    ``revoked.json`` and deletes the stored certificate, but the phone keeps its
-    copy and can keep presenting it. The runtime re-checks only the root-owned
-    ANCHOR, so a revocation recorded locally but not (yet) in the anchor —
-    ``--revoke --print-only``, or the window before the privileged anchor write —
-    left the phone with approval authority through this relay. ``/api/pair``
-    already refuses such a device with ``devices.is_revoked`` (both lists); this
-    is the same question asked on the command path, before any frame is written
-    or future registered, so a refusal leaves nothing parked.
-
-    ONE PREDICATE, TWO SENTENCES. The question is now the runtime's own
-    ``devices.is_admitted`` — not revoked AND its id IS its key's id AND (a
-    presence host, or a host whose anchor predates the rule (the migration guard), or
-    a device the anchor lists). It is asked here for the same reason as before: the
-    phone should
-    hear about the refusal from the relay, in words that name the action that
-    clears it, rather than watch a parked command fail later. The two refusals keep
-    DIFFERENT typed codes because their remedies are different (lift the revocation
-    at the computer; confirm the phone at the computer) — and the unconfirmed copy
-    deliberately does not send the phone to re-pair, which would mint the same
-    certificate and meet the same refusal.
-
-    THE RELAY STAYS A COURIER. The check reads only public data — the device id and
-    key in an operator-signed public statement, and the anchor — and mints nothing.
-    It can only WITHHOLD a signature, never produce one. The certificate is parsed,
-    not verified: an unparsable one keeps today's behaviour (it is forwarded and
-    the runtime refuses it), and a forged certificate naming an admitted id gains
-    nothing by being refused here.
-
-    ``/api/pair`` IS DELIBERATELY NOT THIS PREDICATE (it asks ``is_revoked``, and
-    must keep asking only that): a phone that has never been here is BY DEFINITION
-    not listed yet, and its filing is what starts the confirmation. Refusing it
-    would make a new phone unable to ask to be admitted at all.
-    """
+    """A 403 for a command presenting a device certificate the anchor does not admit."""
+    # A 403 for a command presenting a device certificate the anchor does not admit.
+    # THE TWO-LIST GAP. ``lop operator devices --revoke`` writes the relay's own
+    # ``revoked.json`` and deletes the stored certificate, but the phone keeps its
+    # copy and can keep presenting it. The runtime re-checks only the root-owned
+    # ANCHOR, so a revocation recorded locally but not (yet) in the anchor —
+    # ``--revoke --print-only``, or the window before the privileged anchor write —
+    # left the phone with approval authority through this relay. ``/api/pair``
+    # already refuses such a device with ``devices.is_revoked`` (both lists); this
+    # is the same question asked on the command path, before any frame is written
+    # or future registered, so a refusal leaves nothing parked.
+    # ONE PREDICATE, TWO SENTENCES. The question is now the runtime's own
+    # ``devices.is_admitted`` — not revoked AND its id IS its key's id AND (a
+    # presence host, or a host whose anchor predates the rule (the migration guard), or
+    # a device the anchor lists). It is asked here for the same reason as before: the
+    # phone should
+    # hear about the refusal from the relay, in words that name the action that
+    # clears it, rather than watch a parked command fail later. The two refusals keep
+    # DIFFERENT typed codes because their remedies are different (lift the revocation
+    # at the computer; confirm the phone at the computer) — and the unconfirmed copy
+    # deliberately does not send the phone to re-pair, which would mint the same
+    # certificate and meet the same refusal.
+    # THE RELAY STAYS A COURIER. The check reads only public data — the device id and
+    # key in an operator-signed public statement, and the anchor — and mints nothing.
+    # It can only WITHHOLD a signature, never produce one. The certificate is parsed,
+    # not verified: an unparsable one keeps today's behaviour (it is forwarded and
+    # the runtime refuses it), and a forged certificate naming an admitted id gains
+    # nothing by being refused here.
+    # ``/api/pair`` IS DELIBERATELY NOT THIS PREDICATE (it asks ``is_revoked``, and
+    # must keep asking only that): a phone that has never been here is BY DEFINITION
+    # not listed yet, and its filing is what starts the confirmation. Refusing it
+    # would make a new phone unable to ask to be admitted at all.
     if not isinstance(certificate, str) or not certificate:
         return None
     # Function-local, as in ``build_app``: ``lop`` without the server extra never
@@ -4997,34 +4926,31 @@ def _device_refusal(certificate: Any) -> "JSONResponse | None":
 
 
 def _session_is_live(daemon: "MobileDaemon", session_id: str) -> bool:
-    """Whether the relay can deliver an op to this session RIGHT NOW.
-
-    The exact predicate ``api_command`` branches on: an op reaches a live entry
-    through ``daemon.request``, which needs a connected ``writer``, and every
-    other case takes the engage arm. Published per ask row so the phone can say
-    whether answering will have to bring the conversation up first (design round
-    1, D1/D4 = UX U1/U3/U4) — before this the customer of that fact was an error
-    message after the tap, and the in-flight state could not distinguish a warm
-    answer from a ~30 s engage.
-    """
+    """Whether the relay can deliver an op to this session RIGHT NOW."""
+    # Whether the relay can deliver an op to this session RIGHT NOW.
+    # The exact predicate ``api_command`` branches on: an op reaches a live entry
+    # through ``daemon.request``, which needs a connected ``writer``, and every
+    # other case takes the engage arm. Published per ask row so the phone can say
+    # whether answering will have to bring the conversation up first (design round
+    # 1, D1/D4 = UX U1/U3/U4) — before this the customer of that fact was an error
+    # message after the tap, and the in-flight state could not distinguish a warm
+    # answer from a ~30 s engage.
     entry = _entry_for_session(daemon, session_id)
     return entry is not None and entry.writer is not None
 
 
 def _is_turn_in_flight(exc: BaseException) -> bool:
-    """Is this the owner's "a turn holds the session" refusal?
-
-    The same two-sided test ``AttachClient.send_command`` makes: the TYPE when
-    this build raised it, the sentence when the refusal crossed the wire (the
-    error frame carries no code for it today, so ``daemon.request`` rebuilds a
-    plain ``RuntimeError`` around :data:`TURN_IN_FLIGHT`).
-
-    The text match covers ONLY that streaming sentence, deliberately: the same
-    typed ``TurnInFlight`` also carries other wordings (e.g. "context compaction
-    is running"), and those are not a turn a steer could join. The owner waits a
-    compaction out before handing the prompt to the session, so the compaction
-    wording does not reach this relay on the no-wait path.
-    """
+    """Is this the owner's "a turn holds the session" refusal?."""
+    # Is this the owner's "a turn holds the session" refusal?
+    # The same two-sided test ``AttachClient.send_command`` makes: the TYPE when
+    # this build raised it, the sentence when the refusal crossed the wire (the
+    # error frame carries no code for it today, so ``daemon.request`` rebuilds a
+    # plain ``RuntimeError`` around :data:`TURN_IN_FLIGHT`).
+    # The text match covers ONLY that streaming sentence, deliberately: the same
+    # typed ``TurnInFlight`` also carries other wordings (e.g. "context compaction
+    # is running"), and those are not a turn a steer could join. The owner waits a
+    # compaction out before handing the prompt to the session, so the compaction
+    # wording does not reach this relay on the no-wait path.
     from local_operator.session.errors import TURN_IN_FLIGHT, TurnInFlight
 
     return isinstance(exc, TurnInFlight) or (
@@ -5044,32 +4970,28 @@ def _check_photo_owner(daemon: "MobileDaemon", entry: SessionEntry, fields: dict
 async def _deliver_continuation(
     daemon: "MobileDaemon", entry: SessionEntry, op: str, body: dict[str, Any]
 ) -> tuple[dict[str, Any], str]:
-    """Deliver a live prompt/steer, steering a prompt that meets a running turn.
-
-    Returns the owner's reply and the op that actually carried the message
-    (``"prompt"`` or ``"steer"``), which the route reports as ``delivered_as``.
-
-    WHY THE PROMPT ASKS NOT TO WAIT. A serving owner's ``prompt`` otherwise
-    waits out the turn in flight before it acks (``ServingSessionHandle.prompt``'s
-    ``wait_for_turn``), and ``daemon.request`` bounds the ack at 15 s: a phone
-    prompt sent mid-turn was answered ``504 session did not answer`` while the
-    message sat queued, and the composer's same-id retry hung the same way
-    (measured on 0.101.12). With ``wait_for_turn: false`` a busy owner refuses
-    at once with ``TurnInFlight``, and that refusal is answered here exactly as
-    ``AttachClient.send_command`` answers it: one steer under the SAME command
-    id, so the message joins the running turn at its next boundary.
-
-    IDEMPOTENCY rides the owner's shared prompt/steer reservations: the refusal
-    releases the id before it is raised, the steer reserves it, and a retry of
-    the same id — as a prompt or a steer, during the turn or after it — finds
-    it reserved or durable and answers "already admitted". A turn that ends
-    between the refusal and the steer is covered by the owner too: a steer to an
-    idle session opens a turn for itself (``Session._ensure_steering_wake``).
-
-    Only ``prompt`` is reconciled; a ``steer`` is forwarded as-is (an idle steer
-    already starts a turn). An owner that predates the field ignores it and
-    keeps its old wait, which is the pre-change behaviour, not a regression.
-    """
+    """Deliver a live prompt/steer, steering a prompt that meets a running turn."""
+    # Deliver a live prompt/steer, steering a prompt that meets a running turn.
+    # Returns the owner's reply and the op that actually carried the message
+    # (``"prompt"`` or ``"steer"``), which the route reports as ``delivered_as``.
+    # WHY THE PROMPT ASKS NOT TO WAIT. A serving owner's ``prompt`` otherwise
+    # waits out the turn in flight before it acks (``ServingSessionHandle.prompt``'s
+    # ``wait_for_turn``), and ``daemon.request`` bounds the ack at 15 s: a phone
+    # prompt sent mid-turn was answered ``504 session did not answer`` while the
+    # message sat queued, and the composer's same-id retry hung the same way
+    # (measured on 0.101.12). With ``wait_for_turn: false`` a busy owner refuses
+    # at once with ``TurnInFlight``, and that refusal is answered here exactly as
+    # ``AttachClient.send_command`` answers it: one steer under the SAME command
+    # id, so the message joins the running turn at its next boundary.
+    # IDEMPOTENCY rides the owner's shared prompt/steer reservations: the refusal
+    # releases the id before it is raised, the steer reserves it, and a retry of
+    # the same id — as a prompt or a steer, during the turn or after it — finds
+    # it reserved or durable and answers "already admitted". A turn that ends
+    # between the refusal and the steer is covered by the owner too: a steer to an
+    # idle session opens a turn for itself (``Session._ensure_steering_wake``).
+    # Only ``prompt`` is reconciled; a ``steer`` is forwarded as-is (an idle steer
+    # already starts a turn). An owner that predates the field ignores it and
+    # keeps its old wait, which is the pre-change behaviour, not a regression.
     # Check after publication and again after a busy refusal, before even
     # negotiating capabilities (a different owner must not invite inline retry).
     _check_photo_owner(daemon, entry, body)
@@ -5092,31 +5014,27 @@ async def _engage_and_publish(
     *,
     keep_claim_on_failure: bool = False,
 ) -> str:
-    """Publish an accepted engage intent, run ``engage``, settle the claim by outcome.
-
-    EXTRACTED FROM THE PROMPT BRANCH so the queued-ask answer's cold arm is the
-    SAME code and not a second implementation that drifts (the defect this whole
-    route avoids): an engage is announced optimistically — the session moves to
-    the active section before process discovery, so even a 50 ms worker is
-    observable in the phone's list SSE.
-
-    ``engage`` does the dial-and-deliver itself and returns the detail string the
-    route answers with. What happens to the claim when it RAISES is the caller's
-    to say, because whether a runtime came up is a property of the arm:
-
-    * ``keep_claim_on_failure=False`` (the prompt wake): a failure means the
-      prompt never reached a runtime, so the claim is RETRACTED — leaving it
-      would paint a session active forever.
-    * ``keep_claim_on_failure=True`` (the queued-ask cold answer): the engage and
-      the op are one call, so a raise is usually a REFUSAL from a runtime that
-      IS live (an expired ask, a race lost to another surface) — discarding here
-      flashes the session out of the active section on a refusal, which is a
-      (brief) lie about a runtime that exists. ``retain_provisional_active``
-      schedules the one-scan settle that discards the claim anyway if discovery
-      finds nothing, so the optimistic side self-corrects.
-
-    Returns the engage's detail; re-raises after settling the claim either way.
-    """
+    """Publish an accepted engage intent, run ``engage``, settle the claim by outcome."""
+    # Publish an accepted engage intent, run ``engage``, settle the claim by outcome.
+    # EXTRACTED FROM THE PROMPT BRANCH so the queued-ask answer's cold arm is the
+    # SAME code and not a second implementation that drifts (the defect this whole
+    # route avoids): an engage is announced optimistically — the session moves to
+    # the active section before process discovery, so even a 50 ms worker is
+    # observable in the phone's list SSE.
+    # ``engage`` does the dial-and-deliver itself and returns the detail string the
+    # route answers with. What happens to the claim when it RAISES is the caller's
+    # to say, because whether a runtime came up is a property of the arm:
+    # * ``keep_claim_on_failure=False`` (the prompt wake): a failure means the
+    # prompt never reached a runtime, so the claim is RETRACTED — leaving it
+    # would paint a session active forever.
+    # * ``keep_claim_on_failure=True`` (the queued-ask cold answer): the engage and
+    # the op are one call, so a raise is usually a REFUSAL from a runtime that
+    # IS live (an expired ask, a race lost to another surface) — discarding here
+    # flashes the session out of the active section on a refusal, which is a
+    # (brief) lie about a runtime that exists. ``retain_provisional_active``
+    # schedules the one-scan settle that discards the claim anyway if discovery
+    # finds nothing, so the optimistic side self-corrects.
+    # Returns the engage's detail; re-raises after settling the claim either way.
     daemon.table.provisional_active.add(session_id)
     # Moves the session to the active section in the merged summary without
     # re-walking every durable directory on disk.
@@ -5185,47 +5103,42 @@ async def _prompt_wake(
     *,
     accept_waking: bool = False,
 ) -> tuple[str, bool]:
-    """Run (or join) a cold prompt wake; answer ``(detail, waking)``.
-
-    WHY THE WAKE OUTLIVES THE REQUEST. A cold boot under load takes longer
-    than any HTTP ack should be held (see ``PROMPT_WAKE_DEADLINE_S``): with the
-    wake inside the request, 34% of phone wakes answered 504 "session did not
-    answer" while the runtime kept booting, the provisional active mark was
-    dropped, and the prompt only landed if the phone retried. Now the delivery
-    runs as a daemon-owned task, and the request returns as soon as EITHER the
-    delivery finished (same answer as before, error or detail) OR -- for a
-    client that opted in -- a runtime is known to be constructing
-    (``waking=True``, a 2xx).
-
-    "WAKING" IS OPT-IN (``accept_waking``, the body flag ``accept_waking:
-    true``). Until the runtime admits it, the prompt exists only in this
-    task's memory: a relay restart or a boot failure after the answer loses
-    it. A 2xx is only safe to a client that keeps its own retry copy until the
-    session's stream shows the message (or ``ended``), so only a client that
-    SAYS it does gets one (agent review round 1, R1-1; the repo's rule in
-    ``command_reservation.py``: an "admitted" answer for a message in no
-    transcript and no queue is a silent drop). Every other client gets exactly
-    the old answer: the outcome if it lands inside ``PROMPT_WAKE_ACK_WINDOW_S``,
-    else ``TimeoutError`` (the route's 504 "session did not answer", which
-    those clients already treat as ambiguous and retry under the same id). The
-    one difference for them is the better one: the wake keeps running instead
-    of dying with the request, and their retry joins it. An opted-in client
-    whose window passes with nothing constructing gets that same 504 too: a
-    2xx promises a boot that is underway, and none is (R1-4).
-
-    EXACTLY ONCE. A retry carrying the same ``command_id`` while the wake is in
-    flight JOINS this task instead of starting a second engage, so a phone that
-    resends after a dropped connection cannot double-deliver. After the task
-    finishes the runtime's own ``command_id`` dedupe answers any later retry.
-
-    A FAILURE AFTER "WAKING" is still reported: ``_engage_and_publish`` retracts
-    the active claim (the list moves the row back), and the session's stream
-    subscribers get the terminal ``ended`` frame the scan's settle path sends,
-    so the phone shows the conversation as not running with its resume
-    affordance rather than waiting on a reply nobody will produce.
-
-    ``deliver`` receives the ``on_constructing`` callback to hand to the engage.
-    """
+    """Run (or join) a cold prompt wake; answer ``(detail, waking)``."""
+    # Run (or join) a cold prompt wake; answer ``(detail, waking)``.
+    # WHY THE WAKE OUTLIVES THE REQUEST. A cold boot under load takes longer
+    # than any HTTP ack should be held (see ``PROMPT_WAKE_DEADLINE_S``): with the
+    # wake inside the request, 34% of phone wakes answered 504 "session did not
+    # answer" while the runtime kept booting, the provisional active mark was
+    # dropped, and the prompt only landed if the phone retried. Now the delivery
+    # runs as a daemon-owned task, and the request returns as soon as EITHER the
+    # delivery finished (same answer as before, error or detail) OR -- for a
+    # client that opted in -- a runtime is known to be constructing
+    # (``waking=True``, a 2xx).
+    # "WAKING" IS OPT-IN (``accept_waking``, the body flag ``accept_waking:
+    # true``). Until the runtime admits it, the prompt exists only in this
+    # task's memory: a relay restart or a boot failure after the answer loses
+    # it. A 2xx is only safe to a client that keeps its own retry copy until the
+    # session's stream shows the message (or ``ended``), so only a client that
+    # SAYS it does gets one (agent review round 1, R1-1; the repo's rule in
+    # ``command_reservation.py``: an "admitted" answer for a message in no
+    # transcript and no queue is a silent drop). Every other client gets exactly
+    # the old answer: the outcome if it lands inside ``PROMPT_WAKE_ACK_WINDOW_S``,
+    # else ``TimeoutError`` (the route's 504 "session did not answer", which
+    # those clients already treat as ambiguous and retry under the same id). The
+    # one difference for them is the better one: the wake keeps running instead
+    # of dying with the request, and their retry joins it. An opted-in client
+    # whose window passes with nothing constructing gets that same 504 too: a
+    # 2xx promises a boot that is underway, and none is (R1-4).
+    # EXACTLY ONCE. A retry carrying the same ``command_id`` while the wake is in
+    # flight JOINS this task instead of starting a second engage, so a phone that
+    # resends after a dropped connection cannot double-deliver. After the task
+    # finishes the runtime's own ``command_id`` dedupe answers any later retry.
+    # A FAILURE AFTER "WAKING" is still reported: ``_engage_and_publish`` retracts
+    # the active claim (the list moves the row back), and the session's stream
+    # subscribers get the terminal ``ended`` frame the scan's settle path sends,
+    # so the phone shows the conversation as not running with its resume
+    # affordance rather than waiting on a reply nobody will produce.
+    # ``deliver`` receives the ``on_constructing`` callback to hand to the engage.
     key = (session_id, command_id)
     wake = daemon._prompt_wakes.get(key)
     if wake is None:
@@ -5297,19 +5210,18 @@ async def _prompt_wake(
 async def _publish_failed_wake(
     daemon: "MobileDaemon", session_id: str, *, command_id: str | None = None
 ) -> None:
-    """Tell a session's stream that an acknowledged wake did not produce a runtime.
-
-    ``command_id`` (a prompt wake; the resume route has none) rides the frame
-    as ``wake_failed``. WHY A MARKER (agent review round 2, R2-1): the phone
-    cannot read this failure off the frame's health. A cold conversation is
-    served as a disk rebuild with ``pid=0``, which the web app's health reads
-    as ``ended`` before, during and after the wake, so "ended" alone could not
-    tell a failed boot from the seed it started on, and a reconnect's pid-0
-    seed mid-wake looked like a failure. The marker names the one pending send
-    this frame fails. Additive: it is set on this frame only (never stored on
-    the projection, so no later frame repeats it), and a client that does not
-    know the key ignores it.
-    """
+    """Tell a session's stream that an acknowledged wake did not produce a runtime."""
+    # Tell a session's stream that an acknowledged wake did not produce a runtime.
+    # ``command_id`` (a prompt wake; the resume route has none) rides the frame
+    # as ``wake_failed``. WHY A MARKER (agent review round 2, R2-1): the phone
+    # cannot read this failure off the frame's health. A cold conversation is
+    # served as a disk rebuild with ``pid=0``, which the web app's health reads
+    # as ``ended`` before, during and after the wake, so "ended" alone could not
+    # tell a failed boot from the seed it started on, and a reconnect's pid-0
+    # seed mid-wake looked like a failure. The marker names the one pending send
+    # this frame fails. Additive: it is set on this frame only (never stored on
+    # the projection, so no later frame repeats it), and a client that does not
+    # know the key ignores it.
     if _entry_for_session(daemon, session_id) is not None:
         # A runtime is registered after all (another surface woke it); its live
         # frames are the truth, and an ended frame would contradict them.
@@ -5334,29 +5246,26 @@ async def _publish_failed_wake(
 async def _resume_answering_on_spawn(
     daemon: "MobileDaemon", cwd: str, session_id: str
 ) -> tuple[int, bool]:
-    """Resume ``session_id``, answering as soon as its runtime is SPAWNED.
-
-    Returns ``(pid, starting)``. ``starting`` is True when the child exists but
-    has not finished booting: the phone may open the session's stream at once,
-    because the stream serves the durable seed with no runtime
-    (``api_session_events``' payload-less live-entry branch) and the live
-    frames follow once discovery adopts the record.
-
-    WHY. The resume route held the request through boot AND the relay's
-    handshake under ``SESSION_START_TIMEOUT_S`` (30 s), and a cold boot under
-    load routinely exceeds that (wake supervisor, Nov 21-23 2026: p90 39.1 s,
-    p99 106.8 s; 15% of boots over 30 s), so the Past screen's resume answered
-    500 with an empty message while the runtime was still constructing -- and
-    the 30 s bound then asked the still-booting child to retire. Here the
-    readiness wait runs under ``PROMPT_WAKE_DEADLINE_S`` (180 s, above the
-    observed max) in the daemon-owned start task (``spawn_session`` shields it
-    from this request), and a failure after the early answer sends the stream
-    its terminal ``ended`` frame, as a failed prompt wake does.
-
-    An owner that already exists answers exactly as before: the handshake with
-    a live record is not a boot, so ``spawned`` never fires and the request
-    waits for the (short) ready.
-    """
+    """Resume ``session_id``, answering as soon as its runtime is SPAWNED."""
+    # Resume ``session_id``, answering as soon as its runtime is SPAWNED.
+    # Returns ``(pid, starting)``. ``starting`` is True when the child exists but
+    # has not finished booting: the phone may open the session's stream at once,
+    # because the stream serves the durable seed with no runtime
+    # (``api_session_events``' payload-less live-entry branch) and the live
+    # frames follow once discovery adopts the record.
+    # WHY. The resume route held the request through boot AND the relay's
+    # handshake under ``SESSION_START_TIMEOUT_S`` (30 s), and a cold boot under
+    # load routinely exceeds that (wake supervisor, Nov 21-23 2026: p90 39.1 s,
+    # p99 106.8 s; 15% of boots over 30 s), so the Past screen's resume answered
+    # 500 with an empty message while the runtime was still constructing -- and
+    # the 30 s bound then asked the still-booting child to retire. Here the
+    # readiness wait runs under ``PROMPT_WAKE_DEADLINE_S`` (180 s, above the
+    # observed max) in the daemon-owned start task (``spawn_session`` shields it
+    # from this request), and a failure after the early answer sends the stream
+    # its terminal ``ended`` frame, as a failed prompt wake does.
+    # An owner that already exists answers exactly as before: the handshake with
+    # a live record is not a boot, so ``spawned`` never fires and the request
+    # waits for the (short) ready.
     loop = asyncio.get_running_loop()
     spawned: asyncio.Future[int] = loop.create_future()
 
@@ -5400,20 +5309,18 @@ def _journal_page(
     before: str,
     limit: int,
 ) -> tuple[list[Any], bool]:
-    """The journal's rows immediately older than ``before``, or an honest end.
-
-    The reader behind every cursor page (see :func:`_history_page` for why the
-    cursor pages the journal rather than the render). ``None`` from the reader
-    means the cursor names no journal row at all — a row from a transcript that
-    was replaced under the client, or an id narrowed wrongly — and the client
-    then treats the answer as end-of-history rather than looping on the same
-    rows.
-
-    ``prunes_complete`` is the fold state's own fact (see
-    ``DurableFoldState.scan_from_bof``): with a whole-journal fold its prune map
-    is the file's own, and with a bounded suffix fold it is not, in which case
-    the reader rebuilds the map before serving anything.
-    """
+    """The journal's rows immediately older than ``before``, or an honest end."""
+    # The journal's rows immediately older than ``before``, or an honest end.
+    # The reader behind every cursor page (see :func:`_history_page` for why the
+    # cursor pages the journal rather than the render). ``None`` from the reader
+    # means the cursor names no journal row at all — a row from a transcript that
+    # was replaced under the client, or an id narrowed wrongly — and the client
+    # then treats the answer as end-of-history rather than looping on the same
+    # rows.
+    # ``prunes_complete`` is the fold state's own fact (see
+    # ``DurableFoldState.scan_from_bof``): with a whole-journal fold its prune map
+    # is the file's own, and with a bounded suffix fold it is not, in which case
+    # the reader rebuilds the map before serving anything.
     from local_operator.mobile.durable import journal_rows_older_than
 
     rows = journal_rows_older_than(
@@ -5493,27 +5400,25 @@ class _ResetPage(list[Any]):
 
 
 def _forward_page(state: Any, after: str, limit: int) -> tuple[list[Any], bool] | None:
-    """The render rows strictly NEWER than ``after``, oldest first, or ``None``.
-
-    WHY THE RENDER AND NOT THE JOURNAL (the backward cursor's source). A forward
-    cursor is the newest row a phone holds, so the rows newer than it are the
-    conversation's TAIL — exactly the stretch the render replays in journal
-    order (the kept window after the newest compaction). The render's only
-    out-of-journal-order row is its HEAD, the compaction marker: the prefix's
-    preserved user turns and carried tier (``DurableFoldState.prefix_ids``) are
-    in ``history`` for the model but the fold paints neither (PR #4521). A
-    cursor naming the marker means a compaction landed after the phone's newest
-    row; slicing after it would hand back older kept-window rows as "newer", so
-    it answers ``None`` (reset) instead, and so does an id the render does not
-    hold at all — which now includes a preserved turn's id an older render
-    painted, so that cursor resets too. ``None`` is
-    always safe: it costs the client one full read, never a lost row.
-
-    ``has_more`` is true when rows beyond this page remain; the client pages on
-    with the id of the last row it was given. The cursor row itself is not
-    re-served: its newer state (a tool call that finished) rides the live
-    projection the client opens beside this read.
-    """
+    """The render rows strictly NEWER than ``after``, oldest first, or ``None``."""
+    # The render rows strictly NEWER than ``after``, oldest first, or ``None``.
+    # WHY THE RENDER AND NOT THE JOURNAL (the backward cursor's source). A forward
+    # cursor is the newest row a phone holds, so the rows newer than it are the
+    # conversation's TAIL — exactly the stretch the render replays in journal
+    # order (the kept window after the newest compaction). The render's only
+    # out-of-journal-order row is its HEAD, the compaction marker: the prefix's
+    # preserved user turns and carried tier (``DurableFoldState.prefix_ids``) are
+    # in ``history`` for the model but the fold paints neither (PR #4521). A
+    # cursor naming the marker means a compaction landed after the phone's newest
+    # row; slicing after it would hand back older kept-window rows as "newer", so
+    # it answers ``None`` (reset) instead, and so does an id the render does not
+    # hold at all — which now includes a preserved turn's id an older render
+    # painted, so that cursor resets too. ``None`` is
+    # always safe: it costs the client one full read, never a lost row.
+    # ``has_more`` is true when rows beyond this page remain; the client pages on
+    # with the id of the last row it was given. The cursor row itself is not
+    # re-served: its newer state (a tool call that finished) rides the live
+    # projection the client opens beside this read.
     from local_operator.mobile.durable import _cursor_candidates
 
     render = state.render
@@ -5541,13 +5446,12 @@ _PROJECTION_CLOCK_FIELDS: tuple[str, ...] = ("version", "activity_started_s")
 def _frame_digest_and_canonical(
     frame: dict[str, Any], clock_fields: tuple[str, ...] = ()
 ) -> tuple[str, str]:
-    """Return ``(digest, canonical_json)`` in a single ``json.dumps`` pass.
-
-    ``canonical_json`` is sorted-keys compact JSON over ``frame`` minus
-    ``clock_fields`` (and any stale ``digest`` key), so callers that emit a
-    stamped SSE frame can splice clock fields + ``digest`` directly into
-    ``canonical_json`` without serializing the frame a second time.
-    """
+    """Return ``(digest, canonical_json)`` in a single ``json.dumps`` pass."""
+    # Return ``(digest, canonical_json)`` in a single ``json.dumps`` pass.
+    # ``canonical_json`` is sorted-keys compact JSON over ``frame`` minus
+    # ``clock_fields`` (and any stale ``digest`` key), so callers that emit a
+    # stamped SSE frame can splice clock fields + ``digest`` directly into
+    # ``canonical_json`` without serializing the frame a second time.
     if clock_fields or "digest" in frame:
         excluded = set(clock_fields)
         excluded.add("digest")
@@ -5569,29 +5473,27 @@ def _splice_json_fields(canonical_object: str, extra: dict[str, Any]) -> str:
 
 
 def _frame_digest(frame: dict[str, Any], clock_fields: tuple[str, ...] = ()) -> str:
-    """The seed-elision digest (delta-sync Phase 2a): cheap and deterministic.
-
-    sha256 over the frame's canonical JSON (sorted keys, compact separators),
-    minus ``clock_fields``, truncated to 128 bits (32 hex). Canonical rather
-    than the wire bytes because the same projection reaches this function from
-    two producers (a live registrant's dict and a durable rebuild) whose key
-    ORDER can differ while the content does not. Computed from the CAPPED frame
-    — the one the phone actually holds — so a digest match means the phone's
-    copy equals what would have been sent.
-    """
+    """The seed-elision digest (delta-sync Phase 2a): cheap and deterministic."""
+    # The seed-elision digest (delta-sync Phase 2a): cheap and deterministic.
+    # sha256 over the frame's canonical JSON (sorted keys, compact separators),
+    # minus ``clock_fields``, truncated to 128 bits (32 hex). Canonical rather
+    # than the wire bytes because the same projection reaches this function from
+    # two producers (a live registrant's dict and a durable rebuild) whose key
+    # ORDER can differ while the content does not. Computed from the CAPPED frame
+    # — the one the phone actually holds — so a digest match means the phone's
+    # copy equals what would have been sent.
     digest, _canonical = _frame_digest_and_canonical(frame, clock_fields)
     return digest
 
 
 def _projection_seed_event(frame: dict[str, Any], have: str | None) -> str:
-    """The first SSE event of a session stream, honouring ``?have=``.
-
-    ``have`` is ``None`` when the client did not send the parameter: a legacy
-    phone, which receives the byte-identical ``projection`` event it always
-    did. Any value (including empty, the opt-in with nothing cached) puts the
-    ``digest`` on the frame; a value EQUAL to the current digest is answered
-    with the tiny ``unchanged`` event instead of the full snapshot.
-    """
+    """The first SSE event of a session stream, honouring ``?have=``."""
+    # The first SSE event of a session stream, honouring ``?have=``.
+    # ``have`` is ``None`` when the client did not send the parameter: a legacy
+    # phone, which receives the byte-identical ``projection`` event it always
+    # did. Any value (including empty, the opt-in with nothing cached) puts the
+    # ``digest`` on the frame; a value EQUAL to the current digest is answered
+    # with the tiny ``unchanged`` event instead of the full snapshot.
     if have is None:
         return _sse("projection", frame)
     digest, canonical = _frame_digest_and_canonical(frame, _PROJECTION_CLOCK_FIELDS)
@@ -5701,56 +5603,50 @@ def _history_page(
     root: Path | None = None,
     journal: bool = False,
 ) -> tuple[list[Any], bool]:
-    """Return the page of folded entries immediately OLDER than ``before``
-    (chronological within the page) plus whether more history exists beyond it.
-
-    With ``after`` instead (the forward cursor, delta-sync Phase 2b) it is the
-    page immediately NEWER than that row (:func:`_forward_page`), and every way
-    of not answering — no transcript, an unreadable fold, an unplaceable id —
-    is a :class:`_ResetPage`, never a plain empty list: for a forward reader an
-    empty page means "already current".
-
-    THE EMPTINESS IS SPELLED WHEN IT IS A FAILURE (review round 3, m-3). A page
-    that could not be read is an :class:`_UnavailablePage` — empty, like an honest
-    end of history, but carrying the typed :class:`compression.ArchiveError`
-    message, which the route serves as ``unavailable``. The error is caught HERE,
-    before the blanket handler, and logged at WARNING with its own sentence (which
-    names the archive and codec) rather than as an unexplained fold failure.
-
-    Reads through the daemon's incremental fold cache (:mod:`.durable`), so a
-    page costs one fold per session per daemon lifetime plus the appended
-    tail since — not the whole-file re-parse every page used to pay. Runs off
-    the event loop (``asyncio.to_thread`` at the call site): even the cached
-    path touches disk and the fold is not loop-safe work.
-
-    TWO SOURCES, CHOSEN BY THE QUESTION. Without a cursor this is the newest
-    page a surface shows on open, so it comes from the render. With one it comes
-    from the JOURNAL (:func:`_journal_page`) — and that split is what makes the
-    phone's history complete and loop-free. The explicit ``journal`` mode also
-    takes its first page from EOF and verifies every cut; ordinary opens still
-    read the existing render cache and never pay this work.
-
-    WHY NOT THE RENDER, for a cursor page. Paging it alone stopped a phone
-    reader at the last compaction — measured on the S6 fixture, 640 of 3,348
-    journal rows were reachable and the rest were evidence of a conversation the
-    phone could not show — and it also served rows twice. The render's order is
-    not the journal's: it opens with the compaction marker, and it used to
-    re-inject the latest compaction's ``preserved_user_turns`` UNDER THEIR
-    ORIGINAL ROW IDS, while those same rows sit in the journal below the cut. A
-    cursor on one of them answered a page around the render's head plus a refill
-    from the compaction boundary — rows the client already holds — so
-    ``has_more`` stayed true and the walk cycled (measured: 117,020 mounted rows
-    holding 408 distinct ids; 60 of the 60 largest journals on this host carry
-    preserved turns). The fold no longer paints those copies (PR #4521), so the
-    render is now the marker plus the kept window; the journal is still the
-    only source that reaches below it.
-
-    The desktop has always answered this question from the journal, and the rows
-    agree because both surfaces fold them with the same fold
-    (``fold_messages_to_entries``); the marker id fix in :mod:`.durable` is what
-    makes the row identities match. One row is served once, at its journal
-    position, in journal order.
-    """
+    """Return the page of folded entries immediately OLDER than ``before``."""
+    # Return the page of folded entries immediately OLDER than ``before``
+    # (chronological within the page) plus whether more history exists beyond it.
+    # With ``after`` instead (the forward cursor, delta-sync Phase 2b) it is the
+    # page immediately NEWER than that row (:func:`_forward_page`), and every way
+    # of not answering — no transcript, an unreadable fold, an unplaceable id —
+    # is a :class:`_ResetPage`, never a plain empty list: for a forward reader an
+    # empty page means "already current".
+    # THE EMPTINESS IS SPELLED WHEN IT IS A FAILURE (review round 3, m-3). A page
+    # that could not be read is an :class:`_UnavailablePage` — empty, like an honest
+    # end of history, but carrying the typed :class:`compression.ArchiveError`
+    # message, which the route serves as ``unavailable``. The error is caught HERE,
+    # before the blanket handler, and logged at WARNING with its own sentence (which
+    # names the archive and codec) rather than as an unexplained fold failure.
+    # Reads through the daemon's incremental fold cache (:mod:`.durable`), so a
+    # page costs one fold per session per daemon lifetime plus the appended
+    # tail since — not the whole-file re-parse every page used to pay. Runs off
+    # the event loop (``asyncio.to_thread`` at the call site): even the cached
+    # path touches disk and the fold is not loop-safe work.
+    # TWO SOURCES, CHOSEN BY THE QUESTION. Without a cursor this is the newest
+    # page a surface shows on open, so it comes from the render. With one it comes
+    # from the JOURNAL (:func:`_journal_page`) — and that split is what makes the
+    # phone's history complete and loop-free. The explicit ``journal`` mode also
+    # takes its first page from EOF and verifies every cut; ordinary opens still
+    # read the existing render cache and never pay this work.
+    # WHY NOT THE RENDER, for a cursor page. Paging it alone stopped a phone
+    # reader at the last compaction — measured on the S6 fixture, 640 of 3,348
+    # journal rows were reachable and the rest were evidence of a conversation the
+    # phone could not show — and it also served rows twice. The render's order is
+    # not the journal's: it opens with the compaction marker, and it used to
+    # re-inject the latest compaction's ``preserved_user_turns`` UNDER THEIR
+    # ORIGINAL ROW IDS, while those same rows sit in the journal below the cut. A
+    # cursor on one of them answered a page around the render's head plus a refill
+    # from the compaction boundary — rows the client already holds — so
+    # ``has_more`` stayed true and the walk cycled (measured: 117,020 mounted rows
+    # holding 408 distinct ids; 60 of the 60 largest journals on this host carry
+    # preserved turns). The fold no longer paints those copies (PR #4521), so the
+    # render is now the marker plus the kept window; the journal is still the
+    # only source that reaches below it.
+    # The desktop has always answered this question from the journal, and the rows
+    # agree because both surfaces fold them with the same fold
+    # (``fold_messages_to_entries``); the marker id fix in :mod:`.durable` is what
+    # makes the row identities match. One row is served once, at its journal
+    # position, in journal order.
     if durable_only:
         directory = _durable_user_session_dir(session_id, root=root)
     else:
@@ -5856,19 +5752,17 @@ def _retained_image_bytes(
 def _attachment_bytes(
     record: SessionRecord, entry_id: str, index: int, kind: str
 ) -> tuple[bytes, str] | None:
-    """Decode the ``index``-th block of ``kind`` on message ``entry_id`` from
-    the session's on-disk transcript into raw bytes plus mime type.
-
-    Reads from disk (not the live fold) so it serves attachments from history
-    the projection tail dropped as well as recent ones, and reuses the
-    transcript's own attachment resolution — the same bytes the model saw (or
-    the store digest it referenced). Returns ``None`` for any miss (unknown
-    message, out-of-range index, an unknown kind, a reference that no longer
-    resolves) so the caller answers a clean 404.
-
-    Runs off the event loop (``asyncio.to_thread`` at the call site): building
-    the history rehydrates every message and is not loop-safe work.
-    """
+    """Decode the ``index``-th block of ``kind`` on message ``entry_id`` from."""
+    # Decode the ``index``-th block of ``kind`` on message ``entry_id`` from
+    # the session's on-disk transcript into raw bytes plus mime type.
+    # Reads from disk (not the live fold) so it serves attachments from history
+    # the projection tail dropped as well as recent ones, and reuses the
+    # transcript's own attachment resolution — the same bytes the model saw (or
+    # the store digest it referenced). Returns ``None`` for any miss (unknown
+    # message, out-of-range index, an unknown kind, a reference that no longer
+    # resolves) so the caller answers a clean 404.
+    # Runs off the event loop (``asyncio.to_thread`` at the call site): building
+    # the history rehydrates every message and is not loop-safe work.
     import base64
     import binascii
 
@@ -5985,16 +5879,15 @@ _SINGLE_RANGE = re.compile(r"bytes=(\d*)-(\d*)", re.ASCII)
 
 
 def _range_window(header: str, size: int) -> tuple[int, int] | Literal["unsatisfiable"] | None:
-    """Resolve one ``Range`` header against ``size``.
-
-    Three answers, and each has a different HTTP shape on purpose: the
-    inclusive ``(first, last)`` window to serve as 206; ``None`` when there
-    is no single satisfiable range to honour (absent, malformed, multi, or
-    an inverted pair like ``bytes=5-3`` — all ignored, full 200), and
-    ``"unsatisfiable"`` for the one case the spec answers differently: a
-    start at or past EOF is a 416, so a media client learns its request was
-    refused instead of receiving a whole body it did not ask for.
-    """
+    """Resolve one ``Range`` header against ``size``."""
+    # Resolve one ``Range`` header against ``size``.
+    # Three answers, and each has a different HTTP shape on purpose: the
+    # inclusive ``(first, last)`` window to serve as 206; ``None`` when there
+    # is no single satisfiable range to honour (absent, malformed, multi, or
+    # an inverted pair like ``bytes=5-3`` — all ignored, full 200), and
+    # ``"unsatisfiable"`` for the one case the spec answers differently: a
+    # start at or past EOF is a 416, so a media client learns its request was
+    # refused instead of receiving a whole body it did not ask for.
     match = _SINGLE_RANGE.fullmatch(header.strip())
     if match is None:
         return None
@@ -6076,15 +5969,15 @@ def _inline_ui_frame(
 
 
 class _DeferredProjectionFrame:
-    """Lazy projection serializer queued by ``_fan_out`` into SSE queues.
+    """Lazy projection serializer queued by ``_fan_out`` into SSE queues."""
 
-    Defers ``_projection_frame()`` from 30 Hz runtime pushes to the rate-capped
-    (10 Hz) SSE emitter so superseded intermediate frames never pay ``to_json``
-    or ``cap_projection_frame``. Holds a shallow copy of ``SessionProjection``
-    so later in-place scalar updates (``heartbeat_stale``, ``degraded``,
-    ``_apply_status_meta``) cannot mutate a queued snapshot, and memoizes the
-    materialized dict so concurrent subscribers share one serialization.
-    """
+    # Lazy projection serializer queued by ``_fan_out`` into SSE queues.
+    # Defers ``_projection_frame()`` from 30 Hz runtime pushes to the rate-capped
+    # (10 Hz) SSE emitter so superseded intermediate frames never pay ``to_json``
+    # or ``cap_projection_frame``. Holds a shallow copy of ``SessionProjection``
+    # so later in-place scalar updates (``heartbeat_stale``, ``degraded``,
+    # ``_apply_status_meta``) cannot mutate a queued snapshot, and memoizes the
+    # materialized dict so concurrent subscribers share one serialization.
 
     __slots__ = ("_frame", "_projection", "version")
 
@@ -6168,22 +6061,20 @@ class _InlineUiProjectionQueue(_LatestProjectionQueue):
 
 
 def _latest_projection_frame(queue: "asyncio.Queue[Any]", frame: Any) -> dict[str, Any]:
-    """Drain ``queue`` and return the one frame the phone would have ended on.
-
-    Projection frames are FULL snapshots (``SessionProjection``: repaints, never
-    deltas), so a superseded frame carries nothing the later one lacks — the
-    transcript, the pending card, the attention token and the asks all ride
-    every frame whole. That is also why the queue's drop-oldest overflow was
-    always safe; this makes the drop deliberate rather than an overflow.
-
-    The pick is the phone's OWN rule, not merely "the last one": within a
-    connection the web store and the native client both ignore a frame whose
-    ``version`` is lower than the one they hold (``store.ts``
-    ``retainProjectionStream``). Folding the drained run with that same
-    ``>=`` rule reproduces exactly the frame sequential delivery would have left
-    on screen, so a late, lower-versioned durable repaint queued behind a live
-    frame cannot win just by arriving last.
-    """
+    """Drain ``queue`` and return the one frame the phone would have ended on."""
+    # Drain ``queue`` and return the one frame the phone would have ended on.
+    # Projection frames are FULL snapshots (``SessionProjection``: repaints, never
+    # deltas), so a superseded frame carries nothing the later one lacks — the
+    # transcript, the pending card, the attention token and the asks all ride
+    # every frame whole. That is also why the queue's drop-oldest overflow was
+    # always safe; this makes the drop deliberate rather than an overflow.
+    # The pick is the phone's OWN rule, not merely "the last one": within a
+    # connection the web store and the native client both ignore a frame whose
+    # ``version`` is lower than the one they hold (``store.ts``
+    # ``retainProjectionStream``). Folding the drained run with that same
+    # ``>=`` rule reproduces exactly the frame sequential delivery would have left
+    # on screen, so a late, lower-versioned durable repaint queued behind a live
+    # frame cannot win just by arriving last.
     best = frame
     while True:
         try:
@@ -6218,16 +6109,15 @@ def heartbeat_stale(
 
 
 def _sync_heartbeat_stale(entry: SessionEntry, daemon: "MobileDaemon") -> None:
-    """Publish ``entry``'s health verdict onto its payload, repainting on change.
-
-    Called from every scan pass (``SCAN_INTERVAL_S``), so a verdict lags its
-    evidence by at most one scan. Only a TRANSITION fans out: the frame is a
-    full snapshot, and re-sending an unchanged one every 2 s would cost every
-    watching phone a repaint for nothing. An ended entry or one with no payload
-    yet has nothing to publish — ``ended`` outranks the verdict on the phone,
-    and a payload-less entry is served a durable rebuild whose ``None`` already
-    means "not measured".
-    """
+    """Publish ``entry``'s health verdict onto its payload, repainting on change."""
+    # Publish ``entry``'s health verdict onto its payload, repainting on change.
+    # Called from every scan pass (``SCAN_INTERVAL_S``), so a verdict lags its
+    # evidence by at most one scan. Only a TRANSITION fans out: the frame is a
+    # full snapshot, and re-sending an unchanged one every 2 s would cost every
+    # watching phone a repaint for nothing. An ended entry or one with no payload
+    # yet has nothing to publish — ``ended`` outranks the verdict on the phone,
+    # and a payload-less entry is served a durable rebuild whose ``None`` already
+    # means "not measured".
     projection = entry.projection
     if entry.ended or projection is None:
         return
@@ -6239,16 +6129,15 @@ def _sync_heartbeat_stale(entry: SessionEntry, daemon: "MobileDaemon") -> None:
 
 
 def _mirror_dial_health(entry: SessionEntry) -> None:
-    """Mirror ``entry.degraded`` onto the payload peers are served.
-
-    THE PHONE READS THE FLAG OFF THE PAYLOAD, not off this entry (mobile UX
-    batch 2, U7): the session view renders its "not answering" strip from
-    ``projection.degraded``, and a dial that drops while a phone watches must
-    make the next frame say so — the reader loop's ``_fan_out`` sends what
-    ``entry.projection`` holds, so it has to hold the truth. The next live
-    frame clears the flag again (``incoming.degraded = False`` arrives with
-    every projection), so a mirror never outlives a working socket.
-    """
+    """Mirror ``entry.degraded`` onto the payload peers are served."""
+    # Mirror ``entry.degraded`` onto the payload peers are served.
+    # THE PHONE READS THE FLAG OFF THE PAYLOAD, not off this entry (mobile UX
+    # batch 2, U7): the session view renders its "not answering" strip from
+    # ``projection.degraded``, and a dial that drops while a phone watches must
+    # make the next frame say so — the reader loop's ``_fan_out`` sends what
+    # ``entry.projection`` holds, so it has to hold the truth. The next live
+    # frame clears the flag again (``incoming.degraded = False`` arrives with
+    # every projection), so a mirror never outlives a working socket.
     if entry.projection is not None:
         entry.projection.degraded = bool(entry.degraded)
 
@@ -6261,26 +6150,24 @@ def _spawn_watched_runtime(
     spare: standby.OnDemandStandby,
     **kwargs: Any,
 ) -> Any:
-    """Spawn a phone-started runtime disclaimed, and park ONE thread on its exit.
-
-    WHY A THREAD: ``spawn_disclaimed`` returns a ``Popen`` or ``DisclaimedProcess``
-    with a blocking ``wait``. ``create_subprocess_exec`` used to give two things for
-    free: an awaitable exit, which ``_spawn_session`` races against readiness, and a
-    reap through asyncio's child watcher. Without a waiter, a detached child that
-    exits after the relay stopped watching (a timed-out start the relay must not
-    signal, or a runtime's normal idle exit) stays ``<defunct>`` under a relay that
-    lives for weeks. That is the leak ``launch._harvest_on_exit`` was written for.
-    One daemon thread parked on ``wait()`` covers both: it reaps the child whatever
-    the outcome of the start, and it resolves ``exited`` for the race. Not
-    ``SIGCHLD``/``waitpid(-1)``, which are process-wide and could steal another
-    child's status (same reasoning as ``_harvest_on_exit``).
-
-    The thread starts INSIDE this function, which runs under ``asyncio.to_thread``,
-    so a caller cancelled while the spawn is in flight still leaves its child
-    reaped. The future is resolved through ``call_soon_threadsafe``, and only if it
-    is still pending, so a finished start's cancelled future, or a closed loop,
-    cannot make the reaper raise.
-    """
+    """Spawn a phone-started runtime disclaimed, and park ONE thread on its exit."""
+    # Spawn a phone-started runtime disclaimed, and park ONE thread on its exit.
+    # WHY A THREAD: ``spawn_disclaimed`` returns a ``Popen`` or ``DisclaimedProcess``
+    # with a blocking ``wait``. ``create_subprocess_exec`` used to give two things for
+    # free: an awaitable exit, which ``_spawn_session`` races against readiness, and a
+    # reap through asyncio's child watcher. Without a waiter, a detached child that
+    # exits after the relay stopped watching (a timed-out start the relay must not
+    # signal, or a runtime's normal idle exit) stays ``<defunct>`` under a relay that
+    # lives for weeks. That is the leak ``launch._harvest_on_exit`` was written for.
+    # One daemon thread parked on ``wait()`` covers both: it reaps the child whatever
+    # the outcome of the start, and it resolves ``exited`` for the race. Not
+    # ``SIGCHLD``/``waitpid(-1)``, which are process-wide and could steal another
+    # child's status (same reasoning as ``_harvest_on_exit``).
+    # The thread starts INSIDE this function, which runs under ``asyncio.to_thread``,
+    # so a caller cancelled while the spawn is in flight still leaves its child
+    # reaped. The future is resolved through ``call_soon_threadsafe``, and only if it
+    # is still pending, so a finished start's cancelled future, or a closed loop,
+    # cannot make the reaper raise.
     from local_operator.paths import config_dir
 
     # Unlike a prompt continuation, explicit Start/Resume has no operator
@@ -7064,38 +6951,35 @@ class MobileDaemon:
         degraded: bool = False,
         live_pid: int = 0,
     ) -> SessionProjection | None:
-        """Fold ``session_id`` from disk, then capture it for a phone route.
-
-        THE STAMPED fold site for the hops that leave the loop. A fold runs in a
-        worker thread (``asyncio.to_thread``), so the loop is free while it runs
-        and the display follower's clear (``watch_display_settings``) can land
-        mid-fold. Without the stamp, the resumed fold is captured against the
-        cleared state and the missing-payload branch re-materializes exactly the
-        pre-flip payload the clear just dropped; a dead retained route then
-        re-served that frame on every reconnect (QA round 3, Q2). The generation
-        is read BEFORE the fold starts and handed to the capture; a fold that
-        straddled a clear is recomputed ONCE for the state the flip established.
-        A recompute that straddles another clear is refused by the capture's own
-        stamp check and this returns ``None`` — the caller serves no frame
-        rather than retaining a payload the follower has already dropped.
-
-        ``ended``/``degraded`` are the CALLER's knowledge about the session's
-        life (mobile UX batch 2, U7): a death the scan just proved, a dial the
-        relay cannot raise. The fold itself has no opinion — a disk rebuild
-        alone is not evidence about a process — so the flags ride the repaint
-        the caller is building, set before the capture so its summary carries
-        them. ``live_pid`` is the same kind of knowledge (agent review round 1,
-        M2): the pid of a LIVE entry whose first payload has not landed yet.
-        The fold's own ``pid`` is 0, and 0 is the header dot's "no running
-        owner" rung, so a phone opening a session it just started would paint
-        it grey with a Resume offer until the dial's welcome arrived. 0 (the
-        default) leaves history and wake rebuilds exactly as they were.
-
-        Extra folds are only paid by a fold that actually raced a display write;
-        no lock or new cache. Loop-thread only: every caller runs on the loop,
-        and the generation is bumped on the loop (``config_watch``'s listener
-        contract).
-        """
+        """Fold ``session_id`` from disk, then capture it for a phone route."""
+        # Fold ``session_id`` from disk, then capture it for a phone route.
+        # THE STAMPED fold site for the hops that leave the loop. A fold runs in a
+        # worker thread (``asyncio.to_thread``), so the loop is free while it runs
+        # and the display follower's clear (``watch_display_settings``) can land
+        # mid-fold. Without the stamp, the resumed fold is captured against the
+        # cleared state and the missing-payload branch re-materializes exactly the
+        # pre-flip payload the clear just dropped; a dead retained route then
+        # re-served that frame on every reconnect (QA round 3, Q2). The generation
+        # is read BEFORE the fold starts and handed to the capture; a fold that
+        # straddled a clear is recomputed ONCE for the state the flip established.
+        # A recompute that straddles another clear is refused by the capture's own
+        # stamp check and this returns ``None`` — the caller serves no frame
+        # rather than retaining a payload the follower has already dropped.
+        # ``ended``/``degraded`` are the CALLER's knowledge about the session's
+        # life (mobile UX batch 2, U7): a death the scan just proved, a dial the
+        # relay cannot raise. The fold itself has no opinion — a disk rebuild
+        # alone is not evidence about a process — so the flags ride the repaint
+        # the caller is building, set before the capture so its summary carries
+        # them. ``live_pid`` is the same kind of knowledge (agent review round 1,
+        # M2): the pid of a LIVE entry whose first payload has not landed yet.
+        # The fold's own ``pid`` is 0, and 0 is the header dot's "no running
+        # owner" rung, so a phone opening a session it just started would paint
+        # it grey with a Resume offer until the dial's welcome arrived. 0 (the
+        # default) leaves history and wake rebuilds exactly as they were.
+        # Extra folds are only paid by a fold that actually raced a display write;
+        # no lock or new cache. Loop-thread only: every caller runs on the loop,
+        # and the generation is bumped on the loop (``config_watch``'s listener
+        # contract).
         generation = self.display_generation
         projection = await asyncio.to_thread(_durable_projection, session_id)
         if projection is not None and self.display_generation != generation:
@@ -7391,15 +7275,14 @@ class MobileDaemon:
                 await self._run_push_maintenance(push_worker, push_lane)
 
     async def _maybe_refresh_push_count_on_scan(self) -> None:
-        """Scan-loop gate around :meth:`_refresh_push_count`.
-
-        Direct calls to :meth:`_refresh_push_count` execute unconditionally so
-        callers and bare-daemon unit tests get full revision/retry semantics.
-        On the periodic scan loop, when neither ``push_lane`` nor
-        ``push_worker`` is armed and no phone list subscriber is attached, mark
-        summaries dirty and return WITHOUT advancing ``_push_count_revision``
-        so late-arming or a new subscriber rebuilds on the very next tick.
-        """
+        """Scan-loop gate around :meth:`_refresh_push_count`."""
+        # Scan-loop gate around :meth:`_refresh_push_count`.
+        # Direct calls to :meth:`_refresh_push_count` execute unconditionally so
+        # callers and bare-daemon unit tests get full revision/retry semantics.
+        # On the periodic scan loop, when neither ``push_lane`` nor
+        # ``push_worker`` is armed and no phone list subscriber is attached, mark
+        # summaries dirty and return WITHOUT advancing ``_push_count_revision``
+        # so late-arming or a new subscriber rebuilds on the very next tick.
         if (
             self.push_lane is None
             and getattr(self, "push_worker", None) is None
@@ -7410,40 +7293,36 @@ class MobileDaemon:
         await self._refresh_push_count()
 
     async def _refresh_push_count(self) -> None:
-        """Rebuild the listing snapshot the push count reads, when it can have moved.
-
-        The push worker's count is ``SessionTable.listing_unread_count``, a read
-        of the snapshot the LAST listing build published — and nothing builds
-        the listing while no phone is looking, which is exactly when pushes go
-        out. So the scan rebuilds it here, on the loop and before the worker's
-        off-loop pass, whenever the attention revision differs from the one the
-        snapshot was last built at (and once on the first armed scan). The
-        invariant: unread state is a function of the attention store, so a
-        snapshot built at the current revision is current for every emit this
-        pass composes — a deferred digest included — without a rebuild per
-        scan. The build is ``summaries()`` itself (its disk work is already off
-        the loop), never a second implementation of the count.
-
-        A failed build is logged and leaves the revision unrecorded, so the next
-        scan retries; the worker then reads whatever the table holds, and a
-        degraded snapshot drops the count term rather than inventing one.
-
-        The revision is read FRESH here, immediately before the worker's tick,
-        not taken from the start of the scan pass (PR #3989 review R1): the
-        registry scan and projection captures sit between the two, and a
-        completion published in that window would otherwise be counted against
-        a snapshot that predates it. The window left (this read to the tick's
-        collect) is closed by the worker flooring a completion's count at 1.
-
-        The revision read sits INSIDE the guard (#3989 review m1): the store can
-        answer ``AttentionReadDeferred`` while a writer holds it, and that must
-        only skip this refresh to the next scan, never escape into the scan
-        loop. The listing cache is invalidated before the rebuild (#3989 QA
-        Q-1): ``summaries()`` answers from its ``SUMMARIES_CACHE_TTL_S`` cache,
-        so a rebuild "at" the new revision could otherwise return a listing
-        built before it, and the push count would lag the badge by up to a
-        second while this method records the new revision as done.
-        """
+        """Rebuild the listing snapshot the push count reads, when it can have moved."""
+        # Rebuild the listing snapshot the push count reads, when it can have moved.
+        # The push worker's count is ``SessionTable.listing_unread_count``, a read
+        # of the snapshot the LAST listing build published — and nothing builds
+        # the listing while no phone is looking, which is exactly when pushes go
+        # out. So the scan rebuilds it here, on the loop and before the worker's
+        # off-loop pass, whenever the attention revision differs from the one the
+        # snapshot was last built at (and once on the first armed scan). The
+        # invariant: unread state is a function of the attention store, so a
+        # snapshot built at the current revision is current for every emit this
+        # pass composes — a deferred digest included — without a rebuild per
+        # scan. The build is ``summaries()`` itself (its disk work is already off
+        # the loop), never a second implementation of the count.
+        # A failed build is logged and leaves the revision unrecorded, so the next
+        # scan retries; the worker then reads whatever the table holds, and a
+        # degraded snapshot drops the count term rather than inventing one.
+        # The revision is read FRESH here, immediately before the worker's tick,
+        # not taken from the start of the scan pass (PR #3989 review R1): the
+        # registry scan and projection captures sit between the two, and a
+        # completion published in that window would otherwise be counted against
+        # a snapshot that predates it. The window left (this read to the tick's
+        # collect) is closed by the worker flooring a completion's count at 1.
+        # The revision read sits INSIDE the guard (#3989 review m1): the store can
+        # answer ``AttentionReadDeferred`` while a writer holds it, and that must
+        # only skip this refresh to the next scan, never escape into the scan
+        # loop. The listing cache is invalidated before the rebuild (#3989 QA
+        # Q-1): ``summaries()`` answers from its ``SUMMARIES_CACHE_TTL_S`` cache,
+        # so a rebuild "at" the new revision could otherwise return a listing
+        # built before it, and the push count would lag the badge by up to a
+        # second while this method records the new revision as done.
         from local_operator.session.attention import AttentionStore
 
         try:
@@ -7458,15 +7337,14 @@ class MobileDaemon:
         self._push_count_revision = revision
 
     async def _maybe_arm_push_lane(self) -> None:
-        """Build the push lane once a tunnel appears after start (late arming).
-
-        Spaced to one attempt per ``EMIT_RETRY_INTERVAL_S`` (the disarmed
-        lane's own re-check spacing) rather than every 2 s scan, and run off the
-        loop because the build reads the tunnel config file and opens the
-        attention store. A lane is never rebuilt once set: a disarmed lane
-        re-arms itself (``push_transport`` RE-ARM), and a different tunnel id
-        still needs a restart, as before. An injected bare worker is kept.
-        """
+        """Build the push lane once a tunnel appears after start (late arming)."""
+        # Build the push lane once a tunnel appears after start (late arming).
+        # Spaced to one attempt per ``EMIT_RETRY_INTERVAL_S`` (the disarmed
+        # lane's own re-check spacing) rather than every 2 s scan, and run off the
+        # loop because the build reads the tunnel config file and opens the
+        # attention store. A lane is never rebuilt once set: a disarmed lane
+        # re-arms itself (``push_transport`` RE-ARM), and a different tunnel id
+        # still needs a restart, as before. An injected bare worker is kept.
         factory = self._push_lane_factory
         if factory is None or self.push_lane is not None:
             return
@@ -7490,19 +7368,17 @@ class MobileDaemon:
         logger.info("mobile push armed for tunnel %s (tunnel appeared)", lane.transport.computer)
 
     async def _refresh_notifications_if_changed(self) -> None:
-        """Wake the list stream when the INBOX store moved.
-
-        The badge travels on the list payload (``_notifications_block``), and the
-        store is written by every runtime and by the desktop routes -- processes
-        this daemon never hears from. Without this pass the phone's badge only
-        moved when an unrelated session event happened to repaint the list, which
-        is the same defect ``_refresh_pins_if_changed`` was added for.
-
-        ONE fingerprint per scan tick over ``notifications.db`` and its ``-wal``,
-        not a watcher and not a poll of the inbox: the store is SQLite in WAL
-        mode, so an in-flight writer moves the sidecar before the database does
-        and a single-file stat would miss the tick that matters.
-        """
+        """Wake the list stream when the INBOX store moved."""
+        # Wake the list stream when the INBOX store moved.
+        # The badge travels on the list payload (``_notifications_block``), and the
+        # store is written by every runtime and by the desktop routes -- processes
+        # this daemon never hears from. Without this pass the phone's badge only
+        # moved when an unrelated session event happened to repaint the list, which
+        # is the same defect ``_refresh_pins_if_changed`` was added for.
+        # ONE fingerprint per scan tick over ``notifications.db`` and its ``-wal``,
+        # not a watcher and not a poll of the inbox: the store is SQLite in WAL
+        # mode, so an in-flight writer moves the sidecar before the database does
+        # and a single-file stat would miss the tick that matters.
         from local_operator.notifications.store import store_path
         from local_operator.paths import config_dir
 
@@ -7530,25 +7406,23 @@ class MobileDaemon:
         self.table.notify_list_changed()
 
     async def _refresh_list_signal_if_changed(self) -> None:
-        """Wake the list stream when ANOTHER process changed a list-visible sidecar.
-
-        ``title.json`` rewrites and team/agent ``attachment.json`` rewrites
-        restore session-directory mtimes, and a non-registry birth adds no
-        discovery record, so ``registry.scan`` and live projection pushes do not
-        reliably ring for them. Producers ring the shared stamp
-        ``<config>/run/session_list_epoch`` ONLY on real list-visible changes
-        (never manifest-only or no-op rewrites).
-
-        Rides the existing ``_scan_once`` pass (``SCAN_INTERVAL_S``) with ONE
-        ``stat`` off the loop — no new task, timer or sleep. The FIRST
-        observation only records the baseline so a daemon booting on an existing
-        store does not stampede or drop its warm caches. On a subsequent move,
-        ``invalidate_durable_rows`` drops BOTH the durable rows cache (whose
-        10 s ``DURABLE_ROWS_TTL_S`` ``notify_list_changed`` alone would leave
-        serving stale titles) and the merged summaries cache while keeping
-        ``_durable_rows_last_good`` as fallback, and ``notify_list_changed``
-        runs on the loop where its ``put_nowait`` is safe.
-        """
+        """Wake the list stream when ANOTHER process changed a list-visible sidecar."""
+        # Wake the list stream when ANOTHER process changed a list-visible sidecar.
+        # ``title.json`` rewrites and team/agent ``attachment.json`` rewrites
+        # restore session-directory mtimes, and a non-registry birth adds no
+        # discovery record, so ``registry.scan`` and live projection pushes do not
+        # reliably ring for them. Producers ring the shared stamp
+        # ``<config>/run/session_list_epoch`` ONLY on real list-visible changes
+        # (never manifest-only or no-op rewrites).
+        # Rides the existing ``_scan_once`` pass (``SCAN_INTERVAL_S``) with ONE
+        # ``stat`` off the loop — no new task, timer or sleep. The FIRST
+        # observation only records the baseline so a daemon booting on an existing
+        # store does not stampede or drop its warm caches. On a subsequent move,
+        # ``invalidate_durable_rows`` drops BOTH the durable rows cache (whose
+        # 10 s ``DURABLE_ROWS_TTL_S`` ``notify_list_changed`` alone would leave
+        # serving stale titles) and the merged summaries cache while keeping
+        # ``_durable_rows_last_good`` as fallback, and ``notify_list_changed``
+        # runs on the loop where its ``put_nowait`` is safe.
         from local_operator.paths import config_dir
         from local_operator.session.list_signal import session_list_epoch_path
 
@@ -7570,63 +7444,58 @@ class MobileDaemon:
         self.table.notify_list_changed()
 
     async def _refresh_pins_if_changed(self) -> None:
-        """Wake the list stream when ANOTHER surface changed the shared pins.
-
-        The pin store is shared with the terminal's ``F10`` and the desktop app
-        (``local_operator.tui.sidebar_pins``), but the table's copy of it was
-        refreshed only inside ``_refresh_durable_rows`` -- which runs only when
-        something asks for the listing, and the list stream asks only after
-        ``notify_list_changed``. Nothing rang that bell for a pin written
-        outside this daemon's own route, so a terminal pin stayed invisible on
-        an open phone until some unrelated event (a session registering, a
-        completion) happened to repaint the list: QA round 1 measured no frame
-        after 40 s and 110 s on an idle fleet (Q1).
-
-        ONE ``stat`` PER SCAN TICK, riding the pass that already runs every
-        ``SCAN_INTERVAL_S`` rather than a watcher or a poll of its own, so a
-        terminal pin reaches the phone within one interval at the price of a
-        single syscall. The file is re-read only when its fingerprint moves.
-        The fingerprint is ``(st_ino, st_size, st_mtime_ns)`` -- the desktop
-        feed's ``_fingerprint`` for this same file -- and the inode is what
-        separates two writes that share an mtime tick and a size: every write is
-        a same-directory ``os.replace`` onto a fresh ``mkstemp`` file, so the
-        name lands on a different inode AS LONG AS the filesystem has not handed
-        the replaced file's freed inode number straight back to that temp file.
-        It is not airtight: ext4 does reuse a freed number at once (review round
-        8, R8-1), so two same-size replaces inside one mtime tick CAN fingerprint
-        equal there, and the pin is then picked up by the next write that moves
-        size, mtime or inode. That residue is bounded to a burst of writes on one
-        clock tick, which ``st_mtime_ns`` already makes rare. ``None`` (no file)
-        is a fingerprint too, so the file appearing or being removed is a change
-        like any other.
-
-        Re-reads through ``read_pins`` (the one reader, with its store prune)
-        and drops only the MERGED summaries cache, not the durable rows: a pin
-        is membership in a display section, recomputed from ``self.table.pins``
-        by the merge, so re-walking a hundred session directories for it would
-        be waste. The first tick always reads, which also seeds the table's
-        pins for a daemon no one has listed yet.
-
-        THE INVARIANT: this pass and the pin route (``SessionTable.set_pins``,
-        reached only through ``api_session_pin``) are the only writers of
-        ``self.table.pins``, and each wakes the stream in the same breath as it
-        publishes -- so the set compared below can never be moved by a path that
-        would not also have repainted the list for it. No other reader may
-        republish the pins, however cheap it looks: a publisher that does not
-        wake either swallows the wake for a list that is already open (the set
-        it just read then LOOKS current -- review round 7, F1) or, being a read
-        that started before the write and lands after it, rolls the phone back
-        to a set this pass has already replaced (F2). ``_refresh_durable_rows``
-        is exactly that kind of reader, which is why it no longer touches the
-        file.
-
-        WHAT THAT COSTS, stated: a listing built in the window between an
-        out-of-band write and the next pass reports the pins this pass last
-        published, so it can lag the file by up to one pass. The pass that
-        follows it drops the merged cache and repaints every subscriber
-        (``notify_list_changed``), so the phone converges inside
-        ``SCAN_INTERVAL_S`` -- the bound the list already promises.
-        """
+        """Wake the list stream when ANOTHER surface changed the shared pins."""
+        # Wake the list stream when ANOTHER surface changed the shared pins.
+        # The pin store is shared with the terminal's ``F10`` and the desktop app
+        # (``local_operator.tui.sidebar_pins``), but the table's copy of it was
+        # refreshed only inside ``_refresh_durable_rows`` -- which runs only when
+        # something asks for the listing, and the list stream asks only after
+        # ``notify_list_changed``. Nothing rang that bell for a pin written
+        # outside this daemon's own route, so a terminal pin stayed invisible on
+        # an open phone until some unrelated event (a session registering, a
+        # completion) happened to repaint the list: QA round 1 measured no frame
+        # after 40 s and 110 s on an idle fleet (Q1).
+        # ONE ``stat`` PER SCAN TICK, riding the pass that already runs every
+        # ``SCAN_INTERVAL_S`` rather than a watcher or a poll of its own, so a
+        # terminal pin reaches the phone within one interval at the price of a
+        # single syscall. The file is re-read only when its fingerprint moves.
+        # The fingerprint is ``(st_ino, st_size, st_mtime_ns)`` -- the desktop
+        # feed's ``_fingerprint`` for this same file -- and the inode is what
+        # separates two writes that share an mtime tick and a size: every write is
+        # a same-directory ``os.replace`` onto a fresh ``mkstemp`` file, so the
+        # name lands on a different inode AS LONG AS the filesystem has not handed
+        # the replaced file's freed inode number straight back to that temp file.
+        # It is not airtight: ext4 does reuse a freed number at once (review round
+        # 8, R8-1), so two same-size replaces inside one mtime tick CAN fingerprint
+        # equal there, and the pin is then picked up by the next write that moves
+        # size, mtime or inode. That residue is bounded to a burst of writes on one
+        # clock tick, which ``st_mtime_ns`` already makes rare. ``None`` (no file)
+        # is a fingerprint too, so the file appearing or being removed is a change
+        # like any other.
+        # Re-reads through ``read_pins`` (the one reader, with its store prune)
+        # and drops only the MERGED summaries cache, not the durable rows: a pin
+        # is membership in a display section, recomputed from ``self.table.pins``
+        # by the merge, so re-walking a hundred session directories for it would
+        # be waste. The first tick always reads, which also seeds the table's
+        # pins for a daemon no one has listed yet.
+        # THE INVARIANT: this pass and the pin route (``SessionTable.set_pins``,
+        # reached only through ``api_session_pin``) are the only writers of
+        # ``self.table.pins``, and each wakes the stream in the same breath as it
+        # publishes -- so the set compared below can never be moved by a path that
+        # would not also have repainted the list for it. No other reader may
+        # republish the pins, however cheap it looks: a publisher that does not
+        # wake either swallows the wake for a list that is already open (the set
+        # it just read then LOOKS current -- review round 7, F1) or, being a read
+        # that started before the write and lands after it, rolls the phone back
+        # to a set this pass has already replaced (F2). ``_refresh_durable_rows``
+        # is exactly that kind of reader, which is why it no longer touches the
+        # file.
+        # WHAT THAT COSTS, stated: a listing built in the window between an
+        # out-of-band write and the next pass reports the pins this pass last
+        # published, so it can lag the file by up to one pass. The pass that
+        # follows it drops the merged cache and repaints every subscriber
+        # (``notify_list_changed``), so the phone converges inside
+        # ``SCAN_INTERVAL_S`` -- the bound the list already promises.
         from local_operator.paths import config_dir
 
         directory = config_dir()
@@ -7767,14 +7636,13 @@ class MobileDaemon:
         *,
         on_failure: "Callable[[], None] | None" = None,
     ) -> None:
-        """Run ``work`` beside the scan loop, holding a reference until it ends.
-
-        A detached failure has no awaiter, so it is RETRIEVED and logged here
-        (otherwise asyncio reports "Task exception was never retrieved" at
-        garbage collection, with no context) and ``on_failure`` runs so the
-        caller can re-arm work that used to be retried by the scan loop's own
-        ``except`` when it was awaited inline (agent review round 1, R1-3).
-        """
+        """Run ``work`` beside the scan loop, holding a reference until it ends."""
+        # Run ``work`` beside the scan loop, holding a reference until it ends.
+        # A detached failure has no awaiter, so it is RETRIEVED and logged here
+        # (otherwise asyncio reports "Task exception was never retrieved" at
+        # garbage collection, with no context) and ``on_failure`` runs so the
+        # caller can re-arm work that used to be retried by the scan loop's own
+        # ``except`` when it was awaited inline (agent review round 1, R1-3).
         task = asyncio.ensure_future(work)
         self._scan_side_tasks.add(task)
 
@@ -8170,13 +8038,12 @@ class MobileDaemon:
         *,
         suppress_projections: bool | None = None,
     ) -> asyncio.Task[None] | None:
-        """One real viewer per OPEN phone route, never per adopted runtime.
-
-        Modern runtimes count authenticated attach clients for idle residency;
-        the daemon's permanent adoption dial and notification-only ``watch``
-        ops do not. This bridge exists only while a human is opening/viewing
-        the route, so an idle phone can think before sending its first prompt.
-        """
+        """One real viewer per OPEN phone route, never per adopted runtime."""
+        # One real viewer per OPEN phone route, never per adopted runtime.
+        # Modern runtimes count authenticated attach clients for idle residency;
+        # the daemon's permanent adoption dial and notification-only ``watch``
+        # ops do not. This bridge exists only while a human is opening/viewing
+        # the route, so an idle phone can think before sending its first prompt.
         session_id = record.session_id
         if not self.dial_registrants or not self._phone_wanted(session_id):
             return None
@@ -8575,22 +8442,20 @@ class MobileDaemon:
         on_spawned: Callable[[int], None] | None = None,
         ready_timeout_s: float | None = None,
     ) -> int:
-        """Spawn a daemon-owned session in a supervised CHILD process and let
-        discovery adopt it.
-
-        ``on_spawned`` is told the child's pid right after the spawn succeeds,
-        and ``ready_timeout_s`` bounds the wait for its record and handshake
-        (see ``_resume_answering_on_spawn`` for the caller that needs both).
-
-        A child process, not an in-process session: the daemon is supervisable
-        state (launchd restarts it), and a session living inside it would die
-        with every restart — taking an in-flight turn with it. A child with
-        its own pid gets the same lifetime as a terminal session: the daemon
-        going away costs the phone its view, never the session its work. The
-        child runs the registrant standalone (``python -m
-        local_operator.session.runtime.process``), so the record + control socket path is
-        literally the same code the TUI uses.
-        """
+        """Spawn a daemon-owned session in a supervised CHILD process and let."""
+        # Spawn a daemon-owned session in a supervised CHILD process and let
+        # discovery adopt it.
+        # ``on_spawned`` is told the child's pid right after the spawn succeeds,
+        # and ``ready_timeout_s`` bounds the wait for its record and handshake
+        # (see ``_resume_answering_on_spawn`` for the caller that needs both).
+        # A child process, not an in-process session: the daemon is supervisable
+        # state (launchd restarts it), and a session living inside it would die
+        # with every restart — taking an in-flight turn with it. A child with
+        # its own pid gets the same lifetime as a terminal session: the daemon
+        # going away costs the phone its view, never the session its work. The
+        # child runs the registrant standalone (``python -m
+        # local_operator.session.runtime.process``), so the record + control socket path is
+        # literally the same code the TUI uses.
         if not self.dial_registrants:
             # An observer daemon cannot adopt what it spawns (it never dials),
             # so a spawned child would be orphaned from its own control plane.
@@ -8950,17 +8815,16 @@ _DIRECTORY_REFUSALS: dict[str, str] = {
 
 
 def _directory_refusal_code(detail: str) -> str:
-    """Map the runtime's own ``kept: <why>`` detail onto a phone-facing code.
-
-    Deliberately a SMALL, closed mapping: the runtime's vocabulary is wider than
-    the phone's, and the extra detail is not something a user can act on
-    differently. Two reasons ARE distinguishable and worth distinguishing —
-    "this conversation already has content" is permanent for this session,
-    while "work arrived while we were stopping" is a race the user can retry —
-    so those two get their own codes and every other refusal falls to the
-    generic ``move_unavailable``. Anything unrecognised must never be reported
-    as a success, so the fallback is the refusal, not the happy path.
-    """
+    """Map the runtime's own ``kept: <why>`` detail onto a phone-facing code."""
+    # Map the runtime's own ``kept: <why>`` detail onto a phone-facing code.
+    # Deliberately a SMALL, closed mapping: the runtime's vocabulary is wider than
+    # the phone's, and the extra detail is not something a user can act on
+    # differently. Two reasons ARE distinguishable and worth distinguishing —
+    # "this conversation already has content" is permanent for this session,
+    # while "work arrived while we were stopping" is a race the user can retry —
+    # so those two get their own codes and every other refusal falls to the
+    # generic ``move_unavailable``. Anything unrecognised must never be reported
+    # as a success, so the fallback is the refusal, not the happy path.
     reason = detail.split(":", 1)[1].strip().lower() if ":" in detail else ""
     if "history" in reason:
         return "session_has_history"
@@ -8970,22 +8834,20 @@ def _directory_refusal_code(detail: str) -> str:
 
 
 async def _wait_for_owner_to_unpublish(session_id: str, retired_pid: int, timeout: float) -> bool:
-    """Wait, bounded, for a retiring owner's discovery record to disappear.
-
-    THE ADOPTION GUARD: ``MobileDaemon.spawn_session`` reads the discovery
-    record FIRST and adopts a live owner it finds (that is how a retried start
-    reattaches instead of double-spawning). A successor engaged while the
-    retiring owner's record is still on disk would therefore be handed the
-    DYING runtime's pid and report a move that never happened — the exact
-    same-id identity this route promises, silently broken. So the caller waits
-    for the old record to go before spawning.
-
-    ``retired_pid`` is matched rather than a bare existence check: a record
-    that is already a DIFFERENT generation is not the owner we retired, and
-    waiting for it would be waiting for the successor we are about to start.
-    A fired bound returns False — the caller decides what to do with a
-    retirement that will not settle, rather than blocking a request forever.
-    """
+    """Wait, bounded, for a retiring owner's discovery record to disappear."""
+    # Wait, bounded, for a retiring owner's discovery record to disappear.
+    # THE ADOPTION GUARD: ``MobileDaemon.spawn_session`` reads the discovery
+    # record FIRST and adopts a live owner it finds (that is how a retried start
+    # reattaches instead of double-spawning). A successor engaged while the
+    # retiring owner's record is still on disk would therefore be handed the
+    # DYING runtime's pid and report a move that never happened — the exact
+    # same-id identity this route promises, silently broken. So the caller waits
+    # for the old record to go before spawning.
+    # ``retired_pid`` is matched rather than a bare existence check: a record
+    # that is already a DIFFERENT generation is not the owner we retired, and
+    # waiting for it would be waiting for the successor we are about to start.
+    # A fired bound returns False — the caller decides what to do with a
+    # retirement that will not settle, rather than blocking a request forever.
     from local_operator.mobile.attach_client import find_runtime_record
     from local_operator.paths import config_dir
 
@@ -9024,16 +8886,15 @@ _SUPPLEMENT_POLICY: dict[str, str] = {
 
 
 def _notification_models() -> Any:
-    """The desktop route module, imported lazily for its shared models.
-
-    ONE VALIDATION, TWO TRANSPORTS (round-1 R7/Q5). The relay used to
-    hand-roll these checks, and the two drifted exactly where a phone
-    client would notice: five PATCH bodies and four list queries answered
-    422 on the desktop and 200 here. The models, the item-id check, the
-    transcript-anchor reader and the store-failure sentence now come from
-    ``server/routes/desktop_notifications`` — server-tier, so imported at
-    call time, the same rule the other relay adapters follow.
-    """
+    """The desktop route module, imported lazily for its shared models."""
+    # The desktop route module, imported lazily for its shared models.
+    # ONE VALIDATION, TWO TRANSPORTS (round-1 R7/Q5). The relay used to
+    # hand-roll these checks, and the two drifted exactly where a phone
+    # client would notice: five PATCH bodies and four list queries answered
+    # 422 on the desktop and 200 here. The models, the item-id check, the
+    # transcript-anchor reader and the store-failure sentence now come from
+    # ``server/routes/desktop_notifications`` — server-tier, so imported at
+    # call time, the same rule the other relay adapters follow.
     from local_operator.server.routes import desktop_notifications
 
     return desktop_notifications
@@ -9047,13 +8908,12 @@ _GUARD_TWIN_MOUNTED = False
 
 
 def _guard_relay_routes(gate: Callable[[Request], Response | None]) -> list[Any]:
-    """The Guard twin's routes (``mobile/guard_relay.py``), or none if they cannot load.
-
-    Failing to load them must not take the phone's whole relay down (Guard is one Settings
-    section, sessions are the product), so the failure is logged and the routes, and with
-    them ``features.guard``, are simply absent: the phone then shows its calm "unavailable"
-    line and makes no Guard request.
-    """
+    """The Guard twin's routes (``mobile/guard_relay.py``), or none if they cannot load."""
+    # The Guard twin's routes (``mobile/guard_relay.py``), or none if they cannot load.
+    # Failing to load them must not take the phone's whole relay down (Guard is one Settings
+    # section, sessions are the product), so the failure is logged and the routes, and with
+    # them ``features.guard``, are simply absent: the phone then shows its calm "unavailable"
+    # line and makes no Guard request.
     global _GUARD_TWIN_MOUNTED
     try:
         from local_operator.mobile import guard_relay
@@ -9216,28 +9076,99 @@ def _location_cancel_response_dict(reply: Any) -> tuple[dict[str, Any], int]:
     return out, status_code
 
 
-async def _redial_for_courier(daemon: Any, entry: Any) -> None:
-    """Close stale writer and trigger one fresh ``_dial`` handshake for ``entry``."""
+def _entry_courier_redial_lock(entry: SessionEntry) -> asyncio.Lock:
+    lock = entry._courier_redial_lock
+    if lock is None:
+        lock = asyncio.Lock()
+        entry._courier_redial_lock = lock
+    return lock
+
+
+async def _courier_material_ready(
+    daemon: MobileDaemon, entry: SessionEntry, writer: asyncio.StreamWriter
+) -> bool:
+    """Whether ``writer`` still holds nonce, bound pair and live-generation key."""
+    from local_operator.secrets.peer import process_info
+
+    if entry.writer is not writer:
+        return False
+    nonce = entry.location_courier_nonce
+    pair = daemon._location_courier_nonces.get(int(entry.record.pid))
+    if not nonce or pair is None or pair[0] is not writer or pair[1] != nonce:
+        return False
+    info = await asyncio.to_thread(process_info, int(entry.record.pid))
+    if info is None:
+        return False
+    # Re-check writer and nonce after the thread hop so we never report a socket
+    # that was replaced while ``process_info`` ran on the worker thread.
+    if entry.writer is not writer or entry.location_courier_nonce != nonce:
+        return False
+    return (
+        courier_auth.lookup_courier_key(daemon, int(entry.record.pid), int(info.start_time))
+        is not None
+    )
+
+
+async def _redial_for_courier(
+    daemon: MobileDaemon,
+    entry: SessionEntry,
+    failed_writer: asyncio.StreamWriter | None = None,
+) -> None:
+    """Serialize and deduplicate courier self-heal redials per session entry."""
+    # Why single-flight + generation re-check: concurrent phone location calls
+    # all fail the same missing-nonce/key check together. Without serialization,
+    # each closes ``entry.writer`` and starts its own ``_dial``, so caller B kills
+    # the fresh socket caller A just dialed and the runtime's single daemon slot
+    # flaps. Registering the spawned task in ``daemon._dial_tasks`` before leaving
+    # the lock also keeps the reconcile sweep from starting a competing ``_dial``.
     pid = int(entry.record.pid)
-    w = entry.writer
-    if w is not None:
-        with contextlib.suppress(Exception):
-            w.close()
-    tasks_map = getattr(daemon, "_dial_tasks", None)
-    old_task = tasks_map.get(pid) if isinstance(tasks_map, dict) else None
-    cur = asyncio.current_task()
-    if old_task is not None and old_task is not cur and not old_task.done():
-        await asyncio.wait({old_task}, timeout=0.3)
-        if not old_task.done():
-            # Cancel rather than leave a second _dial competing for the runtime's
-            # single daemon connection slot (which would evict our fresh dial).
+    async with _entry_courier_redial_lock(entry):
+        cur_writer = entry.writer
+        if cur_writer is not None and await _courier_material_ready(daemon, entry, cur_writer):
+            # Another caller already healed or replaced the socket, or courier
+            # material (UDS key push / welcome nonce) arrived on it meanwhile.
+            # Return without closing so the caller retries on the healthy socket.
+            return
+        tasks_map = daemon._dial_tasks
+        old_task = tasks_map.get(pid)
+        cur = asyncio.current_task()
+        dial_live = old_task is not None and old_task is not cur and not old_task.done()
+        if dial_live and (
+            cur_writer is None or cur_writer is not failed_writer or not entry.ready.is_set()
+        ):
+            # Either a newer writer is already installed by a live _dial, or
+            # _dial is still handshaking (welcome has not set ``ready`` yet), or
+            # writer is briefly None while _dial connects. In every case the
+            # live ``_dial`` owns handshake completion: never close it; the
+            # caller simply waits in ``_wait_for_courier_material``.
+            return
+        # Close ONLY the exact writer installed right now (never a newer writer
+        # captured before lock acquisition) and detach it so its reader's
+        # writer-guarded ``finally`` cannot clobber state of the incoming dial.
+        target_writer = entry.writer
+        if target_writer is not None:
+            with contextlib.suppress(Exception):
+                target_writer.close()
+            if entry.writer is target_writer:
+                entry.writer = None
+        entry.ready.clear()
+        entry.location_courier_nonce = ""
+        pair_now = daemon._location_courier_nonces.get(pid)
+        if pair_now is not None and pair_now[0] is target_writer:
+            daemon._location_courier_nonces.pop(pid, None)
+        if old_task is not None and old_task is not cur and not old_task.done():
+            # Hold reconcile's backoff clock while joining the old dial so the
+            # sweep cannot spawn a competing ``_dial`` between join and our
+            # ``_dial_tasks[pid]`` registration below.
+            entry.next_dial_at = time.monotonic() + 5.0
             old_task.cancel()
-            await asyncio.wait({old_task}, timeout=0.5)
-    entry.ready.clear()
-    entry.next_dial_at = 0.0
-    if not entry.ended and isinstance(daemon, MobileDaemon):
-        t = asyncio.create_task(_dial(daemon, entry))
-        if isinstance(tasks_map, dict):
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(
+                    asyncio.gather(old_task, return_exceptions=True), timeout=1.5
+                )
+        entry.next_dial_at = 0.0
+        if not entry.ended and isinstance(daemon, MobileDaemon):
+            t = asyncio.create_task(_dial(daemon, entry))
             tasks_map[pid] = t
 
 
@@ -9250,9 +9181,10 @@ async def _wait_for_courier_material(daemon: Any, entry: Any, timeout_s: float) 
         nonce = str(getattr(entry, "location_courier_nonce", "") or "")
         if w is not None and nonce:
             pair = daemon._location_courier_nonces.get(int(entry.record.pid))
-            info = process_info(int(entry.record.pid))
+            info = await asyncio.to_thread(process_info, int(entry.record.pid))
             if (
                 info is not None
+                and w is entry.writer
                 and pair is not None
                 and pair[0] is w
                 and pair[1] == nonce
@@ -9267,22 +9199,28 @@ async def _wait_for_courier_material(daemon: Any, entry: Any, timeout_s: float) 
 
 
 async def _request_location_with_retry(
-    daemon: Any, entry: Any, op: str, **fields: Any
+    daemon: MobileDaemon, entry: SessionEntry, op: str, **fields: Any
 ) -> dict[str, Any]:
-    """Relay a courier location op with ONE bounded redial self-heal retry.
-
-    Covers daemon RAM loss/restart (key missing) without ever looping: first
-    ``_LocationCourierUnavailable`` forces one reconnect, waits up to ~3 s for
-    key + nonce from the fresh welcome/attach, and retries ONCE. Every other
-    error (``TimeoutError``, ``CourierRemoteError``, ``KeyError``) propagates to
-    the HTTP layer's truthful non-200 mapping.
-    """
+    """Relay a courier location op with ONE single-flight self-heal retry."""
+    # Non-location ops never come through here. ``_LocationCourierUnavailable``
+    # is raised BEFORE any byte is written when key/nonce/writer binding is
+    # absent; policy refusals (``CourierRemoteError``), ``TimeoutError`` and
+    # other errors propagate untouched to truthful HTTP mapping.
     pid = int(entry.record.pid)
+    failed_writer = entry.writer
     try:
         return await daemon.request(pid, op, **fields)
     except _LocationCourierUnavailable:
         pass
-    await _redial_for_courier(daemon, entry)
+    except KeyError:
+        # ``daemon.request`` raises ``KeyError`` before proof attach when
+        # ``entry.writer`` is momentarily None (socket dropped or another
+        # caller's redial detached it). Join the single-flight heal for this
+        # known live entry rather than failing with a spurious 404; preserve
+        # ``KeyError`` if the entry is no longer registered or a writer exists.
+        if daemon.table.entries.get(pid) is not entry or entry.writer is not None:
+            raise
+    await _redial_for_courier(daemon, entry, failed_writer=failed_writer)
     got = await _wait_for_courier_material(daemon, entry, timeout_s=3.0)
     if not got:
         raise _LocationCourierUnavailable("location_courier_unavailable")
@@ -9299,13 +9237,12 @@ async def _forward_location_command(
     body: dict[str, Any],
     headers: Any,
 ) -> Response:
-    """Forward a verified phone ``location_provide``/``location_cancel`` to its runtime.
-
-    Uses the same custody verification, body validation, courier retry and
-    response mappers as ``api_location_provide_http`` / ``api_location_cancel_http``
-    so ``/command`` callers get identical truthful statuses and NEVER a fake
-    ``200 cancelled`` on refusal or transport failure. Never raises ``NameError``.
-    """
+    """Forward a verified phone ``location_provide``/``location_cancel`` to its runtime."""
+    # Forward a verified phone ``location_provide``/``location_cancel`` to its runtime.
+    # Uses the same custody verification, body validation, courier retry and
+    # response mappers as ``api_location_provide_http`` / ``api_location_cancel_http``
+    # so ``/command`` callers get identical truthful statuses and NEVER a fake
+    # ``200 cancelled`` on refusal or transport failure. Never raises ``NameError``.
     from local_operator.places.http_api import (
         app_caps_from_headers,
         fix_result_response,
@@ -10067,58 +10004,53 @@ def build_app(daemon: MobileDaemon):
     async def _list_frame(
         include_peers: bool = False, include_temporary: bool = False
     ) -> dict[str, Any]:
-        """The session-list payload, in ONE place because it goes out two ways.
-
-        ``/api/sessions`` and the ``sessions`` event frame are the same answer
-        on two transports, and the phone's home screen reads the SECOND — so a
-        marker added to only one of them would be a marker the screen never
-        sees. The name is the thing a client keys on, so it is spelled once,
-        and ``include_peers`` is a parameter of THIS function rather than a
-        branch in the route for the same reason: both transports take the flag,
-        or a phone that asked for the mesh watches its remote rows vanish on
-        the next repaint.
-
-        ``include_peers`` appends the sessions OTHER devices hold — the
-        federated listing (``mobile.mesh.remote_session_rows``) after the local
-        rows, the desktop listing's own "page first, then the extras" order.
-        FALSE by default, and the default is the contract: a client that did
-        not ask sees the byte-identical answer it always did, and on a machine
-        in no network the read opens no socket (``session.peer_rows``' own
-        zero-relay short circuit, inherited here). The read is a loopback
-        fan-out behind a TTL cache, so it runs on a worker thread; the rows
-        carry the peer's ``created_at`` claim, whose non-number shape the
-        projection has ALREADY read as the no-claim zero — an old-build peer
-        falls through the ordinary bins, never a crash and never special-cased
-        here.
-
-        ``degraded`` is present on every frame, empty when the durable half was
-        read: the same additive shape the desktop listing uses, so a client can
-        tell "nothing to report" from "this server is too old to know" (see
-        ``DEGRADED_DURABLE_LISTING``).
-
-        ``capabilities`` rides HERE for the same single-source reason: the phone
-        shows the voice mic iff ``stt.available`` is true, so both transports
-        must carry the same answer. ``features`` is the lifted feature-flag dict
-        (:func:`_feature_flags` — lazy; its static half memoised, its live half
-        resolved per negotiation; empty when the server module is
-        absent; a missing key means "this build does not have it", never an
-        error). ``stt`` is ``mobile.stt.stt_availability()``, TTL-cached inside
-        that module so this payload's repaint cadence never becomes a
-        credential-store read cadence. An OLD daemon omits the key entirely, and
-        the web's rule for absence is the same as for ``available: false``:
-        hide the mic. ``session_tags`` is the same shape for the tag routes:
-        ``{"available": true}`` because they exist in this build, absent on an
-        older relay, and never a substitute for ``features.session_tags``.
-
-        ``unread`` rides beside ``degraded`` for the same single-source reason
-        (push/ack-sync S1 [ADR 0006 §1.1 @22e2cce2]): it is the SAME aggregate
-        ``GET /api/attention/unread`` serves, so the badge number and the rows
-        the app paints cannot disagree. It is a SIBLING of ``degraded`` -- not
-        inside ``capabilities``, whose rule is that a missing key means "this
-        build does not have it": a badge read from there would be
-        absent-by-construction on every older relay, where absence must mean
-        "unknown, do not touch the badge".
-        """
+        """The session-list payload, in ONE place because it goes out two ways."""
+        # The session-list payload, in ONE place because it goes out two ways.
+        # ``/api/sessions`` and the ``sessions`` event frame are the same answer
+        # on two transports, and the phone's home screen reads the SECOND — so a
+        # marker added to only one of them would be a marker the screen never
+        # sees. The name is the thing a client keys on, so it is spelled once,
+        # and ``include_peers`` is a parameter of THIS function rather than a
+        # branch in the route for the same reason: both transports take the flag,
+        # or a phone that asked for the mesh watches its remote rows vanish on
+        # the next repaint.
+        # ``include_peers`` appends the sessions OTHER devices hold — the
+        # federated listing (``mobile.mesh.remote_session_rows``) after the local
+        # rows, the desktop listing's own "page first, then the extras" order.
+        # FALSE by default, and the default is the contract: a client that did
+        # not ask sees the byte-identical answer it always did, and on a machine
+        # in no network the read opens no socket (``session.peer_rows``' own
+        # zero-relay short circuit, inherited here). The read is a loopback
+        # fan-out behind a TTL cache, so it runs on a worker thread; the rows
+        # carry the peer's ``created_at`` claim, whose non-number shape the
+        # projection has ALREADY read as the no-claim zero — an old-build peer
+        # falls through the ordinary bins, never a crash and never special-cased
+        # here.
+        # ``degraded`` is present on every frame, empty when the durable half was
+        # read: the same additive shape the desktop listing uses, so a client can
+        # tell "nothing to report" from "this server is too old to know" (see
+        # ``DEGRADED_DURABLE_LISTING``).
+        # ``capabilities`` rides HERE for the same single-source reason: the phone
+        # shows the voice mic iff ``stt.available`` is true, so both transports
+        # must carry the same answer. ``features`` is the lifted feature-flag dict
+        # (:func:`_feature_flags` — lazy; its static half memoised, its live half
+        # resolved per negotiation; empty when the server module is
+        # absent; a missing key means "this build does not have it", never an
+        # error). ``stt`` is ``mobile.stt.stt_availability()``, TTL-cached inside
+        # that module so this payload's repaint cadence never becomes a
+        # credential-store read cadence. An OLD daemon omits the key entirely, and
+        # the web's rule for absence is the same as for ``available: false``:
+        # hide the mic. ``session_tags`` is the same shape for the tag routes:
+        # ``{"available": true}`` because they exist in this build, absent on an
+        # older relay, and never a substitute for ``features.session_tags``.
+        # ``unread`` rides beside ``degraded`` for the same single-source reason
+        # (push/ack-sync S1 [ADR 0006 §1.1 @22e2cce2]): it is the SAME aggregate
+        # ``GET /api/attention/unread`` serves, so the badge number and the rows
+        # the app paints cannot disagree. It is a SIBLING of ``degraded`` -- not
+        # inside ``capabilities``, whose rule is that a missing key means "this
+        # build does not have it": a badge read from there would be
+        # absent-by-construction on every older relay, where absence must mean
+        # "unknown, do not touch the badge".
         from local_operator.mobile.stt import stt_availability
         from local_operator.paths import config_dir
 
@@ -11383,21 +11315,19 @@ def build_app(daemon: MobileDaemon):
     async def _shared_list_event(
         include_peers: bool, needed: int | None, include_temporary: bool = False
     ) -> _ListEvent:
-        """One serialized ``sessions`` event that reflects ring ``needed``.
-
-        A cached build is reusable iff its build began at or after that ring
-        (``list_revision`` is read before the await, so a ring landing mid-build
-        makes the cached copy too old for its own subscriber, never too new).
-        Serializing once per ring rather than once per subscriber is what
-        keeps a second open phone, or a phone holding both screens, from
-        doubling the daemon's list work.
-
-        ``needed=None`` always builds: a NEW connection's first frame is the
-        phone's authoritative resync, and the durable half of a listing can
-        change without a ring (a terminal session's files written elsewhere,
-        aged out of the summaries TTL), so a reopened stream must not be seeded
-        from a build made before it existed.
-        """
+        """One serialized ``sessions`` event that reflects ring ``needed``."""
+        # One serialized ``sessions`` event that reflects ring ``needed``.
+        # A cached build is reusable iff its build began at or after that ring
+        # (``list_revision`` is read before the await, so a ring landing mid-build
+        # makes the cached copy too old for its own subscriber, never too new).
+        # Serializing once per ring rather than once per subscriber is what
+        # keeps a second open phone, or a phone holding both screens, from
+        # doubling the daemon's list work.
+        # ``needed=None`` always builds: a NEW connection's first frame is the
+        # phone's authoritative resync, and the durable half of a listing can
+        # change without a ring (a terminal session's files written elsewhere,
+        # aged out of the summaries TTL), so a reopened stream must not be seeded
+        # from a build made before it existed.
         flags = (include_peers, include_temporary)
         async with list_event_locks[flags]:
             cached = list_events.get(flags)
@@ -12581,15 +12511,14 @@ def build_app(daemon: MobileDaemon):
     def _ranged_media_response(
         request: Request, data: bytes, media_type: str, headers: dict[str, str]
     ) -> Response:
-        """One media body, honouring a single byte Range.
-
-        THE ONE RANGE SPELLING for every sound/attachment byte route. Phone Safari
-        will not play audio or video that arrives as a full-body 200, and a media
-        element asking for a byte window is its normal case. A range set the
-        server does not honour (malformed, multi, inverted) is IGNORED into a
-        full 200 — the spec's remedy — while a start at or past EOF is a genuine
-        416 so the client learns its request was refused.
-        """
+        """One media body, honouring a single byte Range."""
+        # One media body, honouring a single byte Range.
+        # THE ONE RANGE SPELLING for every sound/attachment byte route. Phone Safari
+        # will not play audio or video that arrives as a full-body 200, and a media
+        # element asking for a byte window is its normal case. A range set the
+        # server does not honour (malformed, multi, inverted) is IGNORED into a
+        # full 200 — the spec's remedy — while a start at or past EOF is a genuine
+        # 416 so the client learns its request was refused.
         window = _range_window(request.headers.get("range", ""), len(data))
         if isinstance(window, str):
             # "unsatisfiable": the spec's own answer for a range set nothing
@@ -13060,13 +12989,12 @@ def build_app(daemon: MobileDaemon):
     # below, so they live beside them rather than inside each handler.
 
     def _supplement_response(response: Response) -> Response:
-        """Stamp the family policy (``_SUPPLEMENT_POLICY``) on ``response``.
-
-        EVERY return of the two routes below goes through this, errors included
-        (#2134 R4: a policy attached only to the success path is silently absent
-        where it matters). Plain assignment, not ``setdefault``: the 200s set the
-        same pair, and one spelling keeps the family uniform.
-        """
+        """Stamp the family policy (``_SUPPLEMENT_POLICY``) on ``response``."""
+        # Stamp the family policy (``_SUPPLEMENT_POLICY``) on ``response``.
+        # EVERY return of the two routes below goes through this, errors included
+        # (#2134 R4: a policy attached only to the success path is silently absent
+        # where it matters). Plain assignment, not ``setdefault``: the 200s set the
+        # same pair, and one spelling keeps the family uniform.
         for name, value in _SUPPLEMENT_POLICY.items():
             response.headers[name] = value
         return response
@@ -13082,14 +13010,13 @@ def build_app(daemon: MobileDaemon):
     )
 
     def _sound_response(response: Response) -> Response:
-        """Stamp the sound family's policy on EVERY answer, refusals included.
-
-        ``nosniff`` and ``same-origin`` are not only success-path facts: an error
-        body must not become a sniffing surface either, and a policy attached only
-        to the 200 is silently absent exactly where a caller is probing. One
-        spelling, the supplement family's own ``_supplement_response`` pattern
-        (qa round 1, Q1).
-        """
+        """Stamp the sound family's policy on EVERY answer, refusals included."""
+        # Stamp the sound family's policy on EVERY answer, refusals included.
+        # ``nosniff`` and ``same-origin`` are not only success-path facts: an error
+        # body must not become a sniffing surface either, and a policy attached only
+        # to the 200 is silently absent exactly where a caller is probing. One
+        # spelling, the supplement family's own ``_supplement_response`` pattern
+        # (qa round 1, Q1).
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
         return response
@@ -13846,17 +13773,15 @@ def build_app(daemon: MobileDaemon):
         return JSONResponse(answer)
 
     async def _wake_to_sign(session_id: str, ask_id: str) -> Response | None:
-        """Wake a stopped LOCAL conversation for one answerable ask; ``None`` once up.
-
-        EVERY CHECK COMES BEFORE THE WAKE, because a boot is the cost being guarded:
-        an observer daemon, another device's conversation, one with no transcript, and
-        an ask that would not take an answer all refuse without starting anything.
-        ``approve`` and ``loosen`` never come here; what they act on is a live card or
-        a live gate, which a stopped conversation does not have.
-
-        A failed wake costs only the signature. The phone sends the answer unsigned,
-        and the cold arm of the command route delivers it exactly as before.
-        """
+        """Wake a stopped LOCAL conversation for one answerable ask; ``None`` once up."""
+        # Wake a stopped LOCAL conversation for one answerable ask; ``None`` once up.
+        # EVERY CHECK COMES BEFORE THE WAKE, because a boot is the cost being guarded:
+        # an observer daemon, another device's conversation, one with no transcript, and
+        # an ask that would not take an answer all refuse without starting anything.
+        # ``approve`` and ``loosen`` never come here; what they act on is a live card or
+        # a live gate, which a stopped conversation does not have.
+        # A failed wake costs only the signature. The phone sends the answer unsigned,
+        # and the cold arm of the command route delivers it exactly as before.
         # A conversation with a local transcript is this device's (``remote_row``'s rule).
         local = await asyncio.to_thread(_durable_user_session_dir, session_id)
         if not daemon.dial_registrants or local is None:
@@ -14686,18 +14611,17 @@ def build_app(daemon: MobileDaemon):
         return _etag_json_response(request, {"skills": rows})
 
     async def _mark_started_temporary(session_id: str) -> Response | None:
-        """Mark a session temporary BEFORE its runtime spawns; a refusal, or ``None``.
-
-        BEFORE, for two reasons (review R1-m4). The chat is never listed as an
-        ordinary one while its runtime comes up -- the desktop create's own
-        order (mark, then marker, then runtime). And the mark belongs to the
-        FRESH start only: a keyed start's replay never reaches the spawn, so a
-        replay that arrives after the user kept the chat elsewhere cannot turn
-        it temporary again. The directory is created here (the child adopts
-        it, as it adopts the desktop's pre-made one). A mark that does not read
-        back refuses the start with 500 ``temporary_mark_failed``: the phone
-        must not believe a chat is temporary when it is not.
-        """
+        """Mark a session temporary BEFORE its runtime spawns; a refusal, or ``None``."""
+        # Mark a session temporary BEFORE its runtime spawns; a refusal, or ``None``.
+        # BEFORE, for two reasons (review R1-m4). The chat is never listed as an
+        # ordinary one while its runtime comes up -- the desktop create's own
+        # order (mark, then marker, then runtime). And the mark belongs to the
+        # FRESH start only: a keyed start's replay never reaches the spawn, so a
+        # replay that arrives after the user kept the chat elsewhere cannot turn
+        # it temporary again. The directory is created here (the child adopts
+        # it, as it adopts the desktop's pre-made one). A mark that does not read
+        # back refuses the start with 500 ``temporary_mark_failed``: the phone
+        # must not believe a chat is temporary when it is not.
         from local_operator.paths import config_dir
         from local_operator.session.temporary import write_mark
 
@@ -15319,23 +15243,21 @@ def build_app(daemon: MobileDaemon):
     async def _answer_phone_refresh(
         want_force: bool, *, after_spend: bool = False
     ) -> dict[str, Any] | None:
-        """Run (or JOIN) ONE bounded phone refresh; ``None`` = no cache either.
-
-        Returns the usage envelope with its ``refresh`` status block. ``None``
-        means the refresh failed AND the cached projection could not be read
-        as a fallback: the refresh route refuses with 503, while the reset
-        route answers the reset alone (the spend is the fact it must report;
-        the numbers are the part it could not re-read).
-
-        ``after_spend`` is the reset route's own call. A spend drops the shared
-        cache row, so this answer must describe the account AFTER it: an
-        in-flight refresh that started before the spend read the vendor before
-        it and would write those pre-spend numbers back after the row was
-        dropped (R3/Q4). Such a task is awaited and then replaced by a forced
-        fetch of our own, which the spend itself justifies -- the 15 s floor
-        exists to stop taps from skipping the cache, not to keep a stale row
-        beside a spent credit (Q6).
-        """
+        """Run (or JOIN) ONE bounded phone refresh; ``None`` = no cache either."""
+        # Run (or JOIN) ONE bounded phone refresh; ``None`` = no cache either.
+        # Returns the usage envelope with its ``refresh`` status block. ``None``
+        # means the refresh failed AND the cached projection could not be read
+        # as a fallback: the refresh route refuses with 503, while the reset
+        # route answers the reset alone (the spend is the fact it must report;
+        # the numbers are the part it could not re-read).
+        # ``after_spend`` is the reset route's own call. A spend drops the shared
+        # cache row, so this answer must describe the account AFTER it: an
+        # in-flight refresh that started before the spend read the vendor before
+        # it and would write those pre-spend numbers back after the row was
+        # dropped (R3/Q4). Such a task is awaited and then replaced by a forced
+        # fetch of our own, which the spend itself justifies -- the 15 s floor
+        # exists to stop taps from skipping the cache, not to keep a stale row
+        # beside a spent credit (Q6).
         from local_operator.server.routes.desktop_quota import REFRESH_FLOOR_MS
 
         now_ms = int(time.time() * 1000)
@@ -16821,19 +16743,17 @@ def build_app(daemon: MobileDaemon):
     # -- push device registry (push/ack-sync S4, ADR 0006 §3.1) -----------------
 
     async def _push_call(fn: Callable[..., dict[str, Any]], *args: Any, **kwargs: Any) -> Response:
-        """Run one registry call off-loop; a refusal answers its JSON body.
-
-        ``mobile_push_devices``' refusals are typed, and the ORDER below is the
-        contract: a state refusal (revoked/unpaired/absent) carries its own
-        status and a machine-readable ``code``, the plain payload refusal is the
-        422 the sibling routes answer, and a store that cannot be read or written
-        is an internal fault (500) whose sentence names it — never a silent empty
-        registry.
-
-        ``**kwargs`` exists for the credential facts a route reads off the request
-        rather than out of the body (``register``'s ``credential_expires_at``):
-        they are per-call evidence, so they cannot live in the stored body shape.
-        """
+        """Run one registry call off-loop; a refusal answers its JSON body."""
+        # Run one registry call off-loop; a refusal answers its JSON body.
+        # ``mobile_push_devices``' refusals are typed, and the ORDER below is the
+        # contract: a state refusal (revoked/unpaired/absent) carries its own
+        # status and a machine-readable ``code``, the plain payload refusal is the
+        # 422 the sibling routes answer, and a store that cannot be read or written
+        # is an internal fault (500) whose sentence names it — never a silent empty
+        # registry.
+        # ``**kwargs`` exists for the credential facts a route reads off the request
+        # rather than out of the body (``register``'s ``credential_expires_at``):
+        # they are per-call evidence, so they cannot live in the stored body shape.
         try:
             payload = await asyncio.to_thread(fn, *args, **kwargs)
         except mobile_push_devices.PushDeviceStateRefusal as exc:
@@ -16864,26 +16784,24 @@ def build_app(daemon: MobileDaemon):
         return JSONResponse({"error": str(exc)[:300]}, status_code=500)
 
     async def _push_operator_gate(request: Request, config_dir: Path) -> Response | None:
-        """None = this caller is the machine's own operator surface.
-
-        THE ONLY PLACE THE OPERATOR DISTINCTION IS MADE, and the reason is the
-        way a phone's request can reach this daemon at all (ADR 0006 §4 round 4
-        B1). The daemon is loopback-only, so a device cannot address it directly:
-        every device request arrives through the tunnel gateway, which REBUILDS
-        the request headers from a fixed allowlist of presentation headers
-        (``local_operator/tunnels/gateway.py``), so a header of our choosing
-        cannot survive that hop — and a device that somehow managed to send one
-        still would not have the value, because the key is minted on this machine
-        and is never given to a device.
-
-        Neither half is trusted alone: the transport property is what makes the
-        header unforgeable from outside, and the key is what keeps the route
-        honest if a future gateway ever forwards more than it does today. The
-        limit this does NOT close is stated in ``push_devices``' module docstring:
-        another process on THIS machine can read the key. It could also rewrite
-        the store file, so the key is not a boundary against it, and the direction
-        that matters — a device restoring its own revoked state — is closed.
-        """
+        """None = this caller is the machine's own operator surface."""
+        # None = this caller is the machine's own operator surface.
+        # THE ONLY PLACE THE OPERATOR DISTINCTION IS MADE, and the reason is the
+        # way a phone's request can reach this daemon at all (ADR 0006 §4 round 4
+        # B1). The daemon is loopback-only, so a device cannot address it directly:
+        # every device request arrives through the tunnel gateway, which REBUILDS
+        # the request headers from a fixed allowlist of presentation headers
+        # (``local_operator/tunnels/gateway.py``), so a header of our choosing
+        # cannot survive that hop — and a device that somehow managed to send one
+        # still would not have the value, because the key is minted on this machine
+        # and is never given to a device.
+        # Neither half is trusted alone: the transport property is what makes the
+        # header unforgeable from outside, and the key is what keeps the route
+        # honest if a future gateway ever forwards more than it does today. The
+        # limit this does NOT close is stated in ``push_devices``' module docstring:
+        # another process on THIS machine can read the key. It could also rewrite
+        # the store file, so the key is not a boundary against it, and the direction
+        # that matters — a device restoring its own revoked state — is closed.
         try:
             allowed = await asyncio.to_thread(
                 mobile_push_devices.verify_operator_key,
@@ -16918,32 +16836,28 @@ def build_app(daemon: MobileDaemon):
         return cookie_expiry(request.cookies.get(COOKIE_NAME), daemon.password)
 
     async def _note_device_credential(request: Request, config: Path) -> dict[str, Any] | None:
-        """Apply ONE authenticated request's credential evidence to ITS device.
-
-        ADR §4 rule 2's evaluation, and the relay is where it lives because the
-        relay is the only component that sees the ``lop_mobile`` cookie. The two
-        headers are the proof and the claim (``X-Lop-Device`` names the
-        ``install_id``; ``X-Lop-Device-Key`` carries the key minted for that device
-        at registration), and ``push_devices.note_credential`` is the rule.
-
-        WHY THE EARLY RETURN IS LOAD-BEARING, and the reason this is not simply a
-        call: a request WITHOUT the key moves no device's state, so this returns
-        before reading the cookie or the store at all. The registry is a file on
-        the request path of the three push routes, and a key-less caller (the desktop
-        app, the CLI, a paired harness — all of which hold the computer's cookie
-        and none of which is a device) must not pay a disk read for evidence it
-        cannot supply. It is also what makes the discrimination testable at all:
-        the key-less branch has no write to reach.
-
-        Blocking file IO goes through ``asyncio.to_thread`` for the same reason
-        ``_push_call`` does: this daemon serves a 2 s SSE repaint loop, and a
-        registry write on the event loop is a stall every streamed session feels.
-
-        Returns what moved, or ``None`` — the return is not used by the routes
-        (a credential evaluation never fails a request: a device whose report
-        cannot be recorded still gets its sessions), it exists so the caller and
-        the loopback drive can tell an evaluation apart from a no-op.
-        """
+        """Apply ONE authenticated request's credential evidence to ITS device."""
+        # Apply ONE authenticated request's credential evidence to ITS device.
+        # ADR §4 rule 2's evaluation, and the relay is where it lives because the
+        # relay is the only component that sees the ``lop_mobile`` cookie. The two
+        # headers are the proof and the claim (``X-Lop-Device`` names the
+        # ``install_id``; ``X-Lop-Device-Key`` carries the key minted for that device
+        # at registration), and ``push_devices.note_credential`` is the rule.
+        # WHY THE EARLY RETURN IS LOAD-BEARING, and the reason this is not simply a
+        # call: a request WITHOUT the key moves no device's state, so this returns
+        # before reading the cookie or the store at all. The registry is a file on
+        # the request path of the three push routes, and a key-less caller (the desktop
+        # app, the CLI, a paired harness — all of which hold the computer's cookie
+        # and none of which is a device) must not pay a disk read for evidence it
+        # cannot supply. It is also what makes the discrimination testable at all:
+        # the key-less branch has no write to reach.
+        # Blocking file IO goes through ``asyncio.to_thread`` for the same reason
+        # ``_push_call`` does: this daemon serves a 2 s SSE repaint loop, and a
+        # registry write on the event loop is a stall every streamed session feels.
+        # Returns what moved, or ``None`` — the return is not used by the routes
+        # (a credential evaluation never fails a request: a device whose report
+        # cannot be recorded still gets its sessions), it exists so the caller and
+        # the loopback drive can tell an evaluation apart from a no-op.
         install_id = request.headers.get(mobile_push_devices.DEVICE_HEADER)
         device_key = request.headers.get(mobile_push_devices.DEVICE_KEY_HEADER)
         if not install_id or not device_key:
@@ -17038,14 +16952,13 @@ def build_app(daemon: MobileDaemon):
         return response
 
     async def _forward_registration(body: object, response: Response) -> None:
-        """S7's register forward (ADR §3.2 literal 1), scheduled, never awaited.
-
-        Only after the LOCAL register succeeded — a refused or malformed body
-        was already answered and must not reach the cloud — and only on an
-        armed lane. The token is read from the validated request body and handed
-        to the forward task; it is still never written on this machine (ADR §4).
-        The app's response does not wait on the cloud (SESSION-PUSH §4.5).
-        """
+        """S7's register forward (ADR §3.2 literal 1), scheduled, never awaited."""
+        # S7's register forward (ADR §3.2 literal 1), scheduled, never awaited.
+        # Only after the LOCAL register succeeded — a refused or malformed body
+        # was already answered and must not reach the cloud — and only on an
+        # armed lane. The token is read from the validated request body and handed
+        # to the forward task; it is still never written on this machine (ADR §4).
+        # The app's response does not wait on the cloud (SESSION-PUSH §4.5).
         lane = daemon.push_lane
         if lane is None or response.status_code != 200 or not isinstance(body, dict):
             return
@@ -17435,16 +17348,15 @@ def build_app(daemon: MobileDaemon):
         )
 
     def _library_response_headers(ref: Any, *, download: bool) -> dict[str, str]:
-        """Policy for one content response, applied to errors by omission.
-
-        ``nosniff`` is non-negotiable: the service's ``content_type`` comes from
-        the classifier, never from the bytes, so a ``.txt`` holding HTML must
-        render as text. ``inline`` (the default) is what makes a tap open the
-        file in the phone's viewer; ``?download=1`` asks the browser to save it.
-        HTML is additionally sandboxed by a response CSP: inline HTML from this
-        same origin would otherwise run script with the relay's cookies, which
-        is the one class of asset this route must not turn into a page.
-        """
+        """Policy for one content response, applied to errors by omission."""
+        # Policy for one content response, applied to errors by omission.
+        # ``nosniff`` is non-negotiable: the service's ``content_type`` comes from
+        # the classifier, never from the bytes, so a ``.txt`` holding HTML must
+        # render as text. ``inline`` (the default) is what makes a tap open the
+        # file in the phone's viewer; ``?download=1`` asks the browser to save it.
+        # HTML is additionally sandboxed by a response CSP: inline HTML from this
+        # same origin would otherwise run script with the relay's cookies, which
+        # is the one class of asset this route must not turn into a page.
         from urllib.parse import quote
 
         name = (ref.name or "asset").replace("\r", "").replace("\n", "")
@@ -17884,27 +17796,25 @@ def build_app(daemon: MobileDaemon):
     ]
 
     def _tombstone_first(endpoint: Callable[[Request], Awaitable[Response]]):
-        """Answer a reaped temporary chat's 404 before the route uses ANY state.
-
-        Each session route used to consult the tombstone only when it found no
-        live entry and no durable directory, so the daemon that HOSTED a chat
-        (whose table still held it) kept serving it after the temporary pass
-        removed it, and a route that spawns could recreate ``sessions/<id>/``,
-        after which the tombstone is never read again (``deleted_at`` answers
-        only while the directory is absent). One wrapper on every
-        ``/api/sessions/{session_id}`` route makes the order structural, the
-        desktop pool's door twin. The gate runs first so an unauthenticated
-        caller learns nothing about which ids were deleted.
-
-        AN UNAUTHENTICATED CALLER GETS THE ROUTE'S OWN REFUSAL. Each route
-        family dresses its 401 in its response policy (sound: nosniff +
-        same-origin CORP; supplements: nosniff + no-store), so answering with
-        the bare ``gate`` refusal here stripped those headers from every
-        wrapped route. Every wrapped endpoint gates before touching state, so
-        the endpoint is handed the refused request to answer and the tombstone
-        is never read for it. Fail closed: anything but the gate's status from
-        that call is discarded for the bare refusal.
-        """
+        """Answer a reaped temporary chat's 404 before the route uses ANY state."""
+        # Answer a reaped temporary chat's 404 before the route uses ANY state.
+        # Each session route used to consult the tombstone only when it found no
+        # live entry and no durable directory, so the daemon that HOSTED a chat
+        # (whose table still held it) kept serving it after the temporary pass
+        # removed it, and a route that spawns could recreate ``sessions/<id>/``,
+        # after which the tombstone is never read again (``deleted_at`` answers
+        # only while the directory is absent). One wrapper on every
+        # ``/api/sessions/{session_id}`` route makes the order structural, the
+        # desktop pool's door twin. The gate runs first so an unauthenticated
+        # caller learns nothing about which ids were deleted.
+        # AN UNAUTHENTICATED CALLER GETS THE ROUTE'S OWN REFUSAL. Each route
+        # family dresses its 401 in its response policy (sound: nosniff +
+        # same-origin CORP; supplements: nosniff + no-store), so answering with
+        # the bare ``gate`` refusal here stripped those headers from every
+        # wrapped route. Every wrapped endpoint gates before touching state, so
+        # the endpoint is handed the refused request to answer and the tombstone
+        # is never read for it. Fail closed: anything but the gate's status from
+        # that call is discarded for the bare refusal.
 
         @functools.wraps(endpoint)
         async def wrapped(request: Request) -> Response:
@@ -17999,28 +17909,25 @@ def _sse(event: str, data: dict[str, Any]) -> str:
 def _past_sessions(
     limit: int = 20, tags: dict[str, dict[str, Any]] | None = None
 ) -> tuple[list[dict[str, Any]], list[str]]:
-    """Resumable past sessions for the phone's history list.
-
-    ``forked`` rides along for the same reason the TUI picker draws it: a fork
-    that has not named itself yet displays the title it inherited, so it and its
-    parent are byte-identical rows — same name, same age — separable only by a
-    12-hex id. The row builder already knows the fact (it is derived from the
-    ``origin.json`` the scan parsed), and dropping it here is what would make
-    the phone the one surface still showing the twin rows.
-
-    STRICT, and the marker comes back with the rows for the reason the home
-    listing is strict: this is a list of the operator's conversations, so a
-    store that cannot be walked may not be answered as "there are none" — and
-    the caller has to be able to tell the two apart, which is what the returned
-    marker is for.
-
-    The broad ``except Exception: return []`` this replaces is gone rather than
-    narrowed. Swallowing everything made every failure look like an empty
-    history, including the ones that are bugs — the same laundering the search
-    path next door refuses in its own docstring. The one failure this function
-    can actually answer for is the store read, and that is the one it catches;
-    anything else is a defect and must reach the log as one.
-    """
+    """Resumable past sessions for the phone's history list."""
+    # Resumable past sessions for the phone's history list.
+    # ``forked`` rides along for the same reason the TUI picker draws it: a fork
+    # that has not named itself yet displays the title it inherited, so it and its
+    # parent are byte-identical rows — same name, same age — separable only by a
+    # 12-hex id. The row builder already knows the fact (it is derived from the
+    # ``origin.json`` the scan parsed), and dropping it here is what would make
+    # the phone the one surface still showing the twin rows.
+    # STRICT, and the marker comes back with the rows for the reason the home
+    # listing is strict: this is a list of the operator's conversations, so a
+    # store that cannot be walked may not be answered as "there are none" — and
+    # the caller has to be able to tell the two apart, which is what the returned
+    # marker is for.
+    # The broad ``except Exception: return []`` this replaces is gone rather than
+    # narrowed. Swallowing everything made every failure look like an empty
+    # history, including the ones that are bugs — the same laundering the search
+    # path next door refuses in its own docstring. The one failure this function
+    # can actually answer for is the store read, and that is the one it catches;
+    # anything else is a defect and must reach the log as one.
     from local_operator.paths import config_dir
     from local_operator.resume import recent_session_rows
     from local_operator.session.errors import SessionStoreUnavailable
@@ -18049,33 +17956,29 @@ def _past_sessions(
 def _search_sessions(
     query: str, limit: int = 40, tags: dict[str, dict[str, Any]] | None = None
 ) -> tuple[list[dict[str, Any]], list[str]]:
-    """Past sessions matching ``query`` by name, id, or conversation body.
-
-    One call into ``session_search.search_store``, which is the SAME admission,
-    soft-matching and ranking the TUI's ``/resume`` picker and the desktop chat
-    search use. Before this it was a private second implementation: name/id and
-    an EXACT body substring only, no typo/prefix tier and no ranking, so a query
-    the picker resolved confidently found nothing on the phone. The phone's own
-    composition is only what it RENDERS from the answer — the dict shape below
-    is the wire format, not a second filter.
-
-    ``body_match`` marks a row the conversation surfaced (exact body, a past
-    name, or a soft match) rather than its visible name, so the phone can say
-    why it is on screen instead of showing a row with no visible reason.
-
-    STRICT, and the marker comes back with the rows for the same reason the
-    history route's does: this is the query the shipped ``#/past`` screen runs
-    on mount (``mobile/web/src/screens/past-sessions.tsx``, with an empty
-    ``q``), and it renders the answer as the WHOLE list. An unreadable store
-    delivered here as zero matches is the membership lie this change exists to
-    stop — "no past sessions yet" about a history that was never read.
-    ``search_store`` tolerates that ``OSError`` by design for the display-only
-    callers; the phone's history screen is not one of them any more, so it asks
-    for ``strict=True`` and answers with the marker instead.
-
-    What is NOT caught here is anything else — a bug in the search must not be
-    laundered into a confident "nothing matched".
-    """
+    """Past sessions matching ``query`` by name, id, or conversation body."""
+    # Past sessions matching ``query`` by name, id, or conversation body.
+    # One call into ``session_search.search_store``, which is the SAME admission,
+    # soft-matching and ranking the TUI's ``/resume`` picker and the desktop chat
+    # search use. Before this it was a private second implementation: name/id and
+    # an EXACT body substring only, no typo/prefix tier and no ranking, so a query
+    # the picker resolved confidently found nothing on the phone. The phone's own
+    # composition is only what it RENDERS from the answer — the dict shape below
+    # is the wire format, not a second filter.
+    # ``body_match`` marks a row the conversation surfaced (exact body, a past
+    # name, or a soft match) rather than its visible name, so the phone can say
+    # why it is on screen instead of showing a row with no visible reason.
+    # STRICT, and the marker comes back with the rows for the same reason the
+    # history route's does: this is the query the shipped ``#/past`` screen runs
+    # on mount (``mobile/web/src/screens/past-sessions.tsx``, with an empty
+    # ``q``), and it renders the answer as the WHOLE list. An unreadable store
+    # delivered here as zero matches is the membership lie this change exists to
+    # stop — "no past sessions yet" about a history that was never read.
+    # ``search_store`` tolerates that ``OSError`` by design for the display-only
+    # callers; the phone's history screen is not one of them any more, so it asks
+    # for ``strict=True`` and answers with the marker instead.
+    # What is NOT caught here is anything else — a bug in the search must not be
+    # laundered into a confident "nothing matched".
     from local_operator.paths import config_dir
     from local_operator.session.errors import SessionStoreUnavailable
     from local_operator.session.session_search import search_store
@@ -18123,26 +18026,24 @@ def _spawn_dir_allowed(cwd_path: Path) -> bool:
 
 
 def _recent_directories(limit: int = 8) -> list[str]:
-    """The cwd suggestions the phone offers: the working directories of
-    recently active agents from the on-disk registry (the durable store both
-    the CLI and server write), deduped, live directories only — AND admitted by
-    the spawn gate.
-
-    THE GATE IS THE POINT (mobile new-session streamline). The picker offers
-    these as one-tap choices, so a recent directory outside the spawn gate
-    (home/tmp) would be a SUGGESTION THAT 400s at ``POST /api/sessions/start``
-    — a dead tap the user can only diagnose by reading the error. Filtering the
-    list through the SAME predicate the start route applies is what makes every
-    row a directory a session can actually start in.
-
-    THE FILTER BELONGS HERE because both readers want it: this list is served
-    as the picker's rows (``GET /api/directories``) and read by
-    ``_default_start_cwd`` for the directory a no-cwd start lands in -- and both
-    of those answers have to be spawnable, or the phone offers a default it
-    cannot honour. A future consumer that genuinely needs the unfiltered
-    ranking should filter at that consumer rather than relaxing this, because
-    the dead-tap property is a property of the SUGGESTION, not of the registry.
-    """
+    """The cwd suggestions the phone offers: the working directories of."""
+    # The cwd suggestions the phone offers: the working directories of
+    # recently active agents from the on-disk registry (the durable store both
+    # the CLI and server write), deduped, live directories only — AND admitted by
+    # the spawn gate.
+    # THE GATE IS THE POINT (mobile new-session streamline). The picker offers
+    # these as one-tap choices, so a recent directory outside the spawn gate
+    # (home/tmp) would be a SUGGESTION THAT 400s at ``POST /api/sessions/start``
+    # — a dead tap the user can only diagnose by reading the error. Filtering the
+    # list through the SAME predicate the start route applies is what makes every
+    # row a directory a session can actually start in.
+    # THE FILTER BELONGS HERE because both readers want it: this list is served
+    # as the picker's rows (``GET /api/directories``) and read by
+    # ``_default_start_cwd`` for the directory a no-cwd start lands in -- and both
+    # of those answers have to be spawnable, or the phone offers a default it
+    # cannot honour. A future consumer that genuinely needs the unfiltered
+    # ranking should filter at that consumer rather than relaxing this, because
+    # the dead-tap property is a property of the SUGGESTION, not of the registry.
     try:
         seen: list[str] = []
         # Filtered per call, never memoised: a directory deleted or moved since
@@ -18170,13 +18071,12 @@ _AGENT_CWDS_LOCK = threading.Lock()
 
 
 def _agent_definitions_fingerprint(agents_dir: Path) -> tuple[Any, ...]:
-    """Every input ``AgentRegistry._scan_agents_metadata`` reads, by ``stat``.
-
-    The scan reads exactly one file per agent directory (``agent.yml``), and an
-    agent's cwd and ``last_message_datetime`` are both written there, so the
-    directory names plus each manifest's inode/mtime/size change whenever the
-    ranking could. A few ``stat`` calls, against ~290 ms for the YAML scan.
-    """
+    """Every input ``AgentRegistry._scan_agents_metadata`` reads, by ``stat``."""
+    # Every input ``AgentRegistry._scan_agents_metadata`` reads, by ``stat``.
+    # The scan reads exactly one file per agent directory (``agent.yml``), and an
+    # agent's cwd and ``last_message_datetime`` are both written there, so the
+    # directory names plus each manifest's inode/mtime/size change whenever the
+    # ranking could. A few ``stat`` calls, against ~290 ms for the YAML scan.
     parts: list[Any] = [str(agents_dir)]
     try:
         children = sorted(os.scandir(agents_dir), key=lambda entry: entry.name)
@@ -18195,18 +18095,17 @@ def _agent_definitions_fingerprint(agents_dir: Path) -> tuple[Any, ...]:
 
 
 def _ranked_agent_cwds() -> tuple[str, ...]:
-    """Distinct agent cwds, most recently active agent first, UNFILTERED.
-
-    WHY MEMOISED: constructing ``AgentRegistry`` parses every ``agent.yml``
-    (measured ~290-430 ms for 74 agents in an isolated store), and
-    ``GET /api/directories`` paid it twice per request -- once for ``recent``
-    and again inside ``_default_start_cwd`` -- on a worker thread holding the
-    GIL against every other route of a phone's resume burst (the operator's
-    log: p50 269 ms, max 597 ms). The memo is keyed on
-    :func:`_agent_definitions_fingerprint`, so it is exact rather than
-    time-bounded: any manifest write is seen by the next call. The spawn-gate
-    and ``is_dir`` filtering stays in :func:`_recent_directories`, per call.
-    """
+    """Distinct agent cwds, most recently active agent first, UNFILTERED."""
+    # Distinct agent cwds, most recently active agent first, UNFILTERED.
+    # WHY MEMOISED: constructing ``AgentRegistry`` parses every ``agent.yml``
+    # (measured ~290-430 ms for 74 agents in an isolated store), and
+    # ``GET /api/directories`` paid it twice per request -- once for ``recent``
+    # and again inside ``_default_start_cwd`` -- on a worker thread holding the
+    # GIL against every other route of a phone's resume burst (the operator's
+    # log: p50 269 ms, max 597 ms). The memo is keyed on
+    # :func:`_agent_definitions_fingerprint`, so it is exact rather than
+    # time-bounded: any manifest write is seen by the next call. The spawn-gate
+    # and ``is_dir`` filtering stays in :func:`_recent_directories`, per call.
     global _AGENT_CWDS_MEMO
     from local_operator.agents import AgentRegistry
     from local_operator.paths import config_dir
@@ -18233,19 +18132,17 @@ def _ranked_agent_cwds() -> tuple[str, ...]:
 
 
 def _default_start_cwd() -> str:
-    """Where a phone-started session begins when the client names no directory.
-
-    The FIRST recent directory the spawn gate admits, else the owner's home.
-    Resolved SERVER-SIDE and shared: ``GET /api/directories``'s ``default``
-    field and ``POST /api/sessions/start`` both call this ONE function, so the
-    directory a one-tap start lands in is always a directory the picker also
-    offers — the two cannot drift into disagreeing about "where the user has
-    been working lately".
-
-    Home is the fallback because it is the one path the gate always admits
-    (``_spawn_dir_allowed``), so this function never returns something the
-    start route would refuse.
-    """
+    """Where a phone-started session begins when the client names no directory."""
+    # Where a phone-started session begins when the client names no directory.
+    # The FIRST recent directory the spawn gate admits, else the owner's home.
+    # Resolved SERVER-SIDE and shared: ``GET /api/directories``'s ``default``
+    # field and ``POST /api/sessions/start`` both call this ONE function, so the
+    # directory a one-tap start lands in is always a directory the picker also
+    # offers — the two cannot drift into disagreeing about "where the user has
+    # been working lately".
+    # Home is the fallback because it is the one path the gate always admits
+    # (``_spawn_dir_allowed``), so this function never returns something the
+    # start route would refuse.
     for candidate in _recent_directories():
         path = Path(candidate).expanduser().resolve()
         if path.is_dir() and _spawn_dir_allowed(path):
@@ -18254,22 +18151,20 @@ def _default_start_cwd() -> str:
 
 
 def _resolve_start_target(kind: str, name: str) -> str:
-    """The canonical name of a Start request's ``agent``/``team``, or a typed refusal.
-
-    BLOCKING (it builds both registries and walks a team's whole roster graph,
-    ~0.3 s on a populated machine), so callers run it via ``asyncio.to_thread``.
-    The SAME validator the desktop create uses (``validate_target``), against the
-    same global registries, so a target one surface accepts the other does too,
-    and validation canonicalises case (``LOPDEV`` -> ``lopdev``).
-
-    It raises :class:`StartRefusal` ITSELF rather than letting ``KeyError`` /
-    ``ValueError`` escape, and that is load-bearing on the keyed path: the
-    receipt store's ``_database`` handler turns any ``KeyError``/``ValueError``
-    raised inside ``resolve()`` into ``create_receipts_unavailable`` -- which
-    would tell the phone its store is broken when the user simply picked a
-    deleted team. ``ProfileRegistryUnavailable`` IS a ``ValueError``, so it is
-    caught first.
-    """
+    """The canonical name of a Start request's ``agent``/``team``, or a typed refusal."""
+    # The canonical name of a Start request's ``agent``/``team``, or a typed refusal.
+    # BLOCKING (it builds both registries and walks a team's whole roster graph,
+    # ~0.3 s on a populated machine), so callers run it via ``asyncio.to_thread``.
+    # The SAME validator the desktop create uses (``validate_target``), against the
+    # same global registries, so a target one surface accepts the other does too,
+    # and validation canonicalises case (``LOPDEV`` -> ``lopdev``).
+    # It raises :class:`StartRefusal` ITSELF rather than letting ``KeyError`` /
+    # ``ValueError`` escape, and that is load-bearing on the keyed path: the
+    # receipt store's ``_database`` handler turns any ``KeyError``/``ValueError``
+    # raised inside ``resolve()`` into ``create_receipts_unavailable`` -- which
+    # would tell the phone its store is broken when the user simply picked a
+    # deleted team. ``ProfileRegistryUnavailable`` IS a ``ValueError``, so it is
+    # caught first.
     from local_operator.agents import AgentRegistry
     from local_operator.paths import config_dir
     from local_operator.server.utils.desktop_profiles import (
@@ -18295,15 +18190,14 @@ def _resolve_start_target(kind: str, name: str) -> str:
 
 
 def _bind_started_session(session_id: str, kind: str, name: str) -> bool:
-    """Write and read back ``attachment.json`` for a not-yet-spawned session.
-
-    BLOCKING; run via ``asyncio.to_thread``. The sidecar must exist BEFORE the
-    child spawns: ``Session.__init__`` restores it unconditionally, so the
-    manager role, the team briefs and the roster are bound at construction and
-    the first turn already runs as the chosen identity. The child adopts this
-    directory (``resume=<sid>`` under ``config_dir()/sessions``), as it adopts
-    the temporary mark's. ``False`` means "do not spawn".
-    """
+    """Write and read back ``attachment.json`` for a not-yet-spawned session."""
+    # Write and read back ``attachment.json`` for a not-yet-spawned session.
+    # BLOCKING; run via ``asyncio.to_thread``. The sidecar must exist BEFORE the
+    # child spawns: ``Session.__init__`` restores it unconditionally, so the
+    # manager role, the team briefs and the roster are bound at construction and
+    # the first turn already runs as the chosen identity. The child adopts this
+    # directory (``resume=<sid>`` under ``config_dir()/sessions``), as it adopts
+    # the temporary mark's. ``False`` means "do not spawn".
     from local_operator.paths import config_dir
     from local_operator.resume import bind_session_attachment
 
@@ -18322,20 +18216,18 @@ def _bind_started_session(session_id: str, kind: str, name: str) -> bool:
 
 
 def _start_targets_payload() -> dict[str, Any]:
-    """The body of ``GET /api/start-targets``: what a new chat may be bound to.
-
-    BLOCKING; run via ``asyncio.to_thread``. Projected from the desktop menu's
-    OWN catalogues (``profile_catalogue`` / ``team_catalogue``), never a second
-    listing, so the phone offers exactly the names the desktop offers and the
-    start route will accept. ``label`` is pre-painted through the shared display
-    rules so the phone never reimplements them; ``avatar_sha256`` comes from the
-    same ``agent_avatar.agent_index`` session rows use, so the image is fetched
-    through the existing ``/v1/agents/{agent_id}/avatar?v=`` route.
-
-    A registry failure answers ``degraded: true`` with empty lists (the listing
-    convention), so the picker can say "couldn't load" instead of "you have no
-    agents".
-    """
+    """The body of ``GET /api/start-targets``: what a new chat may be bound to."""
+    # The body of ``GET /api/start-targets``: what a new chat may be bound to.
+    # BLOCKING; run via ``asyncio.to_thread``. Projected from the desktop menu's
+    # OWN catalogues (``profile_catalogue`` / ``team_catalogue``), never a second
+    # listing, so the phone offers exactly the names the desktop offers and the
+    # start route will accept. ``label`` is pre-painted through the shared display
+    # rules so the phone never reimplements them; ``avatar_sha256`` comes from the
+    # same ``agent_avatar.agent_index`` session rows use, so the image is fetched
+    # through the existing ``/v1/agents/{agent_id}/avatar?v=`` route.
+    # A registry failure answers ``degraded: true`` with empty lists (the listing
+    # convention), so the picker can say "couldn't load" instead of "you have no
+    # agents".
     from local_operator import display_labels
     from local_operator import teams as teams_module
     from local_operator.agent_avatar import agent_index
@@ -18429,24 +18321,22 @@ _PHONE_RESET_ALIAS_KEY: bytes | None = None
 
 
 def _phone_reset_alias_key() -> bytes:
-    """The key every published alias is HMACed with, minted once per process.
-
-    WHY AN ALIAS AT ALL. The store's raw ``credential_ref`` is ``identity_key``:
-    the vendor account id for a ChatGPT login, and -- for a legacy row with no
-    account id -- **the email** (Q7). It was published verbatim, which put an
-    address on the tunnel. An alias is a one-way HMAC of that key, so the wire
-    carries a value that names a row to THIS daemon and nothing at all to
-    anyone else: it is not reversible without a key that never leaves the
-    process, and it is not searchable against a list of emails.
-
-    WHY NOT PERSISTED. Nothing else in this daemon owns a stable install
-    secret, and the alias does not need one: the projection computes it and the
-    reset route recomputes it from the same rows, both inside one process. A
-    restart re-keys every alias, which costs exactly one refusal -- a phone
-    holding a pre-restart alias is answered ``accounts_changed`` and re-reads
-    the list, the same answer any other moved account list earns, and it never
-    spends on a stale row.
-    """
+    """The key every published alias is HMACed with, minted once per process."""
+    # The key every published alias is HMACed with, minted once per process.
+    # WHY AN ALIAS AT ALL. The store's raw ``credential_ref`` is ``identity_key``:
+    # the vendor account id for a ChatGPT login, and -- for a legacy row with no
+    # account id -- **the email** (Q7). It was published verbatim, which put an
+    # address on the tunnel. An alias is a one-way HMAC of that key, so the wire
+    # carries a value that names a row to THIS daemon and nothing at all to
+    # anyone else: it is not reversible without a key that never leaves the
+    # process, and it is not searchable against a list of emails.
+    # WHY NOT PERSISTED. Nothing else in this daemon owns a stable install
+    # secret, and the alias does not need one: the projection computes it and the
+    # reset route recomputes it from the same rows, both inside one process. A
+    # restart re-keys every alias, which costs exactly one refusal -- a phone
+    # holding a pre-restart alias is answered ``accounts_changed`` and re-reads
+    # the list, the same answer any other moved account list earns, and it never
+    # spends on a stale row.
     global _PHONE_RESET_ALIAS_KEY
     if _PHONE_RESET_ALIAS_KEY is None:
         # 32 bytes from the OS CSPRNG; never written down, never logged.
@@ -18455,14 +18345,13 @@ def _phone_reset_alias_key() -> bytes:
 
 
 def _phone_reset_alias(credential_ref: str) -> str:
-    """The tunnel-safe handle for ONE stored login: ``r1:<32 hex>``.
-
-    DETERMINISTIC inside this daemon (a publish and a resolve compute the same
-    string from the same row) and OPAQUE outside it. Not a token either: it
-    grants nothing on its own -- :func:`_phone_reset_identity` still re-checks
-    the account count, the row list and the label, and only resolves an alias
-    that one of the CURRENT rows publishes.
-    """
+    """The tunnel-safe handle for ONE stored login: ``r1:<32 hex>``."""
+    # The tunnel-safe handle for ONE stored login: ``r1:<32 hex>``.
+    # DETERMINISTIC inside this daemon (a publish and a resolve compute the same
+    # string from the same row) and OPAQUE outside it. Not a token either: it
+    # grants nothing on its own -- :func:`_phone_reset_identity` still re-checks
+    # the account count, the row list and the label, and only resolves an alias
+    # that one of the CURRENT rows publishes.
     digest = hmac.new(
         _phone_reset_alias_key(), credential_ref.encode("utf-8"), hashlib.sha256
     ).hexdigest()
@@ -18470,19 +18359,17 @@ def _phone_reset_alias(credential_ref: str) -> str:
 
 
 def _phone_spendable_ref(report: Any) -> str | None:
-    """The RAW ref a report may publish a reset for, or ``None`` when it may not.
-
-    ONE definition for the projection and for the reset route, because the two
-    must agree on what a phone was offered: a row is spendable only when it
-    reports a plain non-negative int above zero AND carries the ref of the row
-    behind it. A row with credits but no ref cannot be attributed to one login
-    (two logins sharing a label, which is what the controller withholds the ref
-    for, Q1), so it publishes neither -- and a phone that could not be told
-    WHICH login gets the credit is not offered the spend at all.
-
-    ``type(...) is not int`` rather than ``isinstance``: ``bool`` is an ``int``
-    in Python, and ``True`` would otherwise read as "1 credit".
-    """
+    """The RAW ref a report may publish a reset for, or ``None`` when it may not."""
+    # The RAW ref a report may publish a reset for, or ``None`` when it may not.
+    # ONE definition for the projection and for the reset route, because the two
+    # must agree on what a phone was offered: a row is spendable only when it
+    # reports a plain non-negative int above zero AND carries the ref of the row
+    # behind it. A row with credits but no ref cannot be attributed to one login
+    # (two logins sharing a label, which is what the controller withholds the ref
+    # for, Q1), so it publishes neither -- and a phone that could not be told
+    # WHICH login gets the credit is not offered the spend at all.
+    # ``type(...) is not int`` rather than ``isinstance``: ``bool`` is an ``int``
+    # in Python, and ``True`` would otherwise read as "1 credit".
     resets = getattr(report, "resets_available", None)
     if type(resets) is not int or resets <= 0:
         return None
@@ -18498,46 +18385,40 @@ def _phone_reset_identity(
     account_count: int,
     credential_ref: str | None = None,
 ) -> _PhoneResetLogin | None:
-    """The stored login the phone's "Account N" numbers, or ``None`` when it cannot be proven.
-
-    The phone sends an INDEX, the COUNT it displayed, and the ALIAS of the row
-    it showed. The daemon turns the alias back into the store's own ref and the
-    ref into one login, here and only in this process. **The alias is what the
-    projection minted** (:func:`_phone_reset_alias`): an HMAC of the row's raw
-    ref, which never crosses the tunnel -- so what the phone echoes names
-    nothing an eavesdropper could read, and an email or a vendor account id
-    cannot be recovered from it (Q7).
-
-    AN ALIAS IS REQUIRED (Q1). There is no index-only fallback: a row whose ref
-    the controller withheld is a label TWO logins answer to, so resolving by
-    position would spend on a login whose numbers the card never showed. A
-    phone that sends none -- an older bundle, or a row that reached it without
-    one -- is refused with the ``accounts_changed`` copy and re-reads the list
-    instead.
-
-    Resolution mirrors the projection exactly, and checks BOTH halves before
-    naming anyone:
-
-    * the provider's cached reports must still number ``account_count`` accounts
-      -- the count the phone displayed. If the list moved since it painted, the
-      same index names a different login now.
-    * the stored oauth rows must be exactly those accounts, ordered by
-      credential row id: that is the ranking key
-      :meth:`ProviderController.order_persisted_usage_reports` sorts by, and
-      the reason "Account N" stays stable across reads.
-
-    The ALIAS is resolved FIRST and by ROW, not by position: that is what makes
-    a removed-and-replaced login (count unchanged, so the checks above cannot
-    see it) a refusal instead of a sibling's credit (Q3). It must also still be
-    one that a CURRENT row publishes a reset for (:func:`_phone_spendable_ref`),
-    so a phone cannot aim a spend at a login it was never offered. An alias that
-    no longer exists, or that the cached envelope does not offer, is ``None`` --
-    the same ``accounts_changed`` refusal an index mismatch earns.
-
-    Any disagreement is ``None`` -- a refusal, never a guess. A reset cannot be
-    refunded on the wrong login, so an unresolvable index must ask the phone to
-    refresh rather than reset a sibling.
-    """
+    """The stored login the phone's "Account N" numbers, or ``None`` when it cannot be proven."""
+    # The stored login the phone's "Account N" numbers, or ``None`` when it cannot be proven.
+    # The phone sends an INDEX, the COUNT it displayed, and the ALIAS of the row
+    # it showed. The daemon turns the alias back into the store's own ref and the
+    # ref into one login, here and only in this process. **The alias is what the
+    # projection minted** (:func:`_phone_reset_alias`): an HMAC of the row's raw
+    # ref, which never crosses the tunnel -- so what the phone echoes names
+    # nothing an eavesdropper could read, and an email or a vendor account id
+    # cannot be recovered from it (Q7).
+    # AN ALIAS IS REQUIRED (Q1). There is no index-only fallback: a row whose ref
+    # the controller withheld is a label TWO logins answer to, so resolving by
+    # position would spend on a login whose numbers the card never showed. A
+    # phone that sends none -- an older bundle, or a row that reached it without
+    # one -- is refused with the ``accounts_changed`` copy and re-reads the list
+    # instead.
+    # Resolution mirrors the projection exactly, and checks BOTH halves before
+    # naming anyone:
+    # * the provider's cached reports must still number ``account_count`` accounts
+    # -- the count the phone displayed. If the list moved since it painted, the
+    # same index names a different login now.
+    # * the stored oauth rows must be exactly those accounts, ordered by
+    # credential row id: that is the ranking key
+    # :meth:`ProviderController.order_persisted_usage_reports` sorts by, and
+    # the reason "Account N" stays stable across reads.
+    # The ALIAS is resolved FIRST and by ROW, not by position: that is what makes
+    # a removed-and-replaced login (count unchanged, so the checks above cannot
+    # see it) a refusal instead of a sibling's credit (Q3). It must also still be
+    # one that a CURRENT row publishes a reset for (:func:`_phone_spendable_ref`),
+    # so a phone cannot aim a spend at a login it was never offered. An alias that
+    # no longer exists, or that the cached envelope does not offer, is ``None`` --
+    # the same ``accounts_changed`` refusal an index mismatch earns.
+    # Any disagreement is ``None`` -- a refusal, never a guess. A reset cannot be
+    # refunded on the wrong login, so an unresolvable index must ask the phone to
+    # refresh rather than reset a sibling.
     from typing import cast
 
     from local_operator.providers.auth_store import AuthStore, credential_identity
@@ -18623,20 +18504,18 @@ def _phone_reset_identity(
 async def _consume_phone_usage_reset(
     provider: str, identity: str, redeem_request_id: str, credential_ref: str | None = None
 ) -> Any:
-    """Spend one credit through a WRITING persisted-only controller.
-
-    A different factory from the read-only seam on purpose: the spend rotates the
-    account's OAuth token in ``auth.db`` and drops the shared usage-cache row,
-    neither of which a read-only handle may do. Built and used on the loop thread
-    (the SQLite handles are thread-affine, as the refresh path notes) and closed
-    in the same call, so no handle outlives the request.
-
-    ``identity`` and ``credential_ref`` are resolved by the caller from the
-    phone's index and ALIAS and are used ONLY here -- never in the response.
-    ``credential_ref`` here is the store's RAW ref (the row's ``identity_key``),
-    the value :meth:`ProviderController.consume_usage_reset` matches on; the
-    alias the phone sent never reaches this call.
-    """
+    """Spend one credit through a WRITING persisted-only controller."""
+    # Spend one credit through a WRITING persisted-only controller.
+    # A different factory from the read-only seam on purpose: the spend rotates the
+    # account's OAuth token in ``auth.db`` and drops the shared usage-cache row,
+    # neither of which a read-only handle may do. Built and used on the loop thread
+    # (the SQLite handles are thread-affine, as the refresh path notes) and closed
+    # in the same call, so no handle outlives the request.
+    # ``identity`` and ``credential_ref`` are resolved by the caller from the
+    # phone's index and ALIAS and are used ONLY here -- never in the response.
+    # ``credential_ref`` here is the store's RAW ref (the row's ``identity_key``),
+    # the value :meth:`ProviderController.consume_usage_reset` matches on; the
+    # alias the phone sent never reaches this call.
     from typing import cast
 
     from local_operator.providers.auth_store import AuthStore
@@ -18705,35 +18584,32 @@ def _phone_usage_projection(
     reports: "list[Any]",
     positions: "list[tuple[int, int]] | None" = None,
 ) -> list[dict[str, Any]]:
-    """Project identity-free ``UsageReport``s into the phone's display rows.
-
-    Shared by the cached GET and the refresh POST so both answer in ONE shape:
-    a second projection would let the two routes disagree about what a phone
-    may see. ``reports`` must already be identity-stripped; ``positions`` is the
-    parallel ``(account_index, account_count)`` list from
-    :meth:`ProviderController.order_persisted_usage_reports`. When it is absent
-    (an early Muse-only answer, a test double) each report is numbered by its
-    order within its provider, which is the best the payload can say.
-
-    ``credential_ref`` is published ONLY on a row that reports a positive
-    ``resets_available``, and it is an ALIAS (``r1:<hex>``), never the store's
-    raw key: an HMAC of the row's own ref under a per-process secret
-    (:func:`_phone_reset_alias`), so the tunnel carries nothing that could be
-    read as an email or a vendor account id (Q7). An alias names exactly one
-    stored login for this daemon -- it exists so a spend can name the row the
-    operator confirmed after the login list moves -- and a row with no credit
-    to spend has no use for it. Where the daemon cannot name the login behind a
-    credit (no raw ref), BOTH the count and the alias are withheld: a phone may
-    not be offered a spend it could only resolve by position (Q1).
-
-    Every key added after the first release (``account_index``,
-    ``account_count``, ``state``, ``credential_invalid``, ``provider_name``,
-    ``resets_available``, ``credential_ref``, and per limit
-    ``remaining_fraction``/``tone``/``label``) is ADDITIVE: older phone builds
-    read only the original keys and must keep working. Per limit ``label`` is
-    emitted ONLY when :func:`phone_usage_label` allowlists a locally-rendered
-    catalogue label (currently OpenRouter rows); vendor strings never cross.
-    """
+    """Project identity-free ``UsageReport``s into the phone's display rows."""
+    # Project identity-free ``UsageReport``s into the phone's display rows.
+    # Shared by the cached GET and the refresh POST so both answer in ONE shape:
+    # a second projection would let the two routes disagree about what a phone
+    # may see. ``reports`` must already be identity-stripped; ``positions`` is the
+    # parallel ``(account_index, account_count)`` list from
+    # :meth:`ProviderController.order_persisted_usage_reports`. When it is absent
+    # (an early Muse-only answer, a test double) each report is numbered by its
+    # order within its provider, which is the best the payload can say.
+    # ``credential_ref`` is published ONLY on a row that reports a positive
+    # ``resets_available``, and it is an ALIAS (``r1:<hex>``), never the store's
+    # raw key: an HMAC of the row's own ref under a per-process secret
+    # (:func:`_phone_reset_alias`), so the tunnel carries nothing that could be
+    # read as an email or a vendor account id (Q7). An alias names exactly one
+    # stored login for this daemon -- it exists so a spend can name the row the
+    # operator confirmed after the login list moves -- and a row with no credit
+    # to spend has no use for it. Where the daemon cannot name the login behind a
+    # credit (no raw ref), BOTH the count and the alias are withheld: a phone may
+    # not be offered a spend it could only resolve by position (Q1).
+    # Every key added after the first release (``account_index``,
+    # ``account_count``, ``state``, ``credential_invalid``, ``provider_name``,
+    # ``resets_available``, ``credential_ref``, and per limit
+    # ``remaining_fraction``/``tone``/``label``) is ADDITIVE: older phone builds
+    # read only the original keys and must keep working. Per limit ``label`` is
+    # emitted ONLY when :func:`phone_usage_label` allowlists a locally-rendered
+    # catalogue label (currently OpenRouter rows); vendor strings never cross.
     import math
 
     from local_operator.providers.usage import (
@@ -18895,14 +18771,13 @@ PHONE_REFRESH_BOUND_S = 8.0
 
 
 async def _refresh_phone_usage(force: bool) -> dict[str, Any]:
-    """Refresh stored logins' usage and project it, on the event-loop thread.
-
-    Builds the persisted-only controller INSIDE the task so its SQLite handles
-    live and die on one thread (the thread-affinity rule desktop_quota.py
-    documents). Returns the projection directly rather than re-reading through
-    the GET: the GET opens the cache ``immutable=1`` and cannot see the WAL
-    frames this refresh just wrote.
-    """
+    """Refresh stored logins' usage and project it, on the event-loop thread."""
+    # Refresh stored logins' usage and project it, on the event-loop thread.
+    # Builds the persisted-only controller INSIDE the task so its SQLite handles
+    # live and die on one thread (the thread-affinity rule desktop_quota.py
+    # documents). Returns the projection directly rather than re-reading through
+    # the GET: the GET opens the cache ``immutable=1`` and cannot see the WAL
+    # frames this refresh just wrote.
     from typing import cast
 
     from local_operator.providers.auth_store import AuthStore
@@ -19020,13 +18895,13 @@ def _merge_vary_accept_encoding(headers: list[tuple[bytes, bytes]]) -> list[tupl
 
 
 class _GzipMiddleware:
-    """Pure ASGI gzip middleware that strictly exempts SSE and binary responses.
+    """Pure ASGI gzip middleware that strictly exempts SSE and binary responses."""
 
-    Mounted inside ``RequestLog`` so per-request logs observe final status and
-    headers. Any non-allowlisted media type (including ``text/event-stream``),
-    ``HEAD``, non-2xx/204/206/304 status, already-encoded response, or client
-    not accepting ``gzip`` passes straight through with zero buffering.
-    """
+    # Pure ASGI gzip middleware that strictly exempts SSE and binary responses.
+    # Mounted inside ``RequestLog`` so per-request logs observe final status and
+    # headers. Any non-allowlisted media type (including ``text/event-stream``),
+    # ``HEAD``, non-2xx/204/206/304 status, already-encoded response, or client
+    # not accepting ``gzip`` passes straight through with zero buffering.
 
     def __init__(self, app: Any) -> None:
         self.app = app
@@ -19169,13 +19044,12 @@ def _etag_json_response(
     headers: dict[str, str] | None = None,
     etag_payload: Any = None,
 ) -> Any:
-    """Compact JSON response with Weak ETag + ``304 Not Modified`` support.
-
-    Uses a weak ETag (``W/"..."``) per RFC 9110 §8.8.3.2 so the same tag stays
-    valid across ``Content-Encoding: gzip`` vs ``identity`` representations.
-    When ``etag_payload`` is provided, the tag hashes that semantic projection
-    (e.g. omitting wall-clock ``generated_at`` stamps) while returning ``payload``.
-    """
+    """Compact JSON response with Weak ETag + ``304 Not Modified`` support."""
+    # Compact JSON response with Weak ETag + ``304 Not Modified`` support.
+    # Uses a weak ETag (``W/"..."``) per RFC 9110 §8.8.3.2 so the same tag stays
+    # valid across ``Content-Encoding: gzip`` vs ``identity`` representations.
+    # When ``etag_payload`` is provided, the tag hashes that semantic projection
+    # (e.g. omitting wall-clock ``generated_at`` stamps) while returning ``payload``.
     from starlette.responses import Response
 
     hash_raw = (
@@ -19199,22 +19073,20 @@ def _etag_json_response(
 
 
 def _accepts_gzip(accept_encoding: str) -> bool:
-    """Whether ``Accept-Encoding`` asks for gzip, per RFC 9110 §12.5.3.
-
-    A substring test cannot tell ASKING FOR gzip from REFUSING it: ``gzip;q=0``
-    is the spec's way of saying "not acceptable", and reading it as consent
-    served a compressed body to a client that had explicitly declined one. That
-    is not only a spec violation — a client which does not auto-decode (``urllib``
-    does not) gets a ``UnicodeDecodeError`` on the gzip magic bytes rather than
-    JSON.
-
-    Deliberately requires gzip to be named EXPLICITLY: a lone ``*`` is left
-    un-compressed exactly as before. RFC 9110 would permit treating the wildcard
-    as consent, but that would newly compress for clients this daemon has always
-    answered in the clear, which is a behaviour change this fix has no reason to
-    make. ``identity``, ``deflate``, ``br`` and an absent header keep answering
-    uncompressed for the same reason.
-    """
+    """Whether ``Accept-Encoding`` asks for gzip, per RFC 9110 §12.5.3."""
+    # Whether ``Accept-Encoding`` asks for gzip, per RFC 9110 §12.5.3.
+    # A substring test cannot tell ASKING FOR gzip from REFUSING it: ``gzip;q=0``
+    # is the spec's way of saying "not acceptable", and reading it as consent
+    # served a compressed body to a client that had explicitly declined one. That
+    # is not only a spec violation — a client which does not auto-decode (``urllib``
+    # does not) gets a ``UnicodeDecodeError`` on the gzip magic bytes rather than
+    # JSON.
+    # Deliberately requires gzip to be named EXPLICITLY: a lone ``*`` is left
+    # un-compressed exactly as before. RFC 9110 would permit treating the wildcard
+    # as consent, but that would newly compress for clients this daemon has always
+    # answered in the clear, which is a behaviour change this fix has no reason to
+    # make. ``identity``, ``deflate``, ``br`` and an absent header keep answering
+    # uncompressed for the same reason.
     for part in accept_encoding.split(","):
         token, _, params = part.strip().partition(";")
         token = token.strip().lower()
@@ -19239,21 +19111,19 @@ def _accepts_gzip(accept_encoding: str) -> bool:
 
 
 def _maybe_gzip(request: Any, response: Any) -> Any:
-    """Gzip ``response`` in place when the client accepts it and it is worth it.
-
-    PER-ROUTE, not a middleware, and that is the whole design constraint.
-    ``GZipMiddleware`` wraps every response including
-    ``/api/sessions/{id}/events``, which is a Server-Sent Events stream: gzip
-    buffers, so the stream the phone relies on for live turn output would stop
-    arriving event-by-event and arrive in compressed blocks instead — trading a
-    transfer saving on one endpoint for a broken realtime surface on another.
-    Applying it at the one route whose body is large and one-shot keeps the
-    streaming routes byte-for-byte untouched.
-
-    ``/api/models`` is that route: the sheet's catalogue is ~234 KB of JSON that
-    compresses to ~20 KB, and the phone is typically on a mobile link through a
-    tunnel, where that difference is seconds of an empty sheet.
-    """
+    """Gzip ``response`` in place when the client accepts it and it is worth it."""
+    # Gzip ``response`` in place when the client accepts it and it is worth it.
+    # PER-ROUTE, not a middleware, and that is the whole design constraint.
+    # ``GZipMiddleware`` wraps every response including
+    # ``/api/sessions/{id}/events``, which is a Server-Sent Events stream: gzip
+    # buffers, so the stream the phone relies on for live turn output would stop
+    # arriving event-by-event and arrive in compressed blocks instead — trading a
+    # transfer saving on one endpoint for a broken realtime surface on another.
+    # Applying it at the one route whose body is large and one-shot keeps the
+    # streaming routes byte-for-byte untouched.
+    # ``/api/models`` is that route: the sheet's catalogue is ~234 KB of JSON that
+    # compresses to ~20 KB, and the phone is typically on a mobile link through a
+    # tunnel, where that difference is seconds of an empty sheet.
     # BEFORE any early return: a cache keys on the headers of the representation
     # it stored, so announcing this only on the compressed leg leaves the
     # identity response — the variant an intermediary is most likely to keep —
@@ -19283,24 +19153,23 @@ def _maybe_gzip(request: Any, response: Any) -> Any:
 
 
 class _UnreadableAuthStore:
-    """A store that answers "I hold no rows" to the one question asked of it.
+    """A store that answers "I hold no rows" to the one question asked of it."""
 
-    Used ONLY when ``AuthStore()`` itself could not open the database, to build
-    the cached catalogue that degradation serves. It exists so that path reaches
-    ``usable_providers``'s own documented degradation instead of restating the
-    rule: with no rows, no provider is claimed connected, and
-    ``picker_rows(usable=None)`` lists everything rather than asserting the owner
-    owns nothing.
-
-    Every member but the listing raises, which is deliberate rather than lazy.
-    This stand-in must never be mistaken for a working store: the only
-    legitimate use is the read-only catalogue build below, and a caller that
-    tries to log in or persist a credential through it has a bug that should be
-    loud rather than silently written to nowhere. The members are spelled out
-    (not a ``__getattr__`` catch-all) so it structurally satisfies
-    ``ControllerAuthStore`` and a future addition to that protocol fails the
-    type check here instead of at runtime on a degraded phone.
-    """
+    # A store that answers "I hold no rows" to the one question asked of it.
+    # Used ONLY when ``AuthStore()`` itself could not open the database, to build
+    # the cached catalogue that degradation serves. It exists so that path reaches
+    # ``usable_providers``'s own documented degradation instead of restating the
+    # rule: with no rows, no provider is claimed connected, and
+    # ``picker_rows(usable=None)`` lists everything rather than asserting the owner
+    # owns nothing.
+    # Every member but the listing raises, which is deliberate rather than lazy.
+    # This stand-in must never be mistaken for a working store: the only
+    # legitimate use is the read-only catalogue build below, and a caller that
+    # tries to log in or persist a credential through it has a bug that should be
+    # loud rather than silently written to nowhere. The members are spelled out
+    # (not a ``__getattr__`` catch-all) so it structurally satisfies
+    # ``ControllerAuthStore`` and a future addition to that protocol fails the
+    # type check here instead of at runtime on a degraded phone.
 
     def _unavailable(self, operation: str) -> RuntimeError:
         return RuntimeError(
@@ -19438,15 +19307,14 @@ async def _materialize_start(root: Path, sid: str, chosen: dict[str, str]) -> No
 
 
 def _resolve_start_model(provider: str | None, model_id: str | None) -> tuple[str, str]:
-    """The ``(provider, model_id)`` a phone Start births on, given its choice.
-
-    ONE resolver for the keyed Start route and ``GET /api/models``'s
-    ``default``, so what the phone displays as the default and what a Start
-    without a model actually runs cannot disagree. It is the constructor's own
-    precedence (``session_factory.resolve_hosting_model``: request, then the
-    config file) with no agent, which is what a phone-started child resolves
-    with. Raises ``ValueError`` when nothing names a pair.
-    """
+    """The ``(provider, model_id)`` a phone Start births on, given its choice."""
+    # The ``(provider, model_id)`` a phone Start births on, given its choice.
+    # ONE resolver for the keyed Start route and ``GET /api/models``'s
+    # ``default``, so what the phone displays as the default and what a Start
+    # without a model actually runs cannot disagree. It is the constructor's own
+    # precedence (``session_factory.resolve_hosting_model``: request, then the
+    # config file) with no agent, which is what a phone-started child resolves
+    # with. Raises ``ValueError`` when nothing names a pair.
     from argparse import Namespace
 
     from local_operator.config import ConfigManager
@@ -19461,41 +19329,36 @@ def _resolve_start_model(provider: str | None, model_id: str | None) -> tuple[st
 def _effort_ladder(
     provider: str, model_id: str, shipped: "dict[str, frozenset[str]] | None" = None
 ) -> tuple[list[str] | None, str | None]:
-    """``(ladder, spec_default)`` for ``provider/model_id``; ladder ``None`` if unknown.
-
-    ONE answer for both ``GET /api/models`` surfaces -- each row's ``efforts``
-    and the ``default.effort`` clamp -- and the SAME answer the child session
-    runs on, because it is derived through the child's own constructor:
-    ``model.configure.build_model_spec(...).reasoning_efforts`` (provider
-    listing memo, then the aggregator router ladder, then the direct DeepSeek
-    ladder, then the offline effort table). Reading the table alone published
-    ``[]`` for direct DeepSeek V4 (``deepseek-v4-pro`` & co.), whose ladder
-    ``build_model_spec`` supplies outside the table, while the session ran
-    ``none/low/high/max`` -- a picker that hid a knob the session honoured.
-
-    OFFLINE by construction, because this runs once per catalogue row (~1000)
-    inside a request that already pays the live listing: ``info`` comes from
-    ``resolve_model_info_paint`` (the in-process memo, else the static
-    registry row -- never discovery's HTTP legs), ``build_model_spec``'s own
-    listing ladder is memo-only (``_listing_effort``), and a local provider is
-    built with ``cached_only=True``. For a shipped registry model that is the
-    same ``info`` the child resolves (registry first), which the parity test
-    over every shipped model pins.
-
-    Three answers, because the phone needs to tell them apart:
-
-    * the spec's ladder, in its order, when it has one;
-    * ``[]`` when the spec has none and the SHIPPED registry lists the model
-      for this provider: we describe that model, so the silence is a
-      statement -- no effort knob (Claude Haiku 4.5 is the motivating case);
-    * ``None`` otherwise (an aggregator's or listing-only id whose ladder only a
-      live listing the relay has not read could supply, or a spec that would
-      not build): the child may well run a level there, so "none" would be a
-      guess.
-
-    ``shipped`` memoises the registry per credential provider: ``_model_rows``
-    asks this for ~1000 rows and ``static_models`` copies its map per call.
-    """
+    """``(ladder, spec_default)`` for ``provider/model_id``; ladder ``None`` if unknown."""
+    # ``(ladder, spec_default)`` for ``provider/model_id``; ladder ``None`` if unknown.
+    # ONE answer for both ``GET /api/models`` surfaces -- each row's ``efforts``
+    # and the ``default.effort`` clamp -- and the SAME answer the child session
+    # runs on, because it is derived through the child's own constructor:
+    # ``model.configure.build_model_spec(...).reasoning_efforts`` (provider
+    # listing memo, then the aggregator router ladder, then the direct DeepSeek
+    # ladder, then the offline effort table). Reading the table alone published
+    # ``[]`` for direct DeepSeek V4 (``deepseek-v4-pro`` & co.), whose ladder
+    # ``build_model_spec`` supplies outside the table, while the session ran
+    # ``none/low/high/max`` -- a picker that hid a knob the session honoured.
+    # OFFLINE by construction, because this runs once per catalogue row (~1000)
+    # inside a request that already pays the live listing: ``info`` comes from
+    # ``resolve_model_info_paint`` (the in-process memo, else the static
+    # registry row -- never discovery's HTTP legs), ``build_model_spec``'s own
+    # listing ladder is memo-only (``_listing_effort``), and a local provider is
+    # built with ``cached_only=True``. For a shipped registry model that is the
+    # same ``info`` the child resolves (registry first), which the parity test
+    # over every shipped model pins.
+    # Three answers, because the phone needs to tell them apart:
+    # * the spec's ladder, in its order, when it has one;
+    # * ``[]`` when the spec has none and the SHIPPED registry lists the model
+    # for this provider: we describe that model, so the silence is a
+    # statement -- no effort knob (Claude Haiku 4.5 is the motivating case);
+    # * ``None`` otherwise (an aggregator's or listing-only id whose ladder only a
+    # live listing the relay has not read could supply, or a spec that would
+    # not build): the child may well run a level there, so "none" would be a
+    # guess.
+    # ``shipped`` memoises the registry per credential provider: ``_model_rows``
+    # asks this for ~1000 rows and ``static_models`` copies its map per call.
     from local_operator.model.configure import (
         build_model_spec,
         resolve_model_info_paint,
@@ -19525,20 +19388,19 @@ def _effort_ladder(
 
 
 def _shipped_describes(key: str, model_id: str, shipped_ids: "frozenset[str]") -> bool:
-    """Whether the shipped registry describes ``model_id`` on credential ``key``.
-
-    Exact membership, plus the SAME Claude model under another spelling -- an
-    undated alias of a shipped snapshot (``claude-haiku-4-5`` for
-    ``claude-haiku-4-5-20251001``) or a dated snapshot of a shipped undated id.
-    ``build_model_spec`` already resolves those through the registry's family
-    match (same tier, same version), so the child runs exactly the shipped
-    row's (empty) ladder; answering "unknown" there made ``default.effort``
-    publish the raw configured level for a model the session runs with none
-    (QA round 2, Q1). It reuses ``registry._anthropic_family`` -- the parser
-    that family match uses -- so the two cannot disagree on what "same model"
-    means. Aggregators are excluded: their live listing, which the relay has
-    not read, is what can speak for a ladder there.
-    """
+    """Whether the shipped registry describes ``model_id`` on credential ``key``."""
+    # Whether the shipped registry describes ``model_id`` on credential ``key``.
+    # Exact membership, plus the SAME Claude model under another spelling -- an
+    # undated alias of a shipped snapshot (``claude-haiku-4-5`` for
+    # ``claude-haiku-4-5-20251001``) or a dated snapshot of a shipped undated id.
+    # ``build_model_spec`` already resolves those through the registry's family
+    # match (same tier, same version), so the child runs exactly the shipped
+    # row's (empty) ladder; answering "unknown" there made ``default.effort``
+    # publish the raw configured level for a model the session runs with none
+    # (QA round 2, Q1). It reuses ``registry._anthropic_family`` -- the parser
+    # that family match uses -- so the two cannot disagree on what "same model"
+    # means. Aggregators are excluded: their live listing, which the relay has
+    # not read, is what can speak for a ladder there.
     if model_id in shipped_ids:
         return True
     from local_operator.model.registry import _anthropic_family
@@ -19551,13 +19413,12 @@ def _shipped_describes(key: str, model_id: str, shipped_ids: "frozenset[str]") -
 
 
 def _models_payload() -> dict[str, Any]:
-    """The whole ``GET /api/models`` body: the rows, then the default marker.
-
-    The default is resolved after the listing and can never fail the sheet:
-    ``_configured_default`` answers ``None`` for any config it cannot resolve,
-    which the phone renders as "unavailable". Raises whatever ``_list_models``
-    raises, which the route answers as a 502.
-    """
+    """The whole ``GET /api/models`` body: the rows, then the default marker."""
+    # The whole ``GET /api/models`` body: the rows, then the default marker.
+    # The default is resolved after the listing and can never fail the sheet:
+    # ``_configured_default`` answers ``None`` for any config it cannot resolve,
+    # which the phone renders as "unavailable". Raises whatever ``_list_models``
+    # raises, which the route answers as a 502.
     models, provider_status = _list_models()
     payload: dict[str, Any] = {"models": models, "default": _configured_default()}
     if provider_status:
@@ -19615,20 +19476,18 @@ def _credential_digest(root: Path) -> tuple[Any, ...] | None:
 
 
 def _models_fingerprint() -> tuple[Any, ...]:
-    """What, having changed, makes a memoised model sheet WRONG rather than old.
-
-    The listing is authorized by the persisted credentials and its default
-    comes from ``config.yml``. The credentials half is the digest of WHICH
-    credentials exist and can authorize (:func:`_credential_digest`), not the
-    ``auth.db`` file stats: the same database takes refresh leases, blocks and
-    token refreshes from every concurrent session, and keying on its bytes
-    rebuilt the sheet on nearly every open (PR #4020 agent review, R1). A
-    login, logout, disable or default change is still visible to the very next
-    request; only provider-side catalogue drift waits on the TTLs above.
-
-    When the digest cannot be read, the key falls back to the file stats --
-    churny, but never a reason to serve a sheet built under other credentials.
-    """
+    """What, having changed, makes a memoised model sheet WRONG rather than old."""
+    # What, having changed, makes a memoised model sheet WRONG rather than old.
+    # The listing is authorized by the persisted credentials and its default
+    # comes from ``config.yml``. The credentials half is the digest of WHICH
+    # credentials exist and can authorize (:func:`_credential_digest`), not the
+    # ``auth.db`` file stats: the same database takes refresh leases, blocks and
+    # token refreshes from every concurrent session, and keying on its bytes
+    # rebuilt the sheet on nearly every open (PR #4020 agent review, R1). A
+    # login, logout, disable or default change is still visible to the very next
+    # request; only provider-side catalogue drift waits on the TTLs above.
+    # When the digest cannot be read, the key falls back to the file stats --
+    # churny, but never a reason to serve a sheet built under other credentials.
     from local_operator.paths import config_dir
 
     root = config_dir()
@@ -19641,48 +19500,43 @@ def _models_fingerprint() -> tuple[Any, ...]:
 
 
 class _PeerRowsRefresher:
-    """Answer ``include_peers`` from the cached mesh listing; refresh it off-path.
+    """Answer ``include_peers`` from the cached mesh listing; refresh it off-path."""
 
-    WHY: the phone asks ``include_peers=true`` on BOTH list transports
-    (local-operator-mobile ``connection-provider``), and the federated listing
-    behind it (``session.peer_rows.read_listing``) is a blocking fan-out to
-    every peer device, cached for ``LISTING_TTL_S`` (20 s). Measured on the
-    operator's mesh, read-only, through that exact function: 2,796 / 1,187 /
-    1,098 / 1,296 ms for 202 rows. Every resume after 20 s of quiet therefore
-    waited on it inside ``GET /api/sessions`` (the operator's log: 1,974 ms and
-    3,930 ms, both on a resume), and an open stream stalled one repaint per TTL.
-
-    WHAT CHANGES, and the compatibility argument: the frame shape is untouched;
-    only WHEN remote rows are fresh moves. With a listing cached (any age), the
-    frame projects it at once and ONE background read refreshes it; when that
-    read lands it rings the list (``notify_list_changed``), so every open
-    ``/api/sessions/events`` stream -- which the phone opens beside the GET --
-    repaints with the fresh rows within the fan-out's own duration. A shipped
-    client already treats each frame as a full repaint, so an older-then-newer
-    pair of frames is the ordinary case for it. With NO listing yet (first
-    read since the daemon started, or only a seeded row), the frame waits for
-    the read exactly as before: there is nothing honest to show instead.
-
-    A refresh rings ONLY when its rows or unanswered set differ from the entry
-    it replaced (agent review R2). The entry is stamped with the read's start,
-    so a fan-out that takes the TTL (a black-holed member spends
-    ``LISTING_CLIENT_TIMEOUT_S`` = the TTL) lands already stale; an
-    unconditional ring made the open stream rebuild, see a stale entry and
-    start the next read -- back-to-back fan-outs on an idle machine.
-
-    One task per config root (R3): production has one root per daemon, but a
-    read for another root must never be answered by the first root's task.
-
-    SHUTDOWN (QA round 1, Q1 -- documented, not changed): a stop that lands
-    while a background refresh is in flight waits for that fan-out (at most
-    ``LISTING_CLIENT_TIMEOUT_S``), because ``asyncio.run`` joins the default
-    executor the read runs on. The task itself is cancelled cleanly and nothing
-    leaks. Not joining would mean a daemon thread abandoned mid-read at
-    interpreter exit; before this class an in-flight request's inline read
-    held exit the same way, so the bounded wait is the safer trade.
-
-    Loop-confined; the read and the projection run on worker threads.
-    """
+    # Answer ``include_peers`` from the cached mesh listing; refresh it off-path.
+    # WHY: the phone asks ``include_peers=true`` on BOTH list transports
+    # (local-operator-mobile ``connection-provider``), and the federated listing
+    # behind it (``session.peer_rows.read_listing``) is a blocking fan-out to
+    # every peer device, cached for ``LISTING_TTL_S`` (20 s). Measured on the
+    # operator's mesh, read-only, through that exact function: 2,796 / 1,187 /
+    # 1,098 / 1,296 ms for 202 rows. Every resume after 20 s of quiet therefore
+    # waited on it inside ``GET /api/sessions`` (the operator's log: 1,974 ms and
+    # 3,930 ms, both on a resume), and an open stream stalled one repaint per TTL.
+    # WHAT CHANGES, and the compatibility argument: the frame shape is untouched;
+    # only WHEN remote rows are fresh moves. With a listing cached (any age), the
+    # frame projects it at once and ONE background read refreshes it; when that
+    # read lands it rings the list (``notify_list_changed``), so every open
+    # ``/api/sessions/events`` stream -- which the phone opens beside the GET --
+    # repaints with the fresh rows within the fan-out's own duration. A shipped
+    # client already treats each frame as a full repaint, so an older-then-newer
+    # pair of frames is the ordinary case for it. With NO listing yet (first
+    # read since the daemon started, or only a seeded row), the frame waits for
+    # the read exactly as before: there is nothing honest to show instead.
+    # A refresh rings ONLY when its rows or unanswered set differ from the entry
+    # it replaced (agent review R2). The entry is stamped with the read's start,
+    # so a fan-out that takes the TTL (a black-holed member spends
+    # ``LISTING_CLIENT_TIMEOUT_S`` = the TTL) lands already stale; an
+    # unconditional ring made the open stream rebuild, see a stale entry and
+    # start the next read -- back-to-back fan-outs on an idle machine.
+    # One task per config root (R3): production has one root per daemon, but a
+    # read for another root must never be answered by the first root's task.
+    # SHUTDOWN (QA round 1, Q1 -- documented, not changed): a stop that lands
+    # while a background refresh is in flight waits for that fan-out (at most
+    # ``LISTING_CLIENT_TIMEOUT_S``), because ``asyncio.run`` joins the default
+    # executor the read runs on. The task itself is cancelled cleanly and nothing
+    # leaks. Not joining would mean a daemon thread abandoned mid-read at
+    # interpreter exit; before this class an in-flight request's inline read
+    # held exit the same way, so the bounded wait is the safer trade.
+    # Loop-confined; the read and the projection run on worker threads.
 
     def __init__(self, on_refreshed: Callable[[], None]) -> None:
         self._on_refreshed = on_refreshed
@@ -19729,26 +19583,24 @@ class _PeerRowsRefresher:
 
 
 class _ModelsMemo:
-    """Single-flight, stale-while-revalidate memo for the model sheet's body.
+    """Single-flight, stale-while-revalidate memo for the model sheet's body."""
 
-    WHY: the build is 140-500 ms of GIL-holding work, plus provider round trips
-    when a listing is past ``PICKER_TTL_S`` (see :data:`MODELS_FRESH_S` and
-    :data:`MODELS_STALE_S` for the measurements). It ran per request, the app
-    asks twice per open, and the burst of a phone resuming (sessions list,
-    streams, asks, models, directories at once) contended for the same GIL, so
-    the whole resume -- not just this sheet -- paid it.
-
-    THE INVARIANT: a served body was built under the CURRENT fingerprint
-    (credentials + config, :func:`_models_fingerprint`). Within that, a body
-    younger than ``fresh_s`` is served outright; one younger than ``stale_s`` is
-    served while ONE background rebuild runs; anything else (no body, another
-    fingerprint, too old) waits for a build. Concurrent waiters share one
-    build, and a failed build is never stored, so an error stays a per-request
-    502 exactly as before and the next request retries.
-
-    Loop-confined: every method runs on the daemon's event loop; only the
-    builder and the fingerprint run on worker threads.
-    """
+    # Single-flight, stale-while-revalidate memo for the model sheet's body.
+    # WHY: the build is 140-500 ms of GIL-holding work, plus provider round trips
+    # when a listing is past ``PICKER_TTL_S`` (see :data:`MODELS_FRESH_S` and
+    # :data:`MODELS_STALE_S` for the measurements). It ran per request, the app
+    # asks twice per open, and the burst of a phone resuming (sessions list,
+    # streams, asks, models, directories at once) contended for the same GIL, so
+    # the whole resume -- not just this sheet -- paid it.
+    # THE INVARIANT: a served body was built under the CURRENT fingerprint
+    # (credentials + config, :func:`_models_fingerprint`). Within that, a body
+    # younger than ``fresh_s`` is served outright; one younger than ``stale_s`` is
+    # served while ONE background rebuild runs; anything else (no body, another
+    # fingerprint, too old) waits for a build. Concurrent waiters share one
+    # build, and a failed build is never stored, so an error stays a per-request
+    # 502 exactly as before and the next request retries.
+    # Loop-confined: every method runs on the daemon's event loop; only the
+    # builder and the fingerprint run on worker threads.
 
     def __init__(
         self,
@@ -19828,32 +19680,28 @@ def _configured_start_effort(provider: str, model_id: str) -> str | None:
 
 
 def _configured_default() -> dict[str, Any] | None:
-    """The model and effort a Start with no selection births on, or ``None``.
-
-    Published so the phone never has to invent a default (the build-453 app
-    painted the top-ranked catalogue row as "the default" because the relay
-    named none). ``None`` -- not an absent key -- means "this relay resolved no
-    default", which the client renders as unavailable rather than guessing; an
-    ABSENT key means an older relay that does not publish one.
-
-    ``effort`` follows :func:`_effort_ladder`, the ladder each row's
-    ``efforts`` publishes:
-
-    * a known ladder: the configured ``model_effort`` CLAMPED to it
-      (``model.effort.resolve_configured_effort_in`` against the spec's ladder and
-      ``reasoning_default_effort`` -- the call the child's configure path
-      makes), i.e. the level the turn will actually send, or the spec's
-      default when nothing is configured;
-    * a known empty ladder: ``None`` -- the model exposes no levels;
-    * an unknown model: the RAW configured ``model_effort`` (``None`` when
-      unset). The child clamps against the spec's ladder, which a provider
-      listing may supply, so publishing ``None`` there told the phone "no
-      effort" while the child could run the configured level. The raw value is
-      the honest unclamped answer; the child still clamps it at birth.
-
-    Never raises: a broken config must cost the sheet its default marker, not
-    its whole model list.
-    """
+    """The model and effort a Start with no selection births on, or ``None``."""
+    # The model and effort a Start with no selection births on, or ``None``.
+    # Published so the phone never has to invent a default (the build-453 app
+    # painted the top-ranked catalogue row as "the default" because the relay
+    # named none). ``None`` -- not an absent key -- means "this relay resolved no
+    # default", which the client renders as unavailable rather than guessing; an
+    # ABSENT key means an older relay that does not publish one.
+    # ``effort`` follows :func:`_effort_ladder`, the ladder each row's
+    # ``efforts`` publishes:
+    # * a known ladder: the configured ``model_effort`` CLAMPED to it
+    # (``model.effort.resolve_configured_effort_in`` against the spec's ladder and
+    # ``reasoning_default_effort`` -- the call the child's configure path
+    # makes), i.e. the level the turn will actually send, or the spec's
+    # default when nothing is configured;
+    # * a known empty ladder: ``None`` -- the model exposes no levels;
+    # * an unknown model: the RAW configured ``model_effort`` (``None`` when
+    # unset). The child clamps against the spec's ladder, which a provider
+    # listing may supply, so publishing ``None`` there told the phone "no
+    # effort" while the child could run the configured level. The raw value is
+    # the honest unclamped answer; the child still clamps it at birth.
+    # Never raises: a broken config must cost the sheet its default marker, not
+    # its whole model list.
     try:
         provider, model_id = _resolve_start_model(None, None)
         effort = _configured_start_effort(provider, model_id)
@@ -19869,15 +19717,14 @@ def _configured_default() -> dict[str, Any] | None:
 
 
 def _model_rows(rows: "list[Any]") -> list[dict[str, Any]]:
-    """Serialize ranked picker rows into the sheet's wire objects.
-
-    The field set is what the phone RENDERS, deliberately. Shipping the whole
-    row was 301 KB over a tunnel, 159 KB of which was
-    ``context_window``/``input_price``/``output_price``/``routed`` — fields no
-    ``.tsx`` in the bundle reads. A forward-looking payload is not free when the
-    consumer is a phone on a mobile link; re-add a field here when a surface
-    actually renders it.
-    """
+    """Serialize ranked picker rows into the sheet's wire objects."""
+    # Serialize ranked picker rows into the sheet's wire objects.
+    # The field set is what the phone RENDERS, deliberately. Shipping the whole
+    # row was 301 KB over a tunnel, 159 KB of which was
+    # ``context_window``/``input_price``/``output_price``/``routed`` — fields no
+    # ``.tsx`` in the bundle reads. A forward-looking payload is not free when the
+    # consumer is a phone on a mobile link; re-add a field here when a surface
+    # actually renders it.
     # One registry memo for the whole listing: ``_effort_ladder`` is asked
     # once per row (~1000) and ``static_models`` copies its map per call.
     shipped: dict[str, frozenset[str]] = {}
@@ -19931,54 +19778,48 @@ def _efforts_field(
 
 
 def _list_models() -> tuple[list[dict[str, Any]], dict[str, dict[str, str]]]:
-    """The model sheet's rows: what the owner can run, ranked exactly as ``/model``.
-
-    Returns ``(rows, provider_status)``. ``provider_status`` is
-    :meth:`ProviderController.provider_notices` over the live pass's statuses
-    -- provider id -> ``{"status", "name"}`` for a state the owner must act on
-    (today only ``reauth_required``: a stored sign-in whose grant the IdP
-    refused for good). It is the same map the desktop route publishes, so the
-    phone and the desktop say "sign in again" from one fact; it carries no
-    credential detail because it crosses the tunnel.
-
-    THE SAME CATALOGUE AND THE SAME ORDER AS THE DESKTOP, by construction rather
-    than by convention. This used to walk ``model/registry.SupportedHostingProviders``
-    and emit rows in registry order, which broke in three measurable ways:
-
-    * ORDER. 962 rows went out grouped radient(445) > openai(12) > anthropic(18)
-      > openrouter(445) > …, so ~445 aggregated Radient rows rendered before the
-      first direct provider — roughly 45 phone screens of scrolling to reach
-      ``anthropic/``. The sheet looked like it only knew Radient and OpenRouter.
-      :func:`picker_rows` is the TUI's own ranking (direct-connected first,
-      newest version first, aggregators last), so the two surfaces cannot drift.
-    * COVERAGE. ``SupportedHostingProviders`` is the stale enumeration; the live
-      one is ``providers.registry.PROVIDER_REGISTRY``. A phone therefore could
-      not see ``alibaba-token-plan``, ``openai-device``, ``radient-key``,
-      ``xai-oauth`` or ``zai-oauth`` at all, even fully logged in to them.
-    * FRESHNESS. Non-aggregators were served from the SHIPPED registry, which
-      offers ids the provider has since withdrawn (11 dead OpenAI ids the TUI's
-      live catalogue does not list) and misses anything released after the last
-      release of this package.
-
-    Only PERSISTED credentials authorize a listing here — see
-    :meth:`ProviderController.persisted_providers`. A service manager's ambient
-    environment must never add an account to a picker reachable over a tunnel,
-    which is exactly the rung that separates that method from ``usable_providers``.
-
-    ONE catalogue per request, chosen by whether the credential question could
-    be answered — NOT the picker's stale-then-update. The TUI paints
-    ``initial_catalogue()`` and repaints on the live result because it has two
-    frames to spend; this endpoint answers a single synchronous HTTP request, so
-    a first catalogue would never be rendered and building one on the normal path
-    is pure cost (measured: 1455 entries, 18 ms, discarded). The cached catalogue
-    is therefore built only where it is the ANSWER — when the store could not be
-    read and a live fetch would be unauthorized guessing.
-
-    The live pass asks for :data:`PICKER_TTL_S` rather than discovery's 24 h
-    default for the same reason the TUI does — opening the sheet is the one
-    moment a fresh list is worth a request — and the fetch runs off the relay's
-    event loop, which must never block on a provider round trip.
-    """
+    """The model sheet's rows: what the owner can run, ranked exactly as ``/model``."""
+    # The model sheet's rows: what the owner can run, ranked exactly as ``/model``.
+    # Returns ``(rows, provider_status)``. ``provider_status`` is
+    # :meth:`ProviderController.provider_notices` over the live pass's statuses
+    # -- provider id -> ``{"status", "name"}`` for a state the owner must act on
+    # (today only ``reauth_required``: a stored sign-in whose grant the IdP
+    # refused for good). It is the same map the desktop route publishes, so the
+    # phone and the desktop say "sign in again" from one fact; it carries no
+    # credential detail because it crosses the tunnel.
+    # THE SAME CATALOGUE AND THE SAME ORDER AS THE DESKTOP, by construction rather
+    # than by convention. This used to walk ``model/registry.SupportedHostingProviders``
+    # and emit rows in registry order, which broke in three measurable ways:
+    # * ORDER. 962 rows went out grouped radient(445) > openai(12) > anthropic(18)
+    # > openrouter(445) > …, so ~445 aggregated Radient rows rendered before the
+    # first direct provider — roughly 45 phone screens of scrolling to reach
+    # ``anthropic/``. The sheet looked like it only knew Radient and OpenRouter.
+    # :func:`picker_rows` is the TUI's own ranking (direct-connected first,
+    # newest version first, aggregators last), so the two surfaces cannot drift.
+    # * COVERAGE. ``SupportedHostingProviders`` is the stale enumeration; the live
+    # one is ``providers.registry.PROVIDER_REGISTRY``. A phone therefore could
+    # not see ``alibaba-token-plan``, ``openai-device``, ``radient-key``,
+    # ``xai-oauth`` or ``zai-oauth`` at all, even fully logged in to them.
+    # * FRESHNESS. Non-aggregators were served from the SHIPPED registry, which
+    # offers ids the provider has since withdrawn (11 dead OpenAI ids the TUI's
+    # live catalogue does not list) and misses anything released after the last
+    # release of this package.
+    # Only PERSISTED credentials authorize a listing here — see
+    # :meth:`ProviderController.persisted_providers`. A service manager's ambient
+    # environment must never add an account to a picker reachable over a tunnel,
+    # which is exactly the rung that separates that method from ``usable_providers``.
+    # ONE catalogue per request, chosen by whether the credential question could
+    # be answered — NOT the picker's stale-then-update. The TUI paints
+    # ``initial_catalogue()`` and repaints on the live result because it has two
+    # frames to spend; this endpoint answers a single synchronous HTTP request, so
+    # a first catalogue would never be rendered and building one on the normal path
+    # is pure cost (measured: 1455 entries, 18 ms, discarded). The cached catalogue
+    # is therefore built only where it is the ANSWER — when the store could not be
+    # read and a live fetch would be unauthorized guessing.
+    # The live pass asks for :data:`PICKER_TTL_S` rather than discovery's 24 h
+    # default for the same reason the TUI does — opening the sheet is the one
+    # moment a fresh list is worth a request — and the fetch runs off the relay's
+    # event loop, which must never block on a provider round trip.
     from contextlib import closing
 
     from local_operator.config import ConfigManager
@@ -20080,13 +19921,12 @@ def _list_models() -> tuple[list[dict[str, Any]], dict[str, dict[str, str]]]:
 #: without a live region a screen-reader user was told nothing about the
 #: failed attempt (measured: `role` null, parent `aria-live` null).
 def _render_login_html(*, error: bool = False) -> str:
-    """Resolve at the request boundary, not import time or browser preferences.
-
-    The gate precedes the SPA/bootstrap and must work without JavaScript.
-    Escape catalogue output even in text nodes: translator-supplied markup must
-    never execute on the authentication surface. One-pass substitution prevents
-    translated text resembling a token from being substituted twice.
-    """
+    """Resolve at the request boundary, not import time or browser preferences."""
+    # Resolve at the request boundary, not import time or browser preferences.
+    # The gate precedes the SPA/bootstrap and must work without JavaScript.
+    # Escape catalogue output even in text nodes: translator-supplied markup must
+    # never execute on the authentication surface. One-pass substitution prevents
+    # translated text resembling a token from being substituted twice.
     locale = resolve_language()
     messages: dict[str, Msg] = {
         "TITLE": relay_login.page_title(),

@@ -926,3 +926,166 @@ async def test_forward_location_command_and_command_route_truthful(
         assert r5.status_code == 200, r5.text
         assert r5.json().get("status") == "cancelled"
         assert req5.settled is True
+
+
+def _install_courier_counters(rig: _Rig, monkeypatch: pytest.MonkeyPatch) -> dict[str, int]:
+    counts = {"dial": 0, "proj": 0}
+    orig_dial = daemon_mod._dial
+    orig_fan_out = daemon_mod._fan_out
+
+    async def _counting_dial(daemon_arg: Any, entry_arg: SessionEntry) -> None:
+        counts["dial"] += 1
+        await orig_dial(daemon_arg, entry_arg)
+
+    def _counting_fan_out(entry: Any, daemon: Any = None, *, inline_ui_only: bool = False) -> Any:
+        out = orig_fan_out(entry, daemon, inline_ui_only=inline_ui_only)
+        if entry is rig.entry and not inline_ui_only:
+            counts["proj"] += 1
+        return out
+
+    monkeypatch.setattr(daemon_mod, "_dial", _counting_dial)
+    monkeypatch.setattr(daemon_mod, "_fan_out", _counting_fan_out)
+    return counts
+
+
+async def _force_processed_repaint(rig: _Rig, counts: dict[str, int]) -> None:
+    """Push ordinary non-location projection frames and await daemon processing."""
+    before = counts["proj"]
+    pid = int(rig.live.record.pid)
+    for _ in range(2):
+        await rig.dm.request(pid, "snapshot")
+    deadline = time.monotonic() + 3.0
+    while counts["proj"] <= before and time.monotonic() < deadline:
+        await asyncio.sleep(0.01)
+    assert counts["proj"] > before, "projection repaint not processed by daemon reader"
+
+
+@pytest.mark.asyncio
+async def test_repaint_preserves_courier_nonce_and_zero_redial_provides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with _make_rig(tmp_path, monkeypatch, scenario="A") as rig:
+        pid = int(rig.live.record.pid)
+        w0 = rig.entry.writer
+        nonce0 = str(rig.entry.location_courier_nonce)
+        assert w0 is not None and nonce0
+        pair0 = rig.dm._location_courier_nonces.get(pid)
+        assert pair0 is not None and pair0[0] is w0 and pair0[1] == nonce0
+
+        counts = _install_courier_counters(rig, monkeypatch)
+        await _force_processed_repaint(rig, counts)
+        assert rig.entry.writer is w0
+        assert rig.entry.location_courier_nonce == nonce0
+        pair = rig.dm._location_courier_nonces.get(pid)
+        assert pair is not None and pair[0] is w0 and pair[1] == nonce0
+
+        for _ in range(5):
+            await _force_processed_repaint(rig, counts)
+            assert rig.entry.location_courier_nonce == nonce0
+            req = rig.open_prompt()
+            r = await rig.phone_provide(req)
+            assert r.status_code == 200, r.text
+            body = r.json()
+            assert body.get("ok") is True and body.get("status") == "accepted", body
+            assert req.settled is True and req.state == "completed"
+
+        assert counts["dial"] == 0, f"expected 0 redials, saw {counts['dial']}"
+        assert rig.entry.location_courier_nonce == nonce0
+        pair = rig.dm._location_courier_nonces.get(pid)
+        assert pair is not None and pair[0] is w0 and pair[1] == nonce0
+
+
+@pytest.mark.asyncio
+async def test_concurrent_burst_after_repaint_zero_dials_zero_503(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with _make_rig(tmp_path, monkeypatch, scenario="B") as rig:
+        pid = int(rig.live.record.pid)
+        w0 = rig.entry.writer
+        nonce0 = str(rig.entry.location_courier_nonce)
+        assert w0 is not None and nonce0
+
+        counts = _install_courier_counters(rig, monkeypatch)
+        await _force_processed_repaint(rig, counts)
+        assert rig.entry.location_courier_nonce == nonce0
+        pair = rig.dm._location_courier_nonces.get(pid)
+        assert pair is not None and pair[0] is w0 and pair[1] == nonce0
+
+        req = rig.open_prompt()
+        results = await asyncio.gather(
+            *(rig.phone_cancel(req, reason="declined") for _ in range(4))
+        )
+        bodies = [r.json() for r in results]
+        for r, b in zip(results, bodies):
+            assert r.status_code == 200, (r.status_code, r.text)
+            assert b.get("ok") is True, b
+            assert b.get("status") in ("cancelled", "ignored_stale"), b
+            assert "session_not_connected" not in r.text and "location_unavailable" not in r.text
+        assert sum(1 for b in bodies if b.get("status") == "cancelled") == 1
+        assert req.settled is True and req.state == "denied"
+
+        await _force_processed_repaint(rig, counts)
+        req2 = rig.open_prompt()
+        r2 = await rig.phone_provide(req2)
+        assert r2.status_code == 200 and r2.json().get("status") == "accepted", r2.text
+        assert counts["dial"] == 0, f"expected 0 redials, saw {counts['dial']}"
+        assert rig.entry.writer is w0 and rig.entry.location_courier_nonce == nonce0
+
+
+@pytest.mark.asyncio
+async def test_forced_nonce_loss_concurrent_single_flight_redial(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with _make_rig(tmp_path, monkeypatch, scenario="A") as rig:
+        counts = _install_courier_counters(rig, monkeypatch)
+        req = rig.open_prompt()
+        rig.entry.location_courier_nonce = ""
+
+        results = await asyncio.gather(
+            *(rig.phone_cancel(req, reason="declined") for _ in range(4))
+        )
+        bodies = [r.json() for r in results]
+        for r, b in zip(results, bodies):
+            assert r.status_code == 200, (r.status_code, r.text)
+            assert b.get("ok") is True, b
+            assert b.get("status") in ("cancelled", "ignored_stale"), b
+            assert "session_not_connected" not in r.text and "location_unavailable" not in r.text
+        assert sum(1 for b in bodies if b.get("status") == "cancelled") == 1
+        assert req.settled is True and req.state == "denied"
+        assert counts["dial"] <= 1, f"expected <=1 redial, saw {counts['dial']}"
+
+        await rig.wait_for_courier(timeout_s=3.0)
+        req2 = rig.open_prompt()
+        r2 = await rig.phone_provide(req2)
+        assert r2.status_code == 200 and r2.json().get("status") == "accepted", r2.text
+        assert counts["dial"] <= 1
+
+
+@pytest.mark.asyncio
+async def test_stale_reader_teardown_preserves_new_writer_binding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with _make_rig(tmp_path, monkeypatch, scenario="B") as rig:
+        pid = int(rig.live.record.pid)
+        w_old = rig.entry.writer
+        old_task = rig.dial_task
+        assert w_old is not None and old_task is not None
+
+        s_keep, s_new = socket.socketpair()
+        _r_new, w_new = await asyncio.open_connection(sock=s_new)
+        try:
+            n_new = "nonce-for-new-writer-binding-0123456789"
+            rig.entry.writer = w_new
+            rig.entry.location_courier_nonce = n_new
+            rig.dm._location_courier_nonces[pid] = (w_new, n_new)
+            w_old.close()
+            done, _pending = await asyncio.wait({old_task}, timeout=5.0)
+            assert old_task in done, "old _dial reader did not exit on closed writer"
+
+            assert rig.entry.writer is w_new
+            assert rig.entry.location_courier_nonce == n_new
+            pair = rig.dm._location_courier_nonces.get(pid)
+            assert pair is not None and pair[0] is w_new and pair[1] == n_new
+        finally:
+            w_new.close()
+            s_keep.close()
