@@ -107,10 +107,18 @@ QUESTION_ID_PREFIX = "recommend_"
 
 #: Kinds in the order their questions are asked (skills first: they are the most
 #: specific kind, and a model reading top-down spends its attention there;
-#: tools next to last and projects last — each is the exact reverse of
-#: ``context.KIND_DROP_ORDER``, so the reading order and the budget order agree:
-#: a kind the state's ladder gives back first is a kind asked about last).
-QUESTION_KIND_ORDER: tuple[ResourceKind, ...] = ("skill", "guide", "mcp", "tool", "project")
+#: tools third-to-last, teams fourth-to-last and projects last — each is the exact
+#: reverse of ``context.KIND_DROP_ORDER``, so the reading order and the budget
+#: order agree: a kind the state's ladder gives back first is a kind asked about
+#: last).
+QUESTION_KIND_ORDER: tuple[ResourceKind, ...] = (
+    "skill",
+    "guide",
+    "mcp",
+    "team",
+    "tool",
+    "project",
+)
 
 _OPTION_ID_SAFE = re.compile(r"[^A-Za-z0-9_.:-]+")
 
@@ -281,16 +289,35 @@ def build_questions(
             "mcp": "MCP server",
             "project": "project",
             "tool": "tool",
+            "team": "team",
         }[kind]
+        if kind == "team":
+            # Team-specific rubric on top of the standard 'none' tail: a team
+            # claims the session's speaker slot, so suggesting one for trivial
+            # or Q&A work has a far higher cost than a stray URL line. 'none'
+            # explicitly covers a user's refusal so the model reads opt-out
+            # intent from the message rather than needing a keyword denylist.
+            instructions = (
+                f"Which {kind_label}, if any, would actually help with the request above? "
+                "A team is a coordinated multi-agent roster (manager + specialist members + "
+                "domain briefs). Choose a team ONLY when the request is substantial, multi-step "
+                "work in that team's domain where a coordinated team materially helps (such as "
+                "implementing a complex feature, cross-cutting engineering, or multi-role "
+                f"delivery). Choose '{NONE_OPTION}' for simple Q&A, single-step tasks, casual "
+                "chat, or when the user asked NOT to attach or use a team, and do not pick one "
+                "merely because it exists."
+            )
+        else:
+            instructions = (
+                f"Which {kind_label}, if any, would actually help with the request above? "
+                f"Choose '{NONE_OPTION}' when none of them fits, and do not pick one merely "
+                "because it exists."
+            )
         questions.append(
             Question(
                 id=question_id,
                 kind="choice",
-                instructions=(
-                    f"Which {kind_label}, if any, would actually help with the request above? "
-                    f"Choose '{NONE_OPTION}' when none of them fits, and do not pick one merely "
-                    "because it exists."
-                ),
+                instructions=instructions,
                 criteria=criteria,
             )
         )
@@ -308,7 +335,7 @@ def collect_resources(
     """Map answers back to candidates, best first, capped.
 
     Ordering is by the model's own confidence in the pick, then by question
-    order (skills before guides before MCP servers before projects) as a stable
+    order (``QUESTION_KIND_ORDER``) as a stable
     tie-break — a model that is 51% sure about a skill and 95% about a guide
     should spend the first line of the block on the guide. Resources the model
     explicitly declined (``none``) contribute nothing, and a duplicate pick
@@ -346,13 +373,16 @@ def _top_probability(answer: Answer) -> float:
 def _recommendation_line(candidate: CandidateLike) -> str:
     """One body line of the advisory block.
 
-    Every kind but one renders as its URL: the URL is what the model reads
+    Every kind but two renders as its URL: the URL is what the model reads
     next, and the surfaces behind ``skill://``/``guide://``/``mcp://`` are all
-    readable. A project has no reader — ``project:<name>`` is a token for the
+    readable. A ``project`` has no reader — ``project:<name>`` is a token for the
     ``project`` tool, not a document — so its line also carries the row's own
     status and description (composed into ``description`` by the wiring, §8),
     which is the text that lets the model judge whether the project fits the
-    request at all.
+    request at all. A ``team`` is the second non-URL token line: ``team:<name>``
+    is not a ``read`` URL, so its line carries the team's summary plus the exact
+    advisory ``team(op='attach')`` call the agent MAY choose to make — never an
+    instruction to attach, and conditioned on the user not having declined one.
 
     ``session_factory._recommendation_line`` is a deliberate second copy: the
     turn path must not import this package, and the two renderers' outputs are
@@ -360,6 +390,12 @@ def _recommendation_line(candidate: CandidateLike) -> str:
     """
     if candidate.kind == "project" and candidate.description:
         return f"- {candidate.resource_url} — {candidate.description}"
+    if candidate.kind == "team" and candidate.description:
+        return (
+            f"- {candidate.resource_url} — {candidate.description} "
+            f"(attach with team op='attach' name='{candidate.name}' if it fits "
+            "and the user has not declined a team)"
+        )
     return f"- {candidate.resource_url}"
 
 

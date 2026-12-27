@@ -183,6 +183,371 @@ def test_operator_row_is_unknown_when_the_answer_lacked_the_section() -> None:
     assert "did not carry this check" in row["detail"]
 
 
+# The two public anchor keys of the operator report (2026-12-26): the Mac's
+# installed anchor was replaced (new Secure Enclave key) while the node still
+# pinned the old file-only one. The key id is public anchor data; the grouped
+# fingerprint a row prints is DERIVED from it (``_short_anchor_fp``).
+_OLD_ANCHOR_KEY_ID = "94a6a6c1110d773b208d122b8cb3fb1f"
+_OLD_ANCHOR_FP = "94A6-A6C1-110D-773B"
+_NEW_ANCHOR_KEY_ID = "780519de825b9f51252ac37af716ea81"
+_NEW_ANCHOR_FP = "7805-19DE-825B-9F51"
+
+
+def _local_anchor(monkeypatch: pytest.MonkeyPatch, key_id: str, *, signs: bool) -> None:
+    """Pin THIS device's anchor identity and whether it can sign — seams, not the host."""
+    monkeypatch.setattr(readiness, "local_anchor_identity", lambda: {"key_id": key_id})
+    monkeypatch.setattr(readiness, "_can_sign_here", lambda *a, **k: signs)
+
+
+def _peer_anchor(
+    key_id: str, *, verify_only: bool, level: str = "operator-presence", **over: Any
+) -> dict[str, Any]:
+    """A peer's ``operator`` fact: the anchor key id it pins and whether IT signs."""
+    return {
+        "level": level,
+        "reason": "ok",
+        "verify_only": verify_only,
+        "anchor_key_id": key_id,
+        **over,
+    }
+
+
+def test_operator_anchor_key_mismatch_refuses_the_ok_claim(monkeypatch) -> None:
+    """The reported defect: the signing Mac's key rotated, the node pins the old one."""
+    _local_anchor(monkeypatch, _NEW_ANCHOR_KEY_ID, signs=True)
+    row = readiness.operator_row(
+        _member(),
+        _facts(operator=_peer_anchor(_OLD_ANCHOR_KEY_ID, verify_only=True)),
+        peer_label="lop-remote-node-2",
+    )
+    assert row["ok"] is False, row
+    assert row["code"] == readiness.CODE_ANCHOR_KEY_MISMATCH
+    assert row["capability"] == readiness.CAPABILITY_OPERATOR_AUTHORITY
+    assert row["source"] == readiness.SOURCE_PEER
+    assert _OLD_ANCHOR_FP in row["detail"] and _NEW_ANCHOR_FP in row["detail"], row["detail"]
+    assert "refused there" in row["detail"], row["detail"]
+    remedy = " ".join(row["remedies"])
+    assert "lop-remote-node-2" in remedy and "again" in remedy, remedy
+    # MINOR-1: the register every other operator-authority remedy uses — no
+    # host-specific gesture (Touch ID) and no terminal command (§2.9).
+    assert "(one approval and one admin password prompt)" in remedy, remedy
+    assert "Touch ID" not in remedy, remedy
+    assert "`" not in remedy and "lop " not in remedy, remedy
+
+
+def test_operator_anchor_mismatch_derives_both_fingerprints_from_the_compared_key_ids(
+    monkeypatch,
+) -> None:
+    """MINOR-2: the row prints the digest it compared — never a peer-claimed fp."""
+    _local_anchor(monkeypatch, _NEW_ANCHOR_KEY_ID, signs=True)
+    row = readiness.operator_row(
+        _member(),
+        _facts(
+            operator=_peer_anchor(
+                _OLD_ANCHOR_KEY_ID, verify_only=True, anchor_spki_fp="DEAD-BEEF-0000-1111"
+            )
+        ),
+        peer_label="cloud-node-1",
+    )
+    assert row["code"] == readiness.CODE_ANCHOR_KEY_MISMATCH, row
+    assert _OLD_ANCHOR_FP in row["detail"] and _NEW_ANCHOR_FP in row["detail"], row["detail"]
+    assert "DEAD-BEEF" not in row["detail"], row["detail"]
+
+
+def test_operator_anchor_mismatch_read_from_the_node_names_this_machines_stale_anchor(
+    monkeypatch,
+) -> None:
+    """A verify-only viewer reading a signing peer: THIS device's anchor is the stale one."""
+    _local_anchor(monkeypatch, _OLD_ANCHOR_KEY_ID, signs=False)
+    row = readiness.operator_row(
+        _member(),
+        _facts(operator=_peer_anchor(_NEW_ANCHOR_KEY_ID, verify_only=False)),
+        peer_label="damians-mac",
+    )
+    assert row["ok"] is False and row["code"] == readiness.CODE_ANCHOR_KEY_MISMATCH, row
+    assert _OLD_ANCHOR_FP in row["detail"] and _NEW_ANCHOR_FP in row["detail"], row["detail"]
+    assert "refused here" in row["detail"], row["detail"]
+    remedy = " ".join(row["remedies"])
+    assert "this machine" in remedy and "damians-mac" in remedy, remedy
+    assert "(one approval and one admin password prompt)" in remedy, remedy
+    assert "Touch ID" not in remedy, remedy
+    assert "`" not in remedy and "lop " not in remedy, remedy
+
+
+def test_operator_anchor_mismatch_between_two_verify_only_nodes_claims_no_stale_side(
+    monkeypatch,
+) -> None:
+    """MAJOR-1: a verify-only VIEWER (a node running ``ready``) looking at a healthy
+    verify-only node. Neither side signs, so the row cannot say which anchor is
+    stale: no side is named broken, the remedy does not re-plant this device's key
+    on the peer, and the row still fails — the two nodes pin different operators.
+    """
+    _local_anchor(monkeypatch, _NEW_ANCHOR_KEY_ID, signs=False)
+    row = readiness.operator_row(
+        _member(),
+        _facts(operator=_peer_anchor(_OLD_ANCHOR_KEY_ID, verify_only=True)),
+        peer_label="lop-remote-node-2",
+    )
+    assert row["ok"] is False and row["code"] == readiness.CODE_ANCHOR_KEY_MISMATCH, row
+    assert _OLD_ANCHOR_FP in row["detail"] and _NEW_ANCHOR_FP in row["detail"], row["detail"]
+    assert "only one of them can be the operator's current key" in row["detail"], row["detail"]
+    assert "refused there" not in row["detail"], row["detail"]
+    remedy = " ".join(row["remedies"])
+    assert "set up operator authority on lop-remote-node-2" not in remedy, remedy
+    assert "again" not in remedy, remedy
+    assert "(one approval and one admin password prompt)" in remedy, remedy
+    assert "Touch ID" not in remedy, remedy
+    assert "`" not in remedy and "lop " not in remedy, remedy
+
+
+def test_operator_anchor_mismatch_between_two_signing_devices_claims_no_stale_side(
+    monkeypatch,
+) -> None:
+    """Two operator devices with their own keys: neither side is named stale either."""
+    _local_anchor(monkeypatch, _NEW_ANCHOR_KEY_ID, signs=True)
+    row = readiness.operator_row(
+        _member(),
+        _facts(operator=_peer_anchor(_OLD_ANCHOR_KEY_ID, verify_only=False)),
+        peer_label="damians-macbook",
+    )
+    assert row["ok"] is False and row["code"] == readiness.CODE_ANCHOR_KEY_MISMATCH, row
+    assert _OLD_ANCHOR_FP in row["detail"] and _NEW_ANCHOR_FP in row["detail"], row["detail"]
+    assert "only one of them can be the operator's current key" in row["detail"], row["detail"]
+    assert "refused there" not in row["detail"] and "refused here" not in row["detail"]
+    remedy = " ".join(row["remedies"])
+    assert "again" not in remedy, remedy
+    assert "(one approval and one admin password prompt)" in remedy, remedy
+    assert "Touch ID" not in remedy, remedy
+
+
+def test_operator_anchor_mismatch_names_a_file_only_peer_too(monkeypatch) -> None:
+    """NIT-3: the shared branch is not reachable only through ``operator-presence``."""
+    _local_anchor(monkeypatch, _NEW_ANCHOR_KEY_ID, signs=True)
+    row = readiness.operator_row(
+        _member(),
+        _facts(
+            operator=_peer_anchor(_OLD_ANCHOR_KEY_ID, verify_only=True, level="operator-file-only")
+        ),
+        peer_label="lop-remote-node-2",
+    )
+    assert row["ok"] is False and row["code"] == readiness.CODE_ANCHOR_KEY_MISMATCH, row
+    assert "refused there" in row["detail"], row["detail"]
+
+
+def test_operator_anchor_key_match_keeps_the_ok_row(monkeypatch) -> None:
+    _local_anchor(monkeypatch, _NEW_ANCHOR_KEY_ID, signs=True)
+    # A matching key is decided by the two key ids alone: the healthy path pays no
+    # keychain probe (the probe runs only on the mismatch branch).
+    monkeypatch.setattr(
+        readiness,
+        "_can_sign_here",
+        lambda *a, **k: pytest.fail("probed the signer for a matching anchor"),
+    )
+    row = readiness.operator_row(
+        _member(),
+        _facts(operator=_peer_anchor(_NEW_ANCHOR_KEY_ID, verify_only=True)),
+        peer_label="cloud-node-1",
+    )
+    assert row["ok"] is True and "code" not in row, row
+    assert row["detail"] == (
+        "operator authority is installed on cloud-node-1: approvals for offloaded "
+        "work can be signed from your devices"
+    )
+
+
+def test_operator_peer_without_an_anchor_key_id_reads_as_before(monkeypatch) -> None:
+    """An older peer omits the key id: "not knowable", never a mismatch."""
+    _local_anchor(monkeypatch, _NEW_ANCHOR_KEY_ID, signs=True)
+    row = readiness.operator_row(
+        _member(),
+        _facts(operator={"level": "operator-presence", "reason": "ok", "verify_only": True}),
+        peer_label="cloud-node-1",
+    )
+    assert row["ok"] is True and "code" not in row, row
+    assert row["detail"] == (
+        "operator authority is installed on cloud-node-1: approvals for offloaded "
+        "work can be signed from your devices"
+    )
+
+
+def test_operator_unknown_local_anchor_reads_as_before(monkeypatch) -> None:
+    """No readable anchor here: the comparison is not knowable, so unchanged."""
+    _local_anchor(monkeypatch, "", signs=False)
+    row = readiness.operator_row(
+        _member(),
+        _facts(operator=_peer_anchor(_OLD_ANCHOR_KEY_ID, verify_only=True)),
+        peer_label="cloud-node-1",
+    )
+    assert row["ok"] is True and "code" not in row, row
+
+
+def test_operator_anchor_mismatch_does_not_mask_an_uninstalled_peer(monkeypatch) -> None:
+    """A staged-only anchor already fails with its own code — unchanged."""
+    _local_anchor(monkeypatch, _NEW_ANCHOR_KEY_ID, signs=True)
+    row = readiness.operator_row(
+        _member(),
+        _facts(
+            operator={
+                "level": "spawn-capability-only",
+                "reason": "no anchor is installed",
+                "anchor_installed": True,
+                "anchor_key_id": _OLD_ANCHOR_KEY_ID,
+            }
+        ),
+        peer_label="cloud-node-1",
+    )
+    assert row["ok"] is False and row["code"] == readiness.CODE_NOT_INSTALLED, row
+
+
+def test_local_anchor_identity_reads_the_onboarding_trio(monkeypatch) -> None:
+    from local_operator.network import approvals
+
+    monkeypatch.setattr(
+        approvals,
+        "local_anchor_trio",
+        lambda *a, **k: {
+            "key_id": _NEW_ANCHOR_KEY_ID,
+            "spki_fp": _NEW_ANCHOR_FP,
+            "statement_digest": "d" * 64,
+            "spki": b"public",
+        },
+    )
+    # Only the key id is carried: the fingerprint a row prints is derived from it.
+    assert readiness.local_anchor_identity() == {"key_id": _NEW_ANCHOR_KEY_ID}
+
+
+def test_local_anchor_identity_is_empty_without_an_anchor_and_never_raises(monkeypatch) -> None:
+    from local_operator.network import approvals
+
+    monkeypatch.setattr(approvals, "local_anchor_trio", lambda *a, **k: None)
+    assert readiness.local_anchor_identity() == {"key_id": ""}
+
+    def _unreadable(*a: Any, **k: Any) -> Any:
+        raise OSError("anchor unreadable")
+
+    monkeypatch.setattr(approvals, "local_anchor_trio", _unreadable)
+    assert readiness.local_anchor_identity() == {"key_id": ""}
+
+
+def test_operator_fact_carries_this_devices_anchor_key_id(monkeypatch) -> None:
+    from local_operator import operator as operator_mod
+
+    _local_anchor(monkeypatch, _NEW_ANCHOR_KEY_ID, signs=True)
+    monkeypatch.setattr(
+        operator_mod,
+        "operator_authority_report",
+        lambda: {
+            "level": "operator-presence",
+            "reason": "ok",
+            "anchor_installed": True,
+            "anchor_root_owned": True,
+            "presence": True,
+        },
+    )
+    fact = readiness.operator_fact()
+    assert fact["anchor_key_id"] == _NEW_ANCHOR_KEY_ID
+    # MINOR-2: ONE digest travels — no claimed fingerprint beside the key id.
+    assert "anchor_spki_fp" not in fact, fact
+    assert fact["level"] == "operator-presence" and fact["verify_only"] is False
+
+
+def test_operator_fact_without_a_local_anchor_sends_empty_strings(monkeypatch) -> None:
+    from local_operator import operator as operator_mod
+
+    _local_anchor(monkeypatch, "", signs=False)
+    monkeypatch.setattr(
+        operator_mod,
+        "operator_authority_report",
+        lambda: {"level": "spawn-capability-only", "reason": "no anchor is installed"},
+    )
+    fact = readiness.operator_fact()
+    assert fact["anchor_key_id"] == "" and "anchor_spki_fp" not in fact, fact
+    assert fact["verify_only"] is False
+
+
+def test_anchor_mismatch_reaches_the_report_from_the_peers_own_facts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """NIT-2: the peer's ``collect_peer_facts`` answer flows through ``compose`` to the row."""
+    from local_operator import operator as operator_mod
+    from local_operator.network import identity, relay, store, types
+
+    viewer_root = tmp_path / "anchor-viewer"
+    peer_root = tmp_path / "anchor-peer"
+    viewer_root.mkdir()
+    peer_root.mkdir()
+    ident = identity.mint(viewer_root, name="anchor-viewer")
+    server = relay.RelayServer(
+        root=viewer_root,
+        identity=ident,
+        settings=relay.NetworkSettings(port=0, listen_address="127.0.0.1"),
+    )
+    peer_ident = identity.mint(peer_root, name="lop-remote-node-2")
+    record = types.NetworkRecord(
+        network_id=store.new_network_id(),
+        name="anchor-test",
+        created_by=ident.device_id,
+        self_device_id=ident.device_id,
+        self_role="admin",
+        self_capabilities=sorted(types.capabilities_for_role("admin")),
+    )
+    relay.admit(
+        record,
+        device_id=ident.device_id,
+        public_key=ident.public_key,
+        name=ident.name,
+        role="admin",
+        added_by=ident.device_id,
+        added_via="self",
+        persist=False,
+    )
+    relay.admit(
+        record,
+        device_id=peer_ident.device_id,
+        public_key=peer_ident.public_key,
+        name=peer_ident.name,
+        role="drive",
+        added_by=ident.device_id,
+        persist=False,
+    )
+    store.save(record, viewer_root)
+
+    monkeypatch.setattr(
+        operator_mod,
+        "operator_authority_report",
+        lambda: {
+            "level": "operator-presence",
+            "reason": "ok",
+            "anchor_installed": True,
+            "anchor_root_owned": True,
+            "presence": True,
+        },
+    )
+    # The PEER's own facts: a node pinning the OLD anchor, which cannot sign there.
+    monkeypatch.setattr(readiness, "local_anchor_identity", lambda: {"key_id": _OLD_ANCHOR_KEY_ID})
+    monkeypatch.setattr(readiness, "_can_sign_here", lambda *a, **k: False)
+    facts = readiness.collect_peer_facts(peer_root)
+    assert facts["operator"]["anchor_key_id"] == _OLD_ANCHOR_KEY_ID, facts["operator"]
+    assert facts["operator"]["verify_only"] is True, facts["operator"]
+
+    # The VIEWER holds the rotated key and signs with it.
+    monkeypatch.setattr(readiness, "local_anchor_identity", lambda: {"key_id": _NEW_ANCHOR_KEY_ID})
+    monkeypatch.setattr(readiness, "_can_sign_here", lambda *a, **k: True)
+    link = SimpleNamespace(peer_build={}, capabilities={wire.PEER_READINESS_V1})
+    monkeypatch.setattr(readiness, "_reachability_rows", lambda *_a, **_k: ([], link))
+    monkeypatch.setattr(readiness, "_ask_readiness", lambda *_a, **_k: (facts, ""))
+
+    payload = readiness.compose(server)
+    row = next(
+        item
+        for item in payload["checks"]
+        if item.get("capability") == readiness.CAPABILITY_OPERATOR_AUTHORITY
+    )
+    assert row["ok"] is False and row["code"] == readiness.CODE_ANCHOR_KEY_MISMATCH, row
+    assert row["device_name"] == "lop-remote-node-2"
+    assert _OLD_ANCHOR_FP in row["detail"] and _NEW_ANCHOR_FP in row["detail"], row["detail"]
+
+
 # ---------------------------------------------------------------------------
 # (c) git identity — the file read, git's own precedence
 # ---------------------------------------------------------------------------

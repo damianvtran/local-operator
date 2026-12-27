@@ -11,7 +11,8 @@ WHAT THIS LAYER IS
 
 Once per user message the harness asks a *decision model* — a model that answers
 typed questions rather than generating prose — which already-installed skills,
-guides and MCP servers might help. The answer is rendered as a short advisory
+guides, MCP servers, tools, projects (and, on a new unteamed chat's opening
+request, teams) might help. The answer is rendered as a short advisory
 block and appended to the prompt.
 
 WHAT IT IS NOT (AND MAY NEVER BECOME)

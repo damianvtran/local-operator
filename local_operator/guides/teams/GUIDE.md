@@ -328,11 +328,37 @@ As the manager:
 - Spin up the counts the roster names; do not invent extra copies.
 - Verify from a primary source before reporting done.
 
+## Agent self-assignment and System 1 team suggestions
+
+On a top-level session holding the `team` tool, you can manage YOUR OWN team assignment without asking the user to run `/team`:
+
+- `team(op='attach', name='<team>')` binds a registered team to this session (use `list` or `show` to discover names; `name` also resolves an alias). The active team is shown on the first line of `team(op='list')` (`active team: <name>` or `active team: none`).
+- `team(op='detach')` detaches this session's team.
+
+**Mid-turn effect.** Team briefs ride the system prompt's volatile tail, which is re-read before every provider call. An `attach` or `detach` therefore applies on the **next model step of the current turn** — no `/team` command, new turn, or new session needed, and the cached persona prefix is untouched. Late System 1 answers harvested on model step 2+ of the opening task can still be acted on.
+
+**Slot semantics (same as `/team`, issue #2014).** Attaching makes the team manager this session's speaker: it replaces any attached `/agent` profile (the receipt names the displaced profile or prior team via the shared replacement clause, never silently), and switching from one team to another replaces the prior team. While a team owns the slot, `agent` profile attaches are refused. Detaching frees the agent slot so `/agent` works again and returns the session to its base instructions from the next model step. `team(op='attach')` is `read`-tier (reversible local session state like `goal`), so it never raises a write-approval dialog mid-turn.
+
+**System 1 team suggestions and default opening auto-attach.** On a **brand-new chat's opening request**, when no team is attached (or was ever attached) and teams exist, System 1 evaluates `team` candidates in the same single classification call as skills/guides. By default (`classification.teamAutoAttach: true` with `classification.teamAutoAttachTimeoutMs` default **1000** ms, clamped `0`–`10000`), a non-skipped System 1 team pick that arrives within `teamAutoAttachTimeoutMs` auto-attaches **synchronously before model call #1's system blocks freeze** — `<team>` brief lands in model call #1's own system prompt with 0 extra tool calls and no mid-stream swap. This auto-attach attempt runs at most once per session.
+
+Whenever auto-attach does not attach (budget timeout, guard declined the attach, `teamAutoAttach: false`, or `teamAutoAttachTimeoutMs: 0`), `<resource_recommendations>` includes advisory lines **while the session remains unteamed and eligible** (they are suppressed once a team is actually attached, never merely because `teamAutoAttach` is true):
+
+```
+- team:lopdev — Ship local-operator features (roles: coder, reviewer) (attach with team op='attach' name='lopdev' if it fits and the user has not declined a team)
+```
+
+- **Suggestion-only mode:** set `classification.teamAutoAttach: false` or `classification.teamAutoAttachTimeoutMs: 0` to disable auto-attach completely and keep stock `waitMs` pre-call latency with advisory `team:` lines only. In advisory mode, attach with `team(op='attach', name='<team>')` only when a suggestion genuinely fits the user's request (substantial, multi-step work in that team's domain) AND the user has not asked to avoid teams.
+- **User opt-out:** if the user says "do not attach a team" (or similar), System 1 respects the opt-out and the agent must not attach one. A steer queued by the user before classification resolves (`_steering_queue` non-empty, e.g. `steer(..., delivery="queue")`) also blocks auto-attach.
+- **Detach at any time:** `team(op='detach')` or `/team clear` detaches and suppresses further System 1 team suggestions (and any auto-attach) for the rest of that session.
+- **Ignore** advisory suggestions when the task is simple Q&A or rosters do not fit.
+- Subagent, confined, unattended, and side-conversation sessions cannot self-attach (`team_control` is not bound for them); the user can still run `/team <name>` on a top-level session.
+
 ## Tools
 
 Use the `team` tool:
 
-- `list` / `show` — what exists and what it says
+- `list` / `show` — what exists and what it says (`list` also shows the active team first)
+- `attach` / `detach` — attach or detach a team on THIS session (`name` required for `attach`)
 - `create` / `update` — author or fix a team
 
 Permanent removal uses the separate `team_delete` tool. It is deliberately

@@ -2625,6 +2625,16 @@ class ToolContext(BaseModel):
     session_control: Callable[..., Awaitable[dict[str, Any]]] | None = Field(
         default=None, exclude=True, repr=False
     )
+    #: Host-bound live session team assignment (``Session._team_control``):
+    #: ``(action, *, name=None) -> dict`` for ``attach``/``detach``/``status`` on
+    #: THIS session. Declared per this class's contract (every capability a
+    #: built-in tool reads is declared, never probed as an undeclared extra) and
+    #: excluded from serialization because it mutates live session identity and
+    #: never belongs on a wire payload. Bound ONLY on self-attach-capable
+    #: top-level sessions (never subagents, confined, or unattended sessions).
+    team_control: Callable[..., dict[str, Any]] | None = Field(
+        default=None, exclude=True, repr=False
+    )
     #: Explicit remaining wall-clock budget callback (seconds), set ONLY on
     #: wall-capped autonomous sessions. ``None`` on interactive uncapped runs
     #: so foreground bash clamping and wall checkpoints are a strict no-op.

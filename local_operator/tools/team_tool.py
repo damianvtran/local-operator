@@ -105,15 +105,19 @@ class TeamOverride(BaseModel):
 class TeamParams(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    op: Literal["list", "show", "create", "update", "promote", "revert"] = Field(
-        description=(
-            "list/show: what teams exist and what they say; create/update: "
-            "author or fix a team; promote: copy THIS conversation's team into "
-            "the user's account; revert: undo an account save by its backup_id. "
-            "Use team_delete for irreversible removal."
+    op: Literal["list", "show", "create", "update", "promote", "revert", "attach", "detach"] = (
+        Field(
+            description=(
+                "list/show: what teams exist and what they say; attach: bind a team "
+                "to THIS session so you run as its manager; detach: remove the team "
+                "attached to THIS session; create/update: author or fix a team; "
+                "promote: copy THIS conversation's team into the user's account; "
+                "revert: undo an account save by its backup_id. "
+                "Use team_delete for irreversible removal."
+            )
         )
     )
-    name: str | None = Field(default=None, description="Team name (all ops but list).")
+    name: str | None = Field(default=None, description="Team name (all ops but list and detach).")
     description: str | None = Field(
         default=None,
         description="create/update: one line on what this team is for.",
@@ -396,12 +400,15 @@ async def _op_list(context: ToolContext | None, tool_call_id: str) -> ToolResult
         teams = registry.list_teams()
     except (TeamRegistryLockTimeout, TeamRegistryRecoveryError) as exc:
         return _error(tool_call_id, "team", str(exc))
+    header = _active_team_header(context)
     if not teams:
         body = (
             "no teams registered. Create one with op='create' after agreeing "
             "the manager, the roster, how they collaborate, and (if this "
             "instance owns a product) the project brief. Read guide://teams first."
         )
+        if header:
+            body = f"{header}\n\n{body}"
         return _text(tool_call_id, "team", body)
     # GROUP BY STORE (AC13 / U1): a conversation team and an account team have
     # different lifetimes, and a model choosing a roster must see which it is.
@@ -420,9 +427,114 @@ async def _op_list(context: ToolContext | None, tool_call_id: str) -> ToolResult
         body += "teams saved everywhere (your account):\n" + "\n".join(
             _row(team, context=context) for team in everywhere
         )
-    body += "\n\nlaunch with /team <name> <request>, or op='show' name='<name>'."
+    if header:
+        body = f"{header}\n\n{body}"
+    body += (
+        "\n\nattach to this session with op='attach' name='<name>', detach with "
+        "op='detach', or op='show' name='<name>' for briefs."
+    )
     text, spill = spill_truncate(body, "team", context)
     return _text(tool_call_id, "team", text, details=spill or None)
+
+
+def _active_team_header(context: ToolContext | None) -> str:
+    """``active team: <name>`` line for ``list`` when self-control is bound."""
+    control = getattr(context, "team_control", None) if context else None
+    if not callable(control):
+        return ""
+    try:
+        status = control("status")
+    except Exception:  # noqa: BLE001 — listing never breaks on a status read
+        return ""
+    if not isinstance(status, dict) or not status.get("ok"):
+        return ""
+    active = str(status.get("active_team") or "").strip()
+    return f"active team: {active or 'none'}"
+
+
+async def _op_attach(context: ToolContext | None, tool_call_id: str, name: str) -> ToolResult:
+    """Attach a registered team to THIS session through the host's door.
+
+    ``name`` is validated before ``team_control`` is consulted so a blank call
+    never touches session state. ``approval_tier`` stays ``read`` on the tool:
+    attaching is reversible local session state, never an external write.
+    """
+    clean = (name or "").strip()
+    if not clean:
+        return _error(tool_call_id, "team", "op='attach' needs 'name'.")
+    control = getattr(context, "team_control", None) if context else None
+    if not callable(control):
+        return _error(
+            tool_call_id,
+            "team",
+            "self-attaching a team is not available in this session (team "
+            "self-assignment is limited to top-level session owners). The user "
+            "can attach one with /team <name>.",
+        )
+    try:
+        result = control("attach", name=clean)
+    except Exception as exc:  # noqa: BLE001 — never raise into the tool loop
+        return _error(tool_call_id, "team", f"could not attach team {clean!r}: {exc}")
+    if not isinstance(result, dict) or not result.get("ok"):
+        error = (
+            str(result.get("error") or "could not attach team")
+            if isinstance(result, dict)
+            else "could not attach team"
+        )
+        return _error(tool_call_id, "team", error)
+    team_name = str(result.get("name") or clean)
+    shown = display_form(team_name, str(result.get("label") or ""))
+    manager = str(result.get("manager") or "")
+    clause = str(result.get("replaced_clause") or "")
+    if result.get("already_attached"):
+        body = (
+            f"team {identifier_text(context, shown)} is already attached to this "
+            f"session ({identifier_text(context, manager)} leads it); nothing "
+            "changed. Its briefs remain on this session's prompt tail."
+        )
+    else:
+        body = (
+            f"team {identifier_text(context, shown)} is attached to this session; "
+            f"{identifier_text(context, manager)} leads it and is now this "
+            f"session's speaker.{clause} Team briefs apply from the next model "
+            "step of this turn."
+        )
+    return _text(tool_call_id, "team", body, details=dict(result))
+
+
+async def _op_detach(context: ToolContext | None, tool_call_id: str) -> ToolResult:
+    """Detach the team currently attached to THIS session."""
+    control = getattr(context, "team_control", None) if context else None
+    if not callable(control):
+        return _error(
+            tool_call_id,
+            "team",
+            "detaching a team through this tool is not available in this session "
+            "(team self-assignment is limited to top-level session owners). The "
+            "user can detach one with /team clear.",
+        )
+    try:
+        result = control("detach")
+    except Exception as exc:  # noqa: BLE001 — never raise into the tool loop
+        return _error(tool_call_id, "team", f"could not detach the team: {exc}")
+    if not isinstance(result, dict) or not result.get("ok"):
+        error = (
+            str(result.get("error") or "could not detach the team")
+            if isinstance(result, dict)
+            else "could not detach the team"
+        )
+        return _error(tool_call_id, "team", error)
+    if result.get("was_attached"):
+        previous = str(result.get("previous_team") or "")
+        named = f" {identifier_text(context, previous)}" if previous else ""
+        body = (
+            f"detached team{named} from this session; it uses its base "
+            "instructions from the next model step, and the agent slot is free "
+            "(/agent works again)."
+        )
+    else:
+        body = "no team was attached, so nothing was detached."
+    return _text(tool_call_id, "team", body, details=dict(result))
 
 
 async def _op_show(
@@ -1165,6 +1277,10 @@ async def execute_team(
         return _error(tool_call_id, "team", f"op={params.op!r} needs 'name'.")
     if params.op == "list":
         return await _op_list(context, tool_call_id)
+    if params.op == "attach":
+        return await _op_attach(context, tool_call_id, str(params.name or ""))
+    if params.op == "detach":
+        return await _op_detach(context, tool_call_id)
     if params.op == "show":
         return await _op_show(
             context,
@@ -1277,11 +1393,16 @@ def build_team_tool(context: ToolContext) -> AgentTool | None:
         description=(
             "Reusable teams: a manager plus members (roles or specialists, "
             "with counts), plus collaboration and project briefs layered on "
-            "top of each member's own instructions. Find or author one; use "
-            "team_delete for irreversible removal. The user launches it with "
-            "/team <name> <request>."
+            "top of each member's own instructions. Discover with list/show, "
+            "author with create/update, attach one to THIS session with "
+            "op='attach' name='<team>' (its manager becomes your role from the "
+            "next model step) or detach with op='detach'. Use team_delete for "
+            "irreversible removal."
         ),
         parameters=TeamParams.model_json_schema(),
+        # WHY read-tier: self-attaching or detaching a team only moves reversible
+        # local session identity (like goal), never an external/account write.
+        # A write-approval dialog mid-turn would defeat seamless self-attach.
         approval_tier="read",
         concurrency="exclusive",
         interruptible=False,

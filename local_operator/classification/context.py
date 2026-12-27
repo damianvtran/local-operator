@@ -20,8 +20,8 @@ serialized state fits ``values.classification.maxStateChars``:
 
 1. drop ``context`` entirely;
 2. trim each candidate line to 120 chars, then to 60;
-3. drop the lowest-priority candidate kind (``project`` → ``tool`` → ``mcp`` →
-   ``guide`` → ``skill``);
+3. drop the lowest-priority candidate kind (``project`` → ``tool`` → ``team`` →
+   ``mcp`` → ``guide`` → ``skill``);
 4. truncate ``request`` to the remaining budget, appending a truncation marker.
 
 The order is the contract and it is also the right order: the context line is
@@ -84,7 +84,7 @@ from typing import Any, Literal, Protocol, TypeVar, cast, runtime_checkable
 
 from local_operator.classification.cascade import classification_section
 
-ResourceKind = Literal["skill", "guide", "mcp", "project", "tool"]
+ResourceKind = Literal["skill", "guide", "mcp", "project", "tool", "team"]
 
 
 @runtime_checkable
@@ -138,9 +138,21 @@ CANDIDATE_LINE_LIMITS: tuple[int, ...] = (120, 60)
 #: holds (its schema is loaded on every request), while an MCP/guide/skill
 #: line points at content the model would otherwise not read at all — so the
 #: tool line is the cheapest thing to give back after the project rows.
+#: ``team`` drops after ``project`` and ``tool`` and before ``mcp``/``guide``/
+#: ``skill``: a team line is an opening-chat nudge to adopt a roster the agent
+#: can still discover with ``team(op='list')``, so it must never crowd out the
+#: content lines (MCP/guide/skill) pointing at material the model would not
+#: otherwise read at all.
 #: ``recommend.QUESTION_KIND_ORDER`` is this tuple's exact reverse and the
 #: mirror is pinned by ``tests/unit/classification/test_recommend.py``.
-KIND_DROP_ORDER: tuple[ResourceKind, ...] = ("project", "tool", "mcp", "guide", "skill")
+KIND_DROP_ORDER: tuple[ResourceKind, ...] = (
+    "project",
+    "tool",
+    "team",
+    "mcp",
+    "guide",
+    "skill",
+)
 
 #: How each kind is keyed on the wire. The plural/`mcp_servers` spelling is the
 #: contract's (§5), matched rather than "improved": the model's rubric comes
@@ -152,6 +164,8 @@ KIND_TO_STATE_KEY: dict[ResourceKind, str] = {
     "project": "projects",
     # The session-management tools this session holds (``tool://`` rows).
     "tool": "tools",
+    # Team metadata summaries (``team:<name>`` rows), on new unteamed chats.
+    "team": "teams",
 }
 
 #: The inverse, for filtering a cached roster by dropped kind.
@@ -172,7 +186,10 @@ class Candidate:
     remote-authored. Config-authored or remote-authored prose in here re-opens
     the prompt-injection surface that ``mcp/resources.py`` deliberately excludes
     — the option text is the one part of the request the model treats as a
-    rubric rather than as data.
+    rubric rather than as data. A ``team`` row follows the ``project``
+    precedent: the operator's OWN local team registry metadata (``description``
+    plus roster role names, never hydrated brief files and never
+    remote-authored prose).
     """
 
     kind: ResourceKind
@@ -559,7 +576,7 @@ def _ladder(
 ) -> list[tuple[str | None, int | None, frozenset[ResourceKind]]]:
     """The cumulative rungs, in the contract's order (§5 steps 1-3).
 
-    Built eagerly (it is at most seven small tuples) so the ladder is one
+    Built eagerly (it is at most ten small tuples) so the ladder is one
     readable list a reviewer can diff against the contract instead of a nest of
     loops whose order is implicit in the control flow.
     """
