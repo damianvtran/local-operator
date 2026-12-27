@@ -2393,7 +2393,7 @@ z
    </g>
    <g id="text_21">
     <!-- 0.732× (-26.8%) | P=9.0e-05 (***) · W=4.3e-04 (***) -->
-    <g style="fill: #047857" transform="translate(405.603652 240.554132) scale(0.084 -0.084)">
+    <g style="fill: #0f766e" transform="translate(405.603652 240.554132) scale(0.084 -0.084)">
      <use xlink:href="#DejaVuSans-Bold-13"/>
      <use xlink:href="#DejaVuSans-Bold-11" transform="translate(69.578125 0)"/>
      <use xlink:href="#DejaVuSans-Bold-1a" transform="translate(107.5625 0)"/>
@@ -2449,7 +2449,7 @@ z
    </g>
    <g id="text_22">
     <!-- 0.699× (-30.1%) | P=3.8e-04 (***) · W=6.1e-04 (***) -->
-    <g style="fill: #047857" transform="translate(405.603652 273.092927) scale(0.084 -0.084)">
+    <g style="fill: #0f766e" transform="translate(405.603652 273.092927) scale(0.084 -0.084)">
      <use xlink:href="#DejaVuSans-Bold-13"/>
      <use xlink:href="#DejaVuSans-Bold-11" transform="translate(69.578125 0)"/>
      <use xlink:href="#DejaVuSans-Bold-19" transform="translate(107.5625 0)"/>
@@ -4006,7 +4006,7 @@ L 849.412516 223.370057
 L 849.412516 205.87968 
 L 816.153389 205.87968 
 z
-" clip-path="url(#p56490a9903)" style="fill: #1d4ed8; stroke: #ffffff; stroke-width: 0.6; stroke-linejoin: miter"/>
+" clip-path="url(#p56490a9903)" style="fill: url(#h95988de731); stroke: #ffffff; stroke-width: 0.6; stroke-linejoin: miter"/>
    </g>
    <g id="patch_16">
     <path d="M 816.153389 240.860434 
@@ -4014,7 +4014,7 @@ L 857.785025 240.860434
 L 857.785025 223.370057 
 L 816.153389 223.370057 
 z
-" clip-path="url(#p56490a9903)" style="fill: #d95f02; stroke: #ffffff; stroke-width: 0.6; stroke-linejoin: miter"/>
+" clip-path="url(#p56490a9903)" style="fill: url(#hdb7b3678f3); stroke: #ffffff; stroke-width: 0.6; stroke-linejoin: miter"/>
    </g>
    <g id="text_44">
     <!-- $1.07 -->
@@ -5568,5 +5568,91 @@ z
   <clipPath id="p56490a9903">
    <rect x="816.153389" y="87.048" width="338.669011" height="270.072"/>
   </clipPath>
+ </defs>
+ <defs>
+  <pattern id="h95988de731" patternUnits="userSpaceOnUse" x="0" y="0" width="72" height="72">
+   <rect x="0" y="0" width="73" height="73" fill="#1d4ed8"/>
+   <path d="M -36 36 
+L 36 -36 
+M -32 40 
+L 40 -32 
+M -28 44 
+L 44 -28 
+M -24 48 
+L 48 -24 
+M -20 52 
+L 52 -20 
+M -16 56 
+L 56 -16 
+M -12 60 
+L 60 -12 
+M -8 64 
+L 64 -8 
+M -4 68 
+L 68 -4 
+M 0 72 
+L 72 0 
+M 4 76 
+L 76 4 
+M 8 80 
+L 80 8 
+M 12 84 
+L 84 12 
+M 16 88 
+L 88 16 
+M 20 92 
+L 92 20 
+M 24 96 
+L 96 24 
+M 28 100 
+L 100 28 
+M 32 104 
+L 104 32 
+M 36 108 
+L 108 36 
+" style="fill: #ffffff; stroke: #ffffff; stroke-width: 1.0; stroke-linecap: butt; stroke-linejoin: miter"/>
+  </pattern>
+  <pattern id="hdb7b3678f3" patternUnits="userSpaceOnUse" x="0" y="0" width="72" height="72">
+   <rect x="0" y="0" width="73" height="73" fill="#d95f02"/>
+   <path d="M -36 36 
+L 36 -36 
+M -32 40 
+L 40 -32 
+M -28 44 
+L 44 -28 
+M -24 48 
+L 48 -24 
+M -20 52 
+L 52 -20 
+M -16 56 
+L 56 -16 
+M -12 60 
+L 60 -12 
+M -8 64 
+L 64 -8 
+M -4 68 
+L 68 -4 
+M 0 72 
+L 72 0 
+M 4 76 
+L 76 4 
+M 8 80 
+L 80 8 
+M 12 84 
+L 84 12 
+M 16 88 
+L 88 16 
+M 20 92 
+L 92 20 
+M 24 96 
+L 96 24 
+M 28 100 
+L 100 28 
+M 32 104 
+L 104 32 
+M 36 108 
+L 108 36 
+" style="fill: #ffffff; stroke: #ffffff; stroke-width: 1.0; stroke-linecap: butt; stroke-linejoin: miter"/>
+  </pattern>
  </defs>
 </svg>

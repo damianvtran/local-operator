@@ -926,7 +926,7 @@ def build_fig1_headline_bars(
         left=0.058,
         right=0.980,
         top=0.392,
-        bottom=0.125,
+        bottom=0.135,
         wspace=0.22,
     )
 
@@ -936,14 +936,18 @@ def build_fig1_headline_bars(
     d20_sol = summary["dev20_dual_model_canary"]["sol62"]
     d20_x = summary["dev20_dual_model_canary"]["secondary_cross_model_pooled"]
 
-    total_priced = sum(int(e["priced_requests"]) for e in episodes)
+    fig1_priced = sum(
+        int(st["components"]["lop"]["priced_requests"])
+        + int(st["components"]["peer"]["priced_requests"])
+        for st in (s82, sol_pre, d20_son, d20_sol)
+    )
     sha_short = summary["local_operator_commit"][:11]
     save_pct_82 = abs(float(s82["cost"]["pct_change"]))
 
     fig.suptitle(
         f"OSWorld 2.1 (Gen 35): Same-Model Head-to-Head Comparison "
-        f"({save_pct_82:.0f}% Lower Cost at Matched-to-Higher Accuracy)",
-        fontsize=15.0,
+        f"(−{save_pct_82:.0f}% Primary offline-82 Cost; Accuracy Deltas ns at K=1)",
+        fontsize=14.6,
         fontweight="bold",
         color=C_SLATE,
         y=0.968,
@@ -953,7 +957,7 @@ def build_fig1_headline_bars(
         0.933,
         f"local-operator {summary['local_operator_version']} ({sha_short}) "
         f"vs. Claude Code 2.1.337 (Claude Sonnet 5.5) & Codex CLI 0.174.0 (GPT-6.2 Sol)  |  "
-        f"Judge/Sim: claude-sonnet-4.6  |  {total_priced:,} priced calls",
+        f"Judge/Sim: claude-sonnet-4.6  |  {fig1_priced:,} plotted priced calls",
         ha="center",
         fontsize=9.8,
         color=C_MUTED,
@@ -1211,6 +1215,8 @@ def build_fig1_headline_bars(
         ax.set_ylim(0.0, ylim_hi)
         if yticks is not None:
             ax.set_yticks(yticks)
+        if metric == "partial":
+            ax.spines["left"].set_bounds(0.0, 100.0)
         if metric == "cost":
             ax.yaxis.set_major_formatter(mticker.FormatStrFormatter("$%.2f"))
         else:
@@ -1291,11 +1297,13 @@ def build_fig1_headline_bars(
 
     x_cost_pct = d20_x["cost"]["pct_change"]
     x_cost_p = d20_x["cost"]["cluster_perm_delta_p"]
+    x_bin_d = d20_x["binary"]["delta_pp"]
+    x_bin_p = d20_x["binary"]["cluster_perm_p"]
     x_part_d = d20_x["partial"]["delta_pp"]
     x_part_p = d20_x["partial"]["cluster_perm_p"]
     fig.text(
         0.5,
-        0.012,
+        0.015,
         "Error bars: arm-level 95% CIs (Wilson for binary; 10k seeded bootstrap for cost & "
         "partial). Brackets show within-task paired two-sided 100k permutation p-values "
         "(cPerm; * p < 0.05, ** p < 0.01, *** p < 0.001, ns ≥ 0.05).\n"
@@ -1303,12 +1311,13 @@ def build_fig1_headline_bars(
         "between-task variance. †GPT-6.2 Sol offline-82 halted after "
         f"{sol_pre['n_pairs']} clean pairs by upstream OpenAI/OpenRouter HTTP 403 "
         "(hatched bars; early-finishing subset).\n"
-        f"Secondary cross-model Dev20 pooling ({d20_x['n_pairs']} pairs / "
-        f"{d20_x['n_task_clusters']} unique task clusters, never pooled with offline-82): "
+        f"Secondary cross-model Dev20 ({d20_x['n_pairs']} pairs / "
+        f"{d20_x['n_task_clusters']} task clusters, never pooled with offline-82): "
         f"Cost {x_cost_pct:+.1f}% (p={fmt_p(x_cost_p)} {sig_stars(x_cost_p)}), "
-        f"Mean Partial {x_part_d:+.1f} pp (p={fmt_p(x_part_p)} {sig_stars(x_part_p)}).",
+        f"Binary {x_bin_d:+.1f} pp (p={fmt_p(x_bin_p)} {sig_stars(x_bin_p)}), "
+        f"Partial {x_part_d:+.1f} pp (p={fmt_p(x_part_p)} {sig_stars(x_part_p)}).",
         ha="center",
-        fontsize=7.9,
+        fontsize=8.3,
         color=C_MUTED,
         linespacing=1.28,
     )
@@ -1324,6 +1333,23 @@ def build_fig2_frontier(
 ) -> None:
     """Figure 2: Redesigned, Ultra-Legible 1x2 Combined Cost x Performance Frontier Matrix."""
     plt, mticker, Line2D, FancyArrowPatch, _ = _mpl()
+    from matplotlib.legend_handler import HandlerPatch
+
+    class _ArrowLegendHandler(HandlerPatch):
+        def create_artists(
+            self, legend, orig_handle, xdescent, ydescent, width, height, fontsize, trans
+        ):
+            p = FancyArrowPatch(
+                (xdescent, ydescent + 0.5 * height),
+                (xdescent + width, ydescent + 0.5 * height),
+                arrowstyle="-|>,head_length=5.5,head_width=3.2",
+                color=C_SLATE,
+                linewidth=2.0,
+                mutation_scale=1.0,
+            )
+            p.set_transform(trans)
+            return [p]
+
     fig = plt.figure(figsize=(16.0, 7.8), dpi=150)
     gs = fig.add_gridspec(
         1,
@@ -1340,12 +1366,16 @@ def build_fig2_frontier(
     d20_son = summary["dev20_dual_model_canary"]["sonnet55"]
     d20_sol = summary["dev20_dual_model_canary"]["sol62"]
     save_pct_82 = abs(float(s82["cost"]["pct_change"]))
-    total_priced = sum(int(e["priced_requests"]) for e in episodes)
+    fig2_priced = sum(
+        int(st["components"]["lop"]["priced_requests"])
+        + int(st["components"]["peer"]["priced_requests"])
+        for st in (s82, d20_son, d20_sol)
+    )
 
     fig.suptitle(
         f"OSWorld 2.1 (Gen 35): Combined Cost × Performance Frontier "
-        f"({save_pct_82:.0f}% Lower Cost at Matched-to-Higher Accuracy)",
-        fontsize=14.8,
+        f"(−{save_pct_82:.0f}% Primary offline-82 Cost; Accuracy Deltas ns at K=1)",
+        fontsize=14.4,
         fontweight="bold",
         color=C_SLATE,
         y=0.958,
@@ -1356,7 +1386,7 @@ def build_fig2_frontier(
         "Each arrow traces the exact paired move from Peer CLI (○ open circle) → "
         f"local-operator {summary['local_operator_version']} (● filled circle) "
         f"on identical tasks  |  All three complete waves move up-left  |  "
-        f"{total_priced:,} metered calls",
+        f"{fig2_priced:,} plotted priced calls",
         ha="center",
         fontsize=9.6,
         color=C_MUTED,
@@ -1422,8 +1452,8 @@ def build_fig2_frontier(
                 delta_str = f"Partial {st['partial']['delta_pp']:+.1f} pp{acc_tag}"
 
             # Translucent matching-color 95% CI crosshairs keep the trajectories dominant
-            lw_ci = 1.65 if is_primary else 1.15
-            alpha_ci = 0.36 if is_primary else 0.24
+            lw_ci = 1.65 if is_primary else 1.2
+            alpha_ci = 0.45 if is_primary else 0.34
             ms_peer = 11.2 if is_primary else 9.0
             ms_lop = 12.2 if is_primary else 9.8
 
@@ -1452,10 +1482,18 @@ def build_fig2_frontier(
                 zorder=2,
             )
 
+            # Gentle curve on Panel B's secondary Dev20 Sonnet arrow separates it
+            # visually from the nearly collinear primary offline-82 solid shaft.
+            conn = (
+                "arc3,rad=-0.10"
+                if (metric == "partial" and (not is_primary) and ("Sonnet" in lbl))
+                else "arc3,rad=0.0"
+            )
             arrow = FancyArrowPatch(
                 (px, py),
                 (lx, ly),
                 arrowstyle="-|>,head_length=8.5,head_width=4.8",
+                connectionstyle=conn,
                 color=col,
                 linewidth=3.1 if is_primary else 2.2,
                 linestyle="-" if is_primary else "--",
@@ -1499,14 +1537,14 @@ def build_fig2_frontier(
                     anchor_xy = (0.95, 38.2)
                     ann_x, ann_y = 1.43, 52.5
                 else:
-                    anchor_xy = (0.95, 70.7)
+                    anchor_xy = (0.86, 71.5)
                     ann_x, ann_y = 1.44, 84.5
             elif "Sonnet" in lbl:
                 if metric == "binary":
                     anchor_xy = (1.03, 20.5)
                     ann_x, ann_y = 0.72, 6.2
                 else:
-                    anchor_xy = (1.10, 67.8)
+                    anchor_xy = (1.10, 66.6)
                     ann_x, ann_y = 1.44, 48.0
             else:
                 if metric == "binary":
@@ -1562,6 +1600,12 @@ def build_fig2_frontier(
         (42.0, 104.0),
     )
 
+    arrow_proxy = FancyArrowPatch(
+        (0, 0),
+        (1, 0),
+        color=C_SLATE,
+        label="Arrow: Peer → local-operator paired shift",
+    )
     legend_handles = [
         Line2D(
             [0],
@@ -1585,16 +1629,7 @@ def build_fig2_frontier(
             markersize=9.6,
             label=f"local-operator {summary['local_operator_version']} (filled circle)",
         ),
-        Line2D(
-            [0, 1],
-            [0, 0],
-            color=C_SLATE,
-            lw=2.2,
-            marker=">",
-            markersize=6.5,
-            markevery=[1],
-            label="Arrow: Peer → local-operator paired shift",
-        ),
+        arrow_proxy,
         Line2D(
             [0],
             [0],
@@ -1622,6 +1657,7 @@ def build_fig2_frontier(
     ]
     fig.legend(
         handles=legend_handles,
+        handler_map={FancyArrowPatch: _ArrowLegendHandler()},
         loc="upper center",
         bbox_to_anchor=(0.5, 0.880),
         ncol=3,
@@ -1741,6 +1777,11 @@ def build_fig3_spend_ratio_and_cpp(
         stat_str = (
             f"{r:.3f}× ({pct:+.1f}%) | " f"P={fmt_p(p_perm)} ({st_p}) · W={fmt_p(p_wilc)} ({st_w})"
         )
+        is_trunc_row = "†" in _label
+        if r < 1.0 and st_p != "ns":
+            txt_col = C_TEAL if is_trunc_row else C_WIN
+        else:
+            txt_col = C_MUTED
         ax_a.text(
             1.13,
             y,
@@ -1749,7 +1790,7 @@ def build_fig3_spend_ratio_and_cpp(
             ha="left",
             fontsize=8.4,
             fontweight="bold" if (st_p != "ns" or st_w != "ns") else "normal",
-            color=C_WIN if (r < 1.0 and st_p != "ns") else C_MUTED,
+            color=txt_col,
         )
 
     ax_a.set_yticks(y_pos)
@@ -1791,6 +1832,7 @@ def build_fig3_spend_ratio_and_cpp(
         ul = float(st["cost"]["usd_per_solved_lop"])
         up = float(st["cost"]["usd_per_solved_peer"])
         pct = 100.0 * (ul / up - 1.0)
+        bar_hatch = "///" if "†" in _label else None
         ax_b.barh(
             y + h / 2,
             ul,
@@ -1798,6 +1840,7 @@ def build_fig3_spend_ratio_and_cpp(
             color=C_LOP,
             edgecolor="#FFFFFF",
             linewidth=0.6,
+            hatch=bar_hatch,
             zorder=3,
             label=f"local-operator {summary['local_operator_version']}" if idx == 0 else None,
         )
@@ -1808,6 +1851,7 @@ def build_fig3_spend_ratio_and_cpp(
             color=C_PEER,
             edgecolor="#FFFFFF",
             linewidth=0.6,
+            hatch=bar_hatch,
             zorder=3,
             label="Peer CLI (Claude Code / Codex)" if idx == 0 else None,
         )
@@ -2316,7 +2360,7 @@ def build_fig4_cost_efficiency(
     ax_d.set_title("D. Offline-82 Sonnet 5.5 Efficiency Profile (% of Claude Code)", pad=9)
     ax_d.legend(
         handles=[
-            Patch(facecolor=C_WIN, label="Tested primary endpoint (p < 0.01)"),
+            Patch(facecolor=C_WIN, label="Tested endpoint (p < 0.01)"),
             Patch(facecolor=C_LOP, label="Component / descriptive metric"),
         ],
         loc="upper center",
@@ -2774,12 +2818,12 @@ def main() -> None:
         )
         return
 
+    _configure_mpl()
     args.out_json.parent.mkdir(parents=True, exist_ok=True)
     args.out_json.write_text(
         json.dumps(summary, indent=2, sort_keys=False) + "\n", encoding="utf-8"
     )
 
-    _configure_mpl()
     args.fig_dir.mkdir(parents=True, exist_ok=True)
     build_fig1_headline_bars(
         summary,
