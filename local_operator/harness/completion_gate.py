@@ -2925,10 +2925,21 @@ WARM_EVIDENCE_VERIFY_MIN_TOOL_CALLS = 3
 WARM_EVIDENCE_VERIFY_MIN_WALL_S = 60.0
 #: Minimum remaining USD headroom (when capped) to run Step 2.35 warm verify.
 WARM_EVIDENCE_VERIFY_MIN_USD = 0.10
-#: Scoped request budget for Step 2.35 warm verify (counting-only when uncapped).
+#: Scoped request budget for Step 2.35 warm verify when host anomalies exist
+#: (counting-only when uncapped).
 WARM_EVIDENCE_VERIFY_BUDGET_REQUESTS = 10
+#: Adaptive initial request budget for clean-evidence Step 2.35 warm verify
+#: (only ``post_last_mutation_read_checks < 2``; no host anomalies). Four
+#: requests preserve the 1-shot anti-rubber-stamp nudge on Request 1 and allow
+#: one real repair step on Request 2 to trigger adaptive extension to 8.
+WARM_EVIDENCE_VERIFY_CLEAN_INITIAL_BUDGET = 4
+#: One-shot request extension granted when clean-evidence WEV performs a real
+#: workspace/GUI/MCP mutation (extends ``4 -> 8``).
+WARM_EVIDENCE_VERIFY_ADAPTIVE_EXTENSION = 4
+#: Maximum request ceiling for adaptive clean-evidence WEV.
+WARM_EVIDENCE_VERIFY_ADAPTIVE_MAX_CAP = 8
 #: Minimum read/inspection checks strictly after the last mutation to permit a
-#: clean 1-turn zero-tool fast exit when all $0 host evidence is clean.
+#: clean-skip (0 extra LLM calls) when all $0 host evidence is clean.
 WARM_EVIDENCE_VERIFY_FAST_EXIT_READ_CHECKS = 2
 #: Maximum host-rendered contact-sheet images attached to Step 2.35 warm verify.
 WARM_EVIDENCE_VERIFY_MAX_INITIAL_IMAGES = 2
@@ -2941,8 +2952,15 @@ EARLY_SURRENDER_MIN_WALL_S = 600.0
 EARLY_SURRENDER_MIN_USD = 2.0
 
 _EARLY_SURRENDER_STOPPING_RE = re.compile(
-    r"\b(?:stopping|pausing|halting|ending|wrapping\s+up|leaving\s+it)\s+"
-    r"(?:here|now|at\s+this\s+point|for\s+now)\b",
+    r"\b(?:(?:stopping|pausing|halting|ending|wrapping\s+up|leaving\s+it)\s+"
+    r"(?:here|there|now|at\s+this\s+point|for\s+now)|"
+    r"(?:i've|i\s+have|we've|we\s+have|i|we)\s+stopped\s+"
+    r"(?:here|there|now|at\s+this\s+point|for\s+now))\b",
+    re.IGNORECASE,
+)
+_EARLY_SURRENDER_CANT_FINISH_RE = re.compile(
+    r"\b(?:don't|do\s+not)\s+think\s+(?:i|we)\s+can\s+"
+    r"(?:finish|complete|beat|clear|solve|pass|reach)\b",
     re.IGNORECASE,
 )
 _EARLY_SURRENDER_INCOMPLETE_CUE_RE = re.compile(
@@ -2959,9 +2977,10 @@ _EARLY_SURRENDER_PARTIAL_COUNT_RE = re.compile(
     re.IGNORECASE,
 )
 _EARLY_SURRENDER_UNFINISHED_MILESTONE_RE = re.compile(
-    r"\b(?:i|we|still)\s+(?:still\s+)?(?:haven't|have\s+not|didn't|did\s+not)\s+"
+    r"(?:(?:\b(?:i|we|still)\s+(?:still\s+)?)|^)(?:haven't|have\s+not|didn't|did\s+not)\s+"
     r"(?:yet\s+)?(?:completed?|finished?|beaten?|cleared?|solved?|passed?|reached?)\s+"
-    r"(?:the\s+)?(?:remaining|rest\s+of|all|final|target|next|level|stage|step|goal|task)\b",
+    r"(?:(?:the\s+)?(?:remaining|rest\s+of|all|final|target|next|level|stage|step|goal|task)\b|"
+    r"[\"'`][^\"'`\n]{1,60}[\"'`])",
     re.IGNORECASE,
 )
 _EARLY_SURRENDER_RESOLVED_HISTORY_RE = re.compile(
@@ -2980,7 +2999,8 @@ _EARLY_SURRENDER_EXEMPTION_RE = re.compile(
     r"401\s+unauthorized|403\s+forbidden|server\s+unavailable|service\s+unavailable|"
     r"connection\s+refused|read-?only\s+filesystem|out\s+of\s+credits|quota\s+exceeded|"
     r"no\s+api\s+key|missing\s+api\s+key|out\s+of\s+time|time\s+limit|budget\s+exhausted|"
-    r"spend\s+limit|wall[- ]clock\s+limit)\b",
+    r"spend\s+limit|wall[- ]clock\s+limit|"
+    r"http\s*5\d\d|internal\s+server\s+error|bad\s+gateway|empty\s+(?:api\s+)?response)\b",
     re.IGNORECASE,
 )
 _EARLY_SURRENDER_SENTENCE_SCOPE_EXEMPTION_RE = re.compile(
@@ -2997,7 +3017,7 @@ _EARLY_SURRENDER_LEADING_NEGATION_RE = re.compile(
 )
 _EARLY_SURRENDER_LEFT_HEAD_RE = re.compile(r"^(?:left|leaving)\b", re.IGNORECASE)
 _EARLY_SURRENDER_UNCOMPLETED_ACTION_RE = re.compile(
-    r"\b(?:"
+    r"(?:\b(?:"
     r"remain(?:s|ed|ing)?\s+"
     r"(?:unbooked|unsubmitted|unplaced|uncompleted|unpurchased|unpaid|unsent|unfilled)"
     r"|(?:i|we)\s+(?:did\s+not|didn't|have\s+not|haven't)\s+(?:actually\s+)?"
@@ -3008,12 +3028,38 @@ _EARLY_SURRENDER_UNCOMPLETED_ACTION_RE = re.compile(
     r"payment|registration|application)\s+)?"
     r"(?:order|booking|reservation|checkout|payment|form|submission|"
     r"request|application|purchase|ticket|registration|entry|entries)s?"
-    r"|(?:i|we)\s+(?:did\s+not|didn't|have\s+not|haven't)\s+(?:actually\s+)?"
-    r"submit(?:ted)?(?:\s+(?:it|them))?(?:\s+yet)?"
-    r"(?=\s*(?:$|[.!?,;:\)]|\b(?:because|since|as|so|due|for\s+now)\b))"
     r"|(?:left|leaving)\s+(?:the\s+|an?\s+|this\s+|that\s+|[\w'/-]+\s+){0,4}"
     r"(?:unsubmitted|unbooked|unplaced|uncompleted|unpaid|unsent|unpurchased)"
+    r")|"
+    r"(?:(?:\b(?:i|we)\s+)|^)(?:did\s+not|didn't|have\s+not|haven't)\s+(?:actually\s+)?"
+    r"(?:pay|paid|check\s*out|checked\s*out|book(?:ed)?|purchase[d]?|confirm(?:ed)?|"
+    r"place[d]?|submit(?:ted)?|finalize[d]?)"
+    r"(?:\s+(?:it|them|for\s+(?:it|them|this|that|the\s+[\w-]+)))?"
+    r"(?:\s+yet)?"
+    r"(?=\s*(?:$|[.!?,;:\)]|\b(?:because|since|as|so|due|for\s+now|and|but)\b))"
+    r"|\b(?:and|but)\s+(?:did\s+not|didn't|have\s+not|haven't)\s+(?:actually\s+)?"
+    r"(?:pay|paid|check\s*out|checked\s*out)"
+    r"(?:\s+(?:it|them|for\s+(?:it|them|this|that|the\s+[\w-]+)))?"
+    r"(?:\s+yet)?"
+    r"(?=\s*(?:$|[.!?,;:\)]|\b(?:because|since|as|so|due|for\s+now|and|but)\b))"
     r")\b",
+    re.IGNORECASE,
+)
+# Deliberately omits "real" so "no real payment" stays exempted via _EARLY_SURRENDER_EXEMPTION_RE.
+_EARLY_SURRENDER_PASSIVE_UNCOMPLETED_TX_RE = re.compile(
+    r"\bno\s+(?:final\s+|actual\s+)?(?:payment|payments|order|orders|booking|bookings|"
+    r"reservation|reservations|purchase|purchases|ticket|tickets|checkout|"
+    r"transaction|transactions|submission|submissions|charge|charges)\s+"
+    r"(?:was|were|has\s+been|have\s+been|is|are)\s+"
+    r"(?:made|placed|completed|confirmed|submitted|booked|issued|purchased|"
+    r"processed|finalized)\b",
+    re.IGNORECASE,
+)
+_EARLY_SURRENDER_PENDING_STATE_RE = re.compile(
+    r"\b(?:still(?:\s+(?:shows?|showing|reads?|reading|displays?|displaying|is|are|remains?|in))?|"
+    r"remains?(?:\s+(?:in|as|at))?)\s+(?:a\s+|the\s+|status\s+)?['\"`*]?"
+    r"(?:pending\s+(?:payment|confirmation|submission|checkout|approval|booking|order)|"
+    r"awaiting\s+(?:payment|confirmation|checkout)|unpaid)\b",
     re.IGNORECASE,
 )
 _EARLY_SURRENDER_EMPTY_COMPONENT_RE = re.compile(
@@ -3038,13 +3084,29 @@ _BENIGN_EMPTY_OF_SUFFIX_RE = re.compile(
 )
 _EARLY_SURRENDER_UNFIXED_DEFECT_RE = re.compile(
     r"\b(?:"
-    r"(?:weak\s+spot|defect|flaw|issue|bug|overlap|clipping|mismatch|"
-    r"discrepanc(?:y|ies)|artifact|imperfection)s?\b"
+    r"(?:(?:roughest|weakest|weak)\s+(?:spot|area|part|seam|edge|region|section)s?|"
+    r"(?:defect|flaw|issue|bug|overlap|clipping|mismatch|"
+    r"discrepanc(?:y|ies)|artifact|imperfection)s?)\b"
     r"[^.!?\n]{0,80}\b(?:made\s+no\s+further\s+edits?|"
     r"did\s+not\s+(?:edit|fix|change|correct|repair|resolve)|"
-    r"left\s+(?:it\s+|them\s+)?(?:as[- ]is|unfixed|unresolved|unchanged))"
+    r"left\s+(?:(?:it|them|that|those|this)\s+)?"
+    r"(?:as[- ]is|as\s+(?:it\s+is|they\s+are)|unfixed|unresolved|unchanged|untouched))"
     r"|left\s+(?:[\w'/-]+\s+){0,4}(?:unfixed|unresolved|unrepaired|uncorrected)"
     r")\b",
+    re.IGNORECASE,
+)
+_EARLY_SURRENDER_CROSS_DEFECT_CUE_RE = re.compile(
+    r"\b(?:(?:roughest|weakest|weak)\s+(?:spot|area|part|seam|edge|region|section)s?|"
+    r"(?:remaining|visible|slight|minor|noticeable|residual|known|open)\s+"
+    r"(?:defect|flaw|issue|bug|seam|halo|bleed|overlap|clipping|mismatch|"
+    r"discrepanc(?:y|ies)|artifact|imperfection)s?)\b",
+    re.IGNORECASE,
+)
+_EARLY_SURRENDER_CROSS_INACTION_RE = re.compile(
+    r"\b(?:(?:i|we)\s+)?(?:left\s+(?:(?:it|them|that|those|this)\s+)?"
+    r"(?:as[- ]is|as\s+(?:it\s+is|they\s+are)|unfixed|unresolved|unchanged|untouched)|"
+    r"made\s+no\s+further\s+edits?|"
+    r"did\s+not\s+(?:edit|fix|change|correct|repair|resolve)\s+(?:it|them|that|this))\b",
     re.IGNORECASE,
 )
 
@@ -3149,7 +3211,7 @@ def detect_early_surrender_admissions(
     seen: set[str] = set()
     collected: list[str] = []
     total_chars = 0
-    for item, normalized in sentences:
+    for idx, (item, normalized) in enumerate(sentences):
         if (
             _EARLY_SURRENDER_EXEMPTION_RE.search(normalized) is not None
             or _EARLY_SURRENDER_SENTENCE_SCOPE_EXEMPTION_RE.search(normalized) is not None
@@ -3157,9 +3219,16 @@ def detect_early_surrender_admissions(
             continue
         is_resolved_history = _EARLY_SURRENDER_RESOLVED_HISTORY_RE.search(normalized) is not None
         matched = False
+        candidate_item = item
+        candidate_norm = normalized
         if (
             _EARLY_SURRENDER_STOPPING_RE.search(normalized) is not None
             and reply_has_incomplete_cue
+            and not is_resolved_history
+        ):
+            matched = True
+        elif (
+            _EARLY_SURRENDER_CANT_FINISH_RE.search(normalized) is not None
             and not is_resolved_history
         ):
             matched = True
@@ -3171,6 +3240,15 @@ def detect_early_surrender_admissions(
         elif (
             _EARLY_SURRENDER_UNFINISHED_MILESTONE_RE.search(normalized) is not None
             and not is_resolved_history
+        ):
+            matched = True
+        elif (
+            _EARLY_SURRENDER_PASSIVE_UNCOMPLETED_TX_RE.search(normalized) is not None
+            and not is_resolved_history
+        ):
+            matched = True
+        elif not is_resolved_history and _matches_unnegated_early_surrender(
+            _EARLY_SURRENDER_PENDING_STATE_RE, normalized
         ):
             matched = True
         elif not is_resolved_history and _matches_unnegated_early_surrender(
@@ -3189,16 +3267,31 @@ def detect_early_surrender_admissions(
                 matched = True
             elif _matches_unnegated_early_surrender(_EARLY_SURRENDER_UNFIXED_DEFECT_RE, normalized):
                 matched = True
+            elif idx > 0 and _matches_unnegated_early_surrender(
+                _EARLY_SURRENDER_CROSS_INACTION_RE, normalized
+            ):
+                prev_item, prev_norm = sentences[idx - 1]
+                if (
+                    _EARLY_SURRENDER_EXEMPTION_RE.search(prev_norm) is None
+                    and _EARLY_SURRENDER_SENTENCE_SCOPE_EXEMPTION_RE.search(prev_norm) is None
+                    and _EARLY_SURRENDER_RESOLVED_HISTORY_RE.search(prev_norm) is None
+                    and _matches_unnegated_early_surrender(
+                        _EARLY_SURRENDER_CROSS_DEFECT_CUE_RE, prev_norm
+                    )
+                ):
+                    matched = True
+                    candidate_item = f"{prev_item} {item}"
+                    candidate_norm = f"{prev_norm} {normalized}"
 
         if not matched:
             continue
-        dedup_key = normalized.lower()
+        dedup_key = candidate_norm.lower()
         if dedup_key in seen:
             continue
         remaining = max_chars - total_chars
         if remaining <= 0:
             break
-        out_item = item
+        out_item = candidate_item
         if len(out_item) > remaining:
             if collected:
                 break
@@ -3220,6 +3313,9 @@ def build_warm_evidence_verify_prompt(
     flagged_admissions: Sequence[str] = (),
     attached_image_labels: Sequence[str] = (),
     preview_warnings: Sequence[str] = (),
+    xml_consistency_notes: Sequence[str] = (),
+    cad_analytic_digests: Sequence[str] = (),
+    changed_slide_notes: Sequence[str] = (),
     used_fallback_screen: bool = False,
     allow_zero_tool_fast_exit: bool = False,
     no_ask: bool = False,
@@ -3232,6 +3328,23 @@ def build_warm_evidence_verify_prompt(
     sections: list[str] = [  # i18n: ignore model-facing prompt
         "=== FINAL EVIDENCE-GROUNDED VERIFICATION (HOST-COMPUTED GROUND TRUTH) ==="
     ]
+
+    clean_admissions = [
+        _WHITESPACE_RE.sub(" ", str(item)).strip()
+        for item in flagged_admissions
+        if isinstance(item, str) and item.strip()
+    ]
+    if clean_admissions:
+        sections.append(  # i18n: ignore model-facing prompt
+            "ACTION REQUIRED — UNCOMPLETED WORK / ACKNOWLEDGED DEFECT:\n"
+            "Your draft reply admits incomplete action(s) or an unfixed defect:\n"
+            + "\n".join(f'- "{a}"' for a in clean_admissions[:4])
+            + "\nRefreshing or re-confirming the incomplete/pending state does NOT resolve this. "
+            "Execute the remaining requested action (e.g., complete checkout/payment/booking/"
+            "submission) or fix the acknowledged defect now, then verify the updated final "
+            "state — unless blocked by a genuine external hard error (e.g., HTTP 401/403/500 "
+            "or empty backend API)."
+        )
 
     clean_mutated = [
         _WHITESPACE_RE.sub(" ", str(item)).strip()
@@ -3263,6 +3376,39 @@ def build_warm_evidence_verify_prompt(
             + "\n".join(f"- {h}" for h in clean_hard[:6])
         )
 
+    clean_xml_notes = [
+        _WHITESPACE_RE.sub(" ", str(n)).strip()
+        for n in xml_consistency_notes
+        if isinstance(n, str) and n.strip()
+    ]
+    if clean_xml_notes:
+        sections.append(
+            "XML sibling-property consistency note(s) ($0 static scan — inspect & fix if "
+            "unintended):\n" + "\n".join(f"- {n}" for n in clean_xml_notes[:4])
+        )
+
+    clean_cad_digests = [
+        _WHITESPACE_RE.sub(" ", str(d)).strip()
+        for d in cad_analytic_digests
+        if isinstance(d, str) and d.strip()
+    ]
+    if clean_cad_digests:
+        sections.append(
+            "CAD B-Rep geometry digest ($0 host measurement — verify dimensions/axes/features "
+            "against primary spec):\n" + "\n".join(f"- {d}" for d in clean_cad_digests[:4])
+        )
+
+    clean_slide_notes = [
+        _WHITESPACE_RE.sub(" ", str(s)).strip()
+        for s in changed_slide_notes
+        if isinstance(s, str) and s.strip()
+    ]
+    if clean_slide_notes:
+        sections.append(
+            "Changed slides/pages vs baseline ($0 diff — high-res sheets prioritize these "
+            "first):\n" + "\n".join(f"- {s}" for s in clean_slide_notes[:4])
+        )
+
     tab_lines: list[str] = []
     for tab in open_browser_tabs[:6]:
         if not isinstance(tab, Mapping):
@@ -3273,17 +3419,6 @@ def build_warm_evidence_verify_prompt(
             tab_lines.append(f"- {title or '(untitled)'}: {url}")
     if tab_lines:
         sections.append("Open local browser tabs:\n" + "\n".join(tab_lines))
-
-    clean_admissions = [
-        _WHITESPACE_RE.sub(" ", str(item)).strip()
-        for item in flagged_admissions
-        if isinstance(item, str) and item.strip()
-    ]
-    if clean_admissions:
-        sections.append(
-            "Flagged incomplete/surrender admission(s) in your draft reply:\n"
-            + "\n".join(f'- "{a}"' for a in clean_admissions[:4])
-        )
 
     clean_labels = [
         _WHITESPACE_RE.sub(" ", str(lbl)).strip()
@@ -3311,34 +3446,34 @@ def build_warm_evidence_verify_prompt(
     fast_exit_clause = (  # i18n: ignore model-facing prompt
         "5. Fast clean exit (Do-No-Harm): Fresh post-mutation verification is already on record "
         "and $0 host checks above are clean. If the attached evidence confirms every requirement "
-        "passes with zero unrequested structural drift, reply in 1-2 concise sentences with zero "
-        "edits. Otherwise run targeted read-only check(s) first, fix ONLY confirmed defects, and "
-        "re-verify before concluding."
+        "passes with zero unrequested drift, reply with a 1-2 sentence delta only (do NOT repeat "
+        "your prior summary). Otherwise run targeted read-only check(s) BEFORE editing, fix ONLY "
+        "confirmed defects, and re-verify."
         if allow_zero_tool_fast_exit
-        else "5. Verify before concluding (Do-No-Harm): Run targeted read-only check(s) on the "
-        "actual persisted deliverables/live state (and inspect every diff, preflight failure, "
-        "visual attachment, or flagged admission above) BEFORE editing. Fix ONLY confirmed "
-        "defects, re-verify after any fix, and conclude concisely without speculative edits."
+        else "5. Verify & delta-only reply (Do-No-Harm): Run targeted read-only check(s) on the "
+        "persisted deliverables/live state (and inspect every diff, failure, visual, or admission "
+        "above) BEFORE editing. Fix ONLY confirmed defects, re-verify after any fix, and reply "
+        "with a 1-2 sentence delta only (what passed or changed) — do NOT repeat your prior "
+        "summary."
     )
 
     rubric = (  # i18n: ignore model-facing prompt
         "Audit checklist:\n"
-        "1. Primary-source & measured discrepancies: Verify every requirement, "
-        "clarification, and exact count/value/format directly against raw primary specs/"
-        "references (source files, drawings, persisted files, live state) — never "
-        "self-authored tests, scratch JSONs, or memory. Fix any discrepancy you "
-        "already measured or noted rather than rationalizing it away.\n"
-        "2. Baseline preservation diff: Inspect every structural diff entry above (renamed "
-        "item/bullet/column/row labels, added columns, relocated ranges, dropped shapes/"
-        "charts/tables/slides, unrequested edits to untouched sections) and revert "
-        "unrequested drift.\n"
-        "3. Hard-vs-preference completion & no premature surrender: When hard constraints "
-        "pass and only best-effort preferences remain, complete the requested submission/"
-        "checkout/action now; do not stop early with ample budget remaining. Never duplicate "
-        "or cancel completed external submissions.\n"
-        "4. Live-UI & visual/temporal inspection: Verify multi-item UI checklists atomically "
-        "via real interaction; inspect boundary frames (t-1, t, t+1) for timeline/video cuts "
-        "and 1:1 zoomed seams for image/layout edits without distortion.\n"
+        "1. Primary-source re-derivation & zero unrequested exclusions: Verify every requirement, "
+        "exclusion rule, threshold, and count against raw primary specs/references (files, "
+        "drawings, live state) — never self-authored tests, build scripts, or memory. Confirm "
+        "zero unrequested exclusions, filters, or edits. Fix any discrepancy you already measured "
+        "or noted.\n"
+        "2. Baseline diff & literal atomic scope: Inspect every structural diff entry above and "
+        "revert unrequested drift (renamed labels, added columns, dropped shapes/charts/tables/"
+        "slides). Judge each flagged/failing checklist or review item strictly by its exact "
+        "literal wording in isolation — never fail item A for a bug belonging to item B.\n"
+        "3. Completion & no surrender: Execute checkout/booking/submission when hard constraints "
+        "pass and only preferences remain; never stop early with budget remaining or duplicate "
+        "completed submissions.\n"
+        "4. Visual/temporal proof: Confirm requested visual cues, positions, and rendered data "
+        "directly in pixels (boundary frames t-1/t/t+1 for cuts, 1:1 zoomed seams for image/"
+        "layout edits).\n"
         f"{fast_exit_clause}"
     )
     sections.append(rubric)

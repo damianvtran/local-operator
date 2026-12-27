@@ -1805,6 +1805,7 @@ def _run_step225_checks_sync(
                 cwd=cwd,
                 has_guardrail_block=has_guardrail_block,
                 repair_gate_start_ns=repair_gate_start_ns,
+                request_text=request_text,
             )
             for finding in uncommitted_findings:
                 if getattr(finding, "blocking", False):
@@ -9090,6 +9091,8 @@ class Session:
         self._turn_warm_evidence_verify_budget: Any = None
         self._turn_warm_evidence_verify_uninstall: Callable[[], None] | None = None
         self._turn_warm_evidence_verify_start_step_seq: int = 0
+        self._turn_warm_evidence_verify_start_mcp_mutations: int = 0
+        self._turn_warm_evidence_verify_adaptive: bool = False
         self._turn_warm_evidence_verify_nudge_sent: bool = False
         self._turn_warm_evidence_verify_allow_fast_exit: bool = False
         self._turn_warm_evidence_verify_has_struct_diff: bool = False
@@ -25006,6 +25009,9 @@ class Session:
 
         baseline_stats = dict(self._turn_baseline_stats) if self._turn_baseline_stats else None
         has_guardrail_block = bool(getattr(ledger, "guardrail_blocks", ()) or ())
+        clean_request_text = _strip_runtime_kickoff_preamble(
+            self._verification_request_context(max_chars=4_000)
+        )
         return find_staged_scratchpad_pairs(
             scratchpad_dir,
             targets,
@@ -25015,6 +25021,7 @@ class Session:
             cwd=self._cwd or None,
             has_guardrail_block=has_guardrail_block,
             repair_gate_start_ns=self._turn_active_repair_gate_start_ns,
+            request_text=clean_request_text,
         )
 
     def _has_uncommitted_scratchpad_deliverable(self) -> bool:
@@ -25331,6 +25338,51 @@ class Session:
                                     rp_notice = rp_notice_fn(granted)
                                     if isinstance(rp_notice, str) and rp_notice:
                                         return rp_notice
+                # Adaptive clean-evidence Step 2.35 WEV extension (4 -> 8):
+                # strictly on enforced budgets when a genuine workspace/GUI/MCP
+                # mutation occurs during WEV (keyed on last_mutation_seq, never
+                # file_mutation_count which increments on read-only checks).
+                if (
+                    enforced
+                    and scope == "warm-evidence-verify"
+                    and self._turn_warm_evidence_verify_adaptive
+                    and not bool(getattr(budget, "_repair_progress_grace_used", False))
+                    and callable(getattr(budget, "grant_repair_progress_grace", None))
+                ):
+                    from local_operator.harness.completion_gate import (
+                        WARM_EVIDENCE_VERIFY_ADAPTIVE_EXTENSION,
+                        WARM_EVIDENCE_VERIFY_ADAPTIVE_MAX_CAP,
+                    )
+
+                    if max_reqs < WARM_EVIDENCE_VERIFY_ADAPTIVE_MAX_CAP:
+                        rem_wall_wev = self._remaining_wall_s()
+                        has_wall_wev = rem_wall_wev is None or (
+                            math.isfinite(rem_wall_wev) and rem_wall_wev >= 45.0
+                        )
+                        ledger_wev = getattr(self, "_turn_artifact_ledger", None)
+                        real_mut_in_wev = False
+                        if ledger_wev is not None:
+                            real_mut_in_wev = (
+                                int(getattr(ledger_wev, "last_mutation_seq", 0) or 0)
+                                > self._turn_warm_evidence_verify_start_step_seq
+                                or int(getattr(ledger_wev, "mcp_mutation_count", 0) or 0)
+                                > self._turn_warm_evidence_verify_start_mcp_mutations
+                            )
+                        if has_wall_wev and real_mut_in_wev:
+                            granted_wev = budget.grant_repair_progress_grace(
+                                WARM_EVIDENCE_VERIFY_ADAPTIVE_EXTENSION,
+                                max_cap=WARM_EVIDENCE_VERIFY_ADAPTIVE_MAX_CAP,
+                            )
+                            if granted_wev > 0:
+                                if rem_tools == 0:
+                                    rp_wev_fn = getattr(
+                                        budget, "repair_progress_grace_notice", None
+                                    )
+                                    if callable(rp_wev_fn):
+                                        rp_wev = rp_wev_fn(granted_wev)
+                                        if isinstance(rp_wev, str) and rp_wev:
+                                            return rp_wev
+                                return None
                 notice_fn = getattr(budget, "consume_wrapup_notice", None)
                 if callable(notice_fn):
                     notice = notice_fn()
@@ -43195,6 +43247,8 @@ class Session:
         self._turn_warm_evidence_verify_budget = None
         self._turn_warm_evidence_verify_uninstall = None
         self._turn_warm_evidence_verify_start_step_seq = 0
+        self._turn_warm_evidence_verify_start_mcp_mutations = 0
+        self._turn_warm_evidence_verify_adaptive = False
         self._turn_warm_evidence_verify_nudge_sent = False
         self._turn_warm_evidence_verify_allow_fast_exit = False
         self._turn_warm_evidence_verify_has_struct_diff = False
@@ -47350,10 +47404,12 @@ class Session:
 
         from local_operator.harness.artifact_integrity import (
             build_structural_preservation_diff,
+            check_artifacts_batch,
             xlsx_has_charts,
         )
         from local_operator.harness.completion_gate import (
             WARM_EVIDENCE_VERIFY_BUDGET_REQUESTS,
+            WARM_EVIDENCE_VERIFY_CLEAN_INITIAL_BUDGET,
             WARM_EVIDENCE_VERIFY_FAST_EXIT_READ_CHECKS,
             WARM_EVIDENCE_VERIFY_MAX_INITIAL_IMAGES,
             WARM_EVIDENCE_VERIFY_PREFLIGHT_BUDGET_S,
@@ -47539,6 +47595,10 @@ class Session:
         attached_image_labels: list[str] = []
         preflight_hard_failures: list[str] = []
         preflight_preview_warnings: list[str] = []
+        preflight_xml_notes: list[str] = []
+        preflight_cad_digests: list[str] = []
+        preflight_changed_slides: list[str] = []
+        preflight_ran = False
         used_fallback_screen = False
         can_send_imgs = self._can_send_verifier_images()
         visual_already_audited = bool(
@@ -47571,10 +47631,14 @@ class Session:
                     total_budget_s=max(2.0, preflight_budget),
                     max_initial_images=WARM_EVIDENCE_VERIFY_MAX_INITIAL_IMAGES,
                 )
+                preflight_ran = True
                 attached_images = list(preflight.initial_images)
                 attached_image_labels = list(preflight.initial_image_labels)
                 preflight_hard_failures = list(preflight.hard_preflight_failures)
                 preflight_preview_warnings = list(getattr(preflight, "preview_warnings", ()) or ())
+                preflight_xml_notes = list(getattr(preflight, "xml_consistency_notes", ()) or ())
+                preflight_cad_digests = list(getattr(preflight, "cad_analytic_digests", ()) or ())
+                preflight_changed_slides = list(getattr(preflight, "changed_slide_notes", ()) or ())
             except Exception:  # noqa: BLE001 — visual pre-render fails open
                 logger.debug("Warm evidence visual pre-render failed", exc_info=True)
             finally:
@@ -47590,6 +47654,33 @@ class Session:
             if fallback_img is not None:
                 attached_images = [fallback_img]
                 used_fallback_screen = True
+
+        # Pure-stdlib $0 XML sibling-filter scan when full visual preflight did not run
+        # (e.g. a task that only modified a .mlt/.xml/.kdenlive project file).
+        if not preflight_ran and candidate_paths:
+            xml_candidates = [
+                p for p in candidate_paths if p.suffix.lower() in {".mlt", ".xml", ".kdenlive"}
+            ]
+            if xml_candidates:
+                try:
+                    xml_findings = await asyncio.to_thread(
+                        check_artifacts_batch,
+                        xml_candidates,
+                        max_files=8,
+                        max_wall_ms=1000.0,
+                        request_text=clean_request_text,
+                        pre_mutation_backups=combined_backups or None,
+                    )
+                    for xf in xml_findings:
+                        if getattr(xf, "code", "") == "XML_SIBLING_FILTER_PROPERTY_MISSING":
+                            disp_x = _relative_gate_display_path(
+                                Path(xf.path), cwd=self._cwd or None
+                            )
+                            note_x = scrub_secrets(f"{disp_x}: {xf.message}", secrets)
+                            if note_x and note_x not in preflight_xml_notes:
+                                preflight_xml_notes.append(note_x)
+                except Exception:  # noqa: BLE001 — static XML scan fails open
+                    pass
 
         open_browser_tabs: list[dict[str, str]] = []
         try:
@@ -47663,17 +47754,40 @@ class Session:
                 uninspected_visual = last_img_seq == 0
 
         post_last_reads = int(getattr(ledger, "post_last_mutation_read_checks", 0) or 0)
+        has_host_anomaly = bool(
+            structural_diff
+            or preflight_hard_failures
+            or flagged_admissions
+            or uninspected_visual
+            or preflight_xml_notes
+            or preflight_cad_digests
+            or preflight_changed_slides
+        )
         allow_fast_exit = (
-            post_last_reads >= WARM_EVIDENCE_VERIFY_FAST_EXIT_READ_CHECKS
-            and not structural_diff
-            and not preflight_hard_failures
-            and not flagged_admissions
-            and not uninspected_visual
+            post_last_reads >= WARM_EVIDENCE_VERIFY_FAST_EXIT_READ_CHECKS and not has_host_anomaly
         )
 
-        # Install counting-only (uncapped #5622) or enforced (capped) 10-req budget.
+        # Clean-skip (0 LLM calls, 0 budget installed) when >=2 post-mutation read
+        # checks are on record and all $0 host checks are completely clean. Setting
+        # _turn_warm_evidence_verify_triggered=True prevents Step 2.30 visual_fallback
+        # from firing redundantly downstream.
+        if allow_fast_exit:
+            self._turn_warm_evidence_verify_allow_fast_exit = True
+            self._turn_warm_evidence_verify_triggered = True
+            self._warm_evidence_verify_ran = True
+            self._warm_evidence_verify_fast_exit = True
+            return []
+
+        # Adaptive WEV budget: full 10 reqs on host anomalies; 4 reqs on clean
+        # evidence (PLR < 2 only), auto-extending 4 -> 8 on a genuine mutation.
+        # Counting-only (enforced=False) on uncapped #5622 turns.
+        wev_initial_budget = (
+            WARM_EVIDENCE_VERIFY_BUDGET_REQUESTS
+            if has_host_anomaly
+            else WARM_EVIDENCE_VERIFY_CLEAN_INITIAL_BUDGET
+        )
         wev_budget, uninstall = self._install_completion_check_budget(
-            WARM_EVIDENCE_VERIFY_BUDGET_REQUESTS,
+            wev_initial_budget,
             scope="warm-evidence-verify",
         )
         self._turn_warm_evidence_verify_budget = wev_budget
@@ -47681,6 +47795,10 @@ class Session:
         self._turn_warm_evidence_verify_triggered = True
         self._turn_in_warm_evidence_verify = True
         self._turn_warm_evidence_verify_start_step_seq = int(getattr(ledger, "step_seq", 0) or 0)
+        self._turn_warm_evidence_verify_start_mcp_mutations = int(
+            getattr(ledger, "mcp_mutation_count", 0) or 0
+        )
+        self._turn_warm_evidence_verify_adaptive = not has_host_anomaly
         self._turn_warm_evidence_verify_nudge_sent = False
         self._turn_warm_evidence_verify_allow_fast_exit = allow_fast_exit
         self._turn_warm_evidence_verify_has_struct_diff = bool(structural_diff)
@@ -47704,6 +47822,9 @@ class Session:
             flagged_admissions=flagged_admissions,
             attached_image_labels=attached_image_labels,
             preview_warnings=preflight_preview_warnings,
+            xml_consistency_notes=preflight_xml_notes,
+            cad_analytic_digests=preflight_cad_digests,
+            changed_slide_notes=preflight_changed_slides,
             used_fallback_screen=used_fallback_screen,
             allow_zero_tool_fast_exit=allow_fast_exit,
             no_ask=no_ask,

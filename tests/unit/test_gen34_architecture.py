@@ -534,7 +534,7 @@ def test_gen34_p1_scratchpad_write_edit_and_eval_description_pins(tmp_path: Path
     assert "top-level await" in desc
     assert "show_image" in desc
     assert "Prefer over bash" not in desc
-    assert "scratchpad" in desc
+    assert "omit comments/re-imports/temp scripts" in desc
 
     for cv_mode in ("auto", "off"):
         cfg = GuestWorkerConfig(
@@ -551,12 +551,11 @@ def test_gen34_p1_scratchpad_write_edit_and_eval_description_pins(tmp_path: Path
         assert len(bullets) == 4
         assert sum(len(b.split()) for b in bullets) <= 360
         assert len(kickoff) < 3_300, f"kickoff too large ({cv_mode}): {len(kickoff)} chars"
-        assert "concise" in kickoff
+        assert "concise, single-pass" in kickoff
         assert "and guard lookups against exceptions" in kickoff
         assert "define reusable helpers once in the persistent `eval` kernel" in kickoff
-        assert "$LOCAL_OPERATOR_SCRATCHPAD" in kickoff
-        assert ">30" in kickoff
-        assert "patch errors via `edit`" in kickoff
+        assert "reserving `write`/`edit` for real workspace deliverables" in kickoff
+        assert "Skip `todo` unless >=8 stages" in kickoff
         assert "single non-looping `eval`" in kickoff
         assert "user-provided local/test data and forms are explicitly authorized" in kickoff
 
@@ -992,11 +991,11 @@ async def test_gen34_p2_fast_exit_fallback_screen_and_visual_gate(
         sess2._context.messages.extend([Message.user("Click submit"), Message.assistant("Done.")])
         monkeypatch.setattr(sess2, "_latest_captured_screen_image", lambda: img)
         msgs_two = await sess2._warm_evidence_verify_continuation()
-        assert len(msgs_two) == 1
-        assert isinstance(msgs_two[0], Message)
+        # Gen 35 P2.1: allow_fast_exit=True clean-skips Step 2.35 with 0 extra LLM calls.
+        assert msgs_two == []
         assert sess2._turn_warm_evidence_verify_allow_fast_exit is True
-        assert any(isinstance(b, ImageContent) for b in msgs_two[0].content)
-        assert "Fast clean exit" in (msgs_two[0].text or "")
+        assert sess2._turn_warm_evidence_verify_triggered is True
+        assert sess2._warm_evidence_verify_fast_exit is True
     finally:
         await sess2.dispose()
 

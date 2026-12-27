@@ -184,6 +184,9 @@ class ScopedRequestBudget:
             return 0
         self.max_requests += grant
         self._repair_progress_grace_used = True
+        # Re-arm the one-shot wrap-up notice so the extended budget warns cleanly
+        # before tools lock on the higher ceiling (e.g., adaptive WEV 4 -> 8).
+        self._wrapup_notice_sent = False
         return grant
 
     def repair_progress_grace_notice(self, extra_requests: int) -> str:
@@ -299,6 +302,12 @@ class ScopedRequestBudget:
                 f"Self-fix request budget reached ({self.used} of {self.max_requests} "
                 "requests used): stop calling tools and concisely summarize what you fixed "
                 "and verified."
+            )
+        if self.scope.startswith("warm-evidence-verify"):
+            return (
+                f"Final verification request budget reached ({self.used} of "
+                f"{self.max_requests} requests used): stop calling tools and reply "
+                "with your 1-2 sentence verification delta now."
             )
         if self.scope.startswith("warm-adversarial-verify"):
             return (
