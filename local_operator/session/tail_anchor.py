@@ -8,6 +8,13 @@ replay. Older records are still readable, but each kind of evidence is trusted
 only if its version proved it. Prewarm still owns building an absence proof;
 missing evidence always falls back to the exact scan.
 
+The v6 record also carries the selection WATERMARK memo: the offset of the newest
+``version == 2`` selection row plus the reduced payloads from there to the
+recorded boundary. A cold open whose journal is unchanged answers from one stat,
+and one that only grew reads just the appended bytes — instead of walking a
+200 MB journal to the birth row at its start (see
+:func:`read_settled_selection_payloads` for what validates it).
+
 A sidecar originally recorded that a journal carries NO frontend checkpoint row.
 
 THE COST THIS REMOVES. A journal with no ``frontend_state_checkpoint_v1`` row
@@ -104,11 +111,33 @@ ANCHOR_FILENAME = "tail-anchor.v1.json"
 #: 5 retains automatic auth-route provenance in the selection projection (#4597
 #: Q4). Older projections cannot distinguish a dropped marker from a legacy pin;
 #: fall back to the journal for selection, independently of checkpoint absence.
-ANCHOR_VERSION = 5
+#:
+#: 6 adds the selection WATERMARK memo (``selection_watermark`` /
+#: ``selection_watermark_payloads``): the reduced selection payloads from the
+#: newest ``version == 2`` row onward, so a cold open with a selection at the
+#: file's START answers without walking the megabytes above it — and still
+#: answers after the journal has only grown by appending. Older records carry
+#: neither field and read exactly as they did; a v6 record read by a build that
+#: predates it is refused outright, which costs that build the absence proof
+#: until it rewrites the sidecar (the same one-open cost every earlier version
+#: bump paid).
+ANCHOR_VERSION = 6
 
 #: Versions whose ``checkpoint_absent`` was proven with today's spelling set.
-_ABSENCE_TRUSTED_VERSIONS = frozenset({4, 5})
-_SELECTION_TRUSTED_VERSIONS = frozenset({5})
+_ABSENCE_TRUSTED_VERSIONS = frozenset({4, 5, 6})
+_SELECTION_TRUSTED_VERSIONS = frozenset({5, 6})
+
+#: Versions that carry the selection WATERMARK memo (see
+#: :func:`read_settled_selection_payloads`). Listed explicitly, like the two sets
+#: above: a version is trusted for a claim only once it PROVED it, so a future
+#: bump has to name itself here or its memo is simply not read (a fallback to
+#: today's exact scan, never a wrong answer).
+_SELECTION_WATERMARK_VERSIONS = frozenset({6})
+
+#: Every sidecar schema version this build still READS. The old ones are kept
+#: readable so a record written by an earlier build still proves what its own
+#: version proved; see the version notes on :data:`ANCHOR_VERSION`.
+_READABLE_VERSIONS = frozenset({2, 3, 4, 5, 6}) | {ANCHOR_VERSION}
 
 #: The custom type this sidecar answers for. One type, deliberately: it is the one
 #: the cold open requires and cannot bound without.
@@ -166,6 +195,16 @@ class TailAnchor:
     # no proof (including old anchors); () proves the exact source prune-free.
     prune_spans: tuple[tuple[int, int], ...] | None = None
     prune_device: int | None = None
+    #: Byte offset of the newest ``version == 2`` selection row when the memo
+    #: below was recorded. ``None`` (every record older than v6, and any record
+    #: whose writer met no version-2 row) means NO MEMO: readers run today's
+    #: exact path. See :func:`read_settled_selection_payloads`.
+    selection_watermark: int | None = None
+    #: Reduced selection payloads from :attr:`selection_watermark` to :attr:`size`,
+    #: oldest first — the INPUT to the selection fold, never a provider verdict,
+    #: so a registry change is evaluated fresh on every process. ``None`` with a
+    #: watermark is a malformed record and reads as no memo.
+    selection_watermark_payloads: tuple[dict[str, Any], ...] | None = None
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -180,6 +219,8 @@ class TailAnchor:
             "selection_ctime_ns": self.selection_ctime_ns,
             "prune_spans": self.prune_spans,
             "prune_device": self.prune_device,
+            "selection_watermark": self.selection_watermark,
+            "selection_watermark_payloads": self.selection_watermark_payloads,
         }
 
 
@@ -194,7 +235,7 @@ def read_anchor(directory: str | Path) -> TailAnchor | None:
             raw = json.load(handle)
     except (OSError, ValueError):
         return None
-    if not isinstance(raw, dict) or raw.get("version") not in (2, 3, 4, ANCHOR_VERSION):
+    if not isinstance(raw, dict) or raw.get("version") not in _READABLE_VERSIONS:
         return None
     if raw.get("custom_type") != ANCHOR_CUSTOM_TYPE:
         return None
@@ -250,7 +291,33 @@ def read_anchor(directory: str | Path) -> TailAnchor | None:
         ctime if type(ctime) is int else None,
         prunes,
         device if type(device) is int else None,
+        *_watermark_of(raw, size),
     )
+
+
+def _watermark_of(
+    raw: dict[str, Any], size: int
+) -> tuple[int | None, tuple[dict[str, Any], ...] | None]:
+    """The selection watermark memo a record carries, or ``(None, None)``.
+
+    A memo field that is malformed, out of the recorded boundary, or written by
+    a version that never proved it costs the MEMO only: the absence proof and
+    the selection ledger still read exactly as they did. That is the same
+    per-claim trust the rest of this module applies, and the fallback it leads
+    to is the exact scan — never a wrong answer.
+    """
+    if raw.get("version") not in _SELECTION_WATERMARK_VERSIONS:
+        return None, None
+    offset = raw.get("selection_watermark")
+    payloads = raw.get("selection_watermark_payloads")
+    if (
+        type(offset) is not int
+        or not 0 <= offset < size
+        or not isinstance(payloads, list)
+        or not all(isinstance(item, dict) for item in payloads)
+    ):
+        return None, None
+    return offset, tuple(payloads)
 
 
 def write_anchor(directory: str | Path, anchor: TailAnchor) -> bool:
@@ -574,6 +641,8 @@ __all__ = [
     "pin_holds",
     "proves_absent",
     "read_anchor",
+    "read_selection_payloads",
+    "read_settled_selection_payloads",
     "validate_anchor",
     "write_anchor",
 ]
@@ -586,6 +655,189 @@ def read_selection_payloads(directory: str | Path) -> tuple[dict[str, Any], ...]
     """Source ledger validated with the existing inode/boundary/suffix gate."""
     anchor = _validated_selection_anchor(directory, read_anchor(directory))
     return None if anchor is None else anchor.selection_payloads
+
+
+def read_settled_selection_payloads(
+    directory: str | Path,
+) -> tuple[dict[str, Any], ...] | None:
+    """Reduced selection payloads from the newest ``version == 2`` row onward.
+
+    THE WATERMARK MEMO. A cold open asks this journal which model it selected
+    before it has read a byte of it. The backward settle scan
+    (``model_selection._settled_selection``) answers that by walking from EOF
+    toward the newest valid ``version == 2`` row — and for the population that
+    never switched model that row is the BIRTH row near the file's start, so the
+    walk reads the whole journal (measured 2026-12-27 on the xl fixture: 207 MB /
+    18,301 rows read to answer a two-field question, on every cold open of every
+    fresh process). This record is what makes that walk unnecessary.
+
+    WHAT IT STORES. ``selection_watermark`` — the byte offset of the newest
+    version-2 selection row at record time — and the reduced payloads from
+    there to the recorded boundary: the INPUT to the selection fold, never a
+    provider verdict, so the registry is re-evaluated on every process exactly
+    as ``read_selection_payloads`` leaves it. Folding a list that starts at that
+    row answers what folding the whole journal answers, because a valid
+    version-2 row resets ``authoritative`` and ``unusable`` and so nothing below
+    it can change either field (the proof is ``_settled_selection``'s docstring).
+    A list that holds NO valid version-2 row folds to a legacy row or to
+    nothing — which is NOT the answer — so the caller accepts the fold only when
+    it is ``authoritative`` and otherwise runs today's exact path.
+
+    WHAT VALIDATES IT, and what each case costs:
+
+    * stat matches the record — same inode, same size, same mtime_ns and
+      ctime_ns: the memo IS the answer. ONE stat, zero journal bytes read. The
+      same four-part key the process-local selection memo trusts.
+    * the journal only GREW — same inode, larger size: the row ending at the
+      recorded boundary must still hash to ``tail_digest`` (the
+      truncate-and-regrow guard ``validate_anchor`` already applies), and then
+      the bytes APPENDED since the record are read, bounded to ``[size, EOF)``
+      and nothing below it: the region is split with the writer's own forward
+      walker, which starts on the recorded row boundary. Anything
+      selection-shaped found there is appended to the memo oldest-first, so a
+      new valid version-2 row replaces the answer and an invalid one raises
+      ``recovered`` — exactly what the full fold would say.
+    * ANYTHING ELSE returns ``None`` and the caller runs today's exact scan: a
+      different inode, a journal that SHRANK below the record, a same-size file
+      whose stamps moved (the in-place rewrite the boundary digest cannot see),
+      a missing or malformed memo. An archive has no plain journal to stat and
+      lands here too.
+
+    IT IS A HINT, NEVER AN AUTHORITY, and reads never write it: a grown journal
+    is re-derived the same cheap way on each open until the durable writer next
+    records one (``update_selection_after_commit``). The bounded proof has the
+    same limit this module already documents for absence pins: an interior
+    rewrite BELOW the recorded boundary followed by an append is not detectable
+    without re-reading the prefix being trusted.
+    """
+    anchor = read_anchor(directory)
+    if anchor is None or anchor.selection_watermark is None:
+        return None
+    memo = anchor.selection_watermark_payloads
+    if memo is None:
+        return None
+    path = Path(directory) / TRANSCRIPT_FILENAME
+    try:
+        source = path.stat()
+    except OSError:
+        return None
+    if source.st_ino != anchor.inode or source.st_size < anchor.size:
+        return None
+    if source.st_size == anchor.size:
+        if (source.st_mtime_ns, source.st_ctime_ns) != (
+            anchor.selection_mtime_ns,
+            anchor.selection_ctime_ns,
+        ):
+            return None
+        return memo
+    if not _boundary_row_matches(path, anchor):
+        return None
+    appended = _appended_selection_payloads(path, anchor.size, source.st_size)
+    if appended is None:
+        return None
+    return memo + appended
+
+
+def _boundary_row_matches(path: Path, anchor: TailAnchor) -> bool:
+    """Whether the row ending at the record's boundary still hashes to its pin."""
+    if anchor.size <= 0:
+        return False
+    row = _last_complete_row(path, anchor.size)
+    return bool(row) and hashlib.sha256(row).hexdigest()[:16] == anchor.tail_digest
+
+
+def _appended_selection_payloads(
+    path: Path, start: int, end: int
+) -> tuple[dict[str, Any], ...] | None:
+    """Reduced selection payloads in ``[start, end)``, oldest first; ``None`` unreadable.
+
+    Bounded to the APPENDED region: ``start`` is the record's complete-row
+    boundary, so the walk begins on a row boundary and stops at the recorded
+    ``end`` — nothing below the boundary is read. The forward splitter is the
+    writer's own (``_iter_complete_lines_forward``), so a row spanning more
+    than one chunk costs one pass and the two readers of this evidence cannot
+    disagree about where a row begins. Rows decode with ``errors="replace"``
+    for the same reason the settle scan does — a torn or corrupt row is
+    skipped, never allowed to fail the whole reply.
+    """
+    from local_operator.session.transcript import _iter_complete_lines_forward
+
+    if end <= start:
+        return ()
+    try:
+        handle = path.open("rb")
+    except OSError:
+        return None
+    found: list[dict[str, Any]] = []
+    with handle:
+        for raw in _iter_complete_lines_forward(handle, start, end_of_file=end):
+            if b'"custom_type"' not in raw:
+                continue
+            try:
+                row = json.loads(raw.decode("utf-8", errors="replace"))
+            except (ValueError, TypeError, RecursionError):
+                continue
+            reduced = _selection_payload_of_row(row)
+            if reduced is not None:
+                found.append(reduced)
+    return tuple(found)
+
+
+def _selection_payload_of_row(row: Any) -> dict[str, Any] | None:
+    """The selection evidence a decoded journal row carries, reduced; else ``None``."""
+    if not isinstance(row, dict) or row.get("type") != "custom":
+        return None
+    payload = row.get("payload")
+    if not isinstance(payload, dict):
+        return None
+    details = payload.get("details")
+    if not isinstance(details, dict):
+        return None
+    return _reduced_selection_payload(payload.get("custom_type"), details)
+
+
+def _reduced_selection_payload(kind: Any, details: dict[str, Any]) -> dict[str, Any] | None:
+    """One selection row reduced to the fields the fold reads; ``None`` if it is none.
+
+    ONE reduction for the durable writer (``update_selection_after_commit``) and
+    the appended-region reader above, so the two cannot disagree about what a
+    row says; a second copy is how a memo comes to fold differently from the
+    journal it was taken from.
+    """
+    if kind == "selected_model":
+        return {
+            "custom_type": kind,
+            "details": {
+                key: details[key]
+                for key in (
+                    "version",
+                    "selector",
+                    "effort",
+                    "boot",
+                    "fast",
+                    "auth_route_default",
+                )
+                if key in details
+            },
+        }
+    if kind == ANCHOR_CUSTOM_TYPE:
+        state = details.get("state")
+        model = state.get("selected_model") if isinstance(state, dict) else None
+        if not isinstance(model, dict):
+            return None
+        return {
+            "custom_type": kind,
+            "details": {
+                "state": {
+                    "selected_model": {
+                        key: model[key]
+                        for key in ("provider", "model_id", "reasoning_effort")
+                        if key in model
+                    }
+                }
+            },
+        }
+    return None
 
 
 def _validated_selection_anchor(
@@ -669,6 +921,8 @@ def preserve_selection_evidence(directory: str | Path, anchor: TailAnchor) -> Ta
         selection_ctime_ns=saved.selection_ctime_ns,
         prune_spans=saved.prune_spans,
         prune_device=saved.prune_device,
+        selection_watermark=saved.selection_watermark,
+        selection_watermark_payloads=saved.selection_watermark_payloads,
     )
 
 
@@ -693,6 +947,12 @@ def update_selection_after_commit(
     it when selection evidence changed. Truncation and compaction use the existing
     size/inode/digest gates. This never changes replay's checkpoint-absence proof:
     L3b is deliberately deferred. Failure must never reject a durable append.
+
+    The record also carries the selection WATERMARK memo — the byte offset of the
+    newest ``version == 2`` selection row and the reduced payloads from it to the
+    write's boundary — which is what lets a later cold open answer an unchanged
+    or merely appended journal without walking it (see
+    :func:`read_settled_selection_payloads`).
     """
     try:
         _update_selection_after_commit(
@@ -709,6 +969,7 @@ def _update_selection_after_commit(
     tail_row: bytes | None,
     committed_source: os.stat_result | None,
 ) -> None:
+    from local_operator.session.model_selection import SELECTION_VERSION
     from local_operator.session.transcript import (
         ENTRY_PRUNE,
         _iter_complete_lines_forward,
@@ -752,6 +1013,11 @@ def _update_selection_after_commit(
             absent = bool(saved.checkpoint_absent)
             digest = hashlib.sha256(tail_payload).hexdigest()[:16]
             prune_spans = list(saved.prune_spans or ())
+            # The watermark memo is carried only for the generation the record
+            # already names (the gates above proved it is the pre-append
+            # source), and grows only by what this append actually carries.
+            watermark = saved.selection_watermark
+            memo = list(saved.selection_watermark_payloads or ())
         else:
             start = 0
             complete = _complete_row_end(path, stat.st_size)
@@ -765,6 +1031,12 @@ def _update_selection_after_commit(
             # re-derived by the existing validator rather than assumed.
             proof = validate_anchor(directory, saved)
             absent = proof is not None and proof.checkpoint_absent
+            # A bootstrap walks from BOF, so it finds the true watermark; an
+            # incremental pass over an older record that carries none cannot
+            # invent one below its start, and starts it at the first version-2
+            # row this append holds (see the loop).
+            watermark = None
+            memo = []
         pos = start
         for raw in _iter_complete_lines_forward(handle, start, end_of_file=complete):
             row_start, pos = pos, pos + len(raw) + 1
@@ -787,37 +1059,20 @@ def _update_selection_after_commit(
             if not isinstance(details, dict):
                 continue
             kind = payload.get("custom_type")
-            if kind == "selected_model":
-                reduced = {
-                    key: details[key]
-                    for key in (
-                        "version",
-                        "selector",
-                        "effort",
-                        "boot",
-                        "fast",
-                        "auth_route_default",
-                    )
-                    if key in details
-                }
-            elif kind == ANCHOR_CUSTOM_TYPE:
+            if kind == ANCHOR_CUSTOM_TYPE:
                 absent = False
-                state = details.get("state")
-                model = state.get("selected_model") if isinstance(state, dict) else None
-                if not isinstance(model, dict):
-                    continue
-                reduced = {
-                    "state": {
-                        "selected_model": {
-                            key: model[key]
-                            for key in ("provider", "model_id", "reasoning_effort")
-                            if key in model
-                        }
-                    }
-                }
-            else:
+            reduced = _reduced_selection_payload(kind, details)
+            if reduced is None:
                 continue
-            payloads.append({"custom_type": kind, "details": reduced})
+            payloads.append(reduced)
+            if kind == "selected_model" and reduced["details"].get("version") == SELECTION_VERSION:
+                # A version-2 row is a candidate for the settled answer, so the
+                # memo may start here: everything below it is irrelevant to the
+                # fold once one exists (see read_settled_selection_payloads).
+                watermark = row_start
+                memo = [reduced]
+            elif watermark is not None:
+                memo.append(reduced)
         prune_proven = (
             committed_source is not None
             and pos == complete == stat.st_size
@@ -828,14 +1083,16 @@ def _update_selection_after_commit(
     write_anchor(
         directory,
         TailAnchor(
-            stat.st_ino,
-            complete,
-            digest,
-            tuple(payloads),
-            absent,
-            stat.st_mtime_ns,
-            stat.st_ctime_ns,
-            tuple(prune_spans) if prune_proven else None,
-            stat.st_dev if prune_proven else None,
+            inode=stat.st_ino,
+            size=complete,
+            tail_digest=digest,
+            selection_payloads=tuple(payloads),
+            checkpoint_absent=absent,
+            selection_mtime_ns=stat.st_mtime_ns,
+            selection_ctime_ns=stat.st_ctime_ns,
+            prune_spans=tuple(prune_spans) if prune_proven else None,
+            prune_device=stat.st_dev if prune_proven else None,
+            selection_watermark=watermark,
+            selection_watermark_payloads=None if watermark is None else tuple(memo),
         ),
     )

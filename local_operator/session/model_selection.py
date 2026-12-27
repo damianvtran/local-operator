@@ -690,9 +690,37 @@ def _read_selection(directory: Path, *, read_only: bool = False) -> StoredModelS
     The ledger is registry-independent: re-run the same fold so removed or
     reclassified providers, recovery flags and legacy birth provenance retain
     exactly their current meaning. Readers never create or repair the sidecar.
-    """
-    from local_operator.session.tail_anchor import read_selection_payloads
 
+    THREE RECORDS, in order of what each costs:
+
+    * the watermark memo (:func:`tail_anchor.read_settled_selection_payloads`) —
+      the payloads from the newest ``version == 2`` row onward, which answers
+      for an unchanged journal with one stat and for an appended one by reading
+      only the appended bytes. Accepted ONLY when its fold is ``authoritative``:
+      that is the proof the memo holds a valid v2 row, and once one exists the
+      fold over the rows from it onward equals the fold over the whole journal.
+      A memo whose newest v2 row THIS build's registry refuses folds to a legacy
+      row or to nothing — not the answer — so the exact path below still runs.
+      The ``read_only`` variant asks for today's exact path (display-only callers
+      never take the memo). It is asked FIRST because on an unchanged journal
+      it costs one stat and no journal read, where the ledger below still reads
+      the boundary row to pin its digest;
+    * the selection ledger (:func:`tail_anchor.read_selection_payloads`) — every
+      selection payload from BOF, trusted only for the exact generation it was
+      written for;
+    * the settle scan and the forward fold, unchanged.
+    """
+    from local_operator.session.tail_anchor import (
+        read_selection_payloads,
+        read_settled_selection_payloads,
+    )
+
+    if not read_only:
+        memo = read_settled_selection_payloads(directory)
+        if memo is not None:
+            settled = selection_from_payloads(memo)
+            if settled is not None and settled.authoritative:
+                return settled
     payloads = read_selection_payloads(directory)
     if payloads is not None:
         return selection_from_payloads(payloads)
