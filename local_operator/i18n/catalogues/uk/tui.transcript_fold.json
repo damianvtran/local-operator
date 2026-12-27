@@ -15,5 +15,10 @@
   "tui.transcript_fold.no_failed": "У цьому ході немає невдалих викликів",
   "tui.transcript_fold.times": "×{label}",
   "tui.transcript_fold.turn": "хід",
+  "tui.transcript_fold.verify_by_you": "вами",
+  "tui.transcript_fold.verify_done": "перевірено",
+  "tui.transcript_fold.verify_edits": "{count, plural, one {# редагування} few {# редагування} many {# редагувань} other {# редагування}}",
+  "tui.transcript_fold.verify_live": "перевірка…",
+  "tui.transcript_fold.verify_stopped": "зупинено",
   "tui.transcript_fold.work": "робота"
 }
