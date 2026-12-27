@@ -841,6 +841,12 @@ export const BUNDLED_OWNED: Readonly<Record<string, Readonly<Record<string,
       "relay.usage_reset.refused": "Nothing was spent \u2014 the reset was refused. Refresh the list.",
     },
   },
+  "relay.usage_runout": {
+    "en": {
+      "relay.usage_runout.runout_eta": "out in ~{value}",
+      "relay.usage_runout.runout_hint_title": "Projected time until quota runs out at current burn rate, not the reset time",
+    },
+  },
 };
 
 /** Each complete shipped locale as a lazily loaded chunk. A locale absent

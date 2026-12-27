@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "fr",
   "namespace": "relay.usage_runout",
-  "history_sha256": "976b3be6cae8849d6e3ff306c4de65c526523024d1790765f7c51da68b315111",
+  "history_sha256": "2f12989dd09071d338c6e787c6d3ce2525dc21169d575aa3fc73146a982e313f",
   "entries": [
     {
       "locale": "fr",
@@ -24,6 +24,35 @@
       },
       "status": "translated",
       "note": "Translator-only receipt, PR #5995 (feat/quota-runout-eta, English source head 837fe5947fa1e8da3ef41007f98406d4d081f260), direct LLM reasoning (no MT service). New namespace relay.usage_runout (2 keys: runout_eta, runout_hint_title), complete 2/2 in fr, fr/relay.usage_runout.json created; en key set, placeholder name and kind parity verified via message_arguments and render_message. Sources read: i18n/glossary.md, i18n/style-guides/fr.md, en source + .context.json sidecar, locale relay.shell.json and wire.settings.json. runout_eta (maxCells 18): 17 display cells (rich.cells.cell_len) at sidecar benchmark {value}='1h5m'. parallèle à resets_in « réinitialisation dans {countdown} » : participe « épuisé » (terme relay.shell tone_exhausted « Épuisé » / « Quota inclus épuisé ») + « dans » identique à resets_in ; « épuisement dans » complet dépasserait maxCells (21 cellules), « épuisé dans » = 17 cellules à {value}=1h5m (cible <=14 non atteinte, plafond maxCells 18 respecté). runout_hint_title (maxCells 80): 80 display cells, keeping projected time until quota runs out + current burn/consumption rate + explicit not-the-reset-time distinction. « Temps estimé avant épuisement du quota » (durée projetée jusqu’à épuisement, non une heure) + « au rythme actuel » (hypothèse de rythme de consommation courant explicite) + « pas la réinitialisation » (« réinitialisation » de resets_in) ; apostrophe typographique U+2019, exactement 80 cellules (= maxCells 80). Independent audit NOT performed (auditor agent/model null, result pending): with relay.usage_runout carried by this locale and last row status 'translated', generate.py's per-locale _shipped_locales() gate holds this locale out of regenerated shipped.json and generate.py --check reports shipped/bundled artifacts stale until an independent i18n-auditor appends a 'passed' row for this source_sha256. Per repo precedent (6e7a0d84353, 271eceee714), generated shipping/bundle artifacts are left for the post-audit regeneration pass and not committed by this translator pass. No rendered-frame, pseudo-localization or native-speaker audit claimed."
+    },
+    {
+      "locale": "fr",
+      "namespace": "relay.usage_runout",
+      "source_sha256": "fd2b985b912557abe4c4561fe13239e641bb81a96ebaf12e558f93970ec42619",
+      "context_sha256": "e5f4c8a5a3c58885951c1fb7ca0d5b61965d5daa04ea9acfe51cdb87148217e8",
+      "target_sha256": "b6d0805b45dba66468bffd4f1bf29a674bfdef80d5980bbe0ce477bab6846b85",
+      "translator": {
+        "agent": "i18n-translator (lopdev team, PR #5995 translator pass; did not author the English source)",
+        "session": "0db8df5828c2",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "fallback": "none observed",
+        "date": "2026-12-27"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "session": "35853adbfc17",
+        "date": "2026-12-27",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "keys_reviewed": [
+        "relay.usage_runout.runout_eta",
+        "relay.usage_runout.runout_hint_title"
+      ],
+      "note": "i18n-auditor audit (no MT) PASS: épuisé dans matches Épuisé + fr.md participle style, parallel to réinitialisation dans, U+2019; hint keeps rythme actuel + pas la réinitialisation. cell_len eta 17@1h5m (19@23h59m noted), hint 80."
     }
   ]
 }

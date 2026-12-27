@@ -229,6 +229,11 @@ OWNED_SPA_NAMESPACES = (
     # sheet's existing copy and every locale's passed ledger row for it must not
     # stale. en-only at landing; the translator/auditor wave fills the rest.
     "relay.usage_reset",
+    # Projected quota run-out ETA and its tooltip on the /usage sheet's meter
+    # rows. Its own namespace for the frozen-bytes reason above: relay.shell
+    # carries the sheet's existing copy and its passed ledger rows must not
+    # stale. Carried complete (2 keys) by all shipped locales in this change.
+    "relay.usage_runout",
     # Terminal-free phone pairing (design v2 A1/A2): the pairing screen and the
     # in-place sheet an approval opens on an unpaired phone. Its own namespace
     # so relay.asks' passed ledger rows do not stale, and because its copy must

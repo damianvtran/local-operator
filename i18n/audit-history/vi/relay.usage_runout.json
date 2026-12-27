@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "vi",
   "namespace": "relay.usage_runout",
-  "history_sha256": "fcce07f5786daa04c93e546287abd0b649b8c7afb5dc9539ccf656d3d76ce6f9",
+  "history_sha256": "c1f821587fa8b8d3160713959b155a71eda86f9f3c0d2c8f17ba37d0fc70ccb7",
   "entries": [
     {
       "locale": "vi",
@@ -24,6 +24,35 @@
       },
       "status": "translated",
       "note": "Translator-only receipt, PR #5995 (feat/quota-runout-eta, English source head 837fe5947fa1e8da3ef41007f98406d4d081f260), direct LLM reasoning (no MT service). New namespace relay.usage_runout (2 keys: runout_eta, runout_hint_title), complete 2/2 in vi, vi/relay.usage_runout.json created; en key set, placeholder name and kind parity verified via message_arguments and render_message. Sources read: i18n/glossary.md, i18n/style-guides/vi.md, en source + .context.json sidecar, locale relay.shell.json and wire.settings.json. runout_eta (maxCells 18): 13 display cells (rich.cells.cell_len) at sidecar benchmark {value}='1h5m'. parallèle exact à resets_in « đặt lại sau {countdown} » : « hết sau » (« hết » = terme corpus « hết hạn mức » / tone_exhausted « Đã hết », « sau » = préposition de resets_in) face à « đặt lại sau » (reset) ; « ~ » immédiatement avant {value} ; 13 cellules à {value}=1h5m (<=14 cible et <=18 plafond). runout_hint_title (maxCells 80): 80 display cells, keeping projected time until quota runs out + current burn/consumption rate + explicit not-the-reset-time distinction. forme NFC vérifiée, syllabe « thời » reprise exactement du corpus vi ; « Thời gian ước tính » (temps/durée estimée) + « đến khi hết hạn mức » (jusqu’à épuisement du quota, « hết hạn mức » de relay.shell) + « ở tốc độ hiện tại » (au rythme courant) + « không phải lúc đặt lại » (pas le moment de reset, « đặt lại » de resets_in) ; virgule ASCII sans espace avant, pas de point final, exactement 80 cellules (= maxCells 80). Independent audit NOT performed (auditor agent/model null, result pending): with relay.usage_runout carried by this locale and last row status 'translated', generate.py's per-locale _shipped_locales() gate holds this locale out of regenerated shipped.json and generate.py --check reports shipped/bundled artifacts stale until an independent i18n-auditor appends a 'passed' row for this source_sha256. Per repo precedent (6e7a0d84353, 271eceee714), generated shipping/bundle artifacts are left for the post-audit regeneration pass and not committed by this translator pass. No rendered-frame, pseudo-localization or native-speaker audit claimed."
+    },
+    {
+      "locale": "vi",
+      "namespace": "relay.usage_runout",
+      "source_sha256": "fd2b985b912557abe4c4561fe13239e641bb81a96ebaf12e558f93970ec42619",
+      "context_sha256": "e5f4c8a5a3c58885951c1fb7ca0d5b61965d5daa04ea9acfe51cdb87148217e8",
+      "target_sha256": "63d10f17204a6af45a22aae9ea000e7c7d5e819a5744b920d47283d60a4dd2d2",
+      "translator": {
+        "agent": "i18n-translator (lopdev team, PR #5995 translator pass; did not author the English source)",
+        "session": "0db8df5828c2",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "fallback": "none observed",
+        "date": "2026-12-27"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "session": "35853adbfc17",
+        "date": "2026-12-27",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "keys_reviewed": [
+        "relay.usage_runout.runout_eta",
+        "relay.usage_runout.runout_hint_title"
+      ],
+      "note": "i18n-auditor audit (no MT) PASS: hết sau ~ parallel to đặt lại sau and hết tone; hạn mức/đặt lại match relay.shell; hint keeps tốc độ hiện tại + không phải lúc đặt lại, NFC, no space before comma. cell_len eta 13@1h5m (15@23h59m), hint 80."
     }
   ]
 }

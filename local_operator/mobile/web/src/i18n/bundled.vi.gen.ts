@@ -841,4 +841,10 @@ export const BUNDLED_LOCALE: Readonly<Record<string, Readonly<Record<string,
       "relay.usage_reset.refused": "Ch\u01b0a d\u00f9ng l\u01b0\u1ee3t n\u00e0o \u2014 \u0111\u1eb7t l\u1ea1i b\u1ecb t\u1eeb ch\u1ed1i. H\u00e3y l\u00e0m m\u1edbi danh s\u00e1ch.",
     },
   },
+  "relay.usage_runout": {
+    "vi": {
+      "relay.usage_runout.runout_eta": "h\u1ebft sau ~{value}",
+      "relay.usage_runout.runout_hint_title": "Th\u1eddi gian \u01b0\u1edbc t\u00ednh \u0111\u1ebfn khi h\u1ebft h\u1ea1n m\u1ee9c \u1edf t\u1ed1c \u0111\u1ed9 hi\u1ec7n t\u1ea1i, kh\u00f4ng ph\u1ea3i l\u00fac \u0111\u1eb7t l\u1ea1i",
+    },
+  },
 };

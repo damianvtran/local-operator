@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ko",
   "namespace": "relay.usage_runout",
-  "history_sha256": "93db09147a13765da559155a136f9121ef247f9a0b98403f2a816e264088273d",
+  "history_sha256": "28bb5d64939cf87a2b6ea8aa781cf59049444ad1713df5d4911729531f578810",
   "entries": [
     {
       "locale": "ko",
@@ -24,6 +24,35 @@
       },
       "status": "translated",
       "note": "Translator-only receipt, PR #5995 (feat/quota-runout-eta, English source head 837fe5947fa1e8da3ef41007f98406d4d081f260), direct LLM reasoning (no MT service). New namespace relay.usage_runout (2 keys: runout_eta, runout_hint_title), complete 2/2 in ko, ko/relay.usage_runout.json created; en key set, placeholder name and kind parity verified via message_arguments and render_message. Sources read: i18n/glossary.md, i18n/style-guides/ko.md, en source + .context.json sidecar, locale relay.shell.json and wire.settings.json. runout_eta (maxCells 18): 13 display cells (rich.cells.cell_len) at sidecar benchmark {value}='1h5m'. miroir exact de resets_in « {countdown} 후 초기화 » : « ~{value} » (créneau durée, « ~ » immédiatement avant {value}) + « 후 » + « 소진 » (« 소진 » = valeur exacte de relay.shell tone_exhausted « 소진 » et wire.settings « 할당량이 소진되기 전에 ») face à « 초기화 » (reset) ; « 할당량 » omis comme dans resets_in (avec « 할당량 » le libellé ferait 20 cellules > 18) ; espaces identiques à resets_in ; 13 cellules à {value}=1h5m (<=14 et <=18, Hangul = 2 cellules). runout_hint_title (maxCells 80): 69 display cells, keeping projected time until quota runs out + current burn/consumption rate + explicit not-the-reset-time distinction. groupe nominal (fragment comme la source EN, sans finale de phrase 반말 ni point) : « 현재 소진 속도로 » (au rythme de consommation actuel) + « 할당량이 소진될 때까지의 예상 시간 » (temps estimé jusqu’à épuisement de l’allocation) + « (초기화 시간 아님) » (pas le temps d’초기화 = reset de resets_in ; parenthèses ASCII attachées au mot précédent sans espace, « 아님 » attesté en parenthèse corpus « (임시 아님) ») ; zéro apostrophe ASCII, ponctuation demi-chasse, 69 cellules (<= 80). Independent audit NOT performed (auditor agent/model null, result pending): with relay.usage_runout carried by this locale and last row status 'translated', generate.py's per-locale _shipped_locales() gate holds this locale out of regenerated shipped.json and generate.py --check reports shipped/bundled artifacts stale until an independent i18n-auditor appends a 'passed' row for this source_sha256. Per repo precedent (6e7a0d84353, 271eceee714), generated shipping/bundle artifacts are left for the post-audit regeneration pass and not committed by this translator pass. No rendered-frame, pseudo-localization or native-speaker audit claimed."
+    },
+    {
+      "locale": "ko",
+      "namespace": "relay.usage_runout",
+      "source_sha256": "fd2b985b912557abe4c4561fe13239e641bb81a96ebaf12e558f93970ec42619",
+      "context_sha256": "e5f4c8a5a3c58885951c1fb7ca0d5b61965d5daa04ea9acfe51cdb87148217e8",
+      "target_sha256": "1e78676a8b67d7674d8c25cb03be8d54d21a7b7fb042e61572c7048e29c8e9df",
+      "translator": {
+        "agent": "i18n-translator (lopdev team, PR #5995 translator pass; did not author the English source)",
+        "session": "0db8df5828c2",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "fallback": "none observed",
+        "date": "2026-12-27"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "session": "35853adbfc17",
+        "date": "2026-12-27",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "keys_reviewed": [
+        "relay.usage_runout.runout_eta",
+        "relay.usage_runout.runout_hint_title"
+      ],
+      "note": "i18n-auditor audit (no MT) PASS: ~{value} 후 소진 tag fragment parallel to 후 초기화; 할당량/소진/초기화 match relay.shell; hint keeps 소진 속도 + attached (초기화 시간 아님) per ko.md. cell_len eta 13@1h5m (15@23h59m), hint 69."
     }
   ]
 }

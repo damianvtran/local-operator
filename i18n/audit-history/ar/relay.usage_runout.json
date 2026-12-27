@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ar",
   "namespace": "relay.usage_runout",
-  "history_sha256": "49520204ef7ae346e148d99f66083a03c0a86654bdab8f003d38c9eb1fc2833e",
+  "history_sha256": "1cf12bd2270ab55109d17f2fe81a1860b67b2c424b01232b90051756a2ba00e1",
   "entries": [
     {
       "locale": "ar",
@@ -24,6 +24,35 @@
       },
       "status": "translated",
       "note": "Translator-only receipt, PR #5995 (feat/quota-runout-eta, English source head 837fe5947fa1e8da3ef41007f98406d4d081f260), direct LLM reasoning (no MT service). New namespace relay.usage_runout (2 keys: runout_eta, runout_hint_title), complete 2/2 in ar, ar/relay.usage_runout.json created; en key set, placeholder name and kind parity verified via message_arguments and render_message. Sources read: i18n/glossary.md, i18n/style-guides/ar.md, en source + .context.json sidecar, locale relay.shell.json and wire.settings.json. runout_eta (maxCells 18): 15 display cells (rich.cells.cell_len) at sidecar benchmark {value}='1h5m'. structure verbe-en-tête + préposition parallèle à resets_in « يُعاد الضبط خلال {countdown} » : verbe « تنفد » (de wire.settings « تنفد حصة », quota qui s’épuise — jamais sortir/partir) + « خلال » identique à resets_in + « ~{value} » (« ~ » immédiatement avant {value}, un espace ordinaire avant « ~ » donc aucun clitique attaché au jeton latin) ; ordre visuel RTL vérifié par ICU ubidi avec valeur FSI/PDI (« ~ » adjacent et lu juste avant la durée) ; 15 cellules à {value}=1h5m (<=18 plafond ; cible <=14 dépassée d’1 cellule pour garder la préposition « خلال » parallèle et le verbe corpus). runout_hint_title (maxCells 80): 73 display cells, keeping projected time until quota runs out + current burn/consumption rate + explicit not-the-reset-time distinction. « الوقت المتوقع » (temps/durée projetée) + « حتى تنفد الحصة » (jusqu’à épuisement de la quota « الحصة », terme relay.shell/wire.settings) + « بمعدل الاستهلاك الحالي » (au taux de consommation actuel, clitique ب attaché au mot arabe معدل et non à un jeton latin) + « وليس وقت إعادة الضبط » (pas le temps de reset, « إعادة الضبط » de resets_in « يُعاد الضبط ») ; virgule arabe U+060C, pas de vocalisation excessive, pas de tatweel/chiffres arabes-orientaux/contrôles bidi, 73 cellules (<= 80). Independent audit NOT performed (auditor agent/model null, result pending): with relay.usage_runout carried by this locale and last row status 'translated', generate.py's per-locale _shipped_locales() gate holds this locale out of regenerated shipped.json and generate.py --check reports shipped/bundled artifacts stale until an independent i18n-auditor appends a 'passed' row for this source_sha256. Per repo precedent (6e7a0d84353, 271eceee714), generated shipping/bundle artifacts are left for the post-audit regeneration pass and not committed by this translator pass. No rendered-frame, pseudo-localization or native-speaker audit claimed."
+    },
+    {
+      "locale": "ar",
+      "namespace": "relay.usage_runout",
+      "source_sha256": "fd2b985b912557abe4c4561fe13239e641bb81a96ebaf12e558f93970ec42619",
+      "context_sha256": "e5f4c8a5a3c58885951c1fb7ca0d5b61965d5daa04ea9acfe51cdb87148217e8",
+      "target_sha256": "7a055a7e3a11c72a9537aa4140e6f6432d759321663a48b5811493290754e3e2",
+      "translator": {
+        "agent": "i18n-translator (lopdev team, PR #5995 translator pass; did not author the English source)",
+        "session": "0db8df5828c2",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "fallback": "none observed",
+        "date": "2026-12-27"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "session": "35853adbfc17",
+        "date": "2026-12-27",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "keys_reviewed": [
+        "relay.usage_runout.runout_eta",
+        "relay.usage_runout.runout_hint_title"
+      ],
+      "note": "i18n-auditor audit (no MT) PASS: MSA تنفد خلال parallel to relay.shell خلال; الحصة/إعادة الضبط per glossary/ar.md, U+060C comma, 0 bidi marks, burn-rate + not-reset kept. cell_len eta 15@1h5m (17@23h59m), hint 73."
     }
   ]
 }

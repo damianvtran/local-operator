@@ -4,12 +4,8 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { getUsage, type PhoneQuotaRunout, type PhoneUsageLimit, type PhoneUsageReport } from "../api";
 import { BUNDLED_OWNED } from "../i18n/bundled.gen";
 import { BUNDLED_LOCALE as BUNDLED_AR } from "../i18n/bundled.ar.gen";
-import EN_RUNOUT from "../../../../i18n/catalogues/en/relay.usage_runout.json";
 import { UsageSheet } from "./usage-sheet";
 import { quotaRunoutRemainingMs, RUNOUT_MAX_AGE_MS } from "./usage-sheet.model";
-
-// Canonical English source catalogue: works before AND after relay.usage_runout joins
-// OWNED_SPA_NAMESPACES (the translator wave adds it once all locales carry the keys).
 
 const context = vi.hoisted(() => ({
 	backendLocale: "en",
@@ -87,7 +83,6 @@ function selectEnglish(): void {
 			messageRuntime.registerBundle(namespace, locale, messages);
 		}
 	}
-	messageRuntime.registerBundle("relay.usage_runout", "en", EN_RUNOUT);
 }
 
 beforeEach(() => {
@@ -148,7 +143,7 @@ it("non-risk rows render identical outerHTML, a11y and meta span with no hint (s
 	const secondBarsA11y = Array.from(second.container.querySelectorAll('[role="progressbar"]')).map((el) => el.getAttribute("aria-valuetext"));
 	expect(secondBarsA11y).toEqual(baseBarsA11y);
 	for (const el of second.container.querySelectorAll('[title]')) {
-		expect(el.getAttribute("title")).not.toBe(EN_RUNOUT["relay.usage_runout.runout_hint_title"]);
+		expect(el.getAttribute("title")).not.toBe(BUNDLED_OWNED["relay.usage_runout"]["en"]["relay.usage_runout.runout_hint_title"]);
 	}
 });
 
@@ -214,10 +209,15 @@ it("D6: RTL locale with English run-out fallback isolates localized duration val
 	context.uiLocale = "ar";
 	context.direction = "rtl";
 	for (const [namespace, locales] of Object.entries(BUNDLED_AR)) {
-		for (const [locale, messages] of Object.entries(locales)) {
+		if (namespace === "relay.usage_runout") continue;
+			for (const [locale, messages] of Object.entries(locales)) {
 			messageRuntime.registerBundle(namespace, locale, messages);
 		}
 	}
+	// selectEnglish() already registered ar relay.usage_runout from BUNDLED_OWNED;
+	// an empty ar map makes sourceFor fall back per key to en while relay.shell
+	// stays Arabic above, so this still exercises English partial-locale fallback.
+	messageRuntime.registerBundle("relay.usage_runout", "ar", {});
 	expect(context.uiLocale).toBe("ar");
 
 	const now = Date.now();

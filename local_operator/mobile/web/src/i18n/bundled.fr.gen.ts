@@ -841,4 +841,10 @@ export const BUNDLED_LOCALE: Readonly<Record<string, Readonly<Record<string,
       "relay.usage_reset.refused": "Rien n\u2019a \u00e9t\u00e9 d\u00e9bit\u00e9 \u2014 r\u00e9init. refus\u00e9e. Actualisez la liste.",
     },
   },
+  "relay.usage_runout": {
+    "fr": {
+      "relay.usage_runout.runout_eta": "\u00e9puis\u00e9 dans ~{value}",
+      "relay.usage_runout.runout_hint_title": "Temps estim\u00e9 avant \u00e9puisement du quota au rythme actuel, pas la r\u00e9initialisation",
+    },
+  },
 };

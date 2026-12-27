@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "es",
   "namespace": "relay.usage_runout",
-  "history_sha256": "d488819a7ebabbc7879f1b408b8ed96dee51bcf368b8a00de2d21c5a9723eded",
+  "history_sha256": "5e82d6db67cc42a951decb2fd9cad3b36543e86e1916a6b6d2e9ff0f2d9ff751",
   "entries": [
     {
       "locale": "es",
@@ -24,6 +24,35 @@
       },
       "status": "translated",
       "note": "Translator-only receipt, PR #5995 (feat/quota-runout-eta, English source head 837fe5947fa1e8da3ef41007f98406d4d081f260), direct LLM reasoning (no MT service). New namespace relay.usage_runout (2 keys: runout_eta, runout_hint_title), complete 2/2 in es, es/relay.usage_runout.json created; en key set, placeholder name and kind parity verified via message_arguments and render_message. Sources read: i18n/glossary.md, i18n/style-guides/es.md, en source + .context.json sidecar, locale relay.shell.json and wire.settings.json. runout_eta (maxCells 18): 17 display cells (rich.cells.cell_len) at sidecar benchmark {value}='1h5m'. paralelismo gramatical exacto con resets_in « se restablece en {countdown} » : « se <verbo> en » (« se agota », de wire.settings « se agota una cuota », vs « se restablece » = reset, inconfundibles) ; 17 celdas a {value}=1h5m (más corto que resets_in, <= maxCells 18 ; cible <=14 visée non atteinte car la préposition « en » et « se agota » sont requises). runout_hint_title (maxCells 80): 79 display cells, keeping projected time until quota runs out + current burn/consumption rate + explicit not-the-reset-time distinction. « cuota » (techo de uso, no « asignación » según guía es), « Tiempo estimado » (proyectado) + « hasta agotarse la cuota » (duración hasta agotarse, construcción idiomática como « hasta agotarse las existencias ») + « al ritmo actual » (ritmo de consumo actual) + « no el restablecimiento » (« restablecimiento » de « se restablece ») ; 79 celdas (<= 80), sin punto final. Independent audit NOT performed (auditor agent/model null, result pending): with relay.usage_runout carried by this locale and last row status 'translated', generate.py's per-locale _shipped_locales() gate holds this locale out of regenerated shipped.json and generate.py --check reports shipped/bundled artifacts stale until an independent i18n-auditor appends a 'passed' row for this source_sha256. Per repo precedent (6e7a0d84353, 271eceee714), generated shipping/bundle artifacts are left for the post-audit regeneration pass and not committed by this translator pass. No rendered-frame, pseudo-localization or native-speaker audit claimed."
+    },
+    {
+      "locale": "es",
+      "namespace": "relay.usage_runout",
+      "source_sha256": "fd2b985b912557abe4c4561fe13239e641bb81a96ebaf12e558f93970ec42619",
+      "context_sha256": "e5f4c8a5a3c58885951c1fb7ca0d5b61965d5daa04ea9acfe51cdb87148217e8",
+      "target_sha256": "5a4172ed8814401354d4bbf715d9d0c0f3e3d59db554635da00793093e706f7e",
+      "translator": {
+        "agent": "i18n-translator (lopdev team, PR #5995 translator pass; did not author the English source)",
+        "session": "0db8df5828c2",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "fallback": "none observed",
+        "date": "2026-12-27"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "session": "35853adbfc17",
+        "date": "2026-12-27",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "keys_reviewed": [
+        "relay.usage_runout.runout_eta",
+        "relay.usage_runout.runout_hint_title"
+      ],
+      "note": "i18n-auditor audit (no MT) PASS: se agota en parallel to se restablece en; cuota per es.md quota-vs-asignación rule; hint keeps al ritmo actual + no el restablecimiento. cell_len eta 17@1h5m (19@23h59m noted), hint 79."
     }
   ]
 }

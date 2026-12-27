@@ -841,4 +841,10 @@ export const BUNDLED_LOCALE: Readonly<Record<string, Readonly<Record<string,
       "relay.usage_reset.refused": "No se gast\u00f3 nada \u2014 se rechaz\u00f3 el reinicio. Actualiza la lista.",
     },
   },
+  "relay.usage_runout": {
+    "es": {
+      "relay.usage_runout.runout_eta": "se agota en ~{value}",
+      "relay.usage_runout.runout_hint_title": "Tiempo estimado hasta agotarse la cuota al ritmo actual, no el restablecimiento",
+    },
+  },
 };

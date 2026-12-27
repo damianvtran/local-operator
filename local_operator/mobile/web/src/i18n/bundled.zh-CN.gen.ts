@@ -841,4 +841,10 @@ export const BUNDLED_LOCALE: Readonly<Record<string, Readonly<Record<string,
       "relay.usage_reset.refused": "\u672a\u6d88\u8017\u4efb\u4f55\u6b21\u6570 \u2014 \u91cd\u7f6e\u8bf7\u6c42\u88ab\u62d2\u7edd\u3002\u8bf7\u5237\u65b0\u5217\u8868\u3002",
     },
   },
+  "relay.usage_runout": {
+    "zh-CN": {
+      "relay.usage_runout.runout_eta": "~{value}\u540e\u8017\u5c3d",
+      "relay.usage_runout.runout_hint_title": "\u6309\u5f53\u524d\u6d88\u8017\u901f\u5ea6\u4f30\u7b97\u7684\u914d\u989d\u8017\u5c3d\u6240\u9700\u65f6\u95f4\uff0c\u975e\u91cd\u7f6e\u65f6\u95f4",
+    },
+  },
 };
