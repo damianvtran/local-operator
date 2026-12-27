@@ -325,14 +325,20 @@ def test_same_user_burst_wider_than_the_cap_gets_no_503() -> None:
     assert [d.admit for d in decisions] == [True] * 100
 
 
-class StoppableSlowLookup:
-    """Scans "forever" in small steps, honouring ``should_stop`` like libproc's scan."""
+class StalledScanLookup:
+    """A scan whose every step outlasts the budget: the syscall-blocked shape.
+
+    ``should_stop`` is polled between steps, as libproc's scan does after each
+    pid, but a step here takes longer than ``LOOKUP_TIMEOUT_S``, so the scan
+    reports no progress while it sleeps -- which is what the budget bounds.
+    """
 
     mechanism = "fake"
     admits_root = False
     stoppable = True
 
-    def __init__(self) -> None:
+    def __init__(self, step_s: float = 0.2) -> None:
+        self.step_s = step_s
         self.abandoned = 0
         self.lock = threading.Lock()
 
@@ -343,11 +349,11 @@ class StoppableSlowLookup:
         should_stop: Callable[[], bool] | None = None,
     ) -> int | None:
         for _ in range(1000):
+            time.sleep(self.step_s)
             if should_stop is not None and should_stop():
                 with self.lock:
                     self.abandoned += 1
                 raise pc.LookupAbandoned("stop")
-            time.sleep(0.005)
         return None
 
 
@@ -360,7 +366,7 @@ def test_timed_out_scans_are_stopped_and_release_their_slots(
     its full (not-found) length and its slot stayed counted until it ended.
     """
     monkeypatch.setattr(pc, "LOOKUP_TIMEOUT_S", 0.05)
-    lookup = StoppableSlowLookup()
+    lookup = StalledScanLookup()
     gate = pc.PeerGate(pc.GateStatus("enforcing", mechanism="fake"), lookup)
 
     async def scenario() -> int:
@@ -376,6 +382,188 @@ def test_timed_out_scans_are_stopped_and_release_their_slots(
     # Scans that were running when their callers gave up were told to stop
     # (the queued rest were cancelled before they ever ran).
     assert lookup.abandoned >= 1
+
+
+# --------------------------------------------------------------------------
+# A lookup that is walking is not on the clock (slow host, not a hung one)
+# --------------------------------------------------------------------------
+
+
+class ProgressingLookup:
+    """A stoppable scan that is slow in total but ticks between its steps.
+
+    Like ``MacLibprocLookup.owner_uid``: it polls ``should_stop`` after every
+    step it takes, so each call is a sign of progress. Total time is far past
+    ``LOOKUP_TIMEOUT_S`` while no single step is (a step must stay well under
+    the budget: a starved host stretches sleeps, so the tests give it 25x).
+    """
+
+    mechanism = "fake"
+    admits_root = False
+    stoppable = True
+
+    def __init__(self, total_s: float, answer: int | None) -> None:
+        self.total_s, self.answer = total_s, answer
+        self.ticks = 0
+        self.abandoned = 0
+
+    def owner_uid(
+        self,
+        client: pc.Endpoint,
+        server: pc.Endpoint,
+        should_stop: Callable[[], bool] | None = None,
+    ) -> int | None:
+        deadline = time.monotonic() + self.total_s
+        while time.monotonic() < deadline:
+            time.sleep(0.01)
+            if should_stop is not None and should_stop():
+                self.abandoned += 1
+                raise pc.LookupAbandoned("stop")
+            self.ticks += 1
+        return self.answer
+
+
+def test_slow_but_progressing_scan_is_admitted(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The live refusal (2026-12-27): a starved host slowed a same-user scan past
+    the 1 s wall clock and the desktop got 503s; a scan that keeps walking is
+    slow, not hung, and must be admitted."""
+    monkeypatch.setattr(pc, "LOOKUP_TIMEOUT_S", 0.25)
+    lookup = ProgressingLookup(total_s=0.75, answer=MY_UID)
+    started = time.monotonic()
+    assert _check(_enforcing(lookup)).admit
+    elapsed = time.monotonic() - started
+    assert elapsed > pc.LOOKUP_TIMEOUT_S * 2, elapsed
+    assert lookup.ticks > 10 and lookup.abandoned == 0
+
+
+def test_slow_but_progressing_scan_still_refuses_a_foreign_owner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(pc, "LOOKUP_TIMEOUT_S", 0.25)
+    lookup = ProgressingLookup(total_s=0.75, answer=MY_UID + 1000)
+    decision = _check(_enforcing(lookup))
+    assert decision.response.startswith(b"HTTP/1.1 403 ")
+    assert lookup.abandoned == 0
+
+
+def test_scan_that_stops_progressing_is_abandoned_on_the_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A blocked mechanism (no ticks) is still fail-closed, on time."""
+    monkeypatch.setattr(pc, "LOOKUP_TIMEOUT_S", 0.05)
+    lookup = StalledScanLookup(step_s=0.2)
+    started = time.monotonic()
+    decision = _check(_enforcing(lookup))
+    elapsed = time.monotonic() - started
+    assert decision.response.startswith(b"HTTP/1.1 503 ")
+    # One retry, both abandoned within the budget -- not the scan's own length.
+    assert elapsed < 0.5, elapsed
+    give_up = time.monotonic() + 1.0
+    while lookup.abandoned == 0 and time.monotonic() < give_up:
+        time.sleep(0.01)
+    assert lookup.abandoned >= 1
+
+
+def test_a_lookup_that_never_ends_is_stopped_by_the_deadline_ceiling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Progress buys time up to ``LOOKUP_DEADLINE_S``, never an unbounded wait."""
+    monkeypatch.setattr(pc, "LOOKUP_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(pc, "LOOKUP_DEADLINE_S", 0.15)
+    lookup = ProgressingLookup(total_s=30.0, answer=MY_UID)
+    started = time.monotonic()
+    decision = _check(_enforcing(lookup))
+    elapsed = time.monotonic() - started
+    assert decision.response.startswith(b"HTTP/1.1 503 ")
+    assert elapsed < 2.0, elapsed  # two attempts, each capped at the ceiling
+    give_up = time.monotonic() + 1.0
+    while lookup.abandoned == 0 and time.monotonic() < give_up:
+        time.sleep(0.01)
+    assert lookup.abandoned >= 1, "the ceiling must also stop the scan"
+
+
+class HintedProgressLookup(FakeLookup):
+    """A hint lane whose one pass is slow in total but ticks as it walks."""
+
+    hinted_progress = True
+
+    def __init__(self, hinted: set[pc.Endpoint], total_s: float) -> None:
+        super().__init__(MY_UID)
+        self.hinted, self.total_s = hinted, total_s
+
+    def hinted_owner_uids(
+        self,
+        pairs: list[tuple[pc.Endpoint, pc.Endpoint]],
+        on_progress: Callable[[], None] | None = None,
+    ) -> list[int | None]:
+        deadline = time.monotonic() + self.total_s
+        while time.monotonic() < deadline:
+            time.sleep(0.01)
+            if on_progress is not None:
+                on_progress()
+        return [MY_UID if c in self.hinted else None for c, _ in pairs]
+
+
+class StalledHintLookup(FakeLookup):
+    """A hint lane that stops walking: its pass reports no progress."""
+
+    hinted_progress = True
+
+    def hinted_owner_uids(
+        self,
+        pairs: list[tuple[pc.Endpoint, pc.Endpoint]],
+        on_progress: Callable[[], None] | None = None,
+    ) -> list[int | None]:
+        time.sleep(0.1)
+        return [None] * len(pairs)
+
+
+def test_a_result_that_arrived_is_not_turned_into_a_timeout_by_a_stall() -> None:
+    """The loop itself can be starved for seconds (10.9 s in the live dump).
+
+    When it wakes, a lookup that already answered must be read, not turned into
+    a timeout because no progress was seen for longer than the budget.
+    """
+
+    async def scenario() -> Any:
+        gate = pc.PeerGate(pc.GateStatus("enforcing", mechanism="fake"), FakeLookup(MY_UID))
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[Any] = loop.create_future()
+        fut.set_result(MY_UID)
+        progress = pc._Progress()
+        progress._last = time.monotonic() - 10.0  # nothing ticked for 10 s
+        return await gate._await_lookup(fut, progress)
+
+    assert asyncio.run(scenario()) == MY_UID
+
+
+def test_hint_lane_that_keeps_walking_is_admitted_past_the_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(pc, "LOOKUP_TIMEOUT_S", 0.25)
+    me, server = _ep("127.0.0.1", 40000), _ep("127.0.0.1", 1111)
+    lookup = HintedProgressLookup(hinted={me}, total_s=0.75)
+    started = time.monotonic()
+    decision = asyncio.run(_enforcing(lookup).check(me, server))
+    elapsed = time.monotonic() - started
+    assert decision.admit
+    assert elapsed > pc.LOOKUP_TIMEOUT_S * 2, elapsed
+    assert lookup.calls == [], "answered by the hint lane, never a full scan"
+
+
+def test_a_stalled_hint_lane_falls_through_to_the_full_scan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A hint lane with no progress on the budget still falls through, as before:
+    the lane may only make admission faster, never refuse or admit by itself."""
+    monkeypatch.setattr(pc, "LOOKUP_TIMEOUT_S", 0.05)
+    me, server = _ep("127.0.0.1", 40000), _ep("127.0.0.1", 1111)
+    admitted = StalledHintLookup(MY_UID)
+    assert asyncio.run(_enforcing(admitted).check(me, server)).admit
+    assert admitted.calls == [(me, server)], "the full scan decided it"
+    foreign = StalledHintLookup(MY_UID + 1000)
+    decision = asyncio.run(_enforcing(foreign).check(me, server))
+    assert decision.response.startswith(b"HTTP/1.1 403 ")
 
 
 # --------------------------------------------------------------------------
@@ -434,6 +622,25 @@ def test_proc_finder_returns_the_client_rows_uid() -> None:
         ]
     )
     assert pc.find_uid_in_proc_net(text, _ep("127.0.0.1", 50000), _ep("127.0.0.1", 1111)) == 1001
+
+
+def test_proc_finder_reports_progress_and_is_stoppable() -> None:
+    """The Linux scan feeds the same progress budget the macOS walk does."""
+    text = "\n".join(
+        [_HEADER]
+        + [_proc_row(("127.0.0.1", 50000 + i), ("127.0.0.1", 1111), 1001) for i in range(64)]
+    )
+    client, server = _ep("127.0.0.1", 50063), _ep("127.0.0.1", 1111)
+    polls: list[int] = []
+
+    def tick() -> bool:
+        polls.append(1)
+        return False
+
+    assert pc.find_uid_in_proc_net(text, client, server, should_stop=tick) == 1001
+    assert polls, "the table walk must report progress"
+    with pytest.raises(pc.LookupAbandoned):
+        pc.find_uid_in_proc_net(text, client, server, should_stop=lambda: True)
 
 
 def test_proc_finder_reports_root_and_overflow_uids() -> None:
@@ -909,6 +1116,13 @@ def test_macos_hint_lane_answers_only_recent_owners(
     # One batched walk answers each pair on its own merits, in order.
     stranger = (client[0], 0)
     assert lookup.hinted_owner_uids([(stranger, server), (client, server)]) == [None, MY_UID]
+    # The walk reports progress as it goes (one tick per saved pid and per
+    # descriptor), which is what keeps a starved host's budget alive.
+    ticks: list[int] = []
+    assert lookup.hinted_owner_uids([(stranger, server)], on_progress=lambda: ticks.append(1)) == [
+        None
+    ]
+    assert ticks, "the hint walk must tick while it walks"
     # A caller that already gave up stops the full scan before any pid.
     with pytest.raises(pc.LookupAbandoned):
         lookup.owner_uid((client[0], 0), server, should_stop=lambda: True)
