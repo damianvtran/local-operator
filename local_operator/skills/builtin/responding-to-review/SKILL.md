@@ -29,6 +29,13 @@ Review feedback is input, not instruction. Verify before implementing; answer pe
   untouched surfaces stay retained.
   Rebased content still needs convergence, and real majors still need fixes.
   See `guide://delivery` for the shared bounds.
+- Remediation continues the same coder lane: when a job implemented the change,
+  resume that job with the ledger (`hub op='resume'`) instead of spawning a fresh
+  coder that re-reads the PR. Independence comes from the reviewer being a
+  separate agent that never writes, not from a new implementer each round.
+- After wave 2 a moved head gets a delta check from the same reviewer stream,
+  recorded as `### Agent review — round 2 (delta check)` — a later pass of that
+  round, not a new round number.
 
 ## Minors never get their own cycle
 
