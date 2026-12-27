@@ -165,6 +165,7 @@ async def _measure_first_request_latency(
     ``after_admission_ms`` column is what this slice took off the path from
     the owner's durable ACK to the first request.
     """
+    from local_operator.harness.types import AgentMessage
     from local_operator.session.runtime.serving import ServingSessionHandle
     from tests.e2e.harness import ScriptedStream, build_session, text_turn
 
@@ -183,14 +184,15 @@ async def _measure_first_request_latency(
         # Emulate the pre-round-5 ordering: join the capture at the first
         # await after it is started (``_hydrate_deferred_images`` is the first
         # statement after the start site in ``_run_turn``) — i.e. ahead of the
-        # rest of the turn and its first provider request.
+        # rest of the turn and its first provider request. The wrapper mirrors
+        # the real method's signature so the swap stays type-clean.
         original_hydrate = session._hydrate_deferred_images
 
-        async def hydrate_with_join(initial: Any, strict: bool = True) -> Any:
+        async def hydrate_with_join(messages: list[AgentMessage], *, strict: bool = False) -> None:
             await session._join_turn_start_verification_baseline()
-            return await original_hydrate(initial, strict=strict)
+            await original_hydrate(messages, strict=strict)
 
-        session._hydrate_deferred_images = hydrate_with_join
+        setattr(session, "_hydrate_deferred_images", hydrate_with_join)
     handle = ServingSessionHandle(session, asyncio.get_running_loop(), cwd=str(config_dir))
     admitted: list[float] = []
     after_admission: list[float] = []

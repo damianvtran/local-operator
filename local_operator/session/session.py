@@ -43179,11 +43179,17 @@ class Session:
             try:
                 await asyncio.shield(task)
             except asyncio.CancelledError:
-                if not task.cancelled():
+                # A capture cancelled by a newer arm/reset is swallowed (the
+                # gate is already left fail-closed); a cancelled join — this
+                # task is the one being cancelled — always propagates.
+                current = asyncio.current_task()
+                join_cancelled = bool(current is not None and current.cancelling() > 0)
+                if join_cancelled or not task.cancelled():
                     raise
             except Exception:  # noqa: BLE001 — the capture body fails closed itself
                 logger.debug("turn-start baseline capture join failed", exc_info=True)
-        self._turn_baseline_capture_task = None
+        if self._turn_baseline_capture_task is task:
+            self._turn_baseline_capture_task = None
 
     async def _capture_turn_start_verification_baseline(
         self, initial: Sequence[AgentMessage], *, generation: int | None = None

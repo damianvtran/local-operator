@@ -190,7 +190,8 @@ class _ReleaseOnFirstTurnRequest:
         if getattr(request, "purpose", "") == "turn" and "capture_in_flight" not in self.seen:
             # The walk runs in a worker thread, so waiting on it here does not
             # block the thread that has to set it.
-            self.started.wait(2.0)
+            self.started.wait(5.0)
+            self.seen["capture_started_in_time"] = self.started.is_set()
             self.seen["capture_in_flight"] = not self.release.is_set()
             self.release.set()
         return self.inner(request, signal)
@@ -223,6 +224,10 @@ async def test_first_provider_request_does_not_wait_for_the_baseline_capture(
             session.prompt("open slack", message_id="m-baseline-beside-request"), 15.0
         )
         assert started.is_set(), "the armed baseline is still captured"
+        assert seen.get("capture_started_in_time") is True, (
+            "the capture never reached its first step inside the 5 s handshake — "
+            "the ordering assertion below would be vacuous"
+        )
         assert (
             seen.get("capture_in_flight") is True
         ), "the first provider request waited on the turn-start baseline walk"
