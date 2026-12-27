@@ -31,11 +31,11 @@ import os
 import stat
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager, suppress
 from enum import StrEnum
 from pathlib import Path
-from typing import ParamSpec, TypeVar
+from typing import Any, ParamSpec, TypeVar
 from uuid import uuid4
 
 from local_operator.session import open_io
@@ -400,13 +400,34 @@ class ColdOpenTrace:
         proves saturation or a blocked loop. The CPU delta belongs to the same
         worker thread; wall without CPU does not identify who held the GIL.
         """
+        return await self._measured(phase, func, args, kwargs, open_io.offload)
+
+    async def worker_blocking(
+        self, phase: ColdWorkerPhase, func: Callable[_P, _T], /, *args: _P.args, **kwargs: _P.kwargs
+    ) -> _T:
+        """``worker`` for a call that can BLOCK (a socket wait, its own event loop).
+
+        The same sample, but the call goes to ``open_io.offload_blocking`` --
+        never the bounded parse lane, which ``resolve_context_metadata``'s
+        ``asyncio.run`` resolve would hold for the whole resolve.
+        """
+        return await self._measured(phase, func, args, kwargs, open_io.offload_blocking)
+
+    async def _measured(
+        self,
+        phase: ColdWorkerPhase,
+        func: Callable[..., Any],
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+        run_off_loop: Callable[..., Awaitable[Any]],
+    ) -> Any:
         workers = self._workers
         if workers is None:
-            return await open_io.offload(func, *args, **kwargs)
+            return await run_off_loop(func, *args, **kwargs)
 
         sample: tuple[int, int, int] | None = None
 
-        def run() -> _T:
+        def run() -> Any:
             nonlocal sample
             started = cpu_started = None
             # Publish only a complete numeric tuple, without I/O or locks on
@@ -427,11 +448,11 @@ class ColdOpenTrace:
         except Exception:  # noqa: BLE001 — failed diagnostics are not failed work
             submitted = None
         if submitted is None:
-            return await open_io.offload(func, *args, **kwargs)
+            return await run_off_loop(func, *args, **kwargs)
 
         cancelled = False
         try:
-            return await open_io.offload(run)
+            return await run_off_loop(run)
         except asyncio.CancelledError:
             # Don't join the original worker or read a sample that it may
             # still be writing. Cancellation is not result delivery.

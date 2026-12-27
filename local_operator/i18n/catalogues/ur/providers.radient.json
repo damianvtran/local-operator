@@ -1,6 +1,10 @@
 {
+  "providers.radient.recovery.complimentary": "مفت استعمال",
+  "providers.radient.recovery.metered": "استعمال کے حساب سے — آپ کے محفوظ کردہ Radient کارڈ پر ماہانہ بل",
+  "providers.radient.usage.complimentary_label": "Radient — مفت",
   "providers.radient.usage.credit_balance": "کریڈٹ بیلنس (USD)",
   "providers.radient.usage.key_spend": "کلید کا خرچ",
+  "providers.radient.usage.metered_label": "Radient — استعمال کے حساب سے (ماہانہ بل)",
   "providers.radient.usage.spend_periods": "{daily} پچھلے 24 گھنٹے · {weekly} پچھلے 7 دن · {monthly} پچھلے 30 دن",
   "providers.radient.usage.user_spend": "آپ کا خرچ"
 }

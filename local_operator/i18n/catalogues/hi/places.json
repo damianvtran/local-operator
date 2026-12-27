@@ -1,0 +1,22 @@
+{
+  "places.card.approximate_network_note": "नेटवर्क लोकेशन से अनुमानित, जो आपकी वास्तविक जगह से अलग हो सकता है। सटीक नतीजों के लिए कोई मोहल्ला या शहर बताएं।",
+  "places.card.refresh_details": "विवरण ताज़ा करें",
+  "places.card.refresh_map": "नक्शा ताज़ा करें",
+  "places.card.show_in_maps": "Google Maps में खोलें",
+  "places.card.straight_line_distance": "सीधी रेखा में",
+  "places.card.stub_refresh_hint": "पिछले चरण के स्थान विवरण सहेजे नहीं जाते। Google Maps से मौजूदा विवरण लोड करने के लिए ताज़ा करें।",
+  "places.consent.allow_button": "लोकेशन की अनुमति दें",
+  "places.consent.cancel_pending": "लोकेशन अनुरोध रद्द करें",
+  "places.consent.deny_button": "अभी नहीं",
+  "places.consent.prompt_short": "आसपास की जगहों और रास्तों के लिए अपनी लोकेशन शेयर करें?",
+  "places.consent.waiting_approval": "लोकेशन अनुमति की प्रतीक्षा में",
+  "places.consent.waiting_location": "आपकी लोकेशन प्राप्त हो रही है",
+  "places.status.device_capability_unavailable": "इस फ़ोन का ऐप अभी यहाँ GPS लोकेशन शेयर नहीं कर सकता। Local Operator अपडेट करें या कोई इलाका बताएं।",
+  "places.status.insufficient_credit": "Google Maps के लिए Radient बैलेंस में राशि होनी चाहिए। Radient Console में टॉप अप करें।",
+  "places.status.location_declined": "लोकेशन शेयरिंग चालू नहीं की गई। इसके बजाय खोजने के लिए कोई मोहल्ला या पता बताएं।",
+  "places.status.location_pending": "आपकी लोकेशन मंज़ूरी की प्रतीक्षा में — आपके मंज़ूर करने पर अपने आप जारी रहेगा।",
+  "places.status.location_unavailable": "लोकेशन का पता नहीं चल सका। कोई मोहल्ला, लैंडमार्क या पता बताकर देखें।",
+  "places.status.network_area_unavailable": "अनुमानित नेटवर्क क्षेत्र अनिश्चित है। सटीक नतीजों के लिए कोई मोहल्ला या चौराहा बताएं।",
+  "places.status.os_permission_denied": "सिस्टम सेटिंग में Local Operator के लिए लोकेशन की अनुमति बंद है।",
+  "places.status.rate_limited": "Google Maps को अभी बहुत ज़्यादा अनुरोध मिल रहे हैं। कुछ देर बाद फिर कोशिश करें।"
+}

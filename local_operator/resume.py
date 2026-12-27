@@ -674,6 +674,9 @@ def mark_session_origin(session_dir: Path, origin: str, **details: object) -> No
         atomic_write_text(target, json.dumps(payload), mode=0o600, hidden=True)
         if previous is not None:
             os.utime(session_dir, (previous, previous))
+        from local_operator.session import _search_dirty
+
+        _search_dirty.note_session(session_dir)
     except (OSError, TypeError, ValueError):
         return
     # The guardrail's lineage registry: the one harness-held record of who
@@ -949,6 +952,9 @@ def write_session_title(
     # bytes, so another process's list probes cannot see it. Ring the shared
     # doorbell ONLY when the displayed title text actually changed (an unchanged
     # rewrite or ``names``-only bookkeeping append is not list-visible).
+    from local_operator.session import _search_dirty
+
+    _search_dirty.note_session(session_dir)
     if prior_text != normalized:
         touch_session_list_for_session(session_dir)
 

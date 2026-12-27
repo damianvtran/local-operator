@@ -6662,6 +6662,9 @@ class Transcript:
                 tmp.unlink(missing_ok=True)
         if replaced:
             compression._fsync_dir(self.directory)
+            from local_operator.session import _search_dirty
+
+            _search_dirty.note_session(self.directory)
         return replaced
 
     def _index_entry(self, entry: TranscriptEntry) -> None:
@@ -7823,6 +7826,9 @@ class Transcript:
                     sink.flush()
                     os.fsync(sink.fileno())
             os.replace(tmp, self.path)
+            from local_operator.session import _search_dirty
+
+            _search_dirty.note_session(self.directory)
         except BaseException:
             tmp.unlink(missing_ok=True)
             raise

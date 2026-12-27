@@ -1013,6 +1013,18 @@ INNER_OP_CAPABILITY: dict[str, str] = {
     # prompt — "start/continue a turn, answer an approval or an ask"
     "prompt": "prompt",
     "approval_answer": "prompt",
+    # Local-desktop location fix/cancel answers or cancels a permission prompt,
+    # the same act as ``approval_answer`` — hence ``prompt`` at the relay seam
+    # (a row-less op is refused ``unknown_op`` and closes the viewer's stream).
+    # This row gates ONLY the relay seam: inner admission stays in the session
+    # runtime's own location-authority gate (``_location_authority_admitted``),
+    # which demands the spawner's RAM capability proof or an already-proven
+    # local connection, never admits ``*_local`` by courier HMAC alone, and
+    # refuses every other caller with ``operator_authority_required`` (prompt
+    # stays parked, socket stays open). The local attach client also strips
+    # the RAM proof field before sending, so mesh callers cannot inject it.
+    "location_provide_local": "prompt",
+    "location_cancel_local": "prompt",
     # THE MATERIAL A REMOTE ALLOW IS MADE FROM (remote-onboarding §2.8). The
     # challenge is what a surface SIGNS with, so the member that may ask for one
     # is the member that may ATTEMPT an allow on this device — hence ``approve``,

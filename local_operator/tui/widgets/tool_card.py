@@ -3908,10 +3908,27 @@ class ToolCard(ExpandableActionBlock):
                 # no card that reported no interval can reflow a body line.
                 self._fetch_reported_retry_after = bool(fetch_details.get("retry_after_s"))
                 fetch_output = fetch_header + [""] + body
+        # Localized `places` summary: status sentences, place rows, consent
+        # prompt/progress hints all resolve from `places.*` in the active locale
+        # (never model-facing `details.message` prose). Wrapped to the detail
+        # column's narrowest budget so `_append_output_body` never crops them.
+        places_output: list[str] = []
+        if name == "places":
+            from local_operator.tui.places_presentation import (
+                is_places_details,
+                places_card_rows,
+            )
+
+            if isinstance(details, Mapping) and is_places_details(details, name):
+                max_cells = max(24, min(72, (self.size.width or 80) - 10))
+                for _kind, line in places_card_rows(details):
+                    places_output.extend(wrap_cells(line, max_cells))
         # Remembered so the body painter and the rest-visibility rule can select
         # the fetch presentation without re-inspecting details every repaint.
         self._is_fetch_card = bool(fetch_output)
-        self._output = search_output or fetch_output or self._clean_output(result_text)
+        self._output = (
+            search_output or fetch_output or places_output or self._clean_output(result_text)
+        )
         # What each structured row IS, keyed by the exact text composed for it
         # just above (in this call, in this language). The body painters style
         # by this, never by matching a row's localized lead.
@@ -3920,7 +3937,7 @@ class ToolCard(ExpandableActionBlock):
         # Only cards whose rows carry catalogue text need recomposing; a plain
         # output is the tool's own bytes and is never re-derived.
         self._localized_output_inputs = (
-            (result_text, details) if (search_output or fetch_output) else None
+            (result_text, details) if (search_output or fetch_output or places_output) else None
         )
         self._output_locale = active_locale()
 
@@ -4755,6 +4772,12 @@ class ToolCard(ExpandableActionBlock):
             row.append("\n" + indent, style=dim)
             row.append(truncate_cells(marker, line_width), style=dim)
         for line in self._live:
+            if self.tool_name.lower() == "places":
+                from local_operator.tui.places_presentation import (
+                    localize_places_progress_line,
+                )
+
+                line = localize_places_progress_line(line)
             row.append("\n" + indent, style=dim)
             row.append(truncate_cells(line, line_width), style=dim)
 

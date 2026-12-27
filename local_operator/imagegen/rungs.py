@@ -682,6 +682,39 @@ def _radient_unit_price(payload: dict[str, Any], model_id: str) -> float | None:
     return None
 
 
+def _capacity_has_unlimited_source(payload: dict[str, Any]) -> bool:
+    """Whether the capacity read names a source that funds usage unlimitedly.
+
+    Reads the response-level ``has_unlimited_source`` flag and each
+    ``sources`` row's ``billing_mode`` (``postpaid`` / ``comp``) — the
+    additive fields on ``GET /me/billing-sources/capacity``. An unlimited
+    source is billed outside the prepaid balance, so it satisfies the probe
+    with no balance figure to compare. Both the flat body and the
+    ``result``/``data`` envelope are inspected, the same tolerance the
+    balance read below uses; a missing field (older backend) or a mode this
+    build does not know is prepaid, never unlimited.
+    """
+    from local_operator.providers.billing_mode import unlimited_mode
+
+    candidates = [payload]
+    for key in ("result", "data"):
+        nested = payload.get(key)
+        if isinstance(nested, dict):
+            candidates.append(nested)
+    for candidate in candidates:
+        if candidate.get("has_unlimited_source") is True:
+            return True
+        sources = candidate.get("sources")
+        if not isinstance(sources, list):
+            continue
+        for row in sources:
+            if not isinstance(row, dict) or row.get("available") is False:
+                continue
+            if unlimited_mode(row):
+                return True
+    return False
+
+
 async def _radient_affordable(
     client: httpx.AsyncClient,
     base: str,
@@ -696,9 +729,11 @@ async def _radient_affordable(
     **A probe that cannot answer must not strand a working rung** (frozen
     design §3.3): a network failure, an older backend without the capacity
     route (404) or an unreadable payload all read as "proceed optimistically"
-    — a 402 at generate still fails forward. An answered probe compares
-    ``total_balance`` against ``unit_price_usd × num_images``; no listed
-    price means no comparison (None).
+    — a 402 at generate still fails forward. An answered probe whose payload
+    names an unlimited billing source (postpaid/comp — the response's
+    ``has_unlimited_source`` or a row's ``billing_mode``) is affordable with
+    no balance figure; otherwise it compares ``total_balance`` against
+    ``unit_price_usd × num_images``. No listed price means no comparison (None).
     """
     if unit_price is None:
         return None
@@ -717,6 +752,8 @@ async def _radient_affordable(
         return None
     if not isinstance(payload, dict):
         return None
+    if _capacity_has_unlimited_source(payload):
+        return True
     balance = _as_float(payload.get("total_balance"))
     if balance is None:
         # Some deployments wrap the row. Measured live 2026-10-08: the

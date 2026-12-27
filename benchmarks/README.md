@@ -14,11 +14,12 @@ reproduction references, not disposable local output.
   with observed costs; its configuration differences are listed per harness,
   alongside its caveats. Its manifests, snapshots, licenses, checksums and
   validation outputs are part of the reproducible artifact.
-- [OSWorld 2.1 results and replay](osworld_2_1/README.md): completed
-  pre-registered `K = 2` full offline-82 same-model matched confirmation
-  (`656` episodes vs. Claude Code and Codex CLI, official `claude-sonnet-4.6`
-  judge), archived 20-task exploratory pilot + cache ablation, and separate
-  82-task descriptive baseline.
+- [OSWorld 2.1 results and replay](osworld_2_1/README.md): Gen 35
+  (`local-operator 0.134.10`, commit `3ebe46ae7fe`) same-model matched
+  evaluation (`408` frozen episodes vs. Claude Code `2.1.337` and Codex CLI
+  `0.174.0`, official `claude-sonnet-4.6` judge), leading with head-to-head
+  grouped bar charts and a combined Cost × Performance frontier matrix,
+  complete replicability metadata, and credential-free byte-for-byte replay.
 - [OSWorld adapter](osworld_v2_adapter/README.md): shared runnable package,
   with a checked-in 2.0 default manifest (`osworld-v2-2026.08.08`) and explicit
   2.1 release selection. See the

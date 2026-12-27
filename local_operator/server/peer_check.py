@@ -54,11 +54,13 @@ read once per process). The operator's constraint is ZERO user-visible friction:
   enforce where the mechanism is absent or its self-probe fails; those still
   skip with the warning rather than refuse everything.
 * ``off`` disables it, with one INFO line.
-* After a passing self-probe, a lookup ERROR or timeout is retried once
+* After a passing self-probe, a lookup ERROR or a genuine timeout (no sign of
+  progress for the whole budget, or the deadline ceiling) is retried once
   immediately and then refuses THAT connection with 503 (manager decision 2):
   a foreign user can induce errors (fd/CPU exhaustion), so fail-open per
-  connection would hand them the gate. Never auto-disabled at runtime; a restart
-  re-decides.
+  connection would hand them the gate. A lookup that is visibly walking is not
+  on the clock -- see ``LOOKUP_TIMEOUT_S``. Never auto-disabled at runtime; a
+  restart re-decides.
 * Only connections ACCEPTED on a loopback address are checked. Anything else
   (an unsupported bare-uvicorn embed on a LAN address, a Unix socket) passes
   through untouched to the rooted-mode gate in ``static_roots``.
@@ -92,16 +94,43 @@ logger = logging.getLogger("local_operator.server.peer_check")
 
 ENV_VAR = "LOCAL_OPERATOR_PEER_UID_CHECK"
 
-# Per-attempt wait for one lookup, INCLUDING waiting for a scan slot and
-# queueing on the 2-worker executor. Measured on macOS 27.2 with ~530 same-uid
-# pids: a hit is 1-30 ms (fresh processes are listed first), a full NOT-FOUND
-# scan -- what every foreign connection costs -- 10-25 ms on a quiet host and
-# ~263 ms under load average ~49 (agent review round 1, PR #4329; the design's
-# ~50 ms was a quiet-host figure). The budget covers a few loaded full scans back
-# to back; exceeding it is an ERROR (503), so it must sit well above any
+# Per-attempt wait for one lookup: the longest it may go WITHOUT a sign of
+# progress -- the whole time since its job got a worker for a mechanism that
+# reports none. Waiting for a scan slot (``MAX_PENDING_LOOKUPS``) or queueing
+# for one of the 2 full-scan workers is inside the attempt, but waiting for a
+# worker is not "no progress": the workers are walking other scans, whose
+# ticks feed a queued attempt's clock too (``_AttemptProgress``), so a burst
+# wider than the worker pool admits instead of refusing 503. A lane that stops
+# walking entirely still times a queued attempt out on this budget.
+# Measured on macOS 27.2 with ~530 same-uid pids: a hit is 1-30 ms (fresh
+# processes are listed first), a full NOT-FOUND scan -- what every foreign
+# connection costs -- 10-25 ms on a quiet host and ~263 ms under load average
+# ~49 (agent review round 1, PR #4329; the design's ~50 ms was a quiet-host
+# figure). Exceeding it is an ERROR (503), so it must sit well above any
 # legitimate wait. Hinted same-user connections do not depend on it: they are
 # answered by the hint lane, which a flood of not-found scans cannot fill.
+#
+# A lookup that is WALKING is not on the clock: a mechanism that reports
+# progress (``stoppable`` for the full scan, ``hinted_progress`` for the hint
+# lane) resets the budget at every pid and every few descriptors it inspects.
+# That is the difference between slow and hung. Measured on the 14-core host
+# that refused the desktop (2026-12-27, load average 68-82, 477-552 same-uid
+# pids): the same NOT-FOUND scan is 5-93 ms in an idle process and 151-1587 ms
+# (median ~1.2 s) with 12 busy Python threads in that process -- the daemon
+# runs ~60 threads, several of them runnable, so a healthy scan crosses a 1 s
+# wall clock routinely. Its serve-loop stall dump from that window has both
+# ``peer-uid-check`` workers inside ``_pid_tcp_pairs`` (walking, not stuck)
+# while the desktop's connection was refused with "peer lookup timed out". A
+# mechanism that BLOCKS in a syscall stops reporting and is still abandoned
+# after this budget; an error is still an error -- only work that is visibly
+# moving gets more time.
 LOOKUP_TIMEOUT_S = 1.0
+# Hard ceiling on one lookup's total wall time, progress or not, so a scan that
+# creeps a step per budget still ends and its connection is decided. The worst
+# healthy lookup measured on that starved host was ~1.6 s, and a 10.9 s serve
+# event-loop stall (load average 82) held the same scan to completion, so this
+# is ~2.75x the worst episode seen (30.0 s against that 10.9 s stall).
+LOOKUP_DEADLINE_S = 30.0
 # Full scans allowed in flight (queued on, or running in, the full-scan
 # executor). Past it a connection WAITS for a slot within its attempt budget
 # rather than being refused outright, so a same-user burst wider than the cap
@@ -180,8 +209,13 @@ class PeerLookup(Protocol):
     #   pair, in order); ``None`` means "ask the full scan". Run on the gate's
     #   hint lane, outside the full-scan cap. Batched so the lane's cost scales
     #   per pass, not per connection (agent review round 2, R6).
-    # * ``stoppable = True`` -- ``owner_uid`` accepts ``should_stop=`` and raises
-    #   ``LookupAbandoned`` once it returns True, so a timed-out scan stops.
+    # * ``stoppable = True`` -- ``owner_uid`` accepts ``should_stop=`` and calls
+    #   it between units of work (every pid and file descriptor it inspects),
+    #   raising ``LookupAbandoned`` once it returns True, so an abandoned scan
+    #   stops; those calls are also the scan's signs of progress.
+    # * ``hinted_progress = True`` -- ``hinted_owner_uids`` accepts
+    #   ``on_progress=``, called the same way between units of work, so the
+    #   gate's budget measures time without progress on the hint lane too.
 
 
 class LookupAbandoned(Exception):
@@ -192,6 +226,10 @@ class LookupAbandoned(Exception):
 # Linux: /proc/net/tcp{,6}
 # --------------------------------------------------------------------------
 
+# Rows of ``/proc/net/tcp`` walked between two ``should_stop`` polls: one
+# poll every row would cost the parser a Python call per line, 32 keeps the
+# gate's progress budget (``LOOKUP_TIMEOUT_S``) fed on any real table.
+_PROC_TICK_ROWS = 32
 # TCP states (include/net/tcp_states.h). TIME_WAIT rows report uid 0 because no
 # socket owns them any more, and LISTEN rows are never a client end, so both are
 # skipped: a TIME_WAIT row must never let the root rule admit a stale tuple.
@@ -228,10 +266,21 @@ def parse_proc_net_address(field: str) -> Endpoint:
     return addr, int(hex_port, 16)
 
 
-def find_uid_in_proc_net(text: str, client: Endpoint, server: Endpoint) -> int | None:
-    """Return the uid of the row whose local = ``client`` and remote = ``server``."""
+def find_uid_in_proc_net(
+    text: str,
+    client: Endpoint,
+    server: Endpoint,
+    should_stop: Callable[[], bool] | None = None,
+) -> int | None:
+    """Return the uid of the row whose local = ``client`` and remote = ``server``.
+
+    ``should_stop`` is polled every ``_PROC_TICK_ROWS`` rows -- progress the
+    gate's budget can see -- and abandons the walk once it returns True.
+    """
     port_suffix = f":{client[1]:04X}"
-    for line in text.splitlines()[1:]:
+    for index, line in enumerate(text.splitlines()[1:]):
+        if should_stop is not None and index % _PROC_TICK_ROWS == 0 and should_stop():
+            raise LookupAbandoned("peer lookup abandoned by its caller")
         parts = line.split()
         if len(parts) < 10 or not parts[1].endswith(port_suffix):
             continue  # cheap pre-filter on the client port before decoding
@@ -250,6 +299,7 @@ class LinuxProcNetLookup:
 
     mechanism = "linux-procfs"
     admits_root = True
+    stoppable = True
 
     def __init__(self, paths: tuple[str, ...] = ("/proc/net/tcp", "/proc/net/tcp6")) -> None:
         self._tables: list[tuple[int, threading.Lock]] = []
@@ -276,13 +326,18 @@ class LinuxProcNetLookup:
             chunks.append(chunk)
         return b"".join(chunks).decode("ascii", "replace")
 
-    def owner_uid(self, client: Endpoint, server: Endpoint) -> int | None:
+    def owner_uid(
+        self,
+        client: Endpoint,
+        server: Endpoint,
+        should_stop: Callable[[], bool] | None = None,
+    ) -> int | None:
         # Both tables are searched regardless of family: a v4 client socket is
         # listed in ``tcp`` while a v6-mapped one is listed in ``tcp6``.
         for fd, lock in self._tables:
             with lock:  # lseek+read on a shared fd is not thread-safe
                 text = self._read_all(fd)
-            uid = find_uid_in_proc_net(text, client, server)
+            uid = find_uid_in_proc_net(text, client, server, should_stop)
             if uid is not None:
                 return uid
         return None
@@ -292,6 +347,14 @@ class LinuxProcNetLookup:
 # macOS: libproc
 # --------------------------------------------------------------------------
 
+# Descriptors of one pid walked between two ``tick`` calls: a tick is a
+# ``should_stop`` poll (a Python call plus ``time.monotonic``), and a full scan
+# walks thousands of descriptors -- per-fd ticks measured ~2-3 ms of a ~10 ms
+# walk at load average 92, every 16th costs ~0.2 ms. That still reports
+# progress as the scan walks: a real full scan measured 1648 ticks over 598
+# same-uid pids (~28 descriptors per pid, ~2.8 ticks per pid); only fd-heavy
+# pids tick dozens of times.
+_FD_TICK_STRIDE = 16
 _PROC_UID_ONLY = 4
 _PROC_PIDLISTFDS = 1
 _PROC_PIDFDSOCKETINFO = 3
@@ -329,6 +392,7 @@ class MacLibprocLookup:
     mechanism = "macos-libproc"
     admits_root = False
     stoppable = True
+    hinted_progress = True
 
     def __init__(self) -> None:
         lib = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
@@ -386,12 +450,18 @@ class MacLibprocLookup:
         return [p for p in pids[: got // 4] if p > 0]
 
     def _pid_tcp_pairs(
-        self, pid: int, ports: set[tuple[int, int]] | frozenset[tuple[int, int]]
+        self,
+        pid: int,
+        ports: set[tuple[int, int]] | frozenset[tuple[int, int]],
+        tick: Callable[[], None] | None = None,
     ) -> Iterator[tuple[Endpoint, Endpoint]]:
         """Yield ``(local, remote)`` of ``pid``'s TCP sockets whose port pair is in ``ports``.
 
         The port pre-filter runs before any address is decoded, so a pid's
         unrelated sockets cost one ``proc_pidfdinfo`` each and nothing more.
+        ``tick`` is called every ``_FD_TICK_STRIDE`` descriptors inspected: that
+        is the unit of progress the gate's budget is measured in (a tick per fd
+        measured ~2-3 ms of a ~10 ms full scan at load average 92).
         """
         fds, sbuf = self._buffers()
         while True:
@@ -403,6 +473,8 @@ class MacLibprocLookup:
             fds = (ctypes.c_uint32 * 2 * (len(fds) * 2))()  # table full: grow, re-read
             self._local.bufs = (fds, sbuf)
         for k in range(got // 8):
+            if tick is not None and k % _FD_TICK_STRIDE == 0:
+                tick()
             fd, fdtype = fds[k][0], fds[k][1]
             if fdtype != _PROX_FDTYPE_SOCKET:
                 continue
@@ -424,22 +496,38 @@ class MacLibprocLookup:
                 (_mac_addr(raw, _OFF_FADDR, vflag), fport),
             )
 
-    def _pid_owns(self, pid: int, client: Endpoint, server: Endpoint) -> bool:
+    def _pid_owns(
+        self,
+        pid: int,
+        client: Endpoint,
+        server: Endpoint,
+        tick: Callable[[], None] | None = None,
+    ) -> bool:
         want = (client, server)
-        return any(
-            pair == want for pair in self._pid_tcp_pairs(pid, frozenset({(client[1], server[1])}))
-        )
+        pairs = self._pid_tcp_pairs(pid, frozenset({(client[1], server[1])}), tick)
+        return any(pair == want for pair in pairs)
 
-    def _scan_hints(self, client: Endpoint, server: Endpoint) -> tuple[int | None, set[int]]:
+    def _scan_hints(
+        self,
+        client: Endpoint,
+        server: Endpoint,
+        tick: Callable[[], None] | None = None,
+    ) -> tuple[int | None, set[int]]:
         with self._hints_lock:
             hints = list(reversed(self._hints))
         for pid in hints:
-            if self._pid_owns(pid, client, server):
+            if tick is not None:
+                tick()
+            if self._pid_owns(pid, client, server, tick):
                 self._remember(pid)
                 return self._uid, set(hints)
         return None, set(hints)
 
-    def hinted_owner_uids(self, pairs: Sequence[tuple[Endpoint, Endpoint]]) -> list[int | None]:
+    def hinted_owner_uids(
+        self,
+        pairs: Sequence[tuple[Endpoint, Endpoint]],
+        on_progress: Callable[[], None] | None = None,
+    ) -> list[int | None]:
         """Check only the recently matched pids, for many connections in ONE walk.
 
         ``None`` for a pair means "not a hint", not "foreign". The walk visits at
@@ -451,6 +539,10 @@ class MacLibprocLookup:
         connections/s the one-worker lane fell behind until same-user checks
         waited out the timeout (agent review round 2, R6). The walk stops early
         once every pair is answered, so a same-user-only pass stays short.
+
+        ``on_progress`` is called between units of work (each saved pid and each
+        descriptor inspected), like ``should_stop`` on the full scan: the walk is
+        progress the gate's budget can see.
         """
         with self._hints_lock:
             hints = list(reversed(self._hints))
@@ -460,7 +552,9 @@ class MacLibprocLookup:
         for pid in hints:
             if not unresolved:
                 break
-            for pair in self._pid_tcp_pairs(pid, ports):
+            if on_progress is not None:
+                on_progress()
+            for pair in self._pid_tcp_pairs(pid, ports, on_progress):
                 if pair in unresolved:
                     unresolved.discard(pair)
                     owners[pair] = pid
@@ -478,17 +572,21 @@ class MacLibprocLookup:
         server: Endpoint,
         should_stop: Callable[[], bool] | None = None,
     ) -> int | None:
-        uid, tried = self._scan_hints(client, server)
+        def tick() -> None:
+            # Every pid and descriptor walked is a sign of progress; a caller
+            # that gave up (its budget ran out) says so here, so an abandoned
+            # scan frees its worker within one step's cost.
+            if should_stop is not None and should_stop():
+                raise LookupAbandoned("peer lookup abandoned by its caller")
+
+        uid, tried = self._scan_hints(client, server, tick)
         if uid is not None:
             return uid
         for pid in self._list_pids():
-            # A caller that gave up (timeout) stops us between pids, so an
-            # abandoned not-found scan frees its worker within one pid's cost.
-            if should_stop is not None and should_stop():
-                raise LookupAbandoned("peer lookup abandoned by its caller")
+            tick()
             if pid in tried:
                 continue
-            if self._pid_owns(pid, client, server):
+            if self._pid_owns(pid, client, server, tick):
                 self._remember(pid)
                 return self._uid
         return None
@@ -636,6 +734,68 @@ class Decision:
     response: bytes = b""
 
 
+class _Progress:
+    """The last sign of life from a lookup worker.
+
+    A lookup that is walking its pids and descriptors is slow on a CPU-starved
+    host but healthy (see ``LOOKUP_TIMEOUT_S``): the gate's budget is the time
+    since the last tick, not the total wall time. A mechanism that blocks in a
+    syscall stops ticking and still times out within that budget.
+    """
+
+    __slots__ = ("_last",)
+
+    def __init__(self) -> None:
+        self._last = time.monotonic()
+
+    def tick(self) -> None:
+        self._last = time.monotonic()
+
+    def last_tick(self) -> float:
+        return self._last
+
+    def quiet_s(self) -> float:
+        return time.monotonic() - self._last
+
+
+class _AttemptProgress:
+    """One full-scan attempt's clock: its own ticks, or the lane's while queued.
+
+    Full scans run on a 2-worker executor while ``MAX_PENDING_LOOKUPS`` admits
+    far more connections, so an attempt has two phases (see ``LOOKUP_TIMEOUT_S``).
+    While its job is QUEUED, waiting for a worker is not "no progress": the
+    workers are walking other scans, whose ticks (``lane``) are the lane moving,
+    so the quiet time runs from the later of this attempt's submit and the
+    lane's last tick. Once its job has a worker (``start()``) only its own ticks
+    count: a scan that blocks in a syscall is abandoned on the budget even while
+    the other worker keeps walking.
+    """
+
+    __slots__ = ("_lane", "_last", "_started", "_submitted")
+
+    def __init__(self, lane: _Progress) -> None:
+        self._lane = lane
+        self._submitted = time.monotonic()
+        self._last = self._submitted
+        self._started = False
+
+    def start(self) -> None:
+        """The job got a worker (first thing the worker runs): queued time is over."""
+        self._last = time.monotonic()
+        self._lane.tick()  # a scan started: the lane moved for jobs behind it
+        self._started = True
+
+    def tick(self) -> None:
+        self._last = time.monotonic()
+
+    def quiet_s(self) -> float:
+        if self._started:
+            return time.monotonic() - self._last
+        # Queued: the lane walking is the sign of life, but never count time
+        # from before this attempt was submitted (an idle lane is not a stall).
+        return time.monotonic() - max(self._submitted, self._lane.last_tick())
+
+
 class PeerGate:
     """The resolved policy for this process: a status and, when enforcing, a lookup."""
 
@@ -667,6 +827,13 @@ class PeerGate:
         self._hint_queue: list[tuple[tuple[Endpoint, Endpoint], asyncio.Future[Any]]] = []
         self._hint_pass_running = False
         self._hint_loop: asyncio.AbstractEventLoop | None = None
+        # Ticked by the lane's passes, so a waiter's budget is time without a
+        # walk rather than total time (one worker serves every pass).
+        self._hint_progress = _Progress()
+        # Ticked by every running full scan as it walks, and by a job that just
+        # got a worker: the sign of life an attempt QUEUED behind the 2 workers
+        # waits on (``_AttemptProgress``).
+        self._scan_progress = _Progress()
         self._live_full_scans = 0  # queued or running, not abandoned-and-finished
         self._last_logged: dict[str, float] = {}
         self._last_error = ""
@@ -714,6 +881,11 @@ class PeerGate:
         (tens of ms) plus a set lookup per queued pair -- the arrival rate only
         changes how many pairs share a pass, not how many walks a waiter sits
         behind. The queue holds only connections still awaiting their check.
+        Like the full scan, the wait is progress-aware: passes tick
+        ``self._hint_progress`` as they walk (``hinted_progress`` on the
+        lookup), so a CPU-starved host slows a walk without turning it into a
+        timeout, while a lane that stops walking still times out and falls
+        through to the full scan.
         """
         batch = getattr(self.lookup, "hinted_owner_uids", None)
         if batch is None:
@@ -727,12 +899,36 @@ class PeerGate:
         if not self._hint_pass_running:
             self._start_hint_pass(loop, batch)
         try:
-            uid = await asyncio.wait_for(fut, LOOKUP_TIMEOUT_S)
+            uid = await self._await_lookup(fut, self._hint_progress)
         except asyncio.CancelledError:
+            fut.cancel()
             raise
         except Exception:  # noqa: BLE001 -- fall through to the full scan
+            fut.cancel()
             return None
         return uid if uid == self._uid else None
+
+    async def _await_lookup(
+        self, fut: asyncio.Future[Any], progress: _Progress | _AttemptProgress
+    ) -> Any:
+        """Wait for ``fut`` while ``progress`` ticks; ``TimeoutError`` when it stops.
+
+        ``LOOKUP_TIMEOUT_S`` bounds the time since the last sign of progress and
+        ``LOOKUP_DEADLINE_S`` the total: a lookup that is walking gets the time
+        it needs, a blocked one is abandoned on time. ``fut`` is never cancelled
+        here -- the caller drops it (queued work is filtered on done futures).
+        """
+        started = time.monotonic()
+        while True:
+            if fut.done():  # a completed lookup wins, stall or not
+                return fut.result()
+            budget = min(
+                LOOKUP_TIMEOUT_S - progress.quiet_s(),
+                LOOKUP_DEADLINE_S - (time.monotonic() - started),
+            )
+            if budget <= 0:
+                raise TimeoutError("peer lookup timed out")
+            await asyncio.wait({fut}, timeout=budget)
 
     def _start_hint_pass(self, loop: asyncio.AbstractEventLoop, batch: Callable[..., Any]) -> None:
         """Hand every still-waiting queued pair to ONE hint pass (loop thread only)."""
@@ -743,8 +939,14 @@ class PeerGate:
             self._hint_pass_running = False
             return
         self._hint_pass_running = True
+        self._hint_progress.tick()  # handed to the worker: the lane is moving
         _, hint_executor = self._executors()
-        cf = hint_executor.submit(batch, [pair for pair, _ in live])
+        pairs = [pair for pair, _ in live]
+        if getattr(self.lookup, "hinted_progress", False):
+            tick = self._hint_progress.tick
+            cf = hint_executor.submit(lambda: batch(pairs, on_progress=tick))
+        else:
+            cf = hint_executor.submit(batch, pairs)
 
         def _done(_cf: concurrent.futures.Future[Any]) -> None:
             try:  # worker thread: hop back onto the loop
@@ -776,31 +978,45 @@ class PeerGate:
     async def _attempt(self, client: Endpoint, server: Endpoint) -> tuple[bool, int | None]:
         """One full lookup; ``(ok, uid)`` where ``ok`` is False on ERROR/timeout.
 
-        The ``LOOKUP_TIMEOUT_S`` budget covers waiting for a slot, queueing and
-        the scan. On timeout the job is cancelled if still queued, or told to
-        stop if running, and its slot returns only when it has really ended.
+        The slot wait is bounded by ``LOOKUP_TIMEOUT_S``. The scan itself is
+        bounded by the longest it may go without reporting progress
+        (``stoppable`` lookups tick through ``should_stop``), measured from its
+        own worker's ticks once it has one; while it is QUEUED behind the two
+        workers the lane's ticks keep it alive (``_AttemptProgress``), and
+        ``LOOKUP_DEADLINE_S`` caps the attempt in total. On timeout the job is
+        cancelled if still queued, or told to stop if running, and its slot
+        returns only when it has really ended.
         """
         assert self.lookup is not None
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + LOOKUP_TIMEOUT_S
         slots = self._slots_for(loop)
         try:
             await asyncio.wait_for(slots.acquire(), LOOKUP_TIMEOUT_S)
         except TimeoutError:
             self._last_error = "timed out waiting for a peer lookup slot"
             return False, None
+        progress = _AttemptProgress(self._scan_progress)
         stop = threading.Event()
         executor, _ = self._executors()
         lookup = self.lookup
         if getattr(lookup, "stoppable", False):
 
+            def should_stop() -> bool:
+                if stop.is_set():
+                    return True
+                progress.tick()  # the scan walked another pid or descriptor
+                self._scan_progress.tick()  # ... and the lane moved for queued jobs
+                return False
+
             def job() -> int | None:
+                progress.start()
                 owner_uid: Callable[..., int | None] = lookup.owner_uid
-                return owner_uid(client, server, should_stop=stop.is_set)
+                return owner_uid(client, server, should_stop=should_stop)
 
         else:
 
             def job() -> int | None:
+                progress.start()
                 return lookup.owner_uid(client, server)
 
         try:
@@ -810,8 +1026,14 @@ class PeerGate:
             raise
         self._live_full_scans += 1
 
-        def _ended(_f: object) -> None:
+        def _ended(_f: concurrent.futures.Future[int | None]) -> None:
             # Runs on a worker thread (or here, if cancelled while queued).
+            # Read the outcome: an abandoned job raises LookupAbandoned and
+            # nobody else will look at this future, so leaving it unread logs
+            # "Future exception was never retrieved".
+            if not _f.cancelled():
+                _f.exception()
+
             def _release() -> None:
                 self._live_full_scans -= 1
                 slots.release()
@@ -822,16 +1044,22 @@ class PeerGate:
                 pass  # loop closed (shutdown): nothing left to admit
 
         fut.add_done_callback(_ended)
+        wrapped = asyncio.wrap_future(fut)
         try:
-            uid = await asyncio.wait_for(asyncio.wrap_future(fut), max(0.0, deadline - loop.time()))
+            uid = await self._await_lookup(wrapped, progress)
             return True, uid
         except asyncio.CancelledError:
             stop.set()
             fut.cancel()
+            wrapped.cancel()
             raise
         except Exception as exc:  # noqa: BLE001 -- a fault is ERROR, decided by the caller
             stop.set()
             fut.cancel()
+            # Cancel the wrapper so the abandonment it would carry is never set
+            # on a future nobody awaits (no "Future exception was never
+            # retrieved"; ``_ended`` reads the job's own outcome).
+            wrapped.cancel()
             if isinstance(exc, TimeoutError):
                 self._last_error = "peer lookup timed out"
             else:
@@ -852,6 +1080,16 @@ class PeerGate:
         return uid == 0 and self.lookup is not None and self.lookup.admits_root
 
     async def check(self, client: Endpoint, server: Endpoint) -> Decision:
+        """Admit, refuse (403) or fail closed (503) one loopback connection.
+
+        ``LOOKUP_DEADLINE_S`` caps each lookup, not this whole call: a
+        connection can spend it in the hint lane, then in up to two full-scan
+        attempts (the immediate retry on error, or the not-found rescan), so
+        its worst case is ``3 * LOOKUP_DEADLINE_S`` (~90 s) on a mechanism that
+        keeps ticking without ever answering. It holds one of the
+        ``MAX_PENDING_LOOKUPS`` slots meanwhile (only a burst wider than that
+        cap waits on a slot).
+        """
         if not self.enforcing:
             return Decision(True)
         if await self._hinted(client, server) is not None:

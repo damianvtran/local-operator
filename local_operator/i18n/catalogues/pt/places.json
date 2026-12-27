@@ -1,0 +1,22 @@
+{
+  "places.card.approximate_network_note": "Estimado a partir da rede e pode não corresponder ao seu local real. Informe um bairro ou uma cidade para resultados exatos.",
+  "places.card.refresh_details": "Atualizar detalhes",
+  "places.card.refresh_map": "Atualizar mapa",
+  "places.card.show_in_maps": "Abrir no Google Maps",
+  "places.card.straight_line_distance": "em linha reta",
+  "places.card.stub_refresh_hint": "Detalhes de um lugar de um turno anterior não são salvos. Atualize para carregar detalhes atuais do Google Maps.",
+  "places.consent.allow_button": "Permitir localização",
+  "places.consent.cancel_pending": "Cancelar pedido de localização",
+  "places.consent.deny_button": "Agora não",
+  "places.consent.prompt_short": "Compartilhar sua localização para lugares próximos e rotas?",
+  "places.consent.waiting_approval": "Aguardando permissão de localização",
+  "places.consent.waiting_location": "Obtendo sua localização",
+  "places.status.device_capability_unavailable": "O app deste telefone ainda não consegue compartilhar a localização GPS aqui. Atualize o Local Operator ou informe uma região.",
+  "places.status.insufficient_credit": "O Google Maps precisa de um saldo Radient com crédito. Adicione saldo no Radient Console.",
+  "places.status.location_declined": "O compartilhamento de localização não foi ativado. Informe um bairro ou endereço para pesquisar.",
+  "places.status.location_pending": "Aguardando sua aprovação de localização — continua automaticamente assim que você aprovar.",
+  "places.status.location_unavailable": "Não foi possível obter a localização. Tente informar um bairro, ponto de referência ou endereço.",
+  "places.status.network_area_unavailable": "A área de rede aproximada é incerta. Informe um bairro ou cruzamento para resultados exatos.",
+  "places.status.os_permission_denied": "A permissão de localização está desativada para o Local Operator nos ajustes do sistema.",
+  "places.status.rate_limited": "O Google Maps está recebendo muitas solicitações agora. Tente novamente em instantes."
+}

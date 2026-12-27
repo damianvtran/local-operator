@@ -14,6 +14,8 @@
   "tunnel.status.last_exit.plain": "कनेक्टर पिछली बार बंद हुआ: {label}",
   "tunnel.status.login.deferred_retried": "लॉगिन: रीफ़्रेश स्थगित — अपने-आप फिर से कोशिश होगी।",
   "tunnel.status.login.unchecked": "लॉगिन: जाँच नहीं हो सकी (रीफ़्रेश Radient तक नहीं पहुँच सका)।",
+  "tunnel.status.quote.complimentary": "Radient: मुफ़्त",
+  "tunnel.status.quote.metered": "Radient: उपयोग के अनुसार — मासिक बिल",
   "tunnel.status.requests.heading": "अनुरोध (पिछले {window}): {tally}",
   "tunnel.status.requests.no_response": "कोई जवाब नहीं",
   "tunnel.status.server_unavailable.label": "Radient सर्वर त्रुटि",

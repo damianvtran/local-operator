@@ -1,0 +1,22 @@
+{
+  "places.card.approximate_network_note": "네트워크 위치를 바탕으로 추정해요. 실제 위치와 다를 수 있으니 정확한 결과를 볼 동네나 도시를 알려 주세요.",
+  "places.card.refresh_details": "세부 정보 새로고침",
+  "places.card.refresh_map": "지도 새로고침",
+  "places.card.show_in_maps": "Google Maps에서 열기",
+  "places.card.straight_line_distance": "직선 거리",
+  "places.card.stub_refresh_hint": "이전 턴의 장소 세부 정보는 저장되지 않아요. 새로고침하여 Google Maps에서 최신 정보를 불러오세요.",
+  "places.consent.allow_button": "위치 허용",
+  "places.consent.cancel_pending": "위치 요청 취소",
+  "places.consent.deny_button": "나중에",
+  "places.consent.prompt_short": "주변 장소와 길 안내를 위해 위치를 공유할까요?",
+  "places.consent.waiting_approval": "위치 권한을 기다리는 중",
+  "places.consent.waiting_location": "위치를 가져오는 중",
+  "places.status.device_capability_unavailable": "이 기기의 앱은 아직 여기서 GPS 위치를 공유할 수 없어요. Local Operator 앱을 업데이트하거나 지역을 알려 주세요.",
+  "places.status.insufficient_credit": "Google Maps 사용에는 충전된 Radient 잔액이 필요해요. Radient Console에서 충전해 주세요.",
+  "places.status.location_declined": "위치 공유가 활성화되지 않았어요. 대신 검색할 동네나 주소를 알려 주세요.",
+  "places.status.location_pending": "위치 승인을 기다리고 있어요. 승인하면 자동으로 계속 진행돼요.",
+  "places.status.location_unavailable": "위치를 확인할 수 없었어요. 동네, 랜드마크 또는 주소를 알려 주세요.",
+  "places.status.network_area_unavailable": "대략적인 네트워크 지역이 불확실해요. 정확한 결과를 볼 동네나 교차로를 알려 주세요.",
+  "places.status.os_permission_denied": "시스템 설정에서 Local Operator 앱의 위치 권한이 꺼져 있어요.",
+  "places.status.rate_limited": "Google Maps에 지금 요청이 너무 많이 몰리고 있어요. 잠시 후 다시 시도해 주세요."
+}

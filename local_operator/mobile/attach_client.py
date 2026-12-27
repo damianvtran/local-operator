@@ -2472,7 +2472,7 @@ class AttachClient:
         ``deadline_s`` is the caller's own budget for THIS acknowledgement and
         is never a frame field: the waiter raises :class:`OwnerAckTimeout` when
         it expires. Defaults to the shared ``ACK_TIMEOUT_S`` (15 s), so a
-        caller with a shorter honest window (live voice admission's 2 s —
+        caller with a shorter honest window (live voice admission's 0.5 s —
         after which the route's inbox spool answers ``queued``) can pass its
         own without changing the wire.
         """
@@ -3249,6 +3249,20 @@ class AttachClient:
     async def supplement_cancel(self, anchor: str, job: str) -> str:
         """Cancel the running generator attempt; a settled job answers neutrally."""
         return await self._request("supplement_cancel", anchor=anchor, job=job)
+
+    async def location_provide_local(self, frame: dict[str, Any]) -> dict[str, Any]:
+        """Forward a local-authority fix frame; returns the full ack reply dict."""
+        clean = {k: v for k, v in dict(frame).items() if k not in ("operator_cap", "op", "req")}
+        reply = await self._request_frame("location_provide_local", **clean)
+        return dict(reply) if isinstance(reply, dict) else {"ok": False, "detail": reply}
+
+    async def location_cancel_local(
+        self, request_id: str, reason: str = "cancelled"
+    ) -> dict[str, Any]:
+        reply = await self._request_frame(
+            "location_cancel_local", request_id=str(request_id), reason=str(reason or "cancelled")
+        )
+        return dict(reply) if isinstance(reply, dict) else {"ok": True, "detail": reply}
 
     async def supplement_steer(self, anchor: str, job: str, text: str) -> str:
         """Cut the in-flight attempt and start version + 1 with ``text``."""

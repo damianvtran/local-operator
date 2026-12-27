@@ -645,3 +645,50 @@ async def test_successor_replays_the_persisted_owner_opt_in(
         assert turn.messages[-1].text == row.text
     finally:
         await handle.dispose()
+
+
+@pytest.mark.asyncio
+async def test_watcher_delivers_a_spooled_row_within_the_poll_bound(tmp_path: Path) -> None:
+    """The spool is the ONLY delivery path once a live admission answered
+    ``queued``: its poll interval is therefore a straight additive delay on the
+    turn's start (measured 2026-12-27 12:07: 2 s owner-ACK budget + up to 1.0 s
+    poll before the turn could even begin). Pin the bound against the real
+    constant: a row appended while the watcher sleeps must land inside one poll
+    interval plus generous scheduling slack, and far below the old 1.0 s tick.
+    """
+    import time
+
+    directory = tmp_path / "sess"
+    stream = ScriptedStream([text_turn("settled") for _ in range(8)])
+    session = build_session(directory, stream)
+    handle = ServingSessionHandle(session, asyncio.get_running_loop(), cwd=str(tmp_path))
+    stop = asyncio.Event()
+    watcher: asyncio.Task[None] | None = None
+    try:
+        # Warm the turn path BEFORE the timed window: the first _run_turn of a
+        # fresh interpreter pays one-time lazy imports (guard.work_friction is
+        # ~1.2 s), and a cold measurement would time those, not the poll.
+        assert await asyncio.wait_for(handle.prompt("warm up", command_id="poll-warm"), 60)
+        await asyncio.wait_for(_idle(session, handle), 30)
+        watcher = asyncio.create_task(child_mod._watch_live_inbox(handle, stop))
+        # Let the watcher finish its first pass and enter the poll sleep, so the
+        # measurement is of the sleep interval and not of that first pass.
+        await asyncio.sleep(0.05)
+        started = time.monotonic()
+        assert append_inbox(directory, _owner_row("wake up", "poll-bound-1"))
+        deadline = started + 5.0
+        while not _landed(directory, "poll-bound-1"):
+            assert time.monotonic() < deadline, "the spooled row never landed"
+            await asyncio.sleep(0.01)
+        elapsed = time.monotonic() - started
+        assert elapsed < 0.75, (
+            f"spooled row took {elapsed:.2f}s to land; LIVE_INBOX_POLL_S="
+            f"{child_mod.LIVE_INBOX_POLL_S} must stay well under a second"
+        )
+        await asyncio.wait_for(_idle(session, handle), 30)
+        assert _user_rows(directory, "wake up") == 1
+    finally:
+        stop.set()
+        if watcher is not None:
+            await asyncio.wait_for(watcher, 5)
+        await handle.dispose()

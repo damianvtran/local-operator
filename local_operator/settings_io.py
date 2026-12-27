@@ -65,6 +65,7 @@ from local_operator.config_writer import config_write_lock, serialized_config_wr
 from local_operator.i18n import catalogues as _catalogues
 from local_operator.i18n import runtime as _i18n_runtime
 from local_operator.i18n import text as _i18n_text
+from local_operator.i18n.keys import places_settings as _ps
 from local_operator.i18n.keys import wire_aida_cadence as _ac
 from local_operator.i18n.keys import wire_console as _cs
 from local_operator.i18n.keys import wire_guard_work_safety as _gws
@@ -135,6 +136,9 @@ logger = logging.getLogger(__name__)
 #: does; pinning them to `en` left seven English islands on a Spanish page
 #: (QA round 1, Q1) while buying nothing the namespace split did not already buy.
 _CHILD_SETTINGS_NAMESPACES = (
+    # Location privacy section & 3 OPERATOR_ONLY mirrors (``privacy.location_*``):
+    # dedicated child namespace so ``wire.settings`` audited SHA never moves.
+    "places.settings",
     "wire.settings.account_policy",
     # The bash tool's heavy-job memory scope switch (PR #5026): its own child so
     # its four keys never move the audited `wire.settings` source hash, and hi's
@@ -1262,6 +1266,12 @@ SECTIONS: tuple[Section, ...] = (
         _t(_ws.team_bridge_title()),
         Scope.LIVE,
         _t(_ws.team_bridge_description()),
+    ),
+    Section(
+        "privacy",
+        _t(_ps.title()),
+        Scope.LIVE,
+        _t(_ps.description()),
     ),
     Section(
         "retired",
@@ -7386,6 +7396,74 @@ SETTINGS: tuple[Setting, ...] = (
         ),
         synonyms=("unattended", "autonomy"),
     ),
+    # Location privacy mirrors (Settings > Privacy > Location access). All three
+    # are OPERATOR_ONLY in settings_control so the agent seam refuses to write
+    # them. Receipts v2 (consents/location.json) hold per-device authority;
+    # these mirrors bridge Settings UI and receipt scopes and consent_epoch.
+    Setting(
+        key="privacy.location_access",
+        path=("privacy", "location_access"),
+        section="privacy",
+        label=_t(_ps.location_access_label()),
+        kind=Kind.ENUM,
+        default="ask",
+        help=_t(_ps.location_access_help()),
+        choices=(
+            Choice(
+                "ask",
+                _t(_ps.location_access_choice_ask_label()),
+                _t(_ps.location_access_choice_ask_description()),
+            ),
+            Choice(
+                "allow",
+                _t(_ps.location_access_choice_allow_label()),
+                _t(_ps.location_access_choice_allow_description()),
+            ),
+            Choice(
+                "deny",
+                _t(_ps.location_access_choice_deny_label()),
+                _t(_ps.location_access_choice_deny_description()),
+            ),
+        ),
+        synonyms=("gps", "geolocation", "where am i", "my position"),
+    ),
+    Setting(
+        key="privacy.location_precision",
+        path=("privacy", "location_precision"),
+        section="privacy",
+        label=_t(_ps.location_precision_label()),
+        kind=Kind.ENUM,
+        default="balanced",
+        help=_t(_ps.location_precision_help()),
+        choices=(
+            Choice(
+                "coarse",
+                _t(_ps.location_precision_choice_coarse_label()),
+                _t(_ps.location_precision_choice_coarse_description()),
+            ),
+            Choice(
+                "balanced",
+                _t(_ps.location_precision_choice_balanced_label()),
+                _t(_ps.location_precision_choice_balanced_description()),
+            ),
+            Choice(
+                "precise",
+                _t(_ps.location_precision_choice_precise_label()),
+                _t(_ps.location_precision_choice_precise_description()),
+            ),
+        ),
+        synonyms=("granularity", "detail level", "fine or coarse"),
+    ),
+    Setting(
+        key="privacy.location_ip_fallback",
+        path=("privacy", "location_ip_fallback"),
+        section="privacy",
+        label=_t(_ps.location_ip_fallback_label()),
+        kind=Kind.BOOL,
+        default=False,
+        help=_t(_ps.location_ip_fallback_help()),
+        synonyms=("wifi area", "ip-based", "cell area"),
+    ),
 )
 
 #: ``key -> Setting`` for the lookups the CLI and the page both do.
@@ -8010,6 +8088,14 @@ def write_setting(
     if notify:
         _notify_watcher(manager)
     _publish_trigger_settings(manager, setting)
+    if setting.key.startswith("privacy.location_"):
+        # Outside config_write_lock (flock order: config -> consent never inverted
+        # because consent helpers write mirrors with _mirror_guard which skips
+        # this hook entirely). Bridge receipts/epoch for interactive Settings
+        # writes; agent-seam writes are refused by settings_control.OPERATOR_ONLY.
+        from local_operator.places.consent import on_location_setting_written
+
+        on_location_setting_written(manager.config_dir, setting.key, read_setting(manager, setting))
     _sync_aida_hold_marker(manager, setting)
 
 
@@ -8039,6 +8125,14 @@ def reset_setting(manager: "ConfigManager", setting: Setting, *, notify: bool = 
     if notify:
         _notify_watcher(manager)
     _publish_trigger_settings(manager, setting)
+    if setting.key.startswith("privacy.location_"):
+        # Outside config_write_lock (flock order: config -> consent never inverted
+        # because consent helpers write mirrors with _mirror_guard which skips
+        # this hook entirely). Bridge receipts/epoch for interactive Settings
+        # writes; agent-seam writes are refused by settings_control.OPERATOR_ONLY.
+        from local_operator.places.consent import on_location_setting_written
+
+        on_location_setting_written(manager.config_dir, setting.key, read_setting(manager, setting))
     _sync_aida_hold_marker(manager, setting)
 
 

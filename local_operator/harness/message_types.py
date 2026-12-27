@@ -774,6 +774,31 @@ OWED_REPLY_REMINDER_MESSAGE_TYPE = "owed_reply_reminder"
 #: queue's own module imports the tool layer, which the renderer may not.
 ASK_RESPONSE_MESSAGE_TYPE = "ask_response"
 
+#: Location broker continuation / bookkeeping row (coord-free, handle-only text).
+#: Sensor-derived, never a person answer to a gate.
+LOCATION_RESPONSE_MESSAGE_TYPE = "location_response"
+
+
+def location_response_text(details: Mapping[str, Any]) -> str:
+    """Model-facing text of a location_response row (shared by render and fold)."""
+    # One formatter for both render.py and divergence._custom_text: a structured
+    # location_response row carries no `text` key, so a text-only corpus reader
+    # would fold an empty source while the model read the composed status line.
+    text = details.get("text")
+    if isinstance(text, str) and text.strip():
+        return text
+    status = str(details.get("status") or "closed")
+    req_id = str(details.get("request_id") or "")
+    handle = str(details.get("handle") or "")
+    if status == "ready" and handle:
+        return (
+            f"[location-response] status=ready request_id={req_id} handle={handle}. "
+            f'Call places with near="handle:{handle}" '
+            "to finish the earlier request now."
+        )
+    return f"[location-response] status={status} request_id={req_id}; " "no coordinates delivered."
+
+
 #: The custom-message type of a queued ask's DEADLINE NOTICE. Always
 #: ``status == "timed_out"``, attribution ``"system"``: nobody denied anything,
 #: the window closed. ``hidden`` in the wake sense — a human surface shows the
@@ -927,6 +952,7 @@ MODEL_VISIBLE_INJECTED_TYPES = frozenset(
         TEAM_BRIDGE_TRANSFER_NOTICE_MESSAGE_TYPE,
         ASK_RELAY_MESSAGE_TYPE,
         ASK_RESPONSE_MESSAGE_TYPE,
+        LOCATION_RESPONSE_MESSAGE_TYPE,
         ASK_TIMEOUT_MESSAGE_TYPE,
         TODO_REMINDER_MESSAGE_TYPE,
         PROJECT_REMINDER_MESSAGE_TYPE,

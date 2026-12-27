@@ -37,6 +37,7 @@ from local_operator.tunnels.arguments import add_parser
 from local_operator.tunnels.cli import (
     _billing_summary,
     _ensure_billing,
+    _positive_balance,
     _summary,
     dispatch,
 )
@@ -757,6 +758,101 @@ def test_billing_and_suspension_receipts_link_to_console_management_route():
     ):
         assert "https://console.radienthq.com/dashboard/tunnels" in receipt
         assert "https://console.radienthq.com/tunnels" not in receipt
+
+
+@pytest.mark.parametrize(
+    ("mode", "line"),
+    [
+        ("postpaid", "Radient: Metered — billed monthly"),
+        ("comp", "Radient: Complimentary"),
+    ],
+)
+def test_tunnel_billing_summary_prints_the_billing_mode_instead_of_a_balance(
+    mode: str, line: str
+) -> None:
+    quote = {
+        "monthly_price_usd": 3.25,
+        "monthly_cost_usd": 0.65,
+        "balance_usd": 0,
+        "amount_due_usd": 0.0,
+        "billing_mode": mode,
+    }
+    summary = _billing_summary(quote)
+    assert line in summary.splitlines()
+    assert "Radient balance" not in summary
+    assert "Amount due: USD 0.0" in summary
+
+
+@pytest.mark.parametrize("mode", [None, "", "prepaid", "POSTPAID", "Comp", "enterprise", True, 3])
+def test_tunnel_billing_summary_unknown_mode_keeps_the_balance_line(mode: Any) -> None:
+    quote: dict[str, Any] = {
+        "monthly_price_usd": 3.25,
+        "monthly_cost_usd": 0.65,
+        "balance_usd": 0,
+        "amount_due_usd": 3.25,
+    }
+    if mode is not None:
+        quote["billing_mode"] = mode
+    summary = _billing_summary(quote)
+    assert "Radient balance: USD 0" in summary
+    assert "Metered" not in summary and "Complimentary" not in summary
+
+
+@pytest.mark.parametrize("mode", ["postpaid", "comp"])
+def test_positive_balance_accepts_an_unlimited_billing_mode(mode: str) -> None:
+    assert _positive_balance({"balance_usd": 0, "billing_mode": mode}) is True
+    # The mode alone carries it — an unlimited quote need not quote a balance.
+    assert _positive_balance({"billing_mode": mode}) is True
+
+
+@pytest.mark.parametrize("mode", [None, "", "prepaid", "POSTPAID", "Comp", "enterprise", True, 3])
+def test_positive_balance_unknown_mode_falls_back_to_the_balance_gate(mode: Any) -> None:
+    quote: dict[str, Any] = {"balance_usd": 0}
+    if mode is not None:
+        quote["billing_mode"] = mode
+    assert _positive_balance(quote) is False
+    assert _positive_balance({**quote, "balance_usd": 5}) is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["postpaid", "comp"])
+async def test_tunnel_setup_accepts_an_unlimited_tenant_with_a_zero_balance(mode: str) -> None:
+    """Setup's balance gate passes for postpaid/comp: activation still needs the
+    accepted price, then the quote is eligible with no prepaid balance at all."""
+    quote = {
+        "eligible": False,
+        "monthly_price_usd": 3.25,
+        "monthly_cost_usd": 0.65,
+        "balance_usd": 0,
+        "amount_due_usd": 3.25,
+        "billing_mode": mode,
+    }
+    api = AsyncMock()
+    api.request.side_effect = [quote, {**quote, "eligible": True}]
+    assert (await _ensure_billing(api, "3.25", setup=True))["eligible"] is True
+    assert api.request.call_args.args == ("POST", "/billing/activate")
+    assert _billing_summary(quote).splitlines()[2].startswith("Radient: ")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", [None, "prepaid", "enterprise"])
+async def test_tunnel_setup_still_requires_a_balance_for_unknown_or_prepaid_modes(
+    mode: str | None,
+) -> None:
+    quote: dict[str, Any] = {
+        "eligible": True,
+        "monthly_price_usd": 3.25,
+        "monthly_cost_usd": 0.65,
+        "balance_usd": 0,
+        "amount_due_usd": 0.0,
+    }
+    if mode is not None:
+        quote["billing_mode"] = mode
+    api = AsyncMock()
+    api.request.return_value = quote
+    with pytest.raises(ValueError):
+        await _ensure_billing(api, None, setup=True)
+    assert all(call.args[0] == "GET" for call in api.request.call_args_list)
 
 
 @pytest.mark.asyncio

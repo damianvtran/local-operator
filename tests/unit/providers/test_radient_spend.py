@@ -81,6 +81,8 @@ def _client(
     series_spec: Any = None,
     calls: list[httpx.Request] | None = None,
     balance: float | None = 42.5,
+    billing_mode: Any = None,
+    credits_status: int = 200,
 ) -> httpx.AsyncClient:
     if series_spec is None:
         series_spec = (200, _series_payload())
@@ -104,9 +106,14 @@ def _client(
                 200, json={"result": {"account": {"tenant_id": "t_123", "id": "acct-1"}}}
             )
         if request.url.path == "/v1/tenants/t_123/billing/credits":
-            if balance is None:
-                return httpx.Response(500, json={"msg": "credits down"})
-            return httpx.Response(200, json={"result": {"balance": balance}})
+            if credits_status != 200:
+                return httpx.Response(credits_status, json={"msg": "credits down"})
+            credits: dict[str, Any] = {}
+            if balance is not None:
+                credits["balance"] = balance
+            if billing_mode is not None:
+                credits["billing_mode"] = billing_mode
+            return httpx.Response(200, json={"result": credits})
         if request.url.path == "/v1/me/spend/series":
             assert request.url.params.get("rollup") == "hourly"
             assert request.url.params.get("hours") == "840"
@@ -244,7 +251,13 @@ async def test_radient_zero_spend_series_yields_honest_zero_run_rate() -> None:
 
 def test_phone_usage_label_allowlists_radient_local_labels_only() -> None:
     report = UsageReport(provider="radient", limits=[])
-    for label in ("Credit balance (USD)", "Key spend", "Your spend"):
+    for label in (
+        "Credit balance (USD)",
+        "Key spend",
+        "Your spend",
+        "Radient — metered (billed monthly)",
+        "Radient — complimentary",
+    ):
         lim = UsageLimit(id="radient:user-spend", label=label, amount=UsageAmount(used=1.0))
         assert phone_usage_label(report, lim) == label
     evil = UsageLimit(
@@ -252,6 +265,86 @@ def test_phone_usage_label_allowlists_radient_local_labels_only() -> None:
     )
     assert phone_usage_label(report, evil) is None
     assert phone_usage_label(UsageReport(provider="openai", limits=[]), evil) is None
+
+
+# ---------------------------------------------------------------------------
+# Billing mode: postpaid / comp tenants read healthy without a balance row
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "label"),
+    [
+        ("postpaid", "Radient — metered (billed monthly)"),
+        ("comp", "Radient — complimentary"),
+    ],
+)
+async def test_radient_unlimited_balance_row_shape_and_healthy_verdict(
+    mode: str, label: str
+) -> None:
+    async with _client(
+        series_spec=(200, _series_payload(scope="account")), billing_mode=mode
+    ) as client:
+        report = await fetch_radient_balance(client, "jwt-oauth-token")
+    assert report is not None
+    # The USD balance row is dropped; the spend row is kept exactly as today.
+    assert [lim.id for lim in report.limits] == ["radient:unlimited", "radient:user-spend"]
+    row = report.limits[0]
+    assert row.label == label
+    assert row.paid_fallback is True
+    assert row.available is True
+    assert row.unlimited is True
+    assert row.tier == ""
+    assert row.shared is True
+    assert row.amount.fraction() is None
+    assert row.amount.remaining is None
+    assert row.paid_usable() is True
+    assert usage_health(report, "gpt-5").state == "healthy"
+    assert report.limits[1].label == "Your spend"
+    assert report.spend_run_rate is not None
+    # The cached path round-trips the unlimited row unchanged.
+    cached = report_from_dict(report_to_dict(report))
+    assert cached is not None
+    assert usage_health(cached, "gpt-5").state == "healthy"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["prepaid", "POSTPAID", "Compa", "enterprise", True, 3, ["comp"]])
+async def test_radient_unknown_or_prepaid_mode_keeps_the_prepaid_balance_row(mode: Any) -> None:
+    """Fail-safe: only the exact unlimited modes bypass the balance row."""
+    async with _client(billing_mode=mode) as client:
+        report = await fetch_radient_balance(client, "jwt-oauth-token")
+    assert report is not None
+    assert report.limits[0].id == "radient:balance"
+    assert report.limits[0].label == "Credit balance (USD)"
+    assert report.limits[0].amount.remaining == 42.5
+    assert report.limits[0].unlimited is False
+    assert report.limits[0].paid_fallback is False
+
+
+@pytest.mark.asyncio
+async def test_radient_unlimited_keeps_the_unlimited_row_when_the_spend_series_fails() -> None:
+    async with _client(series_spec=(500, {"msg": "boom"}), billing_mode="postpaid") as client:
+        report = await fetch_radient_balance(client, "jwt-oauth-token")
+    assert report is not None
+    assert [lim.id for lim in report.limits] == ["radient:unlimited"]
+    assert report.spend_run_rate is None
+    assert usage_health(report, "gpt-5").state == "healthy"
+
+
+@pytest.mark.asyncio
+async def test_radient_prepaid_without_a_readable_balance_returns_none() -> None:
+    async with _client(credits_status=500) as client:
+        assert await fetch_radient_balance(client, "jwt-oauth-token") is None
+    async with _client(balance=None) as client:
+        assert await fetch_radient_balance(client, "jwt-oauth-token") is None
+    # An unlimited tenant needs no balance figure: the mode alone is a report.
+    async with _client(balance=None, billing_mode="comp") as client:
+        report = await fetch_radient_balance(client, "jwt-oauth-token")
+    assert report is not None
+    assert [lim.id for lim in report.limits] == ["radient:unlimited"]
+    assert usage_health(report, "gpt-5").state == "healthy"
 
 
 def test_spend_run_rate_and_rows_never_change_usage_health_or_binding() -> None:

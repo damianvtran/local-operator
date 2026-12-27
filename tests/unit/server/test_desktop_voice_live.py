@@ -2686,6 +2686,24 @@ def test_non_computer_voiceprint_stage_a_still_refuses_provider_unset(
 # -- short owner-ACK budget for live admission ------------------------------------
 
 
+def test_live_owner_ack_budget_keeps_the_visible_receipt_sub_second() -> None:
+    """The live ACK budget is the gate on the HUD's first visible reaction.
+
+    ``_admit_live`` sends ``transcript.admitted`` (desktop: ``admitted`` ->
+    ``dispatch`` -> ``working_applied`` -> ``first_hud``) only after ``_admit``
+    returns, and a slow owner stretches ``_admit`` by the whole budget.
+    Measured 2026-12-27 12:07 (host load 41-78): budget 2.0 s, admission
+    returned at 2.04 s with ``status=queued`` -> ``working_applied`` 24.766 /
+    ``first_hud`` 24.831 = 2.2 s after speech end (22.613). The words are
+    already durable in the inbox on expiry (at-most-once by command id), so
+    the budget only bounds the answer's latency and must stay well inside the
+    1-2 s target after speech end.
+    """
+    assert (
+        0 < desktop_voice._LIVE_OWNER_ACK_TIMEOUT_S <= 0.75
+    ), desktop_voice._LIVE_OWNER_ACK_TIMEOUT_S
+
+
 def test_busy_owner_answers_queued_inside_the_short_live_ack_budget(
     live: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:

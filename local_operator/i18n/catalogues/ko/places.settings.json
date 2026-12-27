@@ -1,0 +1,22 @@
+{
+  "places.settings.description": "지도와 장소를 위해 Local Operator 앱이 기기 위치를 언제 읽을 수 있는지 제어해요. 즉시 적용돼요.",
+  "places.settings.location_access_choice_allow_description": "기존 “허용” 허가 기록이 있는 기기의 위치를 허용해요. 이 선택만으로 새 기기를 승인하지는 않아요.",
+  "places.settings.location_access_choice_allow_label": "허용",
+  "places.settings.location_access_choice_ask_description": "이미 “허용” 허가 기록이 있는 경우가 아니면 위치를 공유하기 전에 이 기기에서 물어봐요.",
+  "places.settings.location_access_choice_ask_label": "묻기",
+  "places.settings.location_access_choice_deny_description": "어디서든 기기 위치를 차단하고 대기 중인 위치 요청을 즉시 취소해요.",
+  "places.settings.location_access_choice_deny_label": "거부",
+  "places.settings.location_access_help": "위치를 사용하기 전에 물어보거나 기억해 둔 기기를 허용해요. 거부하면 다시 켤 때까지 기기 위치가 모두 차단돼요.",
+  "places.settings.location_access_label": "위치 접근",
+  "places.settings.location_ip_fallback_help": "기기 GPS 사용이 불가능할 때 네트워크를 통해 도시 단위 지역을 추정해요. 셀룰러 또는 VPN에서는 부정확할 수 있어요.",
+  "places.settings.location_ip_fallback_label": "대략적인 네트워크 지역",
+  "places.settings.location_precision_choice_balanced_description": "대부분의 주변 검색과 경로에 적합한 거리 수준의 정확도예요.",
+  "places.settings.location_precision_choice_balanced_label": "균형",
+  "places.settings.location_precision_choice_coarse_description": "배터리 사용량이 적은 동네 수준의 정확도예요.",
+  "places.settings.location_precision_choice_coarse_label": "대략",
+  "places.settings.location_precision_choice_precise_description": "도보 이동이나 정확한 만남 장소를 위한 최고 수준의 GPS 정확도예요.",
+  "places.settings.location_precision_choice_precise_label": "정밀",
+  "places.settings.location_precision_help": "주변 검색과 경로를 위해 이 기기에서 우선 적용할 GPS 정확도예요.",
+  "places.settings.location_precision_label": "위치 정확도",
+  "places.settings.title": "위치 개인정보 보호"
+}

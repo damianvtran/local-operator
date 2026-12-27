@@ -1,0 +1,22 @@
+{
+  "places.settings.description": "Визначає, коли Local Operator може отримувати геопозицію вашого пристрою для карт і пошуку місць. Діє одразу.",
+  "places.settings.location_access_choice_allow_description": "Дозволяє геопозицію на пристроях зі збереженим записом дозволу «Allow»; сам по собі не схвалює нові пристрої.",
+  "places.settings.location_access_choice_allow_label": "Дозволити",
+  "places.settings.location_access_choice_ask_description": "Запитувати на цьому пристрої перед передаванням його геопозиції, окрім випадків, коли на ньому вже є запис дозволу «Allow».",
+  "places.settings.location_access_choice_ask_label": "Запитувати",
+  "places.settings.location_access_choice_deny_description": "Блокує геопозицію пристрою всюди та негайно скасовує очікувані запити геопозиції.",
+  "places.settings.location_access_choice_deny_label": "Заборонити",
+  "places.settings.location_access_help": "Запитувати перед використанням геопозиції або дозволяти доступ запам’ятованим пристроям. Режим «Заборонити» повністю блокує геопозицію пристрою, доки ви не ввімкнете його знову.",
+  "places.settings.location_access_label": "Доступ до геопозиції",
+  "places.settings.location_ip_fallback_help": "Якщо GPS пристрою недоступний, оцінює приблизний район рівня міста за мережею. Може бути неточним у стільниковій мережі або з VPN.",
+  "places.settings.location_ip_fallback_label": "Приблизний район за мережею",
+  "places.settings.location_precision_choice_balanced_description": "Точність рівня вулиці для більшості пошуків поблизу та маршрутів.",
+  "places.settings.location_precision_choice_balanced_label": "Збалансована",
+  "places.settings.location_precision_choice_coarse_description": "Точність рівня району з меншим споживанням батареї.",
+  "places.settings.location_precision_choice_coarse_label": "Приблизна",
+  "places.settings.location_precision_choice_precise_description": "Найвища доступна точність GPS для пішої ходьби або точних місць зустрічі.",
+  "places.settings.location_precision_choice_precise_label": "Точна",
+  "places.settings.location_precision_help": "Бажана точність GPS для пошуку поблизу та маршрутів на цьому пристрої.",
+  "places.settings.location_precision_label": "Точність геопозиції",
+  "places.settings.title": "Конфіденційність геопозиції"
+}

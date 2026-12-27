@@ -1,6 +1,10 @@
 {
+  "providers.radient.recovery.complimentary": "Безкоштовне використання",
+  "providers.radient.recovery.metered": "Оплата за використання — щомісячне списання з вашої картки, збереженої в Radient",
+  "providers.radient.usage.complimentary_label": "Radient — безкоштовно",
   "providers.radient.usage.credit_balance": "Баланс кредитів (USD)",
   "providers.radient.usage.key_spend": "Витрати ключа",
+  "providers.radient.usage.metered_label": "Radient — оплата за використання (щомісячний рахунок)",
   "providers.radient.usage.spend_periods": "{daily} за 24 год · {weekly} за 7 днів · {monthly} за 30 днів",
   "providers.radient.usage.user_spend": "Власні витрати"
 }

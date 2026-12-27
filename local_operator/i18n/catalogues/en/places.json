@@ -1,0 +1,22 @@
+{
+  "places.card.approximate_network_note": "Estimated from network location and may not reflect where you are. Tell me a neighborhood or city for exact results.",
+  "places.card.refresh_details": "Refresh details",
+  "places.card.refresh_map": "Refresh map",
+  "places.card.show_in_maps": "Open in Google Maps",
+  "places.card.straight_line_distance": "straight-line",
+  "places.card.stub_refresh_hint": "Place details from an earlier turn are not stored. Refresh to load current details from Google Maps.",
+  "places.consent.allow_button": "Allow location",
+  "places.consent.cancel_pending": "Cancel location request",
+  "places.consent.deny_button": "Not now",
+  "places.consent.prompt_short": "Share your location for nearby places and directions?",
+  "places.consent.waiting_approval": "Waiting for location permission",
+  "places.consent.waiting_location": "Getting your location",
+  "places.status.device_capability_unavailable": "This phone's app can't share its GPS location here yet. Update Local Operator or name an area.",
+  "places.status.insufficient_credit": "Google Maps needs a funded Radient balance. Top up in your Radient console.",
+  "places.status.location_declined": "Location sharing wasn't enabled. Tell me a neighborhood or address to search instead.",
+  "places.status.location_pending": "Waiting for your location approval — continuing automatically once you approve.",
+  "places.status.location_unavailable": "I couldn't get a location fix. Try naming a neighborhood, landmark, or address.",
+  "places.status.network_area_unavailable": "Approximate network area is uncertain. Tell me a neighborhood or cross-street for exact results.",
+  "places.status.os_permission_denied": "Location permission is turned off for Local Operator in system settings.",
+  "places.status.rate_limited": "Google Maps is receiving too many requests right now. Try again shortly."
+}

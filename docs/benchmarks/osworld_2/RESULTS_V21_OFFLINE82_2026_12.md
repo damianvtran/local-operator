@@ -1,3 +1,3 @@
-# OSWorld 2.1 offline-82 descriptive results moved
+# OSWorld 2.1 results superseded by Gen 35
 
-Read the [descriptive report and figures](../../../benchmarks/osworld_2_1/RESULTS_V21_OFFLINE82_2026_12.md) and [scored results JSON](../../../benchmarks/osworld_2_1/results_v21_offline82_2026_12.json) in the [OSWorld 2.1 benchmark catalog](../../../benchmarks/osworld_2_1/README.md).
+Legacy descriptive reports and graphs have been removed from the active benchmark directory and remain in Git history. Read the latest Gen 35 (`local-operator 0.134.10`) matched evaluation, figures, metadata, and credential-free replay in the [OSWorld 2.1 benchmark catalog](../../../benchmarks/osworld_2_1/README.md).

@@ -1019,6 +1019,11 @@ def test_inventory_block_matches_default_tool_order(monkeypatch: pytest.MonkeyPa
     from local_operator.computer_use import state as computer_use_state
 
     monkeypatch.setattr(computer_use_state, "advertisable", lambda *a, **k: True)
+    # `places` is createIf-gated on Radient sign-in (like `music`) and the
+    # session's broker door below — presence-only stub, never invoked here.
+    from local_operator.places import tool as places_tool
+
+    monkeypatch.setattr(places_tool, "places_radient_available", lambda *a, **k: True)
 
     tools = create_tools(
         ToolContext(
@@ -1087,6 +1092,9 @@ def test_inventory_block_matches_default_tool_order(monkeypatch: pytest.MonkeyPa
             # Presence-only: `plugins` is listed when the owner host binds its
             # setup authority; rendering the inventory never asks it to act.
             plugin_setup_authority=_plugin_authority_for_blocks,
+            # `places` also checks for a session broker/provider when `session_id`
+            # is set — presence-only provider door, never called by this order test.
+            places_broker_provider=lambda: object(),
         )
     )
     blocks = build_system_blocks(tools, "", ENV, DATE)

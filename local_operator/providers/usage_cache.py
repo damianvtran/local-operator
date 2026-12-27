@@ -89,6 +89,17 @@ from local_operator.providers.usage import UsageAmount, UsageLimit, UsageReport
 
 logger = logging.getLogger("local_operator.providers.usage_cache")
 
+#: Whether a connection opened here may be used and closed from another thread.
+#:
+#: ``AuthStore`` ranks accounts on a worker lane now
+#: (``auth_store._rows_in_selection_order``) and may then close the handle from
+#: the loop; a thread-bound connection made that a ``ProgrammingError``, which
+#: ``get`` reported as a cache miss, i.e. a silent loss of the ranking
+#: evidence. sqlite3's serialized build (``threadsafety`` 3) allows one
+#: connection to be shared between threads; a build without it keeps the
+#: guard.
+_SHARE_ACROSS_THREADS = sqlite3.threadsafety >= 3
+
 #: Base time-to-live for a successful report. Five minutes matches omp: long
 #: enough that back-to-back ``/usage`` calls and every concurrent session read
 #: the same row, short enough that a rolling window's approach to its cap is
@@ -536,7 +547,9 @@ class UsageCacheStore:
             conn = None
             try:
                 uri = f"file:{self._db_path}?mode=ro&immutable=1"
-                conn = sqlite3.connect(uri, timeout=5.0, uri=True)
+                conn = sqlite3.connect(
+                    uri, timeout=5.0, uri=True, check_same_thread=not _SHARE_ACROSS_THREADS
+                )
                 # sqlite3.connect in ro mode still opens lazily; force a read
                 # so a corrupt/foreign file fails HERE (=> unavailable) rather
                 # than at the first query.
@@ -593,7 +606,9 @@ class UsageCacheStore:
         if not self._db_path.exists():
             fd = os.open(self._db_path, os.O_CREAT | os.O_WRONLY, 0o600)
             os.close(fd)
-        conn = sqlite3.connect(str(self._db_path), timeout=5.0)
+        conn = sqlite3.connect(
+            str(self._db_path), timeout=5.0, check_same_thread=not _SHARE_ACROSS_THREADS
+        )
         try:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
@@ -643,7 +658,9 @@ class UsageCacheStore:
             return False
         conn: sqlite3.Connection | None = None
         try:
-            conn = sqlite3.connect(str(self._db_path), timeout=5.0)
+            conn = sqlite3.connect(
+                str(self._db_path), timeout=5.0, check_same_thread=not _SHARE_ACROSS_THREADS
+            )
             rows = conn.execute("PRAGMA quick_check").fetchall()
         except Exception as exc:  # noqa: BLE001
             return is_corruption_error(exc)
@@ -772,7 +789,12 @@ class UsageCacheStore:
             uri = self._db_path.absolute().as_uri() + "?mode=ro"
             # This is synchronous optional ranking evidence, not a UI fetch:
             # never inherit the writer/display's multi-second busy allowance.
-            conn = sqlite3.connect(uri, timeout=0.05, uri=True)
+            # ``check_same_thread``: the AuthStore that owns this reader ranks
+            # on a worker lane now (``_rows_in_selection_order``) and may close
+            # it from the loop; see ``_SHARE_ACROSS_THREADS``.
+            conn = sqlite3.connect(
+                uri, timeout=0.05, uri=True, check_same_thread=not _SHARE_ACROSS_THREADS
+            )
             conn.execute("PRAGMA query_only=ON")
             conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
             self._conn = conn
@@ -800,13 +822,18 @@ class UsageCacheStore:
                 logger.debug("usage cache: failed routing reader close", exc_info=True)
 
     def close(self) -> None:
-        if self._conn is not None:
-            self._conn.close()
-            self._conn = None
+        # Drop the reference FIRST: on a sqlite build without serialized threads
+        # the handle is bound to the thread that opened it (the auth lane's
+        # worker), so a close from the loop raises ``ProgrammingError`` -- the
+        # store must not be left holding a half-closed handle afterwards. The
+        # deallocator closes the connection without that thread check.
+        conn, self._conn = self._conn, None
         self._conn_identity = None
         # AuthStore closes its optional reader after each ranking. Retry a
         # temporary availability failure on the NEXT ranking, never per account.
         self._routing_read_unavailable = False
+        if conn is not None:
+            conn.close()
 
     @property
     def db_path(self) -> Path:
