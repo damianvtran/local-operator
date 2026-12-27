@@ -1,0 +1,22 @@
+{
+  "places.settings.description": "يحدد متى يمكن لتطبيق Local Operator قراءة موقع جهازك للخرائط والأماكن. يسري على الفور.",
+  "places.settings.location_access_choice_allow_description": "يسمح بالموقع على الأجهزة التي لديها إيصال «السماح» قائم؛ لا يوافق على أجهزة جديدة بمفرده.",
+  "places.settings.location_access_choice_allow_label": "السماح",
+  "places.settings.location_access_choice_ask_description": "يسأل على هذا الجهاز قبل مشاركة موقعه ما لم يكن لديه إيصال «السماح» بالفعل.",
+  "places.settings.location_access_choice_ask_label": "السؤال",
+  "places.settings.location_access_choice_deny_description": "يحظر موقع الجهاز في كل مكان ويلغي طلبات الموقع المعلّقة فورًا.",
+  "places.settings.location_access_choice_deny_label": "الرفض",
+  "places.settings.location_access_help": "السؤال قبل استخدام موقعك أو السماح للأجهزة المحفوظة. الرفض يحظر موقع الجهاز بالكامل حتى إعادة تفعيله.",
+  "places.settings.location_access_label": "الوصول إلى الموقع",
+  "places.settings.location_ip_fallback_help": "عند عدم توفر GPS في الجهاز، يقدّر منطقة بمستوى المدينة من الشبكة. قد تكون المنطقة غير دقيقة عند استخدام VPN أو الشبكة الخلوية.",
+  "places.settings.location_ip_fallback_label": "المنطقة التقريبية من الشبكة",
+  "places.settings.location_precision_choice_balanced_description": "دقة بمستوى الشارع تناسب معظم عمليات البحث القريب والاتجاهات.",
+  "places.settings.location_precision_choice_balanced_label": "متوازن",
+  "places.settings.location_precision_choice_coarse_description": "دقة بمستوى الحي مع استهلاك أقل للبطارية.",
+  "places.settings.location_precision_choice_coarse_label": "تقريبي",
+  "places.settings.location_precision_choice_precise_description": "أعلى دقة GPS متاحة للمشي أو نقاط الالتقاء الدقيقة.",
+  "places.settings.location_precision_choice_precise_label": "دقيق",
+  "places.settings.location_precision_help": "دقة GPS المفضلة للبحث القريب والاتجاهات على هذا الجهاز.",
+  "places.settings.location_precision_label": "دقة الموقع",
+  "places.settings.title": "خصوصية الموقع"
+}

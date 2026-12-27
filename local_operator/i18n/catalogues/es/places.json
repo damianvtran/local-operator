@@ -1,0 +1,22 @@
+{
+  "places.card.approximate_network_note": "Ubicación estimada a partir de la red y puede no reflejar dónde estás. Indica un barrio o una ciudad para obtener resultados exactos.",
+  "places.card.refresh_details": "Actualizar detalles",
+  "places.card.refresh_map": "Actualizar mapa",
+  "places.card.show_in_maps": "Abrir en Google Maps",
+  "places.card.straight_line_distance": "en línea recta",
+  "places.card.stub_refresh_hint": "Los detalles del lugar de un turno anterior no se guardan. Actualiza para cargar los datos actuales de Google Maps.",
+  "places.consent.allow_button": "Permitir ubicación",
+  "places.consent.cancel_pending": "Cancelar solicitud de ubicación",
+  "places.consent.deny_button": "Ahora no",
+  "places.consent.prompt_short": "¿Compartir tu ubicación para lugares cercanos y rutas?",
+  "places.consent.waiting_approval": "Esperando permiso de ubicación",
+  "places.consent.waiting_location": "Obteniendo tu ubicación",
+  "places.status.device_capability_unavailable": "La aplicación de este teléfono aún no puede compartir su ubicación GPS aquí. Actualiza Local Operator o indica una zona.",
+  "places.status.insufficient_credit": "Google Maps necesita un saldo de Radient con fondos. Recarga tu saldo en Radient Console.",
+  "places.status.location_declined": "No se activó el uso compartido de ubicación. Indica un barrio o una dirección para buscar.",
+  "places.status.location_pending": "Esperando tu permiso de ubicación; continuará automáticamente cuando lo concedas.",
+  "places.status.location_unavailable": "No pude obtener tu ubicación. Intenta indicar un barrio, un punto de referencia o una dirección.",
+  "places.status.network_area_unavailable": "La zona de red aproximada es incierta. Indica un barrio o una intersección para obtener resultados exactos.",
+  "places.status.os_permission_denied": "El permiso de ubicación está desactivado para Local Operator en los ajustes del sistema.",
+  "places.status.rate_limited": "Google Maps está recibiendo demasiadas solicitudes ahora mismo. Inténtalo de nuevo en breve."
+}

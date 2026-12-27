@@ -1,0 +1,22 @@
+{
+  "places.card.approximate_network_note": "Определено по сети и может не совпадать с вашим реальным местоположением. Назовите район или город для точных результатов.",
+  "places.card.refresh_details": "Обновить сведения",
+  "places.card.refresh_map": "Обновить карту",
+  "places.card.show_in_maps": "Открыть в Google Maps",
+  "places.card.straight_line_distance": "по прямой",
+  "places.card.stub_refresh_hint": "Сведения о месте из предыдущего сообщения не сохраняются. Обновите, чтобы загрузить актуальные сведения из Google Maps.",
+  "places.consent.allow_button": "Разрешить доступ к геопозиции",
+  "places.consent.cancel_pending": "Отменить запрос геопозиции",
+  "places.consent.deny_button": "Не сейчас",
+  "places.consent.prompt_short": "Поделиться геопозицией для поиска мест поблизости и построения маршрутов?",
+  "places.consent.waiting_approval": "Ожидание разрешения на доступ к геопозиции",
+  "places.consent.waiting_location": "Определение вашей геопозиции",
+  "places.status.device_capability_unavailable": "Приложение на этом телефоне пока не может передавать здесь геопозицию GPS. Обновите Local Operator или назовите район.",
+  "places.status.insufficient_credit": "Для Google Maps нужен пополненный баланс Radient. Пополните его в консоли Radient.",
+  "places.status.location_declined": "Передача геопозиции не включена. Вместо этого назовите район или адрес для поиска.",
+  "places.status.location_pending": "Ожидание разрешения на доступ к геопозиции — после одобрения всё продолжится автоматически.",
+  "places.status.location_unavailable": "Не удалось определить геопозицию. Попробуйте назвать район, ориентир или адрес.",
+  "places.status.network_area_unavailable": "Приблизительный район по сети определён неточно. Назовите район или перекрёсток для точных результатов.",
+  "places.status.os_permission_denied": "Разрешение на доступ к геопозиции для Local Operator отключено в системных настройках.",
+  "places.status.rate_limited": "Google Maps сейчас получает слишком много запросов. Повторите попытку чуть позже."
+}

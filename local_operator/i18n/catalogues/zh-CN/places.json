@@ -1,0 +1,22 @@
+{
+  "places.card.approximate_network_note": "根据网络位置估算，可能不是你的实际所在位置。请告诉我街区或城市，以便获得准确结果。",
+  "places.card.refresh_details": "刷新详情",
+  "places.card.refresh_map": "刷新地图",
+  "places.card.show_in_maps": "在Google Maps中打开",
+  "places.card.straight_line_distance": "直线距离",
+  "places.card.stub_refresh_hint": "较早对话轮次中的地点详情不会被保存。请刷新以从Google Maps加载最新详情。",
+  "places.consent.allow_button": "允许获取位置",
+  "places.consent.cancel_pending": "取消位置请求",
+  "places.consent.deny_button": "暂不",
+  "places.consent.prompt_short": "分享你的位置以查找附近地点和路线？",
+  "places.consent.waiting_approval": "正在等待位置权限",
+  "places.consent.waiting_location": "正在获取你的位置",
+  "places.status.device_capability_unavailable": "此手机上的应用暂时无法在此处分享GPS位置。请更新Local Operator，或告诉我区域名称。",
+  "places.status.insufficient_credit": "Google Maps需要已充值的Radient余额。请在Radient控制台充值。",
+  "places.status.location_declined": "未启用位置共享。请告诉我街区或地址，以便直接搜索。",
+  "places.status.location_pending": "正在等待你批准使用位置——批准后自动继续。",
+  "places.status.location_unavailable": "无法获取你的位置。请尝试告诉我街区、地标或地址。",
+  "places.status.network_area_unavailable": "大致网络区域尚不确定。请告诉我街区或交叉路口，以便获得准确结果。",
+  "places.status.os_permission_denied": "系统设置中已关闭Local Operator的位置权限。",
+  "places.status.rate_limited": "Google Maps当前收到的请求过多。请稍后再试。"
+}
