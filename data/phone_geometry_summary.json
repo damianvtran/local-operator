@@ -2570,5 +2570,31 @@
     "out_in_12d18h_mixed_meta12": 83.140625,
     "out_in_12d18h_mono11": 92.71875,
     "runout_old_12d18h_mono11": 99.34375
+  },
+  "progressbar_aria_valuetext_verified": {
+    "note": "Bar renders role='progressbar' (not role='meter') with aria-valuetext={valueText} at usage-sheet.tsx:166,170. Queried via [role='progressbar'] directly in live browser:",
+    "aria_check": {
+      "meterCount": 0,
+      "progressbarCount": 4,
+      "hintCount": 3,
+      "bars": [
+        {
+          "ariaValuetext": "5-hour: 32% left, Within limit, resets in 1h 53m",
+          "ariaLabel": null
+        },
+        {
+          "ariaValuetext": "7-day: 12% left, Near limit, resets in 5d 2h",
+          "ariaLabel": null
+        },
+        {
+          "ariaValuetext": "5-hour: 85% left, Within limit, resets in 2h 30m",
+          "ariaLabel": null
+        },
+        {
+          "ariaValuetext": "Monthly: 38% left, Within limit, resets in 23d 23h",
+          "ariaLabel": null
+        }
+      ]
+    }
   }
 }
