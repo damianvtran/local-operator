@@ -50,6 +50,10 @@ from local_operator.model.discovery import (
 )
 from local_operator.model.naming import is_missing_or_echo_name, model_label
 from local_operator.model.registry import static_models
+from local_operator.providers.quota_runout import (
+    attach_quota_runout,
+    refresh_cached_estimates,
+)
 from local_operator.providers.qwencloud_console import (
     QWENCLOUD_CONSOLE_PROVIDER,
     QWENCLOUD_TICKET_SECRET_NAME,
@@ -1950,7 +1954,7 @@ class ProviderController:
             if isinstance(result, BaseException):
                 continue
             reports.extend(result)
-        return reports
+        return refresh_cached_estimates(reports)
 
     #: In-flight redeems by ``(provider, target, redeem_request_id)``, and the
     #: locks that SERIALIZE distinct attempts on one target.
@@ -2288,7 +2292,7 @@ class ProviderController:
             key = self._usage_cache_key(target)
             cached = self._read_usage_cache(cache, key)
             reports.extend(self._with_preflight_readings(target, cached or [], cache))
-        return reports
+        return refresh_cached_estimates(reports)
 
     def _with_preflight_readings(
         self, provider: str, reports: list[UsageReport], cache: UsageCacheStore | None
@@ -3199,7 +3203,7 @@ class ProviderController:
                     # A peer session owns this refresh; its result lands in the
                     # same shared row. Serve what we have instead of doubling
                     # the fan-out.
-                    return stale
+                    return refresh_cached_estimates(stale)
                 # Held ONLY when try_lease actually granted it: the force path
                 # never takes the lease, and releasing one it does not hold
                 # would free a concurrent warmer's lease (holder identity is
@@ -3215,6 +3219,14 @@ class ProviderController:
             if cache is not None and key:
                 if reports:
                     now_ms = int(time.time() * 1000)
+                    # Throttled per-account quota burn sampling + backend ETA before
+                    # caching so warm reads and relay/desktop reads carry estimates.
+                    try:
+                        reports = await asyncio.to_thread(
+                            attach_quota_runout, reports, now_ms=now_ms, record_samples=True
+                        )
+                    except Exception:  # noqa: BLE001 — run-out hints must never fail a fetch
+                        logger.debug("quota run-out attach failed", exc_info=True)
                     # The merged payload already carries last-good for
                     # accounts that failed this round. Writing only the live
                     # successes is the #277 leftover that shrank a 4-account
@@ -3252,14 +3264,14 @@ class ProviderController:
             if lease_held and cache is not None and key:
                 cache.release_lease(key)
         if reports:
-            return reports
+            return refresh_cached_estimates(reports)
         if stale is not None and not accepted_empty:
             # A forced refresh that failed still shows the last good numbers
             # (their age is stated in the panel) rather than an empty card. An
             # ACCEPTED empty answer is not papered over with old data, though —
             # the cache just recorded "this provider reports nothing" and the
             # caller should say the same.
-            return stale
+            return refresh_cached_estimates(stale)
         return []
 
     async def _fetch_provider(

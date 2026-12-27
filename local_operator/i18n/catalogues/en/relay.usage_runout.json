@@ -1,0 +1,4 @@
+{
+  "relay.usage_runout.runout_eta": "run-out ~{value}",
+  "relay.usage_runout.runout_hint_title": "Projected quota run-out at current burn rate (not reset countdown)"
+}

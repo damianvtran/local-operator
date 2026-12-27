@@ -63,6 +63,7 @@ never write, so they only report unavailable.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -78,6 +79,11 @@ from pathlib import Path
 from typing import Any
 
 from local_operator.paths import config_dir
+from local_operator.providers.quota_runout import (
+    attach_quota_runout,
+    refresh_cached_estimates,
+    valid_quota_runout,
+)
 from local_operator.providers.spend_run_rate import SpendRunRate
 from local_operator.providers.usage import UsageAmount, UsageLimit, UsageReport
 
@@ -270,6 +276,7 @@ def report_from_dict(data: Any) -> UsageReport | None:
                 ),
                 supersedes_tiers=limit.get("supersedes_tiers") is True,
                 unlimited=limit.get("unlimited") is True,
+                quota_runout=valid_quota_runout(limit.get("quota_runout")),
             )
             for limit in data.get("limits", [])
         ]
@@ -1254,7 +1261,13 @@ async def leased_account_usage(
     not only by one that can rebuild the hashed key.
     """
     if store is None:
-        return await fetch()
+        report = await fetch()
+        if report is not None and not report.credential_ref and credential_ref:
+            report.credential_ref = credential_ref
+        if report is not None:
+            attached = await asyncio.to_thread(attach_quota_runout, [report], record_samples=True)
+            report = attached[0] if attached else report
+        return report
 
     # The lease is contended only when a peer is mid-fetch. A free lease (the common
     # case, and ALWAYS the case in a single-process test) means: this process fetches.
@@ -1271,7 +1284,15 @@ async def leased_account_usage(
         # fresher row — any write the peer landed between here and the lease check.
         stale = store.get(key, include_expired=True)
         stale_report = stale[0] if stale else None
-        return stale_report if stale_report is not None else await fetch()
+        if stale_report is not None:
+            return refresh_cached_estimates([stale_report])[0]
+        report = await fetch()
+        if report is not None:
+            if not report.credential_ref and credential_ref:
+                report.credential_ref = credential_ref
+            attached = await asyncio.to_thread(attach_quota_runout, [report], record_samples=True)
+            report = attached[0] if attached else report
+        return report
 
     try:
         report = await fetch()
@@ -1280,6 +1301,10 @@ async def leased_account_usage(
                 report.identity = identity
             if credential_ref and not report.credential_ref:
                 report.credential_ref = credential_ref
+            # Off-thread SQLite sample write (throttled per 45s per window) + O(ms)
+            # pure estimate before caching so cached and live reads both carry it.
+            attached = await asyncio.to_thread(attach_quota_runout, [report], record_samples=True)
+            report = attached[0] if attached else report
             store.set(
                 key,
                 provider,

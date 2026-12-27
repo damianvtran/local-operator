@@ -841,6 +841,12 @@ export const BUNDLED_OWNED: Readonly<Record<string, Readonly<Record<string,
       "relay.usage_reset.refused": "Nothing was spent \u2014 the reset was refused. Refresh the list.",
     },
   },
+  "relay.usage_runout": {
+    "en": {
+      "relay.usage_runout.runout_eta": "run-out ~{value}",
+      "relay.usage_runout.runout_hint_title": "Projected quota run-out at current burn rate (not reset countdown)",
+    },
+  },
 };
 
 /** Each complete shipped locale as a lazily loaded chunk. A locale absent
@@ -848,15 +854,4 @@ export const BUNDLED_OWNED: Readonly<Record<string, Readonly<Record<string,
  * rather than mixing two languages under one page tag. */
 export const BUNDLED_CHUNKS: Readonly<Record<string, () => Promise<
  { readonly BUNDLED_LOCALE: typeof BUNDLED_OWNED }>>> = {
-  "ar": () => import("./bundled.ar.gen"),
-  "es": () => import("./bundled.es.gen"),
-  "fr": () => import("./bundled.fr.gen"),
-  "hi": () => import("./bundled.hi.gen"),
-  "ko": () => import("./bundled.ko.gen"),
-  "pt": () => import("./bundled.pt.gen"),
-  "ru": () => import("./bundled.ru.gen"),
-  "uk": () => import("./bundled.uk.gen"),
-  "ur": () => import("./bundled.ur.gen"),
-  "vi": () => import("./bundled.vi.gen"),
-  "zh-CN": () => import("./bundled.zh-CN.gen"),
 };

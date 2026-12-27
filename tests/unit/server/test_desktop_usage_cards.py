@@ -266,3 +266,81 @@ async def test_openrouter_two_oauth_accounts_render_distinct_cards_over_real_rou
     finally:
         cache.close()
         store.close()
+
+
+async def test_desktop_usage_route_carries_inline_runout_only_on_risk_windows(desktop) -> None:
+    """Real /v1/desktop/usage route over real SQLite samples, cache and controller.
+
+    Seeds real quota observations through ``attach_quota_runout`` (writing to the
+    isolated tmp ``spend_history.db`` under ``LOCAL_OPERATOR_CONFIG_DIR``), caches the
+    resulting report and verifies the desktop payload carries typed run-out fields
+    ONLY on the genuinely pre-reset-risk window, without leaking ``credential_ref``
+    inside the estimate or altering non-risk limits' amounts/resets.
+    """
+    from local_operator.providers.quota_runout import attach_quota_runout
+
+    client, store, cache, rows = desktop
+    controller = ProviderController(store, login_callbacks=None, usage_cache=cache)
+    ref = ProviderController._credential_ref(rows[0])
+    now = int(time.time() * 1000)
+    reset_5h = now + 3 * HOUR_MS
+    reset_7d = now + 5 * HOUR_MS * 24
+    out = None
+    for k in range(1, 25):
+        t = now - (24 - k) * 5 * 60_000
+        u5 = k * (0.85 / 24.0)
+        u7 = k * (0.40 / 24.0)  # ~40% weekly over 2h -> run-out far after reset, never risk
+        rep = UsageReport(
+            provider="anthropic",
+            fetched_at=t,
+            identity="a@example.com",
+            credential_ref=ref,
+            limits=[
+                UsageLimit(
+                    id="anthropic:5h",
+                    label="5 hour",
+                    amount=UsageAmount(used_fraction=u5, unit="percent"),
+                    window="5 hour",
+                    resets_at_ms=reset_5h,
+                    shared=True,
+                ),
+                UsageLimit(
+                    id="anthropic:7d",
+                    label="7 day",
+                    amount=UsageAmount(used_fraction=u7, unit="percent"),
+                    window="7 day",
+                    resets_at_ms=reset_7d,
+                    shared=True,
+                ),
+            ],
+        )
+        out = attach_quota_runout([rep], now_ms=t, record_samples=True)[0]
+    assert out is not None
+    assert out.limits[0].quota_runout is not None and out.limits[0].quota_runout.surface
+    assert out.limits[1].quota_runout is None or not out.limits[1].quota_runout.surface
+
+    cache.set(
+        controller._usage_cache_key("anthropic"),
+        "anthropic",
+        [out],
+        expires_at_ms=now + 5 * 60_000,
+    )
+    response = await client.get(
+        "/v1/desktop/usage",
+        params={"provider": "anthropic", "live": "false", "refresh": "false"},
+    )
+    assert response.status_code == 200, response.text
+    reports = response.json()["result"]["reports"]
+    assert len(reports) == 1
+    limits = {row["id"]: row for row in reports[0]["limits"]}
+    ro5 = limits["anthropic:5h"]["quota_runout"]
+    assert ro5 is not None and ro5["surface"] is True and ro5["will_exhaust_before_reset"] is True
+    assert ro5["window_key"] == "5h" and ro5["runout_at_ms"] > now
+    assert (
+        ro5["time_until_reset_seconds"] is not None
+        and ro5["eta_seconds"] < ro5["time_until_reset_seconds"]
+    )
+    assert "credential_ref" not in ro5 and "oauth" not in str(ro5)
+    ro7 = limits["anthropic:7d"].get("quota_runout")
+    assert ro7 is None or ro7["surface"] is False
+    assert limits["anthropic:7d"]["amount"]["used_fraction"] == pytest.approx(0.40)

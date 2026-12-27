@@ -120,10 +120,20 @@ CREATE TABLE IF NOT EXISTS balances (
   bal_usd REAL NOT NULL,
   PRIMARY KEY (series_key, t_ms)
 );
+CREATE TABLE IF NOT EXISTS quota_samples (
+  window_key TEXT NOT NULL,
+  resets_ms INTEGER NOT NULL,
+  observed_at_ms INTEGER NOT NULL,
+  used_ratio REAL NOT NULL,
+  PRIMARY KEY (window_key, resets_ms, observed_at_ms)
+);
 """
 
+#: ``quota_samples`` (Stage 2 subscription burn) shares this history DB so operators
+#: keep one store and one ``PRAGMA user_version`` gate. Its composite PRIMARY KEY IS
+#: the covering btree for ``(window_key, resets_ms, observed_at_ms)`` lookups/deletes.
 #: Every table created by ``SCHEMA_SQL`` (keep in sync when adding tables there).
-_SCHEMA_TABLES: tuple[str, ...] = ("anchors", "balances")
+_SCHEMA_TABLES: tuple[str, ...] = ("anchors", "balances", "quota_samples")
 
 
 def _has_history_schema(conn: sqlite3.Connection) -> bool:

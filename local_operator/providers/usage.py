@@ -87,6 +87,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from local_operator.clients.radient_attribution import radient_client_headers
+from local_operator.providers.quota_runout import QuotaRunoutEstimate
 from local_operator.providers.registry import (
     credential_provider_id,
     get_provider_definition,
@@ -451,6 +452,12 @@ class UsageLimit:
     #: Uncapped is distinct from missing/malformed amounts; it requires explicit
     #: endpoint evidence and never manufactures a denominator or percentage.
     unlimited: bool = False
+    #: Backend-estimated quota burn / run-out ETA for this window, or ``None``
+    #: when unknown, non-primary, or not yet past the signal gates. Rendered
+    #: inline ONLY when ``quota_runout.surface`` is True; deliberately never read
+    #: by ``usage_health``, ``binding_limit`` or failover (a projected run-out is
+    #: a budget hint, not a quota gate).
+    quota_runout: QuotaRunoutEstimate | None = None
 
     def paid_usable(self) -> bool:
         """Definite eligibility AND definite headroom; unknown cannot unblock."""

@@ -199,6 +199,26 @@ export type PhoneUsageLimit = {
 	detail?: string | null;
 	/* Optional tooltip explanation for `detail` from newer daemons. */
 	detail_hint?: string | null;
+	/** Backend-computed run-out estimate on this window. Additive: older daemons
+	 *  omit it (or send null when data is too thin or not at risk). Only rendered
+	 *  inline when `surface` is true; clients never recompute burn or reset math. */
+	quota_runout?: PhoneQuotaRunout | null;
+};
+
+export type PhoneQuotaRunout = {
+	window_key: string;
+	kind: string;
+	used_ratio: number;
+	burn_per_hour: number;
+	eta_seconds: number | null;
+	runout_at_ms: number | null;
+	time_until_reset_seconds: number | null;
+	will_exhaust_before_reset: boolean;
+	depleted: boolean;
+	surface: boolean;
+	primary?: boolean;
+	as_of_ms: number;
+	samples_used?: number;
 };
 export type PhoneUsageReport = {
 	provider: string; limits: PhoneUsageLimit[]; unavailable: boolean; fetched_at: number;
