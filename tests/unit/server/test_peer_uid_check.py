@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import gc
 import http.client
 import ipaddress
 import logging
@@ -72,7 +73,7 @@ class FakeLookup:
         return answer
 
 
-def _enforcing(lookup: FakeLookup) -> pc.PeerGate:
+def _enforcing(lookup: pc.PeerLookup) -> pc.PeerGate:
     return pc.PeerGate(pc.GateStatus("enforcing", mechanism="fake"), lookup)
 
 
@@ -482,6 +483,53 @@ def test_a_lookup_that_never_ends_is_stopped_by_the_deadline_ceiling(
     assert lookup.abandoned >= 1, "the ceiling must also stop the scan"
 
 
+def test_connections_queued_behind_the_two_workers_are_not_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M1 (round 1): waiting for a worker is not "no progress".
+
+    Six concurrent same-user connections on the 2-worker executor: the last two
+    wait two whole scans for a worker, far longer than ``LOOKUP_TIMEOUT_S``
+    while their own job has not even started. The lane IS walking (the two
+    running scans tick), so the wait must not burn their budget -- before the
+    fix 2 of 6 got 503 with no scan of theirs ever run.
+    """
+    monkeypatch.setattr(pc, "LOOKUP_TIMEOUT_S", 0.25)
+    per_scan_s = 0.5  # two budgets: one scan must outlast the budget while ticking
+    lookup = ProgressingLookup(total_s=per_scan_s, answer=MY_UID)
+    started = time.monotonic()
+    decisions = asyncio.run(_gather_checks(_enforcing(lookup), range(50000, 50006)))
+    elapsed = time.monotonic() - started
+    assert [d.admit for d in decisions] == [True] * 6, [d.response[:24] for d in decisions]
+    assert lookup.abandoned == 0
+    # 3 waves of 2 workers: the queued two necessarily waited out two scans.
+    assert elapsed >= per_scan_s * 2, elapsed
+
+
+def test_an_abandoned_scan_leaves_no_unretrieved_future_exception(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """m1 (round 1): the timeout dropped the wrapper around the job's future
+    with the scan's ``LookupAbandoned`` still unread -- one asyncio "Future
+    exception was never retrieved" record per attempt, 2 per refused check."""
+    monkeypatch.setattr(pc, "LOOKUP_TIMEOUT_S", 0.05)
+    caplog.set_level(logging.ERROR, logger="asyncio")
+    gate = _enforcing(StalledScanLookup(step_s=0.2))
+
+    async def scenario() -> pc.Decision:
+        decision = await gate.check(_ep("127.0.0.1", 50000), _ep("127.0.0.1", 1111))
+        for _ in range(100):  # the abandoned scans raise and end first
+            if gate._live_full_scans == 0:
+                break
+            await asyncio.sleep(0.01)
+        return decision
+
+    decision = asyncio.run(scenario())
+    gc.collect()  # let the wrapper futures be finalised here, not later
+    assert decision.response.startswith(b"HTTP/1.1 503 ")
+    assert "never retrieved" not in caplog.text, caplog.text
+
+
 class HintedProgressLookup(FakeLookup):
     """A hint lane whose one pass is slow in total but ticks as it walks."""
 
@@ -505,17 +553,33 @@ class HintedProgressLookup(FakeLookup):
 
 
 class StalledHintLookup(FakeLookup):
-    """A hint lane that stops walking: its pass reports no progress."""
+    """A hint lane whose pass stops walking: it blocks and reports no progress.
+
+    Held until ``release`` is set (5 s is a safety valve, not the point), so a
+    check that returns while the pass is still blocked can only have stopped
+    waiting on the budget -- and records which happened for the full scan.
+    """
 
     hinted_progress = True
+
+    def __init__(self, *answers: Any) -> None:
+        super().__init__(*answers)
+        self.release = threading.Event()
+        self.pass_returned = False
+        self.scan_saw_pass_returned = True
 
     def hinted_owner_uids(
         self,
         pairs: list[tuple[pc.Endpoint, pc.Endpoint]],
         on_progress: Callable[[], None] | None = None,
     ) -> list[int | None]:
-        time.sleep(0.1)
+        self.release.wait(5.0)
+        self.pass_returned = True
         return [None] * len(pairs)
+
+    def owner_uid(self, client: pc.Endpoint, server: pc.Endpoint) -> int | None:
+        self.scan_saw_pass_returned = self.pass_returned
+        return super().owner_uid(client, server)
 
 
 def test_a_result_that_arrived_is_not_turned_into_a_timeout_by_a_stall() -> None:
@@ -555,15 +619,29 @@ def test_a_stalled_hint_lane_falls_through_to_the_full_scan(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A hint lane with no progress on the budget still falls through, as before:
-    the lane may only make admission faster, never refuse or admit by itself."""
+    the lane may only make admission faster, never refuse or admit by itself.
+
+    m2 (round 1): the stalled pass blocks until released, so the full scan
+    deciding the connection while the pass has not returned is the proof that
+    the budget -- not the pass finishing -- ended the wait.
+    """
     monkeypatch.setattr(pc, "LOOKUP_TIMEOUT_S", 0.05)
     me, server = _ep("127.0.0.1", 40000), _ep("127.0.0.1", 1111)
     admitted = StalledHintLookup(MY_UID)
-    assert asyncio.run(_enforcing(admitted).check(me, server)).admit
+    try:
+        assert asyncio.run(_enforcing(admitted).check(me, server)).admit
+    finally:
+        admitted.release.set()
     assert admitted.calls == [(me, server)], "the full scan decided it"
+    assert not admitted.scan_saw_pass_returned, "the hint waiter gave up on the budget"
     foreign = StalledHintLookup(MY_UID + 1000)
-    decision = asyncio.run(_enforcing(foreign).check(me, server))
+    try:
+        decision = asyncio.run(_enforcing(foreign).check(me, server))
+    finally:
+        foreign.release.set()
     assert decision.response.startswith(b"HTTP/1.1 403 ")
+    assert foreign.calls == [(me, server)], "the full scan decided it"
+    assert not foreign.scan_saw_pass_returned, "the hint waiter gave up on the budget"
 
 
 # --------------------------------------------------------------------------

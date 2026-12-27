@@ -95,8 +95,13 @@ logger = logging.getLogger("local_operator.server.peer_check")
 ENV_VAR = "LOCAL_OPERATOR_PEER_UID_CHECK"
 
 # Per-attempt wait for one lookup: the longest it may go WITHOUT a sign of
-# progress (and, for a mechanism that reports none, its whole wall time),
-# INCLUDING waiting for a scan slot and queueing on the 2-worker executor.
+# progress -- the whole time since its job got a worker for a mechanism that
+# reports none. Waiting for a scan slot (``MAX_PENDING_LOOKUPS``) or queueing
+# for one of the 2 full-scan workers is inside the attempt, but waiting for a
+# worker is not "no progress": the workers are walking other scans, whose
+# ticks feed a queued attempt's clock too (``_AttemptProgress``), so a burst
+# wider than the worker pool admits instead of refusing 503. A lane that stops
+# walking entirely still times a queued attempt out on this budget.
 # Measured on macOS 27.2 with ~530 same-uid pids: a hit is 1-30 ms (fresh
 # processes are listed first), a full NOT-FOUND scan -- what every foreign
 # connection costs -- 10-25 ms on a quiet host and ~263 ms under load average
@@ -124,7 +129,7 @@ LOOKUP_TIMEOUT_S = 1.0
 # creeps a step per budget still ends and its connection is decided. The worst
 # healthy lookup measured on that starved host was ~1.6 s, and a 10.9 s serve
 # event-loop stall (load average 82) held the same scan to completion, so this
-# is ~2x the worst episode seen.
+# is ~2.75x the worst episode seen (30.0 s against that 10.9 s stall).
 LOOKUP_DEADLINE_S = 30.0
 # Full scans allowed in flight (queued on, or running in, the full-scan
 # executor). Past it a connection WAITS for a slot within its attempt budget
@@ -345,8 +350,10 @@ class LinuxProcNetLookup:
 # Descriptors of one pid walked between two ``tick`` calls: a tick is a
 # ``should_stop`` poll (a Python call plus ``time.monotonic``), and a full scan
 # walks thousands of descriptors -- per-fd ticks measured ~2-3 ms of a ~10 ms
-# walk at load average 92, every 16th costs ~0.2 ms and still reports progress
-# dozens of times per pid.
+# walk at load average 92, every 16th costs ~0.2 ms. That still reports
+# progress as the scan walks: a real full scan measured 1648 ticks over 598
+# same-uid pids (~28 descriptors per pid, ~2.8 ticks per pid); only fd-heavy
+# pids tick dozens of times.
 _FD_TICK_STRIDE = 16
 _PROC_UID_ONLY = 4
 _PROC_PIDLISTFDS = 1
@@ -744,8 +751,49 @@ class _Progress:
     def tick(self) -> None:
         self._last = time.monotonic()
 
+    def last_tick(self) -> float:
+        return self._last
+
     def quiet_s(self) -> float:
         return time.monotonic() - self._last
+
+
+class _AttemptProgress:
+    """One full-scan attempt's clock: its own ticks, or the lane's while queued.
+
+    Full scans run on a 2-worker executor while ``MAX_PENDING_LOOKUPS`` admits
+    far more connections, so an attempt has two phases (see ``LOOKUP_TIMEOUT_S``).
+    While its job is QUEUED, waiting for a worker is not "no progress": the
+    workers are walking other scans, whose ticks (``lane``) are the lane moving,
+    so the quiet time runs from the later of this attempt's submit and the
+    lane's last tick. Once its job has a worker (``start()``) only its own ticks
+    count: a scan that blocks in a syscall is abandoned on the budget even while
+    the other worker keeps walking.
+    """
+
+    __slots__ = ("_lane", "_last", "_started", "_submitted")
+
+    def __init__(self, lane: _Progress) -> None:
+        self._lane = lane
+        self._submitted = time.monotonic()
+        self._last = self._submitted
+        self._started = False
+
+    def start(self) -> None:
+        """The job got a worker (first thing the worker runs): queued time is over."""
+        self._last = time.monotonic()
+        self._lane.tick()  # a scan started: the lane moved for jobs behind it
+        self._started = True
+
+    def tick(self) -> None:
+        self._last = time.monotonic()
+
+    def quiet_s(self) -> float:
+        if self._started:
+            return time.monotonic() - self._last
+        # Queued: the lane walking is the sign of life, but never count time
+        # from before this attempt was submitted (an idle lane is not a stall).
+        return time.monotonic() - max(self._submitted, self._lane.last_tick())
 
 
 class PeerGate:
@@ -782,6 +830,10 @@ class PeerGate:
         # Ticked by the lane's passes, so a waiter's budget is time without a
         # walk rather than total time (one worker serves every pass).
         self._hint_progress = _Progress()
+        # Ticked by every running full scan as it walks, and by a job that just
+        # got a worker: the sign of life an attempt QUEUED behind the 2 workers
+        # waits on (``_AttemptProgress``).
+        self._scan_progress = _Progress()
         self._live_full_scans = 0  # queued or running, not abandoned-and-finished
         self._last_logged: dict[str, float] = {}
         self._last_error = ""
@@ -856,7 +908,9 @@ class PeerGate:
             return None
         return uid if uid == self._uid else None
 
-    async def _await_lookup(self, fut: asyncio.Future[Any], progress: _Progress) -> Any:
+    async def _await_lookup(
+        self, fut: asyncio.Future[Any], progress: _Progress | _AttemptProgress
+    ) -> Any:
         """Wait for ``fut`` while ``progress`` ticks; ``TimeoutError`` when it stops.
 
         ``LOOKUP_TIMEOUT_S`` bounds the time since the last sign of progress and
@@ -924,11 +978,14 @@ class PeerGate:
     async def _attempt(self, client: Endpoint, server: Endpoint) -> tuple[bool, int | None]:
         """One full lookup; ``(ok, uid)`` where ``ok`` is False on ERROR/timeout.
 
-        The slot wait is bounded by ``LOOKUP_TIMEOUT_S``; the scan itself by the
-        longest it may go without reporting progress (``stoppable`` lookups tick
-        through ``should_stop``) and by ``LOOKUP_DEADLINE_S`` in total. On
-        timeout the job is cancelled if still queued, or told to stop if
-        running, and its slot returns only when it has really ended.
+        The slot wait is bounded by ``LOOKUP_TIMEOUT_S``. The scan itself is
+        bounded by the longest it may go without reporting progress
+        (``stoppable`` lookups tick through ``should_stop``), measured from its
+        own worker's ticks once it has one; while it is QUEUED behind the two
+        workers the lane's ticks keep it alive (``_AttemptProgress``), and
+        ``LOOKUP_DEADLINE_S`` caps the attempt in total. On timeout the job is
+        cancelled if still queued, or told to stop if running, and its slot
+        returns only when it has really ended.
         """
         assert self.lookup is not None
         loop = asyncio.get_running_loop()
@@ -938,7 +995,7 @@ class PeerGate:
         except TimeoutError:
             self._last_error = "timed out waiting for a peer lookup slot"
             return False, None
-        progress = _Progress()
+        progress = _AttemptProgress(self._scan_progress)
         stop = threading.Event()
         executor, _ = self._executors()
         lookup = self.lookup
@@ -948,15 +1005,18 @@ class PeerGate:
                 if stop.is_set():
                     return True
                 progress.tick()  # the scan walked another pid or descriptor
+                self._scan_progress.tick()  # ... and the lane moved for queued jobs
                 return False
 
             def job() -> int | None:
+                progress.start()
                 owner_uid: Callable[..., int | None] = lookup.owner_uid
                 return owner_uid(client, server, should_stop=should_stop)
 
         else:
 
             def job() -> int | None:
+                progress.start()
                 return lookup.owner_uid(client, server)
 
         try:
@@ -966,8 +1026,14 @@ class PeerGate:
             raise
         self._live_full_scans += 1
 
-        def _ended(_f: object) -> None:
+        def _ended(_f: concurrent.futures.Future[int | None]) -> None:
             # Runs on a worker thread (or here, if cancelled while queued).
+            # Read the outcome: an abandoned job raises LookupAbandoned and
+            # nobody else will look at this future, so leaving it unread logs
+            # "Future exception was never retrieved".
+            if not _f.cancelled():
+                _f.exception()
+
             def _release() -> None:
                 self._live_full_scans -= 1
                 slots.release()
@@ -978,16 +1044,22 @@ class PeerGate:
                 pass  # loop closed (shutdown): nothing left to admit
 
         fut.add_done_callback(_ended)
+        wrapped = asyncio.wrap_future(fut)
         try:
-            uid = await self._await_lookup(asyncio.wrap_future(fut), progress)
+            uid = await self._await_lookup(wrapped, progress)
             return True, uid
         except asyncio.CancelledError:
             stop.set()
             fut.cancel()
+            wrapped.cancel()
             raise
         except Exception as exc:  # noqa: BLE001 -- a fault is ERROR, decided by the caller
             stop.set()
             fut.cancel()
+            # Cancel the wrapper so the abandonment it would carry is never set
+            # on a future nobody awaits (no "Future exception was never
+            # retrieved"; ``_ended`` reads the job's own outcome).
+            wrapped.cancel()
             if isinstance(exc, TimeoutError):
                 self._last_error = "peer lookup timed out"
             else:
@@ -1008,6 +1080,16 @@ class PeerGate:
         return uid == 0 and self.lookup is not None and self.lookup.admits_root
 
     async def check(self, client: Endpoint, server: Endpoint) -> Decision:
+        """Admit, refuse (403) or fail closed (503) one loopback connection.
+
+        ``LOOKUP_DEADLINE_S`` caps each lookup, not this whole call: a
+        connection can spend it in the hint lane, then in up to two full-scan
+        attempts (the immediate retry on error, or the not-found rescan), so
+        its worst case is ``3 * LOOKUP_DEADLINE_S`` (~90 s) on a mechanism that
+        keeps ticking without ever answering. It holds one of the
+        ``MAX_PENDING_LOOKUPS`` slots meanwhile (only a burst wider than that
+        cap waits on a slot).
+        """
         if not self.enforcing:
             return Decision(True)
         if await self._hinted(client, server) is not None:
