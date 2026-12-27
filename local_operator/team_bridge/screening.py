@@ -458,6 +458,11 @@ class ScreenResult:
     # Fresh signed release only. A consumed receipt never buys a re-draw.
     release_file_screen: bool = False
     file_screen_reason: str | None = None
+    #: Non-content dispatch failure (timeout, pre-send guard refusal, status-less
+    #: provider error) on a route the canary proved healthy. NOT message-specific
+    #: content evidence: ages into Deliverable unscreened ``model_hold`` via
+    #: :func:`_aged_review_hold`, never message-terminal ``screening_failed``.
+    unscreened_route_only: bool = False
 
     @property
     def screener_preferred(self) -> bool:
@@ -2499,7 +2504,11 @@ def _resolve_write_once_conflict(
     (template, serving model, admission revision, creator generation, closed
     categories and verdict) with only the epoch waived, and requires these
     exact body bytes and envelope, a PREFERRED screener for an ``allow``, and a
-    final privacy allow when the privacy pass is on. A receipt the owner has
+    final privacy allow when the privacy pass is on. A committed integration
+    sentinel ``allow`` additionally requires LIVE allowlist membership computed
+    here from this validated envelope (never a cached flag or stored label) — on
+    revocation ``allowlisted_integration=False`` yields ``None`` so a revoked
+    local ``allow`` never overrides a fresh model reject. A receipt the owner has
     since superseded keeps the hold: the current pass's answer is never
     overridden by an older policy's. Every outcome still passes
     ``pre_handoff_gate`` and the ACK. Nothing is written.
@@ -2509,16 +2518,34 @@ def _resolve_write_once_conflict(
     it would only park the message again downstream (``attachments_unbound`` /
     ``files_unbound`` in the connector) and re-spend a screen on every re-drive.
 
-    ``None`` (keep holding) on anything else, including an unreadable row.
+    ``None`` (keep holding / normal write-once handling) on anything else.
     """
 
     if envelope.attachments_hash is not None or envelope.files_hash is not None:
         return None
+    from local_operator.team_bridge.settings import (
+        allowed_integration_senders,
+        is_allowlisted_integration_sender,
+    )
+
+    # Same envelope-field convention as ``_admit_allowlisted_integration``;
+    # every field comes from the freshly validated envelope and live config.
+    allowlisted_integration = is_allowlisted_integration_sender(
+        sender_account=envelope.sender_account,
+        sender_kind=envelope.sender_kind,
+        prompt_sender_kind=envelope.prompt_sender_kind,
+        conversation_id=envelope.conversation_id,
+        is_external=envelope.is_external,
+        sender_tenant_id=envelope.sender_tenant_id or None,
+        owner_tenant_id=owner.tenant_id,
+        entries=allowed_integration_senders(store.config_dir),
+    )
     existing = store.write_once_resolution(
         owner,
         envelope.message_id,
         body_sha256=envelope.body_sha256,
         envelope_digest=envelope.envelope_digest,
+        allowlisted_integration=allowlisted_integration,
     )
     if existing is None:
         return None
@@ -2881,6 +2908,10 @@ class _Prepared:
     #: ``input_proof`` (Security S-7); both stay empty for v1-v9 dispatches.
     prompt_context_digest: str = ""
     prompt_trust_tier: str = ""
+    #: Bounded automatic re-screen of an unscreened ``screening_failed`` decision
+    #: (no ``owner_releases`` row): dispatch SOLO on the single-message path and
+    #: replace the stale undecided decision row ONLY when a model answered.
+    replace_unscreened_decision: bool = False
 
 
 #: Set (per synchronous prepare) by :func:`_consume_owner_release` when a Deliver
@@ -2891,6 +2922,12 @@ class _Prepared:
 _RESCREEN_PENDING: "ContextVar[tuple[Any, Any, int] | None]" = ContextVar(
     "tb_rescreen_pending", default=None
 )
+
+#: Set (per synchronous prepare) by :func:`_replay_work_scope_decision` when it
+#: claimed one of the at-most-two bounded automatic re-screen slots for an
+#: unscreened ``screening_failed`` hold. ContextVar for the same reason as
+#: ``_RESCREEN_PENDING``: the prepare steps return from many places.
+_AUTO_RESCREEN_ITEM: "ContextVar[bool]" = ContextVar("tb_auto_rescreen_item", default=False)
 
 
 def _screen_prepare(
@@ -2910,19 +2947,27 @@ def _screen_prepare(
     """
 
     token = _RESCREEN_PENDING.set(None)
+    auto_token = _AUTO_RESCREEN_ITEM.set(False)
     try:
         out = _screen_prepare_steps(
             owner, item, config_dir=config_dir, policy=policy, runner=runner, batch=batch
         )
         pending = _RESCREEN_PENDING.get()
+        auto_rescreen = _AUTO_RESCREEN_ITEM.get()
     finally:
         _RESCREEN_PENDING.reset(token)
-    if pending is None:
-        return out
-    envelope, snapshot, epoch = pending
-    if isinstance(out, _Prepared):
-        return dataclasses.replace(out, rescreen_release=envelope)
-    return _settle_rescreen(Store(config_dir), owner, envelope, snapshot, epoch, out)
+        _AUTO_RESCREEN_ITEM.reset(auto_token)
+    if pending is not None:
+        envelope, snapshot, epoch = pending
+        if isinstance(out, _Prepared):
+            return dataclasses.replace(out, rescreen_release=envelope)
+        return _settle_rescreen(Store(config_dir), owner, envelope, snapshot, epoch, out)
+    if auto_rescreen and isinstance(out, _Prepared):
+        # An early non-``_Prepared`` result (cache hit, open breaker, no runner)
+        # simply returns as-is: the message stays held and slots are lifetime-
+        # capped at two regardless, so a claim never becomes a hot loop.
+        return dataclasses.replace(out, replace_unscreened_decision=True)
+    return out
 
 
 def _finish_pass(
@@ -2933,6 +2978,42 @@ def _finish_pass(
     if prepared.rescreen_release:
         return _settle_rescreen(
             store, owner, prepared.rescreen_release, prepared.snapshot, prepared.epoch, result
+        )
+    if getattr(prepared, "replace_unscreened_decision", False):
+        # Bounded AUTOMATIC re-screen (no ``owner_releases`` row behind it):
+        # NEVER deliver without a screener ``allow`` and NEVER leave a mismatched
+        # ``d_code != row_code`` hold/decision pair behind.
+        from local_operator.team_bridge import hold_release as hr
+
+        message_id = prepared.envelope.message_id
+        if result.disposition != "hold":
+            # Screener verdict (allow or bounce) already committed by the pass:
+            # drop the stale unscreened decision ONLY while undecided (atomic
+            # ``NOT EXISTS owner_releases``), so it never replays over it.
+            store.drop_undecided_review_decision(
+                owner, message_id, hold_code=hr.SCREENING_FAILED_HOLD
+            )
+            return result
+        if result.hold_code in hr.REVIEW_HOLD_CODES:
+            # A model answered a hold (``_record_review_decision`` already
+            # replaced the unscreened row with this hold's row), or it failed
+            # ``screening_failed`` again (the unscreened row still matches).
+            # Skip ``_aged_review_hold`` so it never re-codes the hold row.
+            return result
+        # No verdict on THIS message (route failure, budget, etc.): stay
+        # coherently ``screening_failed`` with bounded retry spacing. Loop
+        # parking + ``screening_auto_rescreen_due`` keep intervening passes
+        # off ``GET /body`` until slot 2 is due (>=10 min), and never again
+        # once both lifetime slots are spent.
+        import time as _time
+
+        retry_at = result.retry_at if result.retry_at is not None else _time.time() + 60.0
+        _persist_hold(store, owner, message_id, hr.SCREENING_FAILED_HOLD, retry_at)
+        return ScreenResult(
+            "hold",
+            hold_code=hr.SCREENING_FAILED_HOLD,
+            retry_at=retry_at,
+            route_failure=result.route_failure,
         )
     return _aged_review_hold(store, owner, prepared, result)
 
@@ -3026,9 +3107,10 @@ def _settle_rescreen(
             )
             return committed if committed is not None else result
         if verdict == "message":
-            # The route works and THIS message still fails every hop: the
-            # Deliver becomes the Discard-only terminal state (S-13), replacing
-            # the unscreened decision so no dead Deliver button remains (Q3).
+            # The route works and THIS message still fails every hop: record
+            # ``screening_failed`` (Q3), replacing the unscreened decision so no
+            # dead Deliver button remains. ``screening_failed`` still offers
+            # Deliver (re-screened once via S-8) and Discard.
             target = _ReviewTarget(
                 envelope=envelope,
                 snapshot=snapshot,
@@ -3224,6 +3306,15 @@ def _screen_prepare_steps(
     released = _consume_owner_release(store, owner, envelope, snapshot, epoch, alternate=alternate)
     if released is not None:
         return released
+    # 5c. ALLOWLISTED INTEGRATION: AFTER the owner's signed word (step 5b, so an
+    #     owner Discard can NEVER be overridden by the config allowlist) and
+    #     BEFORE ``_replay_work_scope_decision`` and both caches, so a parked
+    #     ``screening_failed``/``model_hold`` decision never masks an
+    #     allowlisted integration alert. Returns early ``deliver`` so an
+    #     allowlisted item never enters a model batch job.
+    allowlisted = _admit_allowlisted_integration(store, owner, envelope, epoch)
+    if allowlisted is not None:
+        return allowlisted
     # S-8: a Deliver on an unscreened item screens once first, so its review
     # decision must not replay the hold over that pass.
     replayed = (
@@ -4059,6 +4150,38 @@ def _is_input_refusal(failure: BaseException) -> bool:
     )
 
 
+#: Bounded spacing between retries of a non-content canary-healthy failure
+#: (timeout, pre-send guard refusal). Never ``None``: ``retry_at IS NULL`` means
+#: DUE ON EVERY PASS in ``due_screening_holds``.
+_CANARY_HEALTHY_ROUTE_RETRY_S = 60.0
+
+
+def _is_post_send_provider_content_refusal(failure: BaseException) -> bool:
+    """A post-send provider 4xx refusal (status in 400/403/413/422), not a timeout
+    or a pre-send guard refusal (``request_sent=False``) and not a cascade tag.
+
+    These are the ONLY failures that may commit message-terminal
+    ``screening_failed`` on a canary-healthy route (and even then the owner can
+    Deliver via S-8 re-screen). Timeouts, pre-send 409 guard refusals and
+    status-less provider errors are route/dispatch-shaped, never content verdicts.
+    """
+
+    from local_operator.providers.failover import ProviderError
+
+    if not isinstance(failure, ProviderError):
+        return False
+    if isinstance(failure, (asyncio.TimeoutError, TimeoutError)):
+        return False
+    if getattr(failure, "tb_cascade_exhausted", False):
+        return False
+    if getattr(failure, "request_sent", True) is False:
+        return False
+    status = getattr(failure, "status", None)
+    return (
+        isinstance(status, int) and not isinstance(status, bool) and status in (400, 403, 413, 422)
+    )
+
+
 def _can_route_canary_disambiguate(failure: BaseException) -> bool:
     """Whether a non-input-refusal failure warrants a content-free route probe.
 
@@ -4530,34 +4653,45 @@ async def _screen_spend(
             # ``record_screening_success``) or on a fresh ``success_at`` inside
             # ``_ROUTE_CANARY_FRESH_S``: the breaker stays closed. S-1 intact:
             # nothing is delivered and no weaker hop screens this body.
-            if getattr(failure, "tb_cascade_exhausted", False):
-                # Whole-chain route failures that the canary disproved keep
-                # their S-6/S-13 ``screening_model_unavailable`` ageing exit,
-                # with ``retry_at=None`` so no stale ``open_until`` from a
-                # breaker the canary just cleared pins their retry time.
-                _commit_hold(
+            # Never advance the breaker in ``_CANARY_HEALTHY`` (canary already
+            # ran ``record_screening_success`` which cleared it). Cascade tags
+            # disproved by a healthy canary fall through to the non-content
+            # route hold below — never ``screening_failed``.
+            if _is_post_send_provider_content_refusal(failure):
+                return _commit_canary_healthy_refusal(
                     store,
                     owner,
-                    message_id,
+                    prepared,
                     attempt_id,
                     fingerprint,
-                    epoch,
-                    route_code,
                     failure_class=failure_class,
                 )
-                return ScreenResult(
-                    "hold",
-                    hold_code=route_code,
-                    retry_at=None,
-                    route_failure=True,
-                )
-            return _commit_canary_healthy_refusal(
+            # Non-content failure on a canary-healthy route (timeout, canary-
+            # disproved cascade exhaustion, pre-send guard 409
+            # ``request_sent=False``, status-less provider error): NOT
+            # message-specific content evidence. Never mint ``screening_failed``
+            # and NEVER advance the breaker. Commit ``route_code`` with bounded
+            # ``retry_at`` (never NULL = due every pass) and ``route_failure=True``
+            # so it retries in ~60 s and ages via ``_ROUTE_EVIDENCE_CODES`` into
+            # Deliverable unscreened ``model_hold`` (never Discard-only).
+            route_retry_at = _time.time() + _CANARY_HEALTHY_ROUTE_RETRY_S
+            _commit_hold(
                 store,
                 owner,
-                prepared,
+                message_id,
                 attempt_id,
                 fingerprint,
+                epoch,
+                route_code,
                 failure_class=failure_class,
+                retry_at=route_retry_at,
+            )
+            return ScreenResult(
+                "hold",
+                hold_code=route_code,
+                retry_at=route_retry_at,
+                route_failure=True,
+                unscreened_route_only=True,
             )
         # ``outage`` OR ``inconclusive`` — S-6 fail-safe. Real route outages
         # still open ``breaker_open`` after ``BREAKER_THRESHOLD``; so do truly
@@ -4910,16 +5044,19 @@ _CORROBORATED_CODES = frozenset({"screening_model_unavailable", "breaker_open", 
 def _route_verdict(store: Store, owner: OwnerSnapshot, since: float) -> str:
     """What the account's route evidence says about a hold that began at ``since``.
 
-    ``"outage"``: the content-free route canary failed since then and nothing
-    screened since (S-6 + S-9) — the only state that may become an unscreened
-    Deliver item. ``"message"``: something DID screen since, so the route works
-    and the failure is this message's own. ``"unknown"``: neither; never read
-    as an outage, because an absence of success is exactly what a sender-pinned
-    breaker manufactures (S-9).
+    ``"outage"``: the content-free route canary failed since then and no real
+    message screened since (S-6 + S-9) — the only state that may become an
+    unscreened Deliver item. ``"message"``: a real message dispatch DID screen
+    since (``message_success_at``), so the route works for message screens.
+    A content-free canary reply proves only that the CANARY prompt got a reply
+    (``success_at``), NOT that a message screen succeeded — canary pings never
+    produce ``"message"`` here. ``"unknown"``: neither; never read as an outage,
+    because an absence of success is exactly what a sender-pinned breaker
+    manufactures (S-9).
     """
 
     evidence = store.screening_route_evidence(owner)
-    success = evidence.get("success_at")
+    success = evidence.get("message_success_at")
     canary_failed = evidence.get("canary_failed_at")
     if success is not None and success >= since:
         return "message"
@@ -4965,8 +5102,9 @@ async def _route_canary(
     S-1 stops the walk on a 403 without setting it). Returns:
 
     * ``"healthy"``: the canary answered → :meth:`Store.record_screening_success`
-      ran (clears the breaker and stamps ``success_at``: the failure was the
-      message's own), or freshness skipped a new probe and the newest fresh
+      with ``canary=True`` ran (clears the breaker and stamps ``success_at`` for
+      canary freshness, WITHOUT stamping ``message_success_at``: a canary reply
+      is not a message screen), or freshness skipped a new probe and the newest fresh
       evidence is ``success_at``. Callers must NOT advance the breaker. A
       freshness skip never refreshes ``success_at``, so the 60 s window cannot
       be stretched forever by a continuous failure stream without re-probing.
@@ -5022,10 +5160,10 @@ async def _route_canary(
     if model is None and not reply:
         return _CANARY_INCONCLUSIVE  # unevidenced: says nothing about the route
     try:
-        store.record_screening_success(owner)
+        store.record_screening_success(owner, canary=True)
     except StoreRefused:
         return _CANARY_INCONCLUSIVE
-    logger.info("bridge: route canary answered: the failure was message-specific")
+    logger.info("bridge: route canary answered: route is reachable")
     return _CANARY_HEALTHY
 
 
@@ -5038,11 +5176,14 @@ def _commit_canary_healthy_refusal(
     *,
     failure_class: str | None,
 ) -> ScreenResult:
-    """Hold ONE refusing message whose route the canary proved healthy (S-1/S-13).
+    """Hold ONE post-send refusing message whose route the canary proved healthy.
 
-    Hold code ``screening_failed`` (in ``HOLD_CODES``) is PR #4212 round 3 S-13's
-    terminal owner-review code for "the route works and THIS message's failure
-    is its own" — exactly what a canary-confirmed non-advancing refusal is.
+    Called ONLY for ``_is_post_send_provider_content_refusal`` (post-send 4xx
+    content/auth refusals — never timeouts or pre-send guard refusals). Hold
+    code ``screening_failed`` (in ``HOLD_CODES``) means "no screener produced a
+    verdict for this message": the owner can Discard OR Deliver (Deliver
+    re-screens once first via S-8), and undecided rows get at most two bounded
+    automatic re-screens.
 
     WHY NOT ``provider_error`` WITH ``retry_at=None``: verified in ``Store`` and
     ``connector.loop``, ``finish_screening(retry_at=None)`` writes
@@ -5063,9 +5204,10 @@ def _commit_canary_healthy_refusal(
     * ``connector.loop._pre_hub_hold_disposition`` parks an undecided
       ``REVIEW_HOLD_CODES`` hold (``parked=1``), which ``due_screening_holds``
       excludes until the owner decides, policy moves or ``review_held`` turns off;
-    * it is in ``DISCARD_ONLY_HOLD_CODES``: ``deliver_refused`` refuses Deliver
-      at the list, the decide route AND ``_consume_owner_release``, so B4b can
-      never turn an unscreened 403 into an unscreened Deliver. Only Discard.
+    * owner Deliver is NOT refused up front, but on an unscreened decision
+      ``_consume_owner_release`` ALWAYS diverts it through the S-8 re-screen
+      branch (``_RESCREEN_PENDING`` -> ``_settle_rescreen``) — it is NEVER
+      delivered unscreened on a healthy route. Only Discard settles directly.
 
     ``retry_at=None`` on the ``ScreenResult`` carries no extra wake timer; the
     closed ``failure_class`` (e.g. ``auth_unusable`` from
@@ -5167,7 +5309,7 @@ def _aged_review_hold(
     aged, age = _hold_has_aged(store, owner, message_id, threshold)
     if not aged:
         return result
-    if code in _CORROBORATED_CODES:
+    if code in _CORROBORATED_CODES and not result.unscreened_route_only:
         import time as _time
 
         verdict = _route_verdict(store, owner, _time.time() - age)
@@ -5178,10 +5320,11 @@ def _aged_review_hold(
                 _note_stuck_hold(store, owner, message_id, code, threshold)
                 return result
             # S-13 / R3-1 / Q4: THIS message failed every hop and the route was
-            # not shown to be down (it answered others or the canary, or nothing
-            # proved an outage). Terminal and Discard-only, published as
-            # awaiting review, and replayed with no further dispatch — never a
-            # Deliver item, never a transient hold forever.
+            # not shown to be down. Record ``screening_failed`` (published as
+            # awaiting review): no unscreened delivery, owner may Discard or
+            # Deliver (S-8 re-screen first), plus bounded auto-rescreen.
+            # ``unscreened_route_only`` (non-content timeout / pre-send refusal)
+            # skips this branch and ages to Deliverable unscreened ``model_hold``.
             return _convert_to_unscreened_review(
                 store, owner, target, code, age, review_code="screening_failed"
             )
@@ -5882,9 +6025,9 @@ def _consume_owner_release(
             return ScreenResult("hold", hold_code=code)
         return _commit_release_receipt(store, owner, envelope, epoch, release, deliver=False)
     if deliver and hr.deliver_refused(decision):
-        # Round 3 (S-13): a Discard-only decision (and #4546 S-2's conflict
-        # over a current reject). A Deliver row, however it was written, is
-        # refused here — never admitted.
+        # #4546 S-2's conflict over a current reject (``DISCARD_ONLY_HOLD_CODES``
+        # is empty: ``screening_failed`` reaches S-8 below instead). A Deliver
+        # row on such a conflict, however it was written, is never admitted.
         hr.log_release("decision_changed")
         outcome(owner, envelope.message_id, "refused:discard_only", now=now)
         return None
@@ -5974,6 +6117,167 @@ def _admit_owner_principal(
         # attached are granted with the text rather than withheld forever.
         attachments_hash=envelope.attachments_hash,
         files_hash=envelope.files_hash,
+    )
+
+
+def _admit_allowlisted_integration(
+    store: Store, owner: OwnerSnapshot, envelope: Envelope, epoch: int
+) -> ScreenResult | None:
+    """An ``allow`` for a hub-verified allowlisted integration sender, or ``None``.
+
+    Identity is strictly the validated envelope's ``sender_account`` with
+    ``sender_kind == ""`` and ``prompt_sender_kind == "integration"`` (set by
+    ``validate_envelope`` ONLY from server-stated ``sender_class == "integration"``),
+    matched against the live ``team_bridge.allowed_integration_senders`` config —
+    never a display label or body text, never human/agent senders, never external
+    or cross-tenant senders.
+
+    Modelled on ``_admit_owner_principal``: the receipt is committed through
+    ``commit_owner_release`` (live owner/generation, policy epoch fence, write-once,
+    deletes hold rows, spends no budget and writes NO ``owner_releases`` audit
+    rows), with its own sentinel template no cache lookup selects and which
+    supersession paths never treat as a stale screener allow. Unlike the owner
+    principal, it grants NO attachment sets (S-11): the allowlist trusts the
+    integration's text identity, not unscreened pixels or files.
+    """
+
+    from local_operator.team_bridge.settings import (
+        allowed_integration_senders,
+        is_allowlisted_integration_sender,
+    )
+    from local_operator.team_bridge.store import (
+        INTEGRATION_ALLOWLIST_MODEL,
+        INTEGRATION_ALLOWLIST_PROMPT_VERSION,
+        INTEGRATION_ALLOWLIST_SHA256,
+    )
+
+    if not is_allowlisted_integration_sender(
+        sender_account=envelope.sender_account,
+        sender_kind=envelope.sender_kind,
+        prompt_sender_kind=envelope.prompt_sender_kind,
+        conversation_id=envelope.conversation_id,
+        is_external=envelope.is_external,
+        sender_tenant_id=envelope.sender_tenant_id or None,
+        owner_tenant_id=owner.tenant_id,
+        entries=allowed_integration_senders(store.config_dir),
+    ):
+        return None
+
+    def _existing_hold() -> tuple[str, float | None]:
+        row = store.screening_hold(owner, envelope.message_id)
+        code = str(row.get("hold_code") or "") if row else ""
+        if code not in HOLD_CODES:
+            code = "retry_later"
+        retry_at = row.get("retry_at") if row else None
+        return code, float(retry_at) if isinstance(retry_at, (int, float)) else None
+
+    def _clear_stale_local_state() -> None:
+        # ``commit_owner_release`` deletes the bare-id hold row; also clear any
+        # composite feed-ref hold rows for the same message so no stale screening
+        # hold survives an allowlisted admission, plus stale UNDECIDED review
+        # decision rows. ``drop_undecided_review_decision`` checks ``NOT EXISTS
+        # owner_releases`` atomically, so a signed owner word is never touched.
+        try:
+            store.delete_holds_for_message(owner, envelope.message_id)
+        except StoreRefused:
+            pass
+        for code in (
+            "screening_failed",
+            "model_hold",
+            "work_scope_hold",
+            "model_refused",
+            "parse_failed",
+            "reply_truncated",
+        ):
+            store.drop_undecided_review_decision(owner, envelope.message_id, hold_code=code)
+
+    # Idempotency / write-once protection (Wave 1 M2): an existing committed
+    # ``allow`` for these exact body and envelope bytes already owns the slot.
+    # Never try to overwrite a non-sentinel model allow with the local sentinel.
+    existing = store.receipt_for_message(owner, envelope.message_id)
+    if (
+        existing is not None
+        and existing.get("verdict") == "allow"
+        and existing.get("body_sha256") == envelope.body_sha256
+        and (
+            not existing.get("envelope_digest")
+            or existing.get("envelope_digest") == envelope.envelope_digest
+        )
+    ):
+        if existing.get("template_sha256") != INTEGRATION_ALLOWLIST_SHA256:
+            return None
+        receipt = ScreeningReceipt(
+            verdict="allow",
+            model=str(existing.get("model") or INTEGRATION_ALLOWLIST_MODEL),
+            prompt_version=str(
+                existing.get("prompt_version") or INTEGRATION_ALLOWLIST_PROMPT_VERSION
+            ),
+            template_sha256=INTEGRATION_ALLOWLIST_SHA256,
+            body_sha256=envelope.body_sha256,
+            categories=tuple(existing.get("categories") or ()),
+            observation=None,
+        )
+        _clear_stale_local_state()
+        return ScreenResult(
+            "deliver",
+            receipt=receipt,
+            screened_bytes=len(envelope.private_body().encode("utf-8")),
+            attachments_hash=None,
+            files_hash=None,
+        )
+
+    receipt = ScreeningReceipt(
+        verdict="allow",
+        model=INTEGRATION_ALLOWLIST_MODEL,
+        prompt_version=INTEGRATION_ALLOWLIST_PROMPT_VERSION,
+        template_sha256=INTEGRATION_ALLOWLIST_SHA256,
+        body_sha256=envelope.body_sha256,
+        categories=(),
+        observation=None,
+    )
+    try:
+        store.commit_owner_release(
+            owner,
+            envelope.message_id,
+            receipt=receipt,
+            envelope_digest=envelope.envelope_digest,
+            expected_epoch=epoch,
+            sender_account_id=envelope.sender_account or None,
+            conversation_id=envelope.conversation_id or None,
+            thread_root_id=envelope.thread_root_id or None,
+            prompt_sender_kind="integration",
+            prompt_addressed=envelope.addressed or None,
+        )
+    except StoreRefused as failure:
+        if failure.code == "owner_discard":
+            # A signed owner Discard linearized before our allow commit (Wave 1
+            # M1). Return a HOLD — never ``None`` after step 5b already ran,
+            # which could fall through to caches and deliver this pass. The
+            # next pass's step 5b consumes and settles the signed Discard.
+            code, retry_at = _existing_hold()
+            _persist_hold(store, owner, envelope.message_id, code, retry_at)
+            return ScreenResult("hold", hold_code=code)
+        if failure.code == "write_once_conflict":
+            # Use the existing resolution path; never persist a bare,
+            # non-actionable ``write_once_conflict`` hold without resolving.
+            resolved = _resolve_write_once_conflict(store, owner, envelope)
+            if resolved is not None:
+                return resolved
+            code, retry_at = _existing_hold()
+            if code == WRITE_ONCE_CONFLICT_HOLD:
+                code, retry_at = "retry_later", None
+            _persist_hold(store, owner, envelope.message_id, code, retry_at)
+            return ScreenResult("hold", hold_code=code)
+        code = _HOLD_FOR_COMMIT.get(failure.code, "retry_later")
+        _persist_hold(store, owner, envelope.message_id, code)
+        return ScreenResult("hold", hold_code=code)
+    _clear_stale_local_state()
+    return ScreenResult(
+        "deliver",
+        receipt=receipt,
+        screened_bytes=len(envelope.private_body().encode("utf-8")),
+        attachments_hash=None,
+        files_hash=None,
     )
 
 
@@ -6168,6 +6472,19 @@ def _replay_work_scope_decision(
         if str(decision.get("template_sha256") or "") != template_sha256 or int(
             decision.get("policy_epoch") or -1
         ) != int(epoch):
+            return None
+        if (
+            review_code == hold_release.SCREENING_FAILED_HOLD
+            and _decision_unscreened(decision)
+            and store.owner_release(owner, envelope.message_id) is None
+            and store.claim_screening_auto_rescreen(owner, envelope.message_id)
+        ):
+            # Bounded automatic re-screen of an unscreened ``screening_failed``
+            # hold (at most TWO model dispatches lifetime, >=10 min apart via
+            # ``Store.claim_screening_auto_rescreen``). Fall through to the
+            # normal spend path, tagged so ``_screen_prepare`` dispatches it
+            # SOLO and replaces the stale decision ONLY on a real answer.
+            _AUTO_RESCREEN_ITEM.set(True)
             return None
         _persist_hold(store, owner, envelope.message_id, review_code)
         return ScreenResult("hold", hold_code=review_code)
@@ -6440,6 +6757,24 @@ def _record_review_decision(
         existing = store.work_scope_decision(owner, envelope.message_id)
         if existing is not None and _decision_unscreened(existing):
             store.drop_review_decision(owner, envelope.message_id)
+    if getattr(prepared, "replace_unscreened_decision", False) and actual_model and not unscreened:
+        # Bounded AUTO re-screen (no ``owner_releases`` row) ANSWERED with a model
+        # verdict: replace the stale unscreened ``screening_failed`` row with the
+        # screener's own row WITHOUT touching ``owner_releases``. Unlike S-8's
+        # ``drop_review_decision`` (which deletes releases), this uses
+        # ``drop_undecided_review_decision`` (atomic ``NOT EXISTS owner_releases``)
+        # behind a double check, so an owner word landing mid-pass is never erased.
+        existing = store.work_scope_decision(owner, envelope.message_id)
+        if (
+            existing is not None
+            and _decision_unscreened(existing)
+            and not store.owner_release(owner, envelope.message_id)
+        ):
+            store.drop_undecided_review_decision(
+                owner,
+                envelope.message_id,
+                hold_code=str(existing.get("hold_code") or hr.SCREENING_FAILED_HOLD),
+            )
     if code != WRITE_ONCE_CONFLICT_HOLD:
         # #4546 code review round 1, M1: a conflict's row deliberately does NOT
         # replay (its re-drive re-screens), so that re-screen can draw a
@@ -6890,6 +7225,7 @@ def _commit_hold(
     hold_code: str,
     *,
     failure_class: str | None = None,
+    retry_at: float | None = None,
 ) -> None:
     """Record ONE hold against the reserved attempt; never raise."""
 
@@ -6902,9 +7238,10 @@ def _commit_hold(
             expected_epoch=epoch,
             hold_code=hold_code,
             failure_class=failure_class,
+            retry_at=retry_at,
         )
     except StoreRefused:
-        _persist_hold(store, owner, message_id, hold_code, failure_class=failure_class)
+        _persist_hold(store, owner, message_id, hold_code, retry_at, failure_class=failure_class)
 
 
 async def _keep_turn_alive(
@@ -8038,6 +8375,53 @@ async def _screen_batch_pass(
         )
         if isinstance(prepared, ScreenResult):
             results[index] = prepared
+        elif getattr(prepared, "replace_unscreened_decision", False):
+            # Bounded auto-rescreen of an unscreened ``screening_failed`` row:
+            # MUST actually dispatch SOLO on the single-message path — never
+            # batched with a neighbour (a batch-mate's refusal would void it as
+            # ``batch_unresolved``) and never returned as an attachment's
+            # ``retry_later`` stub without spending the claimed slot. Rebuild
+            # ``_Prepared`` with ``batch=False`` so its ``input_proof`` context
+            # binding matches the single render ``_screen_spend`` mints.
+            # ``index`` is deliberately NOT added to ``prepared_at``: we settle
+            # it right here with ``_finish_pass`` exactly once.
+            solo_prepared = dataclasses.replace(
+                _prepared_for_spend(
+                    owner,
+                    prepared.envelope,
+                    prepared.snapshot,
+                    prepared.epoch,
+                    prepared.fingerprint,
+                    prepared.provider,
+                    prepared.conversation_id,
+                    edit_review=prepared.edit_review,
+                    batch=False,
+                ),
+                replace_unscreened_decision=True,
+            )
+            prev_reply_usable = getattr(runner, "reply_usable", None)
+            try:
+                solo_result = await _screen_spend(
+                    owner,
+                    solo_prepared,
+                    store=store,
+                    policy=policy,
+                    runner=runner,
+                    nonce=nonce,
+                    turn=turn,
+                    tier=screening_allocation(item),
+                    config_dir=config_dir,
+                    authority=authority,
+                    privacy_runner_factory=privacy_runner_factory,
+                )
+            finally:
+                # ``_bind_single_job`` sets ``reply_usable = _reply_parses`` on
+                # the shared chain runner; restore it so a subsequent batch
+                # call in this pass never judges a batch reply with the single
+                # message parser.
+                if runner is not None and hasattr(runner, "reply_usable"):
+                    setattr(runner, "reply_usable", prev_reply_usable)
+            results[index] = _finish_pass(store, owner, solo_prepared, solo_result)
         elif (replay := _privacy_replay_hold(store, owner, prepared, authority)) is not None:
             # A8 root replay, per message (see _screen_spend 8c): no new spend.
             _persist_hold(store, owner, prepared.envelope.message_id, replay)
@@ -8132,6 +8516,8 @@ async def _screen_batch_pass(
         *,
         failure_class: str | None = None,
         route_failure: bool | None = None,
+        retry_at: float | None = None,
+        unscreened_route_only: bool = False,
     ) -> None:
         for index, prepared, attempt_id, digest in jobs:
             _commit_hold(
@@ -8143,8 +8529,15 @@ async def _screen_batch_pass(
                 prepared.epoch,
                 code,
                 failure_class=failure_class,
+                retry_at=retry_at,
             )
-            results[index] = ScreenResult("hold", hold_code=code, route_failure=route_failure)
+            results[index] = ScreenResult(
+                "hold",
+                hold_code=code,
+                retry_at=retry_at,
+                route_failure=route_failure,
+                unscreened_route_only=unscreened_route_only,
+            )
 
     def _finish() -> list[ScreenResult]:
         return [result or ScreenResult("hold", hold_code="retry_later") for result in results]
@@ -8244,22 +8637,31 @@ async def _screen_batch_pass(
             else _CANARY_INCONCLUSIVE
         )
         if verdict == _CANARY_HEALTHY:
-            if getattr(failure, "tb_cascade_exhausted", False):
-                _commit_each(
-                    provider_hold_code(failure),
-                    failure_class=failure_class,
-                    route_failure=True,
-                )
+            if _is_post_send_provider_content_refusal(failure):
+                for index, prepared, attempt_id, digest in jobs:
+                    results[index] = _commit_canary_healthy_refusal(
+                        store,
+                        owner,
+                        prepared,
+                        attempt_id,
+                        digest,
+                        failure_class=failure_class,
+                    )
                 return _finish()
-            for index, prepared, attempt_id, digest in jobs:
-                results[index] = _commit_canary_healthy_refusal(
-                    store,
-                    owner,
-                    prepared,
-                    attempt_id,
-                    digest,
-                    failure_class=failure_class,
-                )
+            # Non-content failure (timeout, canary-disproved cascade, pre-send
+            # guard 409, status-less provider error) on a canary-healthy route:
+            # never ``screening_failed`` and never a breaker advance — bounded
+            # ``retry_at`` spacing and ``route_failure=True``
+            # (``unscreened_route_only``) so ``_finish_pass`` ages it into
+            # Deliverable unscreened ``model_hold``, never a Discard-only state.
+            route_retry_at = _time.time() + _CANARY_HEALTHY_ROUTE_RETRY_S
+            _commit_each(
+                provider_hold_code(failure),
+                failure_class=failure_class,
+                route_failure=True,
+                retry_at=route_retry_at,
+                unscreened_route_only=True,
+            )
             return _finish()
         _record_failure(store, owner, failure_class=failure_class)
         _commit_each(provider_hold_code(failure), failure_class=failure_class)

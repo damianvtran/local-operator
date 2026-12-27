@@ -3516,6 +3516,88 @@ def _owner_principal(receipt: Any) -> bool:
     return getattr(receipt, "template_sha256", None) == OWNER_PRINCIPAL_SHA256
 
 
+def _allowlist_receipt(receipt: Any) -> bool:
+    from ..store import INTEGRATION_ALLOWLIST_SHA256
+
+    return getattr(receipt, "template_sha256", None) == INTEGRATION_ALLOWLIST_SHA256
+
+
+def _admit_grant_decision(
+    result: Any,
+    receipt: Any,
+    *,
+    screened_images: Any,
+    screened_files: Any,
+    metadata: Any,
+    descriptors: Any,
+    files_withheld: str | None,
+) -> tuple[str | None, bool, str | None, str | None, Any, str | None]:
+    """``(hold_code, released, admitted_hash, admitted_files_hash, metadata, files_withheld)``.
+
+    Ordinary model verdicts grant a set ONLY when ``result`` carries that exact
+    set's screened hash, else ``attachments_unbound`` / ``files_unbound``. Two
+    local non-model allow classes intentionally carry NO set grant:
+    * ``released`` (signed owner Deliver): sets stay withheld and the caller
+      takes its signed ``signed_post_guard`` path (never edited here).
+    * ``allowlist_text_only`` (integration allowlist sentinel): text admits on
+      the ordinary non-released path with NO ``owner_released`` metadata flag,
+      and images/files stay withheld with explicit withheld markers.
+    Kept outside ``handle_conversation_available`` so per-item spine control
+    flow stays within the type-checker's branch budget.
+    """
+
+    released = _owner_released(receipt)
+    allowlist_text_only = _allowlist_receipt(receipt)
+    admitted_hash: str | None = None
+    if screened_images is not None:
+        if getattr(result, "attachments_hash", None) == screened_images.attachments_hash:
+            admitted_hash = screened_images.attachments_hash
+    if (
+        screened_images is not None
+        and admitted_hash is None
+        and not released
+        and not allowlist_text_only
+    ):
+        return "attachments_unbound", released, None, None, metadata, files_withheld
+    admitted_files_hash: str | None = None
+    if screened_files is not None:
+        if getattr(result, "files_hash", None) == screened_files.files_hash:
+            admitted_files_hash = screened_files.files_hash
+    if (
+        screened_files is not None
+        and admitted_files_hash is None
+        and not released
+        and not allowlist_text_only
+    ):
+        return "files_unbound", released, admitted_hash, None, metadata, files_withheld
+    if released:
+        # A signed body release is never an attachment verdict. The file
+        # hash above can come only from the separate, positive file screen.
+        metadata = replace(metadata, owner_released=True)
+        if screened_images is not None and admitted_hash is None:
+            metadata = replace(
+                metadata, attachments_note=_withheld_note(len(descriptors), "unverified")
+            )
+        if metadata.files and admitted_files_hash is None:
+            reason: str = str(
+                getattr(result, "file_screen_reason", None) or files_withheld or "no_grant"
+            )
+            files_withheld = reason
+            metadata = replace(metadata, files_note=release_file_summary(metadata.files, reason))
+    if allowlist_text_only and not released:
+        if screened_images is not None and admitted_hash is None:
+            metadata = replace(
+                metadata, attachments_note=_withheld_note(len(descriptors), "unverified")
+            )
+        if metadata.files and admitted_files_hash is None:
+            reason = str(
+                getattr(result, "file_screen_reason", None) or files_withheld or "no_grant"
+            )
+            files_withheld = reason
+            metadata = replace(metadata, files_note=file_withheld_marker(metadata.files, reason))
+    return None, released, admitted_hash, admitted_files_hash, metadata, files_withheld
+
+
 def _file_grant_template(result: Any, receipt: Any) -> str | None:
     """Validated ``template_sha256`` for a file grant, or ``None`` if unbound (S-11)."""
 
@@ -5714,38 +5796,24 @@ async def handle_conversation_available(
             # S-20's rule, conversation half: never wake from bytes other than
             # the ones the screener saw.
             return await held("body_hash_mismatch")
-        released = _owner_released(receipt)
-        admitted_hash: str | None = None
-        if screened_images is not None:
-            if getattr(result, "attachments_hash", None) == screened_images.attachments_hash:
-                admitted_hash = screened_images.attachments_hash
-        if screened_images is not None and admitted_hash is None and not released:
-            # The verdict does not carry the image set we sent: something
-            # between dispatch and here lost the binding. Never admit pixels
-            # on it — hold and re-screen.
-            return await held("attachments_unbound")
-        admitted_files_hash: str | None = None
-        if screened_files is not None:
-            if getattr(result, "files_hash", None) == screened_files.files_hash:
-                admitted_files_hash = screened_files.files_hash
-        if screened_files is not None and admitted_files_hash is None and not released:
-            # Only a verdict bound to the exact screened set may grant it.
-            return await held("files_unbound")
-        if released:
-            # A signed body release is never an attachment verdict. The file
-            # hash above can come only from the separate, positive file screen.
-            metadata = replace(metadata, owner_released=True)
-            if screened_images is not None and admitted_hash is None:
-                metadata = replace(
-                    metadata, attachments_note=_withheld_note(len(descriptors), "unverified")
-                )
-            if metadata.files and admitted_files_hash is None:
-                files_withheld = (
-                    getattr(result, "file_screen_reason", None) or files_withheld or "no_grant"
-                )
-                metadata = replace(
-                    metadata, files_note=release_file_summary(metadata.files, files_withheld)
-                )
+        (
+            grant_hold,
+            released,
+            admitted_hash,
+            admitted_files_hash,
+            metadata,
+            files_withheld,
+        ) = _admit_grant_decision(
+            result,
+            receipt,
+            screened_images=screened_images,
+            screened_files=screened_files,
+            metadata=metadata,
+            descriptors=descriptors,
+            files_withheld=files_withheld,
+        )
+        if grant_hold is not None:
+            return await held(grant_hold)
         if prior_hold is not None and (released or prior_hold[1]):
             # Delayed delivery marker: only after an owner Deliver or a
             # write-once supersession, the two paths that can release a message

@@ -1709,8 +1709,8 @@ def test_a_message_specific_5xx_never_ages_while_others_screen(
             assert result.hold_code != "model_hold", (minutes, result.hold_code)
             assert store.work_scope_decision(owner, "bmsg_poison") is None
         elif benign_traffic:
-            # Round 3 (S-13): terminal and Discard-only — never a Deliver item,
-            # never a transient hold forever.
+            # ``screening_failed`` review code: never delivered unscreened,
+            # owner Deliver re-screens once via S-8 and Discard is offered.
             assert result.hold_code == "screening_failed", (minutes, result.hold_code)
             decision = store.work_scope_decision(owner, "bmsg_poison")
             assert decision is not None and decision["hold_code"] == "screening_failed"
@@ -1821,7 +1821,9 @@ def test_a_sender_pinned_breaker_never_yields_an_unscreened_deliver(tmp_path, mo
     breaker: no success could ever be seen, and at +31 min every held message —
     the poison included — became a one-click unscreened Deliver. Now the content-
     free canary answers after the first exhaustion: the breaker clears, the benign
-    message delivers, and the poison ends Discard-only, never a Deliver item."""
+    message delivers, and the poison ends in an unscreened review hold (``model_hold``
+    aged from the canary-disproved non-content route failure, Deliverable ONLY via
+    S-8 re-screen first), NEVER delivered unscreened."""
 
     now = [time.time()]
     monkeypatch.setattr(time, "time", lambda: now[0])
@@ -1839,10 +1841,19 @@ def test_a_sender_pinned_breaker_never_yields_an_unscreened_deliver(tmp_path, mo
         wire.script = dict(down)
         for index in (1, 2, 3):
             result = _cycle(tmp_path, owner, message_id=f"bmsg_p{index}", body=f"poison {index}")
-            assert result.disposition == "hold"
+            assert result.disposition == "hold" and result.hold_code in (
+                "screening_model_unavailable",
+                "provider_error",
+                "model_hold",
+            ), (minutes, result.hold_code)
+            assert store.receipt_for_message(owner, f"bmsg_p{index}") is None
             decision = store.work_scope_decision(owner, f"bmsg_p{index}")
             if decision is not None:
-                assert decision["hold_code"] == "screening_failed", (minutes, decision)
+                assert decision["hold_code"] in ("model_hold", "screening_failed"), (
+                    minutes,
+                    decision,
+                )
+                assert decision["screener_model"] == "" and decision["screener_verdict"] == ""
         if not benign_done:
             wire.script = dict(up)
             benign = _cycle(tmp_path, owner, message_id="bmsg_b1", body="ordinary note")
@@ -1852,7 +1863,9 @@ def test_a_sender_pinned_breaker_never_yields_an_unscreened_deliver(tmp_path, mo
     assert wire.canary_sends, "the canary decided, not the absence of success"
     for index in (1, 2, 3):
         decision = store.work_scope_decision(owner, f"bmsg_p{index}")
-        assert decision is not None and decision["hold_code"] == "screening_failed"
+        assert decision is not None and decision["hold_code"] == "model_hold"
+        assert decision["screener_model"] == ""  # unscreened -> Deliver goes via S-8
+        assert store.receipt_for_message(owner, f"bmsg_p{index}") is None
 
 
 # -- write-once fix PR-2 (2026-11-24): failover + moved revision, end to end -----
@@ -1968,9 +1981,9 @@ def test_non_advancing_403s_with_healthy_canary_never_open_account_breaker(
     ``tb_screen_advance`` False, ``kind='auth'``), so three sender-triggerable 403s
     used to open the ACCOUNT breaker and starve every innocent message behind
     ``breaker_open`` (re-tripped on each retry). Now the content-free canary
-    decides: breaker stays closed, ONLY the crafted message holds Discard-only
-    with zero re-dispatch on identical bytes, hop 1 is NEVER invoked (S-1), and
-    every innocent message screens and receipts.
+    decides: breaker stays closed, ONLY the crafted message holds ``screening_failed``
+    (never delivered unscreened; at most two bounded auto re-screens then parked),
+    hop 1 is NEVER invoked (S-1), and every innocent message screens and receipts.
     """
 
     from local_operator.team_bridge import hold_release as hr
@@ -2062,9 +2075,11 @@ def test_non_advancing_403s_with_healthy_canary_never_open_account_breaker(
         assert rows == [("screening_failed", "auth_unusable")]
         decision = store.work_scope_decision(owner, mid)
         assert decision is not None and decision["hold_code"] == "screening_failed"
-        # S-1 honest provenance + B4b safety: no screener named, Discard-only.
+        # S-1 honest provenance + B4b safety: no screener named. Deliver is
+        # offered now, but ALWAYS re-screens once via S-8 before any delivery.
         assert decision["screener_model"] == ""
-        assert hr.deliver_refused(decision) is True
+        assert decision["screener_verdict"] == ""
+        assert hr.deliver_refused(decision) is False
 
     # Exact production shape observed at the chain's raise site: hop 0 scrubbed
     # 403 with kind='auth', auth_error=True, _ADVANCE_ATTR False, cascade UNSET.
@@ -2079,16 +2094,45 @@ def test_non_advancing_403s_with_healthy_canary_never_open_account_breaker(
     evidence = store.screening_route_evidence(owner)
     assert evidence["canary_failed_at"] is None and evidence["success_at"] is not None
 
-    # No infinite auto-retry on identical bytes: hours later, direct re-screens
-    # replay the S-13 decision row with ZERO model calls, and the connector's
-    # pre-hub pass PARKS the hold rows out of due_screening_holds.
+    # Bounded automatic re-screen instead of infinite retry or permanent dead
+    # letter: keep the vendor 403-ing non-canary sends (canary healthy), so each
+    # re-screen still draws a content refusal. At most TWO lifetime re-screens
+    # >=10 min apart, then ZERO model calls on direct re-screens and parked by
+    # the pre-hub pass (never delivered unscreened, breaker stays closed).
     now[0] += 3 * 3600
+    wire.script = {"gpt-5.4": ("fail", 403), "deepseek-flash": ("reply", DELIVER)}
+    wire.canary_script = {"gpt-5.4": ("reply", DELIVER), "deepseek-flash": ("reply", DELIVER)}
     sends_before = len(wire.sends)
-    canaries_before = len(wire.canary_sends)
     for mid, body in crafted_bodies.items():
         again = _cycle(tmp_path, owner, message_id=mid, body=body)
         assert again.disposition == "hold" and again.hold_code == "screening_failed"
-    assert len(wire.sends) == sends_before and len(wire.canary_sends) == canaries_before
+    assert len(wire.sends) == sends_before + len(crafted_bodies)  # slot 1 once each
+
+    # Inside the 10-minute gap: decision row replayed with ZERO model calls.
+    calls_after_slot1 = len(wire.sends)
+    for mid, body in crafted_bodies.items():
+        again = _cycle(tmp_path, owner, message_id=mid, body=body)
+        assert again.disposition == "hold" and again.hold_code == "screening_failed"
+    assert len(wire.sends) == calls_after_slot1
+
+    # Past 10 min: slot 2 fires ONCE per message, then never again.
+    now[0] += 601
+    for mid, body in crafted_bodies.items():
+        again = _cycle(tmp_path, owner, message_id=mid, body=body)
+        assert again.disposition == "hold" and again.hold_code == "screening_failed"
+    assert len(wire.sends) == calls_after_slot1 + len(crafted_bodies)
+    calls_after_slot2 = len(wire.sends)
+    now[0] += 3600
+    for mid, body in crafted_bodies.items():
+        again = _cycle(tmp_path, owner, message_id=mid, body=body)
+        assert again.disposition == "hold" and again.hold_code == "screening_failed"
+    assert len(wire.sends) == calls_after_slot2
+
+    for mid in crafted_bodies:
+        assert store.receipt_for_message(owner, mid) is None
+        hold_row = store.screening_hold(owner, mid)
+        assert hold_row is not None and hold_row["hold_code"] == "screening_failed"
+    assert store.screening_breaker_state(owner) is None
 
     due = store.due_screening_holds(owner, now=now[0], limit=50)
     crafted_due = [r for r in due if r["message_id"] in crafted_bodies]
@@ -2104,7 +2148,7 @@ def test_non_advancing_403s_with_healthy_canary_never_open_account_breaker(
         )
     )
     assert remaining == [] and all(o["action"] == "parked" for o in outcomes)
-    assert crafted_due  # non-vacuous: they were due before parking (NULL retry_at)
+    assert crafted_due  # non-vacuous: due before parking (slots spent, NOT woken)
     due_after = store.due_screening_holds(owner, now=now[0], limit=50)
     assert all(r["message_id"] not in crafted_bodies for r in due_after)
 

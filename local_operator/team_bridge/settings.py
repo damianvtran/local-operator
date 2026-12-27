@@ -24,6 +24,9 @@ but unparseable value reads what the shipped default says, never a coerced ON.
 
 from __future__ import annotations
 
+import logging
+import re
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Mapping
@@ -32,6 +35,8 @@ from local_operator.team_bridge.consent_versions import (
     CONSENT_VERSION_V2,
     DEFAULT_ON_CONSENT_VERSIONS,
 )
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from local_operator.config import ConfigManager
@@ -307,6 +312,122 @@ AMBIENT_WAKE_DWELL_MAX_SECONDS = 60
 #: R4: the rollback switch must not fail toward ``on``).
 AMBIENT_TRIAGE_MODES = ("on", "shadow", "off")
 DEFAULT_AMBIENT_TRIAGE = "on"
+
+#: ``team_bridge.allowed_integration_senders`` — server-verified integration
+#: app accounts (``iap_<32 hex>``) whose messages this machine admits without a
+#: model call, optionally scoped to one conversation as ``<iap_…>:<bcv_…>``.
+#: DEFAULT OFF (empty). Config-file only (no ``/settings`` registry row, no
+#: ``TeamBridgeSettings`` field): a ``/settings`` row would move ``wire.settings``
+#: copy and invalidate every locale's audited ledger row — the documented local
+#: key precedent of ``hold_alert_after_minutes`` and ``ambient_triage`` above.
+#: Read live via :func:`allowed_integration_senders` on every call so an edit
+#: applies on the next poll without a restart. Only an exact app id, never a
+#: display label, human or agent account, ever matches.
+DEFAULT_ALLOWED_INTEGRATION_SENDERS: tuple[str, ...] = ()
+ALLOWED_INTEGRATION_SENDERS_MAX = 64
+ALLOWED_INTEGRATION_SENDERS_PATH = ("team_bridge", "allowed_integration_senders")
+_ALLOWED_INTEGRATION_SENDER_RE = re.compile(r"^iap_[0-9a-f]{32}(?::bcv_[0-9a-f]{32})?$")
+_allowed_integration_warned = False
+
+
+def allowed_integration_senders(config_dir: Path | str) -> tuple[str, ...]:
+    """The live ``team_bridge.allowed_integration_senders`` entries, validated.
+
+    Fail-closed and never raising: an absent key, a torn read (``None`` from
+    ``read_config_values``), a non-mapping ``team_bridge`` section, or a
+    non-list value answers ``()``. Malformed entries are skipped (and never
+    echoed — ids/labels stay out of logs); when any were skipped, ONE ``info``
+    line is logged per process naming the format, never the entry. Valid
+    entries are order-preserving deduplicated and capped at
+    :data:`ALLOWED_INTEGRATION_SENDERS_MAX`.
+    """
+
+    global _allowed_integration_warned
+    from local_operator.config import read_config_values
+
+    try:
+        values = read_config_values(Path(config_dir))
+    except Exception:  # noqa: BLE001 — config read must never break screening
+        return ()
+    if not isinstance(values, Mapping):
+        return ()
+    section = values.get("team_bridge")
+    if not isinstance(section, Mapping):
+        return ()
+    raw = section.get("allowed_integration_senders")
+    if raw is None:
+        return ()
+    skipped = False
+    if not isinstance(raw, (list, tuple)):
+        skipped = True
+        out: list[str] = []
+    else:
+        out = []
+        seen: set[str] = set()
+        for item in raw:
+            cleaned = item.strip() if isinstance(item, str) else ""
+            if not cleaned or _ALLOWED_INTEGRATION_SENDER_RE.fullmatch(cleaned) is None:
+                skipped = True
+                continue
+            if cleaned in seen:
+                continue
+            seen.add(cleaned)
+            if len(out) < ALLOWED_INTEGRATION_SENDERS_MAX:
+                out.append(cleaned)
+    if skipped and not _allowed_integration_warned:
+        _allowed_integration_warned = True
+        logger.warning(
+            "bridge: skipped malformed team_bridge.allowed_integration_senders entries "
+            '(expected "iap_<32 lowercase hex>" optionally ":bcv_<32 lowercase hex>")'
+        )
+    return tuple(out)
+
+
+def is_allowlisted_integration_sender(
+    *,
+    sender_account: str,
+    sender_kind: str,
+    prompt_sender_kind: str,
+    conversation_id: str,
+    is_external: bool = False,
+    sender_tenant_id: str | None = None,
+    owner_tenant_id: str | None = None,
+    entries: Iterable[str],
+) -> bool:
+    """Pure matcher: is this hub-verified sender an allowlisted integration?
+
+    Triple gate, never bypassed by a display label or body text:
+    ``sender_kind == ""`` (not a hub-stated human/agent participant),
+    ``prompt_sender_kind == "integration"`` (set ONLY by ``validate_envelope``
+    from server-stated ``sender_class == "integration"`` with ``sender_kind == ""``),
+    and ``sender_account`` matching an ``iap_…`` entry's exact app id (and its
+    ``:bcv_…`` channel scope when the entry carries one).
+
+    Also refuses external/cross-tenant provenance and a stated ``sender_tenant_id``
+    that differs from ``owner_tenant_id``. An empty ``entries`` never matches.
+    """
+
+    if not entries or not isinstance(sender_account, str) or not sender_account:
+        return False
+    if sender_kind != "" or prompt_sender_kind != "integration" or is_external:
+        return False
+    if sender_tenant_id:
+        if not owner_tenant_id or sender_tenant_id != owner_tenant_id:
+            return False
+    for raw in entries:
+        if not isinstance(raw, str):
+            continue
+        entry = raw.strip()
+        if _ALLOWED_INTEGRATION_SENDER_RE.fullmatch(entry) is None:
+            continue
+        account, sep, channel = entry.partition(":")
+        if account != sender_account:
+            continue
+        if sep and channel != conversation_id:
+            continue
+        return True
+    return False
+
 
 #: ``team_bridge.urgent_failover_seconds`` — for an URGENT ambient message (a human's
 #: channel post, ``@everyone``, a question) one agent wakes at once and the others
