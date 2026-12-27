@@ -843,7 +843,7 @@ export const BUNDLED_LOCALE: Readonly<Record<string, Readonly<Record<string,
   },
   "relay.usage_runout": {
     "fr": {
-      "relay.usage_runout.runout_eta": "\u00e9puis\u00e9 dans ~{value}",
+      "relay.usage_runout.runout_eta": "dans ~{value}",
       "relay.usage_runout.runout_hint_title": "Temps estim\u00e9 avant \u00e9puisement du quota au rythme actuel, pas la r\u00e9initialisation",
     },
   },

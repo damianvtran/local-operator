@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "fr",
   "namespace": "relay.usage_runout",
-  "history_sha256": "fe53b14d8b7f1dc1ef6ddbacc309d0791c78d1dee2255a09fe6e5f0590528015",
+  "history_sha256": "887513c98f7e8696b0e83317faf97a2fe8c4e6fa03e4c842b9577b5d834b1e7d",
   "entries": [
     {
       "locale": "fr",
@@ -74,6 +74,31 @@
       },
       "status": "translated",
       "note": "Translator audit-remediation receipt for shortened runout_eta (PR #5995 D4)"
+    },
+    {
+      "locale": "fr",
+      "namespace": "relay.usage_runout",
+      "source_sha256": "fd2b985b912557abe4c4561fe13239e641bb81a96ebaf12e558f93970ec42619",
+      "context_sha256": "e5f4c8a5a3c58885951c1fb7ca0d5b61965d5daa04ea9acfe51cdb87148217e8",
+      "target_sha256": "c52df54eae9b26df333a3e449b0ba5b74b7508148210f4cf85673d089266330e",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "tr-fruk-r2-fr",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "fallback": "none observed",
+        "date": "2026-12-27"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "session": "aud-fruk-r2-fr",
+        "date": "2026-12-27",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "Independent auditor pass for shortened runout_eta after 360px D4 remediation (PR #5995)"
     }
   ]
 }
