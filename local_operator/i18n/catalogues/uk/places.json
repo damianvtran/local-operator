@@ -1,0 +1,22 @@
+{
+  "places.card.approximate_network_note": "Оцінено за мережевим розташуванням, і це може не збігатися з вашим фактичним місцем. Назвіть район або місто для точних результатів.",
+  "places.card.refresh_details": "Оновити відомості",
+  "places.card.refresh_map": "Оновити карту",
+  "places.card.show_in_maps": "Відкрити в Google Maps",
+  "places.card.straight_line_distance": "по прямій",
+  "places.card.stub_refresh_hint": "Відомості про місце з попереднього повідомлення не зберігаються. Оновіть, щоб завантажити актуальні відомості з Google Maps.",
+  "places.consent.allow_button": "Дозволити доступ до геопозиції",
+  "places.consent.cancel_pending": "Скасувати запит геопозиції",
+  "places.consent.deny_button": "Не зараз",
+  "places.consent.prompt_short": "Поділитися геопозицією для пошуку місць поблизу та маршрутів?",
+  "places.consent.waiting_approval": "Очікування дозволу на доступ до геопозиції",
+  "places.consent.waiting_location": "Визначення вашої геопозиції",
+  "places.status.device_capability_unavailable": "Застосунок на цьому телефоні поки не може передавати тут геопозицію GPS. Оновіть Local Operator або назвіть район.",
+  "places.status.insufficient_credit": "Для Google Maps потрібен поповнений баланс Radient. Поповніть його в Radient Console.",
+  "places.status.location_declined": "Передавання геопозиції не ввімкнено. Замість цього назвіть район або адресу для пошуку.",
+  "places.status.location_pending": "Очікування вашого дозволу на геопозицію — після схвалення все продовжиться автоматично.",
+  "places.status.location_unavailable": "Не вдалося визначити геопозицію. Спробуйте назвати район, орієнтир або адресу.",
+  "places.status.network_area_unavailable": "Приблизний район за мережею визначено неточно. Назвіть район або перехрестя для точних результатів.",
+  "places.status.os_permission_denied": "Дозвіл на доступ до геопозиції для Local Operator вимкнено в системних налаштуваннях.",
+  "places.status.rate_limited": "Google Maps зараз отримує забагато запитів. Спробуйте трохи згодом."
+}

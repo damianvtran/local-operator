@@ -653,3 +653,40 @@ def test_a_two_hash_verdict_heading_without_a_verdict_stays_unstated():
     """Tolerant, not strict: a ``## Verdict`` followed by prose is not a verdict."""
     body = _ROUND4_TOP + "## Verdict\n\nSee the findings above for the full picture.\n"
     assert _only_pass(body).verdict_class == STATE_UNSTATED
+
+
+# ---------------------------------------------------------------------------
+# Wave-budget counts: the round number is the WAVE count, so a lane also needs
+# how many distinct rounds it used and how many review passes it took.
+# ---------------------------------------------------------------------------
+
+
+def _budget_comments() -> list[Comment]:
+    rows = [
+        ("r1", "### Agent review — round 1\n\n**Verdict: NOT clean — one MAJOR.**\n"),
+        ("m1", "### Agent review remediation — round 1\n\n**F1 — fixed (`abc1234`).**\n"),
+        ("r1d", "### Agent review — round 1 (delta check)\n\n**Verdict: clean.**\n"),
+        ("r2", "### Agent review — round 2\n\n**Verdict: NOT clean — one MAJOR.**\n"),
+        ("m2", "### Agent review remediation — round 2\n\n**F2 — fixed (`def5678`).**\n"),
+        ("r3", "### Agent review — round 3\n\n**Verdict: APPROVED — TERMINAL.**\n"),
+    ]
+    return [
+        Comment(id=key, body=body, created_at=f"2026-01-01T00:0{i}:00Z")
+        for i, (key, body) in enumerate(rows)
+    ]
+
+
+def test_lane_payload_counts_distinct_rounds_and_review_passes():
+    (lane,) = parse(_budget_comments(), head_sha="abc1234").states(head_sha="abc1234")
+    # Three distinct round numbers over four review comments: the delta check at
+    # round 1 is a later PASS of round 1, not a round of its own, and the two
+    # remediation comments are not review passes.
+    assert (lane.round, lane.rounds_used, lane.passes) == (3, 3, 4)
+    payload = lane.to_payload()
+    assert payload["rounds_used"] == 3 and payload["passes"] == 4
+
+
+def test_an_awaiting_lane_carries_no_counts():
+    (lane,) = parse([]).states(head_sha=None, is_open=True)
+    assert lane.lane == "agent" and lane.rounds_used == 0 and lane.passes == 0
+    assert "rounds_used" not in lane.to_payload() and "passes" not in lane.to_payload()

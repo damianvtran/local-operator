@@ -336,6 +336,7 @@ def _refresh(path: Path, sources: SearchSources) -> None:
 
 
 _lock = threading.Lock()
+_index_run_lock = threading.Lock()
 _pending: dict[Path, SearchSources] = {}
 _worker: threading.Thread | None = None
 _searches = 0
@@ -381,7 +382,8 @@ def _run() -> None:
             path = next(iter(_pending))
             sources = _pending.pop(path)
         try:
-            _refresh(path, sources)
+            with _index_run_lock:
+                _refresh(path, sources)
         except (OSError, sqlite3.Error, ValueError, TypeError):
             # Read-only store, disk full or no FTS5: the main search still
             # works. A future search can retry without a poisoned ready bit.
@@ -404,6 +406,26 @@ def _schedule(path: Path, sources: SearchSources) -> None:
             _worker = thread
 
 
+def index_sources_now(config_dir: Path, sources: SearchSources) -> None:
+    """Synchronously index a bounded batch of approved journal generations.
+
+    Store search calls this for newly discovered session directories (and a
+    small set of changed candidates) so full-journal FTS recall and ``sources``
+    stamps exist BEFORE the first query returns — zero sleeps and no race with
+    the background worker. Shares ``_index_run_lock`` with ``_run`` so only one
+    ``_refresh`` runs per process at a time, and skips generations already in
+    ``sources`` by manifest equality.
+    """
+    if not sources:
+        return
+    with _index_run_lock:
+        try:
+            _refresh(_index_path(config_dir), sources)
+        except (OSError, sqlite3.Error, ValueError, TypeError):
+            # Cache failure degrades to title/head recall, never breaks search.
+            return
+
+
 def drain() -> None:
     """Wait for queued index work (offline measurements/tests, never the UI)."""
     while True:
@@ -412,6 +434,19 @@ def drain() -> None:
         if thread is None:
             return
         thread.join()
+
+
+def schedule_index(config_dir: Path, sources: SearchSources) -> None:
+    """Queue full-journal generations for background indexing without querying.
+
+    Store search reads ``terms`` directly with its own bounded SQL rather than
+    ``deep_matches`` (whose manifest/stamp gate and GROUP BY scoring are a
+    different contract). It still drives background ingestion through the one
+    incremental indexer here so ``drain()`` synchronizes tests and operators and
+    a second full-journal parser never competes with it.
+    """
+    # Even an empty mapping runs ``_refresh``'s ``_deleted`` reclamation pass.
+    _schedule(_index_path(config_dir), sources)
 
 
 def _scores(db: sqlite3.Connection, ready: set[str], query: str) -> dict[str, float]:

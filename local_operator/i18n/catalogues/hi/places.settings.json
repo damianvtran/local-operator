@@ -1,0 +1,22 @@
+{
+  "places.settings.description": "यह सेटिंग नियंत्रित करती है कि नक्शों और स्थानों के लिए Local Operator आपके डिवाइस की लोकेशन कब पढ़ सकता है। तुरंत लागू होती है।",
+  "places.settings.location_access_choice_allow_description": "मौजूदा “अनुमति दें” रसीद वाले डिवाइसों को लोकेशन की अनुमति देता है। यह अपने आप नए डिवाइस मंज़ूर नहीं करता।",
+  "places.settings.location_access_choice_allow_label": "अनुमति दें",
+  "places.settings.location_access_choice_ask_description": "इस डिवाइस की लोकेशन शेयर करने से पहले इसी डिवाइस पर पूछता है, जब तक उस डिवाइस के पास पहले से “अनुमति दें” रसीद न हो।",
+  "places.settings.location_access_choice_ask_label": "पूछें",
+  "places.settings.location_access_choice_deny_description": "हर जगह डिवाइस लोकेशन को ब्लॉक करता है और लंबित लोकेशन अनुरोधों को तुरंत रद्द करता है।",
+  "places.settings.location_access_choice_deny_label": "अस्वीकार करें",
+  "places.settings.location_access_help": "लोकेशन इस्तेमाल करने से पहले पूछता है या याद रखे गए डिवाइसों को अनुमति देता है। अस्वीकार करने पर आपके दोबारा चालू करने तक सारी डिवाइस लोकेशन ब्लॉक रहती है।",
+  "places.settings.location_access_label": "लोकेशन एक्सेस",
+  "places.settings.location_ip_fallback_help": "जब डिवाइस GPS उपलब्ध न हो तो नेटवर्क से शहर स्तर का इलाका अनुमानित करता है। सेल्युलर या VPN पर गलत हो सकता है।",
+  "places.settings.location_ip_fallback_label": "अनुमानित नेटवर्क क्षेत्र",
+  "places.settings.location_precision_choice_balanced_description": "गली स्तर की सटीकता जो ज़्यादातर आस-पास की खोजों और रास्तों के लिए उपयुक्त है।",
+  "places.settings.location_precision_choice_balanced_label": "संतुलित",
+  "places.settings.location_precision_choice_coarse_description": "मोहल्ले स्तर की सटीकता जिसमें बैटरी कम खर्च होती है।",
+  "places.settings.location_precision_choice_coarse_label": "अंदाज़ी",
+  "places.settings.location_precision_choice_precise_description": "पैदल चलने या सटीक मिलन बिंदुओं के लिए उपलब्ध सर्वोच्च GPS सटीकता।",
+  "places.settings.location_precision_choice_precise_label": "सटीक",
+  "places.settings.location_precision_help": "इस डिवाइस पर आस-पास की खोजों और रास्तों के लिए पसंदीदा GPS सटीकता।",
+  "places.settings.location_precision_label": "लोकेशन सटीकता",
+  "places.settings.title": "लोकेशन गोपनीयता"
+}

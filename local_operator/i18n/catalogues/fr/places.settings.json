@@ -1,0 +1,22 @@
+{
+  "places.settings.description": "Définit quand Local Operator peut lire la localisation de votre appareil pour les cartes et les lieux. S’applique immédiatement.",
+  "places.settings.location_access_choice_allow_description": "Autorise la localisation sur les appareils ayant un reçu « autoriser » existant ; n’approuve pas à lui seul de nouveaux appareils.",
+  "places.settings.location_access_choice_allow_label": "autoriser",
+  "places.settings.location_access_choice_ask_description": "Demande sur cet appareil avant de partager sa position, sauf si cet appareil possède déjà un reçu « autoriser ».",
+  "places.settings.location_access_choice_ask_label": "demander",
+  "places.settings.location_access_choice_deny_description": "Bloque la localisation de l’appareil partout et annule immédiatement les demandes de localisation en attente.",
+  "places.settings.location_access_choice_deny_label": "refuser",
+  "places.settings.location_access_help": "Demande avant d’utiliser votre position ou autorise les appareils mémorisés. Refuser bloque toute localisation d’appareil jusqu’à ce que vous la réactiviez.",
+  "places.settings.location_access_label": "Accès à la localisation",
+  "places.settings.location_ip_fallback_help": "Lorsque le GPS de l’appareil est indisponible, estime une zone à l’échelle de la ville à partir du réseau. Peut être inexact en réseau cellulaire ou avec un VPN.",
+  "places.settings.location_ip_fallback_label": "Zone réseau approximative",
+  "places.settings.location_precision_choice_balanced_description": "Précision au niveau de la rue adaptée à la plupart des recherches à proximité et des itinéraires.",
+  "places.settings.location_precision_choice_balanced_label": "équilibrée",
+  "places.settings.location_precision_choice_coarse_description": "Précision au niveau du quartier avec une consommation de batterie réduite.",
+  "places.settings.location_precision_choice_coarse_label": "approximative",
+  "places.settings.location_precision_choice_precise_description": "Précision GPS la plus élevée disponible pour la marche à pied ou des points de rendez-vous exacts.",
+  "places.settings.location_precision_choice_precise_label": "précise",
+  "places.settings.location_precision_help": "Précision GPS préférée pour les recherches à proximité et les itinéraires sur cet appareil.",
+  "places.settings.location_precision_label": "Précision de localisation",
+  "places.settings.title": "Confidentialité de la localisation"
+}

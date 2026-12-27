@@ -73,6 +73,13 @@ _FS_MODULES = frozenset({"os", "shutil", "pathlib"})
 #: declared one: a new same-shape call fails until a reviewer bumps the
 #: count with a reason, and a removed one fails as stale.
 _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
+    (
+        "local_operator/session/search_store_index.py::_unlink_sidecar_files",
+        "<path>.unlink",
+        "Unlinks only the derived FTS cache DB cache/chat-search/store-index-v1.sqlite3 "
+        "or its -wal/-shm sibling after lstat proved a single-link regular file directly "
+        "inside <config_dir>/cache/chat-search; symlinks and session paths are refused.",
+    ),
     # -- P3 sealed snapshots: ONE nonce directory INSIDE a session ------------
     # ``sessions/<id>/mentioned-file-versions/<nonce>/`` is a byte copy this op's
     # own establishment wrote (PR #4563 R1-2/S1-3: otherwise one full copy per
@@ -6043,6 +6050,22 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "Rollback cleanup on failed read-only eval spawn of temp_runtime_dir minted "
         "in this call via tempfile.mkdtemp(prefix='lo-rt-') under /tmp (or tempdir); "
         "never accepts a session path.",
+    ),
+    (
+        "local_operator/session/runtime/courier_auth.py::bind_posix_bootstrap",
+        "os.unlink",
+        "Unlinks ONLY the hash-named /tmp/lop-lcc-<sha256-prefix>.sock Unix domain "
+        "socket inode from posix_socket_path(config_dir) while holding the exclusive "
+        "sibling flock; it is a socket inode under /tmp and can never reach a "
+        "directory or any path under sessions/.",
+    ),
+    (
+        "local_operator/session/runtime/courier_auth.py::cleanup_posix_bootstrap_files",
+        "os.unlink",
+        "Unlinks ONLY the inode-verified hash-named /tmp/lop-lcc-<sha256-prefix>.sock "
+        "Unix domain socket inode from posix_socket_path(config_dir) (os.stat "
+        "st_ino equality check while holding flock); can never reach a directory "
+        "or any path under sessions/.",
     ),
 )
 

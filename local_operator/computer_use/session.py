@@ -109,6 +109,8 @@ from local_operator.redaction_shapes import (
 from local_operator.session.session import (
     SESSION_CAPABILITY_TOOLS,
     Session,
+    _stamp_input_surface,
+    _stamp_location_device_id,
     _stamp_on_screen_turn,
 )
 
@@ -2450,6 +2452,8 @@ class ComputerSession(Session):
         message_id: str | None = None,
         producer_command_id: str | None = None,
         admitted: asyncio.Future[None] | None = None,
+        input_surface: str | None = None,
+        location_device_id: str | None = None,
         on_screen: bool = False,
     ) -> Message | None:
         """Persist transcript & emit lifecycle events when Lane 1 resolved a trivial turn.
@@ -2468,6 +2472,11 @@ class ComputerSession(Session):
             # A headstart reflex resolution never enters ``Session.prompt``, so
             # stamp the row here or it would be the one HUD turn left unmarked.
             _stamp_on_screen_turn(user_msg)
+        if delivered is None:
+            # Same reason as ``on_screen``: without ``Session.prompt``'s row
+            # stamps, a reflex-only turn would drop origin-device attribution.
+            _stamp_input_surface(user_msg, input_surface or "tui")
+            _stamp_location_device_id(user_msg, location_device_id)
 
         try:
             # A replacement went through the sole durable steering drain: its
@@ -2559,6 +2568,7 @@ class ComputerSession(Session):
         mesh_origin: Mapping[str, Any] | None = None,
         _file_capture: Any = ...,
         input_surface: str | None = None,
+        location_device_id: str | None = None,
         inline_ui: bool | None = None,
         on_screen: bool = False,
     ) -> None:
@@ -2605,6 +2615,7 @@ class ComputerSession(Session):
                 mesh_origin=mesh_origin,
                 _file_capture=_file_capture,
                 input_surface=input_surface,
+                location_device_id=location_device_id,
                 inline_ui=inline_ui,
                 on_screen=on_screen,
             )
@@ -2785,6 +2796,8 @@ class ComputerSession(Session):
                             message_id=message_id,
                             producer_command_id=producer_command_id,
                             admitted=admitted,
+                            input_surface=input_surface,
+                            location_device_id=location_device_id,
                             on_screen=on_screen,
                         )
                         ledger.reflex_completed_alone = True
@@ -2853,6 +2866,7 @@ class ComputerSession(Session):
                 mesh_origin=mesh_origin,
                 _file_capture=_file_capture,
                 input_surface=input_surface,
+                location_device_id=location_device_id,
                 inline_ui=inline_ui,
                 on_screen=on_screen,
             )
@@ -3095,6 +3109,7 @@ class ComputerSession(Session):
         mesh_origin: Mapping[str, Any] | None = None,
         _file_capture: Any = ...,
         input_surface: str | None = None,
+        location_device_id: str | None = None,
         inline_ui: bool | None = None,
         on_screen: bool = False,
     ) -> None:
@@ -3183,6 +3198,7 @@ class ComputerSession(Session):
                 mesh_origin=mesh_origin,
                 _file_capture=_file_capture,
                 input_surface=input_surface,
+                location_device_id=location_device_id,
                 inline_ui=inline_ui,
                 on_screen=on_screen,
             )

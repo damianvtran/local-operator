@@ -333,6 +333,18 @@ def _render_show(view: dict[str, Any]) -> str:
             bits = [str(item.get("lane"))]
             if item.get("round") is not None:
                 bits.append(f"round {item['round']}")
+            # The round number is the WAVE count (guide://delivery), so on its
+            # own it cannot show a budget being spent: distinct rounds and
+            # review passes say how many times the lane came back. Only shown
+            # past one, so an ordinary single-round lane renders as before.
+            rounds_used = item.get("rounds_used")
+            passes = item.get("passes")
+            if isinstance(rounds_used, int) and rounds_used > 1:
+                bits.append(f"{rounds_used} rounds")
+                if rounds_used > 2:
+                    bits.append("over the 2-wave budget")
+            if isinstance(passes, int) and passes > 1:
+                bits.append(f"{passes} review passes")
             bits.append(str(item.get("state_copy") or item.get("state") or ""))
             if item.get("reviewer"):
                 bits.append(f"reviewer: {item['reviewer']}")

@@ -487,6 +487,7 @@ async def test_major2_reconcile_withdrawal_keeps_clean_trust_across_reopen(store
     assert session._reconstruct_profile_trust() is False
 
     handle._cancel_proposal_reconcile_task()
+    await asyncio.sleep(0.05)
     P.apply(root, rec["id"], actor="desktop")
     out = await handle.reconcile_profile_proposals()
     assert out["asks"] == 1, out
@@ -546,6 +547,7 @@ async def test_major2_reconcile_withdrawal_never_clears_prior_untrusted_taint(st
     enq = queue.enqueue([_ask_question("q1", f"Apply proposal {rec['id']}?", rec["id"])], 3600)
     assert enq.get("ok"), enq
     handle._cancel_proposal_reconcile_task()
+    await asyncio.sleep(0.05)
     P.reject(root, rec["id"], actor="desktop")
     out = await handle.reconcile_profile_proposals()
     assert out["asks"] == 1, out
@@ -600,6 +602,8 @@ async def test_major3_mixed_proposal_and_dns_question_keeps_ask_open(stores, mon
         assert enq.get("ok"), enq
         ask_id = enq["details"]["ask_id"]
 
+        handle._cancel_proposal_reconcile_task()
+        await asyncio.sleep(0.05)
         P.apply(root, rec["id"], actor="desktop")
         out = await handle.reconcile_profile_proposals()
         assert out["asks"] == 0, out
@@ -629,11 +633,15 @@ async def test_major3_two_proposal_questions_close_only_when_all_decided(stores,
         assert enq.get("ok"), enq
         ask_id = enq["details"]["ask_id"]
 
+        handle._cancel_proposal_reconcile_task()
+        await asyncio.sleep(0.05)
         P.apply(root, r1["id"], actor="desktop")
         out1 = await handle.reconcile_profile_proposals()
         assert out1["asks"] == 0, out1
         assert queue.find(ask_id)["status"] == "open"
 
+        handle._cancel_proposal_reconcile_task()
+        await asyncio.sleep(0.05)
         P.reject(root, r2["id"], actor="desktop")
         out2 = await handle.reconcile_profile_proposals()
         assert out2["asks"] == 1, out2

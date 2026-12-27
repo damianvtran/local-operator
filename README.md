@@ -99,6 +99,7 @@ local models, first-run details) · [why Local Operator](docs/guide/overview.md)
 [Always on](#always-on) ·
 [Phone access](#phone-access) ·
 [Subscriptions and providers](#subscriptions-and-providers) ·
+[Benchmarks](#benchmarks) ·
 [Terminal UI](#terminal-ui) ·
 [Safety](#safety-model)
 
@@ -273,6 +274,43 @@ large contexts, and lazily loaded skills and MCP tools.
 More → [subscriptions and failover](docs/guide/subscriptions.md) ·
 [providers](docs/guide/providers.md) · [cache efficiency](docs/guide/cache-efficiency.md) ·
 [Radient](docs/guide/radient.md)
+
+## Benchmarks
+
+Running the same frontier models under a matched setup (`stock` native tools
+plus shared pinned `desktop_mcp`, secondary native-product tier, not an
+official XLANG leaderboard submission), Local Operator cuts provider spend
+substantially on [OSWorld 2.1](benchmarks/osworld_2_1/README.md) (`408`
+episodes on `local-operator 0.134.10`, official `claude-sonnet-4.6` judge,
+exact OpenRouter metered USD), while accuracy deltas remain statistically
+inconclusive (`ns`) at `K = 1` (full-suite accuracy superiority is not claimed
+under [`PROTOCOL.md §5`](benchmarks/osworld_2_1/v2.1/matched-offline82/PROTOCOL.md)):
+
+- **Primary `offline-82`:** On Claude Sonnet 5.5 (`82/82` pairs vs. Claude
+  Code `2.1.337`), Local Operator cut wire cost by **`−30.0%`** (`$59.25` vs.
+  `$84.59`, `p = 1.0e-5 ***`) and wall time by **`−22.7%`** (`p = 0.0086 **`),
+  finishing at `39.0%` vs. `37.8%` strict binary (`+1.2 pp ns`) and `72.7%` vs.
+  `69.8%` mean partial (`+2.9 pp ns`), or **`−32.1%`** lower cost per solved
+  task (`$1.85` vs. `$2.73`). On strictly blinded `unexposed-62` (`62/62`
+  pairs), cost fell **`−27.0%`** (`p = 0.00175 **`) with `40.3%` vs. `41.9%`
+  binary (`−1.6 pp ns`) and `+2.5 pp` partial (`ns`). On GPT-6.2 Sol (`offline-82`
+  vs. Codex CLI `0.174.0`), an upstream OpenAI HTTP 403 block halted Block 1
+  after `27` clean early-finishing pairs: wire cost fell **`−26.8%`**
+  (`p = 9.0e-5 ***`), while truncated observed accuracy finished lower
+  (`−3.7 pp` binary `ns`, `−9.4 pp` partial `ns`; full-82 Sol accuracy remains
+  unconfirmed).
+- **Complete `Dev20` dual-model canary (`exposed-20` dev cohort, `20/20` pairs
+  per model, never pooled with `offline-82`):** Local Operator led both Claude
+  Code on Sonnet 5.5 (`−39.9%` cost `p = 0.0018 **`, `+15.0 pp` binary `ns`,
+  `+8.8 pp` partial `ns`) and Codex CLI on GPT-6.2 Sol (`−11.9%` cost `ns`,
+  `+15.0 pp` binary `ns`, `+16.2 pp` partial `ns`).
+
+![OSWorld 2.1 Gen 35 same-model head-to-head comparison: local-operator 0.134.10 vs. Claude Code 2.1.337 (Claude Sonnet 5.5) and Codex CLI 0.174.0 (GPT-6.2 Sol) across Mean Wire Cost per Task, Strict Binary Completion, and Mean Partial Score with 95% CIs and paired permutation significance brackets.](benchmarks/osworld_2_1/v2.1/matched-offline82/figures/fig1_headline_bars.svg)
+*Same-model OSWorld 2.1 comparison (`local-operator 0.134.10` vs. Claude Code `2.1.337` and Codex CLI `0.174.0`): wire cost, strict binary completion, and mean partial score with arm-level 95% CIs and paired `cPerm` p-values.*
+
+More → [OSWorld 2.1 results, frontier matrix & credential-free replay](benchmarks/osworld_2_1/README.md) ·
+[automation pipeline benchmark (`0.4864×` cost vs. Claude Code)](benchmarks/automation_pipeline/README.md) ·
+[benchmark catalog](benchmarks/README.md)
 
 ## Terminal UI
 

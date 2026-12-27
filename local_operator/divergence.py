@@ -142,7 +142,11 @@ from typing import Any, Callable, Mapping, Sequence
 
 from local_operator.atomic_files import is_link
 from local_operator.harness.approval import GATE_TIMEOUT_CUSTOM_TYPE
-from local_operator.harness.message_types import MODEL_VISIBLE_INJECTED_TYPES
+from local_operator.harness.message_types import (
+    LOCATION_RESPONSE_MESSAGE_TYPE,
+    MODEL_VISIBLE_INJECTED_TYPES,
+    location_response_text,
+)
 from local_operator.harness.rows import gate_timeout_subject
 from local_operator.harness.wake import WAKE_PROMPT_MESSAGE_TYPE
 from local_operator.paths import config_dir
@@ -1109,6 +1113,8 @@ def _custom_text(message: Any) -> str:
     details = _custom_details(message)
     if _custom_type(message) == GATE_TIMEOUT_CUSTOM_TYPE:
         return gate_timeout_subject(details)
+    if _custom_type(message) == LOCATION_RESPONSE_MESSAGE_TYPE:
+        return location_response_text(details)
     text = details.get("text")
     return text if isinstance(text, str) and text else ""
 

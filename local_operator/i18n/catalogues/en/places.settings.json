@@ -1,0 +1,22 @@
+{
+  "places.settings.description": "Controls when Local Operator may read your device location for maps and places. Applies immediately.",
+  "places.settings.location_access_choice_allow_description": "Allow location on devices with an existing Allow receipt; does not approve new devices by itself.",
+  "places.settings.location_access_choice_allow_label": "Allow",
+  "places.settings.location_access_choice_ask_description": "Ask on this device before sharing its location unless that device already has an Allow receipt.",
+  "places.settings.location_access_choice_ask_label": "Ask",
+  "places.settings.location_access_choice_deny_description": "Block device location everywhere and cancel pending location requests immediately.",
+  "places.settings.location_access_choice_deny_label": "Deny",
+  "places.settings.location_access_help": "Ask before using your location, or allow remembered devices. Deny blocks all device location until you turn it back on.",
+  "places.settings.location_access_label": "Location access",
+  "places.settings.location_ip_fallback_help": "When device GPS is unavailable, estimate a city-level area from network location. May be wrong on cellular or VPN.",
+  "places.settings.location_ip_fallback_label": "Approximate network area",
+  "places.settings.location_precision_choice_balanced_description": "Street-level accuracy suitable for most nearby searches and routes.",
+  "places.settings.location_precision_choice_balanced_label": "Balanced",
+  "places.settings.location_precision_choice_coarse_description": "Neighborhood-level accuracy with lower battery use.",
+  "places.settings.location_precision_choice_coarse_label": "Coarse",
+  "places.settings.location_precision_choice_precise_description": "Highest available GPS accuracy for walking or exact meeting points.",
+  "places.settings.location_precision_choice_precise_label": "Precise",
+  "places.settings.location_precision_help": "Preferred GPS accuracy for nearby searches and routes on this device.",
+  "places.settings.location_precision_label": "Location precision",
+  "places.settings.title": "Location privacy"
+}

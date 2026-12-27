@@ -62,6 +62,7 @@ from local_operator.harness.message_types import (
 )
 from local_operator.harness.message_types import (
     HUB_MESSAGE_TYPE,
+    LOCATION_RESPONSE_MESSAGE_TYPE,
     OWED_REPLY_REMINDER_MESSAGE_TYPE,
     PEER_FAMILY_INPUT_TYPES,
     PEER_MESSAGE_MESSAGE_TYPE,
@@ -75,6 +76,7 @@ from local_operator.harness.message_types import (
     TEAM_BRIDGE_MESSAGE_TYPE,
     TEAM_BRIDGE_TRANSFER_NOTICE_MESSAGE_TYPE,
     TODO_REMINDER_MESSAGE_TYPE,
+    location_response_text,
 )
 from local_operator.harness.rows import gate_timeout_subject, gate_waited_text
 from local_operator.harness.types import (
@@ -457,6 +459,16 @@ def _default_convert_to_llm(
                     OPERATOR_ANSWER_KEY: values,
                 }
             out.append(answer)
+        elif message.custom_type == LOCATION_RESPONSE_MESSAGE_TYPE:
+            # Location broker continuation / cleanup row. Sensor status, NEVER
+            # a person answer to a gate, so never attach OPERATOR_ANSWER_KEY.
+            # Text is broker-authored and coordinate-free (handle + ids only).
+            details = message.details if isinstance(message.details, dict) else {}
+            text = location_response_text(details)
+            rendered = _injected_user_message(text, message.id)
+            if getattr(message, "_ephemeral", False):
+                rendered._ephemeral = True
+            out.append(rendered)
         elif message.custom_type == GATE_TIMEOUT_CUSTOM_TYPE:
             # An unattended gate that expired is NOT a user decision, and the
             # difference is the whole reason the row exists: without it the

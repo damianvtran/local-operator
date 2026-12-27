@@ -1,0 +1,22 @@
+{
+  "places.settings.description": "یہ طے کرتا ہے کہ نقشوں اور جگہوں کے لیے Local Operator آپ کے ڈیوائس کی لوکیشن کب پڑھ سکتا ہے۔ فوراً لاگو ہوتا ہے۔",
+  "places.settings.location_access_choice_allow_description": "پہلے سے Allow کی رسید رکھنے والی ڈیوائسوں کو لوکیشن کی اجازت دیتا ہے؛ اپنے آپ نئی ڈیوائسوں کو منظور نہیں کرتا۔",
+  "places.settings.location_access_choice_allow_label": "اجازت دیں",
+  "places.settings.location_access_choice_ask_description": "اس ڈیوائس کی لوکیشن شیئر کرنے سے پہلے اسی ڈیوائس پر پوچھتا ہے، سوائے اس صورت کے جب اس ڈیوائس کے پاس پہلے سے Allow کی رسید موجود ہو۔",
+  "places.settings.location_access_choice_ask_label": "پوچھیں",
+  "places.settings.location_access_choice_deny_description": "ہر جگہ ڈیوائس کی لوکیشن بلاک کرتا ہے اور لوکیشن کی زیر التواء درخواستوں کو فوراً منسوخ کرتا ہے۔",
+  "places.settings.location_access_choice_deny_label": "انکار کریں",
+  "places.settings.location_access_help": "آپ کی لوکیشن استعمال کرنے سے پہلے پوچھیں، یا محفوظ شدہ ڈیوائسوں کو اجازت دیں۔ انکار ڈیوائس کی تمام لوکیشن کو اس وقت تک بلاک کرتا ہے جب تک آپ اسے دوبارہ آن نہ کریں۔",
+  "places.settings.location_access_label": "لوکیشن تک رسائی",
+  "places.settings.location_ip_fallback_help": "جب ڈیوائس GPS دستیاب نہ ہو تو نیٹ ورک کی لوکیشن سے شہر کی سطح کا علاقہ اندازہ لگاتا ہے۔ سیلولر یا VPN پر غلط ہو سکتا ہے۔",
+  "places.settings.location_ip_fallback_label": "نیٹ ورک کا تخمینی علاقہ",
+  "places.settings.location_precision_choice_balanced_description": "گلی کی سطح کی درستگی جو زیادہ تر قریبی جگہوں کی تلاش اور راستوں کے لیے موزوں ہے۔",
+  "places.settings.location_precision_choice_balanced_label": "متوازن",
+  "places.settings.location_precision_choice_coarse_description": "محلے کی سطح کی درستگی جس سے بیٹری کم استعمال ہوتی ہے۔",
+  "places.settings.location_precision_choice_coarse_label": "تخمینی",
+  "places.settings.location_precision_choice_precise_description": "پیدل چلنے یا درست ملنے کے مقامات کے لیے دستیاب ترین GPS درستگی۔",
+  "places.settings.location_precision_choice_precise_label": "درست",
+  "places.settings.location_precision_help": "اس ڈیوائس پر قریبی جگہوں کی تلاش اور راستوں کے لیے پسندیدہ GPS درستگی۔",
+  "places.settings.location_precision_label": "لوکیشن کی درستگی",
+  "places.settings.title": "لوکیشن پرائیویسی"
+}

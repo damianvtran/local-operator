@@ -17,9 +17,9 @@ reproduction references, not disposable local output.
 - [OSWorld 2.1 results and replay](osworld_2_1/README.md): Gen 35
   (`local-operator 0.134.10`, commit `3ebe46ae7fe`) same-model matched
   evaluation (`408` frozen episodes vs. Claude Code `2.1.337` and Codex CLI
-  `0.174.0`, official `claude-sonnet-4.6` judge), leading with combined Cost ×
-  Performance frontier figures, complete replicability metadata, and
-  credential-free byte-for-byte replay.
+  `0.174.0`, official `claude-sonnet-4.6` judge), leading with head-to-head
+  grouped bar charts and a combined Cost × Performance frontier matrix,
+  complete replicability metadata, and credential-free byte-for-byte replay.
 - [OSWorld adapter](osworld_v2_adapter/README.md): shared runnable package,
   with a checked-in 2.0 default manifest (`osworld-v2-2026.08.08`) and explicit
   2.1 release selection. See the

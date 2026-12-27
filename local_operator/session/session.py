@@ -147,6 +147,7 @@ from local_operator.harness.message_types import (
     ASK_WITHDRAWN_MESSAGE_TYPE,
     DIVERGENCE_NOTICE_MESSAGE_TYPE,
     HUB_MESSAGE_TYPE,
+    LOCATION_RESPONSE_MESSAGE_TYPE,
     OWED_REPLY_REMINDER_MESSAGE_TYPE,
     PEER_DELIVERABLE_CUSTOM_TYPES,
     PEER_FAMILY_INPUT_TYPES,
@@ -2244,6 +2245,35 @@ def _stamp_input_surface(message: Any, surface: str) -> None:
     message.provider_payload = payload
 
 
+#: Verified phone ``install_id`` carrier on user rows, parallel to
+#: ``INPUT_SURFACE_KEY``. Stamped ONLY from server transport facts (never from
+#: prompt JSON body); read by ``_location_origin_for_turn`` so device location
+#: targets the exact originating phone instead of ``phones[0]``.
+LOCATION_DEVICE_ID_KEY = "lop_location_device_id"
+_LOCATION_DEVICE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+
+
+def _stamp_location_device_id(message: Any, device_id: str | None) -> None:
+    if not isinstance(device_id, str):
+        return
+    clean = device_id.strip()
+    if not _LOCATION_DEVICE_ID_RE.fullmatch(clean):
+        return
+    payload = dict(getattr(message, "provider_payload", None) or {})
+    payload[LOCATION_DEVICE_ID_KEY] = clean
+    message.provider_payload = payload
+
+
+def _location_device_id_of(message: Any) -> str | None:
+    payload = getattr(message, "provider_payload", None)
+    if not isinstance(payload, Mapping):
+        return None
+    raw = payload.get(LOCATION_DEVICE_ID_KEY)
+    if isinstance(raw, str) and _LOCATION_DEVICE_ID_RE.fullmatch(raw.strip()):
+        return raw.strip()
+    return None
+
+
 def _stamp_on_screen_turn(message: Any) -> None:
     """Mark a user row as an ON-SCREEN turn (admitting surface is Computer's own).
 
@@ -2774,6 +2804,7 @@ TURN_OPENERS = frozenset(
         "continuation",
         "quiet_refusal_correction",
         "job_result",
+        "location_grant",
         "other",
     }
 )
@@ -7163,6 +7194,7 @@ class Session:
         #: approval or picker answer), or ``None`` for a run with none so far.
         #: Reset at every pipeline head beside ``_run_started_at``.
         self._run_input_surface: str | None = None
+        self._run_location_device_id: str | None = None
         self._run_inline_ui_viewer_capable = False
         #: The conversation's LAST DRIVER, which a run with no human input (a
         #: wake, a job result, a peer or channel message) inherits. ``None`` means
@@ -8329,6 +8361,9 @@ class Session:
         # settle events. Owned by the session because the ToolContext is
         # rebuilt every turn and this has to outlive one.
         self._peer_arrival = _PeerArrival()
+        self._places_broker: Any = None
+        self._location_turn_seq: int = 0
+        self._delivered_location_outcomes: set[tuple[str, str, str]] = set()
         # Host-registered teardown (see add_dispose_hook): resources the
         # composition root owns but the session's lifetime governs.
         self._dispose_hooks: list[Callable[[], Awaitable[None] | None]] = []
@@ -8987,8 +9022,12 @@ class Session:
         self._turn_start_ns: int = 0
         self._turn_start_monotonic: float = 0.0
         # Armed by ``_run_turn_pipeline``, captured by ``_run_turn`` right
-        # after the admitted user row is durable (never ahead of the append).
+        # after the admitted user row is durable (never ahead of the append)
+        # as a TASK beside the turn's first provider request — see
+        # ``_start_turn_start_verification_baseline``.
         self._turn_baseline_armed: bool = False
+        self._turn_baseline_capture_task: asyncio.Task[None] | None = None
+        self._turn_baseline_generation: int = 0
         self._turn_git_start_head: str | None = None
         self._turn_subdir_git_start_heads: dict[Path, str | None] = {}
         self._turn_git_write_probe_dirs: list[Path] = []
@@ -17106,6 +17145,7 @@ class Session:
         mesh_origin: Mapping[str, Any] | None = None,
         _file_capture: Any = ...,
         input_surface: str | None = None,
+        location_device_id: str | None = None,
         inline_ui: bool | None = None,
         on_screen: bool = False,
     ) -> None:
@@ -17466,6 +17506,7 @@ class Session:
             if not harness_injected:
                 effective_surface = input_surface or "tui"
                 _stamp_input_surface(user, effective_surface)
+                _stamp_location_device_id(user, location_device_id)
                 user._guard_direct_input = bool(
                     owner_typed
                     and not machine_input
@@ -17625,6 +17666,7 @@ class Session:
         mesh_origin: Mapping[str, Any] | None = None,
         _file_capture: Any = ...,
         input_surface: str | None = None,
+        location_device_id: str | None = None,
         inline_ui: bool | None = None,
         on_screen: bool = False,
     ) -> None:
@@ -17727,6 +17769,7 @@ class Session:
         if not harness_injected:
             effective_surface = input_surface or "tui"
             _stamp_input_surface(message, effective_surface)
+            _stamp_location_device_id(message, location_device_id)
             message._guard_direct_input = bool(
                 owner_typed
                 and not machine_input
@@ -18966,6 +19009,14 @@ class Session:
         stamped = _input_surface_of(message)
         if stamped is not None and getattr(message, "role", None) == "user":
             self._run_input_surface = stamped
+            self._run_location_device_id = _location_device_id_of(message)
+            self._location_turn_seq = getattr(self, "_location_turn_seq", 0) + 1
+            broker = getattr(self, "_places_broker", None)
+            if broker is not None:
+                try:
+                    broker.supersede(reason="new_user_turn")
+                except Exception:  # noqa: BLE001
+                    pass
             self._run_inline_ui_viewer_capable = (
                 stamped in {"desktop", "mobile", "tui"}
                 and getattr(message, "_inline_ui_viewer_capable", False) is True
@@ -19741,6 +19792,206 @@ class Session:
             result = hook()
             if _inspect.isawaitable(result):
                 await result
+
+    # -- Location broker (Radient ``places`` tool, RAM-only coordinates) ---------
+
+    def _location_origin_for_turn(self) -> dict[str, Any]:
+        surface = str(getattr(self, "_run_input_surface", "") or "").lower()
+        if surface == "mobile":
+            out: dict[str, Any] = {"kind": "mobile", "label": "your phone"}
+            dev_id = str(getattr(self, "_run_location_device_id", "") or "").strip()
+            if dev_id:
+                out["device_id"] = dev_id
+            return out
+        if surface in ("web", "browser", "remote", "unknown"):
+            return {"kind": "remote_unknown", "label": "your location"}
+        return {"kind": "desktop", "label": "this Mac"}
+
+    def _publish_location_prompt(self, prompt: dict[str, Any] | None) -> None:
+        """Publish ``location_prompt`` to session state (post-Layer-1 remote only)."""
+        store = getattr(self, "_frontend_state_store", None)
+        if store is not None and hasattr(store, "mutate"):
+            try:
+                store.mutate(location_prompt=dict(prompt) if prompt is not None else None)
+            except Exception:  # noqa: BLE001 — prompt projection must never kill broker
+                logger.debug("location_prompt projection failed", exc_info=True)
+
+    async def _dispose_location_broker(self) -> None:
+        broker = getattr(self, "_places_broker", None)
+        self._places_broker = None
+        if broker is not None:
+            try:
+                await broker.aclose()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _ensure_location_broker(self) -> Any:
+        broker = getattr(self, "_places_broker", None)
+        if broker is not None:
+            return broker
+        from local_operator.paths import config_dir as _default_config_dir
+        from local_operator.places.broker import LocationBroker
+
+        sess_cfg = getattr(self, "_config_dir", None) or getattr(self, "config_dir", None)
+        broker = LocationBroker(
+            self.session_id,
+            Path(str(sess_cfg)) if sess_cfg is not None else Path(_default_config_dir()),
+            # Raw host person gate (same seam as ToolContext.person_approval):
+            # never the auto-approving tool wrapper, so only a person's Allow
+            # can cause ``record_grant`` to persist a device receipt.
+            approval_gate=self._request_approval,
+            origin_provider=self._location_origin_for_turn,
+            turn_seq_provider=lambda: int(getattr(self, "_location_turn_seq", 0)),
+            deliver_callback=self.deliver_location_messages,
+            hold_callback=self._hold_deliveries_at_admission,
+            publish_prompt=self._publish_location_prompt,
+        )
+        self._places_broker = broker
+        self.add_dispose_hook(self._dispose_location_broker)
+        return broker
+
+    async def deliver_location_messages(self, messages: list[Any]) -> None:
+        """Deliver coord-free ``location_response`` rows; wake only ``ready`` once.
+
+        Sensor events NEVER call ``_admit_owner_turn_input`` or release a user's
+        Stop. Bookkeeping (expiry/supersede/cancel/revoke/decline) rows are held
+        durably with no model wake via ``_hold_deliveries_at_admission``.
+        """
+        if self._disposed or not messages:
+            return
+        batch = [
+            m
+            for m in messages
+            if getattr(m, "custom_type", None) == LOCATION_RESPONSE_MESSAGE_TYPE
+            and isinstance(getattr(m, "details", None), dict)
+        ]
+        if not batch:
+            return
+        seen = self._delivered_location_outcomes
+        if len(seen) > 4096:
+            seen.clear()
+        fresh: list[Any] = []
+        for m in batch:
+            d = m.details or {}
+            key = (
+                str(m.custom_type),
+                str(d.get("request_id") or ""),
+                str(d.get("outcome_id") or d.get("handle") or ""),
+            )
+            if key in seen:
+                continue
+            seen.add(key)
+            fresh.append(m)
+        if not fresh:
+            return
+        ready = [m for m in fresh if str((m.details or {}).get("status") or "") == "ready"]
+        bookkeeping = [m for m in fresh if str((m.details or {}).get("status") or "") != "ready"]
+        if bookkeeping:
+            await self._hold_deliveries_at_admission(list(bookkeeping))
+        if not ready or self._disposed:
+            return
+        # Never clear a human Stop or impersonate owner prompt input.
+        if self._is_streaming:
+            for m in ready:
+                self._courtesy_wake_count += 1
+                self._steering_queue.put_nowait(m)
+            self._peer_arrival.mark(ready[-1].custom_type)
+            return
+        self._spawn_background(self._prompt_messages(list(ready), opener="location_grant"))
+
+    async def submit_location_fix(
+        self,
+        frame: dict[str, Any],
+        *,
+        auth_device_id: str | None = None,
+        cert_device_id: str | None = None,
+        sig_verified: bool = False,
+        transport_verified: bool = False,
+    ) -> dict[str, Any]:
+        """Consume one validated fix into the session broker (session loop)."""
+        from local_operator.places.broker import LocationSubmitError
+
+        broker = self._ensure_location_broker()
+        cur_loop = asyncio.get_running_loop()
+        broker_loop = getattr(broker, "_loop", None)
+        if broker_loop is not None and broker_loop.is_running() and broker_loop is not cur_loop:
+
+            async def _hop() -> dict[str, Any]:
+                return await self.submit_location_fix(
+                    frame,
+                    auth_device_id=auth_device_id,
+                    cert_device_id=cert_device_id,
+                    sig_verified=sig_verified,
+                    transport_verified=transport_verified,
+                )
+
+            return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(_hop(), broker_loop))
+        raw_sid = frame.get("session_id")
+        clean_sid = raw_sid.strip() if isinstance(raw_sid, str) and raw_sid.strip() else None
+        try:
+            out = broker.submit_fix(
+                request_id=str(frame.get("request_id") or ""),
+                nonce=str(frame.get("nonce") or ""),
+                lat=frame.get("lat"),
+                lng=frame.get("lng"),
+                accuracy_m=frame.get("accuracy_m"),
+                recorded_at_ms=frame.get("recorded_at_ms"),
+                source=str(frame.get("source") or "ios_corelocation"),
+                auth_device_id=auth_device_id,
+                cert_device_id=cert_device_id,
+                sig_verified=bool(sig_verified),
+                transport_verified=bool(transport_verified),
+                session_id=clean_sid,
+                os_reduced_accuracy=bool(frame.get("os_reduced_accuracy") or False),
+            )
+        except LocationSubmitError as exc:
+            already = exc.http_status == 409 and str(exc) == "already_settled"
+            status_word = "already_settled" if already else exc.code
+            return {
+                "ok": False,
+                "consumed": False,
+                "status": status_word,
+                "error": exc.code,
+                "code": exc.code,
+                "http_status": exc.http_status,
+                "request_id": str(frame.get("request_id") or ""),
+                **({"already_settled": True} if already else {}),
+            }
+        return out
+
+    async def cancel_location_request(
+        self,
+        request_id: str,
+        *,
+        reason: str = "cancelled",
+        by_device_id: str | None = None,
+        by_transport_verified: bool = False,
+        by_local_operator: bool = False,
+    ) -> dict[str, Any]:
+        broker = self._ensure_location_broker()
+        cur_loop = asyncio.get_running_loop()
+        broker_loop = getattr(broker, "_loop", None)
+        if broker_loop is not None and broker_loop.is_running() and broker_loop is not cur_loop:
+
+            async def _hop_cancel() -> dict[str, Any]:
+                return await self.cancel_location_request(
+                    request_id,
+                    reason=reason,
+                    by_device_id=by_device_id,
+                    by_transport_verified=by_transport_verified,
+                    by_local_operator=by_local_operator,
+                )
+
+            return await asyncio.wrap_future(
+                asyncio.run_coroutine_threadsafe(_hop_cancel(), broker_loop)
+            )
+        return broker.cancel_request(
+            str(request_id or ""),
+            reason=str(reason or "cancelled"),
+            by_device_id=by_device_id,
+            by_transport_verified=by_transport_verified,
+            by_local_operator=by_local_operator,
+        )
 
     async def _hydrate_deferred_images(
         self, messages: list[AgentMessage], *, strict: bool = False
@@ -23257,6 +23508,12 @@ class Session:
         what the ``abort`` control op now does.
         """
         self._abort_requested = True
+        broker = getattr(self, "_places_broker", None)
+        if broker is not None:
+            try:
+                broker.supersede(reason="user_abort")
+            except Exception:  # noqa: BLE001
+                pass
         # A person pressing stop has withdrawn the question: forcing a reply
         # to it on the next turn would answer something they cancelled.
         self._owed_reply.clear()
@@ -30017,6 +30274,7 @@ class Session:
         # runs) and actual errors.
         routine_input_types = {
             ASK_RESPONSE_MESSAGE_TYPE,
+            LOCATION_RESPONSE_MESSAGE_TYPE,
             JOB_RESULT_MESSAGE_TYPE,
             SESSION_INCIDENT_MESSAGE_TYPE,
             SESSION_MODEL_SWITCH_MESSAGE_TYPE,
@@ -33135,6 +33393,7 @@ class Session:
         # ADR 0009: origin is per run, so the previous run's human input never
         # labels this one (a wake after a phone prompt inherits it instead).
         self._run_input_surface = None
+        self._run_location_device_id = None
         self._run_inline_ui_viewer_capable = False
         # A clean boundary for the inline-UI latch floor: the id of the human
         # user message that OPENS this run (None for a wake/cadence/steer-only
@@ -34491,10 +34750,12 @@ class Session:
 
             # Completion-verification turn-start baseline (git HEAD, bounded
             # workspace stat walk + fingerprints, passive-discovery
-            # exclusivity): armed in ``_run_turn_pipeline`` and awaited HERE,
-            # after the admitted row is durable, so a 150 ms-bounded home scan
-            # and two thread hops are no longer on the owner-ACK path.
-            await self._capture_turn_start_verification_baseline(initial)
+            # exclusivity): armed in ``_run_turn_pipeline`` and STARTED HERE as
+            # a task, after the admitted row is durable, so neither the
+            # owner-ACK path nor the turn's first provider request waits on
+            # the walk. Every reader joins through
+            # ``_join_turn_start_verification_baseline``.
+            self._start_turn_start_verification_baseline(initial)
 
             # Belt-and-braces for peer delivery: consume any inbox rows spooled
             # for this session, ONCE, at the first real turn. The primary inbox
@@ -35960,6 +36221,11 @@ class Session:
             # misattributed to a message that delivered nothing (round 4, MINOR-2, for
             # the claim that all three cases are one).
             self._discard_queued_notices()
+            # Join the deferred baseline capture before the turn folds its
+            # ledger: a turn that ended (abort / reflex short-circuit / fast
+            # answer) with the walk still in flight must not fold a ledger
+            # the walk is about to write into.
+            await _teardown_step(self._join_turn_start_verification_baseline())
             self._finalize_completion_verification_turn()
             # Remove per-turn pre-mutation OOXML backups as soon as the turn
             # ends (Step 2.25 only runs inside the turn above) so untouched
@@ -37254,6 +37520,19 @@ class Session:
             has_ui=self._has_ui,
             resolve_internal_url=self._skill_resolver,
             request_approval=self._tool_approval_gate(),
+            # One shared LocationBroker per root session (prompt->fix->resume seam).
+            # Child/constrained sessions omit it (and omit places) rather than minting
+            # an isolated broker whose prompt nobody can answer on this runtime.
+            places_broker_provider=(
+                self._ensure_location_broker
+                if (
+                    not self._parent_session_id
+                    and self._job_id is None
+                    and self._confinement_root is None
+                    and self._shell_write_root is None
+                )
+                else None
+            ),
             # The host still decides tool-raised gates under --yolo: inline
             # for a measured music upload, person-only for a community post.
             # A declared inventory is not a separate grant for either.
@@ -43167,6 +43446,14 @@ class Session:
         ``_run_turn`` right after the append instead.
         """
         self._turn_baseline_armed = False
+        # Any capture still in flight belongs to a turn that is over: bump the
+        # generation so its (thread-hop) result can never land in this turn's
+        # fields, and cancel it so it does not linger.
+        self._turn_baseline_generation += 1
+        stale_capture = self._turn_baseline_capture_task
+        self._turn_baseline_capture_task = None
+        if stale_capture is not None and not stale_capture.done():
+            stale_capture.cancel()
         # Capture turn-start timestamp, optional git HEAD, and bounded
         # workspace baseline + initial structural fingerprints off the
         # event loop ONLY when completion verification is active on a
@@ -43185,8 +43472,69 @@ class Session:
             self._turn_start_ns = time.time_ns()
             self._turn_start_monotonic = time.monotonic()
 
+    def _start_turn_start_verification_baseline(self, initial: Sequence[AgentMessage]) -> None:
+        """Run the armed baseline capture as a task beside the first provider request.
+
+        WHY (round 5, measured on this host 2026-12-27): PR #5997 moved the
+        capture off the owner-ACK path, but ``_run_turn`` still AWAITED it
+        before the turn issued its first provider request. That await is
+        two ``asyncio.to_thread`` hops — the bounded workspace stat walk
+        (measured 174-1119 ms against a home cwd on a loaded host) plus the
+        passive-discovery exclusivity scan — and nothing between the append
+        and the first response reads a single field it fills: the ledger
+        reads them only at a tool call or the completion gate (every reader
+        joins through :meth:`_join_turn_start_verification_baseline`).
+        Scheduling the capture as a task lets the walk run while the provider
+        is answering instead of in front of it.
+
+        Fail-closed is unchanged: the capture body itself catches its errors
+        and latches ``_turn_passive_discovery_allowed`` False; until it lands,
+        ``_turn_baseline_complete`` is False, which the ledger already treats
+        as "do not claim passive discovery".
+        """
+        if not self._turn_baseline_armed or self._turn_baseline_capture_task is not None:
+            return
+        generation = self._turn_baseline_generation
+        task = asyncio.create_task(
+            self._capture_turn_start_verification_baseline(initial, generation=generation)
+        )
+        # A failing capture must not surface as an unretrieved task exception;
+        # the body already latches the fail-closed state, so retrieving is all
+        # this does.
+        task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+        self._turn_baseline_capture_task = task
+
+    async def _join_turn_start_verification_baseline(self) -> None:
+        """Await the in-flight turn-start baseline capture; never raises into the turn.
+
+        Every reader of the captured fields (the pre-tool provenance hook,
+        ``_ensure_turn_artifact_ledger``'s callers, the workspace-delta scan
+        and the completion gates) awaits this first, so the values are the
+        same ones the pre-round-5 inline await would have produced. A capture
+        cancelled by a later turn's arm/reset (``task.cancelled()``) is left
+        to fail closed; a turn-level cancellation propagates.
+        """
+        task = self._turn_baseline_capture_task
+        if task is None:
+            return
+        if not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                # A capture cancelled by a newer arm/reset is swallowed (the
+                # gate is already left fail-closed); a cancelled join — this
+                # task is the one being cancelled — always propagates.
+                current = asyncio.current_task()
+                join_cancelled = bool(current is not None and current.cancelling() > 0)
+                if join_cancelled or not task.cancelled():
+                    raise
+            except Exception:  # noqa: BLE001 — the capture body fails closed itself
+                logger.debug("turn-start baseline capture join failed", exc_info=True)
+        if self._turn_baseline_capture_task is task:
+            self._turn_baseline_capture_task = None
+
     async def _capture_turn_start_verification_baseline(
-        self, initial: Sequence[AgentMessage]
+        self, initial: Sequence[AgentMessage], *, generation: int | None = None
     ) -> None:
         """Capture the armed turn-start baseline off-loop, AFTER the append.
 
@@ -43194,11 +43542,16 @@ class Session:
         same pipeline (compaction) do not rescan. Fail-closed exactly as the
         in-pipeline capture was: an error anywhere leaves
         ``_turn_passive_discovery_allowed`` at its reset value and the gate
-        closes for the turn.
+        closes for the turn. ``generation`` fences this capture out of a
+        later turn's fields: a reset (``_reset_completion_verification_turn_state``)
+        or a new arm bumps it while a thread hop is still in flight, and the
+        resumed coroutine then drops its result instead of writing it.
         """
         if not self._turn_baseline_armed:
             return
         self._turn_baseline_armed = False
+        if generation is None:
+            generation = self._turn_baseline_generation
         try:
             from local_operator.harness.artifact_ledger import (
                 extract_prompt_mentioned_paths,
@@ -43224,14 +43577,7 @@ class Session:
             self._turn_prompt_paths = ()
         initial_markup_backups: dict[str, Path] = {}
         try:
-            (
-                self._turn_git_start_head,
-                self._turn_baseline_stats,
-                self._turn_initial_fingerprints,
-                self._turn_initial_backups,
-                self._turn_backup_dir,
-                self._turn_baseline_complete,
-            ) = await asyncio.to_thread(
+            captured = await asyncio.to_thread(
                 self._capture_turn_start_workspace_snapshot_sync,
                 self._cwd,
                 self._scratchpad_dir(),
@@ -43239,12 +43585,26 @@ class Session:
             )
         except Exception:  # noqa: BLE001 — baseline capture errors fail closed
             logger.debug("turn-start verification baseline capture failed", exc_info=True)
+            if generation != self._turn_baseline_generation:
+                return
             self._turn_baseline_complete = False
             # Fail closed for the whole turn: without a baseline the ledger
             # cannot tell a new file from a pre-existing one, so it must not
             # claim peers' writes either.
             self._turn_passive_discovery_allowed = False
             return
+        if generation != self._turn_baseline_generation:
+            # Superseded while the walk was in flight: the backup directory it
+            # may have made belongs to a turn that no longer exists.
+            return
+        (
+            self._turn_git_start_head,
+            self._turn_baseline_stats,
+            self._turn_initial_fingerprints,
+            self._turn_initial_backups,
+            self._turn_backup_dir,
+            self._turn_baseline_complete,
+        ) = captured
         self._turn_initial_markup_backups = initial_markup_backups
         if self._turn_artifact_ledger is not None:
             self._turn_artifact_ledger.set_workspace_baseline(
@@ -43263,11 +43623,23 @@ class Session:
             )
         except Exception:  # noqa: BLE001 — exclusivity errors fail closed
             turn_start_exclusive = False
+        if generation != self._turn_baseline_generation:
+            return
         if not turn_start_exclusive:
             self._turn_passive_discovery_allowed = False
 
     async def _cleanup_turn_pre_mutation_backups_async(self) -> None:
         """Off-loop cleanup wrapper called at turn end and during session disposal."""
+        stale_capture = self._turn_baseline_capture_task
+        if stale_capture is not None and not stale_capture.done():
+            # A capture still in flight at teardown (dispose mid-turn, or a turn
+            # that ended before its walk landed) has no reader left: cancel it
+            # (the fail-closed state is already the default) and let it settle
+            # so the session leaves no task behind.
+            stale_capture.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await stale_capture
+        self._turn_baseline_capture_task = None
         try:
             await asyncio.to_thread(self._cleanup_turn_pre_mutation_backups, clear_ledger=False)
         except Exception:  # noqa: BLE001 — teardown must always proceed
@@ -43280,6 +43652,13 @@ class Session:
         self._turn_start_ns = 0
         self._turn_start_monotonic = 0.0
         self._turn_baseline_armed = False
+        # Fence any still-running capture (a fast turn — reflex short-circuit,
+        # abort — can end before its walk lands) out of the next turn's fields.
+        self._turn_baseline_generation += 1
+        stale_capture = self._turn_baseline_capture_task
+        self._turn_baseline_capture_task = None
+        if stale_capture is not None and not stale_capture.done():
+            stale_capture.cancel()
         self._turn_git_start_head = None
         self._turn_subdir_git_start_heads = {}
         self._turn_git_write_probe_dirs = []
@@ -43475,6 +43854,9 @@ class Session:
         tool_args: Mapping[str, Any],
     ) -> None:
         """Lazily capture a pre-mutation structural fingerprint BEFORE ``write``/``edit`` runs."""
+        # The turn-start baseline lands as a task beside the first request; no
+        # tool may run before it does (it feeds the ledger this hook creates).
+        await self._join_turn_start_verification_baseline()
         raw_target = tool_args.get("path") or tool_args.get("file_path")
         if not isinstance(raw_target, str) or not raw_target.strip():
             return
@@ -43567,6 +43949,9 @@ class Session:
         Keyed by ``tool_call_id`` and popped by ``_record_completion_ledger_tool_end``
         on tool end (and cleared on turn reset).
         """
+        # A tool call is the first point the model can ACT on: the deferred
+        # turn-start baseline must be captured before anything executes.
+        await self._join_turn_start_verification_baseline()
         try:
             norm_tool = (tool_name or "").strip().lower()
             is_exec_tool = norm_tool in ("bash", "shell", "eval")
@@ -44968,6 +45353,9 @@ class Session:
         secrets: Sequence[str],
     ) -> Any | None:
         """Bounded per-yield workspace-delta scan memoized across Steps 2.25/2.30/2.35."""
+        # Reads ``_turn_baseline_stats`` / ``_turn_passive_discovery_allowed`` /
+        # ``_turn_git_start_head``: join the deferred capture first.
+        await self._join_turn_start_verification_baseline()
         # Triggers only when indirect mutations occurred (``bash``/``eval``,
         # background services, or GUI/desktop/browser actions) and ``self._cwd``
         # is set so indirectly written deliverables are discovered without
@@ -45030,6 +45418,7 @@ class Session:
 
     async def _artifact_integrity_continuation(self) -> list[AgentMessage]:
         """Step 2.25 of ``_guardrail_continuations``: zero-cost deterministic integrity gate."""
+        await self._join_turn_start_verification_baseline()
         # Validates mutated workspace deliverables off-loop via
         # :func:`local_operator.harness.artifact_integrity.check_artifacts_batch`
         # (strictly filtering to ``blocking=True`` findings for zero false
@@ -46519,6 +46908,7 @@ class Session:
 
     async def _handle_active_contract_verify_yield(self) -> list[AgentMessage]:
         """Handle turn yield after Step 2.35 warm repair or Round-2 recheck follow-up."""
+        await self._join_turn_start_verification_baseline()
         # * After ``contract-verify-repair``: uninstalls the repair budget, records
         # edit/request telemetry, and runs ``verify_contract.py`` at ``$0.000``
         # inside an ephemeral ``ro-eval`` sandbox if H1 wrote one and reported
@@ -46979,6 +47369,7 @@ class Session:
 
     async def _contract_verification_continuation(self) -> list[AgentMessage]:
         """Step 2.35 of ``_guardrail_continuations``: Blind proof-carrying contract verifier."""
+        await self._join_turn_start_verification_baseline()
         # Launches H1 (blind spec-first contract verifier via ``ro-eval``, strictly
         # withholding the author's closing summary) and, conditionally in parallel,
         # H2 (1280px visual/spatial micro-inspector). On merged ``PASS`` or any
@@ -48431,6 +48822,7 @@ class Session:
 
     async def _completion_verification_continuation(self) -> list[AgentMessage]:
         """Step 3 of ``_guardrail_continuations``: fresh-context Critic v5 check."""
+        await self._join_turn_start_verification_baseline()
         # Runs ONLY after ``_todo_continuation``, ``_project_continuation``, and
         # Step 2.5 ``_self_confession_continuation`` return ``[]``, with at most
         # TWO rounds per turn (hard-latched):

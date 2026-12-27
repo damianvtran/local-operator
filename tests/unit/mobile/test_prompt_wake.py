@@ -484,3 +484,220 @@ async def test_a_resume_timeout_says_what_happened(
     assert response.status_code == 504, response.text
     assert response.json() == {"error": "The session took too long to start. Try again."}
     await _settle(daemon)
+
+
+_COLD_DEP_NAMES = {
+    "accept_waking",
+    "answer",
+    "body",
+    "detail",
+    "dropped_proof",
+    "entry",
+    "op",
+    "outcome",
+    "resolved",
+    "session_id",
+    "receipt",
+    "daemon",
+    "uploads",
+    "relay_root",
+    "_answer_cold",
+    "config_dir",
+}
+
+
+def test_local_command_cold_paths_requires_exact_16_deps_at_definition_and_call() -> None:
+    """All 16 closure deps are keyword-only REQUIRED and all 16 are passed.
+
+    Guards the merge-gate failure class: defaulted ``Any = None`` params hid
+    omitted closure arguments from pyright until runtime ``None`` crashes, and
+    module-level extraction lost enclosing-scope local imports.
+    """
+    import ast
+    import builtins
+    import inspect
+    import symtable
+
+    from local_operator.mobile import daemon as daemon_module
+
+    fn = daemon_module._local_command_cold_paths
+    params = inspect.signature(fn).parameters
+    assert set(params) == _COLD_DEP_NAMES and len(params) == 16
+    for p in params.values():
+        assert p.kind is inspect.Parameter.KEYWORD_ONLY
+        assert p.default is inspect.Parameter.empty
+
+    source_path = Path(daemon_module.__file__)
+    source = source_path.read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    cold_def = next(
+        n
+        for n in ast.walk(tree)
+        if isinstance(n, ast.AsyncFunctionDef) and n.name == "_local_command_cold_paths"
+    )
+    assert len(cold_def.args.kwonlyargs) == 16
+    assert {a.arg for a in cold_def.args.kwonlyargs} == _COLD_DEP_NAMES
+    assert cold_def.args.kw_defaults == [None] * 16
+
+    lc_def = next(
+        n
+        for n in ast.walk(tree)
+        if isinstance(n, ast.AsyncFunctionDef) and n.name == "_local_command"
+    )
+    calls = [
+        n
+        for n in ast.walk(lc_def)
+        if isinstance(n, ast.Call)
+        and isinstance(n.func, ast.Name)
+        and n.func.id == "_local_command_cold_paths"
+    ]
+    assert len(calls) == 1
+    keywords = {kw.arg: kw.value for kw in calls[0].keywords if kw.arg is not None}
+    assert len(calls[0].keywords) == 16 and set(keywords) == _COLD_DEP_NAMES
+    expected_names = {
+        "daemon": "daemon",
+        "uploads": "uploads",
+        "relay_root": "relay_root",
+        "_answer_cold": "_answer_cold",
+        "config_dir": "_forward_config_dir",
+    }
+    for key, ident in expected_names.items():
+        node = keywords[key]
+        assert isinstance(node, ast.Name) and node.id == ident
+
+    # Every global read by the extracted helper (or its nested closures) must
+    # exist on the module at RUNTIME, never only under TYPE_CHECKING or inside
+    # the enclosing function (ContinuationCommand, JSONResponse).
+    st = symtable.symtable(source, str(source_path), "exec")
+    globals_used: set[str] = set()
+
+    def _collect(tab: symtable.SymbolTable) -> None:
+        for s in tab.get_symbols():
+            if s.is_global() and s.is_referenced():
+                globals_used.add(s.get_name())
+        for child in tab.get_children():
+            _collect(child)
+
+    def _find(tab: symtable.SymbolTable) -> symtable.SymbolTable | None:
+        for child in tab.get_children():
+            if child.get_name() == "_local_command_cold_paths":
+                return child
+            found = _find(child)
+            if found is not None:
+                return found
+        return None
+
+    target = _find(st)
+    assert target is not None
+    _collect(target)
+    module_globals = vars(daemon_module)
+    builtin_names = set(dir(builtins))
+    missing = sorted(n for n in globals_used if n not in module_globals and n not in builtin_names)
+    assert missing == []
+
+
+def test_cold_prompt_wake_and_starting_branches_receive_all_closure_deps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cold ``entry is None`` wake and ``starting`` queue both reach real deps."""
+    from local_operator.mobile import attach_client
+    from local_operator.mobile import daemon as daemon_module
+    from local_operator.mobile.image_uploads import ImageUploads
+    from local_operator.mobile.start_receipts import StartingSession
+    from tests.unit.mobile.test_image_uploads import _chunk, _photo, _send
+
+    cfg = _durable_session(tmp_path, monkeypatch)
+
+    publish_calls: list[Any] = []
+    real_publish = ImageUploads.publish
+
+    async def spy_publish(self: Any, resolved: Any) -> None:
+        publish_calls.append((self, resolved))
+        await real_publish(self, resolved)
+
+    monkeypatch.setattr(ImageUploads, "publish", spy_publish)
+
+    continue_calls: list[dict[str, Any]] = []
+
+    async def fake_continue(config_root, command, *, origin="", **engage):  # noqa: ANN001, ANN202
+        continue_calls.append({"config_root": config_root, "command": command, "origin": origin})
+        cb = engage.get("on_constructing")
+        if cb is not None:
+            cb()
+        return SimpleNamespace(close=lambda: None), "prompt admitted"
+
+    monkeypatch.setattr(attach_client, "continue_command", fake_continue)
+
+    wake_calls: list[dict[str, Any]] = []
+
+    async def fake_prompt_wake(  # noqa: ANN001, ANN202
+        daemon_arg, session_id, command_id, deliver, *, accept_waking
+    ):
+        wake_calls.append(
+            {
+                "daemon": daemon_arg,
+                "session_id": session_id,
+                "command_id": command_id,
+                "accept_waking": accept_waking,
+            }
+        )
+        detail = await deliver(lambda: None)
+        return detail, True
+
+    monkeypatch.setattr(daemon_module, "_prompt_wake", fake_prompt_wake)
+
+    queue_calls: list[tuple[Any, str, Any]] = []
+
+    def fake_queue(root, cwd, command):  # noqa: ANN001, ANN202
+        queue_calls.append((root, cwd, command))
+
+    monkeypatch.setattr(daemon_module, "_queue_first_prompt", fake_queue)
+
+    daemon = MobileDaemon(port=0, password=PASSWORD)
+    with TestClient(build_app(daemon)) as client:
+        client.post("/login", data={"password": PASSWORD})
+
+        # 1) Cold session (entry is None): op="prompt" wake via continue_command.
+        raw1 = _photo(seed=11)
+        assert _chunk(client, raw1, session=SESSION, command=COMMAND_ID).status_code == 200
+        r1 = _send(
+            client,
+            [raw1],
+            session=SESSION,
+            command_id=COMMAND_ID,
+            accept_waking=True,
+        )
+        assert r1.status_code == 200, r1.text
+        assert r1.json() == {"ok": True, "detail": "prompt admitted", "waking": True}
+        assert len(publish_calls) == 1
+        assert len(wake_calls) == 1
+        assert wake_calls[0]["daemon"] is daemon
+        assert wake_calls[0]["session_id"] == SESSION
+        assert wake_calls[0]["accept_waking"] is True
+        assert len(continue_calls) == 1
+        assert Path(continue_calls[0]["config_root"]) == Path(cfg)
+        assert continue_calls[0]["origin"] == "mobile"
+
+        # 2) Starting branch: starting receipt present -> spool via relay_root.
+        starting = StartingSession(cwd=str(tmp_path))
+        daemon.start_receipts().starting[SESSION] = starting
+        cid2 = "22345678-1234-4678-9234-567812345678"
+        raw2 = _photo(seed=12)
+        assert _chunk(client, raw2, session=SESSION, command=cid2).status_code == 200
+        r2 = _send(
+            client,
+            [raw2],
+            session=SESSION,
+            command_id=cid2,
+            accept_waking=True,
+        )
+        assert r2.status_code == 200, r2.text
+        assert r2.json() == {"ok": True, "detail": "queued"}
+        assert len(publish_calls) == 2
+        assert len(queue_calls) == 1
+        q_root, q_cwd, q_cmd = queue_calls[0]
+        assert Path(q_root) == Path(cfg)
+        assert q_cwd == str(tmp_path)
+        assert q_cmd.command_id == cid2
+        assert starting.queued == {cid2}
+        assert len(wake_calls) == 1

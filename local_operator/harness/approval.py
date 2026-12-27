@@ -326,6 +326,8 @@ GOOGLE_WORKSPACE_CONSENT_GATE = "google workspace data access"
 #: Removing a credential is irreversible even when it is only held in this
 #: session. A standing tool grant is not consent to lose this specific copy.
 CREDENTIAL_DELETE_GATE = "credential delete"
+#: Layer-1 location consent card (per-device receipt + notice_sha256 binding).
+LOCATION_CONSENT_GATE = "location data access"
 
 #: Ask reviews the exact bytes and measured fee once, in the tool, not at
 #: dispatch. Unlike a person-only gate this follows the live conversation mode.
@@ -368,6 +370,13 @@ GATE_SPECS: Mapping[str, ApprovalGateSpec] = MappingProxyType(
             person_only=True,
             plain_text_detail=True,
             detail_review=True,
+        ),
+        LOCATION_CONSENT_GATE: ApprovalGateSpec(
+            name=LOCATION_CONSENT_GATE,
+            person_only=True,
+            plain_text_detail=True,
+            detail_review=True,
+            one_shot=True,
         ),
         GOOGLE_WORKSPACE_CONSENT_GATE: ApprovalGateSpec(
             name=GOOGLE_WORKSPACE_CONSENT_GATE,
@@ -708,6 +717,19 @@ def transition_authority(command: str, args: str, *, approved: bool | None = Non
 #: an unguarded way to loosen a running gate.
 AUTHORITY_OPS = frozenset({"slash", "slash_result", "approval_answer", "bridge_decide"})
 
+#: Location fix/cancel ops that must carry authority before reaching a broker,
+#: but are NOT gate-loosening sink methods in ``server.py``'s slash/approvals
+#: dispatch (they stay off ``op_chain`` and are admitted by
+#: ``RuntimeServer._location_authority_admitted`` on every connection kind).
+LOCATION_AUTHORITY_OPS = frozenset(
+    {
+        "location_provide",
+        "location_provide_local",
+        "location_cancel",
+        "location_cancel_local",
+    }
+)
+
 #: The control ops that ANSWER a queued ask (or its legacy mirrored card).
 #:
 #: NOT authority-increasing, and deliberately kept out of :data:`AUTHORITY_OPS`:
@@ -727,30 +749,20 @@ ASK_ANSWER_OPS = frozenset(
 
 
 def frame_authority(frame: dict[str, Any]) -> Authority | None:
-    """The class of a control FRAME, or ``None`` when the op carries no class.
+    """The authority class of a control frame, or ``None`` for ordinary ops.
 
-    The one place that knows which field of which op carries the transition: a
-    ``slash``/``slash_result`` frame names a command and its arguments, an
-    ``approval_answer`` frame names a verdict, and every other op is ordinary by
-    construction. Callers that only care about the refusal (the runtime) and
-    callers that only care about the presentation (the console) both ask here,
-    so neither can invent its own reading of what a frame means.
+    Location fix/cancel ops always classify as ``"authority-increasing"`` so
+    ``attach_client``/``daemon`` attach spawn-capability proofs; ``server.py``
+    admits them via ``_location_authority_admitted`` before ``AUTHORITY_OPS``.
     """
     op = frame.get("op")
+    if op in LOCATION_AUTHORITY_OPS:
+        return "authority-increasing"
     if op not in AUTHORITY_OPS:
         return None
     if op == "approval_answer":
-        # Truthiness rather than ``is True``: the dispatch reads this field in a
-        # boolean position, so anything truthy IS an approval and must be judged
-        # as one. ``False`` — and an absent value, which fails the dispatch on
-        # its own — stays ordinary, so denying a card keeps working everywhere.
         return transition_authority("", "", approved=bool(frame.get("approved")))
     if op == "bridge_decide":
-        # TB-02 (design memo §2): BOTH words are authority-increasing — this
-        # DIVERGES from approval_answer's asymmetry on purpose. A bridge deny is
-        # not a local gate settling in the safe direction; it is a statement of
-        # the operator's will to a third party that can suppress a legitimate
-        # request — so a deny carries exactly the authority an approve does.
         return transition_authority("", "", approved=True)
     return transition_authority(str(frame.get("command", "")), str(frame.get("args", "")))
 
@@ -773,6 +785,15 @@ def signature_target(frame: dict[str, Any]) -> tuple[str, str] | None:
     ``None`` for an ordinary frame, matching :func:`frame_authority`: an
     ordinary frame needs no authority and therefore has no signature target.
     """
+    # ``location_provide`` lives in ``LOCATION_AUTHORITY_OPS`` (kept disjoint from
+    # ``AUTHORITY_OPS`` so the seam's ``derived == AUTHORITY_OPS`` invariant holds),
+    # yet ``_location_authority_admitted`` verifies its ``operator_sig`` via
+    # ``_operator_signature_check`` — which derives ``(action, request_id)`` here.
+    # The other location ops admit only spawn-capability or daemon callers, so they
+    # deliberately have no signature target (never ``"loosen"``).
+    if frame.get("op") == "location_provide":
+        request_id = frame.get("request_id")
+        return "location", request_id if isinstance(request_id, str) else ""
     if frame.get("op") not in AUTHORITY_OPS:
         return None
     if frame_authority(frame) != "authority-increasing":
@@ -1960,6 +1981,7 @@ __all__ = [
     "APPROVALS_LOOSENING_WORDS",
     "AUTO_MODE_EFFECT",
     "AUTHORITY_OPS",
+    "LOCATION_AUTHORITY_OPS",
     "ApprovalGate",
     "ApprovalGateSpec",
     "ApprovalUnavailableError",
@@ -1973,6 +1995,7 @@ __all__ = [
     "OPERATOR_AUTHORITY_REQUIRED_NOTICE",
     "OPERATOR_FD_FLAG",
     "CREDENTIAL_DELETE_GATE",
+    "LOCATION_CONSENT_GATE",
     "GOOGLE_WORKSPACE_CONSENT_GATE",
     "MUSIC_UPLOAD_GATE",
     "PLUGIN_SEND_CONFIRM_GATE",

@@ -1,0 +1,22 @@
+{
+  "wire.settings.privacy.description": "Controls when Local Operator may read your device location for maps and places. Applies immediately.",
+  "wire.settings.privacy.title": "Location privacy",
+  "wire.settings.privacy_location_access.choice.allow.description": "Allow location on devices with an existing Allow receipt; does not approve new devices by itself.",
+  "wire.settings.privacy_location_access.choice.allow.label": "Allow",
+  "wire.settings.privacy_location_access.choice.ask.description": "Ask on this device before sharing its location unless that device already has an Allow receipt.",
+  "wire.settings.privacy_location_access.choice.ask.label": "Ask",
+  "wire.settings.privacy_location_access.choice.deny.description": "Block device location everywhere and cancel pending location requests immediately.",
+  "wire.settings.privacy_location_access.choice.deny.label": "Deny",
+  "wire.settings.privacy_location_access.help": "Ask before using your location, or allow remembered devices. Deny blocks all device location until you turn it back on.",
+  "wire.settings.privacy_location_access.label": "Location access",
+  "wire.settings.privacy_location_ip_fallback.help": "When device GPS is unavailable, estimate a city-level area from network location. May be wrong on cellular or VPN.",
+  "wire.settings.privacy_location_ip_fallback.label": "Approximate network area",
+  "wire.settings.privacy_location_precision.choice.balanced.description": "Street-level accuracy suitable for most nearby searches and routes.",
+  "wire.settings.privacy_location_precision.choice.balanced.label": "Balanced",
+  "wire.settings.privacy_location_precision.choice.coarse.description": "Neighborhood-level accuracy with lower battery use.",
+  "wire.settings.privacy_location_precision.choice.coarse.label": "Coarse",
+  "wire.settings.privacy_location_precision.choice.precise.description": "Highest available GPS accuracy for walking or exact meeting points.",
+  "wire.settings.privacy_location_precision.choice.precise.label": "Precise",
+  "wire.settings.privacy_location_precision.help": "Preferred GPS accuracy for nearby searches and routes on this device.",
+  "wire.settings.privacy_location_precision.label": "Location precision"
+}

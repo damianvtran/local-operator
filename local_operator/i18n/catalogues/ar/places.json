@@ -1,0 +1,22 @@
+{
+  "places.card.approximate_network_note": "مقدّر من موقع الشبكة وقد لا يطابق مكانك الفعلي. اذكر حيًا أو مدينة للحصول على نتائج دقيقة.",
+  "places.card.refresh_details": "تحديث التفاصيل",
+  "places.card.refresh_map": "تحديث الخريطة",
+  "places.card.show_in_maps": "فتح في Google Maps",
+  "places.card.straight_line_distance": "بخط مستقيم",
+  "places.card.stub_refresh_hint": "لا تُحفظ تفاصيل المكان من دور سابق. حدّث لتحميل التفاصيل الحالية من Google Maps.",
+  "places.consent.allow_button": "سماح بالموقع",
+  "places.consent.cancel_pending": "إلغاء طلب الموقع",
+  "places.consent.deny_button": "ليس الآن",
+  "places.consent.prompt_short": "مشاركة موقعك للأماكن القريبة والاتجاهات؟",
+  "places.consent.waiting_approval": "في انتظار إذن الموقع",
+  "places.consent.waiting_location": "جارٍ تحديد موقعك",
+  "places.status.device_capability_unavailable": "لا يستطيع تطبيق هذا الهاتف مشاركة موقع GPS هنا بعد. حدّث Local Operator أو اذكر منطقة.",
+  "places.status.insufficient_credit": "يحتاج Google Maps إلى رصيد Radient كافٍ. اشحن رصيدك في Radient Console.",
+  "places.status.location_declined": "لم يتم تفعيل مشاركة الموقع. اذكر حيًا أو عنوانًا للبحث بدلاً من ذلك.",
+  "places.status.location_pending": "في انتظار الموافقة على مشاركة الموقع — سيتابع تلقائيًا فور موافقتك.",
+  "places.status.location_unavailable": "تعذّر تحديد الموقع. جرّب ذكر حي أو معلم أو عنوان.",
+  "places.status.network_area_unavailable": "المنطقة التقريبية من الشبكة غير مؤكدة. اذكر حيًا أو تقاطع شارع للحصول على نتائج دقيقة.",
+  "places.status.os_permission_denied": "إذن الموقع معطّل لتطبيق Local Operator في إعدادات النظام.",
+  "places.status.rate_limited": "يتلقى Google Maps عددًا كبيرًا من الطلبات حاليًا. حاول مرة أخرى بعد قليل."
+}
