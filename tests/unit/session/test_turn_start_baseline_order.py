@@ -9,23 +9,34 @@ baseline used to be awaited THERE, ahead of the append: two
 ``asyncio.to_thread`` hops (a 150 ms-bounded workspace stat walk measured at
 190.7 ms against a home cwd, plus the passive-discovery exclusivity scan at
 19.6 ms over ~3,200 session dirs). Only the completion-verification ledger
-reads those fields, and only after the first provider request, so they are now
+reads those fields, and only after the first provider request, so they are
 armed in the pipeline and captured in ``_run_turn`` right after the admitted
 future is resolved.
 
-These cells pin the ordering, the capture is not dropped, and the off mode
-stays zero-I/O.
+Round 5 (same host, warm): the capture was STILL awaited before the turn's
+first provider request (174-1119 ms in the local split bench against a home
+cwd). It now runs as a task beside that request and every reader joins
+through ``_join_turn_start_verification_baseline`` — the pre-tool provenance
+hook, the pre-mutation fingerprint hook, the workspace-delta scan and the
+completion gates — with the capture fenced out of a later turn's fields by
+``_turn_baseline_generation``.
+
+These cells pin the ordering, the capture is not dropped, the first request
+does not wait on it, the tool boundary joins it, a superseded capture never
+lands in the next turn, and the off mode stays zero-I/O.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import threading
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from local_operator.harness.types import AgentTool
+from local_operator.harness.types import AgentTool, Message
 from tests.e2e.harness import ScriptedStream, build_session, text_turn
 
 
@@ -157,4 +168,160 @@ async def test_deferred_capture_failure_never_fails_the_turn(
         assert session._turn_baseline_complete is False
         assert session._turn_passive_discovery_allowed is False, "fail closed"
     finally:
+        await session.dispose()
+
+
+class _ReleaseOnFirstTurnRequest:
+    """Marks whether the gated baseline walk was still in flight at the request."""
+
+    def __init__(
+        self,
+        inner: ScriptedStream,
+        release: threading.Event,
+        started: threading.Event,
+        seen: dict[str, Any],
+    ) -> None:
+        self.inner = inner
+        self.release = release
+        self.started = started
+        self.seen = seen
+
+    def __call__(self, request: Any, signal: Any = None) -> Any:
+        if getattr(request, "purpose", "") == "turn" and "capture_in_flight" not in self.seen:
+            # The walk runs in a worker thread, so waiting on it here does not
+            # block the thread that has to set it.
+            self.started.wait(5.0)
+            self.seen["capture_started_in_time"] = self.started.is_set()
+            self.seen["capture_in_flight"] = not self.release.is_set()
+            self.release.set()
+        return self.inner(request, signal)
+
+
+@pytest.mark.asyncio
+async def test_first_provider_request_does_not_wait_for_the_baseline_capture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round 5: the turn-start walk runs BESIDE the first request, not in front of it."""
+    release = threading.Event()
+    started = threading.Event()
+    seen: dict[str, Any] = {}
+    inner = ScriptedStream([text_turn("ok") for _ in range(6)])
+    stream = _ReleaseOnFirstTurnRequest(inner, release, started, seen)
+    session = build_session(tmp_path / "sess", stream, tools=[_workspace_tool()], cwd=tmp_path)
+    session.set_completion_verification("on")
+
+    def gated_capture(cwd: str, scratchpad_dir: Any, *, markup_backups_out: Any = None) -> Any:
+        # Blocks until the first request has gone out; an implementation that
+        # awaited the capture ahead of the request would never get there.
+        started.set()
+        release.wait(30.0)
+        return (None, {"a.txt": (1, 2)}, {}, {}, None, True)
+
+    monkeypatch.setattr(session, "_capture_turn_start_workspace_snapshot_sync", gated_capture)
+    monkeypatch.setattr(session, "_allow_passive_workspace_discovery_sync", lambda: True)
+    try:
+        await asyncio.wait_for(
+            session.prompt("open slack", message_id="m-baseline-beside-request"), 15.0
+        )
+        assert started.is_set(), "the armed baseline is still captured"
+        assert seen.get("capture_started_in_time") is True, (
+            "the capture never reached its first step inside the 5 s handshake — "
+            "the ordering assertion below would be vacuous"
+        )
+        assert (
+            seen.get("capture_in_flight") is True
+        ), "the first provider request waited on the turn-start baseline walk"
+        # The deferred capture still joined and landed for the ledger.
+        assert session._turn_baseline_stats == {"a.txt": (1, 2)}
+        assert session._turn_baseline_complete is True
+        assert session._turn_baseline_capture_task is None
+    finally:
+        release.set()
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_tool_execution_boundary_joins_the_deferred_baseline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No tool may execute before the baseline it will be verified against lands."""
+    session = build_session(
+        tmp_path / "sess", ScriptedStream([]), tools=[_workspace_tool()], cwd=tmp_path
+    )
+    session.set_completion_verification("on")
+    release = threading.Event()
+    started = threading.Event()
+
+    def gated_capture(cwd: str, scratchpad_dir: Any, *, markup_backups_out: Any = None) -> Any:
+        started.set()
+        release.wait(30.0)
+        return (None, {"b.txt": (3, 4)}, {}, {}, None, True)
+
+    monkeypatch.setattr(session, "_capture_turn_start_workspace_snapshot_sync", gated_capture)
+    monkeypatch.setattr(session, "_allow_passive_workspace_discovery_sync", lambda: True)
+    try:
+        session._arm_turn_start_verification_baseline()
+        session._start_turn_start_verification_baseline([Message.user("hello")])
+
+        async def release_when_started() -> None:
+            while not started.is_set():
+                await asyncio.sleep(0.005)
+            release.set()
+
+        releaser = asyncio.create_task(release_when_started())
+        try:
+            await asyncio.wait_for(
+                session._before_tool_execute_provenance("call-1", "bash", {"command": "echo hi"}),
+                10.0,
+            )
+        finally:
+            await releaser
+        assert session._turn_baseline_stats == {"b.txt": (3, 4)}
+        assert session._turn_baseline_complete is True
+    finally:
+        release.set()
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_superseded_capture_never_lands_in_the_next_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A walk still in flight when the next turn opens cannot write its fields."""
+    session = build_session(
+        tmp_path / "sess", ScriptedStream([]), tools=[_workspace_tool()], cwd=tmp_path
+    )
+    session.set_completion_verification("on")
+    release = threading.Event()
+    started = threading.Event()
+
+    def gated_capture(cwd: str, scratchpad_dir: Any, *, markup_backups_out: Any = None) -> Any:
+        started.set()
+        release.wait(30.0)
+        return (None, {"stale.txt": (9, 9)}, {}, {}, None, True)
+
+    monkeypatch.setattr(session, "_capture_turn_start_workspace_snapshot_sync", gated_capture)
+    monkeypatch.setattr(session, "_allow_passive_workspace_discovery_sync", lambda: True)
+    try:
+        session._arm_turn_start_verification_baseline()
+        session._start_turn_start_verification_baseline([Message.user("first")])
+        task = session._turn_baseline_capture_task
+        assert task is not None
+        while not started.is_set():
+            await asyncio.sleep(0.005)
+        generation = session._turn_baseline_generation
+        # The next turn opens before the walk landed: its reset + arm fence it out.
+        session._reset_completion_verification_turn_state()
+        session._arm_turn_start_verification_baseline()
+        assert session._turn_baseline_generation > generation
+        release.set()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await task
+        assert (
+            session._turn_baseline_stats == {}
+        ), "the superseded walk wrote the next turn's fields"
+        assert session._turn_baseline_complete is False
+        assert session._turn_baseline_capture_task is None
+    finally:
+        release.set()
         await session.dispose()
