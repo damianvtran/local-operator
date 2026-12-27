@@ -3688,10 +3688,12 @@ async def fetch_metered_api_key_report(
     ``API key spend``. Returns ``None`` when no qualifying spend exists or the
     observed span is under 24h (spend row still renders with ``spend_run_rate=None``).
 
-    Z.AI special case: ``zai`` is in ``PLAN_ONLY_PROVIDER_IDS``, so local rows
-    from a pay-as-you-go key are stamped ``subscription_api_equivalent``. Only
-    when the coding-plan probe (``fetch_zai_quota``) finds NO coding-plan windows
-    for ``secret`` (or the caller explicitly passes
+    Z.AI special case: coding-plan windows come from the live ``fetch_zai_quota``
+    probe, so they are returned even when ``secret`` has no stored ``AuthStore``
+    row or ledger ``account_ref``. ``zai`` is also in ``PLAN_ONLY_PROVIDER_IDS``,
+    so local rows from a pay-as-you-go key are stamped
+    ``subscription_api_equivalent``. Only when the coding-plan probe finds NO
+    coding-plan windows for ``secret`` (or the caller explicitly passes
     ``allow_plan_label_for_priced=True``) do we admit token-priced Z.AI rows.
     """
     from local_operator.providers.api_key_spend import (
@@ -3702,14 +3704,6 @@ async def fetch_metered_api_key_report(
 
     storage_id = canonical_storage_provider(provider_id)
     if not storage_id or storage_id in LOCAL_BILLING_PROVIDER_IDS:
-        return None
-    refs, run_scope = resolve_metered_key_scope(
-        storage_id,
-        account_id=account_id,
-        secret=secret,
-        account_ref=account_ref,
-    )
-    if refs is None or run_scope != "key":
         return None
     t_ref_int = int(t_ref_ms) if t_ref_ms is not None else int(time.time() * 1000)
 
@@ -3726,15 +3720,30 @@ async def fetch_metered_api_key_report(
             logger.debug("zai coding-plan probe failed", exc_info=True)
             plan_report = None
         if plan_report is not None:
-            # Coding plan subscription: never attach subscription allowance
-            # token prices as cash burn; only genuine `billed` spend complements.
+            # Coding-plan windows are live HTTP quota, not ledger rows, so never
+            # gate them on resolving a per-key ledger ``account_ref`` (an env or
+            # otherwise unstored plan key has none). Never attach subscription
+            # allowance token prices as cash burn; the augment helper returns
+            # ``plan_report`` unchanged unless a verified per-key ref yields
+            # genuine `billed` spend (and never overwrites native run rates).
             return await _augment_oauth_report_with_api_key_spend(
                 plan_report,
                 storage_id,
                 t_ref_ms=t_ref_int,
-                account_ref=refs[0],
+                account_ref=account_ref,
+                account_id=account_id,
+                secret=secret,
             )
         allow_priced_plan = True
+
+    refs, run_scope = resolve_metered_key_scope(
+        storage_id,
+        account_id=account_id,
+        secret=secret,
+        account_ref=account_ref,
+    )
+    if refs is None or run_scope != "key":
+        return None
 
     ledger = await _safe_metered_ledger_spend(
         storage_id,

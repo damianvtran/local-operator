@@ -529,6 +529,198 @@ def test_zai_fetch_report_coding_plan_vs_payg(tmp_path: Path) -> None:
         astore.default_db_path = orig  # type: ignore[assignment]
 
 
+def _zai_key_auth_store(rows: list[Any]) -> Any:
+    """Build a ``_FakeKeyAuthStore`` holding Z.AI (``provider='zai'``) rows."""
+    for row in rows:
+        row.provider = "zai"
+    return _FakeKeyAuthStore(rows)
+
+
+@pytest.mark.asyncio
+async def test_fetch_usage_zai_unstored_coding_plan_returns_native_quota_not_ledger_pool(
+    ledger_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A coding-plan key absent from AuthStore still gets live plan windows.
+
+    Ledger `account_ref` identity gates only *local ledger spend*, never the
+    live coding-plan quota HTTP API; another key's `billed`/plan ledger rows
+    must never leak into the plan report or be priced as cash burn.
+    """
+    import local_operator.providers.auth_store as auth_mod
+
+    now_ms = int(time.time() * 1000)
+    _write_calls(
+        ledger_env,
+        _steady_billed_rows(
+            "zai",
+            now_ms,
+            hours=48,
+            hourly_usd=50.0,
+            billing_basis=BASIS_BILLED,
+            account_ref="ref-other-zai-key",
+        )
+        + _steady_billed_rows(
+            "zai",
+            now_ms,
+            hours=48,
+            hourly_usd=80.0,
+            billing_basis=BASIS_SUBSCRIPTION,
+            account_ref="ref-other-zai-key",
+        )
+        + _steady_billed_rows(
+            "zai",
+            now_ms,
+            hours=48,
+            hourly_usd=100.0,
+            billing_basis=BASIS_BILLED,
+            account_ref=None,
+        ),
+    )
+    # AuthStore holds a DIFFERENT Z.AI key, so storage_id='zai' has stored rows
+    # yet our coding-plan secret still matches none of them.
+    store = _zai_key_auth_store(
+        [_stored_api_key_row(21, "zai-stored-other-key", "ref-other-zai-key")]
+    )
+    monkeypatch.setattr(auth_mod, "shared_auth_store", lambda *a, **k: store)
+
+    seen_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url))
+        assert request.headers.get("authorization") == "Bearer zai-unstored-plan-key"
+        return httpx.Response(
+            200,
+            json={
+                "code": 200,
+                "success": True,
+                "data": {
+                    "level": "max",
+                    "limits": [
+                        {
+                            "type": "TOKENS_LIMIT",
+                            "unit": 3,
+                            "number": 5,
+                            "percentage": 35,
+                            "nextResetTime": 1787009983644,
+                        },
+                        {
+                            "type": "TOKENS_LIMIT",
+                            "unit": 6,
+                            "number": 1,
+                            "percentage": 60,
+                            "nextResetTime": 1787542072998,
+                        },
+                        {
+                            "type": "TIME_LIMIT",
+                            "unit": 5,
+                            "number": 1,
+                            "usage": 4000,
+                            "currentValue": 40,
+                            "remaining": 3960,
+                            "percentage": 1,
+                            "nextResetTime": 1789615672998,
+                            "usageDetails": [
+                                {"modelCode": "search-prime", "usage": 0},
+                                {"modelCode": "web-reader", "usage": 0},
+                                {"modelCode": "zread", "usage": 40},
+                            ],
+                        },
+                    ],
+                },
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        rep = await usage_mod.fetch_usage(client, "zai", api_key="zai-unstored-plan-key")
+
+    assert seen_urls == [usage_mod.ZAI_QUOTA_URL]
+    assert rep is not None
+    assert rep.provider == "zai"
+    assert rep.notes == "coding plan: max"
+    assert [lim.id for lim in rep.limits] == [
+        "zai:tokens:5hour",
+        "zai:tokens:1week",
+        "zai:features:zread:1month",
+    ]
+    assert rep.limits[0].amount.fraction() == pytest.approx(0.35)
+    assert rep.limits[1].amount.fraction() == pytest.approx(0.60)
+    # Never priced subscription burn and never another key's ledger pool sum.
+    assert rep.spend_run_rate is None
+    assert "zai:key-spend" not in [lim.id for lim in rep.limits]
+
+
+@pytest.mark.asyncio
+async def test_fetch_usage_zai_payg_key_falls_back_to_per_key_billed_ledger_spend(
+    ledger_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When the plan probe finds no plan, per-key ledger spend still renders.
+
+    Z.AI PAYG keys share the coding-plan key format: ``fetch_zai_quota`` returns
+    ``None`` (empty windows), and only then does the report fall through to
+    ``allow_plan_label_for_priced=True`` metered ledger spend scoped to this
+    verified key's ``account_ref`` (never another key's or NULL-ref rows).
+    """
+    import local_operator.providers.auth_store as auth_mod
+
+    now_ms = int(time.time() * 1000)
+    _write_calls(
+        ledger_env,
+        _steady_billed_rows(
+            "zai",
+            now_ms,
+            hours=48,
+            hourly_usd=2.0,
+            billing_basis=BASIS_BILLED,
+            account_ref="ref-zai-payg",
+        )
+        + _steady_billed_rows(
+            "zai",
+            now_ms,
+            hours=48,
+            hourly_usd=40.0,
+            billing_basis=BASIS_BILLED,
+            account_ref="ref-other-zai-key",
+        )
+        + _steady_billed_rows(
+            "zai",
+            now_ms,
+            hours=48,
+            hourly_usd=100.0,
+            billing_basis=BASIS_BILLED,
+            account_ref=None,
+        ),
+    )
+    store = _zai_key_auth_store(
+        [
+            _stored_api_key_row(31, "zai-payg-key", "ref-zai-payg"),
+            _stored_api_key_row(32, "zai-stored-other-key", "ref-other-zai-key"),
+        ]
+    )
+    monkeypatch.setattr(auth_mod, "shared_auth_store", lambda *a, **k: store)
+
+    seen_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url))
+        # No coding-plan windows -> fetch_zai_quota returns None.
+        return httpx.Response(200, json={"code": 200, "success": True, "data": {"limits": []}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        rep = await usage_mod.fetch_usage(client, "zai", api_key="zai-payg-key")
+
+    assert seen_urls == [usage_mod.ZAI_QUOTA_URL]
+    assert rep is not None
+    assert rep.provider == "zai"
+    assert [lim.id for lim in rep.limits] == ["zai:key-spend"]
+    assert rep.limits[0].label == "API key spend"
+    assert rep.spend_run_rate is not None
+    assert rep.spend_run_rate.scope == "key"
+    assert rep.spend_run_rate.basis == "api_ledger"
+    # Only this key's $2/h ($48/day, $96 over 48h), never $40/h other key or $100/h NULL.
+    assert math.isclose(rep.spend_run_rate.daily_usd, 48.0, rel_tol=0.05)
+    assert math.isclose(rep.limits[0].amount.used or 0.0, 96.0, abs_tol=1e-6)
+
+
 # ---------------------------------------------------------------------------
 # fetch_usage integration: native primary, OAuth complement, anti-poisoning
 # ---------------------------------------------------------------------------
