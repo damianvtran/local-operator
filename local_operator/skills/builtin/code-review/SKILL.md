@@ -40,6 +40,12 @@ The same practice for any agent: reviewing a diff, a patch, or another agent's w
 
 ## Remediation rounds (round 2 and later)
 
+- Rounds are waves, not pushes: wave 1 is the full review of the first pushed
+  head, every applicable stream on it; wave 2 is the same stream re-checking
+  only the remediation delta (`<prev>..<head>`) plus its prior FAILs. A head
+  that moves after wave 2 gets a delta check from the same reviewer stream,
+  recorded as a later pass of round 2 — `### Agent review — round 2 (delta
+  check)` — never a new round number.
 - Scope to the delta: `git diff <previous_reviewed_head>..<current_head>`. Verify the fixes; do not re-audit unchanged, previously approved files.
 - No new out-of-scope findings; note them as follow-ups instead.
 - A fix that unexpectedly touches more is in scope again: check its blast radius.
@@ -53,7 +59,7 @@ The same practice for any agent: reviewing a diff, a patch, or another agent's w
 
 ## Verdict
 
-- Post rounds only for pushed heads, one comment per stream per round; no `re-pin`/`addendum` comments. A later commit gets a properly numbered delta round with `Scope: <prev-head>..<head>`. Amend your own round only for provenance or typo fixes, before any remediation reply, and never change its `Scope:`.
+- Post rounds only for pushed heads, one comment per stream per round; no `re-pin`/`addendum` comments. A later commit is a **delta check** of the same round, recorded as a later pass — `### Agent review — round 2 (delta check)` — so the round number stays the wave count (never a new round number past wave 2); its scope stays `Scope: <prev-head>..<head>`. Amend your own round only for provenance or typo fixes, before any remediation reply, and never change its `Scope:`.
 - End with a terminal verdict: with no BLOCKER and no MAJOR left, the verdict is `clean` and you state the round is terminal; remaining minors and nits are follow-ups, not a reason for another round.
 - Language is precise: "blocked on X", "clean with follow-ups". Never "LGTM" with no checks behind it.
 
