@@ -31,9 +31,7 @@ from local_operator.harness.rows import is_completion_gate_injection
 from local_operator.harness.types import Message
 from local_operator.session.transcript import encode_message_payload
 
-SESSION_SOURCE = (
-    Path(__file__).resolve().parents[3] / "local_operator" / "session" / "session.py"
-)
+SESSION_SOURCE = Path(__file__).resolve().parents[3] / "local_operator" / "session" / "session.py"
 
 
 def test_the_helper_builds_the_stamped_payload() -> None:
@@ -91,9 +89,7 @@ def _payload_sites() -> list[tuple[str, int, str]]:
                 and ast.unparse(payload) == "injection_payload(COMPLETION_GATE_INJECTION_KIND)"
             ):
                 shape = "stamped"
-            elif isinstance(payload, ast.Dict) and "RENDERED_INJECTION_KEY" in ast.unparse(
-                payload
-            ):
+            elif isinstance(payload, ast.Dict) and "RENDERED_INJECTION_KEY" in ast.unparse(payload):
                 shape = "bare"
             else:
                 shape = ast.unparse(payload)[:40]

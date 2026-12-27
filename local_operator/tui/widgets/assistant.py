@@ -583,6 +583,7 @@ class AssistantBlock(TranscriptBlock):
         #: ``_narration``: narration is HIDDEN when ``display.narration`` is off,
         #: and the gate's closing summary must never be hidden by that setting.
         self._fold_trace: bool = False
+
     def update_text(self, text: str) -> None:
         """Apply ``text`` as the accumulated message content.
 

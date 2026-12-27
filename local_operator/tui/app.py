@@ -66944,7 +66944,8 @@ class OperatorApp(App[None]):
             return
         # A real prompt (a steer included) ends any verification segment the
         # completion gate had open: the band is back to the operator's turn.
-        self._status.update(verifying=False)
+        if self._status is not None:
+            self._status.update(verifying=False)
         block = UserBlock(message.prompt, message.image_count)
         block.navigation_anchor_id = message.message_id
         self._append_block(block)
@@ -66962,7 +66963,8 @@ class OperatorApp(App[None]):
         """
         if key:
             self._transcript_view().note_verification_marker(key)
-        self._status.update(verifying=True)
+        if self._status is not None:
+            self._status.update(verifying=True)
 
     @staticmethod
     def _echo_message_id(prompt: Callable[..., Any]) -> str:

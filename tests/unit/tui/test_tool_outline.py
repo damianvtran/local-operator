@@ -641,9 +641,7 @@ def test_a_second_gate_step_in_one_turn_stays_one_segment() -> None:
         tool("v2", "grep"),
         prose("c", "prose_final"),
     ]
-    turn = _gate_turn(
-        rows, [VerificationMark("g1", "a"), VerificationMark("g2", "b")]
-    )
+    turn = _gate_turn(rows, [VerificationMark("g1", "a"), VerificationMark("g2", "b")])
 
     assert turn.verification is not None
     assert turn.verification.key == "g1", "the first injection names the one segment"

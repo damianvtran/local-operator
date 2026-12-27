@@ -152,6 +152,7 @@ def injection_payload(kind: str | None = None) -> dict[str, object]:
         payload[INJECTION_KIND_KEY] = kind
     return payload
 
+
 #: ``provider_payload`` key beside :data:`RENDERED_INJECTION_KEY` on the ONE
 #: injected row whose body carries the operator's own words: a queued ask's
 #: answer (``ask_response``). Its value is the LIST of operator-typed answer

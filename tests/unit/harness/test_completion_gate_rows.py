@@ -26,15 +26,19 @@ from local_operator.harness.rows import (
 )
 
 
-def _row(row_id: str, role: str, text: str, payload: dict | None = None) -> dict:
+def _row(
+    row_id: str, role: str, text: str, payload: dict[str, object] | None = None
+) -> dict[str, object]:
     """A raw transcript payload row, shaped the way the TUI replays one."""
-    row: dict = {"id": row_id, "role": role, "content": [{"text": text}]}
+    row: dict[str, object] = {"id": row_id, "role": role, "content": [{"text": text}]}
     if payload is not None:
         row["provider_payload"] = payload
     return row
 
 
-def _stamped(row_id: str, text: str, kind: str = COMPLETION_GATE_INJECTION_KIND) -> dict:
+def _stamped(
+    row_id: str, text: str, kind: str = COMPLETION_GATE_INJECTION_KIND
+) -> dict[str, object]:
     return _row(row_id, "user", text, {RENDERED_INJECTION_KEY: True, INJECTION_KIND_KEY: kind})
 
 

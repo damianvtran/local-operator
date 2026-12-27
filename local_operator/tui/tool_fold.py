@@ -754,10 +754,7 @@ class ToolFoldLayer:
 
     def _verification_marks(self) -> tuple[tuple[str, TranscriptBlock | None], ...]:
         """The completion-gate markers the view recorded, in arrival order."""
-        getter = getattr(self._view, "verification_marks", None)
-        if not callable(getter):
-            return ()
-        return tuple(getter())
+        return tuple(self._view.verification_marks())
 
     def _receipt_members(self, blocks: list[TranscriptBlock]) -> set[int]:
         """The blocks a receipt bar stands for: their tools fold with it."""

@@ -442,9 +442,7 @@ def summary_clauses(
 
     edits_clause = ""
     if edits > 0:
-        edits_clause = (
-            edits_label(edits) if edits_label is not None else _english_edits(edits)
-        )
+        edits_clause = edits_label(edits) if edits_label is not None else _english_edits(edits)
 
     def build(shown: int, *, compact: bool = False, with_edits: bool = True) -> list[Clause]:
         clauses = [Clause(count_clause, "muted")]
@@ -611,8 +609,10 @@ def _turn_of(
     # bar must not reveal a second bar over the same calls (the flat rule).
     # With no answer before the gate, the pre-answer body still stops at the
     # segment: the gate's rows belong to the verify bar, never to this one.
-    cover_end = final_index if final_index is not None else (
-        segment_at if segment_at is not None else len(body)
+    cover_end = (
+        final_index
+        if final_index is not None
+        else (segment_at if segment_at is not None else len(body))
     )
     pre_answer = body[:cover_end]
 

@@ -5524,9 +5524,7 @@ class FoldBarBlock(_SingleRowBarBlock):
             kind_word=self._kind_word,
         )
 
-    def _verify_clauses(
-        self, budget: int, plural: Callable[[int], str]
-    ) -> tuple[Clause, ...]:
+    def _verify_clauses(self, budget: int, plural: Callable[[int], str]) -> tuple[Clause, ...]:
         """The verify bar's summary: closure first, then the shared grammar.
 
         A stopped segment closed by the operator says so before it counts

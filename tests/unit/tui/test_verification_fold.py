@@ -241,9 +241,7 @@ async def test_live_and_replay_derive_the_same_verify_bar() -> None:
         view = app_live.query_one(TranscriptView)
         view.append_block(UserBlock("how long is the timeout?"))
         await _settle(pilot)
-        for text, stop, calls in (
-            (ANSWER, "stop", False),
-        ):
+        for text, stop, calls in ((ANSWER, "stop", False),):
             app_live.post_message(AssistantMessageStart())
             await pilot.pause()
             app_live.post_message(AssistantDelta(text))
@@ -283,9 +281,7 @@ async def test_live_and_replay_derive_the_same_verify_bar() -> None:
         live_hidden = [
             b.display for b in view.blocks() if isinstance(b, (AssistantBlock, ToolCard))
         ]
-        live_muted = [
-            b._fold_muted for b in view.blocks() if isinstance(b, AssistantBlock)
-        ]
+        live_muted = [b._fold_muted for b in view.blocks() if isinstance(b, AssistantBlock)]
 
     app_replay = OperatorApp(lambda: _factory(FakeSession()))
     async with app_replay.run_test(size=(120, 40)) as pilot:
@@ -295,9 +291,7 @@ async def test_live_and_replay_derive_the_same_verify_bar() -> None:
         replay_hidden = [
             b.display for b in view.blocks() if isinstance(b, (AssistantBlock, ToolCard))
         ]
-        replay_muted = [
-            b._fold_muted for b in view.blocks() if isinstance(b, AssistantBlock)
-        ]
+        replay_muted = [b._fold_muted for b in view.blocks() if isinstance(b, AssistantBlock)]
 
     assert [kind for kind, _, _ in live_bars] == ["verify"]
     assert live_bars == replay_bars

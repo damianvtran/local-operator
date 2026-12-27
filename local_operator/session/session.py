@@ -92,9 +92,9 @@ from local_operator.compaction.cutpoint import (
     PRESERVED_TURN_ELISION_ID,
     PRESERVED_TURN_ELISION_ID_PREFIX,
     RENDERED_INJECTION_KEY,
+    injection_payload,
     is_preserved_replay,
     is_resume_card,
-    injection_payload,
 )
 from local_operator.compaction.marker import (
     COMPACTION_MARKER_TYPE,
@@ -48535,7 +48535,6 @@ class Session:
             r1_is_visual = False
             base_limits = CRITIC_V5_LIMITS
 
-        from local_operator.compaction.cutpoint import RENDERED_INJECTION_KEY
         from local_operator.harness.verifier_evidence import (
             Modality,
             VerifierEvidence,
