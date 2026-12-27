@@ -26,10 +26,12 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import io
 import json
 import math
 import os
+import posixpath
 import re
 import shutil
 import subprocess
@@ -466,6 +468,7 @@ def _compose_labeled_contact_sheets(
     compact_cols: bool = False,
     span_formatter: Callable[[Sequence[str]], str] | None = None,
     grid_rows: int = CONTACT_SHEET_ROWS,
+    grid_cols: int = CONTACT_SHEET_COLS,
 ) -> tuple[list[ImageContent], list[str]]:
     """Pack labeled raster frames/pages into contact-sheet grids (default 2x3)."""
     image_mod = pillow_image_module()
@@ -474,8 +477,9 @@ def _compose_labeled_contact_sheets(
     from PIL import ImageDraw, ImageOps
 
     effective_grid_rows = max(1, int(grid_rows))
-    cells_per_grid = effective_grid_rows * CONTACT_SHEET_COLS
-    cell_h_cap = 400 if effective_grid_rows >= 3 else 560
+    effective_grid_cols = max(1, int(grid_cols))
+    cells_per_grid = effective_grid_rows * effective_grid_cols
+    cell_h_cap = 560 if effective_grid_cols <= 2 else (400 if effective_grid_rows >= 3 else 560)
     grids: list[ImageContent] = []
     grid_notes: list[str] = []
     resampling = getattr(getattr(image_mod, "Resampling", image_mod), "LANCZOS", 1)
@@ -506,15 +510,17 @@ def _compose_labeled_contact_sheets(
 
         # Adaptive cell height keeps both 16:9 slide decks/videos and US-Letter PDFs
         # crisp inside the 1280px long-edge budget with zero extra downscale.
-        cell_w = 408
+        # 2-column grids (diff-prioritized high-res 2x2 sheets) use 620px-wide cells
+        # (2 * 620 + 20 + 10 = 1270px <= 1280px).
+        cell_w = 620 if effective_grid_cols == 2 else 408
         median_ratio = sorted(aspect_ratios)[len(aspect_ratios) // 2] if aspect_ratios else 0.75
         cell_h = min(cell_h_cap, max(240, int(round(cell_w * median_ratio))))
         margin = 10
         gap = 10
         cols = (
-            min(CONTACT_SHEET_COLS, max(1, len(decoded_cells)))
+            min(effective_grid_cols, max(1, len(decoded_cells)))
             if compact_cols
-            else CONTACT_SHEET_COLS
+            else effective_grid_cols
         )
         rows = min(effective_grid_rows, max(1, math.ceil(len(decoded_cells) / cols)))
         canvas_w = margin * 2 + cols * cell_w + (cols - 1) * gap
@@ -575,6 +581,7 @@ def _compose_contact_sheets(
     *,
     max_edge: int = IMAGE_SCREEN_MAX_EDGE,
     grid_rows: int = CONTACT_SHEET_ROWS,
+    grid_cols: int = CONTACT_SHEET_COLS,
 ) -> tuple[list[ImageContent], list[str]]:
     """Pack rendered pages into labeled contact-sheet grids (default 2x3)."""
 
@@ -593,6 +600,7 @@ def _compose_contact_sheets(
         compact_cols=False,
         span_formatter=_page_span,
         grid_rows=grid_rows,
+        grid_cols=grid_cols,
     )
 
 
@@ -1983,6 +1991,8 @@ class HostPreflightArtifact:
     metadata_summary: str = ""
     validation_findings: tuple[dict[str, Any], ...] = ()
     preview_warnings: tuple[str, ...] = ()
+    cad_analytic_digest: str = ""
+    changed_slide_note: str = ""
 
 
 @dataclass(frozen=True)
@@ -1999,6 +2009,9 @@ class HostPreflightBundle:
     artifacts: tuple[HostPreflightArtifact, ...] = ()
     render_error_count: int = 0
     preview_warnings: tuple[str, ...] = ()
+    xml_consistency_notes: tuple[str, ...] = ()
+    cad_analytic_digests: tuple[str, ...] = ()
+    changed_slide_notes: tuple[str, ...] = ()
 
 
 _PPTX_3D_SCAN_MEMBER_RE = re.compile(
@@ -2130,6 +2143,427 @@ def _classify_preflight_kind(
 def _preflight_slug(path: Path, index: int) -> str:
     stem = re.sub(r"[^A-Za-z0-9._-]+", "_", path.stem).strip("._") or "artifact"
     return f"{index:02d}_{stem[:40]}"
+
+
+def _find_cad_step_cli(ext_path: str) -> str | None:
+    """Discover a headless CAD STEP CLI (``freecadcmd`` / ``FreeCADCmd``) on PATH."""
+    for candidate in ("freecadcmd", "FreeCADCmd"):
+        found = shutil.which(candidate, path=ext_path or None)
+        if found:
+            return found
+    return None
+
+
+_STEP_PREFLIGHT_SCRIPT = (
+    "import json, math, os, sys\n"
+    "src = os.environ.get('LOP_STEP_SRC', '')\n"
+    "stl_out = os.environ.get('LOP_STEP_STL', '')\n"
+    "def _emit(obj):\n"
+    "    print('LOP_STEP_JSON:' + json.dumps(obj, separators=(',', ':')), flush=True)\n"
+    "def _axis_lbl(ax, ay, az):\n"
+    "    mag = math.sqrt(ax*ax + ay*ay + az*az)\n"
+    "    if mag <= 1e-9:\n"
+    "        return '?'\n"
+    "    ux, uy, uz = abs(ax/mag), abs(ay/mag), abs(az/mag)\n"
+    "    if abs(ux - 1.0) <= 1e-3 and uy <= 1e-3 and uz <= 1e-3:\n"
+    "        return 'X'\n"
+    "    if abs(uy - 1.0) <= 1e-3 and ux <= 1e-3 and uz <= 1e-3:\n"
+    "        return 'Y'\n"
+    "    if abs(uz - 1.0) <= 1e-3 and ux <= 1e-3 and uy <= 1e-3:\n"
+    "        return 'Z'\n"
+    "    return f'({round(ax/mag,2)},{round(ay/mag,2)},{round(az/mag,2)})'\n"
+    "def _group_cyls(cyl_pairs):\n"
+    "    counts = {}\n"
+    "    for d, lbl in cyl_pairs:\n"
+    "        key = (round(float(d), 3), lbl)\n"
+    "        counts[key] = counts.get(key, 0) + 1\n"
+    "    ordered = sorted(counts.items(), key=lambda kv: (-kv[1], -kv[0][0], kv[0][1]))\n"
+    "    return [[k[0], k[1], v] for k, v in ordered[:6]]\n"
+    "# 1) FreeCAD Part module\n"
+    "try:\n"
+    "    import Part\n"
+    "except Exception:\n"
+    "    Part = None\n"
+    "if Part is not None:\n"
+    "    try:\n"
+    "        shape = Part.Shape()\n"
+    "        shape.read(src)\n"
+    "        solids = len(getattr(shape, 'Solids', []) or [])\n"
+    "        bb = shape.BoundBox\n"
+    "        dims = [float(bb.XLength), float(bb.YLength), float(bb.ZLength)]\n"
+    "        ok_box = all(math.isfinite(d) for d in dims) and any(d > 0 for d in dims)\n"
+    "        if shape.isNull() or solids <= 0 or not ok_box:\n"
+    "            _emit({'status': 'invalid', 'engine': 'freecad', 'solids': solids})\n"
+    "            raise SystemExit(0)\n"
+    "        face_types = {}\n"
+    "        cyl_pairs = []\n"
+    "        for f in getattr(shape, 'Faces', []) or []:\n"
+    "            surf = getattr(f, 'Surface', None)\n"
+    "            sname = type(surf).__name__ if surf is not None else 'Other'\n"
+    "            if 'Plane' in sname:\n"
+    "                k = 'Plane'\n"
+    "            elif 'Cylinder' in sname:\n"
+    "                k = 'Cylinder'\n"
+    "                try:\n"
+    "                    ax = surf.Axis\n"
+    "                    cyl_pairs.append(\n"
+    "                        (2.0 * float(surf.Radius), _axis_lbl(ax.x, ax.y, ax.z))\n"
+    "                    )\n"
+    "                except Exception:\n"
+    "                    pass\n"
+    "            elif 'Cone' in sname:\n"
+    "                k = 'Cone'\n"
+    "            elif 'Toroid' in sname or 'Torus' in sname:\n"
+    "                k = 'Torus'\n"
+    "            elif 'Sphere' in sname:\n"
+    "                k = 'Sphere'\n"
+    "            elif 'BSpline' in sname:\n"
+    "                k = 'BSpline'\n"
+    "            else:\n"
+    "                k = 'Other'\n"
+    "            face_types[k] = face_types.get(k, 0) + 1\n"
+    "        tess_ok = False\n"
+    "        if stl_out:\n"
+    "            try:\n"
+    "                shape.exportStl(stl_out)\n"
+    "                tess_ok = os.path.isfile(stl_out) and os.path.getsize(stl_out) > 0\n"
+    "            except Exception:\n"
+    "                try:\n"
+    "                    import MeshPart\n"
+    "                    m = MeshPart.meshFromShape(\n"
+    "                        Shape=shape, LinearDeflection=0.2, AngularDeflection=0.5\n"
+    "                    )\n"
+    "                    m.write(stl_out)\n"
+    "                    tess_ok = os.path.isfile(stl_out) and os.path.getsize(stl_out) > 0\n"
+    "                except Exception:\n"
+    "                    tess_ok = False\n"
+    "        _emit({\n"
+    "            'status': 'ok',\n"
+    "            'engine': 'freecad',\n"
+    "            'solids': solids,\n"
+    "            'valid': bool(shape.isValid()),\n"
+    "            'bbox': [round(d, 3) for d in dims],\n"
+    "            'volume': round(float(shape.Volume), 2),\n"
+    "            'area': round(float(shape.Area), 2),\n"
+    "            'faces': len(getattr(shape, 'Faces', []) or []),\n"
+    "            'face_types': face_types,\n"
+    "            'cyls': _group_cyls(cyl_pairs),\n"
+    "            'tess_ok': tess_ok,\n"
+    "        })\n"
+    "        raise SystemExit(0)\n"
+    "    except SystemExit:\n"
+    "        raise\n"
+    "    except Exception as exc:\n"
+    "        _emit({'status': 'error', 'engine': 'freecad', 'error': str(exc)[:200]})\n"
+    "        raise SystemExit(0)\n"
+    "# 2) OCP / cadquery B-Rep module\n"
+    "ocp_ok = False\n"
+    "try:\n"
+    "    from OCP.STEPControl import STEPControl_Reader\n"
+    "    from OCP.IFSelect import IFSelect_RetDone\n"
+    "    from OCP.TopExp import TopExp_Explorer\n"
+    "    from OCP.TopAbs import TopAbs_SOLID, TopAbs_FACE\n"
+    "    from OCP.TopoDS import TopoDS\n"
+    "    from OCP.Bnd import Bnd_Box\n"
+    "    from OCP.BRepBndLib import BRepBndLib\n"
+    "    from OCP.GProp import GProp_GProps\n"
+    "    from OCP.BRepGProp import BRepGProp\n"
+    "    from OCP.BRepAdaptor import BRepAdaptor_Surface\n"
+    "    from OCP.GeomAbs import (\n"
+    "        GeomAbs_Plane, GeomAbs_Cylinder, GeomAbs_Cone,\n"
+    "        GeomAbs_Torus, GeomAbs_Sphere, GeomAbs_BSplineSurface,\n"
+    "    )\n"
+    "    from OCP.BRepMesh import BRepMesh_IncrementalMesh\n"
+    "    from OCP.StlAPI import StlAPI_Writer\n"
+    "    ocp_ok = True\n"
+    "except Exception:\n"
+    "    ocp_ok = False\n"
+    "if ocp_ok:\n"
+    "    try:\n"
+    "        reader = STEPControl_Reader()\n"
+    "        if reader.ReadFile(src) != IFSelect_RetDone:\n"
+    "            _emit({'status': 'error', 'engine': 'ocp', 'error': 'STEP read failed'})\n"
+    "            raise SystemExit(0)\n"
+    "        reader.TransferRoots()\n"
+    "        shape = reader.OneShape()\n"
+    "        exp_s = TopExp_Explorer(shape, TopAbs_SOLID)\n"
+    "        solids = 0\n"
+    "        while exp_s.More():\n"
+    "            solids += 1\n"
+    "            exp_s.Next()\n"
+    "        bb = Bnd_Box()\n"
+    "        BRepBndLib.Add_s(shape, bb)\n"
+    "        if bb.IsVoid() or solids <= 0:\n"
+    "            _emit({'status': 'invalid', 'engine': 'ocp', 'solids': solids})\n"
+    "            raise SystemExit(0)\n"
+    "        xmin, ymin, zmin, xmax, ymax, zmax = bb.Get()\n"
+    "        dims = [abs(xmax - xmin), abs(ymax - ymin), abs(zmax - zmin)]\n"
+    "        if not all(math.isfinite(d) for d in dims) or not any(d > 0 for d in dims):\n"
+    "            _emit({'status': 'invalid', 'engine': 'ocp', 'solids': solids})\n"
+    "            raise SystemExit(0)\n"
+    "        vprops = GProp_GProps()\n"
+    "        BRepGProp.VolumeProperties_s(shape, vprops)\n"
+    "        sprops = GProp_GProps()\n"
+    "        BRepGProp.SurfaceProperties_s(shape, sprops)\n"
+    "        face_types = {}\n"
+    "        cyl_pairs = []\n"
+    "        total_faces = 0\n"
+    "        exp_f = TopExp_Explorer(shape, TopAbs_FACE)\n"
+    "        while exp_f.More():\n"
+    "            total_faces += 1\n"
+    "            face = TopoDS.Face_s(exp_f.Current())\n"
+    "            adapt = BRepAdaptor_Surface(face)\n"
+    "            st = adapt.GetType()\n"
+    "            if st == GeomAbs_Plane:\n"
+    "                k = 'Plane'\n"
+    "            elif st == GeomAbs_Cylinder:\n"
+    "                k = 'Cylinder'\n"
+    "                cyl = adapt.Cylinder()\n"
+    "                dvec = cyl.Axis().Direction()\n"
+    "                lbl = _axis_lbl(dvec.X(), dvec.Y(), dvec.Z())\n"
+    "                cyl_pairs.append((2.0 * float(cyl.Radius()), lbl))\n"
+    "            elif st == GeomAbs_Cone:\n"
+    "                k = 'Cone'\n"
+    "            elif st == GeomAbs_Torus:\n"
+    "                k = 'Torus'\n"
+    "            elif st == GeomAbs_Sphere:\n"
+    "                k = 'Sphere'\n"
+    "            elif st == GeomAbs_BSplineSurface:\n"
+    "                k = 'BSpline'\n"
+    "            else:\n"
+    "                k = 'Other'\n"
+    "            face_types[k] = face_types.get(k, 0) + 1\n"
+    "            exp_f.Next()\n"
+    "        tess_ok = False\n"
+    "        if stl_out:\n"
+    "            try:\n"
+    "                BRepMesh_IncrementalMesh(shape, 0.2, False, 0.5, True)\n"
+    "                writer = StlAPI_Writer()\n"
+    "                writer.Write(shape, stl_out)\n"
+    "                tess_ok = os.path.isfile(stl_out) and os.path.getsize(stl_out) > 0\n"
+    "            except Exception:\n"
+    "                tess_ok = False\n"
+    "        _emit({\n"
+    "            'status': 'ok',\n"
+    "            'engine': 'ocp',\n"
+    "            'solids': solids,\n"
+    "            'valid': True,\n"
+    "            'bbox': [round(d, 3) for d in dims],\n"
+    "            'volume': round(float(vprops.Mass()), 2),\n"
+    "            'area': round(float(sprops.Mass()), 2),\n"
+    "            'faces': total_faces,\n"
+    "            'face_types': face_types,\n"
+    "            'cyls': _group_cyls(cyl_pairs),\n"
+    "            'tess_ok': tess_ok,\n"
+    "        })\n"
+    "        raise SystemExit(0)\n"
+    "    except SystemExit:\n"
+    "        raise\n"
+    "    except Exception as exc:\n"
+    "        _emit({'status': 'error', 'engine': 'ocp', 'error': str(exc)[:200]})\n"
+    "        raise SystemExit(0)\n"
+    "# 3) trimesh (+ cascadio if installed)\n"
+    "try:\n"
+    "    import trimesh\n"
+    "    mesh = trimesh.load(src, force='mesh')\n"
+    "    verts = getattr(mesh, 'vertices', None)\n"
+    "    faces = getattr(mesh, 'faces', None)\n"
+    "    bounds = getattr(mesh, 'bounds', None)\n"
+    "    nv = len(verts) if verts is not None else 0\n"
+    "    nf = len(faces) if faces is not None else 0\n"
+    "    ok_box = (\n"
+    "        bounds is not None\n"
+    "        and len(bounds) == 2\n"
+    "        and all(math.isfinite(float(v)) for row in bounds for v in row)\n"
+    "        and any(abs(float(bounds[1][i]) - float(bounds[0][i])) > 0 for i in range(3))\n"
+    "    )\n"
+    "    if nv > 0 and nf > 0 and ok_box:\n"
+    "        tess_ok = False\n"
+    "        if stl_out:\n"
+    "            try:\n"
+    "                mesh.export(stl_out)\n"
+    "                tess_ok = os.path.isfile(stl_out) and os.path.getsize(stl_out) > 0\n"
+    "            except Exception:\n"
+    "                tess_ok = False\n"
+    "        dims = [round(abs(float(bounds[1][i]) - float(bounds[0][i])), 3) for i in range(3)]\n"
+    "        _emit({\n"
+    "            'status': 'ok',\n"
+    "            'engine': 'trimesh',\n"
+    "            'solids': 1,\n"
+    "            'bbox': dims,\n"
+    "            'verts': nv,\n"
+    "            'faces': nf,\n"
+    "            'tess_ok': tess_ok,\n"
+    "        })\n"
+    "        raise SystemExit(0)\n"
+    "except SystemExit:\n"
+    "    raise\n"
+    "except Exception:\n"
+    "    pass\n"
+    "_emit({'status': 'unavailable'})\n"
+)
+
+
+def _format_step_analytic_digest(filename: str, payload: Mapping[str, Any]) -> str:
+    """Format a compact 1-line B-Rep CAD geometry digest (<= 280 chars)."""
+    solids = payload.get("solids", 0)
+    bbox = payload.get("bbox") or []
+    parts: list[str] = [f"{filename}: solids={solids}", f"bbox={bbox}"]
+    vol = payload.get("volume")
+    if isinstance(vol, (int, float)) and math.isfinite(float(vol)):
+        parts.append(f"vol={round(float(vol), 2)}")
+    face_types = payload.get("face_types")
+    faces = payload.get("faces")
+    if isinstance(face_types, Mapping) and face_types:
+        ft_str = ", ".join(f"{k}={v}" for k, v in face_types.items())
+        parts.append(f"faces={faces} ({ft_str})")
+    elif isinstance(faces, int) and faces > 0:
+        verts = payload.get("verts")
+        if isinstance(verts, int) and verts > 0:
+            parts.append(f"mesh(verts={verts}, faces={faces})")
+        else:
+            parts.append(f"faces={faces}")
+    cyls = payload.get("cyls")
+    if isinstance(cyls, list) and cyls:
+        cyl_tokens: list[str] = []
+        for entry in cyls[:6]:
+            if isinstance(entry, list) and len(entry) == 3:
+                cyl_tokens.append(f"Ø{entry[0]}({entry[1]})x{entry[2]}")
+        if cyl_tokens:
+            parts.append(f"cyls=[{', '.join(cyl_tokens)}]")
+    return ", ".join(parts)[:280]
+
+
+def _probe_and_render_step_subprocess(
+    src: Path,
+    *,
+    tmp_root: Path,
+    env: dict[str, str],
+    timeout_s: float = 12.0,
+    render_views: bool = True,
+) -> tuple[list[dict[str, Any]], list[str], str, str, list[tuple[str, bytes]]]:
+    """Probe a ``.step``/``.stp`` B-Rep model and optionally render 4 orthographic/iso views.
+
+    Returns ``(findings, hard_failures, meta, analytic_digest, labeled_views)``.
+    Strictly read-only on ``src``; degrades gracefully to empty/unavailable when
+    no STEP engine (``freecadcmd`` / ``OCP`` / ``trimesh+cascadio``) is installed.
+    """
+    findings: list[dict[str, Any]] = []
+    hard_failures: list[str] = []
+    meta = ""
+    analytic_digest = ""
+    labeled_views: list[tuple[str, bytes]] = []
+    if src.suffix.lower() not in (".step", ".stp"):
+        return findings, hard_failures, meta, analytic_digest, labeled_views
+
+    tmp_root.mkdir(parents=True, exist_ok=True)
+    probe_script = tmp_root / "step_probe.py"
+    stl_path = tmp_root / "step_tess.stl"
+    try:
+        probe_script.write_text(_STEP_PREFLIGHT_SCRIPT, encoding="utf-8")
+    except OSError:
+        return findings, hard_failures, meta, analytic_digest, labeled_views
+
+    ext_path = env.get("PATH") or _host_extended_path()
+    cad_cli = _find_cad_step_cli(ext_path)
+    sub_env = dict(env)
+    sub_env["MPLBACKEND"] = "Agg"
+    sub_env["LOP_STEP_SRC"] = str(src.resolve())
+    sub_env["LOP_STEP_STL"] = str(stl_path)
+
+    total_deadline = time.monotonic() + max(1.5, float(timeout_s))
+    step_timeout = max(1.0, min(8.0, float(timeout_s) * 0.6))
+
+    # Parse sentinel line ``LOP_STEP_JSON:{...}`` (handles freecadcmd banners cleanly).
+    sentinel = "LOP_STEP_JSON:"
+
+    def _parse_step_sentinel(out_bytes: bytes, err_bytes: bytes) -> dict[str, Any] | None:
+        combined_text = (
+            out_bytes.decode("utf-8", errors="replace")
+            + "\n"
+            + err_bytes.decode("utf-8", errors="replace")
+        )
+        for line in reversed(combined_text.splitlines()):
+            pos = line.find(sentinel)
+            if pos != -1:
+                raw_json = line[pos + len(sentinel) :].strip()
+                try:
+                    parsed = json.loads(raw_json)
+                    if isinstance(parsed, dict):
+                        return parsed
+                except Exception:  # noqa: BLE001
+                    continue
+        return None
+
+    argv = [cad_cli, str(probe_script)] if cad_cli else [sys.executable, str(probe_script)]
+    _rc, out, err, timed_out = _run_isolated_subprocess(
+        argv, cwd=tmp_root, env=sub_env, timeout_s=step_timeout
+    )
+    if timed_out:
+        msg = f"CAD_GEOMETRY_PROBE_TIMEOUT ({src.name}: timed out probing STEP geometry)"
+        findings.append({"code": "CAD_GEOMETRY_PROBE_TIMEOUT", "message": msg, "blocking": False})
+        meta = f"STEP probe timed out ({step_timeout:.0f}s)"
+        return findings, hard_failures, meta, analytic_digest, labeled_views
+
+    payload = _parse_step_sentinel(out, err)
+    # If ``freecadcmd`` exited without emitting a sentinel (e.g. headless X11/libGL
+    # crash), fall back to ``sys.executable`` (OCP / cadquery / trimesh) when budget allows.
+    if payload is None and cad_cli:
+        rem_fallback = total_deadline - time.monotonic()
+        if rem_fallback >= 1.0:
+            fb_timeout = min(step_timeout, rem_fallback)
+            _fb_rc, fb_out, fb_err, fb_timed_out = _run_isolated_subprocess(
+                [sys.executable, str(probe_script)],
+                cwd=tmp_root,
+                env=sub_env,
+                timeout_s=fb_timeout,
+            )
+            if fb_timed_out:
+                msg = f"CAD_GEOMETRY_PROBE_TIMEOUT ({src.name}: timed out probing STEP geometry)"
+                findings.append(
+                    {"code": "CAD_GEOMETRY_PROBE_TIMEOUT", "message": msg, "blocking": False}
+                )
+                meta = f"STEP probe timed out ({fb_timeout:.0f}s)"
+                return findings, hard_failures, meta, analytic_digest, labeled_views
+            payload = _parse_step_sentinel(fb_out, fb_err)
+
+    if payload is None:
+        # Never infer blocking CAD_GEOMETRY_INVALID from raw stderr substrings when no
+        # sentinel was parsed (env/display/loader crashes degrade to unavailable; real
+        # corrupt/empty STEP files emit LOP_STEP_JSON:{"status": "invalid"|"error"}).
+        return findings, hard_failures, meta, analytic_digest, labeled_views
+
+    status = payload.get("status")
+    if status == "unavailable":
+        return findings, hard_failures, meta, analytic_digest, labeled_views
+    if status == "invalid":
+        msg = (
+            f"CAD_GEOMETRY_INVALID ({src.name}: solids={payload.get('solids', 0)}, "
+            "empty or non-finite STEP bounding box)"
+        )
+        findings.append({"code": "CAD_GEOMETRY_INVALID", "message": msg, "blocking": True})
+        hard_failures.append(msg)
+        return findings, hard_failures, meta, analytic_digest, labeled_views
+    if status == "error":
+        msg = f"CAD_GEOMETRY_INVALID ({src.name}: {payload.get('error', 'STEP load failed')})"
+        findings.append({"code": "CAD_GEOMETRY_INVALID", "message": msg, "blocking": True})
+        hard_failures.append(msg)
+        return findings, hard_failures, meta, analytic_digest, labeled_views
+
+    if status == "ok":
+        analytic_digest = _format_step_analytic_digest(src.name, payload)
+        meta = analytic_digest
+        rem_s = total_deadline - time.monotonic()
+        if render_views and stl_path.is_file() and stl_path.stat().st_size > 0 and rem_s >= 1.5:
+            _sf, _sh, _sm, stl_views = _probe_and_render_cad_subprocess(
+                stl_path,
+                tmp_root=tmp_root,
+                env=env,
+                timeout_s=min(8.0, rem_s),
+                render_views=True,
+            )
+            labeled_views = stl_views
+    return findings, hard_failures, meta, analytic_digest, labeled_views
 
 
 def _find_melt_binary(ext_path: str) -> str | None:
@@ -2577,15 +3011,346 @@ def _rasterize_pdf_to_dir(
     return saved_pages, total_pages, renderer, None, False
 
 
+def _pptx_slide_digests(path: Path, *, max_pages: int = 40) -> list[str] | None:
+    """Return ordered per-slide SHA-256 digests (slide XML + linked charts & media)."""
+    from local_operator.harness.artifact_integrity import (
+        XmlReadBudget,
+        _lookup_member,
+        _validate_zip_archive,
+        safe_parse_xml_bytes,
+        safe_read_zip_member,
+    )
+
+    budget = XmlReadBudget(max_total_bytes=16 * 1024 * 1024)
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            member_map = _validate_zip_archive(zf)
+            pres_info = _lookup_member(member_map, "ppt/presentation.xml")
+            rels_info = _lookup_member(member_map, "ppt/_rels/presentation.xml.rels")
+            slide_paths: list[str] = []
+            if pres_info is not None and rels_info is not None:
+                pres_root = safe_parse_xml_bytes(
+                    safe_read_zip_member(zf, pres_info, budget=budget),
+                    context="ppt/presentation.xml",
+                )
+                rels_root = safe_parse_xml_bytes(
+                    safe_read_zip_member(zf, rels_info, budget=budget),
+                    context="ppt/_rels/presentation.xml.rels",
+                )
+                rid_to_target: dict[str, str] = {}
+                for rel in rels_root.iter():
+                    if _xml_ns_and_local(rel.tag)[1] == "relationship":
+                        rid = (rel.attrib.get("Id") or "").strip()
+                        tgt = (rel.attrib.get("Target") or "").strip()
+                        if rid and tgt:
+                            rid_to_target[rid] = tgt
+                for elem in pres_root.iter():
+                    if _xml_ns_and_local(elem.tag)[1] != "sldid":
+                        continue
+                    # ``<p:sldId id="256" r:id="rId2"/>`` puts unqualified numeric ``id``
+                    # before relationships-namespaced ``r:id``; prefer the relationships
+                    # namespace (or an attribute value present in ``rid_to_target``).
+                    rid = ""
+                    fallback_rid = ""
+                    for ak, av in elem.attrib.items():
+                        ns, local = _xml_ns_and_local(ak)
+                        cand = av.strip()
+                        if local != "id" or not cand:
+                            continue
+                        if "relationships" in ns:
+                            rid = cand
+                            break
+                        if not fallback_rid and cand in rid_to_target:
+                            fallback_rid = cand
+                    rid = rid or fallback_rid
+                    tgt = rid_to_target.get(rid, "")
+                    if not tgt:
+                        continue
+                    norm_tgt = posixpath.normpath(
+                        tgt.lstrip("/") if tgt.startswith("/") else posixpath.join("ppt", tgt)
+                    )
+                    if _lookup_member(member_map, norm_tgt) is not None:
+                        slide_paths.append(norm_tgt)
+
+            if not slide_paths:
+                raw_slides = [
+                    info.filename
+                    for info in member_map.values()
+                    if re.match(r"^ppt/slides/slide\d+\.xml$", info.filename, re.IGNORECASE)
+                ]
+                raw_slides.sort(key=lambda s: [int(n) for n in re.findall(r"\d+", s)] or [0])
+                slide_paths = raw_slides
+
+            if not slide_paths:
+                return None
+
+            digests: list[str] = []
+            for s_path in slide_paths[:max_pages]:
+                s_info = _lookup_member(member_map, s_path)
+                if s_info is None:
+                    continue
+                h = hashlib.sha256()
+                s_bytes = safe_read_zip_member(zf, s_info, budget=budget)
+                try:
+                    canon = ET.canonicalize(s_bytes.decode("utf-8", errors="replace"))
+                    h.update(canon.encode("utf-8"))
+                except Exception:  # noqa: BLE001
+                    h.update(s_bytes)
+
+                # Hash linked chart XML and embedded media assets referenced by this slide.
+                s_dir = posixpath.dirname(s_path)
+                s_base = posixpath.basename(s_path)
+                s_rels_path = posixpath.join(s_dir, "_rels", f"{s_base}.rels")
+                s_rels_info = _lookup_member(member_map, s_rels_path)
+                if s_rels_info is not None:
+                    try:
+                        s_rels_root = safe_parse_xml_bytes(
+                            safe_read_zip_member(zf, s_rels_info, budget=budget),
+                            context=s_rels_path,
+                        )
+                        linked_targets: list[str] = []
+                        for rel in s_rels_root.iter():
+                            if _xml_ns_and_local(rel.tag)[1] != "relationship":
+                                continue
+                            if (rel.attrib.get("TargetMode") or "").strip().lower() == "external":
+                                continue
+                            tgt = (rel.attrib.get("Target") or "").strip()
+                            if not tgt:
+                                continue
+                            norm = posixpath.normpath(
+                                tgt.lstrip("/")
+                                if tgt.startswith("/")
+                                else posixpath.join(s_dir, tgt)
+                            )
+                            low = norm.lower()
+                            if low.startswith(("ppt/charts/", "ppt/media/")):
+                                linked_targets.append(norm)
+                        for norm in sorted(set(linked_targets)):
+                            t_info = _lookup_member(member_map, norm)
+                            if t_info is None or t_info.file_size > 8 * 1024 * 1024:
+                                continue
+                            t_bytes = safe_read_zip_member(zf, t_info, budget=budget)
+                            h.update(b"\x00" + norm.encode("utf-8") + b"\x00")
+                            h.update(hashlib.sha256(t_bytes).digest())
+                    except Exception:  # noqa: BLE001
+                        pass
+                digests.append(h.hexdigest())
+            return digests
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _odp_page_digests(path: Path, *, max_pages: int = 40) -> list[str] | None:
+    """Return ordered per-page SHA-256 digests for ``.odp`` presentations."""
+    from local_operator.harness.artifact_integrity import (
+        XmlReadBudget,
+        _lookup_member,
+        _validate_zip_archive,
+        safe_parse_xml_bytes,
+        safe_read_zip_member,
+    )
+
+    budget = XmlReadBudget(max_total_bytes=16 * 1024 * 1024)
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            member_map = _validate_zip_archive(zf)
+            content_info = _lookup_member(member_map, "content.xml")
+            if content_info is None:
+                return None
+            root = safe_parse_xml_bytes(
+                safe_read_zip_member(zf, content_info, budget=budget),
+                context="content.xml",
+            )
+            pages = [el for el in root.iter() if _xml_ns_and_local(el.tag)[1] == "page"]
+            if not pages:
+                return None
+            digests: list[str] = []
+            for page in pages[:max_pages]:
+                h = hashlib.sha256()
+                h.update(ET.tostring(page, encoding="utf-8"))
+                hrefs: list[str] = []
+                for sub in page.iter():
+                    for ak, av in sub.attrib.items():
+                        if _xml_ns_and_local(ak)[1] == "href":
+                            cleaned = av.strip().lstrip("./")
+                            if cleaned and not cleaned.lower().startswith(
+                                ("http://", "https://", "mailto:", "data:", "#")
+                            ):
+                                hrefs.append(posixpath.normpath(cleaned))
+                for href in sorted(set(hrefs)):
+                    m_info = _lookup_member(member_map, href)
+                    if m_info is None or m_info.file_size > 8 * 1024 * 1024:
+                        continue
+                    try:
+                        m_bytes = safe_read_zip_member(zf, m_info, budget=budget)
+                        h.update(b"\x00" + href.encode("utf-8") + b"\x00")
+                        h.update(hashlib.sha256(m_bytes).digest())
+                    except Exception:  # noqa: BLE001
+                        pass
+                digests.append(h.hexdigest())
+            return digests
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _pdf_page_digests(path: Path, *, max_pages: int = 40) -> list[str] | None:
+    """Return ordered per-page SHA-256 digests (text + content stream) for ``.pdf``."""
+    try:
+        from pypdf import PdfReader
+    except Exception:  # noqa: BLE001
+        return None
+    try:
+        reader = PdfReader(str(path))
+        digests: list[str] = []
+        for page in reader.pages[:max_pages]:
+            h = hashlib.sha256()
+            try:
+                txt = page.extract_text() or ""
+                h.update(txt.encode("utf-8", errors="replace"))
+            except Exception:  # noqa: BLE001
+                pass
+            h.update(b"\x00")
+            try:
+                contents = page.get_contents()
+                if contents is not None:
+                    raw = contents.get_data()
+                    if isinstance(raw, (bytes, bytearray)):
+                        h.update(raw)
+            except Exception:  # noqa: BLE001
+                pass
+            digests.append(h.hexdigest())
+        return digests or None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _find_changed_page_indices(
+    src: Path,
+    backup_path: Path,
+    *,
+    max_pages: int = 40,
+) -> tuple[int, ...]:
+    """Return 1-based sorted indices of slides/pages changed vs ``backup_path`` ($0, fail-open)."""
+    suffix = src.suffix.lower()
+    if suffix not in (".pptx", ".pptm", ".odp", ".pdf"):
+        return ()
+    try:
+        if (
+            src.is_symlink()
+            or backup_path.is_symlink()
+            or not src.is_file()
+            or not backup_path.is_file()
+        ):
+            return ()
+        if src.stat().st_size > MAX_PREVIEW_FILE_BYTES or (
+            backup_path.stat().st_size > MAX_PREVIEW_FILE_BYTES
+        ):
+            return ()
+    except OSError:
+        return ()
+
+    if suffix in (".pptx", ".pptm"):
+        post = _pptx_slide_digests(src, max_pages=max_pages)
+        pre = _pptx_slide_digests(backup_path, max_pages=max_pages)
+    elif suffix == ".odp":
+        post = _odp_page_digests(src, max_pages=max_pages)
+        pre = _odp_page_digests(backup_path, max_pages=max_pages)
+    else:
+        post = _pdf_page_digests(src, max_pages=max_pages)
+        pre = _pdf_page_digests(backup_path, max_pages=max_pages)
+
+    if not post or pre is None:
+        return ()
+    changed: list[int] = []
+    for idx, digest in enumerate(post, start=1):
+        if idx > len(pre) or digest != pre[idx - 1]:
+            changed.append(idx)
+    return tuple(changed)
+
+
 def _build_preflight_page_sheets(
     saved_pages: list[Path],
     *,
     art_dir: Path,
     display_path: str,
+    changed_pages: Sequence[int] = (),
+    total_pages: int | None = None,
+    max_initial_images: int = 2,
+    changed_note_out: list[str] | None = None,
 ) -> tuple[list[str], list[tuple[ImageContent, str]]]:
-    """Assemble bounded single-page sheets (<=2 pages) or 2x3 contact sheets (>2 pages)."""
+    """Assemble bounded single-page sheets (<=2), diff-prioritized high-res sheets, or grids."""
     sheet_paths: list[str] = []
     inline_candidates: list[tuple[ImageContent, str]] = []
+    saved_count = len(saved_pages)
+    display_total = max(saved_count, int(total_pages)) if total_pages is not None else saved_count
+    valid_changed = sorted({int(p) for p in changed_pages if 1 <= int(p) <= saved_count})
+
+    # Diff-prioritized high-resolution mode for >6-page documents/decks where a
+    # strict subset of slides/pages changed vs baseline.
+    if display_total > 6 and 0 < len(valid_changed) < display_total:
+        if len(valid_changed) <= 2:
+            for idx, page_num in enumerate(valid_changed, start=1):
+                try:
+                    b_img, _w, _h = bound_preview_image(
+                        saved_pages[page_num - 1].read_bytes(), max_edge=IMAGE_SCREEN_MAX_EDGE
+                    )
+                    saved_sheet = _save_image_content(b_img, art_dir / f"sheet-changed-{idx:02d}")
+                    sheet_paths.append(str(saved_sheet))
+                    inline_candidates.append(
+                        (b_img, f"{display_path} p{page_num}/{display_total} [changed]")
+                    )
+                except Exception:  # noqa: BLE001
+                    continue
+            if inline_candidates:
+                if changed_note_out is not None:
+                    changed_note_out.append(
+                        f"{display_path}: changed slides/pages vs baseline: {valid_changed} "
+                        "(attached at high resolution)"
+                    )
+                return sheet_paths, inline_candidates
+        else:
+            max_sheets = max(1, min(2, int(max_initial_images)))
+            shown_pages = valid_changed[: max_sheets * 4]
+            rasters: list[tuple[int, bytes]] = []
+            for page_num in shown_pages:
+                try:
+                    rasters.append((page_num, saved_pages[page_num - 1].read_bytes()))
+                except OSError:
+                    continue
+            if rasters:
+                try:
+                    grids, grid_notes = _compose_contact_sheets(
+                        rasters,
+                        max_edge=IMAGE_SCREEN_MAX_EDGE,
+                        grid_rows=2,
+                        grid_cols=2,
+                    )
+                    for g_idx, g_img in enumerate(grids[:max_sheets], start=1):
+                        saved_sheet = _save_image_content(
+                            g_img, art_dir / f"sheet-changed-{g_idx:02d}"
+                        )
+                        sheet_paths.append(str(saved_sheet))
+                        note = (
+                            grid_notes[g_idx - 1] if g_idx <= len(grid_notes) else f"sheet {g_idx}"
+                        )
+                        inline_candidates.append((g_img, f"{display_path} ({note} [changed])"))
+                    if inline_candidates:
+                        if changed_note_out is not None:
+                            if len(valid_changed) > len(shown_pages):
+                                changed_note_out.append(
+                                    f"{display_path}: changed slides/pages vs baseline: "
+                                    f"{valid_changed[:16]} (high-res sheets show "
+                                    f"{shown_pages}; inspect remaining if needed)"
+                                )
+                            else:
+                                changed_note_out.append(
+                                    f"{display_path}: changed slides/pages vs baseline: "
+                                    f"{valid_changed} (attached at high resolution)"
+                                )
+                        return sheet_paths, inline_candidates
+                except Exception:  # noqa: BLE001
+                    pass
+
     if len(saved_pages) <= 2:
         for idx, p_path in enumerate(saved_pages, start=1):
             try:
@@ -2594,7 +3359,7 @@ def _build_preflight_page_sheets(
                 )
                 saved_sheet = _save_image_content(b_img, art_dir / f"sheet-{idx:02d}")
                 sheet_paths.append(str(saved_sheet))
-                inline_candidates.append((b_img, f"{display_path} p{idx}/{len(saved_pages)}"))
+                inline_candidates.append((b_img, f"{display_path} p{idx}/{display_total}"))
             except Exception:  # noqa: BLE001
                 continue
         return sheet_paths, inline_candidates
@@ -3166,6 +3931,8 @@ def _preflight_render_one(
     art_dir = renders_root / slug
     hard_failures: list[str] = []
     preview_warnings_out: list[str] = []
+    cad_analytic_digest = ""
+    changed_slide_notes_local: list[str] = []
     inline_candidates: list[tuple[ImageContent, str]] = []
     findings_out = list(integrity_findings)
     meta_parts: list[str] = []
@@ -3247,6 +4014,16 @@ def _preflight_render_one(
                         f"OFFICE_NATIVE_LOAD_FAILED ({display_path}): {render_error[:200]}"
                     )
                 else:
+                    changed_pages: tuple[int, ...] = ()
+                    if (
+                        backup_path is not None
+                        and backup_path.is_file()
+                        and suffix in (".pptx", ".pptm", ".odp")
+                    ):
+                        changed_pages = _find_changed_page_indices(src, backup_path, max_pages=40)
+                    effective_max_pages = (
+                        min(40, max(max_pages, max(changed_pages))) if changed_pages else max_pages
+                    )
                     saved_pages, total_pages, r_name, r_err, raster_timed_out = (
                         _rasterize_pdf_to_dir(
                             pdf_path,
@@ -3254,7 +4031,7 @@ def _preflight_render_one(
                             tmp_root=tmp_root,
                             env=env,
                             dpi=render_dpi,
-                            max_pages=max_pages,
+                            max_pages=effective_max_pages,
                             timeout_s=min(
                                 PREFLIGHT_PDF_RASTER_TIMEOUT_S,
                                 max(1.0, deadline - time.monotonic()),
@@ -3282,7 +4059,12 @@ def _preflight_render_one(
                         page_png_paths = [str(p) for p in saved_pages]
                         meta_parts.append(f"pages={total_pages or len(saved_pages)}")
                         sheet_paths, inline_candidates = _build_preflight_page_sheets(
-                            saved_pages, art_dir=art_dir, display_path=display_path
+                            saved_pages,
+                            art_dir=art_dir,
+                            display_path=display_path,
+                            changed_pages=changed_pages,
+                            total_pages=total_pages,
+                            changed_note_out=changed_slide_notes_local,
                         )
                         if suffix in (".pptx", ".pptm", ".odp"):
                             features_3d = detect_presentation_3d_or_morph_xml(src)
@@ -3322,13 +4104,21 @@ def _preflight_render_one(
 
         elif kind == "pdf":
             if st.st_size <= MAX_PREVIEW_FILE_BYTES:
+                changed_pages_pdf: tuple[int, ...] = ()
+                if backup_path is not None and backup_path.is_file():
+                    changed_pages_pdf = _find_changed_page_indices(src, backup_path, max_pages=40)
+                effective_pdf_max_pages = (
+                    min(40, max(max_pages, max(changed_pages_pdf)))
+                    if changed_pages_pdf
+                    else max_pages
+                )
                 saved_pages, total_pages, r_name, r_err, raster_timed_out = _rasterize_pdf_to_dir(
                     src,
                     art_dir,
                     tmp_root=tmp_root,
                     env=env,
                     dpi=render_dpi,
-                    max_pages=max_pages,
+                    max_pages=effective_pdf_max_pages,
                     timeout_s=min(
                         PREFLIGHT_PDF_RASTER_TIMEOUT_S,
                         max(1.0, deadline - time.monotonic()),
@@ -3352,7 +4142,12 @@ def _preflight_render_one(
                     page_png_paths = [str(p) for p in saved_pages]
                     meta_parts.append(f"pages={total_pages or len(saved_pages)}")
                     sheet_paths, inline_candidates = _build_preflight_page_sheets(
-                        saved_pages, art_dir=art_dir, display_path=display_path
+                        saved_pages,
+                        art_dir=art_dir,
+                        display_path=display_path,
+                        changed_pages=changed_pages_pdf,
+                        total_pages=total_pages,
+                        changed_note_out=changed_slide_notes_local,
                     )
 
         elif kind in ("raster", "svg"):
@@ -3508,6 +4303,42 @@ def _preflight_render_one(
                             total_pages = 1
                     except Exception:  # noqa: BLE001
                         render_status = "unavailable"
+            elif suffix in (".step", ".stp"):
+                step_f, step_hard, step_meta, step_digest, step_views = (
+                    _probe_and_render_step_subprocess(
+                        src,
+                        tmp_root=tmp_root,
+                        env=env,
+                        timeout_s=min(12.0, max(1.5, deadline - time.monotonic())),
+                        render_views=True,
+                    )
+                )
+                findings_out.extend(step_f)
+                hard_failures.extend(step_hard)
+                if step_digest:
+                    cad_analytic_digest = step_digest
+                if step_meta:
+                    meta_parts.append(step_meta)
+                if step_views:
+                    try:
+                        step_grids, _notes = _compose_labeled_contact_sheets(
+                            step_views,
+                            max_edge=IMAGE_SCREEN_MAX_EDGE,
+                            compact_cols=True,
+                        )
+                        if step_grids:
+                            art_dir.mkdir(parents=True, exist_ok=True)
+                            saved_sheet = _save_image_content(step_grids[0], art_dir / "sheet-01")
+                            sheet_paths.append(str(saved_sheet))
+                            page_png_paths.append(str(saved_sheet))
+                            inline_candidates.append(
+                                (step_grids[0], f"{display_path} (4-view STEP CAD)")
+                            )
+                            render_status = "ok"
+                            renderer = "step+matplotlib"
+                            total_pages = 1
+                    except Exception:  # noqa: BLE001
+                        render_status = "unavailable"
 
     artifact = HostPreflightArtifact(
         source_path=src_real,
@@ -3522,9 +4353,11 @@ def _preflight_render_one(
         page_png_paths=tuple(page_png_paths),
         contact_sheet_paths=tuple(sheet_paths),
         render_error=render_error,
-        metadata_summary="; ".join(p for p in meta_parts if p)[:240],
+        metadata_summary="; ".join(p for p in meta_parts if p)[:280],
         validation_findings=tuple(findings_out),
         preview_warnings=tuple(preview_warnings_out),
+        cad_analytic_digest=cad_analytic_digest,
+        changed_slide_note=changed_slide_notes_local[0] if changed_slide_notes_local else "",
     )
     return artifact, hard_failures, inline_candidates
 
@@ -4394,12 +5227,35 @@ async def pre_capture_verifier_artifacts(
 
     dedup_preview_warnings: list[str] = []
     seen_pw: set[str] = set()
+    dedup_xml_notes: list[str] = []
+    seen_xml: set[str] = set()
+    dedup_cad_digests: list[str] = []
+    seen_cad: set[str] = set()
+    dedup_changed_slides: list[str] = []
+    seen_slides: set[str] = set()
     for art in artifacts:
         for pw in art.preview_warnings:
             cleaned_pw = scrub_secrets(pw, secrets)
             if cleaned_pw and cleaned_pw not in seen_pw:
                 seen_pw.add(cleaned_pw)
                 dedup_preview_warnings.append(cleaned_pw)
+        for vf in art.validation_findings:
+            if vf.get("code") == "XML_SIBLING_FILTER_PROPERTY_MISSING":
+                raw_xml = f"{art.display_path}: {vf.get('message', '')}".strip()
+                cleaned_xml = scrub_secrets(raw_xml, secrets)
+                if cleaned_xml and cleaned_xml not in seen_xml:
+                    seen_xml.add(cleaned_xml)
+                    dedup_xml_notes.append(cleaned_xml)
+        if art.cad_analytic_digest:
+            cleaned_cad = scrub_secrets(art.cad_analytic_digest, secrets)
+            if cleaned_cad and cleaned_cad not in seen_cad:
+                seen_cad.add(cleaned_cad)
+                dedup_cad_digests.append(cleaned_cad)
+        if art.changed_slide_note:
+            cleaned_slide = scrub_secrets(art.changed_slide_note, secrets)
+            if cleaned_slide and cleaned_slide not in seen_slides:
+                seen_slides.add(cleaned_slide)
+                dedup_changed_slides.append(cleaned_slide)
 
     manifest_path: Path | None = verify_dir / "preflight_manifest.json"
     manifest_payload = {
@@ -4407,6 +5263,9 @@ async def pre_capture_verifier_artifacts(
         "artifacts": [asdict(a) for a in artifacts],
         "hard_preflight_failures": dedup_hard,
         "preview_warnings": dedup_preview_warnings,
+        "xml_consistency_notes": dedup_xml_notes,
+        "cad_analytic_digests": dedup_cad_digests,
+        "changed_slide_notes": dedup_changed_slides,
         "browser_snapshot_path": str(browser_snapshot_path) if browser_snapshot_path else None,
         "active_processes": active_procs,
         "pre_mutation_backups": {
@@ -4453,6 +5312,18 @@ async def pre_capture_verifier_artifacts(
         digest_lines.append("Visual preview caveat(s) (non-blocking — layout only):")
         for pw in dedup_preview_warnings[:4]:
             digest_lines.append(f"  * {pw[:220]}")
+    if dedup_xml_notes:
+        digest_lines.append("XML sibling-property consistency note(s) (non-blocking):")
+        for xn in dedup_xml_notes[:4]:
+            digest_lines.append(f"  * {xn[:220]}")
+    if dedup_cad_digests:
+        digest_lines.append("CAD B-Rep geometry digest(s):")
+        for cd in dedup_cad_digests[:4]:
+            digest_lines.append(f"  * {cd[:220]}")
+    if dedup_changed_slides:
+        digest_lines.append("Changed slides/pages vs baseline:")
+        for cs in dedup_changed_slides[:4]:
+            digest_lines.append(f"  * {cs[:220]}")
     if browser_summary:
         digest_lines.append(browser_summary)
     if dedup_hard:
@@ -4478,4 +5349,7 @@ async def pre_capture_verifier_artifacts(
         artifacts=tuple(artifacts),
         render_error_count=render_error_count,
         preview_warnings=tuple(dedup_preview_warnings),
+        xml_consistency_notes=tuple(dedup_xml_notes),
+        cad_analytic_digests=tuple(dedup_cad_digests),
+        changed_slide_notes=tuple(dedup_changed_slides),
     )

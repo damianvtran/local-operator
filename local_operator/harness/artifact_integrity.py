@@ -2803,11 +2803,119 @@ def _check_tex_syntax(path_str: str, content: str) -> list[IntegrityFinding]:
     return findings
 
 
+_XML_NS_FILTER_PROP_RE = re.compile(r"^[a-z][a-z0-9_-]*:filter$")
+
+
+def _collect_xml_filter_props(root: ET.Element) -> list[tuple[str, bool, set[str]]]:
+    """Collect ``(filter_id, has_explicit_id, ns_filter_prop_names)`` for ``<filter>`` nodes."""
+    rows: list[tuple[str, bool, set[str]]] = []
+    for idx, elem in enumerate(root.iter(), start=1):
+        if _local_name(elem.tag) != "filter":
+            continue
+        has_prop = False
+        ns_keys: set[str] = set()
+        for child in elem:
+            if _local_name(child.tag) != "property":
+                continue
+            has_prop = True
+            prop_name = (child.attrib.get("name") or "").strip()
+            if prop_name and _XML_NS_FILTER_PROP_RE.match(prop_name) is not None:
+                ns_keys.add(prop_name)
+        if not has_prop:
+            continue
+        raw_id = (elem.attrib.get("id") or "").strip()
+        rows.append((raw_id or f"index-{idx}", bool(raw_id), ns_keys))
+    return rows
+
+
+def _check_xml_sibling_filter_consistency(
+    target: Path,
+    root: ET.Element,
+    *,
+    backup_root: ET.Element | None = None,
+) -> list[IntegrityFinding]:
+    """Detect ``<filter>`` nodes omitting a namespaced ``*:filter`` property used by siblings.
+
+    Purely generic, baseline-differential, strictly non-blocking (``blocking=False``)
+    ``$0`` check. Fires only when ``>= 2`` ``<filter>`` elements carry ``<property>``
+    children and a namespaced ``^[a-z][a-z0-9_-]*:filter$`` key is established either
+    by sibling majority (``>= max(1, (N + 1) // 2)``) or by 100% of baseline ``<filter>``
+    elements. Pre-existing ``<filter>`` IDs that already lacked the key in
+    ``backup_root`` are subtracted cleanly.
+    """
+    filters = _collect_xml_filter_props(root)
+    if len(filters) < 2:
+        return []
+
+    key_counts: Counter[str] = Counter()
+    for _fid, _has_id, ns_keys in filters:
+        for k in ns_keys:
+            key_counts[k] += 1
+    if not key_counts:
+        return []
+
+    baseline_filters = _collect_xml_filter_props(backup_root) if backup_root is not None else []
+    baseline_key_counts: Counter[str] = Counter()
+    for _bfid, _bhas_id, bkeys in baseline_filters:
+        for k in bkeys:
+            baseline_key_counts[k] += 1
+
+    majority_threshold = max(1, (len(filters) + 1) // 2)
+    candidate_keys = sorted(
+        k
+        for k, count in key_counts.items()
+        if count >= majority_threshold
+        or (len(baseline_filters) >= 1 and baseline_key_counts.get(k, 0) == len(baseline_filters))
+    )
+    if not candidate_keys:
+        return []
+
+    findings: list[IntegrityFinding] = []
+    for key in candidate_keys:
+        baseline_missing_ids = {
+            bfid for bfid, bhas_id, bkeys in baseline_filters if bhas_id and key not in bkeys
+        }
+        missing = [
+            fid
+            for fid, has_id, ns_keys in filters
+            if key not in ns_keys and not (has_id and fid in baseline_missing_ids)
+        ]
+        if not missing:
+            continue
+        shown = ", ".join(f"'{m}'" for m in missing[:MAX_FINDING_SAMPLES])
+        extra = (
+            f" (+{len(missing) - MAX_FINDING_SAMPLES} more)"
+            if len(missing) > MAX_FINDING_SAMPLES
+            else ""
+        )
+        findings.append(
+            IntegrityFinding(
+                code="XML_SIBLING_FILTER_PROPERTY_MISSING",
+                severity="warning",
+                path=str(target),
+                location=f"filter '{missing[0]}'",
+                message=(
+                    f"{len(missing)} <filter> element(s) ({shown}{extra}) omit sibling "
+                    f"property '{key}' declared on {key_counts[key]}/{len(filters)} "
+                    "<filter> elements."
+                ),
+                remediation_hint=(  # i18n: ignore model-facing prompt
+                    f'Inspect filter(s) {shown} and add <property name="{key}"> if the '
+                    "host application requires it to recognize the filter."
+                ),
+                blocking=False,
+                affected_count=len(missing),
+            )
+        )
+    return findings
+
+
 def check_text_syntax(
     path: Path | str,
     content: str,
     *,
     max_bytes: int = DEFAULT_MAX_TEXT_BYTES,
+    backup_path: Path | None = None,
 ) -> list[IntegrityFinding]:
     """Fast (<2 ms) deterministic syntax validator for structured text artifacts.
 
@@ -2861,7 +2969,7 @@ def check_text_syntax(
     if suffix in XML_SYNTAX_EXTENSIONS:
         raw = content.encode("utf-8")
         try:
-            safe_parse_xml_bytes(raw, context=path_obj.name)
+            root = safe_parse_xml_bytes(raw, context=path_obj.name)
         except OoxmlSafetyError as exc:
             return [
                 IntegrityFinding(
@@ -2885,6 +2993,18 @@ def check_text_syntax(
                     blocking=True,
                 )
             ]
+        if suffix in (".xml", ".mlt", ".kdenlive") and b"<filter" in raw.lower():
+            backup_root: ET.Element | None = None
+            if backup_path is not None and backup_path.is_file():
+                try:
+                    bst = backup_path.stat()
+                    if 0 < bst.st_size <= max_bytes:
+                        backup_root = safe_parse_xml_bytes(
+                            backup_path.read_bytes(), context=backup_path.name
+                        )
+                except (OSError, ET.ParseError, ValueError):
+                    backup_root = None
+            return _check_xml_sibling_filter_consistency(path_obj, root, backup_root=backup_root)
         return []
 
     if suffix == ".ics":
@@ -3476,38 +3596,37 @@ def _check_mlt_integrity(
             )
         )
 
-    if (
-        backup_path is not None
-        and backup_path.is_file()
-        and _MLT_MUTE_REQUEST_RE.search(request_text or "") is None
-    ):
+    pre_root: ET.Element | None = None
+    if backup_path is not None and backup_path.is_file():
         try:
             pre_st = backup_path.stat()
             if 0 < pre_st.st_size <= limit:
                 pre_root = safe_parse_xml_bytes(backup_path.read_bytes(), context=backup_path.name)
-                pre_audio = _count_mlt_unmuted_audio_tracks(pre_root)
-                post_audio = _count_mlt_unmuted_audio_tracks(root)
-                if pre_audio >= 1 and post_audio == 0:
-                    findings.append(
-                        IntegrityFinding(
-                            code="MLT_MISSING_AUDIO_TRACK",
-                            severity="error",
-                            path=str(target),
-                            location="tractor",
-                            message=(
-                                f"MLT project lost all unmuted audio tracks "
-                                f"(before: {pre_audio}, after: 0) "
-                                "without a mute/strip-audio request."
-                            ),
-                            remediation_hint=(
-                                "Restore the audio track(s) (ensure tracks are not hidden with "
-                                'hide="audio"/"both") and re-verify the .mlt project.'
-                            ),
-                            blocking=True,
-                        )
-                    )
         except (OSError, ET.ParseError, ValueError):
-            pass
+            pre_root = None
+
+    if pre_root is not None and _MLT_MUTE_REQUEST_RE.search(request_text or "") is None:
+        pre_audio = _count_mlt_unmuted_audio_tracks(pre_root)
+        post_audio = _count_mlt_unmuted_audio_tracks(root)
+        if pre_audio >= 1 and post_audio == 0:
+            findings.append(
+                IntegrityFinding(
+                    code="MLT_MISSING_AUDIO_TRACK",
+                    severity="error",
+                    path=str(target),
+                    location="tractor",
+                    message=(
+                        f"MLT project lost all unmuted audio tracks "
+                        f"(before: {pre_audio}, after: 0) "
+                        "without a mute/strip-audio request."
+                    ),
+                    remediation_hint=(
+                        "Restore the audio track(s) (ensure tracks are not hidden with "
+                        'hide="audio"/"both") and re-verify the .mlt project.'
+                    ),
+                    blocking=True,
+                )
+            )
 
     # Marked timeline track & producer-bound schema validation: runs ONLY when
     # the MLT document carries native timeline marker properties so unmarked
@@ -3620,6 +3739,7 @@ def _check_mlt_integrity(
                 )
             )
 
+    findings.extend(_check_xml_sibling_filter_consistency(target, root, backup_root=pre_root))
     return findings
 
 
@@ -3893,6 +4013,7 @@ def find_staged_scratchpad_pairs(
     cwd: Path | str | None = None,
     has_guardrail_block: bool = False,
     repair_gate_start_ns: int = 0,
+    request_text: str = "",
 ) -> list[tuple[Path, Path]]:
     """Return ``(scratch_path, target_path)`` pairs for newer staged deliverables.
 
@@ -4018,11 +4139,17 @@ def find_staged_scratchpad_pairs(
 
     # Pre-compute SHA-256 of fresh non-scratchpad workspace targets written
     # during the current turn so a scratchpad copy whose exact bytes were
-    # already committed to a fresh workspace target is never re-flagged.
+    # already committed to a fresh workspace target is never re-flagged. Also
+    # record the newest fresh workspace deliverable mtime (zero extra syscalls)
+    # so early-turn intermediate extractions from untouched read-only input
+    # assets are chronologically subsumed by later workspace deliverables.
     fresh_target_hashes: set[str] = set()
     target_hash_cache: dict[str, str] = {}
+    latest_fresh_target_mtime_ns = 0
     for t_path, _t_real_str, st_t in valid_targets:
         if st_t.st_size > 0 and (turn_start_ns <= 0 or st_t.st_mtime_ns >= turn_start_ns):
+            if turn_start_ns > 0 and st_t.st_mtime_ns > latest_fresh_target_mtime_ns:
+                latest_fresh_target_mtime_ns = st_t.st_mtime_ns
             t_key_h = str(t_path)
             h_val = _sha256_bounded(t_path)
             if h_val:
@@ -4084,6 +4211,34 @@ def find_staged_scratchpad_pairs(
                     or has_guardrail_block
                 ):
                     continue
+                if (
+                    target_untouched_since_baseline
+                    and not post_repair_gate_staged
+                    and not has_guardrail_block
+                ):
+                    # (a) Chronological subsumption: another real workspace deliverable
+                    # was written strictly AFTER this scratchpad file, showing s_path
+                    # was an early intermediate extraction/preview rather than a final
+                    # stranded deliverable.
+                    if latest_fresh_target_mtime_ns > st_s.st_mtime_ns + 1_000_000_000:
+                        continue
+                    # (b) Read-only input asset framing: at least one workspace
+                    # deliverable was written this turn AND the prompt either frames
+                    # t_path as a read-only input/reference or does not ask for an
+                    # in-place edit of t_path.
+                    if request_text and latest_fresh_target_mtime_ns > 0:
+                        from local_operator.harness.verifier_preview import (
+                            _IN_PLACE_MUTATION_VERB_RE,
+                            _is_read_only_target_framing,
+                        )
+
+                        if _is_read_only_target_framing(t_path, request_text):
+                            continue
+                        if not (
+                            t_path.name.lower() in request_text.lower()
+                            and _IN_PLACE_MUTATION_VERB_RE.search(request_text) is not None
+                        ):
+                            continue
             # Strictly newer than target (1 s margin outside repair-gate boundary)
             # AND different SHA-256 bytes.
             if post_repair_gate_staged:
@@ -4110,6 +4265,7 @@ def check_uncommitted_scratchpad_deliverables(
     cwd: Path | str | None = None,
     has_guardrail_block: bool = False,
     repair_gate_start_ns: int = 0,
+    request_text: str = "",
 ) -> list[IntegrityFinding]:
     """Detect finished repaired deliverables stranded in scratchpad without being
     copied over their workspace target (strict 0%-FP conjunction, < 2 ms)."""
@@ -4122,6 +4278,7 @@ def check_uncommitted_scratchpad_deliverables(
         cwd=cwd,
         has_guardrail_block=has_guardrail_block,
         repair_gate_start_ns=repair_gate_start_ns,
+        request_text=request_text,
     )
     findings: list[IntegrityFinding] = []
     for s_path, t_path in pairs:
@@ -5191,7 +5348,9 @@ def check_artifact_integrity(
         if suffix == ".md":
             findings = _check_markdown_audit_checklist(str(target), content)
         else:
-            findings = check_text_syntax(target, content, max_bytes=text_limit)
+            findings = check_text_syntax(
+                target, content, max_bytes=text_limit, backup_path=valid_backup
+            )
 
     if (
         findings

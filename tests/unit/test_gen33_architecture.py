@@ -484,15 +484,15 @@ async def test_gen33_p1_warm_evidence_verify_fast_exit_nudge_diff_images_and_ste
     finally:
         await s_fast.dispose()
 
-    assert step_fast == 6
-    assert "FINAL EVIDENCE-GROUNDED VERIFICATION" in seen_fast_prompt
-    assert "Fast clean exit" in seen_fast_prompt
+    # Gen 35 P2.1: allow_fast_exit=True clean-skips Step 2.35 with 0 extra LLM calls.
+    assert step_fast == 5
+    assert seen_fast_prompt == ""
     tel_f = s_fast.completion_verification_telemetry
     assert tel_f["warm_evidence_verify_ran"] is True
     assert tel_f["warm_evidence_verify_fast_exit"] is True
     assert tel_f["contract_verifier_ran"] is False
     assert tel_f["warm_verify_nudge_sent"] is False
-    assert tel_f["warm_verify_requests"] == 1
+    assert tel_f["warm_verify_requests"] == 0
 
     # 2. Unverified final edit (<3 post-last-mutation reads) + structural diff ->
     #    1-shot anti-rubber-stamp nudge fires when model exits with 0 tools!
@@ -1806,9 +1806,15 @@ async def test_gen33_w1_m2_bash_generated_visual_mtime_fast_exit(
         ledger._last_image_inspection_ns = img_ns
         try:
             msgs = await sess._warm_evidence_verify_continuation()
-            assert msgs
-            assert sess._turn_warm_evidence_verify_has_visual is True
             assert sess._turn_warm_evidence_verify_allow_fast_exit is expected_fast_exit
+            if expected_fast_exit:
+                # Gen 35 P2.1: clean-skip returns [] with 0 extra LLM calls.
+                assert msgs == []
+                assert sess._warm_evidence_verify_fast_exit is True
+                assert sess._turn_warm_evidence_verify_triggered is True
+            else:
+                assert msgs
+                assert sess._turn_warm_evidence_verify_has_visual is True
         finally:
             await sess.dispose()
 

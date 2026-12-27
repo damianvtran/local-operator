@@ -196,8 +196,7 @@ def test_gen26_pillar1_todo_restored_and_kickoff_prompt_invariants(tmp_path: Pat
         assert "0<=x<W, 0<=y<H" in prompt
         assert "read-only 1:1 native-pixel zoom of a screen region" in prompt
         assert "define reusable helpers once in the persistent `eval` kernel" in prompt
-        assert "$LOCAL_OPERATOR_SCRATCHPAD" in prompt
-        assert "patch errors via `edit`" in prompt
+        assert "reserving `write`/`edit` for real workspace deliverables" in prompt
         assert "Inspect visual outputs via `read` (`visual=true`) or `eval` `show_image`" in prompt
         assert "for 5+ pages/slides" in prompt
         assert "Pre-finish audit" in prompt
