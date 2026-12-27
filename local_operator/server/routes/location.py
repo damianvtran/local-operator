@@ -13,8 +13,7 @@ import re
 from pathlib import Path
 from typing import Any, Callable
 
-from fastapi import APIRouter, Body, Depends, Request
-from fastapi import HTTPException
+from fastapi import APIRouter, Body, Depends, HTTPException, Request
 from starlette.responses import JSONResponse, Response
 
 from local_operator.places.consent import local_host_device_id
@@ -25,6 +24,7 @@ from local_operator.places.http_api import (
     proxy_maps_staticmap,
     serve_post_consent,
     serve_post_revoke,
+    validate_cancel_body,
     validate_fix_submission_body,
 )
 from local_operator.server.desktop import require_desktop
@@ -92,33 +92,35 @@ async def post_location_consent(request: Request, body: Any = Body(default=None)
     if _oversized(request):
         return JSONResponse({"error": "body_too_large"}, status_code=413)
     cd = _cfg_dir(request)
-    return serve_post_consent(
-        cd, body, this_device_id=local_host_device_id(cd), active_prompt=None
-    )
+    return serve_post_consent(cd, body, this_device_id=local_host_device_id(cd), active_prompt=None)
 
 
 @router.post("/v1/desktop/location-consent/revoke")
-async def post_location_consent_revoke(request: Request, body: Any = Body(default=None)) -> Response:
+async def post_location_consent_revoke(
+    request: Request, body: Any = Body(default=None)
+) -> Response:
     if _oversized(request):
         return JSONResponse({"error": "body_too_large"}, status_code=413)
     cd = _cfg_dir(request)
-    return serve_post_revoke(
-        cd, body, this_device_id=local_host_device_id(cd), active_prompt=None
-    )
+    return serve_post_revoke(cd, body, this_device_id=local_host_device_id(cd), active_prompt=None)
 
 
 @router.post("/v1/desktop/maps/details")
 async def post_maps_details(request: Request, body: Any = Body(default=None)) -> Response:
     if _oversized(request):
         return JSONResponse({"error": "body_too_large"}, status_code=413)
-    return await proxy_maps_details(_cfg_dir(request), body, maps_client_factory=_maps_client_factory)
+    return await proxy_maps_details(
+        _cfg_dir(request), body, maps_client_factory=_maps_client_factory
+    )
 
 
 @router.post("/v1/desktop/maps/staticmap")
 async def post_maps_staticmap(request: Request, body: Any = Body(default=None)) -> Response:
     if _oversized(request):
         return JSONResponse({"error": "body_too_large"}, status_code=413)
-    return await proxy_maps_staticmap(_cfg_dir(request), body, maps_client_factory=_maps_client_factory)
+    return await proxy_maps_staticmap(
+        _cfg_dir(request), body, maps_client_factory=_maps_client_factory
+    )
 
 
 @router.get("/v1/desktop/maps/attachments/{attachment_id}")
@@ -144,75 +146,31 @@ async def get_maps_attachment(attachment_id: str) -> Response:
     )
 
 
-async def _submit_via_remote(rem: Any, frame: dict[str, Any]) -> dict[str, Any]:
-    for meth_name in ("submit_location_fix_local", "submit_location_fix"):
-        meth = getattr(rem, meth_name, None)
-        if callable(meth):
-            out = await meth(dict(frame))
-            return out if isinstance(out, dict) else {"ok": True, "detail": out}
-    client = getattr(rem, "_client", None)
-    if client is not None and hasattr(client, "location_provide_local"):
-        return await client.location_provide_local(frame)
-    raw = getattr(client or rem, "_request_frame", None)
-    if callable(raw):
-        reply = await raw("location_provide_local", **dict(frame))
-        if isinstance(reply, dict) and reply.get("op") == "error":
-            return {
-                "ok": False,
-                "http_status": 422,
-                "error": str(reply.get("code") or reply.get("error_code") or "location_error"),
-            }
-        return reply if isinstance(reply, dict) else {"ok": False, "http_status": 503}
-    return {"ok": False, "http_status": 503, "error": "location_unavailable"}
+async def _deliver_local_fix(request: Request, session_id: str, clean: dict[str, Any]) -> Response:
+    """Deliver a browser/web fix to an in-process session bound to X-Lop-Browser-Id.
 
-
-async def _cancel_via_remote(rem: Any, request_id: str, reason: str) -> dict[str, Any]:
-    for meth_name in ("cancel_location_request_local", "cancel_location_request"):
-        meth = getattr(rem, meth_name, None)
-        if callable(meth):
-            try:
-                out = await meth(request_id, reason)
-            except TypeError:
-                out = await meth(request_id)
-            return out if isinstance(out, dict) else {"ok": True}
-    client = getattr(rem, "_client", None)
-    if client is not None and hasattr(client, "location_cancel_local"):
-        return await client.location_cancel_local(request_id, reason)
-    raw = getattr(client or rem, "_request_frame", None)
-    if callable(raw):
-        reply = await raw("location_cancel_local", request_id=request_id, reason=reason)
-        if isinstance(reply, dict) and reply.get("op") == "error":
-            return {"ok": True, "status": "cancelled"}
-        return reply if isinstance(reply, dict) else {"ok": True}
-    return {"ok": True, "status": "cancelled"}
-
-
-async def _deliver_local_fix(
-    request: Request, session_id: str, clean: dict[str, Any]
-) -> Response:
+    Web prompts carry ``target_device_id = browserId``; the caller proves that
+    browser identity via ``X-Lop-Browser-Id`` (``^[A-Za-z0-9_-]{8,64}$``), which
+    becomes ``auth_device_id`` for broker target matching. Missing/invalid
+    headers pass ``auth_device_id=None`` so ``submit_fix`` refuses 403
+    ``target_mismatch`` without consuming the prompt; mobile prompts therefore
+    also fail closed here. Device ids in JSON bodies are never read. Non-local
+    sessions refuse ``409 session_not_local`` (never ``local_authority``).
+    """
     from local_operator.session.session import find_live_session
 
     sess = find_live_session(session_id)
-    if sess is not None:
-        out = await sess.submit_location_fix(dict(clean), local_authority=True)
-        return fix_result_response(out)
-
-    from local_operator.server.routes.desktop_sessions import host
-
-    try:
-        async with host(request).session(session_id, control_only=True) as bridge:
-            out = await _submit_via_remote(bridge.remote, dict(clean))
-    except HTTPException as exc:
-        status = exc.status_code if 400 <= int(exc.status_code) < 600 else 503
-        return JSONResponse({"error": "session_not_connected"}, status_code=status)
-    except KeyError:
-        return JSONResponse({"error": "unknown_or_closed_request"}, status_code=404)
-    except (ConnectionError, OSError, TimeoutError):
-        return JSONResponse({"error": "session_not_connected"}, status_code=503)
-    except RuntimeError as exc:
-        return JSONResponse({"error": str(exc)[:120] or "location_unavailable"}, status_code=503)
-    except ValueError:
-        return JSONResponse({"error": "invalid_fix"}, status_code=422)
+    if sess is None:
+        return JSONResponse(
+            {"error": "session_not_local", "code": "session_not_local"}, status_code=409
+        )
+    raw_bid = request.headers.get("x-lop-browser-id")
+    browser_id: str | None = None
+    if isinstance(raw_bid, str):
+        cand = raw_bid.strip()
+        if re.fullmatch(r"[A-Za-z0-9_-]{8,64}", cand):
+            browser_id = cand
+    out = await sess.submit_location_fix(dict(clean), auth_device_id=browser_id)
     return fix_result_response(out)
 
 
@@ -222,7 +180,9 @@ async def post_session_location(
 ) -> Response:
     if _oversized(request):
         return JSONResponse({"error": "body_too_large"}, status_code=413)
-    clean, err = validate_fix_submission_body(body, path_session_id=session_id)
+    clean, err = validate_fix_submission_body(
+        body, path_session_id=session_id, default_source="browser_geolocation"
+    )
     if err is not None:
         return err
     assert clean is not None
@@ -234,43 +194,46 @@ async def post_location_provide(request: Request, body: Any = Body(default=None)
     """P6 §15.6 alias delegating to the exact same session fix handler."""
     if _oversized(request):
         return JSONResponse({"error": "body_too_large"}, status_code=413)
-    if not isinstance(body, dict) or not isinstance(body.get("session_id"), str) or not body["session_id"].strip():
-        return JSONResponse({"error": "invalid_session_id"}, status_code=422)
-    sid = body["session_id"]
-    clean, err = validate_fix_submission_body(body, path_session_id=sid)
+    clean, err = validate_fix_submission_body(
+        body, path_session_id=None, default_source="browser_geolocation"
+    )
     if err is not None:
         return err
     assert clean is not None
-    return await _deliver_local_fix(request, sid, clean)
+    return await _deliver_local_fix(request, clean["session_id"], clean)
+
+
+async def _run_cancel(session_id: str, request_id: str, reason: str) -> Response:
+    from local_operator.session.session import find_live_session
+
+    sess = find_live_session(session_id)
+    if sess is not None:
+        try:
+            await sess.cancel_location_request(request_id, reason=reason)
+        except Exception:  # noqa: BLE001 — cancel is idempotent and never fails caller
+            pass
+    return JSONResponse({"ok": True, "status": "cancelled"})
 
 
 @router.post("/v1/desktop/location-cancel")
 async def post_location_cancel(request: Request, body: Any = Body(default=None)) -> Response:
     if _oversized(request):
         return JSONResponse({"error": "body_too_large"}, status_code=413)
-    if not isinstance(body, dict) or not set(body) <= {"session_id", "request_id", "reason"}:
-        return JSONResponse({"error": "invalid_fields"}, status_code=422)
-    sid = body.get("session_id")
-    rid = body.get("request_id")
-    reason = body.get("reason", "cancelled")
-    if not isinstance(sid, str) or not sid or not isinstance(rid, str) or not rid:
-        return JSONResponse({"error": "invalid_input"}, status_code=422)
-    if not isinstance(reason, str) or not reason:
-        return JSONResponse({"error": "invalid_input"}, status_code=422)
+    clean, err = validate_cancel_body(body)
+    if err is not None:
+        return err
+    assert clean is not None
+    return await _run_cancel(clean["session_id"], clean["request_id"], clean["reason"])
 
-    from local_operator.session.session import find_live_session
 
-    sess = find_live_session(sid)
-    if sess is not None:
-        out = await sess.cancel_location_request(rid, reason=reason)
-        return JSONResponse(out if isinstance(out, dict) else {"ok": True, "status": "cancelled"})
-
-    from local_operator.server.routes.desktop_sessions import host
-
-    try:
-        async with host(request).session(sid, control_only=True) as bridge:
-            out = await _cancel_via_remote(bridge.remote, rid, reason)
-    except Exception:  # noqa: BLE001 — cancel is idempotent even if session already closed
-        return JSONResponse({"ok": True, "status": "cancelled"})
-    return JSONResponse(out if isinstance(out, dict) else {"ok": True, "status": "cancelled"})
-
+@router.post("/v1/desktop/sessions/{session_id}/location-cancel")
+async def post_session_location_cancel(
+    session_id: str, request: Request, body: Any = Body(default=None)
+) -> Response:
+    if _oversized(request):
+        return JSONResponse({"error": "body_too_large"}, status_code=413)
+    clean, err = validate_cancel_body(body, path_session_id=session_id)
+    if err is not None:
+        return err
+    assert clean is not None
+    return await _run_cancel(clean["session_id"], clean["request_id"], clean["reason"])

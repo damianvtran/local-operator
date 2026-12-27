@@ -74,9 +74,7 @@ _DIGEST_VECTORS = [
 def test_location_digest_matches_cross_language_vectors(
     lat: float, lng: float, am: float, nonce: str, rm: int, expected: str
 ) -> None:
-    got = compute_location_digest(
-        lat=lat, lng=lng, accuracy_m=am, nonce=nonce, recorded_at_ms=rm
-    )
+    got = compute_location_digest(lat=lat, lng=lng, accuracy_m=am, nonce=nonce, recorded_at_ms=rm)
     assert got == expected
 
 
@@ -103,6 +101,7 @@ def test_ieee754_scale_matches_mobile_half_away_from_zero_formula() -> None:
 
 def test_location_signed_message_vector_and_extra_equivalence() -> None:
     digest_hex = "aac6dbfba83b19da2a5853a22c5fc943860d689ca91e42ff7834baf7d513941f"
+
     def _lp(s: str) -> bytes:
         b = s.encode("utf-8")
         return len(b).to_bytes(4, "big") + b

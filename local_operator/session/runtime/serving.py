@@ -1034,6 +1034,9 @@ class _PromptCommand:
     #: ADR 0009: the connection's surface, decided by the control server, or
     #: ``None`` for an in-process caller (``Session.prompt`` then stamps ``tui``).
     input_surface: str | None = None
+    #: Verified mobile install_id when this prompt came from a proved phone
+    #: transport (daemon `relay_auth_device_id` after X-Lop-Device-Key check).
+    location_device_id: str | None = None
     # Only the in-memory warm prompt carries this negotiation, not the spool.
     inline_ui: bool = False
     #: Set when this pre-durable command was handed to the successor inbox spool
@@ -5046,9 +5049,7 @@ class ServingSessionHandle(SessionHandle):
         unsubscribe_identity = bind_owner_identity(self._fold, self._session, on_projection)
         from local_operator.mobile.projection import bind_location_prompt
 
-        unsubscribe_location_prompt = bind_location_prompt(
-            self._fold, self._session, on_projection
-        )
+        unsubscribe_location_prompt = bind_location_prompt(self._fold, self._session, on_projection)
         unsubscribe_events = self._session.subscribe(handler)
 
         def unsubscribe() -> None:
@@ -5152,6 +5153,7 @@ class ServingSessionHandle(SessionHandle):
         _goal_context: tuple[str, int] | None = None,
         _file_admission: Any = None,
         input_surface: str | None = None,
+        location_device_id: str | None = None,
         inline_ui: bool = False,
         machine_input: bool = False,
         on_screen: bool = False,
@@ -5535,6 +5537,7 @@ class ServingSessionHandle(SessionHandle):
                     mesh_origin=mesh_origin,
                     _file_admission=_file_admission,
                     input_surface=input_surface,
+                    location_device_id=location_device_id,
                     inline_ui=inline_ui,
                     on_screen=on_screen,
                 )
@@ -5610,6 +5613,7 @@ class ServingSessionHandle(SessionHandle):
             mesh_origin=dict(mesh_origin) if mesh_origin is not None else None,
             _file_capture=file_capture,
             input_surface=input_surface,
+            location_device_id=location_device_id,
             inline_ui=inline_ui,
             on_screen=on_screen,
         )
@@ -7071,6 +7075,11 @@ class ServingSessionHandle(SessionHandle):
                             fields["mesh_origin"] = command.mesh_origin
                         if "input_surface" in parameters and command.input_surface is not None:
                             fields["input_surface"] = command.input_surface
+                        if (
+                            "location_device_id" in parameters
+                            and command.location_device_id is not None
+                        ):
+                            fields["location_device_id"] = command.location_device_id
                         if "inline_ui" in parameters and (
                             command.inline_ui or command.input_surface == "tui"
                         ):
@@ -7256,6 +7265,7 @@ class ServingSessionHandle(SessionHandle):
         inline_ui: bool = False,
         machine_input: bool = False,
         on_screen: bool = False,
+        location_device_id: str | None = None,
     ) -> str:
         # ``owner_typed``: see ``prompt`` — False for a remote connection's steer.
         # ``mesh_origin``: see ``prompt`` — the receiver-minted stamp, carried to
@@ -7347,6 +7357,7 @@ class ServingSessionHandle(SessionHandle):
                     input_surface=input_surface,
                     inline_ui=inline_ui,
                     on_screen=on_screen,
+                    location_device_id=location_device_id,
                 )
             )
             receipt, raise_successor = await self._await_steer_admission(admission)
@@ -7445,6 +7456,7 @@ class ServingSessionHandle(SessionHandle):
         inline_ui: bool = False,
         machine_input: bool = False,
         on_screen: bool = False,
+        location_device_id: str | None = None,
     ) -> tuple[str, bool]:
         """The admission half of :meth:`steer`, once its blocks are decoded.
 
@@ -7605,6 +7617,8 @@ class ServingSessionHandle(SessionHandle):
             fields["_file_capture"] = file_capture
         if "input_surface" in parameters and input_surface is not None:
             fields["input_surface"] = input_surface
+        if "location_device_id" in parameters and location_device_id is not None:
+            fields["location_device_id"] = location_device_id
         try:
             if "inline_ui" in parameters and (inline_ui or input_surface == "tui"):
                 fields["inline_ui"] = inline_ui
@@ -9139,7 +9153,7 @@ class ServingSessionHandle(SessionHandle):
         *,
         auth_device_id: str | None = None,
         cert_device_id: str | None = None,
-        local_authority: bool = False,
+        sig_verified: bool = False,
     ) -> dict[str, Any]:
         submit = getattr(self._session, "submit_location_fix", None)
         if not callable(submit):
@@ -9149,11 +9163,11 @@ class ServingSessionHandle(SessionHandle):
                 "error": "location_unavailable",
                 "http_status": 503,
             }
-        return await submit(
+        return await cast(Any, submit)(
             frame,
             auth_device_id=auth_device_id,
             cert_device_id=cert_device_id,
-            local_authority=local_authority,
+            sig_verified=sig_verified,
         )
 
     @_on_session_loop
@@ -9163,7 +9177,7 @@ class ServingSessionHandle(SessionHandle):
         cancel = getattr(self._session, "cancel_location_request", None)
         if not callable(cancel):
             return {"ok": True, "status": "cancelled"}
-        return await cancel(request_id, reason=reason, by_device_id=by_device_id)
+        return await cast(Any, cancel)(request_id, reason=reason, by_device_id=by_device_id)
 
     def note_answer_surface(self, ask_id: str | None, surface: str) -> Callable[[], None] | None:
         """ADR 0009 R10: record which surface answered, before the answer lands.

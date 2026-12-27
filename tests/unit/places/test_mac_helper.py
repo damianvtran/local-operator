@@ -52,7 +52,30 @@ async def test_capture_local_mac_fix_success_and_error_mapping(tmp_path: Path) -
     assert caught.value.code == "os_permission_denied"
 
 
-def test_find_location_helper_honours_env_override(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    helper = _fake_helper(tmp_path, 'echo \'{"ok":true}\'')
+def test_find_location_helper_ignores_untrusted_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S-9: LOP_LOCATION_HELPER is NEVER honoured — no env var picks code we execute."""
+    helper = _fake_helper(tmp_path, "echo ok")
     monkeypatch.setenv("LOP_LOCATION_HELPER", str(helper))
-    assert mac_helper.find_location_helper() == helper
+    found = mac_helper.find_location_helper(config_dir=tmp_path / "cfg")
+    assert found != helper.resolve()
+
+
+def test_ensure_location_helper_non_darwin_returns_none_without_io(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(mac_helper.sys, "platform", "linux")
+    cfg = tmp_path / "cfg"
+    assert mac_helper.ensure_location_helper(cfg) is None
+    assert not (cfg / "bin").exists()
+
+
+@pytest.mark.asyncio
+async def test_capture_local_mac_fix_off_macos_raises_unsupported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(mac_helper.sys, "platform", "win32")
+    with pytest.raises(mac_helper.MacLocationError) as caught:
+        await mac_helper.capture_local_mac_fix(config_dir=tmp_path)
+    assert caught.value.code == "unsupported_platform"

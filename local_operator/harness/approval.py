@@ -376,6 +376,7 @@ GATE_SPECS: Mapping[str, ApprovalGateSpec] = MappingProxyType(
             person_only=True,
             plain_text_detail=True,
             detail_review=True,
+            one_shot=True,
         ),
         GOOGLE_WORKSPACE_CONSENT_GATE: ApprovalGateSpec(
             name=GOOGLE_WORKSPACE_CONSENT_GATE,
@@ -714,7 +715,20 @@ def transition_authority(command: str, args: str, *, approved: bool | None = Non
 #: from ``server.py``'s own dispatch source and asserts the two are equal, so a
 #: coder who adds an op that reaches a sink fails the suite rather than shipping
 #: an unguarded way to loosen a running gate.
-AUTHORITY_OPS = frozenset({"slash", "slash_result", "approval_answer", "bridge_decide", "location_provide"})
+AUTHORITY_OPS = frozenset({"slash", "slash_result", "approval_answer", "bridge_decide"})
+
+#: Location fix/cancel ops that must carry authority before reaching a broker,
+#: but are NOT gate-loosening sink methods in ``server.py``'s slash/approvals
+#: dispatch (they stay off ``op_chain`` and are admitted by
+#: ``RuntimeServer._location_authority_admitted`` on every connection kind).
+LOCATION_AUTHORITY_OPS = frozenset(
+    {
+        "location_provide",
+        "location_provide_local",
+        "location_cancel",
+        "location_cancel_local",
+    }
+)
 
 #: The control ops that ANSWER a queued ask (or its legacy mirrored card).
 #:
@@ -735,37 +749,22 @@ ASK_ANSWER_OPS = frozenset(
 
 
 def frame_authority(frame: dict[str, Any]) -> Authority | None:
-    """The class of a control FRAME, or ``None`` when the op carries no class.
+    """The authority class of a control frame, or ``None`` for ordinary ops.
 
-    The one place that knows which field of which op carries the transition: a
-    ``slash``/``slash_result`` frame names a command and its arguments, an
-    ``approval_answer`` frame names a verdict, and every other op is ordinary by
-    construction. Callers that only care about the refusal (the runtime) and
-    callers that only care about the presentation (the console) both ask here,
-    so neither can invent its own reading of what a frame means.
+    Location fix/cancel ops always classify as ``"authority-increasing"`` so
+    ``attach_client``/``daemon`` attach spawn-capability proofs; ``server.py``
+    admits them via ``_location_authority_admitted`` before ``AUTHORITY_OPS``.
     """
     op = frame.get("op")
+    if op in LOCATION_AUTHORITY_OPS:
+        return "authority-increasing"
     if op not in AUTHORITY_OPS:
         return None
     if op == "approval_answer":
-        # Truthiness rather than ``is True``: the dispatch reads this field in a
-        # boolean position, so anything truthy IS an approval and must be judged
-        # as one. ``False`` — and an absent value, which fails the dispatch on
-        # its own — stays ordinary, so denying a card keeps working everywhere.
         return transition_authority("", "", approved=bool(frame.get("approved")))
     if op == "bridge_decide":
-        # TB-02 (design memo §2): BOTH words are authority-increasing — this
-        # DIVERGES from approval_answer's asymmetry on purpose. A bridge deny is
-        # not a local gate settling in the safe direction; it is a statement of
-        # the operator's will to a third party that can suppress a legitimate
-        # request — so a deny carries exactly the authority an approve does.
         return transition_authority("", "", approved=True)
-    if op == "location_provide":
-        # Supplying device GPS coordinates is authority-increasing (reveals a
-        # person's location and triggers map lookups). ``location_cancel``
-        # carries no location and stays ordinary (absent from AUTHORITY_OPS).
-        return transition_authority("", "", approved=True)
-    return transition_authority(str(frame.get("command", "")), str(frame.get("args", "")))
+    return "authority-increasing"
 
 
 def signature_target(frame: dict[str, Any]) -> tuple[str, str] | None:
@@ -1975,6 +1974,7 @@ __all__ = [
     "APPROVALS_LOOSENING_WORDS",
     "AUTO_MODE_EFFECT",
     "AUTHORITY_OPS",
+    "LOCATION_AUTHORITY_OPS",
     "ApprovalGate",
     "ApprovalGateSpec",
     "ApprovalUnavailableError",

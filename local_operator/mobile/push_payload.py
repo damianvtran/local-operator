@@ -866,7 +866,10 @@ def location_request_payload(
     (``location_prompt`` in ``FrontendSessionState``), never silent background GPS.
     Kept outside ``PUSH_KINDS`` so the completion-kind contract fixture is unchanged.
     """
-    alert = {"title": "Location requested", "body": "Approve sharing your location for your Local Operator session"}
+    alert = {
+        "title": "Location requested",
+        "body": "Approve sharing your location for your Local Operator session",
+    }
     payload: dict[str, Any] = {
         "v": PAYLOAD_VERSION,
         "type": TYPE_COMPLETION,

@@ -3238,7 +3238,9 @@ class AttachClient:
         reply = await self._request_frame("location_provide_local", **clean)
         return dict(reply) if isinstance(reply, dict) else {"ok": False, "detail": reply}
 
-    async def location_cancel_local(self, request_id: str, reason: str = "cancelled") -> dict[str, Any]:
+    async def location_cancel_local(
+        self, request_id: str, reason: str = "cancelled"
+    ) -> dict[str, Any]:
         reply = await self._request_frame(
             "location_cancel_local", request_id=str(request_id), reason=str(reason or "cancelled")
         )

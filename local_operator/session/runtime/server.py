@@ -8116,6 +8116,52 @@ class RuntimeServer:
             watching.add("viewer")
         return frozenset(watching)
 
+    def _location_authority_admitted(self, frame: dict[str, Any], conn: _ClientConn) -> bool:
+        """Admission gate for location fix/cancel ops on EVERY connection kind.
+
+        Why separate from ``AUTHORITY_OPS``: ``location_cancel*`` and
+        ``location_provide_local`` are NOT authority-loosening transitions in
+        ``harness.approval.AUTHORITY_OPS`` (pinning ``derived == AUTHORITY_OPS``
+        in ``test_approval_authority_seam``), yet an unproven bare ``attach``
+        socket must never settle a parked location prompt or cancel one.
+
+        Admitted callers:
+        - This runtime's spawn-capability proof (``operator_cap``), e.g. trusted
+          local desktop/bridge host that spawned this runtime.
+        - The daemon connection kind (``conn.kind == "daemon"``); daemon forwards
+          ``relay_auth_device_id`` ONLY after verifying ``X-Lop-Device`` +
+          ``X-Lop-Device-Key`` itself.
+        - ``location_provide`` carrying a verified hardware-key/operator
+          signature on this exact frame and fix digest. Records the verified
+          ``(request_id, operator_sig)`` pair in RAM (consumed once by
+          ``_dispatch``) so ``operator_cert.device_id`` is trusted ONLY for a
+          signature-verified frame, never a body/cert field attached to a
+          capability-only frame.
+        """
+        capability = request_proof_ok(
+            supplied=frame.get("operator_cap"),
+            held=self._operator_cap,
+            client_nonce=conn.operator_nonce,
+            server_salt=conn.operator_salt,
+        )
+        if capability or conn.kind == "daemon":
+            return True
+        op = frame.get("op")
+        if op == "location_provide" and frame.get("operator_sig") is not None:
+            signature, _challenge = self._operator_signature_check(frame, conn)
+            if signature is True:
+                pairs = getattr(self, "_loc_sig_ok_pairs", None)
+                if pairs is None:
+                    pairs = self._loc_sig_ok_pairs = set()
+                pairs.add(
+                    (
+                        str(frame.get("request_id") or ""),
+                        str(frame.get("operator_sig") or ""),
+                    )
+                )
+                return True
+        return False
+
     def _authority_admitted(self, frame: dict[str, Any], conn: _ClientConn) -> bool:
         """Whether this frame may reach an authority-INCREASING sink.
 
@@ -8139,6 +8185,13 @@ class RuntimeServer:
         is judged before anything is dispatched, so a refused request cannot
         have had a partial effect on the way to being refused.
         """
+        if frame.get("op") in (
+            "location_provide",
+            "location_provide_local",
+            "location_cancel",
+            "location_cancel_local",
+        ):
+            return self._location_authority_admitted(frame, conn)
         if frame.get("op") not in _AUTHORITY_OPS:
             return True
         authority = frame_authority(frame)
@@ -8312,11 +8365,11 @@ class RuntimeServer:
                 ):
                     return False, str(challenge)
                 loc_extra = compute_location_digest(
-                    lat=_lat,
-                    lng=_lng,
-                    accuracy_m=_acc,
-                    nonce=_nonce,
-                    recorded_at_ms=_rm,
+                    lat=cast(Any, _lat),
+                    lng=cast(Any, _lng),
+                    accuracy_m=cast(Any, _acc),
+                    nonce=cast(str, _nonce),
+                    recorded_at_ms=cast(int, _rm),
                 )
             except Exception:  # noqa: BLE001 — fail closed, challenge spent
                 return False, str(challenge)
@@ -8808,7 +8861,7 @@ class RuntimeServer:
                     raise ValueError(_site_old_signer_refusal())
                 raise (
                     OperatorAuthorityRequired(trigger=op)
-                    if anchored
+                    if (anchored or op.startswith("location_"))
                     else OperatorAuthorityUnconfigured(trigger=op)
                 )
             # Attach clients are followers: rebinding the owner's conversation
@@ -9194,8 +9247,16 @@ class RuntimeServer:
                 # loosening is whatever the client chose. All four are baked into
                 # the signed message, so a challenge cannot be moved between them.
                 action = str(frame.get("action") or "")
-                if action not in ("loosen", "approve", "decide", "location", answer_proof.CHALLENGE_ACTION):
-                    raise ValueError("action must be 'loosen', 'approve', 'decide', 'location' or 'answer'")
+                if action not in (
+                    "loosen",
+                    "approve",
+                    "decide",
+                    "location",
+                    answer_proof.CHALLENGE_ACTION,
+                ):
+                    raise ValueError(
+                        "action must be 'loosen', 'approve', 'decide', 'location' or 'answer'"
+                    )
                 if action == answer_proof.CHALLENGE_ACTION and not _is_phone_relay(conn):
                     # A signed answer counts only on the phone relay's own
                     # connection, so a challenge for one is worth nothing anywhere
@@ -10711,12 +10772,20 @@ class RuntimeServer:
             )
         if deliver is not None and _accepts_kw(self._dispatch, "deliver"):
             kwargs["deliver"] = deliver
-        if op in ("location_provide", "location_cancel"):
-            # Only this daemon's own phone-relay socket may carry daemon-stamped
-            # transport device identity; a body-supplied copy on any other
-            # connection kind is stripped before _dispatch sees it.
-            if conn.kind != "daemon" and "relay_auth_device_id" in frame:
-                frame = {k: v for k, v in frame.items() if k != "relay_auth_device_id"}
+        # Strip caller-asserted transport/local identity fields before any
+        # dispatch. `relay_auth_device_id` survives ONLY from the daemon socket
+        # kind (which derives it from verified X-Lop-Device + X-Lop-Device-Key);
+        # `local_device_id` is never a verified transport fact on any socket.
+        _untrusted_loc_keys = (
+            "local_device_id",
+            "local_authority",
+            "transport_device_id",
+            "location_device_id",
+        )
+        if conn.kind != "daemon":
+            _untrusted_loc_keys = _untrusted_loc_keys + ("relay_auth_device_id",)
+        if any(k in frame for k in _untrusted_loc_keys):
+            frame = {k: v for k, v in frame.items() if k not in _untrusted_loc_keys}
         return await self._dispatch(op, frame, **kwargs)
 
     async def _dispatch(
@@ -10886,6 +10955,14 @@ class RuntimeServer:
                 # connection, probed like ``owner_typed``; a handle without the
                 # keyword keeps its exact old call shape.
                 fields["input_surface"] = authority.input_surface
+            if (
+                authority.kind == "daemon"
+                and "location_device_id" in parameters
+                and isinstance(frame.get("relay_auth_device_id"), str)
+            ):
+                _raw_loc_dev = str(frame["relay_auth_device_id"]).strip()
+                if re.fullmatch(r"[A-Za-z0-9_-]{1,128}", _raw_loc_dev):
+                    fields["location_device_id"] = _raw_loc_dev
             # A terminal behind a socket isn't the in-process TUI. Pass an
             # explicit False for a legacy attach to suppress the local default.
             if "inline_ui" in parameters and authority.input_surface in {
@@ -10957,6 +11034,14 @@ class RuntimeServer:
                 # Same rule as the prompt op above: a phone steer into a
                 # desk-started run makes that run mobile-origin.
                 fields["input_surface"] = authority.input_surface
+            if (
+                authority.kind == "daemon"
+                and "location_device_id" in parameters
+                and isinstance(frame.get("relay_auth_device_id"), str)
+            ):
+                _raw_loc_dev = str(frame["relay_auth_device_id"]).strip()
+                if re.fullmatch(r"[A-Za-z0-9_-]{1,128}", _raw_loc_dev):
+                    fields["location_device_id"] = _raw_loc_dev
             if "inline_ui" in parameters and authority.input_surface in {
                 "desktop",
                 "mobile",
@@ -11211,16 +11296,32 @@ class RuntimeServer:
                 return AckDetail(
                     "location_unavailable",
                     {},
-                    {"ok": False, "status": "location_unavailable", "error": "location_unavailable", "code": "location_unavailable", "http_status": 503},
+                    {
+                        "ok": False,
+                        "status": "location_unavailable",
+                        "error": "location_unavailable",
+                        "code": "location_unavailable",
+                        "http_status": 503,
+                    },
                 )
-            if is_local_http:
-                raw_local_dev = frame.get("local_device_id")
-                auth_dev = raw_local_dev if isinstance(raw_local_dev, str) and raw_local_dev else (frame.get("relay_auth_device_id") if isinstance(frame.get("relay_auth_device_id"), str) and frame.get("relay_auth_device_id") else None)
-            else:
-                raw_dev = frame.get("relay_auth_device_id")
-                auth_dev = raw_dev if isinstance(raw_dev, str) and raw_dev else None
+            # `relay_auth_device_id` was stripped above on every non-daemon
+            # connection, so reading it here can only observe daemon-stamped
+            # verified identity. NEVER read `local_device_id` from caller frame.
+            raw_dev = frame.get("relay_auth_device_id")
+            auth_dev = raw_dev if isinstance(raw_dev, str) and raw_dev else None
+            # `operator_cert` is trusted ONLY when this frame's `operator_sig`
+            # was verified by `_location_authority_admitted` (consumable pair).
+            sig_verified = False
+            sig_pairs = getattr(self, "_loc_sig_ok_pairs", None)
+            pair = (
+                str(frame.get("request_id") or ""),
+                str(frame.get("operator_sig") or ""),
+            )
+            if sig_pairs is not None and frame.get("operator_sig") and pair in sig_pairs:
+                sig_pairs.discard(pair)
+                sig_verified = True
             cert_dev = None
-            if not is_local_http and isinstance(frame.get("operator_cert"), str):
+            if sig_verified and isinstance(frame.get("operator_cert"), str):
                 try:
                     cert_obj = operator_verify.read_device_cert(frame["operator_cert"])
                     cd_val = getattr(cert_obj, "device_id", None)
@@ -11232,9 +11333,9 @@ class RuntimeServer:
                 call_kw["auth_device_id"] = auth_dev
             if _accepts_kw(submit, "cert_device_id"):
                 call_kw["cert_device_id"] = cert_dev
-            if _accepts_kw(submit, "local_authority"):
-                call_kw["local_authority"] = bool(is_local_http)
-            out = await submit(frame, **call_kw)
+            if _accepts_kw(submit, "sig_verified"):
+                call_kw["sig_verified"] = sig_verified
+            out = await cast(Any, submit)(frame, **call_kw)
             out_d: dict[str, Any] = dict(out) if isinstance(out, dict) else {}
             out_d.pop("attention", None)
             if is_local_http:
@@ -11248,7 +11349,11 @@ class RuntimeServer:
                 return AckDetail(
                     "ignored_stale",
                     {},
-                    {"ok": True, "status": "ignored_stale", "request_id": str(frame.get("request_id") or "")},
+                    {
+                        "ok": True,
+                        "status": "ignored_stale",
+                        "request_id": str(frame.get("request_id") or ""),
+                    },
                 )
             code = str(out_d.get("error") or out_d.get("code") or st or "location_refused")
             return AckDetail(
@@ -11269,8 +11374,13 @@ class RuntimeServer:
                 return AckDetail("cancelled", {}, {"ok": True, "status": "cancelled"})
             ckw: dict[str, Any] = {}
             if _accepts_kw(cancel, "reason"):
-                ckw["reason"] = str(frame.get("reason") or "cancelled")
-            out = await cancel(str(frame.get("request_id") or ""), **ckw)
+                ckw["reason"] = str(
+                    frame.get("reason") or frame.get("cancel_reason") or "cancelled"
+                )
+            _cd_dev = frame.get("relay_auth_device_id")
+            if isinstance(_cd_dev, str) and _cd_dev.strip() and _accepts_kw(cancel, "by_device_id"):
+                ckw["by_device_id"] = _cd_dev.strip()
+            out = await cast(Any, cancel)(str(frame.get("request_id") or ""), **ckw)
             out_d = dict(out) if isinstance(out, dict) else {"ok": True, "status": "cancelled"}
             out_d.pop("attention", None)
             return AckDetail("cancelled", {}, {k: v for k, v in out_d.items() if k != "detail"})

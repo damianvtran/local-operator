@@ -65,6 +65,7 @@ from local_operator.config_writer import config_write_lock, serialized_config_wr
 from local_operator.i18n import catalogues as _catalogues
 from local_operator.i18n import runtime as _i18n_runtime
 from local_operator.i18n import text as _i18n_text
+from local_operator.i18n.keys import places_settings as _ps
 from local_operator.i18n.keys import wire_aida_cadence as _ac
 from local_operator.i18n.keys import wire_console as _cs
 from local_operator.i18n.keys import wire_guard_work_safety as _gws
@@ -81,7 +82,6 @@ from local_operator.i18n.keys import wire_settings_heavy_jobs_scope as _hjs
 from local_operator.i18n.keys import wire_settings_hub_defaults as _hd
 from local_operator.i18n.keys import wire_settings_hub_org as _ho
 from local_operator.i18n.keys import wire_settings_keymap as _wk
-from local_operator.i18n.keys import places_settings as _ps
 from local_operator.i18n.keys import wire_settings_network_forge as _nf
 from local_operator.i18n.keys import wire_settings_network_preauth as _np
 from local_operator.i18n.keys import wire_settings_recovery_probe as _rp
@@ -7409,11 +7409,23 @@ SETTINGS: tuple[Setting, ...] = (
         default="ask",
         help=_t(_ps.location_access_help()),
         choices=(
-            Choice("ask", _t(_ps.location_access_choice_ask_label()), _t(_ps.location_access_choice_ask_description())),
-            Choice("allow", _t(_ps.location_access_choice_allow_label()), _t(_ps.location_access_choice_allow_description())),
-            Choice("deny", _t(_ps.location_access_choice_deny_label()), _t(_ps.location_access_choice_deny_description())),
+            Choice(
+                "ask",
+                _t(_ps.location_access_choice_ask_label()),
+                _t(_ps.location_access_choice_ask_description()),
+            ),
+            Choice(
+                "allow",
+                _t(_ps.location_access_choice_allow_label()),
+                _t(_ps.location_access_choice_allow_description()),
+            ),
+            Choice(
+                "deny",
+                _t(_ps.location_access_choice_deny_label()),
+                _t(_ps.location_access_choice_deny_description()),
+            ),
         ),
-        synonyms=("gps", "geolocation", "where am i", "my position")
+        synonyms=("gps", "geolocation", "where am i", "my position"),
     ),
     Setting(
         key="privacy.location_precision",
@@ -7424,11 +7436,23 @@ SETTINGS: tuple[Setting, ...] = (
         default="balanced",
         help=_t(_ps.location_precision_help()),
         choices=(
-            Choice("coarse", _t(_ps.location_precision_choice_coarse_label()), _t(_ps.location_precision_choice_coarse_description())),
-            Choice("balanced", _t(_ps.location_precision_choice_balanced_label()), _t(_ps.location_precision_choice_balanced_description())),
-            Choice("precise", _t(_ps.location_precision_choice_precise_label()), _t(_ps.location_precision_choice_precise_description())),
+            Choice(
+                "coarse",
+                _t(_ps.location_precision_choice_coarse_label()),
+                _t(_ps.location_precision_choice_coarse_description()),
+            ),
+            Choice(
+                "balanced",
+                _t(_ps.location_precision_choice_balanced_label()),
+                _t(_ps.location_precision_choice_balanced_description()),
+            ),
+            Choice(
+                "precise",
+                _t(_ps.location_precision_choice_precise_label()),
+                _t(_ps.location_precision_choice_precise_description()),
+            ),
         ),
-        synonyms=("granularity", "detail level", "fine or coarse")
+        synonyms=("granularity", "detail level", "fine or coarse"),
     ),
     Setting(
         key="privacy.location_ip_fallback",
@@ -7438,7 +7462,7 @@ SETTINGS: tuple[Setting, ...] = (
         kind=Kind.BOOL,
         default=False,
         help=_t(_ps.location_ip_fallback_help()),
-        synonyms=("wifi area", "ip-based", "cell area")
+        synonyms=("wifi area", "ip-based", "cell area"),
     ),
 )
 

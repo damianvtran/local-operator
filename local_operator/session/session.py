@@ -143,11 +143,11 @@ from local_operator.harness.loop import (
 from local_operator.harness.message_types import (
     ASK_RELAY_MESSAGE_TYPE,
     ASK_RESPONSE_MESSAGE_TYPE,
-    LOCATION_RESPONSE_MESSAGE_TYPE,
     ASK_TIMEOUT_MESSAGE_TYPE,
     ASK_WITHDRAWN_MESSAGE_TYPE,
     DIVERGENCE_NOTICE_MESSAGE_TYPE,
     HUB_MESSAGE_TYPE,
+    LOCATION_RESPONSE_MESSAGE_TYPE,
     OWED_REPLY_REMINDER_MESSAGE_TYPE,
     PEER_DELIVERABLE_CUSTOM_TYPES,
     PEER_FAMILY_INPUT_TYPES,
@@ -2242,6 +2242,35 @@ def _stamp_input_surface(message: Any, surface: str) -> None:
     payload = dict(getattr(message, "provider_payload", None) or {})
     payload[INPUT_SURFACE_KEY] = _input_surface(surface)
     message.provider_payload = payload
+
+
+#: Verified phone ``install_id`` carrier on user rows, parallel to
+#: ``INPUT_SURFACE_KEY``. Stamped ONLY from server transport facts (never from
+#: prompt JSON body); read by ``_location_origin_for_turn`` so device location
+#: targets the exact originating phone instead of ``phones[0]``.
+LOCATION_DEVICE_ID_KEY = "lop_location_device_id"
+_LOCATION_DEVICE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+
+
+def _stamp_location_device_id(message: Any, device_id: str | None) -> None:
+    if not isinstance(device_id, str):
+        return
+    clean = device_id.strip()
+    if not _LOCATION_DEVICE_ID_RE.fullmatch(clean):
+        return
+    payload = dict(getattr(message, "provider_payload", None) or {})
+    payload[LOCATION_DEVICE_ID_KEY] = clean
+    message.provider_payload = payload
+
+
+def _location_device_id_of(message: Any) -> str | None:
+    payload = getattr(message, "provider_payload", None)
+    if not isinstance(payload, Mapping):
+        return None
+    raw = payload.get(LOCATION_DEVICE_ID_KEY)
+    if isinstance(raw, str) and _LOCATION_DEVICE_ID_RE.fullmatch(raw.strip()):
+        return raw.strip()
+    return None
 
 
 def _stamp_on_screen_turn(message: Any) -> None:
@@ -7140,6 +7169,7 @@ class Session:
         #: approval or picker answer), or ``None`` for a run with none so far.
         #: Reset at every pipeline head beside ``_run_started_at``.
         self._run_input_surface: str | None = None
+        self._run_location_device_id: str | None = None
         self._run_inline_ui_viewer_capable = False
         #: The conversation's LAST DRIVER, which a run with no human input (a
         #: wake, a job result, a peer or channel message) inherits. ``None`` means
@@ -16609,6 +16639,7 @@ class Session:
         mesh_origin: Mapping[str, Any] | None = None,
         _file_capture: Any = ...,
         input_surface: str | None = None,
+        location_device_id: str | None = None,
         inline_ui: bool | None = None,
         on_screen: bool = False,
     ) -> None:
@@ -16969,6 +17000,7 @@ class Session:
             if not harness_injected:
                 effective_surface = input_surface or "tui"
                 _stamp_input_surface(user, effective_surface)
+                _stamp_location_device_id(user, location_device_id)
                 user._guard_direct_input = bool(
                     owner_typed
                     and not machine_input
@@ -17128,6 +17160,7 @@ class Session:
         mesh_origin: Mapping[str, Any] | None = None,
         _file_capture: Any = ...,
         input_surface: str | None = None,
+        location_device_id: str | None = None,
         inline_ui: bool | None = None,
         on_screen: bool = False,
     ) -> None:
@@ -17230,6 +17263,7 @@ class Session:
         if not harness_injected:
             effective_surface = input_surface or "tui"
             _stamp_input_surface(message, effective_surface)
+            _stamp_location_device_id(message, location_device_id)
             message._guard_direct_input = bool(
                 owner_typed
                 and not machine_input
@@ -18469,6 +18503,7 @@ class Session:
         stamped = _input_surface_of(message)
         if stamped is not None and getattr(message, "role", None) == "user":
             self._run_input_surface = stamped
+            self._run_location_device_id = _location_device_id_of(message)
             self._location_turn_seq = getattr(self, "_location_turn_seq", 0) + 1
             broker = getattr(self, "_places_broker", None)
             if broker is not None:
@@ -19208,15 +19243,18 @@ class Session:
             return
         self._spawn_background(self._prompt_messages(list(messages), opener="ask"))
 
-
     # -- Location broker (Radient ``places`` tool, RAM-only coordinates) ---------
 
     def _location_origin_for_turn(self) -> dict[str, Any]:
         surface = str(getattr(self, "_run_input_surface", "") or "").lower()
         if surface == "mobile":
-            return {"kind": "mobile", "label": "your phone"}
-        if surface in ("web", "browser"):
-            return {"kind": "web", "label": "this browser"}
+            out: dict[str, Any] = {"kind": "mobile", "label": "your phone"}
+            dev_id = str(getattr(self, "_run_location_device_id", "") or "").strip()
+            if dev_id:
+                out["device_id"] = dev_id
+            return out
+        if surface in ("web", "browser", "remote", "unknown"):
+            return {"kind": "remote_unknown", "label": "your location"}
         return {"kind": "desktop", "label": "this Mac"}
 
     def _publish_location_prompt(self, prompt: dict[str, Any] | None) -> None:
@@ -19241,12 +19279,13 @@ class Session:
         broker = getattr(self, "_places_broker", None)
         if broker is not None:
             return broker
-        from local_operator.places.broker import LocationBroker
         from local_operator.paths import config_dir as _default_config_dir
+        from local_operator.places.broker import LocationBroker
 
+        sess_cfg = getattr(self, "_config_dir", None) or getattr(self, "config_dir", None)
         broker = LocationBroker(
             self.session_id,
-            Path(_default_config_dir()),
+            Path(str(sess_cfg)) if sess_cfg is not None else Path(_default_config_dir()),
             # Raw host person gate (same seam as ToolContext.person_approval):
             # never the auto-approving tool wrapper, so only a person's Allow
             # can cause ``record_grant`` to persist a device receipt.
@@ -19271,7 +19310,8 @@ class Session:
         if self._disposed or not messages:
             return
         batch = [
-            m for m in messages
+            m
+            for m in messages
             if getattr(m, "custom_type", None) == LOCATION_RESPONSE_MESSAGE_TYPE
             and isinstance(getattr(m, "details", None), dict)
         ]
@@ -19315,7 +19355,7 @@ class Session:
         *,
         auth_device_id: str | None = None,
         cert_device_id: str | None = None,
-        local_authority: bool = False,
+        sig_verified: bool = False,
     ) -> dict[str, Any]:
         """Consume one validated fix into the session broker (session loop)."""
         from local_operator.places.broker import LocationSubmitError
@@ -19324,16 +19364,18 @@ class Session:
         cur_loop = asyncio.get_running_loop()
         broker_loop = getattr(broker, "_loop", None)
         if broker_loop is not None and broker_loop.is_running() and broker_loop is not cur_loop:
+
             async def _hop() -> dict[str, Any]:
                 return await self.submit_location_fix(
                     frame,
                     auth_device_id=auth_device_id,
                     cert_device_id=cert_device_id,
-                    local_authority=local_authority,
+                    sig_verified=sig_verified,
                 )
 
             return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(_hop(), broker_loop))
-        relay_dev = frame.get("relay_auth_device_id")
+        raw_sid = frame.get("session_id")
+        clean_sid = raw_sid.strip() if isinstance(raw_sid, str) and raw_sid.strip() else None
         try:
             out = broker.submit_fix(
                 request_id=str(frame.get("request_id") or ""),
@@ -19344,20 +19386,20 @@ class Session:
                 recorded_at_ms=frame.get("recorded_at_ms"),
                 source=str(frame.get("source") or "ios_corelocation"),
                 auth_device_id=auth_device_id,
-                transport_device_id=relay_dev if isinstance(relay_dev, str) else None,
                 cert_device_id=cert_device_id,
-                local_authority=bool(local_authority),
+                sig_verified=bool(sig_verified),
+                session_id=clean_sid,
                 os_reduced_accuracy=bool(frame.get("os_reduced_accuracy") or False),
             )
         except LocationSubmitError as exc:
             already = exc.http_status == 409 and str(exc) == "already_settled"
-            code = "already_settled" if already else exc.code
+            status_word = "already_settled" if already else exc.code
             return {
                 "ok": False,
                 "consumed": False,
-                "status": code,
-                "error": code,
-                "code": code,
+                "status": status_word,
+                "error": exc.code,
+                "code": exc.code,
                 "http_status": exc.http_status,
                 "request_id": str(frame.get("request_id") or ""),
                 **({"already_settled": True} if already else {}),
@@ -19375,12 +19417,15 @@ class Session:
         cur_loop = asyncio.get_running_loop()
         broker_loop = getattr(broker, "_loop", None)
         if broker_loop is not None and broker_loop.is_running() and broker_loop is not cur_loop:
+
             async def _hop_cancel() -> dict[str, Any]:
                 return await self.cancel_location_request(
                     request_id, reason=reason, by_device_id=by_device_id
                 )
 
-            return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(_hop_cancel(), broker_loop))
+            return await asyncio.wrap_future(
+                asyncio.run_coroutine_threadsafe(_hop_cancel(), broker_loop)
+            )
         return broker.cancel_request(
             str(request_id or ""), reason=str(reason or "cancelled"), by_device_id=by_device_id
         )
@@ -32720,6 +32765,7 @@ class Session:
         # ADR 0009: origin is per run, so the previous run's human input never
         # labels this one (a wake after a phone prompt inherits it instead).
         self._run_input_surface = None
+        self._run_location_device_id = None
         self._run_inline_ui_viewer_capable = False
         # A clean boundary for the inline-UI latch floor: the id of the human
         # user message that OPENS this run (None for a wake/cadence/steer-only
@@ -36820,6 +36866,19 @@ class Session:
             has_ui=self._has_ui,
             resolve_internal_url=self._skill_resolver,
             request_approval=self._tool_approval_gate(),
+            # One shared LocationBroker per root session (prompt->fix->resume seam).
+            # Child/constrained sessions omit it (and omit places) rather than minting
+            # an isolated broker whose prompt nobody can answer on this runtime.
+            places_broker_provider=(
+                self._ensure_location_broker
+                if (
+                    not self._parent_session_id
+                    and self._job_id is None
+                    and self._confinement_root is None
+                    and self._shell_write_root is None
+                )
+                else None
+            ),
             # The host still decides tool-raised gates under --yolo: inline
             # for a measured music upload, person-only for a community post.
             # A declared inventory is not a separate grant for either.

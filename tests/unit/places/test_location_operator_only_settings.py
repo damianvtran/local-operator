@@ -47,7 +47,9 @@ async def test_model_setting_tool_refuses_location_privacy_writes(
     with pytest.raises(ValueError, match="operator-only"):
         settings_control.apply(manager, setting, value)
 
-    res = await execute_setting(tool_call_id="call-1", args={"op": "set", "key": key, "value": value})
+    res = await execute_setting(
+        tool_call_id="call-1", args={"op": "set", "key": key, "value": value}
+    )
     assert res.is_error, f"model setting tool must refuse {key}, got {res!r}"
     text = "".join(getattr(part, "text", "") for part in (res.content or []))
     assert "operator" in text

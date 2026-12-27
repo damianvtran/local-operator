@@ -6,7 +6,6 @@ of a stalled `conn.op_chain`.
 from __future__ import annotations
 
 import asyncio
-import json
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,7 +13,10 @@ from typing import Any
 
 import pytest
 
-from local_operator.harness.approval import mint_operator_cap, reset_operator_caps_for_tests
+from local_operator.harness.approval import (
+    mint_operator_cap,
+    reset_operator_caps_for_tests,
+)
 from local_operator.operator import verify as ov
 from local_operator.operator.sign import load_signer, sign_message
 from local_operator.paths import config_dir
@@ -42,15 +44,24 @@ def _fix() -> dict[str, Any]:
 
 def _digest_for(f: dict[str, Any]) -> str:
     return compute_location_digest(
-        lat=f["lat"], lng=f["lng"], accuracy_m=f["accuracy_m"], nonce=f["nonce"], recorded_at_ms=f["recorded_at_ms"]
+        lat=f["lat"],
+        lng=f["lng"],
+        accuracy_m=f["accuracy_m"],
+        nonce=f["nonce"],
+        recorded_at_ms=f["recorded_at_ms"],
     )
 
 
-def _sign_location(config_root: Path, *, session_id: str, request_id: str, challenge: str, f: dict[str, Any]) -> dict[str, str]:
+def _sign_location(
+    config_root: Path, *, session_id: str, request_id: str, challenge: str, f: dict[str, Any]
+) -> dict[str, str]:
     signer = load_signer(config_root=config_root, backend_name="file-only")
     assert signer is not None
     msg = ov.location_signed_message(
-        session_id=session_id, request_id=request_id, challenge=challenge, location_digest=_digest_for(f)
+        session_id=session_id,
+        request_id=request_id,
+        challenge=challenge,
+        location_digest=_digest_for(f),
     )
     return sign_message(signer, msg).as_json()
 
@@ -86,7 +97,11 @@ async def test_location_challenge_mint_and_signature_check_bind_digest(
 
         f = _fix()
         sig = _sign_location(
-            config_dir(), session_id=live.record.session_id, request_id=rid, challenge=challenge, f=f
+            config_dir(),
+            session_id=live.record.session_id,
+            request_id=rid,
+            challenge=challenge,
+            f=f,
         )
 
         # A client-supplied location_digest field is NEVER trusted — server recomputes.
@@ -160,14 +175,21 @@ async def test_signed_location_provide_over_socket_reaches_handle_and_refuses_un
         # 1) Unsigned location_provide is refused by the authority gate.
         unsigned = await _send(conn, None, {"op": "location_provide", "request_id": rid, **f})
         assert unsigned["op"] == "error", unsigned
-        assert unsigned.get("error_code") in ("operator_authority_required", "operator_authority_unconfigured"), unsigned
+        assert unsigned.get("error_code") in (
+            "operator_authority_required",
+            "operator_authority_unconfigured",
+        ), unsigned
         assert calls == []
 
         # 2) Properly signed location_provide passes the gate and reaches submit.
         ack = await _challenge_ack(conn, action="location", request_id=rid)
         challenge = str(ack["challenge"])
         sig = _sign_location(
-            config_dir(), session_id=live.record.session_id, request_id=rid, challenge=challenge, f=f
+            config_dir(),
+            session_id=live.record.session_id,
+            request_id=rid,
+            challenge=challenge,
+            f=f,
         )
         signed = await _send(
             conn,
@@ -189,7 +211,12 @@ async def test_signed_location_provide_over_socket_reaches_handle_and_refuses_un
 
 @pytest.mark.asyncio
 async def test_location_provide_bypasses_stalled_op_chain() -> None:
-    assert {"location_provide", "location_cancel", "location_provide_local", "location_cancel_local"} <= _UNCHAINED_OPS
+    assert {
+        "location_provide",
+        "location_cancel",
+        "location_provide_local",
+        "location_cancel_local",
+    } <= _UNCHAINED_OPS
 
     release = asyncio.Event()
     ran: list[str] = []
@@ -236,7 +263,9 @@ async def test_location_provide_bypasses_stalled_op_chain() -> None:
         if "location_provide" in ran and "location_cancel" in ran:
             break
         await asyncio.sleep(0.02)
-    assert "location_provide" in ran and "location_cancel" in ran, f"location ops stalled on op_chain: ran={ran}"
+    assert (
+        "location_provide" in ran and "location_cancel" in ran
+    ), f"location ops stalled on op_chain: ran={ran}"
     assert "prompt" not in ran, "parked prompt must still be parked"
     # Chain head remains the parked prompt (unexempted follow-up would still wait on it).
     assert not release.is_set()

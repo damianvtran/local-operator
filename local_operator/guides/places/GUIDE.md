@@ -1,103 +1,236 @@
 ---
 name: places
-description: Find nearby places, distances, routes and address lookups via Radient Maps — when to use device location consent vs explicit places.
+description: Find nearby places, routes, ETAs and address lookups via Radient Maps — when to use device location consent vs explicit places.
 requires: radient-maps
 ---
 
 # Places and maps via Radient (`places` tool)
 
-`places` finds places, computes travel times/directions summaries, and looks up addresses through Radient's Maps API (Google Places API New, Routes API v2, Geocoding v4, Google Static Maps) under Radient's Google billing. Users are billed 1:1 against Radient balance through their Radient credential (`lop login` or `RADIENT_API_KEY`); users never supply their own Google API key. Reference USD rates below are low-volume list rates; **the `cost` object returned on every response is the authoritative charged amount**.
+`places` queries Google Places (New), Routes, Geocoding and Static Maps through Radient's
+Maps wrapper (`/v1/maps/*`) under Radient's Google billing, billed 1:1 against the user's
+Radient balance (`lop login radient` token or `RADIENT_API_KEY`). Users never bring a Google
+key. Always keep Google Maps attribution (`Google Maps` brand, `google_maps_url` / `maps_uri`
+links, `data_providers` non-Google attributions) visible; never read place details, ratings,
+addresses or travel times aloud on voice (`voice_hint` field on results: `Show visually with Google Maps attribution. Do not read place details or travel times aloud.`).
 
-## When to use it — and when NOT to touch location
+## 1. Explicit location first — touch device GPS only on current-position intent
 
-- Use for: nearby places ("what's around me", "coffee near Union Station", "restaurants open right now close by"), distance/ETA comparisons ("how far from here to Pearson", "best way from SFO to downtown"), places along a route's endpoints (`route` with `via` for stops; no multi-stop detour optimizer in Phase 1), address-to-place_id lookup (`locate`), refreshing details by `place_id` (`details`).
-- Do NOT use `places` for general knowledge or non-geographic questions, and do NOT call `places` with `near="me"` or `origin="me"` when the user already named an origin or destination ("weather in Vancouver" → not a `places` query; "sushi near 123 King St W" → `near="123 King St W"`, zero device location).
-- **Explicit location beats device location:** always resolve named places yourself from `query`, `near`, `origin`, or `destination` text. Device location is asked for ONLY when the model passes `"me"` (or `handle:...`) because the user's intent refers to their current physical position ("here", "near me", "closest right now", "from where I am").
-- Pronouns like `"this"` or `"that place"` must come from conversation context (e.g. a `place_id` already in recent `places` results). If two referents fit and context does not disambiguate, ask one short question in plain text BEFORE calling location.
-- Never guess raw coordinates from memory for places. Pass `"place:<place_id>"` (from earlier `places` results) or an address string and let the wrapper resolve it.
+- Prefer explicit origins for `nearby` (`near`), `search` (query text), `route` (`origin`,
+  `destination`, `via`), `geocode`/`locate` when the user already named a place, address,
+  intersection or `lat,lng`. Named places need no location consent and never prompt.
+- Pass `near: "me"` (or `origin: "me"`, `destination: "me"`, `via: ["me"]`) ONLY when the user
+  asks for their current position ("near me", "close to me", "around here", "from where I am",
+  "how do I get home from here"). `near` is REQUIRED for `nearby` — omitting it is a local
+  `invalid_input` (never a silent GPS prompt). For `route`, `origin` defaults to `"me"` only
+  because "how do I get to X" naturally means from current location.
+- Never call `places` with `near="me"` just to discover where the user is for an unrelated task,
+  and never loop calling `places` after the user declined or ignored a prompt.
 
-## Location consent and OS permission (two layers)
+## 2. Real-time continuation and async consent (no second user message)
 
-1. **Layer 1 — LOP/Radient product consent:** controlled by `privacy.location_access` (`ask` default / `allow` / `deny`), `privacy.location_precision` (`balanced` default / `coarse` / `precise`), and `privacy.location_ip_fallback` (`false` default). These are `OPERATOR_ONLY` settings: the `setting` tool cannot change them, and you MUST NOT try `bash` (`lop config edit` or editing `config.yml`/`consents/location.json`) to grant yourself location consent — that is a security and consent-policy boundary. Consent is granted only when the user taps Allow on the consent card or toggles it in Settings. Tell the user they can revoke anytime in Settings → Privacy → Location access or `lop permissions location revoke`.
-2. **Layer 2 — OS device permission:** asked on the user's originating device (iOS/Android location sheet on phone, macOS Location Services on Mac, browser geolocation on pure web) AFTER Layer-1 consent is granted. You cannot approve OS prompts yourself.
+- `near="me"` resolves against the surface the human's latest prompt came from:
+  - Phone (`input_surface="mobile"`): targets the originating phone's verified `install_id`
+    (or the single known phone when unambiguous; if multiple phones and origin phone unknown,
+    returns `location_unavailable` instead of prompting the wrong phone).
+  - Browser (`input_surface` web with `browser_id`): targets that exact browser profile via
+    `location_prompt` with `target_surface="web"` and `target_device_id=<browser_id>` (the
+    browser's `browserId`). Web consent receipts are namespaced under `web:<browser_id>` so
+    a web approval never creates or borrows this Mac's `device_gps` receipt. A web turn with
+    no `browser_id` returns `location_unavailable` immediately with zero gate prompts.
+  - Desktop/TUI: targets this Mac (`local_mac`), with Layer-1 approval plus macOS Location
+    Services permission.
+- Inline wait budgets: broker waits up to 45s for Layer-1 consent (`CONSENT_INLINE_TIMEOUT_S`)
+  and then up to 20s from capture start for the fix (`CAPTURE_INLINE_TIMEOUT_S` — capture budget
+  is NOT squeezed by time already spent waiting for consent). Once approved on that device,
+  subsequent requests on the same device reuse its remembered receipt and skip Layer-1 (OS
+  permission may still be required).
+- The `places` tool coroutine stays parked on the broker's `fix_future` until a valid fix arrives.
+  When the user approves and the phone/browser/Mac submits a fix, the SAME tool call resumes and
+  returns places/routes automatically — the user never needs to send another message, and the
+  model must never ask the user to type "approved" after tapping Allow.
+- Live status updates go through `on_update` (`location_progress`): emit on every phase
+  transition and heartbeat at most every 5s (`PROGRESS_SLICE_S = 5.0`) on steady phase.
+  Phase strings: `waiting_consent`, `awaiting_os_permission`, `capturing_gps`,
+  `querying_places`. Partial update content is a short human label (<=60 chars, no coordinates).
+- If inline budget elapses while the prompt is STILL open in the background, `places` returns a
+  non-error terminal `location_pending` card (`details.state = "location_pending"`,
+  `details.status = "location_pending"`, `request_id` preserved for cancel; never `"pending"`
+  so UI never spins at 1 Hz). Model text is calm and short: explain in one sentence that location
+  approval is still awaited on `<target_label>` and that you will continue automatically as soon
+  as it arrives; offer a named neighborhood or address if they prefer not to share; end the turn.
+- Late fix after `location_pending` continuation: when the user later approves and submits the
+  fix, broker delivers ONE `CustomMessage` with `custom_type="location_response"`,
+  `details.status="ready"`, `details.handle`, `details.outcome_id` via `deliver_callback` into
+  `Session.deliver_location_messages`, which prompts a model turn (`opener="location_grant"`).
+  Model text in `details.text` begins `[location_response] Location ready — handle=handle:<id>.`
+  and tells the model to call `places` with `near="handle:<id>"` (or `origin="handle:<id>"` for
+  routes) to finish the user's earlier request. Non-`ready` bookkeeping rows are held via
+  `_hold_deliveries_at_admission` (never wake the model, never release a user Stop).
+- Deny / Not now declines ONLY this prompt and starts a short cooldown (up to 5 minutes on that
+  device and within the same turn); a later user request can ask again. It is NEVER sticky
+  permanent denial unless the user switches global Location access to `deny`. User Stop, session
+  cancel or a new human user turn supersedes/cancels an open prompt and unblocks the parked call
+  promptly with a non-error terminal `location_declined`/`cancelled` result.
+- `network_approx` (coarse IP-derived city area via Radient's first-party network lookup) is a
+  SEPARATE opt-in scope (`privacy.location_ip_fallback` and per-device `network_approx` scope).
+  It describes THIS COMPUTER's network IP, never a remote phone's network. Fallback from GPS to
+  network area happens ONLY when GPS capability is unavailable (`device_capability_unavailable`
+  / `unsupported_capability`) and network_approx is enabled — NEVER on user denial, OS denial,
+  or timeout.
 
-When device location IS needed (`near="me"` or `origin="me"`):
-- The tool resolves location internally on the user's originating surface: phone prompts/captures on phone (even for a voice note relayed to a Mac `lop` session); Mac desktop/CLI captures on Mac; pure browser captures in that browser. You never choose which device is queried by model arguments.
-- `places` waits inline up to ~60 s and returns place results in the SAME tool result once approved — call `places` once and wait for its result normally.
-- While it waits, UI progress updates show `"Waiting for location permission…"` to the user; you do not need to narrate during the tool call.
+## 3. Actions and local prevalidation (0 HTTP calls on local reject)
 
-## Async pending and automatic continuation — exact rules
+Actions (`params.PlacesParams`): `search`, `nearby`, `details`, `geocode`, `locate`, `route`.
+- `nearby` needs `near` (explicit address/neighborhood/`lat,lng` or `"me"`/`handle:`). `radius_m`
+  bounded. With `include_travel_times=True`, `limit` is forced to `<=5` to bound matrix cost and
+  per-place `travel` is included.
+- `search` uses text `query` (bias optional via `near`). `details` accepts `place_ids` (1..10,
+  also accepts legacy `place_id` via param alias) and `detail` (`pro`/`rich`/`address`).
+  Multi-ID details run with bounded concurrency: each leg records its cost immediately on
+  success and failed legs fold into `warnings` — partial successes are never discarded.
+- `geocode` forward-geocodes an address string: trimmed length `3..256` chars (longer is sliced
+  to `256`, shorter than `3` returns local `invalid_input` with 0 client calls).
+- `locate` accepts forward `address`/`query` or reverse coordinates / `"me"` / `handle:`. Reverse
+  requests send `{"kind": "location", "lat": ..., "lng": ..., "limit": ...}` with `types`
+  intersected to Go's geocode allowlist (`street_address`, `route`, `premise`, `subpremise`,
+  `locality`, `postal_code`, `country`, `administrative_area_level_1`/`2` — never `reverse` kind
+  and never `sublocality` unless backend allowlisted). Reverse `locate` results strip `lat`/`lng`/
+  `location` so only human-readable addresses/localities reach the model.
+- `route` sends `origin` and `destination` plus `intermediate_waypoints` (exact Go JSON key for
+  `via` — never `via` or `waypoints` in wire body). `traffic=True` is valid ONLY when every mode
+  in `modes` is `"DRIVE"` — mixed/non-DRIVE modes with `traffic=True` return local `invalid_input`
+  before any HTTP call.
+- `types` (Table A included types for `nearby`) is capped to Go's per-endpoint max count.
 
-When permission or a GPS fix cannot finish inside the inline wait, `places` returns a NON-error result with `"status": "location_pending"`, `"request_id"`, and `"instruction"`:
+## 4. Result contract (`ToolResult.details` and model payload)
 
-- Tell the user **one short sentence** that you are waiting for their approval on their device (name the device label from the result when present, e.g. "your iPhone") and that you will continue automatically once they approve. Example: `"I'm waiting for location permission on your iPhone — I'll look up nearby places as soon as you approve."`
-- Then **END your turn** (`no tool calls` in that response after the `places` result). Never busy-poll (`jobs`, `sleep` in `bash`, or repeated `places` calls with the same `near="me"`). Never ask the user to type `"go ahead"`, `"done"`, or `"I approved it"`.
-- If the user instead sends a new or unrelated request, follow their new request — LOP supersedes stale pending location requests so a late GPS arrival will not hijack their new topic. If the user presses Stop/Esc, the pending request is cancelled.
-- **How automatic continuation arrives:** when approval + location later succeed, LOP injects a `[location-response] status=ready handle=...` continuation message automatically. When you see it:
-  - If the user has not moved on to a different topic, immediately call `places` again with `"near": "handle:<handle>"` (or `origin="handle:<handle>"` for `route`) and the original `query`/`detail`/`limit` parameters from the interrupted call, then answer with the fresh results. The handle avoids re-prompting and keeps raw coordinates out of arguments.
-  - If the user already changed topic since, do not run a stale places search; one brief optional note that location is ready (or nothing at all) is enough.
-- **Denials are answers too:** if `status` is `"consent_declined"`, `"location_denied"`, `"os_permission_denied"`, `"consent_revoked"`, or `"network_estimate_suppressed"` (`retryable: false`), do NOT re-call `places` with `"me"` in a retry loop. Explain briefly what is needed (enable Location Services for Local Operator / `Local Operator Location` in device Settings; allow location in browser site settings; or name an area/cross-street you can search instead). `"location_unavailable"` with `retryable: true` may be retried at most once; otherwise ask user for a nearby landmark, intersection, or address and pass that explicitly.
+`details` ALWAYS has `state`, `status`, `action`, `count` (for place results), `cost_usd` /
+`cost` (only when upstream reported a cost; never a fabricated `$0` `"billed"`), and `warnings`
+(list). `state` values: `"ok"`, `"empty"`, `"location_pending"`, `"location_declined"`,
+`"location_unavailable"`, `"device_capability_unavailable"`, `"network_area_unavailable"`,
+`"error"`.
 
-## Recipes
+Real `status` values emitted by `tool.py` (use `details.status` for card copy):
+- `ok` — results returned (`state` `"ok"`); `empty` — zero results (`state` `"empty"`).
+- `location_pending` — inline budget expired with prompt still open (`state` `"location_pending"`,
+  `is_error=False`, `request_id` present).
+- `location_declined` — user declined/cancelled or cooldown active (`state` `"location_declined"`,
+  `is_error=False`).
+- `location_unavailable` — timeout, no target device, handle expired, or GPS unavailable
+  (`state` `"location_unavailable"`, `is_error=False`).
+- `device_capability_unavailable` — surface/OS lacks location capture (`is_error=False`).
+- `network_area_unavailable` — network_approx disabled, refused (`network_area_first_party_only`
+  403), too coarse for route start, or upstream uncertain (`state` `"network_area_unavailable"`,
+  `is_error=False`; message: `"Approximate network location is only available from official
+  Local Operator clients. Share precise location or name a neighborhood or city."` for
+  first-party-only refusals — never retried in a loop).
+- `invalid_input` — local or backend 400 validation failure (`state` `"error"`, `is_error=True`).
+- `insufficient_credit` — Radient 402 / `insufficient_credit` (`state` `"error"`, `is_error=True`,
+  message points to `console.radienthq.com` billing top-up).
+- `permission_denied` — HTTP 403 scope errors (`maps_oauth_scope_required`, `insufficient_scope`,
+  `invalid_scope`): `state` `"error"`, `is_error=True`, `details.error_code` keeps raw upstream
+  code; message tells user to run `lop login radient` or use a Radient Pass API key.
+- `rate_limited` — HTTP 429 after at most one short cooldown retry (`is_error=True`).
+- `upstream_error` — upstream 5xx, timeout, unreachable or unreadable response (`state` `"error"`,
+  `is_error=True`).
 
-- **Near me (restaurants/coffee open now):** `{"action":"search","query":"coffee shops","near":"me","open_now":true,"limit":5}` (`detail="basic"` default $0.032; use `detail="rich"` when user asked about ratings, prices, or open-now and wants badges shown — search `open_now` filters server-side). Or `{"action":"nearby","near":"me","types":["restaurant","cafe"],"rank_preference":"DISTANCE","detail":"rich","limit":5}` for closest places of specific types.
-- **Around an explicit place (no device location):** `{"action":"nearby","near":"Union Station, Toronto","types":["restaurant"],"limit":5}`. Resolving a named place via geocode ($0.005) — or a `place:<place_id>` center via a $0.005 `details` `address` lookup — plus one nearby call costs ~$0.037 total list (`place:<place_id>` on `route` is free to resolve natively).
-- **How far / best path from here:** single mode `{"action":"route","origin":"me","destination":"Pearson Airport Terminal 1","modes":["DRIVE"],"traffic":true}` (live DRIVE traffic $0.010 vs non-traffic $0.005). Compare modes ONLY when user asks for the best/fastest way without naming mode: `{"action":"route","origin":"me","destination":"Union Station, Toronto","modes":["DRIVE","WALK","TRANSIT"]}` (bills one route call per mode: 3 Essentials non-traffic = $0.015 list). `traffic=true` applies to DRIVE only and is not allowed for WALK/BICYCLE in wrapper validation.
-- **Where am I / reverse address or geocode an address (`locate`):** `{"action":"locate","near":"me"}` returns current area/address using device location (never echo raw lat/lng in your answer if not asked); `{"action":"locate","query":"100 Queen St W, Toronto"}` geocodes without device location ($0.005) — if multiple `place_id` matches are ambiguous, ask user which one.
-- **Between two known places (no device location):** `{"action":"route","origin":"place:<place_id_A>","destination":"place:<place_id_B>"}` or `via=["High Park, Toronto"]` for intermediate stops (≤10 to stay Essentials; >10 or TRANSIT intermediate stops escalate/cost Pro or error — keep ≤10 and check route `warnings`).
-- **Places with travel times from origin:** `{"action":"nearby","near":"me","types":["gym"],"include_travel_times":true,"limit":5}` (forces `limit<=5` and uses `modes[0]`; wrapper runs an origin→place_id matrix internally, billing matrix elements — returned `cost` shows exact total).
-- **Coffee/stop along my drive from A to B (along-route, Core Services only):** run `places` in sequence (no `along_route` action needed): (1) baseline `{"action":"route","origin":"A","destination":"B","modes":["DRIVE"],"traffic":false}` ($0.005 — also gives ETA + polyline/geometry context server-side, never read polyline to user); (2) search near useful corridor anchor(s) such as midpoint/nearby district or pass `near` as one of the named mid-waypoints (or `place:<id>` of a waypoint from step 1) with `{"action":"search","query":"coffee shops","near":"<midpoint address or place:id>","open_now":true,"detail":"rich","limit":5}` ($0.035 rich, or $0.032 basic); (3) to compare exact detour cost for 1–3 candidates, call `{"action":"route","origin":"A","destination":"B","via":["<candidate place_id or address>"],"modes":["DRIVE"],"traffic":false}` once per candidate ($0.005 flat per call for ≤10 intermediate waypoints — NOT per waypoint!) and report `via route `duration_seconds` - baseline `duration_seconds`` as `"adds ~X min vs going direct"`. Typical 3-candidate check = $0.005 + $0.035 + 3×$0.005 = **$0.055** (or $0.052 with basic search). Present candidates in returned search order or clearly labeled `"sorted by detour"` only when you actually sorted them, never plot polyline on custom maps.
+Per-place cleaned fields (Google order preserved — never sort or filter by rating):
+`place_id`, `name`, `address` (full `formatted_address` from wrapper), `short_address`, `lat`,
+`lng` (public POI coords only), `rating`, `user_rating_count` / `reviews`, `price_level`,
+`open_now`, `primary_type`, `types`, `maps_uri` / `google_maps_uri` (Google `https` allowlist
+only), `map_image` / `data_providers` at card level; `phone` and `website` on `details`
+pro/rich only. `travel` (when `include_travel_times=True`) carries duration/distance fields from
+the wrapper (`travel` object or `travel_mode`/`travel_duration_seconds`/`travel_duration_human`
+matching `MapsPlaceResult`).
 
-- **Interpreting route results:** `duration_seconds` is the duration for the chosen routing preference (live-traffic duration when `traffic=true` for DRIVE; non-traffic baseline in `duration_seconds_static` when provided). `duration_human` is preformatted (e.g. `"7 min"`); prefer it over mental math, and report both live and baseline only when helpful ("7 min now vs 8 min off-peak" only when values differ meaningfully and match). Never turn distances/durations into speech (see Voice rules).
-- **Walking routes:** every `WALK` result carries Google beta warning `"Walking routes are in beta and may miss clear sidewalks or pedestrian paths."` Include that warning in your user-visible response **every time a WALK route is presented** (preserve exact meaning; keep concise).
-- **Fresh details (hours/phone/website/ratings or old cards):** `{"action":"details","place_ids":["<id1>","<id2>"],"detail":"pro"}` (`"pro"` $0.017/place includes name/address; `"rich"` $0.020/place adds rating, review count, price level, open-now, phone, website; `"address"` $0.005 returns address WITHOUT business name — only use when you already know names and only need addresses). For N IDs, wrapper is called N times — sum is N × unit rate; never fetch 10 `rich` details on spec just to pad a table when `nearby` `rich` already returned what user asked.
+Route model text summarizes each mode compactly (`Drive: 7 min (1.5 km, live traffic); Walk:
+18 min`) with per-mode `duration_human`, `distance_km`/`distance_mi`, `traffic`, `condition`,
+`maps_directions_url` (Google Maps dir URL with coordinate `origin=` param stripped whenever it
+would reveal private user GPS — without `origin`, Google Maps directions opens from the viewer's
+current location). Never `count: 0` place-count-only text for routes.
 
-## Costs (reference USD list rates at low volume; `cost` in result is authoritative)
+`data_providers` (top-level or per-result wrapper attributions) is mapped via `present.map_data_providers`
+into `details["data_providers"]` (deduped `{"provider", "uri"}` list); non-Google provider names are
+mentioned compactly in model text for mandatory attribution.
 
-| Operation / preset | Unit | Reference rate |
-|---|---|---|
-| `nearby` / `search` `basic` | per request | $0.032 (Places Nearby/Text Pro SKU, 1 highest SKU per request — fields never stack prices) |
-| `nearby` / `search` `rich` | per request | $0.035 (Enterprise SKU adds rating, review count, price level, open-now) |
-| `details` `address` | per place | $0.005 (Essentials address fields — NO `displayName`) |
-| `details` `pro` | per place | $0.017 (Pro adds `displayName`) |
-| `details` `rich` | per place | $0.020 (Enterprise fields incl. `userRatingCount`; excludes review text) |
-| `route` non-traffic (`traffic=false`) | per route call / per mode | $0.005 Essentials (≤10 intermediate waypoints, `modes` calls multiply) |
-| `route` live DRIVE traffic (`traffic=true`) | per route call | $0.010 Pro |
-| Route matrix (internal to `include_travel_times`) | per element | $0.005 non-traffic / $0.010 DRIVE traffic (elements = origins × destinations) |
-| Address geocode (`locate` or resolving text `near`) | per request | $0.005 |
-| Static Maps card (`include_map=true`) | per image | $0.002 |
+`map_image` (when `include_map` / safe geometry available): `size: "card"`, `maptype: "roadmap"`,
+`aspect_w`, `aspect_h` computed from actual PNG IHDR bytes, plus geometry safe to show:
+`center` + `zoom` (1..20) ONLY for public non-device origins or single-place `details` POI coords,
+and/or `markers` (public POI `{lat,lng}` only — never `"me"` device GPS coords), optional `route`
+(never containing private `"me"` GPS coords). NO `scale` or `format` keys (backend Go rejects
+unknown fields via `DisallowUnknownFields`). When origin is private device GPS and only public POIs
+exist, `map_image` carries public POI `markers` with `center` omitted so Google Static Maps
+auto-fits and zero private GPS enters `details`.
 
-Every successful result includes `"cost"` (and compact `"cost_usd"` in model text) plus session spend accumulated into LOP's channel spend ledger (`/analytics`, `/session`). Never claim Maps lookups are free; mention approximate cost if the user asked or when you ran a wide multi-call batch.
+Cost accounting: `client._post_raw` reads `X-Radient-Cost-Usd` (case-insensitive) on JSON and PNG
+responses and/or body `cost` object. `cost.basis` is preserved verbatim from upstream; when
+upstream reports NO cost header and NO cost body field, `cost` is omitted and spend total does
+not advance (never fabricates `$0.00` billed).
 
-## Result handling, Google Maps rules, and attribution (mandatory)
+## 5. Privacy, handles and revocation
 
-- **Present what you return in Google's order by default.** Do not silently re-rank Google's search order; if you sort or filter further at the user's explicit request (e.g. "sort by rating"), say that you sorted them.
-- **Google Maps attribution on screen:** always show Google Maps links returned per place/route (`maps_uri` / `google_maps_url` / directions link) and source label `Google Maps` (exact capitalization, never `Google maps` or `GMaps`). Cards render the text `Google Maps` unlocalized (`translate="no"`), single line (`white-space: nowrap`), 12–16sp font size, color `#5E5E5E` on light background or white `#FFFFFF` on dark background (≥4.5:1 contrast). In markdown answers, link places to their returned Google Maps URL.
-- **Google map images only — NEVER non-Google maps:** never plot Google coordinates on custom SVG/Canvas pin maps, Mapbox, MapLibre/OpenStreetMap tiles, or Apple MapKit maps (`SST §15.2`, `§6.2`, `§20.2` No use with a non-Google map). Phase 1 map visuals are Google Static Maps PNGs served through the wrapper (Google logo and copyright/attribution intact — never crop, cover, or overlay text on them) and Google Maps deep links. Never include or log Static Maps URLs carrying `key=` or `signature=`.
-- **Caching and persistence:** `place_id` and `movedPlaceId` are exempt IDs and may be kept (`place_id` indefinite per SST Google ID caching). Other Google place fields (names, addresses, ratings, hours, phone, photos, coordinates) have no general cross-user cache exception — LOP compacts persisted tool rows to `place_id` stubs (`google_place_ids_v1`) after the turn. If history shows a stub instead of details, **do not invent or recall details from earlier turns** — re-fetch with `action="details"` by `place_id` before quoting current hours, ratings, addresses, or phone numbers. Handle `moved_place_id` in results by using the new place ID next time.
-- **No scraping or dataset building:** do not bulk-harvest nearby places, loop grids of coordinates to map an area, copy reviews, or store Google place details into `memory` files, notes, CSVs, or a local places database. Store `place_id` only if user explicitly asks to remember a favorite place ID (still never coordinates). Never feed Google Maps content into training/fine-tuning data.
-- **User location privacy:** never write user GPS coordinates to `memory`, files, variables, `bash` commands, or commit messages. Coordinates stay in session memory; refer to locations by address/landmark or `place_id` when user asks to remember a place.
+- Device GPS coordinates live in broker RAM only (and local session metadata in memory). They
+  NEVER appear in `ToolResult.content` model text or `json.dumps(ToolResult.details)`: `locate`
+  items strip `lat`/`lng`/`location`; `nearby`/`route` strip private origin/destination coords and
+  coordinate `origin=` params in directions URLs; `map_image` never embeds private GPS.
+- Follow-ups use `place_id` or opaque `handle:<id>` (`handle_ttl_s = 900s`, RAM fix TTL `600s`).
+  `broker.resolve_handle` checks live `effective_grant` on the handle's `consent_device_id`
+  (`web:<id>` for web, `install_id` for phones, host id for Mac) on every call — revoking a
+  device's consent, raising `privacy.location_access` to `deny`, or bumping consent epoch
+  immediately drops its handles and RAM last-fix so they never resolve again.
+- Canonical device identity on daemon HTTP is `X-Lop-Device: <install_id>` + `X-Lop-Device-Key:
+  <device_key>` verified via `push_devices.verify_device_key` (pure read-only HMAC-constant-time
+  check on live paired push-device rows). Portal cookie alone on daemon location mutations
+  (`POST /api/location-provide`, `/api/location-consent`, `/api/location-consent/revoke`,
+  `/api/location-cancel`) is `403 device_identity_unverified` (`device_id` in body forbidden
+  with `422 invalid_fields` — target is ALWAYS the verified caller).
+- SSE (`GET /api/sessions/{id}/events`) registers phone sensor capabilities only under verified
+  `install_id` from `X-Lop-Device`+`X-Lop-Device-Key`; bare unverified `X-Lop-Device` headers
+  never register, overwrite or disconnect a victim phone's sensor presence.
 
-**Official Core Services attribution specifics (`policies.md` — Places Web Service, not `mapstools`):**
-- **Logo preferred on graphical cards (`UI` Electron, mobile web, `MOB` native), text fallback on TUI/narrow rows:** use the official Google Maps attribution logo asset (bundled locally from `https://developers.google.com/static/maps/documentation/images/Google_Maps_Attribution_Assets.zip` — never hand-drawn, recolored, or modified; non-outlined on plain card background, outlined on busy/map background), height **16–19 dp**, clear space **10 dp left/right/top and 5 dp bottom**, aspect ratio intact, accessibility label `"Google Maps"`, ≥4.5:1 contrast. Static Maps PNGs from Google carry the `Google` logo and `Map data ©2026 Google` notice baked into the image — never crop, mask, or draw pins over that corner; keep per-place rows inside the same visual Google container with attribution at its bottom.
-- **`Review policy` link (when `rating` is displayed):** Google's recommended review-policy notice for average ratings links to `https://support.google.com/contributionpolicy/answer/7422880` (label `"Review policy"`).
-- **`How ranked & rated` explainer within 1 interaction:** for unmodified Google rank (`rank_preference="POPULARITY"`, header `"Google's ranking order"`), show Google's explainer text verbatim: `"When searching for businesses or places near a location, Google Maps will show local results. Several factors — primarily relevance, distance and prominence — are combined to help find the best results for a search."` plus `Learn more` → `https://support.google.com/maps/answer/3092445?&ref_topic=3092444#zippy=%2Cwithin-google-maps%2Cother-google-products`. When `rank_preference="DISTANCE"`, label header `"Ranked by Google: distance"` and explain results are ordered by Google by distance from the search center. When `include_travel_times` adds Matrix ETAs, those ETAs come from Google Routes (`Google Maps · Place details and travel times`).
-- **Third-party provider attributions (mandatory when returned):** wrapper compact items may include `data_providers: [{"provider": "...", "uri": "..."}]` (from `places.attributions` — already in wrapper masks at $0). When non-empty, `policies.md` requires showing them alongside Google Maps (never `Google Maps` alone): render `"Google Maps · Data from <provider>"` inside the Google attribution row, linking `<provider>` to `uri` when non-empty. Always place `cost`, session spend, and `approximate_network` disclaimers **outside** the Google container (border/divider separation).
-- **Phase 1 excludes `reviews` text, `photos`, and AI `editorialSummary`/`reviewSummary`/`generativeSummary`** — so review-author avatars/`flagContentUri` and AI-summary `disclosureText` obligations do not trigger in Phase 1 (if ever added in Phase 2, all `policies.md` UGC/summary requirements become mandatory). Also note Google's Autocomplete selected-address ToS exception (`policies.md`) does **not** apply to our Text/Nearby/Geocoding results.
+## 6. Settings and CLI revocation surface (`lop permissions location ...`)
 
-## Voice notes and TTS (`tts_safe: false` in Phase 1)
+- Desktop Settings UI: **Settings → Privacy → Location privacy** (controls `privacy.location_access`
+  `ask|allow|deny`, `privacy.location_precision` `coarse|balanced|precise`,
+  `privacy.location_ip_fallback` bool; network_approx toggle posts `{"scope": "network_approx",
+  "enabled": bool}` to `serve_post_consent` — `device_gps` via HTTP returns 4xx `person_only_required`,
+  and `device_id` in body returns `422 invalid_fields`).
+- CLI (Stage B `local_operator/cli.py`, exact flags):
+  - `lop permissions location status` (non-interactive): prints `privacy.location_access`,
+    `privacy.location_precision`, `privacy.location_ip_fallback`, `consent_epoch` and remembered
+    devices (`device_id`, `device_label`, `granted_surface`, scopes, revoked state, `last_denied_at`).
+  - `lop permissions location grant` (interactive TTY ONLY — refuse when `not sys.stdin.isatty()`):
+    prompt `getpass.getpass("Type YES to remember location sharing on this device: ")`; only exact
+    `YES` calls `consent.grant_local_device_tty(config_dir, surface="cli")` (mints local host
+    `device_gps` receipt and lifts `privacy.location_access` `"deny"` to `"ask"`).
+  - `lop permissions location revoke` (non-interactive, NO confirmation prompt): `--device <id>`
+    revokes that receipt device_id (default local host device); `--all` revokes all device
+    receipts leaving `privacy.location_access` unchanged unless `--block-all` is also passed
+    (sets `privacy.location_access = "deny"`).
+  - `lop permissions location network-approx on|off`: `on` requires interactive TTY confirmation
+    and calls `consent.set_local_network_approx_confirmed(config_dir, True, surface="cli")`
+    (grants `network_approx` scope on local receipt and sets `privacy.location_ip_fallback`
+    true); `off` is non-interactive and calls `set_local_network_approx_confirmed(config_dir,
+    False, surface="cli")` (removes `network_approx` from local receipt and clears the flag when
+    no other live receipt still holds it).
 
-- User speaking to phone (voice note / dictation → STT) is completely fine: spoken input is user speech, not Google content. Answer on screen with place cards and Google Maps links.
-- Every `places` result sets `"tts_safe": false` and `"voice_hint"` (`"Results are ready on your screen"`). **MUST NOT read place names, addresses, ratings, review counts, opening hours, prices, distances, or travel times from Google results aloud via TTS/`speak`/`generate_voiceover`.** Do not reword them slightly to sneak them into speech either.
-- If the user asked by voice and a spoken acknowledgement is appropriate, speak ONLY a fixed, content-free handoff such as `"Results are ready on your screen."` (never include place counts, ratings, or distances from results — keep it completely free of Google-derived facts). Otherwise write a concise visual answer and skip TTS. If user explicitly asks "read the names to me", explain briefly that place results are shown on screen with links and invite them to look at the card (Phase 1 Core Services policy — no voice-first exemption is claimed).
+### `consent.py` non-interactive read/revoke helpers (safe for Stage B TUI/CLI reads & revokes)
+- `consent.full_redacted_summary` (in `http_api.py`): `full_redacted_summary(config_dir, *,
+  this_device_id=None, active_prompt=None)` and `consent.redacted_summary(config_dir, *,
+  this_device_id=None)` return redacted dicts (`devices` rows carry `device_id`, `device_label`,
+  `granted_surface`, `scopes`, `revoked`, `revoked_at`, `granted_at`, `last_denied_at`,
+  `consent_epoch`, settings fields). Never print coordinates (receipts hold none).
+- `consent.revoke_device(config_dir, device_id)` revokes one receipt row (accepts `"web:<id>"`
+  keys too); `consent.revoke_all(config_dir, *, block_all=False)` revokes every row and with
+  `block_all=True` sets `privacy.location_access="deny"`.
+- NEVER call `consent.record_grant` from CLI/TUI/HTTP directly: non-TTY callers cannot mint
+  `device_gps` receipts. Only interactive TTY `lop permissions location grant` uses
+  `consent.grant_local_device_tty(config_dir, surface="cli")` (enforces TTY check itself).
 
+## 7. `places` availability and deferred tools
 
-## Exact pins (wire, cards, consent retention & cooldown)
-
-- **Remember-once-per-device, not forever on one setting:** tapping **Allow** on the Layer-1 card grants a persistent receipt for **THIS device** (`consents/location.json`, device id `this_device_id`) until you revoke it — it never silently enables other devices. **Deny / Not now** is soft: it records `last_denied_at` and `last_denied_turn_seq` on that device's receipt and starts a **5-minute cooldown** (`cooldown_s` = remaining seconds, up to 300), plus same-user-turn suppression (no re-prompt in the same user turn even after cooldown). It never sets `privacy.location_access` to `deny`. On denial `places` returns non-error `{"status": "location_declined", "retryable": true, "cooldown_s": N}` — never re-call in a loop.
-- **Hard block:** `privacy.location_access = "deny"` or revoking with `block_all: true` stops all device location immediately; setting `privacy.location_access` back to `ask` does NOT un-revoke per-device receipts (next request asks fresh consent on that device). Revoking one device (`revoke_device`) bumps `consent_epoch` and cancels parked/in-flight captures for that device.
-- **`handle:<handle>`:** a `location_response` message carries `handle=<loc_handle>` and instructs `near="handle:<loc_handle>"` (or `origin="handle:<loc_handle>"`). The handle is an opaque in-memory reference (15-minute RAM TTL, no coordinates in arguments); `handle:<id>` resolves inside the broker RAM without another consent prompt or geocode call.
-- **`nearby` and `search` parameters:** tool argument is `rank_preference` (`POPULARITY` default or `DISTANCE`); `nearby` wrapper body sends `rank` (`POPULARITY`/`DISTANCE`) and never `open_now` (`open_now` on `nearby` is rejected locally before any API call with a hint to use `search`). `nearby`/`search` accept only `detail="basic"` or `detail="rich"`; other detail tiers on them are rejected locally with zero API calls. `types` are validated against the bundled Table A list (478 types) before any API call.
-- **`detail` on `details`:** `detail="address"` returns address-only rows and **omits `name`** ($0.005). `detail="basic"` (or omitted) on `details` maps to `pro` ($0.017, includes `name`); `rich` is $0.020.
-- **Canonical WALK warning:** whenever a `WALK` route is returned, `warnings` includes verbatim: `Walking routes are in beta and may miss clear sidewalks or pedestrian paths.`
-- **`places_card` details & network_approx:** `details` has `kind: "places_card"`, `version: 1`, `tts_safe: false`, `attribution: "Google Maps"`, and `request_id` only when `state == "pending"`. On `origin_kind == "network_approx"` (or `location_origin == "approximate_network"`), `details` omits raw distance labels/meters and carries `accuracy_note` saying it is estimated from network location and may not reflect where you are. Static map PNGs are stored in `AttachmentStore` and referenced by `digest`/`map_image` in `details` — never base64 in model text.
+`places` is advertised ONLY when signed into Radient (`places_radient_available`: Radient login
+token or `RADIENT_API_KEY` present) and held in session tools. `deferred_tool_names()` intersects
+held/available tools so unauthenticated sessions neither advertise `places` nor list it in the
+deferred line. Deferred purpose string (`tools/deferral.py`): `"nearby places routes and ETAs
+via Radient Maps"` — zero commas by invariant.

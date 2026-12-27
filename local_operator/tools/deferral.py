@@ -185,7 +185,7 @@ DEFERRED_TOOLS: frozenset[str] = frozenset(
 #: no entry still renders (by name alone), so a missing phrase degrades rather
 #: than hiding a tool; ``test_every_deferred_tool_has_a_purpose`` pins the map.
 DEFERRED_TOOL_PURPOSES: Mapping[str, str] = {
-        "places": "nearby places, routes, ETAs and addresses via Radient Maps",
+    "places": "nearby places routes and ETAs via Radient Maps",
     "console": "drive an interactive terminal",
     "team": "author or list teams",
     "lsp": "code intelligence",

@@ -2711,13 +2711,17 @@ class PushWorker:
         """
         try:
             facts = mobile_push_devices.credential_facts(self.config_dir)
+            push_ids = mobile_push_devices.push_token_device_ids(self.config_dir)
         except (mobile_push_devices.PushRegistryCorrupt, OSError):
             return []
+        # Custody-only rows (location custody enrolled without a push token)
+        # have no push_handle_digest: they are NEVER push delivery targets.
         return [
             str(fact["device_id"])
             for fact in facts
             if fact.get("state") == mobile_push_devices.STATE_LIVE
             and bool(fact.get("credential_live"))
+            and str(fact["device_id"]) in push_ids
         ]
 
     def _count(self) -> int | None:

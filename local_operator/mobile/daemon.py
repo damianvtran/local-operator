@@ -29,8 +29,8 @@ from __future__ import annotations
 
 import asyncio
 import collections
-import contextvars
 import contextlib
+import contextvars
 import copy
 import functools
 import gzip
@@ -168,7 +168,9 @@ from local_operator.tui.sidebar_pins import PINS_FILE, read_pins, set_pin
 # stdlib-only module (no httpx/starlette), unlike `tunnels.gateway` below.
 from local_operator.tunnels.request_log import note_reason
 
-_COMMAND_HTTP_HEADERS = contextvars.ContextVar("lop_cmd_http_headers", default=None)
+_COMMAND_HTTP_HEADERS: contextvars.ContextVar[Any] = contextvars.ContextVar(
+    "lop_cmd_http_headers", default=None
+)
 logger = logging.getLogger(__name__)
 #: The gateway's own spelling (``tunnels.gateway.STREAM_CLEANUP_FAILED``): one
 #: name for the one failure class, with the logger name carrying the surface.
@@ -8821,6 +8823,234 @@ def _notification_refusal(error: BaseException) -> Response | None:
     )
 
 
+def _verify_location_key_sync(headers: Any) -> str:
+    """Verify X-Lop-Device + X-Lop-Device-Key custody; return verified install_id or ''.
+
+    Pure read of the custody device registry (via ``push_devices.verify_device_key``)
+    — run via ``asyncio.to_thread``. Bare ``X-Lop-Device`` or
+    ``X-Lop-Operator-Device-Id`` without the matching ``X-Lop-Device-Key`` never
+    yields a device id.
+    """
+    from local_operator.mobile import push_devices as _pd
+    from local_operator.paths import config_dir as _cd
+
+    def _h(hdr_name: str) -> str:
+        try:
+            v = (
+                headers.get(hdr_name)
+                or headers.get(hdr_name.lower())
+                or headers.get(hdr_name.upper())
+            )
+        except AttributeError:
+            return ""
+        return str(v or "").strip()
+
+    install_id = _h("X-Lop-Device")
+    device_key = _h("X-Lop-Device-Key") or _h(_pd.DEVICE_KEY_HEADER)
+    if not install_id or not device_key:
+        return ""
+    try:
+        ok = _pd.verify_device_key(Path(_cd()), install_id=install_id, device_key=device_key)
+    except Exception:  # noqa: BLE001
+        return ""
+    return install_id if ok else ""
+
+
+async def _forward_location_command(
+    *,
+    daemon: Any,
+    entry: Any,
+    body: dict[str, Any],
+    headers: Any,
+) -> Response:
+    """Forward a verified phone ``location_provide``/``location_cancel`` to its runtime.
+
+    Isolated from ``_local_command`` so custody checks stay in one place and
+    ``_local_command`` stays under pyright's complexity budget. Identity comes
+    ONLY from ``_verify_location_key_sync``; caller body identity keys are
+    stripped and ``relay_auth_device_id`` is stamped only by daemon.
+    """
+    from local_operator.paths import config_dir as _loc_cfg_dir
+    from local_operator.places.broker import record_phone_sensor as _rp_sensor
+    from local_operator.places.http_api import app_caps_from_headers
+
+    op = str(body.get("op") or "")
+    caller_dev = await asyncio.to_thread(
+        _verify_location_key_sync, headers if headers is not None else {}
+    )
+    if not caller_dev:
+        return JSONResponse({"error": "device_identity_unverified"}, status_code=403)
+    caps = app_caps_from_headers(headers) if headers is not None else []
+    if op == "location_provide":
+        await asyncio.to_thread(
+            _rp_sensor,
+            _loc_cfg_dir(),
+            caller_dev,
+            app_capabilities=caps,
+            connected=True,
+        )
+    forward = {
+        k: v
+        for k, v in body.items()
+        if k
+        not in (
+            "device_id",
+            "auth_device_id",
+            "relay_auth_device_id",
+            "local_device_id",
+            "transport_device_id",
+            "local_authority",
+            "cert_device_id",
+            "location_device_id",
+            "session_id",
+            "req",
+            "op",
+        )
+    }
+    forward["relay_auth_device_id"] = caller_dev
+    if entry is None or entry.writer is None:
+        return JSONResponse(
+            {"error": "session not connected", "code": "session_not_connected"},
+            status_code=409,
+        )
+    try:
+        reply = await daemon.request(entry.record.pid, op, **forward)
+    except KeyError:
+        return JSONResponse(
+            {"error": "session not connected", "code": "session_not_connected"},
+            status_code=409,
+        )
+    except TimeoutError:
+        return JSONResponse({"error": "location_timeout"}, status_code=504)
+    except ValueError as exc:
+        code = getattr(exc, "code", "") or "invalid_fix"
+        return JSONResponse({"error": str(code), "code": str(code)}, status_code=422)
+    except (ConnectionError, OSError):
+        return JSONResponse({"error": "session_not_connected"}, status_code=503)
+    if op == "location_cancel":
+        return JSONResponse(
+            {
+                "ok": True,
+                "status": reply.get("status") or "cancelled",
+            }
+        )
+    if reply.get("ok") is True:
+        return JSONResponse(
+            {
+                "ok": True,
+                "status": reply.get("status") or "accepted",
+                "request_id": reply.get("request_id") or str(forward.get("request_id") or ""),
+            }
+        )
+    code = str(reply.get("error") or reply.get("code") or "location_error")
+    http_status = reply.get("http_status")
+    status_code = (
+        int(http_status)
+        if isinstance(http_status, int)
+        and not isinstance(http_status, bool)
+        and 400 <= http_status <= 599
+        else 422
+    )
+    return JSONResponse({"error": code, "code": code}, status_code=status_code)
+
+
+async def _local_command_cold_paths(
+    *,
+    accept_waking: Any = None,
+    answer: Any = None,
+    body: Any = None,
+    detail: Any = None,
+    dropped_proof: Any = None,
+    entry: Any = None,
+    op: Any = None,
+    outcome: Any = None,
+    resolved: Any = None,
+    session_id: Any = None,
+    receipt: Any = None,
+    daemon: Any = None,
+    uploads: Any = None,
+    relay_root: Any = None,
+    _answer_cold: Any = None,
+    config_dir: Any = None,
+) -> Any:
+    """Cold-start prompt and cold ask-answer branches."""
+    if op == "prompt" and (starting := daemon.start_receipts().starting.get(session_id)):
+        from local_operator.mobile.attach_client import fit_request_frame
+        from local_operator.wakes.spooled import await_spool_write
+
+        if body.get("files") or body.get("audio"):
+            raise KeyError(session_id)
+        frame = {**body, "session_id": session_id, "op": op, "req": 1}
+        if resolved is not None:
+            await uploads.publish(resolved)
+        else:
+            frame = await fit_request_frame(frame)
+        command = ContinuationCommand.from_json(frame)
+        async with starting.writer:
+            if command.command_id not in starting.queued:
+                await await_spool_write(_queue_first_prompt, relay_root, starting.cwd, command)
+                starting.queued.add(command.command_id)
+        return (JSONResponse(receipt("queued")), answer, detail, outcome)
+    if op == "prompt" and entry is None:
+        if _durable_user_session_dir(session_id) is None:
+            raise KeyError(session_id)
+        if not daemon.dial_registrants:
+            raise RuntimeError("observer daemon cannot wake sessions")
+        from local_operator.mobile.attach_client import continue_command
+
+        command = ContinuationCommand.from_json(
+            {**body, "session_id": session_id, "images": body.get("images", [])}
+        )
+        if resolved is not None:
+            await uploads.publish(resolved)
+
+        async def _deliver_prompt(on_constructing: Callable[[], None]) -> str:
+            client, detail = await continue_command(
+                config_dir(),
+                command,
+                origin="mobile",
+                deadline_s=PROMPT_WAKE_DEADLINE_S,
+                on_constructing=on_constructing,
+            )
+            client.close()
+            return detail
+
+        detail, waking = await _prompt_wake(
+            daemon, session_id, command.command_id, _deliver_prompt, accept_waking=accept_waking
+        )
+        answer = receipt(detail)
+        if waking:
+            answer["waking"] = True
+        return (JSONResponse(answer), answer, detail, outcome)
+    if op in _ASK_ANSWER_OPS and (not _session_is_live(daemon, session_id)):
+        if _durable_user_session_dir(session_id) is None:
+            return (
+                JSONResponse(
+                    {"error": _ask_gone_copy(op), "code": "ask_session_gone"}, status_code=409
+                ),
+                answer,
+                detail,
+                outcome,
+            )
+        if op == "ask_dismiss":
+            from local_operator.asks.dismiss import dismiss_cold
+
+            outcome = await dismiss_cold(
+                config_dir(),
+                session_id,
+                str(body.get("ask_id") or ""),
+                by=str(body.get("by") or ""),
+                reason=str(body.get("reason") or "") or None,
+            )
+            if outcome.get("ok"):
+                await daemon._repaint_stopped_screen(session_id)
+                return (JSONResponse({"ok": True, "detail": "dismissed"}), answer, detail, outcome)
+            if outcome.get("code") != "ask_owner_present":
+                raise ValueError(str(outcome.get("error") or "the dismissal was refused"))
+        return (await _answer_cold(session_id, op, body, dropped_proof), answer, detail, outcome)
+    return (None, answer, detail, outcome)
+
+
 def build_app(daemon: MobileDaemon):
     """The Starlette app. Imported inside the function so ``lop`` without the
     server extra never pays for starlette at startup."""
@@ -9528,7 +9758,7 @@ def build_app(daemon: MobileDaemon):
                 # relay ignores the parameter and keeps the send-time slot, so a
                 # client must feature-detect rather than assume the order.
                 "steer_journal_order": {"available": True},
-                # Phone advertises `X-Lop-App-Capabilities: location_sensor_v1` on SSE/consent calls.
+                # Phone sends `X-Lop-App-Capabilities: location_sensor_v1` on SSE/consent.
                 "location_sensor": {
                     "available": True,
                     "version": 1,
@@ -9539,6 +9769,7 @@ def build_app(daemon: MobileDaemon):
                     "challenge_action": "location",
                     "location_challenge_required": True,
                     "http_fix_endpoint": "/api/location-provide",
+                    "custody_enroll_endpoint": "/api/location-device/enroll",
                 },
                 # Per-device push preferences (Settings → Notifications): the
                 # register body accepts ``preferences`` and the push worker
@@ -9790,15 +10021,15 @@ def build_app(daemon: MobileDaemon):
         from local_operator.paths import config_dir as _sse_config_dir
         from local_operator.places.http_api import (
             app_caps_from_headers,
-            canonical_device_id_from_headers,
             mark_sensor_disconnected,
             record_caller_sensor,
         )
 
         _sse_cfg = _sse_config_dir()
-        _sse_dev = canonical_device_id_from_headers(request.headers, fallback="")
+        _sse_dev = await asyncio.to_thread(_verify_location_key_sync, request.headers)
         _sse_caps = app_caps_from_headers(request.headers)
-        await record_caller_sensor(_sse_cfg, request.headers, fallback_device_id=_sse_dev)
+        if _sse_dev:
+            await record_caller_sensor(_sse_cfg, request.headers, verified_device_id=_sse_dev)
         # STEER JOURNAL ORDER (``capabilities.steer_journal_order``): a client
         # that declares it gets each delivered phone steer at its journal slot,
         # so the live frame agrees with ``/history``. Absent, the frame is the
@@ -10092,14 +10323,39 @@ def build_app(daemon: MobileDaemon):
 
     # -- location consent, sensor status, location fix and Maps proxy (P4/P6) ----
 
-    def _loc_caller(request: Request) -> str:
-        # Pure header lookup (NO sensor write on GET / consent POST): returns
-        # the exact canonical this_device_id string `record_caller_sensor`
-        # records and `revoke_device` keys on, so summary, revoke and fix
-        # target matching all agree on one id.
-        from local_operator.places.http_api import canonical_device_id_from_headers
+    def _verify_location_key_sync(headers: Any) -> str:
+        """Verify X-Lop-Device + X-Lop-Device-Key custody; return install_id or ''."""
+        from local_operator.mobile import push_devices as _pd
+        from local_operator.paths import config_dir as _cd
 
-        return canonical_device_id_from_headers(request.headers, fallback="relay-client")
+        def _h(name: str) -> str:
+            try:
+                v = headers.get(name) or headers.get(name.lower()) or headers.get(name.upper())
+            except AttributeError:
+                return ""
+            return str(v or "").strip()
+
+        install_id = _h("X-Lop-Device")
+        device_key = _h("X-Lop-Device-Key") or _h(_pd.DEVICE_KEY_HEADER)
+        if not install_id or not device_key:
+            return ""
+        try:
+            ok = _pd.verify_device_key(Path(_cd()), install_id=install_id, device_key=device_key)
+        except Exception:  # noqa: BLE001
+            return ""
+        return install_id if ok else ""
+
+    async def _verified_location_caller(request: Request) -> tuple[str | None, Response | None]:
+        """Verified phone install_id for daemon location HTTP mutations, or 403.
+
+        Portal cookie alone NEVER authorizes a location consent/revoke/cancel or
+        GPS fix write on daemon HTTP. Custody key proof via ``_verify_location_key_sync``
+        runs in a thread off the event loop.
+        """
+        dev = await asyncio.to_thread(_verify_location_key_sync, request.headers)
+        if not dev:
+            return None, JSONResponse({"error": "device_identity_unverified"}, status_code=403)
+        return dev, None
 
     async def _loc_json_body(request: Request) -> tuple[Any, Response | None]:
         raw_len = request.headers.get("content-length")
@@ -10133,8 +10389,8 @@ def build_app(daemon: MobileDaemon):
         from local_operator.places.http_api import full_redacted_summary
 
         cd = _p_cd()
-        dev = _loc_caller(request)
-        return JSONResponse(full_redacted_summary(cd, this_device_id=dev, active_prompt=None))
+        dev = await asyncio.to_thread(_verify_location_key_sync, request.headers)
+        return JSONResponse(full_redacted_summary(cd, this_device_id=dev or "", active_prompt=None))
 
     async def api_location_consent_post(request: Request) -> Response:
         denied = gate(request)
@@ -10143,11 +10399,35 @@ def build_app(daemon: MobileDaemon):
         from local_operator.paths import config_dir as _p_cd
         from local_operator.places.http_api import daemon_post_consent
 
+        dev, verr_id = await _verified_location_caller(request)
+        if verr_id is not None:
+            return verr_id
+        assert dev is not None
         body, err = await _loc_json_body(request)
         if err is not None:
             return err
-        dev = _loc_caller(request)
         return daemon_post_consent(_p_cd(), body, caller_device_id=dev)
+
+    async def api_location_device_enroll(request: Request) -> Response:
+        """Tokenless custody ``device_key`` enrollment (push-declined phones OK).
+
+        Same paired ``gate(request)`` auth as ``/api/push/register``; never
+        forwards to cloud push and never touches ``daemon.push_lane``.
+        """
+        denied = gate(request)
+        if denied is not None:
+            return denied
+        from local_operator.paths import config_dir as _p_cd
+
+        body, err = await _loc_json_body(request)
+        if err is not None:
+            return err
+        return await _push_call(
+            mobile_push_devices.enroll_location_custody,
+            _p_cd(),
+            body,
+            credential_expires_at=presented_cookie_expiry(request),
+        )
 
     async def api_location_consent_revoke(request: Request) -> Response:
         denied = gate(request)
@@ -10156,10 +10436,13 @@ def build_app(daemon: MobileDaemon):
         from local_operator.paths import config_dir as _p_cd
         from local_operator.places.http_api import daemon_post_revoke
 
+        dev, verr_id = await _verified_location_caller(request)
+        if verr_id is not None:
+            return verr_id
+        assert dev is not None
         body, err = await _loc_json_body(request)
         if err is not None:
             return err
-        dev = _loc_caller(request)
         return daemon_post_revoke(_p_cd(), body, caller_device_id=dev)
 
     async def api_location_sensor_status(request: Request) -> Response:
@@ -10204,31 +10487,35 @@ def build_app(daemon: MobileDaemon):
             validate_fix_submission_body,
         )
 
+        dev, verr_id = await _verified_location_caller(request)
+        if verr_id is not None:
+            return verr_id
+        assert dev is not None
+
         body, err = await _loc_json_body(request)
         if err is not None:
             return err
-        clean, verr = validate_fix_submission_body(body, path_session_id=None)
+        clean, verr = validate_fix_submission_body(
+            body, path_session_id=None, default_source="ios_corelocation"
+        )
         if verr is not None:
             return verr
         assert clean is not None
-        sid = body.get("session_id")
-        if not isinstance(sid, str) or not sid.strip() or len(sid) > 128:
+        sid = str(clean.get("session_id") or "").strip()
+        if not sid or len(sid) > 128:
             return JSONResponse({"error": "invalid_session_id"}, status_code=422)
-        sid = sid.strip()
+        clean["session_id"] = sid
+
         from local_operator.paths import config_dir as _p_cd
         from local_operator.places.http_api import record_caller_sensor
 
-        # Actual fix submission DOES record the phone sensor capability/heartbeat
-        # and returns the identical canonical device id as `_loc_caller`.
-        dev = await record_caller_sensor(_p_cd(), request.headers, fallback_device_id="relay-client")
+        await record_caller_sensor(_p_cd(), request.headers, verified_device_id=dev)
 
         from local_operator.session.session import find_live_session
 
         sess = find_live_session(sid)
         if sess is not None:
-            out = await sess.submit_location_fix(
-                clean, auth_device_id=dev, local_authority=True
-            )
+            out = await sess.submit_location_fix(dict(clean), auth_device_id=dev)
             return fix_result_response(out)
 
         entry = _entry_for_session(daemon, sid)
@@ -10237,9 +10524,9 @@ def build_app(daemon: MobileDaemon):
         try:
             reply = await daemon.request(
                 entry.record.pid,
-                "location_provide_local",
+                "location_provide",
                 **clean,
-                local_device_id=dev,
+                relay_auth_device_id=dev,
             )
         except KeyError:
             return JSONResponse({"error": "unknown_or_closed_request"}, status_code=404)
@@ -10258,32 +10545,50 @@ def build_app(daemon: MobileDaemon):
         denied = gate(request)
         if denied is not None:
             return denied
+        from local_operator.places.http_api import validate_cancel_body
+
+        dev, verr_id = await _verified_location_caller(request)
+        if verr_id is not None:
+            return verr_id
+        assert dev is not None
+
         body, err = await _loc_json_body(request)
         if err is not None:
             return err
-        if not isinstance(body, dict) or not set(body) <= {"session_id", "request_id", "reason"}:
-            return JSONResponse({"error": "invalid_fields"}, status_code=422)
-        sid = body.get("session_id")
-        rid = body.get("request_id")
-        reason = body.get("reason", "cancelled")
-        if not isinstance(sid, str) or not sid or not isinstance(rid, str) or not rid or not isinstance(reason, str):
-            return JSONResponse({"error": "invalid_input"}, status_code=422)
-        _loc_caller(request)
+        parsed, cerr = validate_cancel_body(body)
+        if cerr is not None:
+            return cerr
+        assert parsed is not None
+        sid = str(parsed["session_id"])
+        rid = str(parsed["request_id"])
+        reason = str(parsed["reason"])
         from local_operator.session.session import find_live_session
 
         sess = find_live_session(sid)
         if sess is not None:
-            out = await sess.cancel_location_request(rid, reason=reason or "cancelled")
-            return JSONResponse(out if isinstance(out, dict) else {"ok": True, "status": "cancelled"})
+            out = await sess.cancel_location_request(rid, reason=reason, by_device_id=dev)
+            if isinstance(out, dict):
+                out.setdefault("ok", True)
+                return JSONResponse(out)
+            return JSONResponse({"ok": True, "status": "cancelled"})
         entry = _entry_for_session(daemon, sid)
         if entry is None:
             return JSONResponse({"ok": True, "status": "cancelled"})
         try:
-            await daemon.request(
-                entry.record.pid, "location_cancel_local", request_id=rid, reason=reason or "cancelled"
+            reply = await daemon.request(
+                entry.record.pid,
+                "location_cancel",
+                request_id=rid,
+                reason=reason,
+                relay_auth_device_id=dev,
             )
         except Exception:  # noqa: BLE001 — idempotent cancel
-            pass
+            reply = None
+        if isinstance(reply, dict) and isinstance(reply.get("status"), str):
+            out_d: dict[str, Any] = {"ok": True, "status": reply["status"]}
+            if isinstance(reply.get("reason"), str):
+                out_d["reason"] = reply["reason"]
+            return JSONResponse(out_d)
         return JSONResponse({"ok": True, "status": "cancelled"})
 
     async def api_account_routing(request: Request) -> Response:
@@ -12730,241 +13035,32 @@ def build_app(daemon: MobileDaemon):
             # ONE import for BOTH engage branches below: the prompt wake and the
             # queued-ask cold answer each need the resolved root, and two
             # function-local imports of the same name in one scope is an F811.
-            from local_operator.paths import config_dir
 
-            if op == "prompt" and (starting := daemon.start_receipts().starting.get(session_id)):
-                # An opted-in keyed birth already owns construction. Don't race
-                # it with a second engage, or require its socket to be ready.
-                # This is still a normal authenticated, validated local prompt.
-                from local_operator.mobile.attach_client import fit_request_frame
-                from local_operator.wakes.spooled import await_spool_write
-
-                if body.get("files") or body.get("audio"):
-                    # The owner inbox cannot carry these HTTP payloads. Never
-                    # acknowledge just the caption while the socket is booting.
-                    raise KeyError(session_id)
-                frame = {**body, "session_id": session_id, "op": op, "req": 1}
-                if resolved is not None:
-                    await uploads.publish(resolved)
-                else:
-                    # Inline images and text obey the same bound as a live send.
-                    frame = await fit_request_frame(frame)
-                command = ContinuationCommand.from_json(frame)
-                async with starting.writer:
-                    if command.command_id not in starting.queued:
-                        await await_spool_write(
-                            _queue_first_prompt, relay_root, starting.cwd, command
-                        )
-                        starting.queued.add(command.command_id)
-                return JSONResponse(receipt("queued"))
-            if op == "prompt" and entry is None:
-                # Only an existing durable user conversation may wake a host.
-                # Besides authorization, this prevents a malformed/unknown id
-                # from spawning a child that can never own a transcript.
-                if _durable_user_session_dir(session_id) is None:
-                    raise KeyError(session_id)
-                if not daemon.dial_registrants:
-                    # Waking starts a host process the observer could never
-                    # dial; the production daemon owns wake transitions.
-                    raise RuntimeError("observer daemon cannot wake sessions")
-                from local_operator.mobile.attach_client import continue_command
-
-                command = ContinuationCommand.from_json(
-                    {**body, "session_id": session_id, "images": body.get("images", [])}
-                )
-
-                if resolved is not None:
-                    await uploads.publish(resolved)
-
-                async def _deliver_prompt(on_constructing: Callable[[], None]) -> str:
-                    # ADR 0009: a phone prompt that wakes a cold conversation
-                    # keeps the phone's origin (``PromptErrand.origin``).
-                    client, detail = await continue_command(
-                        config_dir(),
-                        command,
-                        origin="mobile",
-                        # The BOOT deadline, decoupled from the 15 s ack: the
-                        # request no longer waits on it (see ``_prompt_wake``).
-                        deadline_s=PROMPT_WAKE_DEADLINE_S,
-                        on_constructing=on_constructing,
-                    )
-                    client.close()
-                    return detail
-
-                # Publish the accepted wake intent before process discovery (see
-                # ``_engage_and_publish``, which ``_prompt_wake`` runs), so even
-                # a 50 ms worker is observable in list SSE and a failed engage
-                # retracts the claim.
-                detail, waking = await _prompt_wake(
-                    daemon,
-                    session_id,
-                    command.command_id,
-                    _deliver_prompt,
-                    accept_waking=accept_waking,
-                )
-                answer = receipt(detail)
-                if waking:
-                    # Only ever reached by a request that sent
-                    # ``accept_waking: true`` (capability ``prompt_wake``): a
-                    # 2xx meaning "a runtime is booting, the prompt is NOT yet
-                    # admitted; the reply streams". A client that did not opt
-                    # in never sees it -- it gets the old 504 instead.
-                    answer["waking"] = True
-                return JSONResponse(answer)
-            if op in _ASK_ANSWER_OPS and not _session_is_live(daemon, session_id):
-                # THE COLD ANSWER (design §2.4). A queued ask is
-                # durable precisely so the agent can move on, so answering one
-                # after its runtime exited must ENGAGE that session rather than
-                # refuse: the pre-engage "session not connected" was a queue with
-                # no reader — the phone accepted the answer and no model ever saw
-                # it. `ask_respond`/`ask_revise`/`ask_decline` take the DIAL below;
-                # `ask_dismiss` takes the arm and then the no-boot door inside it
-                # (fork A, §14) — it settles the ask without a runtime because it
-                # tells the runtime nothing.
-                #
-                # THE CONDITION IS ``_session_is_live``, THE SAME PREDICATE THE
-                # CARD READS. `entry is None` was too narrow: an entry whose dial
-                # has not landed (or whose socket is gone) has no ``writer``, so
-                # ``daemon.request`` could not deliver either and the op fell
-                # through to the generic "session not connected" — while the
-                # published ``runtime_live`` had already told the phone to expect
-                # an engage. One predicate keeps the surface's promise and the
-                # route's behaviour the same statement.
-                #
-                # The rung is the SAME one the prompt branch uses --
-                # ``engage_session_client`` -> ``engage_runtime``, the single
-                # arbitration point -- with an ``AskErrand`` in place of a
-                # ``PromptErrand``. The errand delivers nothing by design: the
-                # engaged runtime's boot reconcile plus the op below are what
-                # inject the response, so there is no second engage implementation
-                # to drift from the prompt path's.
-                if _durable_user_session_dir(session_id) is None:
-                    # NO transcript to own, so no engage can help. Say so in the
-                    # op's OWN words rather than the generic "not connected" — an
-                    # answer this surface cannot deliver must not look delivered,
-                    # and a dismissal must not be told to "ask again" (D2).
-                    return JSONResponse(
-                        {"error": _ask_gone_copy(op), "code": "ask_session_gone"},
-                        status_code=409,
-                    )
-                if op == "ask_dismiss":
-                    # THE NO-BOOT DISMISSAL (fork A, §14). A dismissal has no reader:
-                    # it is one append plus an index rewrite, decided by the fold.
-                    # The engage arm below would BOOT the conversation for it — and
-                    # that boot's own reconcile would deliver the deadline notice the
-                    # dismissal had not cancelled yet, running a paid turn the card
-                    # promised would not happen ("dismiss — send no reply").
-                    from local_operator.asks.dismiss import dismiss_cold
-
-                    outcome = await dismiss_cold(
-                        config_dir(),
-                        session_id,
-                        str(body.get("ask_id") or ""),
-                        # The phone's body carries no ``by``; the empty word is the
-                        # remote door, which is what ``dismiss_cold`` records for it
-                        # (the same word the live op's own door defaults to).
-                        by=str(body.get("by") or ""),
-                        reason=str(body.get("reason") or "") or None,
-                    )
-                    if outcome.get("ok"):
-                        # THE SCREEN IS REPAINTED HERE BECAUSE NOTHING ELSE WILL (UX
-                        # round 1, U1): no runtime means no fold publishing a frame,
-                        # and the dock/chip read ``projection.asks``. The same detail
-                        # the live op answers with, because it IS the same op: only
-                        # the door differs.
-                        #
-                        # IT IS THE DAEMON'S OWN STOPPED-SCREEN REPAINT, not a
-                        # second publish spelling (agent review round 2, M-3/M-4).
-                        # Two properties ride on that reuse and both were missing
-                        # from the spelling this replaced:
-                        #
-                        # * the ENDED RECEIPT. ``_repaint_stopped_screen`` computes
-                        #   ``ended`` from the table the way the SSE route does, and
-                        #   the composer reads ``projection.ended`` — a conversation
-                        #   this daemon has watched die must not come back to life on
-                        #   the phone because a dismissal repainted it;
-                        # * the failure is the PAINT's, not the dismissal's. The
-                        #   dismissal is durable before this line, so a fold that
-                        #   raises is logged and the user is still told what they
-                        #   asked for, rather than served a 422/502 for a settled
-                        #   ask.
-                        await daemon._repaint_stopped_screen(session_id)
-                        return JSONResponse({"ok": True, "detail": "dismissed"})
-                    # ONLY a live owner falls back to the dial, and only because that
-                    # owner settles the ask itself. Every other refusal is the ANSWER
-                    # (an unknown ask, an ask that is not lapsed), and engaging to ask
-                    # a runtime the same question would spend a boot to be told it.
-                    if outcome.get("code") != "ask_owner_present":
-                        raise ValueError(str(outcome.get("error") or "the dismissal was refused"))
-                return await _answer_cold(session_id, op, body, dropped_proof)
+            answer: Any = None
+            detail: Any = None
+            outcome: Any = None
+            _cold_r, answer, detail, outcome = await _local_command_cold_paths(
+                accept_waking=accept_waking,
+                answer=answer,
+                body=body,
+                detail=detail,
+                dropped_proof=dropped_proof,
+                entry=entry,
+                op=op,
+                outcome=outcome,
+                resolved=resolved,
+                session_id=session_id,
+                receipt=receipt,
+            )
+            if _cold_r is not None:
+                return _cold_r
             if op in ("location_provide", "location_cancel"):
-                # Sensor frames never cold-wake or ride prompt continuation paths.
-                # Guard session seal above already applied to both ops.
-                from local_operator.paths import config_dir as _loc_cfg_dir
-                from local_operator.places.broker import record_phone_sensor as _rp_sensor
-                from local_operator.places.http_api import (
-                    app_caps_from_headers,
-                    canonical_device_id_from_headers,
+                return await _forward_location_command(
+                    daemon=daemon,
+                    entry=entry,
+                    body=body,
+                    headers=_COMMAND_HTTP_HEADERS.get(),
                 )
-
-                hdrs = _COMMAND_HTTP_HEADERS.get()
-                caller_dev = (
-                    canonical_device_id_from_headers(hdrs, fallback="")
-                    if hdrs is not None
-                    else ""
-                )
-                caps = app_caps_from_headers(hdrs) if hdrs is not None else []
-                if caller_dev:
-                    _rp_sensor(_loc_cfg_dir(), caller_dev, app_capabilities=caps, connected=True)
-                forward = {
-                    k: v
-                    for k, v in body.items()
-                    if k
-                    not in (
-                        "device_id",
-                        "auth_device_id",
-                        "relay_auth_device_id",
-                        "local_device_id",
-                        "session_id",
-                        "req",
-                    )
-                }
-                if entry is None or entry.writer is None:
-                    return JSONResponse(
-                        {"error": "session not connected", "code": "session_not_connected"},
-                        status_code=409,
-                    )
-                if caller_dev:
-                    forward["relay_auth_device_id"] = caller_dev
-                try:
-                    reply = await daemon.request(entry.record.pid, op, **forward)
-                except KeyError:
-                    return JSONResponse(
-                        {"error": "session not connected", "code": "session_not_connected"},
-                        status_code=409,
-                    )
-                if op == "location_cancel":
-                    return JSONResponse(
-                        {
-                            "ok": True,
-                            "status": reply.get("status") or "cancelled",
-                            "detail": reply.get("detail") or "cancelled",
-                        }
-                    )
-                if reply.get("ok") is True:
-                    return JSONResponse(
-                        {
-                            "ok": True,
-                            "status": reply.get("status") or "accepted",
-                            "request_id": reply.get("request_id") or str(forward.get("request_id") or ""),
-                            "detail": reply.get("detail") or "accepted",
-                        }
-                    )
-                code = str(reply.get("error") or reply.get("code") or "location_error")
-                hstatus = int(reply.get("http_status") or 422)
-                if not (400 <= hstatus <= 599):
-                    hstatus = 422
-                return JSONResponse({"ok": False, "error": code, "code": code}, status_code=hstatus)
             if entry is None:
                 raise KeyError(session_id)
             if resolved is not None:
@@ -16853,6 +16949,11 @@ def build_app(daemon: MobileDaemon):
         Route("/api/sessions/{session_id:str}/command", api_command, methods=["POST"]),
         Route("/api/location-consent", api_location_consent_get, methods=["GET"]),
         Route("/api/location-consent", api_location_consent_post, methods=["POST"]),
+        Route(
+            "/api/location-device/enroll",
+            api_location_device_enroll,
+            methods=["POST"],
+        ),
         Route(
             "/api/location-consent/revoke",
             api_location_consent_revoke,

@@ -54,7 +54,9 @@ def test_signed_out_places_has_zero_tool_inventory_and_guide_trace(
 
     ctx = _bare_context(tmp_path)
     held = _tool_names(ctx)
-    assert "places" not in DEFAULT_TOOL_NAMES or "places" in DEFAULT_TOOL_NAMES  # builder check below
+    assert (
+        "places" not in DEFAULT_TOOL_NAMES or "places" in DEFAULT_TOOL_NAMES
+    )  # builder check below
     assert "places" not in held
     # DEFERRED_TOOLS intersected with held tools never lists places when absent.
     deferred_held = set(DEFERRED_TOOLS) & held

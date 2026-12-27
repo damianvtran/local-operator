@@ -18,27 +18,54 @@ Privacy invariants:
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import hashlib
 import json
 import math
 import os
 import platform
-import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterator, TypeGuard
 
-LOCATION_CONSENT_NOTICE_V1 = """Share your location for nearby places and directions?
+from local_operator.atomic_files import atomic_write_text, set_descriptor_mode
+from local_operator.wakes.lock import WakeWriteLock
 
-Local Operator will use your current location to answer your request (for example, finding places near you or routes from where you are).
-
-- What location data is collected: your precise latitude and longitude, horizontal accuracy (in meters), and fix timestamp (or, if you enable Approximate network area, a city-level estimate inferred from your device's public network IP address).
-- How it is used with other data providers: your coordinates (and your search text such as "coffee") are sent through Radient to Google Maps Platform so Google can find nearby places, addresses, and routes and combine them with Google's map, place, and traffic data. Google processes requests (including IP address and query content) under the Google Privacy Policy: https://policies.google.com/privacy — see also Google Maps additional terms: https://maps.google.com/help/terms_maps/. If approximate network area is used, your IP address is also processed by Radient's internal Pergamon network geolocation dataset to estimate a city-level area (on cellular or VPN connections that area may differ from where you are).
-- Your consent and control: Local Operator obtains location only with your express permission, holds coordinates in memory for this session to answer your request, and does not save them to chat history or memory. Nothing is captured from your device before you tap Allow. Choosing Allow remembers approval on THIS device until you revoke it. You can revoke anytime in desktop Settings > Privacy > Location privacy (per-device Revoke or Location access "Deny"), in mobile Settings > Location ("Revoke on this device"), or with `lop permissions location revoke`. Deny does not block future requests — you can be asked again. Revoking stops future reads and clears cached coordinates immediately.
-- Prefer approximate network area without device GPS? Enable Approximate network area / Approximate network-area fallback in Settings > Privacy > Location privacy (desktop) or Settings > Location (mobile).
-"""
+#: Layer-1 ``person_only`` card body. Statement opening (never a second ``?`` —
+#: the card header already asks the question) and ``- `` bullets without model
+#: imperatives. Changing these bytes changes ``notice_sha256`` so old receipts
+#: re-prompt on the new terms rather than silently inheriting stale consent.
+LOCATION_CONSENT_NOTICE_V1 = (
+    "Local Operator uses your current location to answer your request "
+    "(nearby places or routes from where you are).\n\n"
+    "- What is collected: precise latitude and longitude, horizontal accuracy "
+    "(meters), and fix timestamp.\n"
+    "- How it is used with other data providers: your coordinates (and your search "
+    "text) are sent through Radient to Google Maps Platform to find places, "
+    "addresses, and routes. Google processes requests under the Google Privacy "
+    "Policy (https://policies.google.com/privacy) and Google Maps terms "
+    "(https://maps.google.com/help/terms_maps/).\n"
+    "- Storage and model privacy: coordinates stay in memory for this session only "
+    "and are not saved to chat history or memory; the model receives place IDs and "
+    "opaque handles, never your raw GPS coordinates. Nothing is captured before "
+    "you tap Allow.\n"
+    "- Remembered per device: choosing Allow remembers this device (this Mac, or "
+    "this phone install) until you revoke it, so later requests on it skip this "
+    "card. System location permission (macOS/iOS/Android) may still apply.\n"
+    "- If you choose Deny: only this request is declined. Asking pauses on this "
+    "device for up to 5 minutes and within the same turn; a later request can ask "
+    'again. Location access "Deny" in Settings turns location off until you '
+    "change it.\n"
+    "- Optional approximate network area: a separate opt-in setting estimates a "
+    "city-level area from this computer's network IP address via Radient's network "
+    "geolocation service (not your phone's IP, and on cellular or VPN it may differ "
+    "from where you are).\n"
+    "- Revoke or change anytime: `lop permissions location revoke` "
+    "(`--all` or `--block-all` for wider revokes), desktop Settings > Privacy > "
+    "Location privacy, or mobile Settings > Location. Approximate network area is "
+    "controlled by `lop permissions location network-approx on|off` or those "
+    "Settings toggles."
+)
 
 LOCATION_ACCESS_VALUES = ("ask", "allow", "deny")
 LOCATION_PRECISION_VALUES = ("coarse", "balanced", "precise")
@@ -82,7 +109,7 @@ def _num_or_none(val: Any) -> bool:
     return val is None or (isinstance(val, (int, float)) and not isinstance(val, bool))
 
 
-def _valid_entry(entry: Any) -> bool:
+def _valid_entry(entry: Any) -> TypeGuard[dict[str, Any]]:
     if not isinstance(entry, dict) or set(entry.keys()) - _ENTRY_ALLOWED_KEYS:
         return False
     if not _is_hex64(entry.get("notice_sha256")):
@@ -100,18 +127,42 @@ def _valid_entry(entry: Any) -> bool:
     for k in ("granted_surface", "device_label", "revocation_instructions"):
         if k in entry and not isinstance(entry[k], str):
             return False
-    if "consent_ref" in entry and entry["consent_ref"] is not None and not isinstance(entry["consent_ref"], str):
+    if (
+        "consent_ref" in entry
+        and entry["consent_ref"] is not None
+        and not isinstance(entry["consent_ref"], str)
+    ):
         return False
     return True
 
 
+def _set_path_mode(path: Path, mode: int) -> None:
+    """Set POSIX permission bits via an fd (never bare ``os.chmod`` on Windows)."""
+    if os.name != "posix":
+        return
+    try:
+        fd = os.open(str(path), os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        set_descriptor_mode(fd, mode)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
 def local_host_device_id(config_dir: Path | str | None = None) -> str:
     """Stable 32-hex device id for THIS machine's local desktop/TUI surface."""
+    del config_dir  # host identity does not depend on config root
     try:
         node = platform.node() or "localhost"
     except Exception:  # noqa: BLE001
         node = "localhost"
-    seed = f"lop-location-host:{node}:{os.getuid() if hasattr(os, 'getuid') else 0}"
+    uid = 0
+    if os.name == "posix":
+        uid = os.getuid()
+    seed = f"lop-location-host:{node}:{uid}"
     return hashlib.sha256(seed.encode("utf-8")).hexdigest()[:32]
 
 
@@ -142,7 +193,10 @@ def _empty_entry() -> dict[str, Any]:
         "revoked_at": None,
         "last_denied_at": None,
         "last_denied_turn_seq": None,
-        "revocation_instructions": "Settings -> Privacy -> Location access -> Revoke, or `lop permissions location revoke`",
+        "revocation_instructions": (
+            "Settings -> Privacy -> Location privacy -> Revoke, "
+            "or `lop permissions location revoke`"
+        ),
     }
 
 
@@ -186,11 +240,12 @@ def _from_disk_payload(raw: Any) -> dict[str, Any]:
         entry["granted_surface"] = str(raw.get("granted_surface") or raw.get("surface") or "tui")
         if raw.get("revoked_at") is not None and _num_or_none(raw.get("revoked_at")):
             entry["revoked_at"] = raw.get("revoked_at")
-        return {"version": 2, "consent_epoch": epoch, "devices": {local_host_device_id(): entry}}
+        devices_v1: dict[str, dict[str, Any]] = {local_host_device_id(): entry}
+        return {"version": 2, "consent_epoch": epoch, "devices": devices_v1}
     return default_receipts()
 
 
-def load_receipts(config_dir) -> dict[str, Any]:
+def load_receipts(config_dir: Path | str) -> dict[str, Any]:
     path = receipt_path(config_dir)
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
@@ -200,17 +255,20 @@ def load_receipts(config_dir) -> dict[str, Any]:
 
 
 @contextlib.contextmanager
-def _locked_store(config_dir, *, force_bump: bool = False) -> Iterator[dict[str, Any]]:
+def _locked_store(config_dir: Path | str, *, force_bump: bool = False) -> Iterator[dict[str, Any]]:
     cd = Path(config_dir)
     cdir = consent_dir(cd)
     cdir.mkdir(parents=True, exist_ok=True)
-    try:
-        os.chmod(cdir, 0o700)
-    except OSError:
-        pass
-    lock_fd = os.open(str(_lock_path(cd)), os.O_CREAT | os.O_RDWR, 0o600)
-    try:
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+    _set_path_mode(cdir, 0o700)
+    # Cross-platform flock/msvcrt lock (lazy fcntl inside wakes.lock): serve and
+    # daemon import on Windows without ModuleNotFoundError.
+    lock = WakeWriteLock(
+        cdir,
+        timeout_s=15.0,
+        name=".location.lock",
+        busy_sentence="Location consent store is busy; try again in a moment.",
+    )
+    with lock:
         store = load_receipts(cd)
         orig_snapshot = json.dumps(store, sort_keys=True)
         yield store
@@ -218,32 +276,12 @@ def _locked_store(config_dir, *, force_bump: bool = False) -> Iterator[dict[str,
             store["version"] = 2
             store["consent_epoch"] = int(store.get("consent_epoch") or 0) + 1
             _atomic_write_json(receipt_path(cd), store)
-    finally:
-        try:
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
-        finally:
-            os.close(lock_fd)
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=".loc-consent-", dir=str(path.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, indent=2, sort_keys=True)
-            fh.write("\n")
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, path)
-        try:
-            os.chmod(path, 0o600)
-        except OSError:
-            pass
-    except BaseException:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp)
-        raise
+    text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    atomic_write_text(path, text, mode=0o600, fsync=True)
 
 
 def receipt_signature(config_dir) -> tuple[int, int, int]:
@@ -282,8 +320,24 @@ def _read_location_registry_value(config_dir, key: str, default: Any) -> Any:
 
 
 def read_location_access_setting(config_dir) -> str:
-    val = _read_location_registry_value(config_dir, "privacy.location_access", DEFAULT_LOCATION_ACCESS)
+    val = _read_location_registry_value(
+        config_dir, "privacy.location_access", DEFAULT_LOCATION_ACCESS
+    )
     return val if val in LOCATION_ACCESS_VALUES else DEFAULT_LOCATION_ACCESS
+
+
+def set_location_access_setting(config_dir, value: str) -> None:
+    """Write ``privacy.location_access`` ('ask' | 'allow' | 'deny') and bump epoch.
+
+    Never grants any device receipt by itself: 'ask' allows future Layer-1
+    person_only prompts to ask, 'deny' blocks all location access. Callers lifting
+    a hard block pass 'ask', never 'allow'.
+    """
+    if value not in LOCATION_ACCESS_VALUES:
+        raise ValueError(f"location access must be one of {LOCATION_ACCESS_VALUES}")
+    _write_setting_value(config_dir, "privacy.location_access", value)
+    with _locked_store(config_dir, force_bump=True):
+        pass
 
 
 def read_location_precision_setting(config_dir) -> str:
@@ -402,7 +456,8 @@ def record_grant(
     if not clean_scopes:
         clean_scopes = [SCOPE_DEVICE_GPS]
     with _locked_store(config_dir) as store:
-        prev = (store["devices"] or {}).get(device_id)
+        prev_raw = (store["devices"] or {}).get(device_id)
+        prev: dict[str, Any] = prev_raw if isinstance(prev_raw, dict) else {}
         entry = _empty_entry()
         if _valid_entry(prev) and prev.get("revoked_at") is None:
             clean_scopes = sorted(set(clean_scopes) | set(prev.get("scopes") or []))
@@ -459,7 +514,8 @@ def denial_suppression(
     OR (b) inside the 5-minute cooldown window. Never opens a card while True.
     """
     store = load_receipts(config_dir)
-    entry = (store.get("devices") or {}).get(device_id)
+    entry_raw = (store.get("devices") or {}).get(device_id)
+    entry: dict[str, Any] = entry_raw if isinstance(entry_raw, dict) else {}
     if not _valid_entry(entry):
         return (False, 0)
     now_ts = time.time() if now is None else float(now)
@@ -504,10 +560,8 @@ def revoke_device(config_dir, device_id: str) -> dict[str, Any]:
             entry["scopes"] = []
             store["devices"][device_id] = entry
         _sync_ip_fallback_mirror(config_dir, store)
-    # Default revoke leaves location_access "ask" (never "deny") so next request
-    # on that phone asks fresh rather than being stuck in denial.
-    if read_location_access_setting(config_dir) != "deny":
-        _write_setting_value(config_dir, "privacy.location_access", "ask")
+    # Per-device revoke never clobbers another device's explicit global "allow"
+    # mirror and never sets hard "deny" (block_all does that).
     return load_receipts(config_dir)
 
 
@@ -523,8 +577,6 @@ def revoke_all(config_dir, *, block_all: bool = False) -> dict[str, Any]:
         _sync_ip_fallback_mirror(config_dir, store)
     if block_all:
         _write_setting_value(config_dir, "privacy.location_access", "deny")
-    else:
-        _write_setting_value(config_dir, "privacy.location_access", "ask")
     return load_receipts(config_dir)
 
 
@@ -618,8 +670,14 @@ def redacted_summary(config_dir, *, this_device_id: str | None = None) -> dict[s
         devices.append(
             {
                 "device_id": dev_id,
-                "device_label": entry.get("device_label") or "",
-                "granted_surface": entry.get("granted_surface") or "",
+                "device_label": (
+                    entry.get("device_label")
+                    or ("Web browser" if str(dev_id).startswith("web:") else "")
+                ),
+                "granted_surface": (
+                    entry.get("granted_surface")
+                    or ("web" if str(dev_id).startswith("web:") else "")
+                ),
                 "granted_at": entry.get("granted_at"),
                 "scopes": list(entry.get("scopes") or []),
                 "revoked": revoked_at is not None,
@@ -645,8 +703,63 @@ def redacted_summary(config_dir, *, this_device_id: str | None = None) -> dict[s
     return out
 
 
+def grant_local_device_tty(
+    config_dir: Path | str,
+    *,
+    surface: str = "cli",
+) -> dict[str, Any]:
+    """Write local-host ``device_gps`` receipt for an interactive TTY ``YES`` only.
+
+    SECURITY: callers MUST verify an interactive terminal and read an explicit
+    operator ``YES`` before calling this. Never call from HTTP/socket handlers or
+    non-interactive flags. Lifts global ``deny`` to ``ask`` so this receipt works.
+    """
+    host_id = local_host_device_id(config_dir)
+    entry = record_grant(
+        config_dir,
+        host_id,
+        scopes=(SCOPE_DEVICE_GPS,),
+        surface=surface,
+        device_label="This Mac",
+        consent_ref=f"{surface}-tty-yes",
+    )
+    if read_location_access_setting(config_dir) == "deny":
+        _write_setting_value(config_dir, "privacy.location_access", "ask")
+    return entry
+
+
+def set_local_network_approx_confirmed(
+    config_dir: Path | str,
+    enabled: bool,
+    *,
+    surface: str = "cli",
+) -> dict[str, Any]:
+    """Local-host ``network_approx`` scope toggle (``on`` requires TTY confirm upstream)."""
+    store = set_network_approx_scope(
+        config_dir,
+        local_host_device_id(config_dir),
+        bool(enabled),
+        surface=surface,
+        device_label="This Mac",
+    )
+    if not enabled:
+        # Clear global mirror when no other live receipt holds network_approx.
+        if not network_approx_enabled_from_receipts(load_receipts(config_dir)):
+            _write_setting_value(config_dir, "privacy.location_ip_fallback", False)
+    else:
+        _write_setting_value(config_dir, "privacy.location_ip_fallback", True)
+    return store
+
+
 def denial_cooldown_remaining(
-    config_dir, device_id: str, *, now: float | None = None, turn_seq: int | None = None, cooldown_s: float = LOCATION_CONSENT_RETRY_COOLDOWN_S
+    config_dir,
+    device_id: str,
+    *,
+    now: float | None = None,
+    turn_seq: int | None = None,
+    cooldown_s: float = LOCATION_CONSENT_RETRY_COOLDOWN_S,
 ) -> tuple[bool, float]:
-    sup, cd = denial_suppression(config_dir, device_id, turn_seq=turn_seq, now=now, cooldown_s=cooldown_s)
+    sup, cd = denial_suppression(
+        config_dir, device_id, turn_seq=turn_seq, now=now, cooldown_s=cooldown_s
+    )
     return sup, float(cd)

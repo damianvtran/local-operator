@@ -1248,7 +1248,10 @@ def _make_request_approval(
             elif tool_name == GOOGLE_WORKSPACE_CONSENT_GATE:
                 question = "Continue to Google Workspace sign-in as shown above? [y/N] "
             elif tool_name == LOCATION_CONSENT_GATE:
-                question = "Share this device's location as described above? [y/N] "
+                question = (
+                    "Share this device's location as described above? Type "
+                    "YES to allow (anything else denies): "
+                )
             else:
                 from local_operator.secrets.approval_copy import delete_confirmation
 
@@ -1261,6 +1264,8 @@ def _make_request_approval(
                 )
             except (EOFError, KeyboardInterrupt):
                 return False
+            if tool_name == LOCATION_CONSENT_GATE:
+                return answer.strip() == "YES"
             return answer.strip().lower() in ("y", "yes")
         try:
             # Sanitised HERE as well as at the source. This is a second

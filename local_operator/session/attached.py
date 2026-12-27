@@ -13036,7 +13036,9 @@ class AttachedSession:
             raise ConnectionError("not attached")
         return await client.location_provide_local(frame)
 
-    async def cancel_location_request_local(self, request_id: str, reason: str = "cancelled") -> dict[str, Any]:
+    async def cancel_location_request_local(
+        self, request_id: str, reason: str = "cancelled"
+    ) -> dict[str, Any]:
         client = self._client
         if client is None or not client.connected:
             raise ConnectionError("not attached")

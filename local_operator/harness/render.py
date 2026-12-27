@@ -56,13 +56,13 @@ from local_operator.harness.message_types import (
 )
 from local_operator.harness.message_types import (
     ASK_RESPONSE_MESSAGE_TYPE as ASK_RESPONSE_CUSTOM_TYPE,
-    LOCATION_RESPONSE_MESSAGE_TYPE,
 )
 from local_operator.harness.message_types import (
     ASK_TIMEOUT_MESSAGE_TYPE as ASK_TIMEOUT_CUSTOM_TYPE,
 )
 from local_operator.harness.message_types import (
     HUB_MESSAGE_TYPE,
+    LOCATION_RESPONSE_MESSAGE_TYPE,
     OWED_REPLY_REMINDER_MESSAGE_TYPE,
     PEER_FAMILY_INPUT_TYPES,
     PEER_MESSAGE_MESSAGE_TYPE,
