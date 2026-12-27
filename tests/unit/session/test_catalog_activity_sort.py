@@ -265,6 +265,41 @@ class TestTheDefaultOrderIsUntouched:
 class TestTheActivityHead:
     """``sort=activity``: running rows first, then newest-activity-first."""
 
+    def test_only_returned_activity_rows_read_birth_even_with_counts(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Birth breaks rank ties, never activity ties. Even a cold counted
+        # head needs the sidecar only for the wire, including off-page pins.
+        ids = [f"chat{i:08d}" for i in range(32)]
+        for i, sid in enumerate(ids):
+            _session(tmp_path, sid, created=1000 + i, stamp=500 - i)
+        reads: set[str] = set()
+        real = catalog._memoized_birth
+
+        def track(root: Path, sid: str) -> float:
+            reads.add(sid)
+            return real(root, sid)
+
+        monkeypatch.setattr(catalog, "_memoized_birth", track)
+        page = catalogue_page(
+            tmp_path,
+            limit=3,
+            sort=CATALOGUE_SORT_ACTIVITY,
+            with_counts=True,
+            pinned_off_page=[ids[-1]],
+        )
+        assert page.counts is not None and page.counts.total == len(ids)
+        assert [e.id for e in page.entries] == ids[:3] + [ids[-1]]
+        assert [e.row.created_at for e in page.entries] == [1000, 1001, 1002, 1031]
+        assert reads == {e.id for e in page.entries}
+        reads.clear()
+        second = catalogue_page(
+            tmp_path, limit=3, sort=CATALOGUE_SORT_ACTIVITY, cursor=page.next_cursor
+        )
+        assert [e.id for e in second.entries] == ids[3:6]
+        assert reads == set(ids[3:6])
+        assert catalogue_page(tmp_path, limit=1).entries[0].id == ids[-1]
+
     def test_only_running_rows_lead_unread_and_attached_rows_sort_by_activity(
         self, tmp_path: Path, live_pids: Any
     ) -> None:

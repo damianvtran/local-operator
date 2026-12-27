@@ -7,13 +7,14 @@ attention polling, boot warmups, index/library background work). When a
 background worker stalled on a busy SQLite write or a cold filesystem walk,
 interactive operator requests queued behind it.
 
-THREE BOUNDED LANES, lifespan-owned on ``app.state.executors`` and shut down in
+BOUNDED LANES, lifespan-owned on ``app.state.executors`` and shut down in
 ``app.py`` teardown so worker threads never outlive ``TestClient`` or a server
 shutdown:
 
 * ``interactive`` (``lop-io-fast``): foreground HTTP handlers only.
 * ``background`` (``lop-io-bg``): periodic pollers and deferred boot warmups.
 * ``snapshot`` (``lop-io-snap``): heavy transcript/history snapshot reads.
+* ``health`` (``lop-io-health``): the single-flight install identity read.
 
 Standalone unit tests that construct routers or helper objects without running
 the full ``lifespan`` pass ``None`` (or an app without ``state.executors``) and
@@ -69,6 +70,9 @@ class ServerExecutors:
             max_workers=snapshot_count,
             thread_name_prefix="lop-io-snap",
         )
+        # A single lazy worker: probes join one read and should never queue
+        # behind a burst of session work, even on the default executor.
+        self.health = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lop-io-health")
         self._lock = threading.Lock()
         self._closed = False
 
@@ -78,13 +82,13 @@ class ServerExecutors:
         return self._closed
 
     def shutdown(self, wait: bool = True, cancel_futures: bool = True) -> None:
-        """Shut down all three pools cleanly. Safe to call repeatedly."""
+        """Shut down all pools cleanly. Safe to call repeatedly."""
         with self._lock:
             if self._closed:
                 return
             self._closed = True
         first_error: BaseException | None = None
-        for pool in (self.interactive, self.background, self.snapshot):
+        for pool in (self.interactive, self.background, self.snapshot, self.health):
             try:
                 pool.shutdown(wait=wait, cancel_futures=cancel_futures)
             except BaseException as exc:  # pragma: no cover - defensive teardown
@@ -137,6 +141,11 @@ async def _run_on_pool(
     ctx = contextvars.copy_context()
     call = functools.partial(ctx.run, fn, *args, **kwargs)
     return await loop.run_in_executor(pool, call)
+
+
+async def run_health(executors: ServerExecutors | None, fn: Callable[[], _T]) -> _T:
+    """Reserve this lane for the one identity read shared by liveness probes."""
+    return await _run_on_pool(executors.health if executors is not None else None, fn)
 
 
 async def run_interactive(

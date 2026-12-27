@@ -3627,8 +3627,10 @@ async def _delegated_cleanup_notice(request: Request) -> dict[str, Any] | None:
         from local_operator.session.retention import SESSIONS_DIRNAME
 
         root = pathlib.Path(request.app.state.config_manager.config_dir)
-        payload = await asyncio.to_thread(
-            peek_unannounced_delegated_notice, root / SESSIONS_DIRNAME
+        # Don't queue the last step of a ready page behind unrelated default
+        # executor work. This is the same interactive read as the page itself.
+        payload = await run_interactive(
+            request.app, peek_unannounced_delegated_notice, root / SESSIONS_DIRNAME
         )
         return None if payload is None else notice_wire(payload)
     except Exception:  # noqa: BLE001 — a notice never fails the sidebar
@@ -3751,6 +3753,11 @@ async def list_sessions(
             with_counts=with_counts,
             sort=requested_sort,
         )
+        # Release speculative startup work once the initial local page has
+        # finished its disk reads. A scoped refresh isn't the sidebar head.
+        sidebar = getattr(request.app.state, "boot_sidebar_ready", None)
+        if sidebar is not None and scope is None and not cursor:
+            sidebar.set()
         # THE PAGE, THEN THE PINNED CONVERSATIONS IT DID NOT CARRY, as ONE list.
         # DECIDED, not left open: concatenated on the wire rather than published
         # as a second field, because of what the client does with this array — it

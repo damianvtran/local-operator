@@ -625,6 +625,12 @@ class Liveness(NamedTuple):
     heartbeat_age_s: float
 
 
+def heartbeat_age_s(record: DiscoveryRecord, *, now: float | None = None) -> float:
+    """Age without re-probing a PID already classified by the registry scan."""
+    # A future stamp is clock skew, never evidence against the process.
+    return max(0.0, (time.time() if now is None else now) - record.heartbeat_at)
+
+
 def zombie_probe_due(record: Any, now: float) -> bool:
     """Whether the DERIVED zombie-probe policy spends a probe on this record.
 
@@ -638,7 +644,7 @@ def zombie_probe_due(record: Any, now: float) -> bool:
     The age is clamped the way :func:`classify` clamps it: a stamp dated in the
     future is clock skew, never evidence against the process.
     """
-    return max(0.0, now - record.heartbeat_at) > HEARTBEAT_INTERVAL_S * 1.5
+    return heartbeat_age_s(record, now=now) > HEARTBEAT_INTERVAL_S * 1.5
 
 
 def classify(
@@ -693,9 +699,7 @@ def classify(
     already answered is skipped.
     """
     moment = time.time() if now is None else now
-    # Clamped: a stamp dated in the future is clock skew, never evidence
-    # against the process, so it can only make this register quieter.
-    age = max(0.0, moment - record.heartbeat_at)
+    age = heartbeat_age_s(record, now=moment)
     if zombie is not None:
         alive = pid_alive(record.pid, check_zombie=False) and not zombie
     else:
