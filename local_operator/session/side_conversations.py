@@ -70,6 +70,9 @@ def mark(directory: Path, parent_id: str, snapshot: SideSnapshot) -> None:
     )
     if snapshot.require_approval or read_override(directory.parent / parent_id)[0] == "ask":
         write_override(directory, "ask")
+    from local_operator.session import _search_dirty
+
+    _search_dirty.note_session(directory)
 
 
 def inherited_rows(directory: Path) -> int:
@@ -100,6 +103,9 @@ def promote(directory: Path) -> bool:
         return not is_side(directory) and receipt.is_file() and not is_link(receipt)
     except OSError:
         return False
+    from local_operator.session import _search_dirty
+
+    _search_dirty.note_session(directory)
     return True
 
 

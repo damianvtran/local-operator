@@ -73,6 +73,13 @@ _FS_MODULES = frozenset({"os", "shutil", "pathlib"})
 #: declared one: a new same-shape call fails until a reviewer bumps the
 #: count with a reason, and a removed one fails as stale.
 _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
+    (
+        "local_operator/session/search_store_index.py::_unlink_sidecar_files",
+        "<path>.unlink",
+        "Unlinks only the derived FTS cache DB cache/chat-search/store-index-v1.sqlite3 "
+        "or its -wal/-shm sibling after lstat proved a single-link regular file directly "
+        "inside <config_dir>/cache/chat-search; symlinks and session paths are refused.",
+    ),
     # -- P3 sealed snapshots: ONE nonce directory INSIDE a session ------------
     # ``sessions/<id>/mentioned-file-versions/<nonce>/`` is a byte copy this op's
     # own establishment wrote (PR #4563 R1-2/S1-3: otherwise one full copy per

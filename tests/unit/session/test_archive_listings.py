@@ -39,7 +39,6 @@ import pytest
 
 from local_operator.resume import (
     ORIGIN_SUBAGENT,
-    SearchScan,
     is_user_session,
     mark_session_origin,
     recent_session_rows,
@@ -49,8 +48,6 @@ from local_operator.resume import (
 from local_operator.session import session_search
 from local_operator.session.archived import set_archived
 from local_operator.session.catalog import cached_session_rows, load_catalog
-from local_operator.session.deep_search import SearchSources
-from local_operator.session.search_index import build_index
 
 A = "a" * 12
 B = "b" * 12
@@ -294,39 +291,39 @@ def test_the_default_search_does_not_return_an_archived_conversation(tmp_path: P
 def test_an_archived_id_is_never_handed_to_the_search_index(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The index needs no change for this feature, and that is asserted, not assumed.
+    """Archived conversations never enter default search results or candidate ranking.
 
-    ``build_index`` is built from exactly the ids its caller listed, so the
-    filter upstream of it is the whole mechanism: if an archived id ever
-    reached it, an archived conversation would be reachable by a BODY match
-    through a surface that does not offer it.
+    Historically ``search_store`` passed its visible ids to ``build_index``; the
+    FTS-first engine indexes metadata once in its sidecar and admits only visible
+    (or explicitly revealed) sids into the ranked candidate pool. Both paths must
+    keep archived B unreachable by title and body on default searches while
+    ``include_archived=True`` returns it with ``archived=True``.
     """
+    from local_operator.session import search_store_index
+
     _session(tmp_path, A)
     _session(tmp_path, B)
     set_archived(tmp_path, B, True)
 
-    seen: list[list[str]] = []
-    real = build_index
+    verified_sids: list[str] = []
+    real_verify = search_store_index._verify_candidate
 
-    def spy(
-        config_dir: Path,
-        session_ids: list[str],
-        *,
-        scan: SearchScan,
-        sources: SearchSources,
-    ) -> dict[str, str]:
-        seen.append(list(session_ids))
-        return real(config_dir, session_ids, scan=scan, sources=sources)
+    def spy_verify(sid, *args, **kwargs):
+        verified_sids.append(sid)
+        return real_verify(sid, *args, **kwargs)
 
-    monkeypatch.setattr(session_search, "build_index", spy)
-    session_search.search_store(tmp_path, "about")
-    assert seen and all(B not in ids for ids in seen), seen
+    monkeypatch.setattr(search_store_index, "_verify_candidate", spy_verify)
 
-    # And when a caller DOES reveal them, they are indexed like any other row —
-    # the toggle's search is not a second, weaker search.
-    seen.clear()
-    session_search.search_store(tmp_path, "about", include_archived=True)
-    assert seen and any(B in ids for ids in seen), seen
+    first = session_search.search_store(tmp_path, "about")
+    warm = session_search.search_store(tmp_path, "about")
+    assert [m.row.id for m in first] == [A], first
+    assert [m.row.id for m in warm] == [A], warm
+    assert B not in verified_sids, verified_sids
+
+    revealed = session_search.search_store(tmp_path, "about", include_archived=True)
+    assert {m.row.id for m in revealed} == {A, B}, revealed
+    for m in revealed:
+        assert m.row.archived is (m.row.id == B)
 
 
 # ---------------------------------------------------------------------------
