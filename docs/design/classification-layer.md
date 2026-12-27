@@ -625,12 +625,19 @@ with defaults pinned by `DEFAULT_CLASSIFICATION_TEAM_AUTO_ATTACH` and
 | `maxStateChars` | int | `6000` | hard cap on the serialized state |
 | `maxCandidates` | int | `12` | candidates sent per kind, chosen by local relevance when the catalogue is larger (`team` rows additionally capped at 6 after shortlist) |
 | `maxRecommendations` | int | `3` | recommendations injected per message |
-| `teamAutoAttach` | bool | `true` | opening-prompt pre-model-call auto-attach of System 1's team pick, awaited and attached synchronously inside the knowledge-block gather before model call #1's `system_blocks` freeze (at most once per session); `false` = suggestion-only advisory `team:` lines with stock `waitMs` wait |
-| `teamAutoAttachTimeoutMs` | int | `1000` | max pre-model-call wait for opening auto-attach inside the gather, clamped `0`..`10000` (negative integers clamp to `0`; `0` disables auto-attach → advisory mode); a shielded timeout never cancels the classification call |
+| `teamAutoAttach` | bool | `true` | opening-prompt pre-model-call auto-attach of System 1's team pick (armed only when the request contains `team` candidates), awaited and attached synchronously inside the knowledge-block gather before model call #1's `system_blocks` freeze (at most once per session); `false` = suggestion-only advisory `team:` lines with stock `waitMs` wait |
+| `teamAutoAttachTimeoutMs` | int | `1000` | max pre-model-call wait for opening auto-attach inside the gather, clamped `0`..`10000` and bounded by classification `timeoutMs` (negative integers clamp to `0`; `0` disables auto-attach → advisory mode); a shielded timeout never cancels the classification call, while turn abort (`session.abort()`) ends the wait and cancels the in-flight call |
 
 `teamAutoAttach` never runs a background watcher and never attaches mid-stream. The opening
-classification leg inside `_select_knowledge_block`'s `asyncio.gather` waits up to
-`max(waitMs, teamAutoAttachTimeoutMs)` (fast answers return immediately), calls
+classification leg inside `_select_knowledge_block`'s `asyncio.gather` builds its request
+once and arms auto-attach only if that request carries ≥1 `team` candidate (an empty
+`teams/` registry never arms and pays stock `waitMs`). When armed, it waits up to
+`min(max(waitMs, teamAutoAttachTimeoutMs), _classification_deadline_s(classifier))`
+(fast answers return immediately) raced against the run's `AbortSignal` via
+`hooks.team_auto_attach_abort_signal`: `session.abort()` (TUI Esc/Stop) cancels the
+classification call, prunes `classification_outstanding` and returns `None` immediately
+(without raising `CancelledError` into `Session.prompt`), while an outer task cancel
+(`prompt_task.cancel()`) cancels and re-raises `CancelledError`. On an in-budget answer it calls
 `Session._auto_attach_team_from_classification` synchronously on the loop on an in-budget
 non-skipped team pick (re-checking turn lock/`_operator_turn_open`, not disposed/aborted,
 `_steering_queue` empty, `_team_suggestions_eligible()`, no assistant message yet, and

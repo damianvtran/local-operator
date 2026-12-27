@@ -48,8 +48,8 @@ the CLI spells it `classification.<key>`, which is what `lop config list` prints
 | `maxStateChars` | `6000` | cap on the serialized state |
 | `maxCandidates` | `12` | candidates sent per kind (`team` candidates are also capped at `6`) |
 | `maxRecommendations` | `3` | resources added per message |
-| `teamAutoAttach` | `true` | on a new unteamed chat's opening prompt, auto-attach System 1's team pick synchronously before model call #1 within `teamAutoAttachTimeoutMs` (`false` = suggestion-only advisory `team:` lines) |
-| `teamAutoAttachTimeoutMs` | `1000` | max pre-model-call wait for opening auto-attach inside the parallel knowledge-block gather (`0` or a negative integer disables auto-attach → advisory mode; clamped `0`–`10000`) |
+| `teamAutoAttach` | `true` | on a new unteamed chat's opening prompt with `team` candidates in the request, auto-attach System 1's team pick synchronously before model call #1 within `teamAutoAttachTimeoutMs` (`false` = suggestion-only advisory `team:` lines) |
+| `teamAutoAttachTimeoutMs` | `1000` | max pre-model-call wait for opening auto-attach inside the parallel knowledge-block gather (capped by classification `timeoutMs` and raced against turn abort/Esc; `0` or a negative integer disables auto-attach → advisory mode; clamped `0`–`10000`) |
 
 Nothing this layer does is drawn into the chat: a suggestion changes the prompt, not
 the transcript. The `notice` key is retired — it gated a one-line message in the chat
@@ -81,7 +81,13 @@ Modes are controlled by `teamAutoAttach` and `teamAutoAttachTimeoutMs`:
   call — which already runs in the parallel `asyncio.gather` inside knowledge-block
   selection alongside skill/index lookup, never a second vendor call or extra round-trip —
   gets up to `teamAutoAttachTimeoutMs` (default 1000 ms) of pre-model-call wait instead
-  of `waitMs`. A fast answer returns immediately: the turn never sleeps out the full
+  of `waitMs`, **only when the built opening classification request actually contains
+  at least one `team` candidate** (an empty `teams/` store or a filtered request carries
+  no team candidates, so it keeps stock `waitMs` and never arms). The widened wait is
+  capped by the classifier's own `timeoutMs` deadline and raced against the run's
+  `AbortSignal`: `session.abort()` (TUI Esc / Stop) ends the wait within milliseconds
+  and cancels the in-flight vendor call rather than blocking Stop for the budget.
+  A fast answer returns immediately: the turn never sleeps out the full
   budget. If System 1 returns a non-skipped answer in budget with a `team` pick, Local
   Operator re-checks all opening guards (turn lock held and `_operator_turn_open`, not
   disposed or aborted, **`_steering_queue` empty** so no queued operator steer is

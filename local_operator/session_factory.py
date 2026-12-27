@@ -2361,6 +2361,12 @@ class _KnowledgeHooks:
     #: never raises. Invoked by ``_classification_recommendation`` before it
     #: returns on an in-budget opening team pick.
     team_auto_attach: Callable[[str, str], bool] | None = None
+    #: Returns the current run's ``AbortSignal`` (or ``None`` when no run is
+    #: active). WRITTEN BY THE SESSION in ``_refresh_tool_roster`` so the widened
+    #: opening pre-call auto-attach wait can race ``session.abort()`` (TUI Esc /
+    #: Stop) instead of blocking Stop for the whole ``teamAutoAttachTimeoutMs``
+    #: budget. ``None`` on bare seam hooks keeps the plain ``wait_for`` race.
+    team_auto_attach_abort_signal: Callable[[], Any | None] | None = None
     #: The session-management tools THIS session actually holds, as roster rows
     #: for the ``tool`` kind (see :func:`_tool_roster_rows`). WRITTEN BY THE
     #: SESSION, not here: the factory's construction-time context lacks the
@@ -4184,11 +4190,14 @@ async def _classification_recommendation(
     second is a user's cancel.
 
     On a fresh opening task only, when ``classification_team_auto_attach`` is on
-    with ``classification_team_auto_attach_timeout_s > 0`` (default 1000 ms) and
-    ``team_suggestions_eligible`` holds, the pre-call wait is widened to at least
-    ``classification_team_auto_attach_timeout_s`` ONCE per session. An in-budget
-    team pick is attached synchronously right here — before this coroutine
-    returns to ``_select_knowledge_block``'s gather and before model call #1's
+    with ``classification_team_auto_attach_timeout_s > 0`` (default 1000 ms),
+    ``team_suggestions_eligible`` holds, AND the built opening request actually
+    carries at least one ``team`` candidate, the pre-call wait is widened to at
+    least ``classification_team_auto_attach_timeout_s`` (capped by the call's own
+    ``_classification_deadline_s``) ONCE per session and raced against the run's
+    ``AbortSignal`` so Esc/Stop never waits out the budget. An in-budget team pick
+    is attached synchronously right here — before this coroutine returns to
+    ``_select_knowledge_block``'s gather and before model call #1's
     ``system_blocks`` freeze. ``teamAutoAttachTimeoutMs: 0`` or
     ``teamAutoAttach: false`` keeps the stock ``wait_s`` wait and pure advisory
     ``team:`` lines.
@@ -4227,21 +4236,28 @@ async def _classification_recommendation(
             (loop.time() - admitted) * 1000,
         )
 
+    opening_request: _RecommendationRequest | None = None
+
     async def _recommend(*, vertex: bool = False) -> Any:
         if deadline is not None and loop.time() >= deadline:
             preflight_timeout("roster")
             return None
-        try:
-            # Expiry abandons only the worker's immutable result. No worker
-            # mutates hooks, and a late result must not start a vendor attempt.
-            async with asyncio.timeout_at(deadline):
-                request = await _classification_request_async(hooks, query)
-        except TimeoutError:
-            preflight_timeout("roster")
-            return None
-        except Exception:  # noqa: BLE001 — a roster fault must not fail a turn
-            logger.warning("classification: could not build the request", exc_info=True)
-            return None
+        if opening_request is not None:
+            # Already built once for the auto-attach candidate gate on this exact
+            # classification call — never rebuild (would run ``shortlist`` twice).
+            request = opening_request
+        else:
+            try:
+                # Expiry abandons only the worker's immutable result. No worker
+                # mutates hooks, and a late result must not start a vendor attempt.
+                async with asyncio.timeout_at(deadline):
+                    request = await _classification_request_async(hooks, query)
+            except TimeoutError:
+                preflight_timeout("roster")
+                return None
+            except Exception:  # noqa: BLE001 — a roster fault must not fail a turn
+                logger.warning("classification: could not build the request", exc_info=True)
+                return None
         if deadline is None:
             return await _classification_call(service, request)
         # Synchronous candidate selection can outrun the timeout callback.
@@ -4299,28 +4315,66 @@ async def _classification_recommendation(
     # budget miss the shielded task stays in ``classification_outstanding`` and
     # its late ``team:`` lines still render while ``team_suggestions_eligible``
     # holds (``_is_recommendation_eligible``), so no team pick is ever dropped.
-    auto_attach_attempt = bool(
+    wants_auto_attach = bool(
         hooks.classification_team_auto_attach
         and hooks.classification_team_auto_attach_timeout_s > 0
         and not hooks.classification_team_auto_attach_attempted
         and hooks.team_auto_attach is not None
         and _probe_team_suggestions_eligible(hooks.team_suggestions_eligible)
     )
+    if wants_auto_attach:
+        # Arm ONLY when the exact request this classification sends carries ≥1
+        # ``team`` candidate. ``team`` tool presence (or a disagreeing probe) is
+        # not enough: an empty ``teams/`` store sends 0 team candidates, and the
+        # vendor's answer is validated against the request's question options,
+        # so no ``recommend_team`` pick can ever arrive — widening the wait there
+        # only dead-waits ``teamAutoAttachTimeoutMs`` (+~1 s per chat on users
+        # with no teams). Build the request ONCE here and hand it to ``_recommend``
+        # so ``_classification_request``/``shortlist`` still run once on cold path.
+        try:
+            async with asyncio.timeout_at(deadline):
+                opening_request = await _classification_request_async(hooks, query)
+        except TimeoutError:
+            preflight_timeout("roster")
+            return None
+        except Exception:  # noqa: BLE001 — a roster fault must not fail a turn
+            logger.warning("classification: could not build the request", exc_info=True)
+            return None
+    auto_attach_attempt = wants_auto_attach and any(
+        getattr(candidate, "kind", None) == "team"
+        for candidate in (opening_request.candidates if opening_request is not None else ())
+    )
     if auto_attach_attempt:
         # Arm at-most-once immediately: a later render of this same opening task
         # must never pay a second extended pre-call wait or attach attempt.
         hooks.classification_team_auto_attach_attempted = True
-    effective_wait_s = (
-        max(wait_s, hooks.classification_team_auto_attach_timeout_s)
-        if auto_attach_attempt
-        else wait_s
-    )
+        # Cap by the classifier call's own deadline (``timeoutMs``): past its
+        # deadline a service cannot answer, so ``teamAutoAttachTimeoutMs=5000``
+        # on a 200 ms call must still stop waiting at ~200 ms, not 5 s.
+        timeout_s = hooks.classification_team_auto_attach_timeout_s
+        effective_wait_s = (
+            min(max(wait_s, timeout_s), _classification_deadline_s(service))
+            if service is not None
+            else max(wait_s, timeout_s)
+        )
+    else:
+        effective_wait_s = wait_s
     task = asyncio.create_task(_probe_then_call())
     hooks.classification_outstanding.append(_OutstandingClassification(task, task_id))
     _prune_outstanding(hooks)
-    try:
-        recommendation = await asyncio.wait_for(asyncio.shield(task), timeout=effective_wait_s)
-    except asyncio.TimeoutError:
+
+    def _cancel_classification_call() -> None:
+        # A cancelled opening turn (task cancel OR session.abort) ends the WORK,
+        # not just the wait: stop burning vendor tokens and drop the task from
+        # harvest. Shared by outer CancelledError and AbortSignal abort branches.
+        task.cancel()
+        hooks.classification_outstanding = [
+            outstanding
+            for outstanding in hooks.classification_outstanding
+            if outstanding.task is not task
+        ]
+
+    def _log_wait_timeout() -> None:
         # NOT a failure and NOT an empty answer: whatever the budgeted task is doing —
         # asking a vendor, or still resolving the credentials that decide whether there is
         # a vendor to ask — the turn is not waiting any longer. The prompt is unchanged
@@ -4334,24 +4388,108 @@ async def _classification_recommendation(
             effective_wait_s * 1000,
             (loop.time() - admitted) * 1000,
         )
-        return None
-    except asyncio.CancelledError:
-        # A cancelled TURN is a user's cancel, and they mean the WORK is over, not
-        # merely that this turn stopped waiting. (The WAIT's own
-        # timeout is the branch above, and it deliberately does NOT do this — "this
-        # turn has waited enough" and "throw that work away" are different
-        # statements. Review round 2, NIT 1: the comment here used to claim that
-        # distinction while the code left the task running either way.)
-        task.cancel()
-        hooks.classification_outstanding = [
-            outstanding
-            for outstanding in hooks.classification_outstanding
-            if outstanding.task is not task
-        ]
-        raise
-    except Exception:  # noqa: BLE001 — the layer may never fail a turn (§4)
-        logger.warning("classification: recommendation failed", exc_info=True)
-        return None
+
+    if not auto_attach_attempt:
+        # Stock non-armed path: unchanged `wait_s` (or `effective_wait_s` == `wait_s`)
+        # `wait_for(shield(task))` semantics — budget timeout leaves task running.
+        try:
+            recommendation = await asyncio.wait_for(asyncio.shield(task), timeout=effective_wait_s)
+        except asyncio.TimeoutError:
+            _log_wait_timeout()
+            return None
+        except asyncio.CancelledError:
+            # A cancelled TURN is a user's cancel, and they mean the WORK is over, not
+            # merely that this turn stopped waiting. (Review round 2, NIT 1.)
+            _cancel_classification_call()
+            raise
+        except Exception:  # noqa: BLE001 — the layer may never fail a turn (§4)
+            logger.warning("classification: recommendation failed", exc_info=True)
+            return None
+    else:
+        abort_sig: Any | None = None
+        if hooks.team_auto_attach_abort_signal is not None:
+            try:
+                abort_sig = hooks.team_auto_attach_abort_signal()
+            except Exception:  # noqa: BLE001 — signal probe fault must not fail a turn
+                abort_sig = None
+
+        async def _drain_waiter(waiter: asyncio.Task[Any] | None) -> None:
+            # Cancel AND await helper tasks so none survives on the loop after
+            # return and no CancelledError/vendor exception goes unretrieved.
+            if waiter is None:
+                return
+            if not waiter.done():
+                waiter.cancel()
+            try:
+                await waiter
+            except (asyncio.CancelledError, Exception):
+                pass
+
+        if abort_sig is not None and bool(getattr(abort_sig, "aborted", False)):
+            # Already aborted before the wait even starts: never arm/wait.
+            _cancel_classification_call()
+            return None
+
+        abort_wait = getattr(abort_sig, "wait", None) if abort_sig is not None else None
+        wtask: asyncio.Task[Any] | None = None
+        atask: asyncio.Task[Any] | None = None
+        aborted_during_wait = False
+        try:
+            wtask = asyncio.create_task(
+                asyncio.wait_for(asyncio.shield(task), timeout=effective_wait_s)
+            )
+            abort_awaitable: Any = None
+            if callable(abort_wait):
+                try:
+                    candidate_awaitable = abort_wait()
+                    if inspect.isawaitable(candidate_awaitable):
+                        abort_awaitable = candidate_awaitable
+                except Exception:  # noqa: BLE001 — fall back to plain timed wait
+                    abort_awaitable = None
+            if abort_awaitable is not None:
+                atask = asyncio.create_task(abort_awaitable)
+                done, _pending = await asyncio.wait(
+                    {wtask, atask}, return_when=asyncio.FIRST_COMPLETED
+                )
+                aborted_during_wait = wtask not in done
+            else:
+                await wtask
+        except asyncio.TimeoutError:
+            _log_wait_timeout()
+            return None
+        except asyncio.CancelledError:
+            # Outer task cancellation (`prompt_task.cancel()`) still propagates
+            # `CancelledError` — distinct from `session.abort()`, which only sets
+            # `abort_sig` and must NOT raise here so `Session.prompt` can reach
+            # its normal pre-dispatch abort handling.
+            _cancel_classification_call()
+            raise
+        except Exception:  # noqa: BLE001 — the layer may never fail a turn (§4)
+            logger.warning("classification: recommendation failed", exc_info=True)
+            return None
+        finally:
+            await _drain_waiter(wtask)
+            await _drain_waiter(atask)
+
+        if aborted_during_wait:
+            # `session.abort()` (TUI Esc / Stop) won the race: cancel inner `task`
+            # too (a stopped opening turn must not keep burning vendor tokens) and
+            # return None without raising CancelledError. AgentLoop's pre-dispatch
+            # abort check then ends the turn cleanly within milliseconds.
+            _cancel_classification_call()
+            return None
+
+        try:
+            recommendation = wtask.result() if wtask is not None else None
+        except asyncio.TimeoutError:
+            _log_wait_timeout()
+            return None
+        except asyncio.CancelledError:
+            _cancel_classification_call()
+            raise
+        except Exception:  # noqa: BLE001 — the layer may never fail a turn (§4)
+            logger.warning("classification: recommendation failed", exc_info=True)
+            return None
     # Delivered to THIS turn, so the harvest must not deliver it a second time.
     hooks.classification_outstanding = [
         outstanding
@@ -4395,7 +4533,8 @@ def _recommendation_line(resource: Any, *, inline_description: bool = False) -> 
     next. A ``project`` or ``team`` token has no ``read`` URL behind it, so its
     line carries the row's own text: ``"<status> · <description>"`` for a
     project, and the team summary plus advisory ``team(op='attach')`` hint for
-    a team (the agent decides; classification itself never attaches).
+    a team (in auto-attach mode ``team_auto_attach`` may attach an opening team
+    before model call #1; rendering itself never attaches).
 
     A deliberate second copy of the package's rule
     (``classification.recommend._recommendation_line``): the turn path must not

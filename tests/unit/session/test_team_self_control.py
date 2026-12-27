@@ -1481,3 +1481,481 @@ async def test_real_prompt_auto_attach_never_fires_after_turn_or_dispose(
     finally:
         slow_gate.set()
         await s2.dispose()
+
+
+async def _warm_process_prompt(
+    tmp_path: Path,
+    registries: tuple[Any, Any],
+    tag: str,
+    *,
+    auto_attach: bool = False,
+) -> float:
+    """Run one throwaway `Session.prompt` to pay process-wide turn-1 lazy init.
+
+    Fresh processes pay ~150–300 ms of unrelated lazy imports/monitor setup on
+    the FIRST `Session.prompt` before `_select_knowledge_block` even runs. Warming
+    on a separate session leaves the measured session's classification roster
+    COLD while making wall-clock bounds measure classification, not first-import.
+    Returns that throwaway prompt's wall time in ms (stock baseline when called
+    with `auto_attach=False`).
+    """
+    s = _real_prompt_session(tmp_path, registries, directory=tmp_path / f"sess-{tag}")
+    loop = asyncio.get_running_loop()
+    try:
+        hooks = s._knowledge_hooks
+        assert hooks is not None
+        cfg = ConfigManager(tmp_path / f"cfg-{tag}")
+        cfg.set_config_value(
+            "classification",
+            {
+                "auto": True,
+                "teamAutoAttach": auto_attach,
+                "teamAutoAttachTimeoutMs": 1000,
+                "waitMs": 50,
+            },
+        )
+        session_factory._attach_classification(hooks, cfg, [])
+        s._refresh_tool_roster()
+        hooks.classifier = _SignalClassifier(_team_and_skill_rec(), delay=0.4, timeout_s=2.0)
+        hooks.index = cast(Any, _DelayedIndex(delay=0.0))
+        t0 = loop.time()
+        await asyncio.wait_for(s.prompt("Stock warmup build prompt"), timeout=10)
+        return (loop.time() - t0) * 1000
+    finally:
+        for o in (
+            s._knowledge_hooks.classification_outstanding if s._knowledge_hooks is not None else []
+        ):
+            if not o.task.done():
+                o.task.cancel()
+        await s.dispose()
+
+
+@pytest.mark.asyncio
+async def test_real_prompt_empty_team_registry_stock_wait_and_positive_control(
+    tmp_path: Path, registries: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R3-1: empty `teams/` registry (`team` tool still offered) never arms or dead-waits.
+
+    Positive control in the same test: a 1-team `TeamRegistry` DOES arm and attach.
+    Asserts `_classification_request` is called exactly once on both cold paths.
+    """
+    agents = registries[0]
+    empty_store_root = tmp_path / "empty-team-store"
+    empty_store_root.mkdir(parents=True, exist_ok=True)
+    empty_teams = TeamRegistry(empty_store_root)
+    empty_teams.teams_dir.mkdir(parents=True, exist_ok=True)  # `teams/` exists, 0 teams
+    assert empty_teams.teams_dir.is_dir() and empty_teams.list_teams() == []
+
+    req_calls = 0
+    orig_req = session_factory._classification_request
+
+    def _count_req(h: Any, q: str) -> Any:
+        nonlocal req_calls
+        req_calls += 1
+        return orig_req(h, q)
+
+    monkeypatch.setattr(session_factory, "_classification_request", _count_req)
+    loop = asyncio.get_running_loop()
+
+    # Stock baseline on an empty `teams/` store, run FIRST so it absorbs cold
+    # process `Session.prompt` lazy startup; the measured `teamAutoAttach=True`
+    # session below then still has a cold classification roster.
+    stock_root = tmp_path / "stock-empty-store"
+    stock_root.mkdir(parents=True, exist_ok=True)
+    stock_teams = TeamRegistry(stock_root)
+    stock_teams.teams_dir.mkdir(parents=True, exist_ok=True)
+    stock_first_ms = await _warm_process_prompt(
+        tmp_path, (agents, stock_teams), "stock-cold", auto_attach=False
+    )
+    stock_baseline_ms = await _warm_process_prompt(
+        tmp_path, (agents, stock_teams), "stock-warm", auto_attach=False
+    )
+    print(
+        f"R3_METRIC stock_teamAutoAttachFalse_empty_prompt_ms={stock_baseline_ms:.1f} "
+        f"(first_process_cold_ms={stock_first_ms:.1f})"
+    )
+
+    cls_leg_ms: list[float] = []
+    orig_rec = session_factory._classification_recommendation
+
+    async def _timed_rec(*args: Any, **kwargs: Any) -> Any:
+        tr0 = loop.time()
+        try:
+            return await orig_rec(*args, **kwargs)
+        finally:
+            cls_leg_ms.append((loop.time() - tr0) * 1000)
+
+    monkeypatch.setattr(session_factory, "_classification_recommendation", _timed_rec)
+
+    session = _real_prompt_session(
+        tmp_path, (agents, empty_teams), directory=tmp_path / "sess-empty-teams"
+    )
+    try:
+        assert session._team_suggestions_eligible() is True, "team tool offered, unteamed new chat"
+        manager = ConfigManager(tmp_path / "cfg-empty")
+        manager.set_config_value(
+            "classification",
+            {"auto": True, "teamAutoAttach": True, "teamAutoAttachTimeoutMs": 1000, "waitMs": 50},
+        )
+        hooks = session._knowledge_hooks
+        assert hooks is not None
+        session_factory._attach_classification(hooks, manager, [])
+        session._refresh_tool_roster()
+        assert hooks.team_registry is empty_teams
+        assert callable(hooks.team_auto_attach) and callable(hooks.team_auto_attach_abort_signal)
+        assert hooks.classification_team_auto_attach is True
+        assert hooks.classification_team_auto_attach_timeout_s == 1.0
+        assert hooks.classification_wait_s == 0.05
+
+        classifier = _SignalClassifier(_team_and_skill_rec(), delay=0.4, timeout_s=2.0)
+        hooks.classifier = classifier
+        hooks.index = cast(Any, _DelayedIndex(delay=0.0))
+        hooks.team_auto_attach = hooks.team_auto_attach  # keep Session's real attach hook
+
+        req_calls = 0
+        t0 = loop.time()
+        await asyncio.wait_for(
+            session.prompt("Build a cross-cutting local-operator feature"), timeout=10
+        )
+        elapsed_ms = (loop.time() - t0) * 1000
+        print(f"R3_METRIC real_session_empty_registry_prompt_ms={elapsed_ms:.1f}")
+
+        cls_leg = cls_leg_ms[0] if cls_leg_ms else elapsed_ms
+        print(f"R3_METRIC real_session_empty_registry_classification_leg_ms={cls_leg:.1f}")
+        assert cls_leg < 150.0, (
+            f"knowledge-block classification leg must return in stock waitMs budget, "
+            f"took {cls_leg:.1f} ms"
+        )
+        assert (
+            elapsed_ms < 200.0
+        ), f"expected stock waitMs budget (~50 ms), took {elapsed_ms:.1f} ms"
+        assert hooks.classification_team_auto_attach_attempted is False
+        assert len(classifier.requests) == 1
+        team_cands = [c for c in classifier.requests[0].candidates if c.kind == "team"]
+        assert team_cands == []
+        assert req_calls == 1, f"_classification_request called {req_calls} times, expected 1"
+        assert session.active_team is None
+        assert _persisted_team_name(session) == ""
+
+        # Drain the shielded background classification task cleanly before dispose.
+        outstanding = [o.task for o in hooks.classification_outstanding]
+        for t in outstanding:
+            t.cancel()
+        if outstanding:
+            await asyncio.gather(*outstanding, return_exceptions=True)
+    finally:
+        for o in (
+            session._knowledge_hooks.classification_outstanding
+            if session._knowledge_hooks is not None
+            else []
+        ):
+            if not o.task.done():
+                o.task.cancel()
+        await session.dispose()
+
+    # Positive control: 1-team non-empty registry arms and attaches in-budget, request built once.
+    one_teams = TeamRegistry(tmp_path / "one-team-store")
+    one_teams.create_team(
+        TeamEditFields(
+            name="lopdev",
+            description="Ship local-operator features",
+            manager="manager",
+            members=[TeamMember(role="coder"), TeamMember(role="reviewer")],
+            instructions="Ship reviewed work together.",
+            project="local-operator harness",
+        )
+    )
+    s_pos = _real_prompt_session(
+        tmp_path, (agents, one_teams), directory=tmp_path / "sess-one-team"
+    )
+    stream_pos = _text_stream()
+    try:
+        s_pos._stream_fn = stream_pos
+        manager_pos = ConfigManager(tmp_path / "cfg-pos")
+        manager_pos.set_config_value(
+            "classification",
+            {"auto": True, "teamAutoAttach": True, "teamAutoAttachTimeoutMs": 1000, "waitMs": 50},
+        )
+        hooks_pos = s_pos._knowledge_hooks
+        assert hooks_pos is not None
+        session_factory._attach_classification(hooks_pos, manager_pos, [])
+        s_pos._refresh_tool_roster()
+        classifier_pos = _SignalClassifier(_team_and_skill_rec(), delay=0.15, timeout_s=2.0)
+        hooks_pos.classifier = classifier_pos
+        hooks_pos.index = cast(Any, _DelayedIndex(delay=0.0))
+
+        req_calls = 0
+        t1 = loop.time()
+        await asyncio.wait_for(
+            s_pos.prompt("Build a cross-cutting local-operator feature"), timeout=10
+        )
+        pos_ms = (loop.time() - t1) * 1000
+        print(f"R3_METRIC real_session_one_team_prompt_ms={pos_ms:.1f}")
+
+        assert hooks_pos.classification_team_auto_attach_attempted is True
+        assert s_pos.active_team_name == "lopdev"
+        assert req_calls == 1, f"_classification_request called {req_calls} times, expected 1"
+        assert len(stream_pos.requests) == 1
+        assert "<team>" in "\n".join(stream_pos.requests[0].system_blocks)
+    finally:
+        await s_pos.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("budget_ms", [1000, 5000])
+async def test_real_prompt_session_abort_during_auto_attach_wait_returns_prompt_normally(
+    tmp_path: Path, registries: Any, budget_ms: int
+) -> None:
+    """R3-2: `session.abort()` (Esc/Stop) at t≈100 ms ends widened wait in <150 ms.
+
+    `session.abort()` fires `self._signal.abort()` without cancelling the
+    `session.prompt` task; `session.prompt` must return NORMALLY (no CancelledError
+    escaping), cancel the inner classification task, leave `classification_outstanding`
+    empty, never attach afterwards, and leak 0 waiter tasks or unretrieved exceptions.
+    Budget 1000 and 5000 ms both must return in the same <150 ms window.
+    """
+    await _warm_process_prompt(tmp_path, registries, f"warm-abort-{budget_ms}")
+    session = _real_prompt_session(
+        tmp_path, registries, directory=tmp_path / f"sess-abort-{budget_ms}"
+    )
+    classifier = _SignalClassifier(_team_and_skill_rec(), delay=2.0, timeout_s=30.0)
+    loop = asyncio.get_running_loop()
+    loop_errors: list[Any] = []
+    old_handler = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _l, ctx: loop_errors.append(ctx))
+    prompt_task: asyncio.Task[Any] | None = None
+    inner_tasks: list[Any] = []
+    try:
+        session._stream_fn = _text_stream()
+        hooks = session._knowledge_hooks
+        assert hooks is not None
+        hooks.classification_team_auto_attach = True
+        hooks.classification_team_auto_attach_timeout_s = budget_ms / 1000.0
+        hooks.classification_wait_s = 0.05
+        hooks.classifier = classifier
+        hooks.index = cast(Any, _DelayedIndex(delay=0.0))
+        session._team_suggestions_eligible()
+
+        prompt_task = asyncio.create_task(
+            session.prompt("Build a cross-cutting local-operator feature")
+        )
+        await asyncio.wait_for(classifier.started.wait(), timeout=5.0)
+        # Reach ~t=100 ms inside the widened pre-call wait.
+        t_start_wait = loop.time()
+        await asyncio.sleep(max(0.0, 0.1 - (loop.time() - t_start_wait)))
+        assert hooks.classification_team_auto_attach_attempted is True
+        assert not prompt_task.done()
+        assert session._signal is not None
+        run_sig = session._signal
+        inner_tasks = [o.task for o in hooks.classification_outstanding]
+        assert inner_tasks
+
+        t_abort = loop.time()
+        session.abort("user pressed Esc")
+        # Normal return — `pytest.raises` is NOT used: any exception fails the test.
+        await asyncio.wait_for(prompt_task, timeout=5.0)
+        abort_return_ms = (loop.time() - t_abort) * 1000
+        print(
+            f"R3_METRIC session_abort_return_ms budget_ms={budget_ms} "
+            f"value={abort_return_ms:.1f}"
+        )
+
+        assert abort_return_ms < 150.0, f"abort->prompt return took {abort_return_ms:.1f} ms"
+        if inner_tasks:
+            await asyncio.gather(*inner_tasks, return_exceptions=True)
+        assert all(t.cancelled() for t in inner_tasks), "abort must cancel inner classification"
+        assert hooks.classification_outstanding == []
+        assert run_sig.aborted is True and run_sig.watchers == ()
+        assert session.active_team is None and session.active_team_name == ""
+        assert _persisted_team_name(session) == ""
+        assert not classifier.answered.is_set(), "2s classifier never completed after abort"
+
+        leftover = [
+            t
+            for t in asyncio.all_tasks()
+            if not t.done()
+            and (
+                "_probe_then_call" in getattr(t.get_coro(), "__qualname__", "")
+                or "_drain_waiter" in getattr(t.get_coro(), "__qualname__", "")
+            )
+        ]
+        assert leftover == [], f"leaked helper tasks: {leftover}"
+        # One extra tick catches any delayed 'exception was never retrieved' callback.
+        await asyncio.sleep(0)
+        assert loop_errors == [], f"loop exception_handler fired: {loop_errors}"
+    finally:
+        loop.set_exception_handler(old_handler)
+        if prompt_task is not None and not prompt_task.done():
+            prompt_task.cancel()
+            await asyncio.gather(prompt_task, return_exceptions=True)
+        for o in (
+            session._knowledge_hooks.classification_outstanding
+            if session._knowledge_hooks is not None
+            else []
+        ):
+            if not o.task.done():
+                o.task.cancel()
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_real_prompt_prompt_task_cancel_during_auto_attach_wait_raises_promptly(
+    tmp_path: Path, registries: Any
+) -> None:
+    """R3-2 companion: direct `prompt_task.cancel()` still raises CancelledError <100 ms."""
+    await _warm_process_prompt(tmp_path, registries, "warm-task-cancel")
+    session = _real_prompt_session(tmp_path, registries, directory=tmp_path / "sess-task-cancel")
+    classifier = _SignalClassifier(_team_and_skill_rec(), delay=2.0, timeout_s=30.0)
+    loop = asyncio.get_running_loop()
+    prompt_task: asyncio.Task[Any] | None = None
+    try:
+        session._stream_fn = _text_stream()
+        hooks = session._knowledge_hooks
+        assert hooks is not None
+        hooks.classification_team_auto_attach = True
+        hooks.classification_team_auto_attach_timeout_s = 1.0
+        hooks.classification_wait_s = 0.05
+        hooks.classifier = classifier
+        hooks.index = cast(Any, _DelayedIndex(delay=0.0))
+
+        prompt_task = asyncio.create_task(
+            session.prompt("Build a cross-cutting local-operator feature")
+        )
+        await asyncio.wait_for(classifier.started.wait(), timeout=5.0)
+        await asyncio.sleep(0.1)
+        assert hooks.classification_team_auto_attach_attempted is True
+        inner_tasks = [o.task for o in hooks.classification_outstanding]
+        assert inner_tasks
+
+        t_cancel = loop.time()
+        prompt_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await prompt_task
+        cancel_ms = (loop.time() - t_cancel) * 1000
+        print(f"R3_METRIC prompt_task_cancel_ms={cancel_ms:.1f}")
+
+        assert cancel_ms < 100.0, f"prompt_task.cancel() took {cancel_ms:.1f} ms"
+        if inner_tasks:
+            await asyncio.gather(*inner_tasks, return_exceptions=True)
+        assert all(t.cancelled() for t in inner_tasks)
+        assert hooks.classification_outstanding == []
+        assert session.active_team is None
+        assert _persisted_team_name(session) == ""
+    finally:
+        if prompt_task is not None and not prompt_task.done():
+            prompt_task.cancel()
+            await asyncio.gather(prompt_task, return_exceptions=True)
+        for o in (
+            session._knowledge_hooks.classification_outstanding
+            if session._knowledge_hooks is not None
+            else []
+        ):
+            if not o.task.done():
+                o.task.cancel()
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_team_control_attach_label_fallback_ambiguity_and_slug_hint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`_team_control('attach')` resolves unique labels (slug/alias first) and hints slugs."""
+    agents = AgentRegistry(tmp_path)
+    assert install_seed("manager", registry=agents, scope="global") is not None
+    team_reg = TeamRegistry(tmp_path / "teams-20")
+    slugs = [
+        "alpha-pod",
+        "beta-pod",
+        "bio",
+        "cli",
+        "data",
+        "dev",
+        "docs",
+        "eng",
+        "infra",
+        "ml",
+        "ops",
+        "qa",
+        "research",
+        "rust",
+        "sdk",
+        "sec",
+        "web",
+        "software-development",
+        "lopdev",
+        "label-clone",
+    ]
+    assert len(slugs) == 20
+    for slug in slugs:
+        label = "lopdev" if slug == "label-clone" else None
+        if slug in ("alpha-pod", "beta-pod"):
+            label = "Shared Pod"
+        team_reg.create_team(
+            TeamEditFields(
+                name=slug,
+                label=label,
+                description=f"{slug} team",
+                manager="manager",
+                members=[TeamMember(role="coder")],
+                instructions=f"Instructions for {slug}.",
+                project="test-project",
+            )
+        )
+
+    # Confirm `software-development`'s label is the derived default WITHOUT slug display.
+    sw_row = team_reg.get_team_by_name("software-development")
+    assert sw_row is not None and sw_row.label == "Software Development"
+    from local_operator.teams import display_form
+
+    assert display_form(sw_row.name, sw_row.label) == "Software Development"
+
+    session = _build_session(tmp_path, (agents, team_reg))
+    try:
+        # 1) Derived-default label that `team(op='list')` renders without slug resolves.
+        res = session._team_control("attach", name="Software Development")
+        assert res["ok"] is True and res["name"] == "software-development"
+        assert session.active_team_name == "software-development"
+
+        # Space/hyphen-normalized casefold label also resolves.
+        session._team_control("detach")
+        res_space = session._team_control("attach", name="software development")
+        assert res_space["ok"] is True and res_space["name"] == "software-development"
+
+        # 2) Exact slug/alias beats another team's label coincidence (`label-clone` label 'lopdev').
+        res_slug = session._team_control("attach", name="lopdev")
+        assert res_slug["ok"] is True and res_slug["name"] == "lopdev"
+        assert session.active_team_name == "lopdev"
+
+        # 3) Ambiguous label refuses cleanly, names both slugs, leaves active team unchanged.
+        amb = session._team_control("attach", name="Shared Pod")
+        assert amb["ok"] is False
+        assert "alpha-pod" in amb["error"] and "beta-pod" in amb["error"]
+        assert session.active_team_name == "lopdev"
+        amb_case = session._team_control("attach", name="shared pod")
+        assert amb_case["ok"] is False and "alpha-pod" in amb_case["error"]
+        assert session.active_team_name == "lopdev"
+
+        # 4) Not-found hint includes #18 `software-development` and stays <350 chars.
+        missing = session._team_control("attach", name="zzz-does-not-exist")
+        assert missing["ok"] is False
+        err = missing["error"]
+        print(f"R3_METRIC not_found_hint_chars={len(err)}")
+        assert "software-development" in err, f"hint hid #18 slug: {err}"
+        assert "lopdev" in err and "slug" in err and "team(op='list')" in err
+        assert len(err) < 350, f"hint too long ({len(err)} chars): {err}"
+        assert session.active_team_name == "lopdev"
+
+        # Token-overlap relevance sort ranks matching slugs first.
+        near = session._team_control("attach", name="software-development-typo")
+        assert near["ok"] is False and "software-development" in near["error"]
+
+        # 5) `list_teams()` fault never raises out of `_team_control`.
+        def _boom_list() -> Any:
+            raise RuntimeError("disk unavailable")
+
+        monkeypatch.setattr(team_reg, "list_teams", _boom_list)
+        failed_list = session._team_control("attach", name="zzz-does-not-exist")
+        assert failed_list["ok"] is False and "slug" in failed_list["error"]
+        assert session.active_team_name == "lopdev"
+    finally:
+        await session.dispose()

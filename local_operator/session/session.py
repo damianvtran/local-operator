@@ -14266,22 +14266,70 @@ class Session:
         except Exception as exc:  # noqa: BLE001 — lock/recovery errors become tool refusals
             return {"ok": False, "error": f"could not load team {clean!r}: {exc}"}
         if team is None:
-            available: list[str] = []
+            # ``get_team_by_name`` resolves slug/alias keys only, but ``team(op='list')``
+            # intentionally renders a derived-default label ("Software Development")
+            # WITHOUT its slug (``teams.display_form``). An agent reading that listing
+            # naturally passes the label back to ``attach`` — fall back to label ONLY
+            # when it uniquely identifies one team, never on an ambiguous label.
             try:
-                for row in registry.list_teams():
-                    candidate = str(getattr(row, "name", "") or "").strip()
-                    if candidate and candidate not in available:
-                        available.append(candidate)
-            except Exception:  # noqa: BLE001 — the hint is optional
-                available = []
-            hint = f" Available teams: {', '.join(sorted(available)[:10])}." if available else ""
-            return {
-                "ok": False,
-                "error": (
-                    f"no team named {clean!r}.{hint} "
-                    "Use team(op='list') to list teams, or team(op='create') to author one."
-                ),
-            }
+                rows = list(registry.list_teams() or [])
+            except Exception:  # noqa: BLE001 — fallback/hint listing is best-effort
+                rows = []
+            clean_fold = clean.casefold()
+            clean_hyphen = clean_fold.replace(" ", "-")
+            label_matches: list[Any] = []
+            seen_keys: set[tuple[str, str]] = set()
+            slug_labels: dict[str, str] = {}
+            for row in rows:
+                slug = str(getattr(row, "name", "") or "").strip()
+                if not slug:
+                    continue
+                row_label = str(getattr(row, "label", "") or "").strip()
+                if slug not in slug_labels:
+                    slug_labels[slug] = row_label
+                if not row_label:
+                    continue
+                label_fold = row_label.casefold()
+                label_hyphen = label_fold.replace(" ", "-").replace("_", "-")
+                if label_fold == clean_fold or label_hyphen == clean_hyphen:
+                    key = (str(getattr(row, "id", "") or ""), slug)
+                    if key not in seen_keys:
+                        seen_keys.add(key)
+                        label_matches.append(row)
+            if len(label_matches) > 1:
+                ambiguous_slugs = sorted(str(getattr(m, "name", "") or "") for m in label_matches)
+                return {
+                    "ok": False,
+                    "error": (
+                        f"{clean!r} matches multiple team labels ({', '.join(ambiguous_slugs)}); "
+                        "re-run team(op='attach') with one exact slug."
+                    ),
+                }
+            if label_matches:
+                team = label_matches[0]
+            else:
+                clean_tokens = set(re.findall(r"[a-z0-9]+", clean_fold))
+
+                def _slug_relevance(item: tuple[str, str]) -> tuple[int, str]:
+                    slug_key, label_text = item
+                    haystack_tokens = set(
+                        re.findall(r"[a-z0-9]+", f"{slug_key} {label_text}".casefold())
+                    )
+                    return (-len(clean_tokens & haystack_tokens), slug_key)
+
+                # Relevance-first, up to 20 slugs so late-alphabet teams (#11..#20)
+                # are never hidden behind alphabetical truncation; slugs only
+                # (no labels/briefs) keeps the hint short and copy-pasteable.
+                ranked = sorted(slug_labels.items(), key=_slug_relevance)
+                shown = [slug_key for slug_key, _label_text in ranked[:20]]
+                hint = f" Slugs: {', '.join(shown)}." if shown else ""
+                return {
+                    "ok": False,
+                    "error": (
+                        f"no team {clean!r}: 'name' takes an exact team slug key.{hint} "
+                        "Run team(op='list') for all."
+                    ),
+                }
         team_name = str(getattr(team, "name", "") or "")
         manager = str(getattr(team, "manager", "") or "")
         active = self.active_team
@@ -23323,6 +23371,10 @@ class Session:
         hooks.team_registry = self.team_registry
         hooks.team_suggestions_eligible = self._team_suggestions_eligible
         hooks.team_auto_attach = self._auto_attach_team_from_classification
+        # Resolved per call, never captured once: ``self._signal`` is created at
+        # run start and cleared at turn end, so binding the instance here would
+        # go stale across turns. Read via a lambda so Esc/Stop races the live run.
+        hooks.team_auto_attach_abort_signal = lambda: getattr(self, "_signal", None)
         if hooks.org_hub_available:
             hooks.aida_team_routing = self._aida_is_hers()
 

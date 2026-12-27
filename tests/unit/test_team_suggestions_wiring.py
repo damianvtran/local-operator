@@ -576,7 +576,8 @@ async def test_immediate_and_late_team_lines_track_attachment_and_decline() -> N
     # 1) Auto-attach succeeds -> probe flips False (team attached) -> `team:` line
     # is naturally omitted on the immediate render while skill line still renders.
     state = {"attached": False}
-    hooks = _hooks(None, eligible=lambda: not state["attached"])
+    registry = SimpleNamespace(list_teams=lambda: [_no_brief_touch_team("lopdev", "Ship features")])
+    hooks = _hooks(registry, eligible=lambda: not state["attached"])
     hooks.index = cast(Any, _SlowIndex(delay=0.0))
     hooks.classifier = _SeamClassifier(rec, delay=0.02)
     hooks.classification_wait_s = 0.005
@@ -595,7 +596,7 @@ async def test_immediate_and_late_team_lines_track_attachment_and_decline() -> N
 
     # 2) Auto-attach attempted but DECLINED by Session guards -> session is still
     # unteamed and eligible, so the very same answer's `team:` line still renders!
-    declined = _hooks(None, eligible=lambda: True)
+    declined = _hooks(registry, eligible=lambda: True)
     declined.index = cast(Any, _SlowIndex(delay=0.0))
     declined.classifier = _SeamClassifier(rec, delay=0.02)
     declined.classification_wait_s = 0.005
@@ -613,7 +614,7 @@ async def test_immediate_and_late_team_lines_track_attachment_and_decline() -> N
     # harvested answer renders BOTH `team:` and skill lines while still eligible,
     # and omits `team:` once a team is attached.
     late_state = {"eligible": True}
-    late_hooks = _hooks(None, eligible=lambda: late_state["eligible"])
+    late_hooks = _hooks(registry, eligible=lambda: late_state["eligible"])
     late_hooks.index = cast(Any, _SlowIndex(delay=0.0))
     late_hooks.classifier = _SeamClassifier(rec, delay=0.12)
     late_hooks.classification_wait_s = 0.01
@@ -801,7 +802,8 @@ async def test_pre_call_auto_attach_timeout_shields_call_and_harvests_team_and_s
 
 @pytest.mark.asyncio
 async def test_pre_call_auto_attach_attempts_at_most_once_per_session() -> None:
-    hooks = _hooks(None, eligible=lambda: True)
+    registry = SimpleNamespace(list_teams=lambda: [_no_brief_touch_team("lopdev", "Ship features")])
+    hooks = _hooks(registry, eligible=lambda: True)
     calls: list[str] = []
     second_started = asyncio.Event()
     release_second = asyncio.Event()
@@ -868,7 +870,8 @@ async def test_pre_call_auto_attach_attempts_at_most_once_per_session() -> None:
 async def test_pre_call_auto_attach_only_fires_when_enabled_eligible_and_unattempted(
     mode: str, expects_attach: bool, expects_team_line: bool
 ) -> None:
-    hooks = _hooks(None, eligible=lambda: True)
+    registry = SimpleNamespace(list_teams=lambda: [_no_brief_touch_team("lopdev", "Ship features")])
+    hooks = _hooks(registry, eligible=lambda: True)
     hooks.index = cast(Any, _SlowIndex(delay=0.0))
     rec = Recommendation(resources=(_lop_team_row(), _skill_row()))
     hooks.classifier = _SeamClassifier(rec, delay=0.0)
@@ -975,7 +978,8 @@ async def test_zero_timeout_uses_stock_wait_ms_without_extended_wait() -> None:
     ],
 )
 async def test_pre_call_auto_attach_handles_skipped_blank_and_faulting_cases(mode: str) -> None:
-    hooks = _hooks(None, eligible=lambda: True)
+    registry = SimpleNamespace(list_teams=lambda: [_no_brief_touch_team("lopdev", "Ship features")])
+    hooks = _hooks(registry, eligible=lambda: True)
     hooks.index = cast(Any, _SlowIndex(delay=0.0))
     rec = Recommendation(resources=(_lop_team_row(), _skill_row()))
     hooks.classifier = _SeamClassifier(rec, delay=0.0)
@@ -1121,3 +1125,232 @@ async def test_vertex_detached_no_provider_late_team_pick_renders_advisory() -> 
         hooks, rec, picked=(), catalogue="", limit=10, query="build feature"
     )
     assert "team:lopdev" not in after_attach and "skill://minerva-deploy" in after_attach
+
+
+@pytest.mark.asyncio
+async def test_empty_registry_never_arms_auto_attach_and_builds_request_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R3-1 seam proof: empty `teams/` dir + `team` tool offered must not arm or dead-wait."""
+    empty_registry = _make_registry(tmp_path, [])
+    assert empty_registry.list_teams() == []
+    hooks = _hooks(empty_registry, eligible=lambda: True)
+    hooks.index = cast(Any, _SlowIndex(delay=0.0))
+    hooks.classifier = _SeamClassifier(
+        Recommendation(resources=(_lop_team_row(), _skill_row())), delay=0.4
+    )
+    hooks.classification_wait_s = 0.05
+    hooks.classification_team_auto_attach = True
+    hooks.classification_team_auto_attach_timeout_s = 1.0
+
+    from local_operator.classification.context import shortlist as real_shortlist
+
+    req_calls = 0
+    shortlist_calls = 0
+    orig_req = session_factory._classification_request
+
+    def _count_req(h: Any, q: str) -> Any:
+        nonlocal req_calls
+        req_calls += 1
+        return orig_req(h, q)
+
+    def _count_shortlist(*args: Any, **kwargs: Any) -> Any:
+        nonlocal shortlist_calls
+        shortlist_calls += 1
+        return real_shortlist(*args, **kwargs)
+
+    monkeypatch.setattr(session_factory, "_classification_request", _count_req)
+    hooks.classification_shortlist = _count_shortlist
+    attach_calls: list[str] = []
+    hooks.team_auto_attach = lambda name, query: bool(attach_calls.append(name))
+
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    try:
+        block = await asyncio.wait_for(
+            session_factory._select_knowledge_block(hooks, "build feature", task_id="t-empty"),
+            timeout=3.0,
+        )
+        elapsed_ms = (loop.time() - started) * 1000
+        print(f"R3_METRIC empty_registry_knowledge_block_ms={elapsed_ms:.1f}")
+
+        assert (
+            elapsed_ms < 200.0
+        ), f"unarmed turn must use stock waitMs (~50 ms), got {elapsed_ms:.1f} ms"
+        assert hooks.classification_team_auto_attach_attempted is False
+        assert attach_calls == []
+        assert req_calls == 1, "cold-path request built exactly once (never twice)"
+        assert shortlist_calls == 1, "cold-path shortlist called exactly once"
+        vendor_requests = classifier_requests(hooks)
+        assert len(vendor_requests) == 1
+        assert [r for r in vendor_requests[0].candidates if r.kind == "team"] == []
+        # Classifier missed stock `waitMs` (50 ms): turn continues unteamed immediately
+        # while the shielded vendor call is left running (stock late-harvest contract).
+        assert block == ""
+        outstanding = hooks.classification_outstanding
+        assert len(outstanding) == 1 and not outstanding[0].task.done()
+    finally:
+        await _settle_hooks(hooks, cancel=True)
+
+
+@pytest.mark.asyncio
+async def test_auto_attach_wait_capped_by_classifier_timeout_s_and_fallback() -> None:
+    """Round-3 Nit 2: `teamAutoAttachTimeoutMs=5000` never outwaits `timeoutMs` (200 ms).
+
+    Also pins `_classification_deadline_s` fallback when a seam publishes no
+    `timeout_s` (uses default 1500 ms rather than the 5 s auto-attach budget).
+    """
+    registry = SimpleNamespace(list_teams=lambda: [_no_brief_touch_team("lopdev", "Ship features")])
+    loop = asyncio.get_running_loop()
+
+    # 1) Explicit `timeout_s = 0.2` (200 ms `timeoutMs`) vs 5000 ms auto-attach budget.
+    release = asyncio.Event()
+
+    class _SlowTwoSec:
+        timeout_s = 0.2
+
+        async def recommend_resources(self, request: Any) -> Recommendation:
+            await release.wait()
+            return Recommendation(resources=(_lop_team_row(),))
+
+    hooks = _hooks(registry, eligible=lambda: True)
+    hooks.index = cast(Any, _SlowIndex(delay=0.0))
+    hooks.classifier = _SlowTwoSec()
+    hooks.classification_team_auto_attach = True
+    hooks.classification_wait_s = 0.05
+    hooks.classification_team_auto_attach_timeout_s = 5.0
+    hooks.team_auto_attach = lambda name, query: True
+    try:
+        t0 = loop.time()
+        result = await asyncio.wait_for(
+            session_factory._classification_recommendation(hooks, "build feature", task_id="t-cap"),
+            timeout=3.0,
+        )
+        elapsed_ms = (loop.time() - t0) * 1000
+        print(f"R3_METRIC deadline_capped_wait_ms={elapsed_ms:.1f}")
+        assert result is None
+        assert (
+            elapsed_ms < 350.0
+        ), f"wait must be capped near 200 ms timeoutMs, got {elapsed_ms:.1f} ms"
+        assert elapsed_ms >= 150.0, "still gives the classifier up to its own 200 ms deadline"
+        assert hooks.classification_team_auto_attach_attempted is True
+    finally:
+        release.set()
+        await _settle_hooks(hooks, cancel=True)
+
+    # 2) Seam without `timeout_s` attribute: falls back safely to `_classification_deadline_s`.
+    release2 = asyncio.Event()
+
+    class _NoTimeoutAttr:
+        async def recommend_resources(self, request: Any) -> Recommendation:
+            await release2.wait()
+            return Recommendation(resources=(_lop_team_row(),))
+
+    hooks2 = _hooks(registry, eligible=lambda: True)
+    hooks2.index = cast(Any, _SlowIndex(delay=0.0))
+    hooks2.classifier = _NoTimeoutAttr()
+    hooks2.classification_team_auto_attach = True
+    hooks2.classification_wait_s = 0.02
+    hooks2.classification_team_auto_attach_timeout_s = 0.1  # 100 ms < 1500 ms default
+    calls2: list[str] = []
+    hooks2.team_auto_attach = lambda name, query: bool(calls2.append(name))
+    try:
+        t1 = loop.time()
+        result2 = await asyncio.wait_for(
+            session_factory._classification_recommendation(hooks2, "build feature", task_id="t-fb"),
+            timeout=2.0,
+        )
+        elapsed2_ms = (loop.time() - t1) * 1000
+        assert result2 is None and calls2 == []
+        assert 80.0 <= elapsed2_ms < 350.0, f"expected ~100 ms budget, got {elapsed2_ms:.1f} ms"
+    finally:
+        release2.set()
+        await _settle_hooks(hooks2, cancel=True)
+
+
+@pytest.mark.asyncio
+async def test_pre_aborted_signal_skips_wait_and_late_release_never_attaches() -> None:
+    """R3-2 seam edges: pre-aborted `AbortSignal` never waits; cancel also stops late attach."""
+    from local_operator.harness.types import AbortSignal
+
+    registry = SimpleNamespace(list_teams=lambda: [_no_brief_touch_team("lopdev", "Ship features")])
+    loop = asyncio.get_running_loop()
+
+    # Already-aborted signal: returns None immediately without waiting budget.
+    pre_sig = AbortSignal()
+    pre_sig.abort("already-stopped")
+
+    class _Never:
+        timeout_s = 30.0
+
+        async def recommend_resources(self, request: Any) -> Recommendation:
+            await asyncio.sleep(30.0)
+            return Recommendation(resources=(_lop_team_row(),))
+
+    calls: list[str] = []
+    hooks = _hooks(registry, eligible=lambda: True)
+    hooks.index = cast(Any, _SlowIndex(delay=0.0))
+    hooks.classifier = _Never()
+    hooks.classification_team_auto_attach = True
+    hooks.classification_wait_s = 0.02
+    hooks.classification_team_auto_attach_timeout_s = 5.0
+    hooks.team_auto_attach = lambda name, query: bool(calls.append(name))
+    hooks.team_auto_attach_abort_signal = lambda: pre_sig
+
+    t0 = loop.time()
+    out = await asyncio.wait_for(
+        session_factory._classification_recommendation(hooks, "build", task_id="t-pre"), timeout=1.0
+    )
+    pre_ms = (loop.time() - t0) * 1000
+    assert out is None and pre_ms < 50.0
+    assert calls == [] and hooks.classification_outstanding == []
+
+    # Abort wins mid-wait even if inner seam stalls past cancel: never attaches late.
+    sig = AbortSignal()
+    started = asyncio.Event()
+
+    class _StalledSeam:
+        timeout_s = 30.0
+
+        async def recommend_resources(self, request: Any) -> Recommendation:
+            started.set()
+            try:
+                await asyncio.sleep(30.0)
+            except asyncio.CancelledError:
+                # Even a misbehaving seam that delays cancellation must not yield
+                # a turn-1 attach after the user aborted.
+                await asyncio.sleep(0.05)
+            return Recommendation(resources=(_lop_team_row(),))
+
+    hooks2 = _hooks(registry, eligible=lambda: True)
+    hooks2.index = cast(Any, _SlowIndex(delay=0.0))
+    hooks2.classifier = _StalledSeam()
+    hooks2.classification_team_auto_attach = True
+    hooks2.classification_wait_s = 0.02
+    hooks2.classification_team_auto_attach_timeout_s = 5.0
+    calls2: list[str] = []
+    hooks2.team_auto_attach = lambda name, query: bool(calls2.append(name))
+    hooks2.team_auto_attach_abort_signal = lambda: sig
+
+    loop_errors: list[Any] = []
+    old_handler = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _l, ctx: loop_errors.append(ctx))
+    try:
+        wait_task = asyncio.create_task(
+            session_factory._classification_recommendation(hooks2, "build", task_id="t-mid")
+        )
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+        t_abort = loop.time()
+        sig.abort("user-esc")
+        result = await asyncio.wait_for(wait_task, timeout=1.0)
+        abort_ms = (loop.time() - t_abort) * 1000
+        assert result is None and abort_ms < 150.0
+        assert hooks2.classification_outstanding == []
+        assert sig.watchers == ()
+        # Give the slow-cancel seam its 50 ms grace and beyond: still zero attach.
+        await asyncio.sleep(0.12)
+        assert calls2 == []
+        assert loop_errors == [], f"unexpected loop exceptions: {loop_errors}"
+    finally:
+        loop.set_exception_handler(old_handler)
+        await _settle_hooks(hooks2, cancel=True)
