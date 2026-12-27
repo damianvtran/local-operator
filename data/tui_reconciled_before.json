@@ -1,0 +1,2226 @@
+[
+  {
+    "scenario": "nonrisk",
+    "terminal_width": 60,
+    "body_content_width": 49,
+    "bar_width": 4,
+    "label_width": 13,
+    "numbers_width": 8,
+    "reset_width": 16,
+    "reset_prefix": "resets in ",
+    "runout_width": 0,
+    "max_row_cell_len": 49,
+    "over_body_by": 0,
+    "min_bar_filled_cells": 1,
+    "row0_plain": "\u25cf 5 hour         \u2588\u2591\u2591\u2591  30% used  resets in 1h54m",
+    "row0_segments": {
+      "mark": [
+        0,
+        2
+      ],
+      "label": [
+        2,
+        15
+      ],
+      "sep_bar": [
+        15,
+        17
+      ],
+      "bar": [
+        17,
+        21
+      ],
+      "sep_num": [
+        21,
+        23
+      ],
+      "num": [
+        23,
+        31
+      ],
+      "sep_rst": [
+        31,
+        33
+      ],
+      "reset": [
+        33,
+        49
+      ]
+    },
+    "panel_region": [
+      3,
+      2,
+      54,
+      20
+    ],
+    "screenshot_png": "frames/before/nonrisk_base_60x30.png"
+  },
+  {
+    "scenario": "nonrisk",
+    "terminal_width": 72,
+    "body_content_width": 61,
+    "bar_width": 16,
+    "label_width": 13,
+    "numbers_width": 8,
+    "reset_width": 16,
+    "reset_prefix": "resets in ",
+    "runout_width": 0,
+    "max_row_cell_len": 61,
+    "over_body_by": 0,
+    "min_bar_filled_cells": 2,
+    "row0_plain": "\u25cf 5 hour         \u2588\u2588\u2588\u2588\u2588\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591  30% used  resets in 1h54m",
+    "row0_segments": {
+      "mark": [
+        0,
+        2
+      ],
+      "label": [
+        2,
+        15
+      ],
+      "sep_bar": [
+        15,
+        17
+      ],
+      "bar": [
+        17,
+        33
+      ],
+      "sep_num": [
+        33,
+        35
+      ],
+      "num": [
+        35,
+        43
+      ],
+      "sep_rst": [
+        43,
+        45
+      ],
+      "reset": [
+        45,
+        61
+      ]
+    },
+    "panel_region": [
+      3,
+      5,
+      66,
+      15
+    ],
+    "screenshot_png": "frames/before/nonrisk_base_72x30.png"
+  },
+  {
+    "scenario": "nonrisk",
+    "terminal_width": 80,
+    "body_content_width": 69,
+    "bar_width": 24,
+    "label_width": 13,
+    "numbers_width": 8,
+    "reset_width": 16,
+    "reset_prefix": "resets in ",
+    "runout_width": 0,
+    "max_row_cell_len": 69,
+    "over_body_by": 0,
+    "min_bar_filled_cells": 4,
+    "row0_plain": "\u25cf 5 hour         \u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591  30% used  resets in 1h54m",
+    "row0_segments": {
+      "mark": [
+        0,
+        2
+      ],
+      "label": [
+        2,
+        15
+      ],
+      "sep_bar": [
+        15,
+        17
+      ],
+      "bar": [
+        17,
+        41
+      ],
+      "sep_num": [
+        41,
+        43
+      ],
+      "num": [
+        43,
+        51
+      ],
+      "sep_rst": [
+        51,
+        53
+      ],
+      "reset": [
+        53,
+        69
+      ]
+    },
+    "panel_region": [
+      3,
+      5,
+      74,
+      15
+    ],
+    "screenshot_png": "frames/before/nonrisk_base_80x30.png"
+  },
+  {
+    "scenario": "nonrisk",
+    "terminal_width": 100,
+    "body_content_width": 89,
+    "bar_width": 40,
+    "label_width": 13,
+    "numbers_width": 8,
+    "reset_width": 16,
+    "reset_prefix": "resets in ",
+    "runout_width": 0,
+    "max_row_cell_len": 85,
+    "over_body_by": -4,
+    "min_bar_filled_cells": 6,
+    "row0_plain": "\u25cf 5 hour         \u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591  30% used  resets in 1h54m",
+    "row0_segments": {
+      "mark": [
+        0,
+        2
+      ],
+      "label": [
+        2,
+        15
+      ],
+      "sep_bar": [
+        15,
+        17
+      ],
+      "bar": [
+        17,
+        57
+      ],
+      "sep_num": [
+        57,
+        59
+      ],
+      "num": [
+        59,
+        67
+      ],
+      "sep_rst": [
+        67,
+        69
+      ],
+      "reset": [
+        69,
+        85
+      ]
+    },
+    "panel_region": [
+      3,
+      5,
+      94,
+      15
+    ],
+    "screenshot_png": "frames/before/nonrisk_base_100x30.png"
+  },
+  {
+    "scenario": "nonrisk",
+    "terminal_width": 120,
+    "body_content_width": 99,
+    "bar_width": 40,
+    "label_width": 13,
+    "numbers_width": 8,
+    "reset_width": 16,
+    "reset_prefix": "resets in ",
+    "runout_width": 0,
+    "max_row_cell_len": 85,
+    "over_body_by": -14,
+    "min_bar_filled_cells": 6,
+    "row0_plain": "\u25cf 5 hour         \u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591  30% used  resets in 1h54m",
+    "row0_segments": {
+      "mark": [
+        0,
+        2
+      ],
+      "label": [
+        2,
+        15
+      ],
+      "sep_bar": [
+        15,
+        17
+      ],
+      "bar": [
+        17,
+        57
+      ],
+      "sep_num": [
+        57,
+        59
+      ],
+      "num": [
+        59,
+        67
+      ],
+      "sep_rst": [
+        67,
+        69
+      ],
+      "reset": [
+        69,
+        85
+      ]
+    },
+    "panel_region": [
+      8,
+      5,
+      104,
+      15
+    ],
+    "screenshot_png": "frames/before/nonrisk_base_120x30.png"
+  },
+  {
+    "scenario": "risk_5h_only",
+    "terminal_width": 60,
+    "body_content_width": 49,
+    "bar_width": 4,
+    "label_width": 13,
+    "numbers_width": 8,
+    "reset_width": 16,
+    "reset_prefix": "resets in ",
+    "runout_width": 0,
+    "max_row_cell_len": 49,
+    "over_body_by": 0,
+    "min_bar_filled_cells": 1,
+    "row0_plain": "\u25cf 5 hour         \u2588\u2588\u2588\u2591  68% used  resets in 1h54m",
+    "row0_segments": {
+      "mark": [
+        0,
+        2
+      ],
+      "label": [
+        2,
+        15
+      ],
+      "sep_bar": [
+        15,
+        17
+      ],
+      "bar": [
+        17,
+        21
+      ],
+      "sep_num": [
+        21,
+        23
+      ],
+      "num": [
+        23,
+        31
+      ],
+      "sep_rst": [
+        31,
+        33
+      ],
+      "reset": [
+        33,
+        49
+      ]
+    },
+    "panel_region": [
+      3,
+      2,
+      54,
+      20
+    ],
+    "screenshot_png": "frames/before/risk_5h_only_base_60x30.png"
+  },
+  {
+    "scenario": "risk_5h_only",
+    "terminal_width": 72,
+    "body_content_width": 61,
+    "bar_width": 16,
+    "label_width": 13,
+    "numbers_width": 8,
+    "reset_width": 16,
+    "reset_prefix": "resets in ",
+    "runout_width": 0,
+    "max_row_cell_len": 61,
+    "over_body_by": 0,
+    "min_bar_filled_cells": 2,
+    "row0_plain": "\u25cf 5 hour         \u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2591\u2591\u2591\u2591\u2591  68% used  resets in 1h54m",
+    "row0_segments": {
+      "mark": [
+        0,
+        2
+      ],
+      "label": [
+        2,
+        15
+      ],
+      "sep_bar": [
+        15,
+        17
+      ],
+      "bar": [
+        17,
+        33
+      ],
+      "sep_num": [
+        33,
+        35
+      ],
+      "num": [
+        35,
+        43
+      ],
+      "sep_rst": [
+        43,
+        45
+      ],
+      "reset": [
+        45,
+        61
+      ]
+    },
+    "panel_region": [
+      3,
+      5,
+      66,
+      15
+    ],
+    "screenshot_png": "frames/before/risk_5h_only_base_72x30.png"
+  },
+  {
+    "scenario": "risk_5h_only",
+    "terminal_width": 80,
+    "body_content_width": 69,
+    "bar_width": 24,
+    "label_width": 13,
+    "numbers_width": 8,
+    "reset_width": 16,
+    "reset_prefix": "resets in ",
+    "runout_width": 0,
+    "max_row_cell_len": 69,
+    "over_body_by": 0,
+    "min_bar_filled_cells": 4,
+    "row0_plain": "\u25cf 5 hour         \u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591  68% used  resets in 1h54m",
+    "row0_segments": {
+      "mark": [
+        0,
+        2
+      ],
+      "label": [
+        2,
+        15
+      ],
+      "sep_bar": [
+        15,
+        17
+      ],
+      "bar": [
+        17,
+        41
+      ],
+      "sep_num": [
+        41,
+        43
+      ],
+      "num": [
+        43,
+        51
+      ],
+      "sep_rst": [
+        51,
+        53
+      ],
+      "reset": [
+        53,
+        69
+      ]
+    },
+    "panel_region": [
+      3,
+      5,
+      74,
+      15
+    ],
+    "screenshot_png": "frames/before/risk_5h_only_base_80x30.png"
+  },
+  {
+    "scenario": "risk_5h_only",
+    "terminal_width": 100,
+    "body_content_width": 89,
+    "bar_width": 40,
+    "label_width": 13,
+    "numbers_width": 8,
+    "reset_width": 16,
+    "reset_prefix": "resets in ",
+    "runout_width": 0,
+    "max_row_cell_len": 85,
+    "over_body_by": -4,
+    "min_bar_filled_cells": 6,
+    "row0_plain": "\u25cf 5 hour         \u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591  68% used  resets in 1h54m",
+    "row0_segments": {
+      "mark": [
+        0,
+        2
+      ],
+      "label": [
+        2,
+        15
+      ],
+      "sep_bar": [
+        15,
+        17
+      ],
+      "bar": [
+        17,
+        57
+      ],
+      "sep_num": [
+        57,
+        59
+      ],
+      "num": [
+        59,
+        67
+      ],
+      "sep_rst": [
+        67,
+        69
+      ],
+      "reset": [
+        69,
+        85
+      ]
+    },
+    "panel_region": [
+      3,
+      5,
+      94,
+      15
+    ],
+    "screenshot_png": "frames/before/risk_5h_only_base_100x30.png"
+  },
+  {
+    "scenario": "risk_5h_only",
+    "terminal_width": 120,
+    "body_content_width": 99,
+    "bar_width": 40,
+    "label_width": 13,
+    "numbers_width": 8,
+    "reset_width": 16,
+    "reset_prefix": "resets in ",
+    "runout_width": 0,
+    "max_row_cell_len": 85,
+    "over_body_by": -14,
+    "min_bar_filled_cells": 6,
+    "row0_plain": "\u25cf 5 hour         \u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591  68% used  resets in 1h54m",
+    "row0_segments": {
+      "mark": [
+        0,
+        2
+      ],
+      "label": [
+        2,
+        15
+      ],
+      "sep_bar": [
+        15,
+        17
+      ],
+      "bar": [
+        17,
+        57
+      ],
+      "sep_num": [
+        57,
+        59
+      ],
+      "num": [
+        59,
+        67
+      ],
+      "sep_rst": [
+        67,
+        69
+      ],
+      "reset": [
+        69,
+        85
+      ]
+    },
+    "panel_region": [
+      8,
+      5,
+      104,
+      15
+    ],
+    "screenshot_png": "frames/before/risk_5h_only_base_120x30.png"
+  },
+  {
+    "scenario": "risk_week_only",
+    "terminal_width": 60,
+    "body_content_width": 49,
+    "bar_width": 4,
+    "label_width": 13,
+    "numbers_width": 8,
+    "reset_width": 16,
+    "reset_prefix": "resets in ",
+    "runout_width": 0,
+    "max_row_cell_len": 49,
+    "over_body_by": 0,
+    "min_bar_filled_cells": 1,
+    "row0_plain": "\u25cf 5 hour         \u2588\u2591\u2591\u2591  30% used  resets in 1h54m",
+    "row0_segments": {
+      "mark": [
+        0,
+        2
+      ],
+      "label": [
+        2,
+        15
+      ],
+      "sep_bar": [
+        15,
+        17
+      ],
+      "bar": [
+        17,
+        21
+      ],
+      "sep_num": [
+        21,
+        23
+      ],
+      "num": [
+        23,
+        31
+      ],
+      "sep_rst": [
+        31,
+        33
+      ],
+      "reset": [
+        33,
+        49
+      ]
+    },
+    "panel_region": [
+      3,
+      5,
+      54,
+      15
+    ],
+    "screenshot_png": "frames/before/risk_week_only_base_60x30.png"
+  },
+  {
+    "scenario": "risk_week_only",
+    "terminal_width": 72,
+    "body_content_width": 61,
+    "bar_width": 16,
+    "label_width": 13,
+    "numbers_width": 8,
+    "reset_width": 16,
+    "reset_prefix": "resets in ",
+    "runout_width": 0,
+    "max_row_cell_len": 61,
+    "over_body_by": 0,
+    "min_bar_filled_cells": 2,
+    "row0_plain": "\u25cf 5 hour         \u2588\u2588\u2588\u2588\u2588\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591  30% used  resets in 1h54m",
+    "row0_segments": {
+      "mark": [
+        0,
+        2
+      ],
+      "label": [
+        2,
+        15
+      ],
+      "sep_bar": [
+        15,
+        17
+      ],
+      "bar": [
+        17,
+        33
+      ],
+      "sep_num": [
+        33,
+        35
+      ],
+      "num": [
+        35,
+        43
+      ],
+      "sep_rst": [
+        43,
+        45
+      ],
+      "reset": [
+        45,
+        61
+      ]
+    },
+    "panel_region": [
+      3,
+      5,
+      66,
+      15
+    ],
+    "screenshot_png": "frames/before/risk_week_only_base_72x30.png"
+  },
+  {
+    "scenario": "risk_week_only",
+    "terminal_width": 80,
+    "body_content_width": 69,
+    "bar_width": 24,
+    "label_width": 13,
+    "numbers_width": 8,
+    "reset_width": 16,
+    "reset_prefix": "resets in ",
+    "runout_width": 0,
+    "max_row_cell_len": 69,
+    "over_body_by": 0,
+    "min_bar_filled_cells": 4,
+    "row0_plain": "\u25cf 5 hour         \u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591  30% used  resets in 1h54m",
+    "row0_segments": {
+      "mark": [
+        0,
+        2
+      ],
+      "label": [
+        2,
+        15
+      ],
+      "sep_bar": [
+        15,
+        17
+      ],
+      "bar": [
+        17,
+        41
+      ],
+      "sep_num": [
+        41,
+        43
+      ],
+      "num": [
+        43,
+        51
+      ],
+      "sep_rst": [
+        51,
+        53
+      ],
+      "reset": [
+        53,
+        69
+      ]
+    },
+    "panel_region": [
+      3,
+      5,
+      74,
+      15
+    ],
+    "screenshot_png": "frames/before/risk_week_only_base_80x30.png"
+  },
+  {
+    "scenario": "risk_week_only",
+    "terminal_width": 100,
+    "body_content_width": 89,
+    "bar_width": 40,
+    "label_width": 13,
+    "numbers_width": 8,
+    "reset_width": 16,
+    "reset_prefix": "resets in ",
+    "runout_width": 0,
+    "max_row_cell_len": 85,
+    "over_body_by": -4,
+    "min_bar_filled_cells": 6,
+    "row0_plain": "\u25cf 5 hour         \u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591  30% used  resets in 1h54m",
+    "row0_segments": {
+      "mark": [
+        0,
+        2
+      ],
+      "label": [
+        2,
+        15
+      ],
+      "sep_bar": [
+        15,
+        17
+      ],
+      "bar": [
+        17,
+        57
+      ],
+      "sep_num": [
+        57,
+        59
+      ],
+      "num": [
+        59,
+        67
+      ],
+      "sep_rst": [
+        67,
+        69
+      ],
+      "reset": [
+        69,
+        85
+      ]
+    },
+    "panel_region": [
+      3,
+      5,
+      94,
+      15
+    ],
+    "screenshot_png": "frames/before/risk_week_only_base_100x30.png"
+  },
+  {
+    "scenario": "risk_week_only",
+    "terminal_width": 120,
+    "body_content_width": 99,
+    "bar_width": 40,
+    "label_width": 13,
+    "numbers_width": 8,
+    "reset_width": 16,
+    "reset_prefix": "resets in ",
+    "runout_width": 0,
+    "max_row_cell_len": 85,
+    "over_body_by": -14,
+    "min_bar_filled_cells": 6,
+    "row0_plain": "\u25cf 5 hour         \u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591  30% used  resets in 1h54m",
+    "row0_segments": {
+      "mark": [
+        0,
+        2
+      ],
+      "label": [
+        2,
+        15
+      ],
+      "sep_bar": [
+        15,
+        17
+      ],
+      "bar": [
+        17,
+        57
+      ],
+      "sep_num": [
+        57,
+        59
+      ],
+      "num": [
+        59,
+        67
+      ],
+      "sep_rst": [
+        67,
+        69
+      ],
+      "reset": [
+        69,
+        85
+      ]
+    },
+    "panel_region": [
+      8,
+      5,
+      104,
+      15
+    ],
+    "screenshot_png": "frames/before/risk_week_only_base_120x30.png"
+  },
+  {
+    "scenario": "risk_both_one",
+    "terminal_width": 60,
+    "body_content_width": 49,
+    "bar_width": 4,
+    "label_width": 13,
+    "numbers_width": 8,
+    "reset_width": 16,
+    "reset_prefix": "resets in ",
+    "runout_width": 0,
+    "max_row_cell_len": 49,
+    "over_body_by": 0,
+    "min_bar_filled_cells": 1,
+    "row0_plain": "\u25cf 5 hour         \u2588\u2588\u2588\u2591  68% used  resets in 1h54m",
+    "row0_segments": {
+      "mark": [
+        0,
+        2
+      ],
+      "label": [
+        2,
+        15
+      ],
+      "sep_bar": [
+        15,
+        17
+      ],
+      "bar": [
+        17,
+        21
+      ],
+      "sep_num": [
+        21,
+        23
+      ],
+      "num": [
+        23,
+        31
+      ],
+      "sep_rst": [
+        31,
+        33
+      ],
+      "reset": [
+        33,
+        49
+      ]
+    },
+    "panel_region": [
+      3,
+      5,
+      54,
+      15
+    ],
+    "screenshot_png": "frames/before/risk_both_one_base_60x30.png"
+  },
+  {
+    "scenario": "risk_both_one",
+    "terminal_width": 72,
+    "body_content_width": 61,
+    "bar_width": 16,
+    "label_width": 13,
+    "numbers_width": 8,
+    "reset_width": 16,
+    "reset_prefix": "resets in ",
+    "runout_width": 0,
+    "max_row_cell_len": 61,
+    "over_body_by": 0,
+    "min_bar_filled_cells": 2,
+    "row0_plain": "\u25cf 5 hour         \u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2591\u2591\u2591\u2591\u2591  68% used  resets in 1h54m",
+    "row0_segments": {
+      "mark": [
+        0,
+        2
+      ],
+      "label": [
+        2,
+        15
+      ],
+      "sep_bar": [
+        15,
+        17
+      ],
+      "bar": [
+        17,
+        33
+      ],
+      "sep_num": [
+        33,
+        35
+      ],
+      "num": [
+        35,
+        43
+      ],
+      "sep_rst": [
+        43,
+        45
+      ],
+      "reset": [
+        45,
+        61
+      ]
+    },
+    "panel_region": [
+      3,
+      5,
+      66,
+      15
+    ],
+    "screenshot_png": "frames/before/risk_both_one_base_72x30.png"
+  },
+  {
+    "scenario": "risk_both_one",
+    "terminal_width": 80,
+    "body_content_width": 69,
+    "bar_width": 24,
+    "label_width": 13,
+    "numbers_width": 8,
+    "reset_width": 16,
+    "reset_prefix": "resets in ",
+    "runout_width": 0,
+    "max_row_cell_len": 69,
+    "over_body_by": 0,
+    "min_bar_filled_cells": 4,
+    "row0_plain": "\u25cf 5 hour         \u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591  68% used  resets in 1h54m",
+    "row0_segments": {
+      "mark": [
+        0,
+        2
+      ],
+      "label": [
+        2,
+        15
+      ],
+      "sep_bar": [
+        15,
+        17
+      ],
+      "bar": [
+        17,
+        41
+      ],
+      "sep_num": [
+        41,
+        43
+      ],
+      "num": [
+        43,
+        51
+      ],
+      "sep_rst": [
+        51,
+        53
+      ],
+      "reset": [
+        53,
+        69
+      ]
+    },
+    "panel_region": [
+      3,
+      5,
+      74,
+      15
+    ],
+    "screenshot_png": "frames/before/risk_both_one_base_80x30.png"
+  },
+  {
+    "scenario": "risk_both_one",
+    "terminal_width": 100,
+    "body_content_width": 89,
+    "bar_width": 40,
+    "label_width": 13,
+    "numbers_width": 8,
+    "reset_width": 16,
+    "reset_prefix": "resets in ",
+    "runout_width": 0,
+    "max_row_cell_len": 85,
+    "over_body_by": -4,
+    "min_bar_filled_cells": 6,
+    "row0_plain": "\u25cf 5 hour         \u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591  68% used  resets in 1h54m",
+    "row0_segments": {
+      "mark": [
+        0,
+        2
+      ],
+      "label": [
+        2,
+        15
+      ],
+      "sep_bar": [
+        15,
+        17
+      ],
+      "bar": [
+        17,
+        57
+      ],
+      "sep_num": [
+        57,
+        59
+      ],
+      "num": [
+        59,
+        67
+      ],
+      "sep_rst": [
+        67,
+        69
+      ],
+      "reset": [
+        69,
+        85
+      ]
+    },
+    "panel_region": [
+      3,
+      5,
+      94,
+      15
+    ],
+    "screenshot_png": "frames/before/risk_both_one_base_100x30.png"
+  },
+  {
+    "scenario": "risk_both_one",
+    "terminal_width": 120,
+    "body_content_width": 99,
+    "bar_width": 40,
+    "label_width": 13,
+    "numbers_width": 8,
+    "reset_width": 16,
+    "reset_prefix": "resets in ",
+    "runout_width": 0,
+    "max_row_cell_len": 85,
+    "over_body_by": -14,
+    "min_bar_filled_cells": 6,
+    "row0_plain": "\u25cf 5 hour         \u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591  68% used  resets in 1h54m",
+    "row0_segments": {
+      "mark": [
+        0,
+        2
+      ],
+      "label": [
+        2,
+        15
+      ],
+      "sep_bar": [
+        15,
+        17
+      ],
+      "bar": [
+        17,
+        57
+      ],
+      "sep_num": [
+        57,
+        59
+      ],
+      "num": [
+        59,
+        67
+      ],
+      "sep_rst": [
+        67,
+        69
+      ],
+      "reset": [
+        69,
+        85
+      ]
+    },
+    "panel_region": [
+      8,
+      5,
+      104,
+      15
+    ],
+    "screenshot_png": "frames/before/risk_both_one_base_120x30.png"
+  },
+  {
+    "scenario": "risk_multi",
+    "terminal_width": 60,
+    "body_content_width": 49,
+    "bar_width": 4,
+    "label_width": 13,
+    "numbers_width": 8,
+    "reset_width": 16,
+    "reset_prefix": "resets in ",
+    "runout_width": 0,
+    "max_row_cell_len": 49,
+    "over_body_by": 0,
+    "min_bar_filled_cells": 1,
+    "row0_plain": "\u25cf 5 hour         \u2588\u2588\u2588\u2591  74% used  resets in 1h54m",
+    "row0_segments": {
+      "mark": [
+        0,
+        2
+      ],
+      "label": [
+        2,
+        15
+      ],
+      "sep_bar": [
+        15,
+        17
+      ],
+      "bar": [
+        17,
+        21
+      ],
+      "sep_num": [
+        21,
+        23
+      ],
+      "num": [
+        23,
+        31
+      ],
+      "sep_rst": [
+        31,
+        33
+      ],
+      "reset": [
+        33,
+        49
+      ]
+    },
+    "panel_region": [
+      3,
+      5,
+      54,
+      15
+    ],
+    "screenshot_png": "frames/before/risk_multi_base_60x30.png"
+  },
+  {
+    "scenario": "risk_multi",
+    "terminal_width": 72,
+    "body_content_width": 61,
+    "bar_width": 16,
+    "label_width": 13,
+    "numbers_width": 8,
+    "reset_width": 16,
+    "reset_prefix": "resets in ",
+    "runout_width": 0,
+    "max_row_cell_len": 61,
+    "over_body_by": 0,
+    "min_bar_filled_cells": 2,
+    "row0_plain": "\u25cf 5 hour         \u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2591\u2591\u2591\u2591  74% used  resets in 1h54m",
+    "row0_segments": {
+      "mark": [
+        0,
+        2
+      ],
+      "label": [
+        2,
+        15
+      ],
+      "sep_bar": [
+        15,
+        17
+      ],
+      "bar": [
+        17,
+        33
+      ],
+      "sep_num": [
+        33,
+        35
+      ],
+      "num": [
+        35,
+        43
+      ],
+      "sep_rst": [
+        43,
+        45
+      ],
+      "reset": [
+        45,
+        61
+      ]
+    },
+    "panel_region": [
+      3,
+      5,
+      66,
+      15
+    ],
+    "screenshot_png": "frames/before/risk_multi_base_72x30.png"
+  },
+  {
+    "scenario": "risk_multi",
+    "terminal_width": 80,
+    "body_content_width": 69,
+    "bar_width": 24,
+    "label_width": 13,
+    "numbers_width": 8,
+    "reset_width": 16,
+    "reset_prefix": "resets in ",
+    "runout_width": 0,
+    "max_row_cell_len": 69,
+    "over_body_by": 0,
+    "min_bar_filled_cells": 4,
+    "row0_plain": "\u25cf 5 hour         \u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2591\u2591\u2591\u2591\u2591\u2591  74% used  resets in 1h54m",
+    "row0_segments": {
+      "mark": [
+        0,
+        2
+      ],
+      "label": [
+        2,
+        15
+      ],
+      "sep_bar": [
+        15,
+        17
+      ],
+      "bar": [
+        17,
+        41
+      ],
+      "sep_num": [
+        41,
+        43
+      ],
+      "num": [
+        43,
+        51
+      ],
+      "sep_rst": [
+        51,
+        53
+      ],
+      "reset": [
+        53,
+        69
+      ]
+    },
+    "panel_region": [
+      3,
+      5,
+      74,
+      15
+    ],
+    "screenshot_png": "frames/before/risk_multi_base_80x30.png"
+  },
+  {
+    "scenario": "risk_multi",
+    "terminal_width": 100,
+    "body_content_width": 89,
+    "bar_width": 40,
+    "label_width": 13,
+    "numbers_width": 8,
+    "reset_width": 16,
+    "reset_prefix": "resets in ",
+    "runout_width": 0,
+    "max_row_cell_len": 85,
+    "over_body_by": -4,
+    "min_bar_filled_cells": 6,
+    "row0_plain": "\u25cf 5 hour         \u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591  74% used  resets in 1h54m",
+    "row0_segments": {
+      "mark": [
+        0,
+        2
+      ],
+      "label": [
+        2,
+        15
+      ],
+      "sep_bar": [
+        15,
+        17
+      ],
+      "bar": [
+        17,
+        57
+      ],
+      "sep_num": [
+        57,
+        59
+      ],
+      "num": [
+        59,
+        67
+      ],
+      "sep_rst": [
+        67,
+        69
+      ],
+      "reset": [
+        69,
+        85
+      ]
+    },
+    "panel_region": [
+      3,
+      5,
+      94,
+      15
+    ],
+    "screenshot_png": "frames/before/risk_multi_base_100x30.png"
+  },
+  {
+    "scenario": "risk_multi",
+    "terminal_width": 120,
+    "body_content_width": 99,
+    "bar_width": 40,
+    "label_width": 13,
+    "numbers_width": 8,
+    "reset_width": 16,
+    "reset_prefix": "resets in ",
+    "runout_width": 0,
+    "max_row_cell_len": 85,
+    "over_body_by": -14,
+    "min_bar_filled_cells": 6,
+    "row0_plain": "\u25cf 5 hour         \u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591  74% used  resets in 1h54m",
+    "row0_segments": {
+      "mark": [
+        0,
+        2
+      ],
+      "label": [
+        2,
+        15
+      ],
+      "sep_bar": [
+        15,
+        17
+      ],
+      "bar": [
+        17,
+        57
+      ],
+      "sep_num": [
+        57,
+        59
+      ],
+      "num": [
+        59,
+        67
+      ],
+      "sep_rst": [
+        67,
+        69
+      ],
+      "reset": [
+        69,
+        85
+      ]
+    },
+    "panel_region": [
+      8,
+      5,
+      104,
+      15
+    ],
+    "screenshot_png": "frames/before/risk_multi_base_120x30.png"
+  },
+  {
+    "scenario": "stress",
+    "terminal_width": 60,
+    "body_content_width": 49,
+    "bar_width": 0,
+    "label_width": 11,
+    "numbers_width": 29,
+    "reset_width": 3,
+    "reset_prefix": "",
+    "runout_width": 0,
+    "max_row_cell_len": 49,
+    "over_body_by": 0,
+    "min_bar_filled_cells": null,
+    "row0_plain": "\u25cf 5 hour                           100% used  50m",
+    "row0_segments": {
+      "mark": [
+        0,
+        2
+      ],
+      "label": [
+        2,
+        13
+      ],
+      "sep_num": [
+        13,
+        15
+      ],
+      "num": [
+        15,
+        44
+      ],
+      "sep_rst": [
+        44,
+        46
+      ],
+      "reset": [
+        46,
+        49
+      ]
+    },
+    "panel_region": [
+      3,
+      5,
+      54,
+      15
+    ],
+    "screenshot_png": "frames/before/stress_base_60x30.png"
+  },
+  {
+    "scenario": "stress",
+    "terminal_width": 72,
+    "body_content_width": 61,
+    "bar_width": 2,
+    "label_width": 16,
+    "numbers_width": 29,
+    "reset_width": 6,
+    "reset_prefix": "in ",
+    "runout_width": 0,
+    "max_row_cell_len": 61,
+    "over_body_by": 0,
+    "min_bar_filled_cells": 1,
+    "row0_plain": "\u25cf 5 hour            \u2588\u2588                      100% used  in 50m",
+    "row0_segments": {
+      "mark": [
+        0,
+        2
+      ],
+      "label": [
+        2,
+        18
+      ],
+      "sep_bar": [
+        18,
+        20
+      ],
+      "bar": [
+        20,
+        22
+      ],
+      "sep_num": [
+        22,
+        24
+      ],
+      "num": [
+        24,
+        53
+      ],
+      "sep_rst": [
+        53,
+        55
+      ],
+      "reset": [
+        55,
+        61
+      ]
+    },
+    "panel_region": [
+      3,
+      5,
+      66,
+      15
+    ],
+    "screenshot_png": "frames/before/stress_base_72x30.png"
+  },
+  {
+    "scenario": "stress",
+    "terminal_width": 80,
+    "body_content_width": 69,
+    "bar_width": 3,
+    "label_width": 16,
+    "numbers_width": 29,
+    "reset_width": 13,
+    "reset_prefix": "resets in ",
+    "runout_width": 0,
+    "max_row_cell_len": 69,
+    "over_body_by": 0,
+    "min_bar_filled_cells": 1,
+    "row0_plain": "\u25cf 5 hour            \u2588\u2588\u2588                      100% used  resets in 50m",
+    "row0_segments": {
+      "mark": [
+        0,
+        2
+      ],
+      "label": [
+        2,
+        18
+      ],
+      "sep_bar": [
+        18,
+        20
+      ],
+      "bar": [
+        20,
+        23
+      ],
+      "sep_num": [
+        23,
+        25
+      ],
+      "num": [
+        25,
+        54
+      ],
+      "sep_rst": [
+        54,
+        56
+      ],
+      "reset": [
+        56,
+        69
+      ]
+    },
+    "panel_region": [
+      3,
+      5,
+      74,
+      15
+    ],
+    "screenshot_png": "frames/before/stress_base_80x30.png"
+  },
+  {
+    "scenario": "stress",
+    "terminal_width": 100,
+    "body_content_width": 89,
+    "bar_width": 23,
+    "label_width": 16,
+    "numbers_width": 29,
+    "reset_width": 13,
+    "reset_prefix": "resets in ",
+    "runout_width": 0,
+    "max_row_cell_len": 89,
+    "over_body_by": 0,
+    "min_bar_filled_cells": 1,
+    "row0_plain": "\u25cf 5 hour            \u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588                      100% used  resets in 50m",
+    "row0_segments": {
+      "mark": [
+        0,
+        2
+      ],
+      "label": [
+        2,
+        18
+      ],
+      "sep_bar": [
+        18,
+        20
+      ],
+      "bar": [
+        20,
+        43
+      ],
+      "sep_num": [
+        43,
+        45
+      ],
+      "num": [
+        45,
+        74
+      ],
+      "sep_rst": [
+        74,
+        76
+      ],
+      "reset": [
+        76,
+        89
+      ]
+    },
+    "panel_region": [
+      3,
+      5,
+      94,
+      15
+    ],
+    "screenshot_png": "frames/before/stress_base_100x30.png"
+  },
+  {
+    "scenario": "stress",
+    "terminal_width": 120,
+    "body_content_width": 99,
+    "bar_width": 33,
+    "label_width": 16,
+    "numbers_width": 29,
+    "reset_width": 13,
+    "reset_prefix": "resets in ",
+    "runout_width": 0,
+    "max_row_cell_len": 99,
+    "over_body_by": 0,
+    "min_bar_filled_cells": 1,
+    "row0_plain": "\u25cf 5 hour            \u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588                      100% used  resets in 50m",
+    "row0_segments": {
+      "mark": [
+        0,
+        2
+      ],
+      "label": [
+        2,
+        18
+      ],
+      "sep_bar": [
+        18,
+        20
+      ],
+      "bar": [
+        20,
+        53
+      ],
+      "sep_num": [
+        53,
+        55
+      ],
+      "num": [
+        55,
+        84
+      ],
+      "sep_rst": [
+        84,
+        86
+      ],
+      "reset": [
+        86,
+        99
+      ]
+    },
+    "panel_region": [
+      8,
+      5,
+      104,
+      15
+    ],
+    "screenshot_png": "frames/before/stress_base_120x30.png"
+  },
+  {
+    "scenario": "long_labels",
+    "terminal_width": 60,
+    "body_content_width": 49,
+    "bar_width": 4,
+    "label_width": 16,
+    "numbers_width": 8,
+    "reset_width": 13,
+    "reset_prefix": "resets in ",
+    "runout_width": 0,
+    "max_row_cell_len": 49,
+    "over_body_by": 0,
+    "min_bar_filled_cells": 2,
+    "row0_plain": "\u25cf F\u00fcnf-Stunden-Ko\u2026  \u2588\u2588\u2588\u2591  72% used  resets in 3h",
+    "row0_segments": {
+      "mark": [
+        0,
+        2
+      ],
+      "label": [
+        2,
+        18
+      ],
+      "sep_bar": [
+        18,
+        20
+      ],
+      "bar": [
+        20,
+        24
+      ],
+      "sep_num": [
+        24,
+        26
+      ],
+      "num": [
+        26,
+        34
+      ],
+      "sep_rst": [
+        34,
+        36
+      ],
+      "reset": [
+        36,
+        49
+      ]
+    },
+    "panel_region": [
+      3,
+      6,
+      54,
+      13
+    ],
+    "screenshot_png": "frames/before/long_labels_base_60x30.png"
+  },
+  {
+    "scenario": "long_labels",
+    "terminal_width": 72,
+    "body_content_width": 61,
+    "bar_width": 12,
+    "label_width": 20,
+    "numbers_width": 8,
+    "reset_width": 13,
+    "reset_prefix": "resets in ",
+    "runout_width": 0,
+    "max_row_cell_len": 61,
+    "over_body_by": 0,
+    "min_bar_filled_cells": 5,
+    "row0_plain": "\u25cf F\u00fcnf-Stunden-Kontin\u2026  \u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2591\u2591\u2591  72% used  resets in 3h",
+    "row0_segments": {
+      "mark": [
+        0,
+        2
+      ],
+      "label": [
+        2,
+        22
+      ],
+      "sep_bar": [
+        22,
+        24
+      ],
+      "bar": [
+        24,
+        36
+      ],
+      "sep_num": [
+        36,
+        38
+      ],
+      "num": [
+        38,
+        46
+      ],
+      "sep_rst": [
+        46,
+        48
+      ],
+      "reset": [
+        48,
+        61
+      ]
+    },
+    "panel_region": [
+      3,
+      6,
+      66,
+      13
+    ],
+    "screenshot_png": "frames/before/long_labels_base_72x30.png"
+  },
+  {
+    "scenario": "long_labels",
+    "terminal_width": 80,
+    "body_content_width": 69,
+    "bar_width": 17,
+    "label_width": 23,
+    "numbers_width": 8,
+    "reset_width": 13,
+    "reset_prefix": "resets in ",
+    "runout_width": 0,
+    "max_row_cell_len": 69,
+    "over_body_by": 0,
+    "min_bar_filled_cells": 7,
+    "row0_plain": "\u25cf F\u00fcnf-Stunden-Kontingent  \u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2591\u2591\u2591\u2591\u2591  72% used  resets in 3h",
+    "row0_segments": {
+      "mark": [
+        0,
+        2
+      ],
+      "label": [
+        2,
+        25
+      ],
+      "sep_bar": [
+        25,
+        27
+      ],
+      "bar": [
+        27,
+        44
+      ],
+      "sep_num": [
+        44,
+        46
+      ],
+      "num": [
+        46,
+        54
+      ],
+      "sep_rst": [
+        54,
+        56
+      ],
+      "reset": [
+        56,
+        69
+      ]
+    },
+    "panel_region": [
+      3,
+      6,
+      74,
+      13
+    ],
+    "screenshot_png": "frames/before/long_labels_base_80x30.png"
+  },
+  {
+    "scenario": "long_labels",
+    "terminal_width": 100,
+    "body_content_width": 89,
+    "bar_width": 36,
+    "label_width": 24,
+    "numbers_width": 8,
+    "reset_width": 13,
+    "reset_prefix": "resets in ",
+    "runout_width": 0,
+    "max_row_cell_len": 89,
+    "over_body_by": 0,
+    "min_bar_filled_cells": 16,
+    "row0_plain": "\u25cf F\u00fcnf-Stunden-Kontingent   \u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591  72% used  resets in 3h",
+    "row0_segments": {
+      "mark": [
+        0,
+        2
+      ],
+      "label": [
+        2,
+        26
+      ],
+      "sep_bar": [
+        26,
+        28
+      ],
+      "bar": [
+        28,
+        64
+      ],
+      "sep_num": [
+        64,
+        66
+      ],
+      "num": [
+        66,
+        74
+      ],
+      "sep_rst": [
+        74,
+        76
+      ],
+      "reset": [
+        76,
+        89
+      ]
+    },
+    "panel_region": [
+      3,
+      6,
+      94,
+      13
+    ],
+    "screenshot_png": "frames/before/long_labels_base_100x30.png"
+  },
+  {
+    "scenario": "long_labels",
+    "terminal_width": 120,
+    "body_content_width": 99,
+    "bar_width": 40,
+    "label_width": 24,
+    "numbers_width": 8,
+    "reset_width": 13,
+    "reset_prefix": "resets in ",
+    "runout_width": 0,
+    "max_row_cell_len": 93,
+    "over_body_by": -6,
+    "min_bar_filled_cells": 18,
+    "row0_plain": "\u25cf F\u00fcnf-Stunden-Kontingent   \u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591  72% used  resets in 3h",
+    "row0_segments": {
+      "mark": [
+        0,
+        2
+      ],
+      "label": [
+        2,
+        26
+      ],
+      "sep_bar": [
+        26,
+        28
+      ],
+      "bar": [
+        28,
+        68
+      ],
+      "sep_num": [
+        68,
+        70
+      ],
+      "num": [
+        70,
+        78
+      ],
+      "sep_rst": [
+        78,
+        80
+      ],
+      "reset": [
+        80,
+        93
+      ]
+    },
+    "panel_region": [
+      8,
+      6,
+      104,
+      13
+    ],
+    "screenshot_png": "frames/before/long_labels_base_120x30.png"
+  },
+  {
+    "scenario": "apikey_plus_sub",
+    "terminal_width": 60,
+    "body_content_width": 49,
+    "bar_width": 0,
+    "label_width": 13,
+    "numbers_width": 14,
+    "reset_width": 16,
+    "reset_prefix": "resets in ",
+    "runout_width": 0,
+    "max_row_cell_len": 49,
+    "over_body_by": 0,
+    "min_bar_filled_cells": null,
+    "row0_plain": "\u25cf 5 hour               74% used  resets in 1h54m",
+    "row0_segments": {
+      "mark": [
+        0,
+        2
+      ],
+      "label": [
+        2,
+        15
+      ],
+      "sep_num": [
+        15,
+        17
+      ],
+      "num": [
+        17,
+        31
+      ],
+      "sep_rst": [
+        31,
+        33
+      ],
+      "reset": [
+        33,
+        49
+      ]
+    },
+    "panel_region": [
+      3,
+      5,
+      54,
+      15
+    ],
+    "screenshot_png": "frames/before/apikey_plus_sub_base_60x30.png"
+  },
+  {
+    "scenario": "apikey_plus_sub",
+    "terminal_width": 72,
+    "body_content_width": 61,
+    "bar_width": 10,
+    "label_width": 13,
+    "numbers_width": 14,
+    "reset_width": 16,
+    "reset_prefix": "resets in ",
+    "runout_width": 0,
+    "max_row_cell_len": 61,
+    "over_body_by": 0,
+    "min_bar_filled_cells": 2,
+    "row0_plain": "\u25cf 5 hour         \u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2591\u2591\u2591        74% used  resets in 1h54m",
+    "row0_segments": {
+      "mark": [
+        0,
+        2
+      ],
+      "label": [
+        2,
+        15
+      ],
+      "sep_bar": [
+        15,
+        17
+      ],
+      "bar": [
+        17,
+        27
+      ],
+      "sep_num": [
+        27,
+        29
+      ],
+      "num": [
+        29,
+        43
+      ],
+      "sep_rst": [
+        43,
+        45
+      ],
+      "reset": [
+        45,
+        61
+      ]
+    },
+    "panel_region": [
+      3,
+      5,
+      66,
+      15
+    ],
+    "screenshot_png": "frames/before/apikey_plus_sub_base_72x30.png"
+  },
+  {
+    "scenario": "apikey_plus_sub",
+    "terminal_width": 80,
+    "body_content_width": 69,
+    "bar_width": 18,
+    "label_width": 13,
+    "numbers_width": 14,
+    "reset_width": 16,
+    "reset_prefix": "resets in ",
+    "runout_width": 0,
+    "max_row_cell_len": 69,
+    "over_body_by": 0,
+    "min_bar_filled_cells": 3,
+    "row0_plain": "\u25cf 5 hour         \u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2591\u2591\u2591\u2591\u2591        74% used  resets in 1h54m",
+    "row0_segments": {
+      "mark": [
+        0,
+        2
+      ],
+      "label": [
+        2,
+        15
+      ],
+      "sep_bar": [
+        15,
+        17
+      ],
+      "bar": [
+        17,
+        35
+      ],
+      "sep_num": [
+        35,
+        37
+      ],
+      "num": [
+        37,
+        51
+      ],
+      "sep_rst": [
+        51,
+        53
+      ],
+      "reset": [
+        53,
+        69
+      ]
+    },
+    "panel_region": [
+      3,
+      5,
+      74,
+      15
+    ],
+    "screenshot_png": "frames/before/apikey_plus_sub_base_80x30.png"
+  },
+  {
+    "scenario": "apikey_plus_sub",
+    "terminal_width": 100,
+    "body_content_width": 89,
+    "bar_width": 38,
+    "label_width": 13,
+    "numbers_width": 14,
+    "reset_width": 16,
+    "reset_prefix": "resets in ",
+    "runout_width": 0,
+    "max_row_cell_len": 89,
+    "over_body_by": 0,
+    "min_bar_filled_cells": 6,
+    "row0_plain": "\u25cf 5 hour         \u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591        74% used  resets in 1h54m",
+    "row0_segments": {
+      "mark": [
+        0,
+        2
+      ],
+      "label": [
+        2,
+        15
+      ],
+      "sep_bar": [
+        15,
+        17
+      ],
+      "bar": [
+        17,
+        55
+      ],
+      "sep_num": [
+        55,
+        57
+      ],
+      "num": [
+        57,
+        71
+      ],
+      "sep_rst": [
+        71,
+        73
+      ],
+      "reset": [
+        73,
+        89
+      ]
+    },
+    "panel_region": [
+      3,
+      5,
+      94,
+      15
+    ],
+    "screenshot_png": "frames/before/apikey_plus_sub_base_100x30.png"
+  },
+  {
+    "scenario": "apikey_plus_sub",
+    "terminal_width": 120,
+    "body_content_width": 99,
+    "bar_width": 40,
+    "label_width": 13,
+    "numbers_width": 14,
+    "reset_width": 16,
+    "reset_prefix": "resets in ",
+    "runout_width": 0,
+    "max_row_cell_len": 91,
+    "over_body_by": -8,
+    "min_bar_filled_cells": 6,
+    "row0_plain": "\u25cf 5 hour         \u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591        74% used  resets in 1h54m",
+    "row0_segments": {
+      "mark": [
+        0,
+        2
+      ],
+      "label": [
+        2,
+        15
+      ],
+      "sep_bar": [
+        15,
+        17
+      ],
+      "bar": [
+        17,
+        57
+      ],
+      "sep_num": [
+        57,
+        59
+      ],
+      "num": [
+        59,
+        73
+      ],
+      "sep_rst": [
+        73,
+        75
+      ],
+      "reset": [
+        75,
+        91
+      ]
+    },
+    "panel_region": [
+      8,
+      5,
+      104,
+      15
+    ],
+    "screenshot_png": "frames/before/apikey_plus_sub_base_120x30.png"
+  }
+]

@@ -26,3 +26,6 @@ This branch is **evidence-only** (per AGENTS.md §7: PR evidence never committed
 - Rendered inside `<iframe>` of exact CSS width 360 / 390 / 768 on fixed origin `http://127.0.0.1:4187`, driven by one reused harness `browser` surface (`ui` desktop browser host, DPR=2 -> 2560x1440 screenshots). Crops here are native-DPR 2 crops of the bottom sheet panel (image pixel size = 2x CSS size).
 - Non-risk DOM invariance measured on rendered `LimitRow` `outerHTML` (normalized whitespace): `payload=null` vs `payload={surface:false, ...}` produced **identical `outerHTML` on all 4 non-risk rows** at both 360px and 390px, and identical heights (`53.5px` all rows). Non-risk rows inside mixed hint panels also keep `53.5px` row height and `20px` meta-row height.
 - Full per-row rects, `clientWidth`/`scrollWidth`, computed colors, contrast ratios and bidi Range measurements are in `data/phone_geometry_summary.json`.
+
+## Reconciled OperatorApp geometry table (D1/D2)
+`data/tui_reconciled_after.json` and `data/tui_reconciled_before.json` contain exact `_Columns` widths and per-segment cell intervals (`mark`, `label`, `bar`, `num`, `reset`, `runout`), with every row's `plain` string asserted byte-identical to the real mounted `OperatorApp` `UsagePanel` meter strings rendered into the captured PNGs (`overlaps` checked on non-space cells by `cell_len`).
