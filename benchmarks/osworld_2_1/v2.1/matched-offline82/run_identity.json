@@ -1,7 +1,8 @@
 {
-  "schema_version": "osworld21_matched82_run_identity.v2",
-  "study_id": "osworld21-offline82-gen7-v0.122.22",
-  "study_classification": "preregistered_k3_obf_full_offline82_matched_evaluation_secondary_native_product",
+  "schema_version": "osworld21_matched82_run_identity.v3",
+  "study_id": "osworld21-offline82-gen35-v0.134.10",
+  "generation": "Gen 35",
+  "study_classification": "preregistered_offline82_matched_evaluation_secondary_native_product",
   "benchmark_release": "osworld-v2.1",
   "osworld_v2_git_head": "3d778a3c9a34a079316f70df023b166700445792",
   "upstream_pins": {
@@ -189,46 +190,166 @@
       "108"
     ],
     "online_only_excluded_count": 26,
-    "blinding_statement": "Zero unexposed-62 task prompts, assets, screenshots, trajectories, or task-level scores/IDs were inspected across Gen 2-8 development or between Blocks 1, 2, and 3 of Gen 7."
+    "blinding_statement": "Zero individual unexposed-62 task IDs, prompts, assets, screenshots, trajectories, or per-task scores were inspected during Gen 2-35 development or while confirm82g35b1-sonnet55 was executing. All iterative harness tuning used exposed-20 traces and strictly anonymous aggregate telemetry."
   },
   "episodes_archive": {
     "path": "benchmarks/osworld_2_1/v2.1/matched-offline82/episodes.jsonl",
-    "sha256": "e9e0f71d5d966466f5e2e545b2a62de81d3a0bb6ca0e5f10e4fd683aa14a36ef",
-    "total_paid_rows": 984,
-    "blocks": 3,
-    "pairs_per_model_per_block": 82,
-    "total_matched_pairs_per_model": 246,
-    "total_matched_pairs_combined": 492,
-    "superseded_rows": 0,
-    "total_http_requests": 50782,
-    "total_ok_requests": 50776,
-    "total_priced_requests": 50781,
+    "sha256": "4eb4367e4cced7be25a91891c83fa1110c9b2809e6281261e878c99a64c7c4bd",
+    "total_rows": 408,
+    "total_matched_pairs": 204,
+    "pooling_policy": "Zero cross-generation pooling and zero cross-split pooling. offline82_confirm_b1 (Sonnet 5.5, 82/82 pairs), dev20_canary (dual-model 20/20 pairs each), and offline82_confirm_b1_provider_403_truncated (GPT-6.2 Sol Block 1 truncated by upstream OpenAI/OpenRouter HTTP 403) are always analyzed and reported separately.",
+    "total_http_requests": 15752,
+    "total_ok_requests": 15405,
+    "total_priced_requests": 15406,
     "unknown_cost_ok_requests": 0,
     "unknown_cost_http2xx_rejected_sse_requests": 1,
     "http_400_proxy_cap_requests": 0,
+    "http_403_upstream_tos_requests": 344,
     "spend_cap_refusals": 0,
     "missing_wire_model_priced_requests": 0,
-    "total_provider_reported_usd": 819.322754,
-    "execution_window_utc": {
-      "first_episode_start": "2026-12-13T04:03:42Z",
-      "last_episode_finish": "2026-12-13T21:30:07Z",
-      "block_1_window": "2026-12-13T04:03:42Z .. 2026-12-13T08:29:35Z (4.43 h)",
-      "block_2_window": "2026-12-13T13:01:22Z .. 2026-12-13T17:03:33Z (4.04 h)",
-      "block_3_window": "2026-12-13T17:20:09Z .. 2026-12-13T21:30:07Z (4.17 h)"
+    "total_provider_reported_usd": 252.870036,
+    "max_per_request_billing_residual_usd": 1.11e-16,
+    "sonnet55_served_providers": {
+      "Claude Platform on AWS": 10265
+    },
+    "waves": {
+      "confirm82g35b1-sonnet55": {
+        "wave_role": "offline82_confirm_b1",
+        "family": "sonnet55",
+        "model_flag": "claude-sonnet-5-5",
+        "upstream_model": "anthropic/claude-sonnet-5.5",
+        "peer_harness": "claude_code",
+        "seed": "osworld21-g35-b1-sonnet55-20261227",
+        "n_pairs": 82,
+        "n_episodes": 164,
+        "lop_first_pairs": 41,
+        "peer_first_pairs": 41,
+        "max_parallel_pairs": 12,
+        "started_at_utc": "2026-12-27T14:51:46Z",
+        "finished_at_utc": "2026-12-27T18:18:13Z",
+        "worker_elapsed_hours": 31.56,
+        "total_wire_usd": 143.835859,
+        "http_requests": 7937,
+        "ok_requests": 7935,
+        "priced_requests": 7935,
+        "http_403_requests": 0,
+        "http_400_requests": 0,
+        "status_counts_lop": {
+          "completed": 81,
+          "infra_error": 1
+        },
+        "status_counts_peer": {
+          "completed": 79,
+          "infra_error": 2,
+          "wall_timeout": 1
+        }
+      },
+      "confirm82g35b1-sol62": {
+        "wave_role": "offline82_confirm_b1_provider_403_truncated",
+        "family": "sol62",
+        "model_flag": "gpt-6.2-sol",
+        "upstream_model": "openai/gpt-6.2-sol",
+        "peer_harness": "codex",
+        "seed": "osworld21-g35-b1-sol62-20261227",
+        "n_pairs": 82,
+        "n_episodes": 164,
+        "lop_first_pairs": 41,
+        "peer_first_pairs": 41,
+        "max_parallel_pairs": 12,
+        "started_at_utc": "2026-12-27T14:12:12Z",
+        "finished_at_utc": "2026-12-27T15:54:16Z",
+        "worker_elapsed_hours": 11.26,
+        "total_wire_usd": 36.891276,
+        "http_requests": 3084,
+        "ok_requests": 2740,
+        "priced_requests": 2740,
+        "http_403_requests": 344,
+        "http_400_requests": 0,
+        "status_counts_lop": {
+          "completed": 31,
+          "failed": 50,
+          "infra_error": 1
+        },
+        "status_counts_peer": {
+          "completed": 32,
+          "failed": 49,
+          "infra_error": 1
+        }
+      },
+      "g35dev20-sonnet55": {
+        "wave_role": "dev20_canary",
+        "family": "sonnet55",
+        "model_flag": "claude-sonnet-5-5",
+        "upstream_model": "anthropic/claude-sonnet-5.5",
+        "peer_harness": "claude_code",
+        "seed": "osworld21-g35-dev20-sonnet55-20261227",
+        "n_pairs": 20,
+        "n_episodes": 40,
+        "lop_first_pairs": 10,
+        "peer_first_pairs": 10,
+        "max_parallel_pairs": 10,
+        "started_at_utc": "2026-12-27T10:37:00Z",
+        "finished_at_utc": "2026-12-27T13:32:21Z",
+        "worker_elapsed_hours": 10.03,
+        "total_wire_usd": 38.606472,
+        "http_requests": 2330,
+        "ok_requests": 2330,
+        "priced_requests": 2330,
+        "http_403_requests": 0,
+        "http_400_requests": 0,
+        "status_counts_lop": {
+          "completed": 20
+        },
+        "status_counts_peer": {
+          "completed": 19,
+          "wall_timeout": 1
+        }
+      },
+      "g35dev20-sol62": {
+        "wave_role": "dev20_canary",
+        "family": "sol62",
+        "model_flag": "gpt-6.2-sol",
+        "upstream_model": "openai/gpt-6.2-sol",
+        "peer_harness": "codex",
+        "seed": "osworld21-g35-dev20-sol62-20261227",
+        "n_pairs": 20,
+        "n_episodes": 40,
+        "lop_first_pairs": 10,
+        "peer_first_pairs": 10,
+        "max_parallel_pairs": 10,
+        "started_at_utc": "2026-12-27T10:37:00Z",
+        "finished_at_utc": "2026-12-27T12:52:36Z",
+        "worker_elapsed_hours": 8.36,
+        "total_wire_usd": 33.53643,
+        "http_requests": 2401,
+        "ok_requests": 2400,
+        "priced_requests": 2401,
+        "http_403_requests": 0,
+        "http_400_requests": 0,
+        "status_counts_lop": {
+          "completed": 20
+        },
+        "status_counts_peer": {
+          "completed": 19,
+          "wall_timeout": 1
+        }
+      }
     }
   },
   "controller_runner_scripts_sha256": {
-    "run_matched_osworld21.py": "5d66cb856b54b62c253eba778ef7a08e745f900e2d70cdc079dbd18cd09b56b4",
-    "run_interleaved_pair_osworld21.py": "45e459ddd0a8d57a2d738291727338e16895bc320d862d0b0f04923c1bd0e095",
-    "isolation_hardening": "Per-episode task_dir/env_cache symlinked read-only to shared osworld_v2_assets (unlinked and deleted in finally after env.close), cross-wave per-task advisory flock, dedicated GitLab fixture flock on task_026 (acquired before timing t0), and symmetric 256 MiB wire_meter proxy body cap (zero proxy HTTP 400s across all 50,782 requests)."
+    "run_matched_osworld21.py": "5ae88ed44bfd2d179c741a51f45be182c643d9b45ffcbc85f09d71dbc95d1cce",
+    "run_interleaved_pair_osworld21.py": "0a9d327a0fbf11f799e03a68a0be7db8714773c36cbc6012f5e060540a4374cf",
+    "openrouter_proxy.py": "ccc04c8d0843a1b99224ac5bd83b1ae0007a8a13568109fb3ba7fb306c2fc2b6",
+    "confirm82_g35_preregistration.json": "f1be56853a9888177f275f1de948090e5e50d5fc4c45d34c2f3d761681e224dc",
+    "isolation_hardening": "Per-episode read-only task_dir/env_cache symlinked to shared osworld_v2_assets (unlinked and deleted in finally after env.close), cross-wave per-task advisory flock, dedicated GitLab fixture flock on task_026 acquired before timing t0, and symmetric 256 MiB loopback wire_meter proxy body cap (0 proxy HTTP 400s across all 15,752 calls)."
   },
   "harnesses": {
     "local_operator": {
       "repo": "damianvtran/local-operator",
-      "version": "0.122.22",
-      "git_commit_sha": "f207ccc046c34d1b3bad78ec95a8d75bc2c93b4d",
-      "wheel_name": "local_operator-0.122.22-py3-none-any.whl",
-      "wheel_sha256": "77400d91f469cf826489b30e057f848e8381b5c21e8ae892abe0f402c4ca0cac",
+      "version": "0.134.10",
+      "git_commit_sha": "3ebe46ae7fe2a38cc70ddb45406a7583c09efb64",
+      "wheel_name": "local_operator-0.134.10-py3-none-any.whl",
+      "wheel_sha256": "ef474f481804c86da454c5eb60e20607dce631b685912466cbbdf54eec649c24",
       "tool_surface_mode": "stock",
       "guest_worker_native_tools": [
         "read",
@@ -240,34 +361,47 @@
         "eval",
         "todo"
       ],
-      "warm_audit_rounds": 1,
-      "warm_audit_clean_max_requests": 10,
-      "warm_audit_max_requests": 14,
-      "verifier_rounds": 0,
-      "convergence_steer_lead_s": 600.0,
-      "flush_steer_lead_s": 180.0,
-      "generalizable_prs_since_gen1": [
-        "#4925",
-        "#4926",
-        "#4927",
-        "#4941",
-        "#4953",
-        "#4959",
-        "#4961",
-        "#4963",
-        "#4976",
-        "#4998",
-        "#5014",
-        "#5047",
-        "#5177"
-      ],
-      "economic_flush_constants": {
-        "STALE_FLUSH_ECONOMIC_MIN_FRAMES": 64,
-        "STALE_FLUSH_ECONOMIC_MIN_FREED_TOKENS": 70000,
-        "STALE_FLUSH_ECONOMIC_MAX_BREAKEVEN_TURNS": 10.0,
-        "STALE_TOOL_READ_IMAGES_TRIGGER": 48,
-        "STALE_TOOL_READ_IMAGES_KEEP": 8
+      "runtime_parameters": {
+        "completion_verification": "auto",
+        "verifier_rounds": 0,
+        "warm_audit_rounds": 0,
+        "verifier_max_commands": 5,
+        "verifier_wall_s": 135.0,
+        "verifier_reasoning_effort": "adaptive",
+        "verifier_challenge_on_inconclusive": false,
+        "compaction_threshold_tokens": 0,
+        "openai_responses_text_verbosity": "low",
+        "warm_evidence_verify_clean_skip_enabled": true,
+        "early_surrender_guard_enabled": true,
+        "zero_dollar_cad_and_slide_preflight_enabled": true
       },
+      "long_horizon_uncapped_safety": "Interactive TUI, Desktop, and Mobile sessions remain uncapped for 8-24+ hour long-horizon runs (PR #5622 stopped automatic completion checks from capping uncapped turns; PR #5627 counts continuation limits only while a run makes no progress).",
+      "generalizable_harness_prs_gen18_to_gen35": [
+        "#5562",
+        "#5586",
+        "#5606",
+        "#5622",
+        "#5627",
+        "#5634",
+        "#5640",
+        "#5658",
+        "#5697",
+        "#5702",
+        "#5735",
+        "#5766",
+        "#5776",
+        "#5807",
+        "#5849",
+        "#5862",
+        "#5883",
+        "#5898",
+        "#5919",
+        "#5928",
+        "#5940",
+        "#5960",
+        "#5981",
+        "#5989"
+      ],
       "runtime": "local_operator.evaluation.guest_worker (shared SDK Session runtime)",
       "shared_desktop_mcp": "local_operator.evaluation.desktop_mcp (identical pinned stdio server across all arms)"
     },
@@ -277,7 +411,7 @@
       "binary_sha256": "e102f5752019657477a0f39f9c8eed2bab7bf99e6adbbe4be10f939a8990e282",
       "model_flag": "claude-sonnet-5-5",
       "upstream_model": "anthropic/claude-sonnet-5.5",
-      "wire_protocol": "Anthropic Messages API (/api/v1/messages)",
+      "wire_protocol": "Anthropic Messages API (/api/v1/messages via metered OpenRouter -> 100.0% Claude Platform on AWS)",
       "mode": "stock noninteractive CLI (-p --strict-mcp-config --permission-mode bypassPermissions --no-session-persistence)",
       "shared_desktop_mcp": "local_operator.evaluation.desktop_mcp (identical pinned stdio server)"
     },
@@ -287,7 +421,7 @@
       "bundle_sha256": "76115c50da4ac1b4d927ff6472b95ea128d05cf6a7316e194ebd1ba9f4b0c4c7",
       "model_flag": "gpt-6.2-sol",
       "upstream_model": "openai/gpt-6.2-sol",
-      "wire_protocol": "OpenAI Responses API (/api/v1/responses, force_stateless_responses=true)",
+      "wire_protocol": "OpenAI Responses API (/api/v1/responses via metered OpenRouter, force_stateless_responses=true)",
       "mode": "stock noninteractive CLI (exec --strict-config --dangerously-bypass-approvals-and-sandbox --ephemeral --skip-git-repo-check)",
       "shared_desktop_mcp": "local_operator.evaluation.desktop_mcp (identical pinned stdio server)"
     }
@@ -301,16 +435,18 @@
     "wall_clock_s": 3600.0,
     "max_usd": 8.0,
     "proxy_request_body_cap_bytes": 268435456,
-    "spend_cap_enforcement": "identical controller-side HTTP 402 refusal in per-episode loopback wire_meter proxy (real key held only in proxy memory; zero cap hits occurred across all 984 episodes)",
+    "spend_cap_enforcement": "Identical controller-side HTTP 402 refusal in per-episode loopback wire_meter proxy (real API key isolated in proxy memory; 0 spend-cap refusals occurred across all 408 episodes).",
     "reasoning_effort": "high",
-    "max_parallel_pairs_per_wave": 12,
-    "interleaving": "Deterministic seeded permutation; even slot = [lop, peer], odd slot = [peer, lop] (41 lop-first / 41 peer-first per 82-task wave; 246 / 246 across K=3)."
+    "max_parallel_pairs_offline82": 12,
+    "max_parallel_pairs_dev20": 10,
+    "interleaving": "Deterministic seeded task permutation; even slot = [lop, peer], odd slot = [peer, lop] (41 lop-first / 41 peer-first per offline-82 wave; 10 / 10 per dev20 wave)."
   },
+  "reproducible_cli_invocation_template": "python run_interleaved_pair_osworld21.py --pair-wave <WAVE> --peer-harness <claude_code|codex> --tool-surface-mode stock --tasks <test_v2_offline_no_internet.json|offline20-v21-candidate.json> --task-manifest OSWorld-V2/benchmark_releases/osworld-v2.1.task_hashes.json --task-manifest-sha256 c54d428329be5ca72742a6becd49ee83cf739df5dea429bba182e1f3f21badfb --seed <WAVE_SEED> --model <claude-sonnet-5-5|gpt-6.2-sol> --reasoning-effort high --wheel local_operator-0.134.10-py3-none-any.whl --wall-s 3600 --max-usd 8.0 --completion-verification auto --verifier-rounds 0 --warm-audit-rounds 0 --verifier-max-commands 5 --verifier-wall-s 135 --verifier-reasoning-effort adaptive --no-verifier-challenge-on-inconclusive --compaction-threshold-tokens 0 --max-parallel-pairs <12|10> --instance-type m5.2xlarge --judge-provider openai_compatible --judge-base-url https://openrouter.ai/api/v1 --judge-model anthropic/claude-sonnet-4.6",
   "eval_judge_and_user_simulator": {
     "provider": "openai_compatible (OpenRouter https://openrouter.ai/api/v1)",
     "eval_judge_model": "anthropic/claude-sonnet-4.6",
     "user_simulator_model": "anthropic/claude-sonnet-4.6",
-    "selection_rationale": "Matches upstream OSWorld 2.1 official runner default judge (Claude Sonnet 4.6), approved explicitly prior to confirmation.",
+    "selection_rationale": "Matches official upstream OSWorld 2.1 judge and user-simulator model (Claude Sonnet 4.6).",
     "judge_invoking_task_count": 17,
     "user_sim_task_ids": [
       "007",
@@ -325,7 +461,7 @@
     "web_fixture_task_count": 37
   },
   "rate_cards_usd_per_1m_tokens": {
-    "source": "Exact OpenRouter metered per-request billing verified across all 50,781/50,781 priced requests across Blocks 1-3 (max absolute residual = 5.55e-17, IEEE-754 machine epsilon; zero rate-card fallback requests). Includes exact per-request >272,000 input-token long-context pricing tier on openai/gpt-6.2-sol (2x input / 1.5x output; triggered 61 times by Codex CLI, 0 times by local-operator).",
+    "source": "Exact OpenRouter metered per-request billing verified across all 15,406 / 15,406 priced HTTP 200 requests across all 4 Gen 35 waves (max per-request absolute residual = 1.11e-16, IEEE-754 machine epsilon; 0 rate-card fallback requests).",
     "currency": "USD",
     "token_accounting_note": "Anthropic Messages API reports input_tokens excluding cached/cache_write tokens; OpenAI Responses API via OpenRouter reports input_tokens inclusive of cached_input_tokens + cache_write_5m_tokens. episodes.jsonl normalizes fresh_input_tokens to exclude cached/cache_write on both families so total_input_tokens = fresh + cached + cw5m + cw1h.",
     "claude-sonnet-5-5": {
@@ -359,647 +495,236 @@
     }
   },
   "separate_non_agent_costs": {
-    "note": "Reported strictly separately from agent model-token wire spend ($819.3228) per PROTOCOL.md section 3.",
+    "note": "Reported strictly separately from agent model-token wire spend ($252.8701 across all 4 Gen 35 waves) per PROTOCOL.md section 3.",
     "aws_ec2_on_demand_rate_usd_per_hour_m5_2xlarge_us_east_1": 0.384,
-    "worker_episode_elapsed_hours_exact": 190.08,
-    "worker_episode_elapsed_usd_est": 72.99,
-    "worker_agent_phase_hours_973_non_null": 159.97,
-    "worker_mean_setup_eval_overhead_s": 111.4,
-    "worker_with_3min_boot_teardown_buffer_hours_est": 239.28,
-    "worker_with_3min_boot_teardown_buffer_usd_est": 91.88,
+    "worker_episode_elapsed_hours_exact_all_4_waves": 61.22,
+    "worker_episode_elapsed_usd_est": 23.51,
+    "worker_with_3min_boot_teardown_buffer_hours_est": 81.62,
+    "worker_with_3min_boot_teardown_buffer_usd_est": 31.34,
     "controller_and_gitlab_fixture_hours_est": {
-      "controller_lop_osworld_web_h": 12.9,
-      "gitlab_lop_osworld_gitlab_21_h": 7.3
+      "controller_lop_osworld_web_h": 7.82,
+      "gitlab_lop_osworld_gitlab_21_h": 7.57
     },
-    "controller_and_gitlab_fixture_usd_est": 7.76,
-    "total_ec2_compute_usd_est": 99.64,
-    "ebs_gp3_ephemeral_note": "Excludes minor EBS gp3 volume-hour storage (~120 GB per active worker during lifetime, ~$3 est.) and negligible NAT/egress.",
-    "judge_and_user_sim_billing_note": "Judge (17 tasks x 12 episodes = 204 eval runs) and user-simulator (5 tasks x 12 episodes = 60 runs) calls to anthropic/claude-sonnet-4.6 went directly from upstream OSWorld-V2 to OpenRouter outside the per-episode agent wire_meter proxy, so exact USD is not itemized in episodes.jsonl (typically ~$5-$12 total)."
+    "controller_and_gitlab_fixture_usd_est": 5.91,
+    "total_ec2_compute_usd_est_upper_bound": 37.25,
+    "ebs_gp3_ephemeral_note": "Excludes minor ephemeral EBS gp3 volume-hour storage (~120 GB per active worker, ~$1.50 est.) and negligible NAT/egress.",
+    "judge_and_user_sim_billing_note": "Judge and user-simulator calls to anthropic/claude-sonnet-4.6 went directly from upstream OSWorld-V2 to OpenRouter outside the per-episode agent wire_meter proxy, so exact USD is not itemized in episodes.jsonl (typically ~$2-$5 across these 4 waves)."
   },
-  "preregistration_and_sequential_triggers": {
-    "preregistration_raw_sha256": "cfc40fc85be0654309313ea2efbd4d3483befa551d67836684336971bab6951b",
-    "block2_trigger_raw_sha256": "003b97ed6d5685ece2192c9e5b1a2ebb3b01c714b7c39120e6109e3acfe674b1",
-    "block3_trigger_raw_sha256": "6e399df7a3c2ae89586fa43239f6ff36657de62fbd7c77296cb85edf29b5a1f7",
-    "obf_k3_exact_type1_verification": {
-      "nominal_prereg_z": [
-        3.48,
-        2.4607,
-        2.0092
-      ],
-      "nominal_prereg_p": [
-        0.0005,
-        0.01387,
-        0.04452
-      ],
-      "nominal_exact_trivariate_alpha": 0.049366,
-      "bonf_prereg_z": [
-        3.94,
-        2.786,
-        2.2748
-      ],
-      "bonf_prereg_p": [
-        8e-05,
-        0.00534,
-        0.02292
-      ],
-      "bonf_exact_per_model_trivariate_alpha": 0.024811,
-      "bonf_two_model_union_bound": 0.049622,
-      "note": "Pre-registered z-boundaries are strictly conservative (exact Type I error <= 0.05 nominal and <= 0.025 per-model / 0.050 union Bonferroni)."
+  "upstream_openai_403_incident": {
+    "onset_utc": "2026-12-27T14:54:04Z",
+    "affected_model": "openai/gpt-6.2-sol",
+    "affected_wave": "confirm82g35b1-sol62",
+    "unaffected_models": [
+      "anthropic/claude-sonnet-5.5 (100.0% Claude Platform on AWS; 0 HTTP 403s)",
+      "anthropic/claude-sonnet-4.6 (official eval judge and user-simulator; 0 HTTP 403s)"
+    ],
+    "http_status": 403,
+    "provider_error_message": "The request is prohibited due to a violation of provider Terms Of Service.",
+    "total_http_403_requests": 344,
+    "pair_disposition_confirm82g35b1_sol62": {
+      "total_pairs": 82,
+      "clean_scored_pre_403_pairs": 27,
+      "clean_upstream_eval_error_pairs": 1,
+      "asymmetric_partial_403_pairs": 9,
+      "both_arms_403_pairs": 45
     },
-    "preregistration_sanitized": {
-      "schema_version": "osworld21_matched_preregistration.v7",
-      "study_id": "osworld21-offline82-gen7-v0.122.22",
-      "supersedes_closed_studies": [
-        "osworld21-offline82-gen1-v0.118.13 (PR #4906, commit f3e0683306; K=2, 656 eps; closed and archived separately \u2014 zero data pooled across generations)",
-        "osworld21-offline82-gen2-v0.118.26 (Block 1 Look-1 futility stop on Sonnet 5.5; closed and archived separately \u2014 zero data pooled across generations; unexposed-62 remained 100% blinded)",
-        "osworld21-offline82-gen3-v0.118.29 (Block 1 Look-1 futility stop on GPT-6.2 Sol; closed and archived separately \u2014 zero data pooled across generations; unexposed-62 remained 100% blinded)",
-        "osworld21-offline82-gen4-v0.118.35 (Block 1 Look-1 futility stop; closed and archived separately in confirm82_g4_futility_stop.json \u2014 zero data pooled across generations; unexposed-62 remained 100% blinded)",
-        "osworld21-offline82-gen5-v0.118.38 (Block 1 Look-1 futility stop; closed and archived separately in confirm82_g5_futility_stop.json \u2014 zero data pooled across generations; unexposed-62 remained 100% blinded)",
-        "osworld21-dev20-gen6-v0.118.43 (PR #5047, commit 7177afe802d3; evaluated ONLY on exposed-20 g6bdev20 where cold verifier overhead & false-FAILs were diagnosed; never run on unexposed-62; archived separately)"
-      ],
-      "frozen_at_utc": "2026-12-13T04:02:00Z",
-      "benchmark_release": "osworld-v2.1",
-      "split": "offline-82 (all 82 offline tasks; 26 online-only tasks out of scope)",
-      "manifest_files": {
-        "test_v2_offline_no_internet_json_sha256": "a14975fe0972530993d634d380ba574ecbd19b730d14716a392efe02faa62257",
-        "osworld_v2_1_task_hashes_json_sha256": "c54d428329be5ca72742a6becd49ee83cf739df5dea429bba182e1f3f21badfb",
-        "exposed_dev_cohort20_json_sha256": "383e125d0beb14572e7554a0b473e4f2a0f585d3199661c0e4303e25bc847145",
-        "exposed_dev_cohort20_ids": [
-          "002",
-          "021",
-          "026",
-          "029",
-          "031",
-          "042",
-          "043",
-          "048",
-          "054",
-          "056",
-          "058",
-          "063",
-          "065",
-          "072",
-          "077",
-          "080",
-          "082",
-          "092",
-          "104",
-          "106"
+    "scientific_disclosure": "Because the upstream org-level OpenAI/OpenRouter HTTP 403 ToS block struck 42 minutes into confirm82g35b1-sol62 (affecting local-operator and Codex CLI identically), the 27 clean scored pairs represent an early-finishing truncated subset rather than an uncorrupted full-82 run. Planned multi-block K=3 confirmation was halted after confirm82g35b1-sonnet55 finished cleanly at 82/82 pairs (164 episodes)."
+  },
+  "preregistration": {
+    "raw_sha256": "f1be56853a9888177f275f1de948090e5e50d5fc4c45d34c2f3d761681e224dc",
+    "sanitized_record": {
+      "study_id": "osworld21-matched-offline82-gen35-k3",
+      "preregistered_at_utc": "2026-12-27T14:07:00Z",
+      "generation": "Gen 35",
+      "frozen_code": {
+        "repo": "damianvtran/local-operator",
+        "branch": "main",
+        "commit_sha": "3ebe46ae7fe2a38cc70ddb45406a7583c09efb64",
+        "version": "0.134.10",
+        "wheel_filename": "local_operator-0.134.10-py3-none-any.whl",
+        "wheel_sha256": "ef474f481804c86da454c5eb60e20607dce631b685912466cbbdf54eec649c24",
+        "pr_lineage_since_gen25": [
+          "#5940",
+          "#5946",
+          "#5960",
+          "#5981",
+          "#5989"
         ],
-        "n_total": 82,
-        "n_exposed_dev": 20,
-        "n_unexposed_confirmatory": 62,
-        "blinding_attestation": "Zero unexposed-62 task prompts, assets, screenshots, trajectories, or per-task scores were inspected during Gen 2, Gen 3, Gen 4, Gen 5, Gen 6, or Gen 7 development (PRs #4925-#5177). All diagnostics and dev ablations (g5adev20, g5bdev20, g6bdev20, g7dev20) relied exclusively on exposed-20 traces and strictly anonymous aggregate telemetry."
+        "no_code_changes_between_blocks": true
       },
-      "treatment_identities": {
-        "local_operator": {
-          "repo": "damianvtran/local-operator",
-          "version": "0.122.22",
-          "git_commit_sha": "f207ccc046c34d1b3bad78ec95a8d75bc2c93b4d",
-          "wheel_name": "local_operator-0.122.22-py3-none-any.whl",
-          "wheel_sha256": "77400d91f469cf826489b30e057f848e8381b5c21e8ae892abe0f402c4ca0cac",
-          "merged_harness_prs": [
-            "#4925",
-            "#4926",
-            "#4927",
-            "#4941",
-            "#4953",
-            "#4959",
-            "#4961",
-            "#4963",
-            "#4976",
-            "#4998",
-            "#5014",
-            "#5047",
-            "#5177"
+      "dev20_canary_gate": {
+        "wave_sonnet55": "g35dev20-sonnet55",
+        "wave_sol62": "g35dev20-sol62",
+        "sonnet55_20_20": {
+          "binary_lop": 0.3,
+          "binary_peer": 0.15,
+          "binary_delta_pp": 15.0,
+          "discordant_lo_pr": [
+            3,
+            0
           ],
-          "tool_surface_mode": "stock",
-          "guest_worker_native_tools": [
-            "read",
-            "write",
-            "edit",
-            "glob",
-            "grep",
-            "bash",
-            "eval",
-            "todo"
-          ],
-          "warm_audit_rounds": 1,
-          "warm_audit_clean_max_requests": 10,
-          "warm_audit_max_requests": 14,
-          "verifier_rounds": 0,
-          "convergence_steer_lead_s": 600.0,
-          "flush_steer_lead_s": 180.0,
-          "ablation_rationale": "Gen 6 (PR #5047) eliminated self-inflicted headless sandbox guardrail/search/scratchpad blocks, fixed route-scoped vision promotion and repeated-line collapsing, and added an autonomous kickoff prompt, but exposed-20 (g6bdev20) showed that an unconditional cold verifier added +$2.40-$2.45 per 20 tasks (60% INCONCLUSIVE, blind cmd=0 false-FAILs). Gen 7 (PR #5177) replaced the cold verifier with a single warm-cache completion audit (warm_audit_rounds=1, verifier_rounds=0) featuring expanded pending-submission/payment caveat detection (with false-positive guards), raised warm-audit budgets (10 clean / 14 caveat), a 10-minute mid-budget convergence steer, and contact-sheet/in-place-filename kickoff guidance, while retaining 0.4864x cost savings on benchmarks/automation_pipeline (36 pairs). On exposed-20 (g7dev20, 20/20 parity on both models): GPT-6.2 Sol achieved 9/20 vs 7/20 binary (+10.0pp, d=3v1), 82.47% vs 76.07% partial (+6.40pp), and $14.85 vs $17.30 spend (R=0.8586x, 15/20 cheaper); Claude Sonnet 5.5 achieved 5/20 vs 5/20 binary (d=2v2), 72.12% vs 71.74% partial (+0.38pp), and $20.46 vs $27.19 spend (R=0.7524x, 14/20 cheaper).",
-          "economic_compaction_turn_end_enabled": false,
-          "anthropic_cache_ttl_1h_min_context_tokens": 0,
-          "economic_flush_constants": {
-            "STALE_FLUSH_ECONOMIC_MIN_FRAMES": 64,
-            "STALE_FLUSH_ECONOMIC_MIN_FREED_TOKENS": 70000,
-            "STALE_FLUSH_ECONOMIC_MAX_BREAKEVEN_TURNS": 10.0,
-            "STALE_TOOL_READ_IMAGES_TRIGGER": 48,
-            "STALE_TOOL_READ_IMAGES_KEEP": 8
-          }
+          "partial_lop": 0.7474,
+          "partial_peer": 0.6594,
+          "partial_delta_pp": 8.79,
+          "cost_lop_usd": 14.488,
+          "cost_peer_usd": 24.118,
+          "cost_ratio_R": 0.6007,
+          "cost_ratio_R_ratecard": 0.543,
+          "cost_wins": "16/20",
+          "usd_per_pass_lop": 2.41,
+          "usd_per_pass_peer": 8.04,
+          "cold_verifier_usd_total": 0.0,
+          "aws_bedrock_share": "1006/1006 (100.0%)",
+          "lop_parity_failures": 0,
+          "peer_parity_failures": 0,
+          "peer_non_ok": 1,
+          "peer_non_ok_note": "Claude Code hit 3600s wall_timeout on task_056 (score 0.00 vs lop 0.5920)"
         },
-        "comparators": {
-          "claude_code": {
-            "version": "2.1.337",
-            "binary_name": "claude",
-            "binary_sha256": "e102f5752019657477a0f39f9c8eed2bab7bf99e6adbbe4be10f939a8990e282",
-            "model_flag": "claude-sonnet-5-5",
-            "upstream_model": "anthropic/claude-sonnet-5.5",
-            "tool_surface_mode": "stock"
-          },
-          "codex": {
-            "version": "0.174.0",
-            "bundle_name": "codex-0.174.0-bundle.tar.gz",
-            "bundle_sha256": "76115c50da4ac1b4d927ff6472b95ea128d05cf6a7316e194ebd1ba9f4b0c4c7",
-            "model_flag": "gpt-6.2-sol",
-            "upstream_model": "openai/gpt-6.2-sol",
-            "tool_surface_mode": "stock"
-          }
+        "sol62_20_20": {
+          "binary_lop": 0.4,
+          "binary_peer": 0.25,
+          "binary_delta_pp": 15.0,
+          "discordant_lo_pr": [
+            4,
+            1
+          ],
+          "partial_lop": 0.8233,
+          "partial_peer": 0.661,
+          "partial_delta_pp": 16.23,
+          "cost_lop_usd": 15.71,
+          "cost_peer_usd": 17.827,
+          "cost_ratio_R": 0.8812,
+          "cost_ratio_R_19t_excl_048": 0.7948,
+          "cost_wins": "13/20",
+          "usd_per_pass_lop": 1.96,
+          "usd_per_pass_peer": 3.57,
+          "cold_verifier_usd_total": 0.0,
+          "lop_parity_failures": 0,
+          "peer_parity_failures": 0,
+          "peer_non_ok": 1,
+          "peer_non_ok_note": "Codex hit 3600s wall_timeout on task_048 (score 0.3333 vs lop 1.0000)"
         }
       },
-      "matched_environment_and_budgets": {
-        "route": "Metered OpenRouter via per-episode loopback wire_meter proxy (symmetric 256 MiB body cap, bearer auth, real API key isolated in memory; session-scoped vault key OSWORLD_SIGNIFICANCE_SESSION_API_KEY mapped to OPENROUTER_API_KEY, OSWORLD_EVAL_MODEL_API_KEY, OSWORLD_USER_SIM_API_KEY)",
-        "ami_id": "ami-01017272139e01feb",
-        "aws_region": "us-east-1",
-        "instance_type": "m5.2xlarge",
-        "volume_size_gb": 120,
-        "screen_size": "1920x1080",
-        "wall_s": 3600.0,
-        "max_usd": 8.0,
-        "reasoning_effort": "high",
-        "desktop_mcp": "Identical pinned local_operator.evaluation.desktop_mcp binary across all arms",
+      "benchmark": {
+        "suite": "OSWorld 2.1 offline-82",
+        "task_file": "OSWorld-V2/evaluation_examples/test_v2_offline_no_internet.json",
+        "task_file_sha256": "a14975fe0972530993d634d380ba574ecbd19b730d14716a392efe02faa62257",
+        "task_manifest": "OSWorld-V2/benchmark_releases/osworld-v2.1.task_hashes.json",
+        "task_manifest_sha256": "c54d428329be5ca72742a6becd49ee83cf739df5dea429bba182e1f3f21badfb",
+        "judge_and_user_sim_model": "anthropic/claude-sonnet-4.6",
         "judge_provider": "openai_compatible",
         "judge_base_url": "https://openrouter.ai/api/v1",
-        "judge_model": "anthropic/claude-sonnet-4.6",
-        "user_sim_model": "anthropic/claude-sonnet-4.6",
-        "cache_isolation": "Per-episode task_dir/env_cache + cross-wave per-task advisory flock + dedicated GitLab lock on task_026",
-        "gitlab_fixture_instance_id": "i-0f1ac08ef527e7821",
-        "gitlab_url_block_1": "https://gitlab.<ephemeral-ip>.nip.io (Let's Encrypt TLS, HTTP 200 verified pre-launch)"
+        "wall_s": 3600,
+        "max_usd": 8.0,
+        "reasoning_effort": "high",
+        "completion_verification": "auto",
+        "verifier_rounds": 0,
+        "warm_audit_rounds": 0,
+        "max_parallel_pairs": 12,
+        "instance_type": "m5.2xlarge"
       },
-      "randomization_and_waves": {
-        "scheduling": "Deterministic seeded task permutation; even slot = [lop, peer], odd slot = [peer, lop] (41 lop-first, 41 peer-first per 82-task block)",
-        "block_1": {
-          "sonnet55": {
-            "pair_wave": "confirm82g7-sonnet55",
-            "seed": "osworld21-confirm82g7-sonnet55",
-            "max_parallel_pairs": 12
-          },
-          "sol62": {
-            "pair_wave": "confirm82g7-sol62",
-            "seed": "osworld21-confirm82g7-sol62",
-            "max_parallel_pairs": 12
-          }
-        },
-        "block_2_if_not_stopped_at_look_1": {
-          "sonnet55": {
-            "pair_wave": "confirm82g7b2-sonnet55",
-            "seed": "osworld21-confirm82g7b2-sonnet55",
-            "max_parallel_pairs": 12
-          },
-          "sol62": {
-            "pair_wave": "confirm82g7b2-sol62",
-            "seed": "osworld21-confirm82g7b2-sol62",
-            "max_parallel_pairs": 12
-          }
-        },
-        "block_3_if_not_stopped_at_look_2": {
-          "sonnet55": {
-            "pair_wave": "confirm82g7b3-sonnet55",
-            "seed": "osworld21-confirm82g7b3-sonnet55",
-            "max_parallel_pairs": 12
-          },
-          "sol62": {
-            "pair_wave": "confirm82g7b3-sol62",
-            "seed": "osworld21-confirm82g7b3-sol62",
-            "max_parallel_pairs": 12
-          }
-        }
-      },
-      "statistical_analysis_plan": {
-        "cohorts_reported_separately": [
-          "all-82 (N=82 task clusters, full offline split \u2014 primary ITT headline)",
-          "unexposed-62 (N=62 task clusters, strictly held-out confirmatory split excluding exposed-20)",
-          "exposed-20 (N=20 task clusters, reported transparently for completeness)"
-        ],
-        "strict_binary_rule": "exact evaluator partial == 1.0 (0.99999 is 0, never rounded up)",
-        "primary_endpoints_per_model": {
-          "strict_binary_completion": "delta = mean(lop_bin - peer_bin); task-cluster paired sign-flip permutation p-value (cPerm, 100,000 draws, seed=20261213) + task-cluster paired bootstrap 95% CI (10,000 draws) + exact McNemar discordant counts",
-          "mean_partial_score": "delta = mean(lop_partial - peer_partial); task-cluster paired Wilcoxon signed-rank p-value (cWilc) + cPerm sensitivity + task-cluster paired bootstrap 95% CI",
-          "cost_ratio_of_sums": "R = sum(lop_usd) / sum(peer_usd); task-cluster paired Fieller 95% CI + task-cluster paired bootstrap 95% CI + task-cluster paired sign-flip permutation p-value on task spend delta (cPerm)",
-          "per_task_cost": "median/mean paired task spend delta; task-cluster paired Wilcoxon signed-rank p-value (cWilc) on task USD deltas"
-        },
-        "secondary_endpoints": [
-          "absolute total & per-task USD delta and cost per strict binary pass",
-          "cost component decomposition (fresh input, cache read, 5m cache write, 1h cache write, output)",
-          "wall-clock elapsed seconds, request counts, and completion/timeout/error rates",
-          "judge/user-simulator and AWS EC2 machine cost reported separately from model-token wire cost"
-        ],
-        "missing_and_retry_policy": "Preserve ALL paid attempts in archived episodes.jsonl. Retry ONLY true pre-execution symmetric infra_error / zero-wire-request failures (never replace a ran/evaluated trial or cap/timeout hit; evaluator exceptions on completed arms are scored strictly as ITT 0.0 with actual wire_ledger.jsonl spend included). If all comparator costs in a bootstrap draw sum to 0, record ratio as +inf / JSON null for unbounded Fieller.",
-        "family_wise_error_control": "Report unadjusted two-sided p-values and Bonferroni/Holm across the 2 primary model families (alpha=0.05 nominal; alpha/2=0.025 Bonferroni). Significance stars labeled explicitly (* p < 0.05, ** p < 0.01, *** p < 0.001, ns >= 0.05).",
-        "sequential_stopping_rule": "Fixed max K_max=3 full 82-task blocks using exact 3-stage O'Brien-Fleming (OBF) two-sided alpha-spending boundaries: nominal alpha=0.05 => p_1 <= 0.00050 (z=3.4800), p_2 <= 0.01387 (z=2.4607), p_3 <= 0.04452 (z=2.0092); Bonferroni alpha/2=0.025 => p_1 <= 0.00008 (z=3.9400), p_2 <= 0.00534 (z=2.7860), p_3 <= 0.02292 (z=2.2748). Early stopping after Block 1 or Block 2 occurs ONLY if ALL 8 primary headline endpoints (4 per model) cross the interim boundary; otherwise proceed to the next pre-registered block with ZERO code, prompt, or hyperparameter changes and ZERO inspection of unexposed-62 trajectories. No ad-hoc stopping beyond Block 3; report exact effects, CIs, and p-values honestly regardless of direction."
-      }
-    },
-    "block2_trigger_sanitized": {
-      "schema_version": "osworld21_sequential_decision_record.v1",
-      "study_id": "osworld21-offline82-gen7-v0.122.22",
-      "preregistration_sha256": "cfc40fc85be0654309313ea2efbd4d3483befa551d67836684336971bab6951b",
-      "decision": "PROCEED_TO_BLOCK_2",
-      "decided_at_utc": "2026-12-13T12:07:00Z",
-      "look": 1,
-      "blocks_completed": 1,
-      "block_1_waves": {
-        "sonnet55": "confirm82g7-sonnet55",
-        "sol62": "confirm82g7-sol62"
-      },
-      "block_2_waves": {
-        "sonnet55": "confirm82g7b2-sonnet55",
-        "sol62": "confirm82g7b2-sol62"
-      },
-      "frozen_wheel": {
-        "wheel_name": "local_operator-0.122.22-py3-none-any.whl",
-        "git_commit_sha": "f207ccc046c34d1b3bad78ec95a8d75bc2c93b4d",
-        "wheel_sha256": "77400d91f469cf826489b30e057f848e8381b5c21e8ae892abe0f402c4ca0cac",
-        "warm_audit_rounds": 1,
-        "verifier_rounds": 0
-      },
-      "blinding_attestation": "unexposed-62 remained 100% blinded throughout Block 1, Look 1, and the exposed-20-only g8dev20 ablation check (archived separately; did not outperform Gen 7). Zero unexposed-62 task prompts, assets, screenshots, trajectories, or per-task scores were inspected. Block 2 executes with ZERO code, prompt, or hyperparameter changes to the frozen Gen 7 wheel.",
-      "look_1_results_all82_itt": {
-        "sonnet55_vs_claude_code": {
-          "n_pairs": 82,
-          "wire_unk_ok": 0,
-          "eval_errors": {
-            "lop": 1,
-            "peer": 2
-          },
-          "binary": {
-            "lop": "32/82 (39.02%)",
-            "peer": "33/82 (40.24%)",
-            "delta_pp": -1.22,
-            "ci95_pp": [
-              -8.54,
-              6.1
-            ],
-            "discordant": "4 vs 5",
-            "cperm_p": 1.0,
-            "unexposed_62": "28/62 (45.16%) vs 27/62 (43.55%), +1.61pp, disc 3v2"
-          },
-          "partial": {
-            "lop_pct": 75.81,
-            "peer_pct": 71.18,
-            "delta_pp": 4.63,
-            "ci95_pp": [
-              -0.72,
-              10.63
-            ],
-            "cperm_p": 0.11246,
-            "cwilc_p": 0.33651,
-            "unexposed_62": "76.92% vs 71.42% (+5.51pp, cPerm p=0.09968)"
-          },
-          "spend_usd": {
-            "lop": 77.56,
-            "peer": 98.79,
-            "ratio_R": 0.785,
-            "ci95_R": [
-              0.6808,
-              0.8954
-            ],
-            "cheaper_tasks": "55/82 (67.1%)",
-            "cperm_p": 0.00088,
-            "cwilc_p": 0.001892,
-            "unexposed_62": "$56.87 vs $74.67 (R=0.7616x, cheaper 41/62, cPerm p=0.00182)"
-          }
-        },
-        "sol62_vs_codex": {
-          "n_pairs": 82,
-          "wire_unk_ok": 0,
-          "eval_errors": {
-            "lop": 1,
-            "peer": 0
-          },
-          "binary": {
-            "lop": "35/82 (42.68%)",
-            "peer": "33/82 (40.24%)",
-            "delta_pp": 2.44,
-            "ci95_pp": [
-              -4.88,
-              9.76
-            ],
-            "discordant": "6 vs 4",
-            "cperm_p": 0.75216,
-            "unexposed_62": "27/62 (43.55%) vs 26/62 (41.94%), +1.61pp, disc 4v3"
-          },
-          "partial": {
-            "lop_pct": 75.3,
-            "peer_pct": 70.82,
-            "delta_pp": 4.48,
-            "ci95_pp": [
-              -2.35,
-              11.26
-            ],
-            "cperm_p": 0.20616,
-            "cwilc_p": 0.2293,
-            "unexposed_62": "73.65% vs 69.47% (+4.18pp, cPerm p=0.29380)"
-          },
-          "spend_usd": {
-            "lop": 43.07,
-            "peer": 64.15,
-            "ratio_R": 0.6714,
-            "ci95_R": [
-              0.6145,
-              0.7341
-            ],
-            "cheaper_tasks": "75/82 (91.5%)",
-            "cperm_p": 1e-05,
-            "cwilc_p": 0.0,
-            "unexposed_62": "$29.90 vs $44.96 (R=0.6649x, cheaper 57/62, cPerm p=0.00001)"
-          }
-        }
-      },
-      "rationale": "Gen 7 Block 1 delivered all-time high partial checkpoint accuracy on both models (+4.63pp Sonnet, +4.48pp Sol; +5.51pp / +4.18pp on strictly blinded unexposed-62), positive strict binary on blind unexposed-62 on both models (+1.61pp / +1.61pp), and massive statistically significant cost reductions (R=0.7850x p=0.00088 *** on Sonnet; R=0.6714x p=0.00001 *** on Sol, 91.5% of tasks cheaper). Per the pre-registered K_max=3 O'Brien-Fleming plan, Look 1 did not cross the interim early-stopping boundary across all 8 primary endpoints; proceeding to Block 2 (and Block 3 if needed at Look 2) with zero changes to the frozen Gen 7 wheel."
-    },
-    "block3_trigger_sanitized": {
-      "schema_version": "osworld21_sequential_decision_record.v1",
-      "study_id": "osworld21-offline82-gen7-v0.122.22",
-      "preregistration_sha256": "cfc40fc85be0654309313ea2efbd4d3483befa551d67836684336971bab6951b",
-      "decision": "PROCEED_TO_BLOCK_3",
-      "decided_at_utc": "2026-12-13T17:16:00Z",
-      "look": 2,
-      "blocks_completed": 2,
-      "block_1_waves": {
-        "sonnet55": "confirm82g7-sonnet55",
-        "sol62": "confirm82g7-sol62"
-      },
-      "block_2_waves": {
-        "sonnet55": "confirm82g7b2-sonnet55",
-        "sol62": "confirm82g7b2-sol62"
-      },
-      "block_3_waves": {
-        "sonnet55": "confirm82g7b3-sonnet55",
-        "sol62": "confirm82g7b3-sol62"
-      },
-      "frozen_wheel": {
-        "wheel_name": "local_operator-0.122.22-py3-none-any.whl",
-        "git_commit_sha": "f207ccc046c34d1b3bad78ec95a8d75bc2c93b4d",
-        "wheel_sha256": "77400d91f469cf826489b30e057f848e8381b5c21e8ae892abe0f402c4ca0cac",
-        "warm_audit_rounds": 1,
-        "verifier_rounds": 0
-      },
-      "blinding_attestation": "unexposed-62 remained 100% blinded throughout Blocks 1-2 and Look 2. Zero unexposed-62 task prompts, assets, screenshots, trajectories, or per-task scores/IDs were inspected. Block 3 executes with ZERO code, prompt, or hyperparameter changes to the frozen Gen 7 wheel.",
-      "look_2_pooled_k2_results_all82_itt": {
-        "total_pairs": 328,
-        "total_episodes": 656,
-        "wire_unk_ok": 0,
-        "wire_unk_2xx": 0,
-        "wire_ok_reqs": 33897,
-        "sonnet55_vs_claude_code": {
-          "n_pairs": 164,
-          "binary": {
-            "lop": "62/164 (37.80%)",
-            "peer": "66/164 (40.24%)",
-            "delta_pp": -2.44,
-            "ci95_pp": [
-              -7.93,
-              3.66
-            ],
-            "discordant": "8 vs 12",
-            "cperm_p": 0.54939,
-            "unexposed_62": "52/124 (41.94%) vs 56/124 (45.16%), -3.23pp, disc 4v8, cPerm p=0.43250"
-          },
-          "partial": {
-            "lop_pct": 74.3,
-            "peer_pct": 71.99,
-            "delta_pp": 2.3,
-            "ci95_pp": [
-              -2.45,
-              7.45
-            ],
-            "cperm_p": 0.37593,
-            "cwilc_p": 0.88639,
-            "unexposed_62": "74.92% vs 72.19% (+2.73pp, cPerm p=0.40596)"
-          },
-          "spend_usd": {
-            "lop": 153.08,
-            "peer": 180.95,
-            "ratio_R": 0.846,
-            "fieller_ci95_R": [
-              0.7484,
-              0.9524
-            ],
-            "cboot_ci95_R": [
-              0.7512,
-              0.9473
-            ],
-            "cheaper_pairs": "106/164 (64.6%)",
-            "cheaper_tasks": "51/82 (62.2%)",
-            "cperm_delta_p": 0.00572,
-            "cwilc_p": 0.00338,
-            "unexposed_62": "$113.90 vs $133.76 (R=0.8515x, cheaper 38/62 tasks, cPerm p=0.01654, cWilc p=0.01160)"
-          }
-        },
-        "sol62_vs_codex": {
-          "n_pairs": 164,
-          "binary": {
-            "lop": "66/164 (40.24%)",
-            "peer": "67/164 (40.85%)",
-            "delta_pp": -0.61,
-            "ci95_pp": [
-              -5.49,
-              3.66
-            ],
-            "discordant": "8 vs 9",
-            "cperm_p": 1.0,
-            "unexposed_62": "50/124 (40.32%) vs 51/124 (41.13%), -0.81pp, disc 6v7, cPerm p=1.0"
-          },
-          "partial": {
-            "lop_pct": 72.82,
-            "peer_pct": 71.4,
-            "delta_pp": 1.42,
-            "ci95_pp": [
-              -3.39,
-              6.18
-            ],
-            "cperm_p": 0.57559,
-            "cwilc_p": 0.73683,
-            "unexposed_62": "71.12% vs 69.25% (+1.87pp, cPerm p=0.46943)"
-          },
-          "spend_usd": {
-            "lop": 87.3,
-            "peer": 128.52,
-            "ratio_R": 0.6793,
-            "fieller_ci95_R": [
-              0.6117,
-              0.7526
-            ],
-            "cboot_ci95_R": [
-              0.6156,
-              0.7513
-            ],
-            "cheaper_pairs": "145/164 (88.4%)",
-            "cheaper_tasks": "78/82 (95.1%)",
-            "cperm_delta_p": 1e-05,
-            "cwilc_p": 1.0489e-12,
-            "unexposed_62": "$60.21 vs $91.58 (R=0.6575x, cheaper 59/62 tasks, cPerm p=0.00001, cWilc p=3.20e-10)"
-          }
-        },
-        "cross_model_all82_itt": {
-          "n_pairs": 328,
-          "binary_delta_pp": -1.52,
-          "partial_delta_pp": 1.86,
-          "cost_ratio_R": 0.7768,
-          "cost_fieller_ci95_R": [
-            0.7074,
-            0.8477
+      "comparisons": [
+        {
+          "id": "sonnet55",
+          "model_slug": "claude-sonnet-5-5",
+          "upstream_model": "anthropic/claude-sonnet-5.5",
+          "peer_harness": "claude_code",
+          "peer_version": "2.1.337",
+          "peer_binary_sha256": "e102f5752019657477a0f39f9c8eed2bab7bf99e6adbbe4be10f939a8990e282",
+          "block_waves": [
+            "confirm82g35b1-sonnet55",
+            "confirm82g35b2-sonnet55",
+            "confirm82g35b3-sonnet55"
           ],
-          "cost_cperm_delta_p": 1e-05,
-          "cost_cwilc_p": 1.1655e-08
+          "block_seeds": [
+            "osworld21-g35-b1-sonnet55-20261227",
+            "osworld21-g35-b2-sonnet55-20261227",
+            "osworld21-g35-b3-sonnet55-20261227"
+          ]
+        },
+        {
+          "id": "sol62",
+          "model_slug": "gpt-6.2-sol",
+          "upstream_model": "openai/gpt-6.2-sol",
+          "peer_harness": "codex",
+          "peer_version": "0.174.0",
+          "peer_binary_sha256": "76115c50da4ac1b4d927ff6472b95ea128d05cf6a7316e194ebd1ba9f4b0c4c7",
+          "block_waves": [
+            "confirm82g35b1-sol62",
+            "confirm82g35b2-sol62",
+            "confirm82g35b3-sol62"
+          ],
+          "block_seeds": [
+            "osworld21-g35-b1-sol62-20261227",
+            "osworld21-g35-b2-sol62-20261227",
+            "osworld21-g35-b3-sol62-20261227"
+          ]
         }
-      },
-      "obf_look_2_check": {
-        "nominal_threshold": 0.01387,
-        "bonferroni_threshold": 0.00534,
-        "all_8_endpoints_crossed": false,
-        "cost_endpoints_crossed_nominal": true
-      },
-      "rationale": "At Look 2 (K=2, 656 episodes, 0 unpriced wire requests), all 4 cost endpoints crossed the OBF Look-2 nominal boundary (Sonnet R=0.8460x, cPerm p=0.00572, cWilc p=0.00338; Sol R=0.6793x, cPerm p=0.00001, cWilc p=1.05e-12, 95.1% of tasks cheaper) with positive partial accuracy on both models (+2.30pp Sonnet, +1.42pp Sol; +2.73pp / +1.87pp on blind unexposed-62) and zero lop wall timeouts vs 5 peer timeouts. Per the pre-registered K_max=3 O'Brien-Fleming plan, early stopping occurs only if all 8 primary endpoints cross the interim boundary; proceeding to final Block 3 (K=3, 984 episodes) with zero changes to the frozen Gen 7 wheel."
+      ],
+      "design": {
+        "blocks_K": 3,
+        "pairs_per_block_per_model": 82,
+        "counterbalancing": "41 lop-first / 41 peer-first per block per model",
+        "total_pairs_per_model": 246,
+        "total_episodes": 984,
+        "blinding": {
+          "exposed_20_ids": [
+            "002",
+            "021",
+            "026",
+            "029",
+            "031",
+            "042",
+            "043",
+            "048",
+            "054",
+            "056",
+            "058",
+            "063",
+            "065",
+            "072",
+            "077",
+            "080",
+            "082",
+            "092",
+            "104",
+            "106"
+          ],
+          "unexposed_62_blinded": true,
+          "attestation": "Zero individual unexposed-62 task IDs, prompts, assets, scores, logs, or trajectories inspected during Gen 26-35 development or between OBF blocks. Interim Looks 1 and 2 report aggregate cohort metrics only."
+        },
+        "pooling_policy": "Never pool across generations. Earlier closed generations (Gen 7 v0.122.22, Gen 17.1, Gen 18.1, Gen 20, Gen 25) are permanently closed and never pooled with Gen 35.",
+        "group_sequential_obf_k3": {
+          "family_bonferroni_factor": 2,
+          "family_alpha_total": 0.05,
+          "per_model_alpha": 0.025,
+          "bonferroni_two_sided_boundaries": {
+            "look_1": 8e-05,
+            "look_2": 0.00534,
+            "look_3": 0.02292
+          },
+          "nominal_two_sided_boundaries": {
+            "look_1": 0.0005,
+            "look_2": 0.01387,
+            "look_3": 0.04452
+          },
+          "primary_endpoints": [
+            "strict_binary_completion_exact_1_0 (cluster-paired permutation cPerm)",
+            "mean_partial_checkpoint_score (cluster-paired Wilcoxon cWilc & cPerm)",
+            "paired_cost_ratio_R (cluster-paired Wilcoxon cWilc & Fieller / cluster-bootstrap 95% CI)"
+          ],
+          "inference": "Task-cluster level (N=82 clusters, 10,000-draw cluster bootstrap 95% CIs, zero pseudo-replication across K=3 blocks); ITT primary + All-Scored sensitivity + Unexposed-62 cohort disclosure."
+        }
+      }
     }
   },
-  "closed_prior_generations_ledger": [
-    {
-      "generation": "Pilot (matched-offline20)",
-      "version": "0.118.0 + #4825",
-      "split": "exposed-20 (20 tasks, K=1, 80 eps)",
-      "disposition": "Archived separately at ../matched-offline20/ (Dec 5, 2026)",
-      "summary": "Exploratory pilot before harness optimizations: Sonnet 3/20 vs 2/20, R=1.43x ($31.37 vs $21.95); Sol 7/20 vs 6/20, R=2.95x ($48.77 vs $16.54)."
-    },
-    {
-      "generation": "Gen 1",
-      "version": "0.118.13 (c238861842)",
-      "split": "offline-82 (K=2, 656 eps)",
-      "disposition": "Completed K=2 study archived intact at ../matched-offline82-gen1-v0.118.13/ (Dec 6, 2026); zero data pooled",
-      "summary": "Sonnet all-82: bin 41.5% vs 34.8% (+6.71pp, p=0.069 ns), part +4.00pp, R=0.902x (cPerm p=0.155 ns, cWilc p=0.0045 **); Sol all-82: bin 41.5% vs 36.0% (+5.49pp, p=0.092 ns), part +4.03pp (cWilc p=0.013 *), R=0.928x (cPerm p=0.403 ns, cWilc p=2.24e-5 ***); unexp-62 Sol R=0.783x ***. Included 11 competitor HTTP 400s from 64 MiB proxy cap."
-    },
-    {
-      "generation": "Gen 2",
-      "version": "0.118.26",
-      "split": "offline-82 (Block 1 Look-1 futility stop, 328 eps)",
-      "disposition": "Closed at Look 1 (Dec 8, 2026; unexposed-62 100% blinded; prereg SHA-256 aa530eeb...); zero data pooled",
-      "summary": "Sol improved (36v33, R=0.867x **), but Sonnet regressed (29v30, R=1.051x) due to noisy caveat triggers and verbose prompt rules."
-    },
-    {
-      "generation": "Gen 3",
-      "version": "0.118.29",
-      "split": "offline-82 (Block 1 Look-1 futility stop, 328 eps)",
-      "disposition": "Closed at Look 1 (Dec 9, 2026; unexposed-62 100% blinded; prereg SHA-256 0ccc4799...); zero data pooled",
-      "summary": "Accuracy regressed (Sonnet 28v26, part -0.28pp; Sol 29v34, -6.10pp) after disabling clean-draft warm audit and removing todo."
-    },
-    {
-      "generation": "Gen 4",
-      "version": "0.118.35",
-      "split": "offline-82 (Block 1 Look-1 futility stop, 328 eps)",
-      "disposition": "Closed at Look 1 (Dec 9, 2026; unexposed-62 100% blinded; prereg SHA-256 50195c1f...); zero data pooled",
-      "summary": "Sol cost dropped to R=0.812x *** but trailed on binary (-2.44pp) and partial (-1.85pp); Sonnet partial +4.51pp, R=0.943x, binary -1.22pp."
-    },
-    {
-      "generation": "Gen 5",
-      "version": "0.118.38",
-      "split": "offline-82 (Block 1 Look-1 futility stop, 328 eps)",
-      "disposition": "Closed at Look 1 (Dec 10, 2026; unexposed-62 100% blinded; prereg SHA-256 6ee9d063...); zero data pooled",
-      "summary": "Sol R=0.831x *** (unexp-62 partial +5.63pp *, R=0.790x **) but binary -2.44pp; Sonnet +1.22pp binary, R=0.956x ns. Root-caused 6 generalizable headless sandbox/verifier defects fixed in Gen 6-7."
-    },
-    {
-      "generation": "Gen 6",
-      "version": "0.118.43 (PR #5047)",
-      "split": "exposed-20 dev gate only (g6bdev20, 80 eps)",
-      "disposition": "Never run on unexposed-62 (Dec 10, 2026); zero data pooled",
-      "summary": "Fixed headless sandbox/search/scratchpad blocks & route-scoped vision; exposed-20 ablation proved unconditional cold verifier added +$2.40-$2.45/20 tasks with 60% INCONCLUSIVE verdicts, motivating Gen 7 warm-cache audit."
-    },
-    {
-      "generation": "Gen 8",
-      "version": "0.122.32 (PR #5199)",
-      "split": "exposed-20 dev gate only (g8dev20, 80 eps)",
-      "disposition": "Never run on unexposed-62 (Dec 13, 2026); zero data pooled",
-      "summary": "Tested mandatory tool-enforced warm audit on exposed-20 (Sonnet 5v6, R=0.912x; Sol 6v7, R=0.888x); did not beat Gen 7's g7dev20 gate (Sonnet 5v5, R=0.752x; Sol 9v7, R=0.859x), so Gen 7 continued unchanged through Blocks 2-3."
-    }
-  ],
-  "raw_controller_source_sha256": {
-    "confirm82g7-sonnet55/PAIRS.jsonl": "3799fad548d322062566a90f30d3b68592865e38aea2573555af13964f981996",
-    "confirm82g7-sonnet55/lop/RESULTS.jsonl": "bc814ed0ba051bdb0724908a3addf3b87073d999586a8bc5fc0969848276788e",
-    "confirm82g7-sonnet55/claude_code/RESULTS.jsonl": "a4cded20945e3c5a6b9032096b29a70f67aa2f9a3bc1d6d5483451e9c57b92cc",
-    "confirm82g7b2-sonnet55/PAIRS.jsonl": "b3c34f075e50bbdc2cd4c2a6986136e70d176fcaaf0a5f0935c4bdac03bebe48",
-    "confirm82g7b2-sonnet55/lop/RESULTS.jsonl": "03ca7de3565c7d2286557634a060ff10fba1ea7def1ffdc75bfd8284342d7244",
-    "confirm82g7b2-sonnet55/claude_code/RESULTS.jsonl": "b699b166acf484d4463e557cdadb07d1ef540fa70d0afc3e274547feb33d1c04",
-    "confirm82g7b3-sonnet55/PAIRS.jsonl": "815d529f1af36e3258657b6e1376612f7def2ab184995639f6d26f71e5af9ee1",
-    "confirm82g7b3-sonnet55/lop/RESULTS.jsonl": "16894602b13e6e6c381c122d1dbfaea6e7d17eef9d75836012cfcabc159d4f5b",
-    "confirm82g7b3-sonnet55/claude_code/RESULTS.jsonl": "64ba7a41a67fb57a0acd8484e69d27640012d12f1bfaff12e51a74e497dd3c8d",
-    "confirm82g7-sol62/PAIRS.jsonl": "7e05dd34c4ad62ec9a00fbc58f71cac2d8e3cc7638f5adb2cdb165d60413c34c",
-    "confirm82g7-sol62/lop/RESULTS.jsonl": "ed0d9ef37d3e5bcf92a5ff6d37c0fb2aa78275242588b39d15f909e4cf580522",
-    "confirm82g7-sol62/codex/RESULTS.jsonl": "a650056804ab74e00fcfff0483ce30cb4a5155397f739594910ab4a6a685d7c7",
-    "confirm82g7b2-sol62/PAIRS.jsonl": "8eeadffd82e1f060e3495982aa3e551c34c5af833372f42b03170457ed65d6f0",
-    "confirm82g7b2-sol62/lop/RESULTS.jsonl": "d1823fcadde4834d4280268912ee57f386d90531893e24de80b3143af6e41e94",
-    "confirm82g7b2-sol62/codex/RESULTS.jsonl": "666c235910d110f612ae67eed12b0029cb9ab9db3c5b3641330652ae586ef608",
-    "confirm82g7b3-sol62/PAIRS.jsonl": "f9d4b4560c99e36c0f381040010d1c4f7a40d52d6ccfe852e484e7c5bb93209e",
-    "confirm82g7b3-sol62/lop/RESULTS.jsonl": "ddbf136ee307a5fda1e0ca044daf7052e8a055495a329d57b515be327763c823",
-    "confirm82g7b3-sol62/codex/RESULTS.jsonl": "27e06e5e425f0de39f915211c3d7f31de0198ba8d6e81e4c0ae5b979e5a6ca9e"
-  },
-  "protocol_deviations_and_disclosures": [
-    {
-      "id": "openrouter_metered_route",
-      "description": "Both model families routed via metered OpenRouter through the per-episode loopback wire_meter proxy rather than direct Amazon Bedrock (Claude) and direct OpenAI Responses API."
-    },
-    {
-      "id": "secondary_native_product_tier",
-      "description": "Executed in secondary native-product tier (tool_surface_mode='stock' plus identical pinned local_operator.evaluation.desktop_mcp) rather than desktop-only mcp_only mode."
-    },
-    {
-      "id": "non_burstable_instance_and_volume_override",
-      "description": "All arms ran on identical non-burstable m5.2xlarge (8 vCPU / 32 GiB) instances with 120 GB root volume (vs upstream default t3.2xlarge / task-declared volume), matching Gen 1 to prevent burstable CPU-credit exhaustion and disk-full failures."
-    },
-    {
-      "id": "symmetric_256mib_proxy_cap_eliminates_http400",
-      "description": "Raised the symmetric loopback wire_meter request-body cap from 64 MiB (Gen 1) to 256 MiB across all arms before Gen 7 began; result: 0/50,782 proxy HTTP 400 cap rejections on any arm (eliminating Gen 1's 11 competitor HTTP 400 confounds)."
-    },
-    {
-      "id": "upstream_evaluator_exceptions_11_of_984",
-      "description": "11/984 episodes (1.12%, affecting 8/492 pairs) completed agent execution with 100% provider-reported wire billing but raised upstream OSWorld-V2 evaluator exceptions inside env.evaluate(): task_025 on Claude Code (3/3 blocks: Task025EvaluationError unreadable PDF fields) and task_040 (Task040EvaluationError unsupported formula function INDEX/CHAR on Sonnet lop B1+B3, Sonnet CC B1, Sol lop B1-B3, Sol Codex B2-B3). All 11 paid wire totals are retained verbatim in episodes.jsonl; primary ITT codes unscored outcomes as 0.0 alongside all-scored, strict-parity, and Manski worst/best bounds."
-    },
-    {
-      "id": "single_uncharged_http200_sse_rejection_codex",
-      "description": "1/50,782 HTTP requests (confirm82g7b3-sol62 codex task_079 seq=24) returned HTTP 200 SSE headers then terminated ok=False with 0 tokens and cost_basis='unknown' ('incomplete_sse_stream'). Retained in ITT and all-scored analyses and excluded in strict-parity sensitivity."
-    },
-    {
-      "id": "five_billed_non_ok_sse_or_disconnect_requests",
-      "description": "5/50,782 HTTP requests (1 Claude Code BrokenPipeError at wall timeout, 1 Codex BrokenPipeError at wall timeout, 1 lop + 2 Codex OpenRouter response.failed SSE errors) terminated ok=False but drained/reported exact provider_reported_usd ($0.8117 total, reconciled to machine epsilon 5.55e-17) and are included verbatim in episodes.jsonl."
-    },
-    {
-      "id": "sol62_long_context_272k_pricing_tier",
-      "description": "61/13,677 priced Codex CLI requests on openai/gpt-6.2-sol exceeded 272,000 input tokens (task_108 in Blocks 2 and 3), triggering OpenRouter's 2x input / 1.5x output long-context pricing tier (+$2.00 surcharge above standard tier; reconciled to 5.55e-17 residual). local-operator crossed 272,000 input tokens 0 times across all 492 episodes."
-    },
-    {
-      "id": "judge_user_sim_outside_wire_meter",
-      "description": "Upstream OSWorld-V2 evaluator judge and user-simulator API calls (anthropic/claude-sonnet-4.6) ran on the controller outside the per-episode agent wire_meter proxy and are therefore not itemized per episode in episodes.jsonl."
-    },
-    {
-      "id": "zero_lop_wall_timeouts_vs_seven_peer_timeouts",
-      "description": "Across all 984 episodes, local-operator recorded 0/492 wall-clock timeouts (assisted by its 10-minute convergence steer), whereas comparators recorded 7/492 wall_timeout exits (4 Claude Code + 3 Codex CLI, including 3/3 on task_048); all 7 timed-out peer episodes scored normally via OSWorld evaluation and are retained verbatim in all analyses."
-    }
-  ],
-  "teardown_receipt": {
-    "verified_at_utc": "2026-12-13T21:37:23Z",
+  "aws_teardown_receipt": {
+    "verified_at_utc": "2026-12-27T18:25:35Z",
     "region": "us-east-1",
-    "running_or_pending_ec2_instances": 0,
-    "controller_instance": {
-      "id": "i-003b53c44b846fb3b",
-      "name": "lop-osworld-web",
-      "state": "stopped"
-    },
-    "gitlab_fixture_instance": {
-      "id": "i-0f1ac08ef527e7821",
-      "name": "lop-osworld-gitlab-21",
-      "state": "stopped"
-    },
-    "notes": "All 984 ephemeral worker EC2 instances terminated post-evaluation; GitLab fixture stopped immediately after task_026 completed in Blocks 1, 2, and 3; controller stopped after syncing and verifying all 6 waves; aws ec2 describe-instances (pending/running/stopping) returned [] at 2026-12-13T21:37:23Z."
+    "pending_running_or_stopping_instances": [],
+    "stopped_controller_and_fixture_instances": [
+      "i-003b53c44b846fb3b",
+      "i-0f1ac08ef527e7821"
+    ]
   }
 }
