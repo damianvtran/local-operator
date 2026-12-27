@@ -170,6 +170,73 @@ async def test_prune_journal_applies_on_replay(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_turn_prunes_preserve_journal_order_until_a_fold_is_worthwhile(tmp_path):
+    """Appending a prune is durable without rotating the desktop's ordinal domain."""
+    from local_operator.session import transcript_index
+    from local_operator.session.session import Session
+
+    sid = "c01d00000001"
+    tx = Transcript(tmp_path / "sessions" / sid)
+    owner = Session.__new__(Session)
+    owner._transcript = tx
+    await tx.append_custom("fixture", {"padding": "x" * 1_800_000})
+    tools = [
+        Message(
+            role="tool",
+            content=[TextContent(text="x" * 300_000)],
+            tool_call_id=call,
+            tool_name="bash",
+        )
+        for call in ("one", "two")
+    ]
+    await tx.append_messages(tools)
+    initial = transcript_index.refresh_index(tmp_path, sid)
+    assert initial is not None
+    user = Message.user("continue")
+    await tx.append_message(user, producer_command_id="new-command")
+
+    for i, tool in enumerate(tools):
+        tool.content = [TextContent(text="[pruned]")]
+        tool.provider_payload = {"pruned": True}
+        await owner._journal_prunes([tool], set())
+        current = transcript_index.refresh_index(tmp_path, sid)
+        assert current is not None
+        # Both passes individually exceed the flat 256 KiB minimum. Only the
+        # cumulative second pass pays for a whole-file rewrite and new index.
+        assert (current.journal_generation == initial.journal_generation) == (i == 0)
+        assert current.journal_rows[user.id] == 3
+        assert bool(tx.pending_prunes()) == (i == 0)
+        reader = Transcript(tx.directory, read_only=True)
+        assert reader.has_admitted_command("new-command")
+        assert not reader.has_admitted_command(user.id)
+        replay = reader.build_llm_history()
+        assert replay[-1].id == user.id
+        for j in range(i + 1):
+            row = replay[j]
+            assert isinstance(row, Message) and row.text == "[pruned]"
+        reader.close()
+    tx.close()
+
+
+@pytest.mark.asyncio
+async def test_explicit_fold_still_reclaims_deferred_prunes(tmp_path):
+    tx = Transcript(tmp_path / "sess")
+    await tx.append_custom("fixture", {"padding": "x" * 1_500_000})
+    tool = Message(role="tool", content=[TextContent(text="y" * 300_000)], tool_call_id="c1")
+    await tx.append_message(tool)
+    await tx.append_prune(tool.id, "[pruned]")
+    before = tx.path.stat()
+    assert await tx.compact_file(opportunistic=True) == 0
+    assert tx.path.stat().st_ino == before.st_ino
+    saved = await tx.compact_file()
+    assert saved == before.st_size - tx.path.stat().st_size > 0
+    assert not tx.pending_prunes()
+    row = tx.build_llm_history()[0]
+    assert isinstance(row, Message) and row.text == "[pruned]"
+    tx.close()
+
+
+@pytest.mark.asyncio
 async def test_compact_file_folds_journal_and_shrinks_disk(tmp_path):
     transcript = Transcript(tmp_path / "sess")
     keep = Message.user("keep me")

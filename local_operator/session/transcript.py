@@ -7522,7 +7522,9 @@ class Transcript:
             total -= len(_shrink_marked(boundary).to_json()) - len(boundary.to_json())
         return max(total, 0)
 
-    async def compact_file(self, min_reclaim_bytes: int = COMPACT_FILE_THRESHOLD_BYTES) -> int:
+    async def compact_file(
+        self, min_reclaim_bytes: int = COMPACT_FILE_THRESHOLD_BYTES, *, opportunistic: bool = False
+    ) -> int:
         """Fold prunes, superseded customs and structural bloat, then rewrite the file.
 
         This is the half of the footprint story that the in-context caps do
@@ -7650,6 +7652,12 @@ class Transcript:
             )
             reclaimed -= kept_prefix_bytes
             if reclaimed < min_reclaim_bytes:
+                return 0
+            # A turn has already journalled its prunes. Replacing a long transcript
+            # here for a small saving would invalidate every desktop journal ordinal
+            # mid-turn. Use the same cumulative size gate as on open, including its
+            # absolute cap. Explicit and idle reclamation keep their own minimum.
+            if opportunistic and _open_fold_policy(reclaimed, before) == "skip":
                 return 0
             # The replace is a filesystem side effect too. A cancellation
             # cannot release the ordering lock until it finishes and the new
