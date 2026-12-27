@@ -2825,6 +2825,51 @@ class _HeldInputSplit(NamedTuple):
 #: line".
 _USER_MESSAGE_STAMP_CAP = 256
 
+#: Bounded early-unteamed suggestion window: at most this many admitted operator
+#: messages on a session that has NEVER had a team attached and NEVER declined or
+#: detached one. Replaces the opener-only `len(_user_messages) <= 1` cliff so an
+#: opener miss or clarifying follow-up/steer ("This is the local operator mobile
+#: app") still gets team candidates, `team:` advisory lines, and a bounded retry
+#: of pre-call auto-attach — without carrying team candidates into turn-50 solo
+#: chats. 0 (before first admission) is also inside the window.
+_TEAM_SUGGESTIONS_WINDOW_USER_MESSAGES = 4
+
+#: Model-agnostic team-attach refusal detector (English team/solo phrases only;
+#: never names any team slug). Backs the classifier's `recommend_team` refusal
+#: instruction with a deterministic latch so an explicit or solo refusal on an
+#: opener, follow-up, or queued steer yields BOTH 0 auto-attach AND 0 `team:`
+#: advisory lines. Verb-targeted so "do not detach the team", "team member", or
+#: "there are no teams here" do not misfire.
+_TEAM_REFUSAL_NOUN = (
+    r"teams?(?!\s+(?:members?|leads?|briefs?|names?|roles?|rosters?|chats?|rooms?|"
+    r"projects?|instructions?|workstreams?)\b)"
+)
+_TEAM_REFUSAL_RE = re.compile(
+    r"(?:"
+    r"\b(?:do\s+not|don['’]t|never)\s+(?:attach|use|assign|pick|choose|auto[-\s]?attach)\s+"
+    r"(?:a\s+|an\s+|any\s+|the\s+)?"
+    + _TEAM_REFUSAL_NOUN
+    + r"|\b(?:do\s+not|don['’]t|never)\s+(?:want|need)\s+(?:a\s+|an\s+|any\s+)?"
+    + _TEAM_REFUSAL_NOUN
+    + r"|\bwithout\s+(?:a\s+|any\s+)"
+    + _TEAM_REFUSAL_NOUN
+    + r"|\bwith\s+no\s+"
+    + _TEAM_REFUSAL_NOUN
+    + r"|(?<!are )(?<!were )(?<!is )\bno\s+"
+    + _TEAM_REFUSAL_NOUN
+    + r"|\b(?:stay|work|working|go)\s+solo\b"
+    + r"|\b(?:keep(?:\s+it|\s+this)?|do\s+it|do\s+this|handle\s+it|handle\s+this)\s+solo\b"
+    + r"|\bwork(?:ing)?\s+alone\b"
+    + r")",
+    re.IGNORECASE,
+)
+
+
+def _is_team_refusal_text(text: str) -> bool:
+    """Whether operator text directly or indirectly declines a team / team attach."""
+    return bool(text) and _TEAM_REFUSAL_RE.search(text) is not None
+
+
 #: How long after an operator turn ends a firing wake is PARKED instead of
 #: opening its own turn below the operator's exchange. Measured over the
 #: fleet's transcripts (2816 sessions, 7298 operator messages, 2563 wake
@@ -8305,13 +8350,14 @@ class Session:
         # System 1 team self-suggestion state, computed ONCE at construction (never
         # an O(history) scan per model step). ``_user_messages`` is the operator-only
         # stamp ring seeded from replayed history above and appended by
-        # ``_note_admitted_user_message`` on the loop thread: on a brand-new chat it
-        # starts empty, holds ONE entry throughout the opening operator prompt's
-        # task (every model step, including late classification harvests), and
-        # reaches 2 as soon as a SECOND operator prompt is admitted. That pair
-        # (``_team_suggestions_new_chat`` + ``len(_user_messages) <= 1``) is our
-        # documented window: brand-new chat's opening request ONLY, never a
-        # resumed conversation and never a later follow-up turn.
+        # ``_note_admitted_user_message`` on the loop thread. The suggestion window
+        # is a bounded early-unteamed chat (``_team_suggestions_eligible`` checks
+        # never-attached, never-declined, active_team None, and
+        # ``len(_user_messages) <= _TEAM_SUGGESTIONS_WINDOW_USER_MESSAGES``), so a
+        # resumed session still within its first few operator messages (including
+        # one started before this runtime existed) gets suggestions on its next
+        # eligible turn, while established solo conversations past the window do
+        # not. ``_team_suggestions_new_chat`` is kept for compatibility reporting.
         self._team_ever_attached: bool = bool(self.active_team is not None)
         self._team_suggestions_declined: bool = False
         self._team_suggestions_new_chat: bool = not self._user_messages
@@ -14212,81 +14258,109 @@ class Session:
         """System 1 team-suggestion gate (never raises; in-memory after memoization).
 
         Safe to invoke from the off-loop prefetch worker thread: reads only
-        immutable/loop-maintained scalar flags, the bounded operator-message
-        ring's length, ``_declared_tool_ops`` and ``self._tools``, plus the
+        in-memory scalar flags, bounded ``deque``/queue lengths (copied via C-level
+        ``len``/``tuple``), ``_declared_tool_ops`` and ``self._tools``, plus the
         memoized subagent and non-chat-shape bits (warmed on the loop in
-        ``_refresh_tool_roster``; first ``_team_is_subagent()``/
-        ``_team_non_chat_shape()`` on an unrefreshed host may read sidecars once).
-        Requires ``team`` ``attach`` in the declared ``ops`` scope so System 1
-        auto-attach never bypasses a scope that admits read-only ``team`` ops.
+        ``_refresh_tool_roster``). Requires ``team`` ``attach`` in the declared
+        ``ops`` scope so System 1 never bypasses a read-only scope.
+
+        Window: never attached, never detached/declined, no admitted or queued
+        team refusal, ``active_team is None``, and at most
+        ``_TEAM_SUGGESTIONS_WINDOW_USER_MESSAGES`` admitted operator messages.
         """
         try:
             if (
                 self.active_team is not None
                 or self._team_ever_attached
                 or self._team_suggestions_declined
-                or not self._team_suggestions_new_chat
             ):
                 return False
+            if len(self._user_messages) > _TEAM_SUGGESTIONS_WINDOW_USER_MESSAGES:
+                return False
+            # A refusal steer still queued (not yet drained into `_user_messages`)
+            # suppresses `team:` advisory lines immediately; detach/attach guards
+            # already refuse auto-attach while any steer is queued.
+            if self._steering_queue is not None and not self._steering_queue.empty():
+                q_obj: Any = self._steering_queue
+                queued: tuple[Any, ...] = tuple(getattr(q_obj, "_queue", ()) or ())
+                if queued:
+                    from local_operator.harness.rows import is_harness_chrome
+
+                    for item in queued:
+                        if not isinstance(item, Message) or item.role != "user":
+                            continue
+                        text = getattr(item, "text", "") or ""
+                        if (item.provider_payload or {}).get(RENDERED_INJECTION_KEY) or (
+                            is_harness_chrome(text)
+                        ):
+                            continue
+                        if _is_team_refusal_text(text):
+                            return False
             if not self._team_control_available():
                 return False
             if not self._team_declared_op_allowed("attach"):
                 return False
             if not any(getattr(tool, "name", "") == "team" for tool in self._tools):
                 return False
-            return len(self._user_messages) <= 1
+            return True
         except Exception:  # noqa: BLE001 — a classification probe never raises
             return False
 
     def _auto_attach_team_from_classification(self, team_name: str, admitted_query: str) -> bool:
-        """Attach System 1's team pick on turn 1 before model call #1, or decline.
+        """Attach System 1's team pick pre-call on an eligible early-unteamed turn.
 
         Called synchronously on the session loop thread from ``session_factory``'s
-        opening classification leg BEFORE ``_select_knowledge_block`` finishes its
-        gather and BEFORE model call #1's ``system_blocks`` freeze, so
+        pre-call classification leg BEFORE ``_select_knowledge_block`` finishes
+        its gather and BEFORE this turn's first model call builds its request, so
         ``attach_team`` updates ``goal_state.team_brief`` and the team manager
-        speaker in time to land in model call #1's own ``request.system_blocks``.
-        NEVER raises; rolls back best-effort (``attach_team(None)`` plus arming
-        ``_team_ever_attached`` so it never retries) if ``attach_team`` fails
-        partway. Every guard is re-checked here at mutation time rather than
-        trusting the classification's arrival-time snapshot: pending queued
-        steers (not yet in ``_context.messages``), a closed/non-operator turn,
-        a turn past opening eligibility, an assistant reply, or a superseding
-        user query all decline.
+        speaker in time to land in that model call's own request (prefix `<team>`
+        before prefix freeze, or `[session-state]` `<team>` delta when prefix is
+        already frozen, with wire tools/deferral pins not yet published this turn).
+        NEVER attaches mid-turn after this turn's first model call has published
+        tools or after assistant output for this prompt — late/mid-turn matches
+        surface as advisory `team:` lines for ``team(op='attach')`` self-attach.
+        NEVER raises; rolls back best-effort on partial attach failure.
         """
         try:
             if self._disposed or self._abort_requested:
                 return False
             # A queued steer (e.g. "do not attach a team") sits in ``_steering_queue``
-            # until the loop drains it after model call #1, so it is invisible to
-            # ``_context.messages`` / ``_user_messages`` here. Any pending steer
-            # means newer operator input has not been read yet: do not attach.
+            # until the loop drains it, so it is invisible to ``_context.messages``
+            # here. Any pending steer means newer operator input has not been read
+            # yet: do not attach.
             if self._steering_queue is not None and not self._steering_queue.empty():
                 return False
-            # ``_turn_lock`` is held across ``prompt()`` and ``_operator_turn_open``
-            # spans lock-acquire to the turn's ``finally`` for operator prompts
-            # (excludes on-demand compaction and wake deliveries holding the lock).
             if not (self._turn_lock.locked() and self._operator_turn_open):
                 return False
-            # Covers active_team is None, never-attached / never-declined, new-chat
-            # flag, len(_user_messages) <= 1, ``team`` tool held, and
-            # ``_team_control_available()`` (subagent / side / confined / disposed).
+            # Covers active_team is None, never-attached / never-declined, bounded
+            # early operator-message window, `team` tool held, and
+            # `_team_control_available()` (subagent / side / confined / disposed).
             if not self._team_suggestions_eligible():
+                return False
+            # Pre-call only for THIS turn: once the turn's wire tools array has
+            # been published (a provider call already dispatched), attaching
+            # would swap `<team>` brief/persona mid-turn while tool schemas stay
+            # latched to the pre-attach array. Advisory lines handle those.
+            if getattr(self, "_published_tools", None) is not None:
                 return False
 
             messages = self._context.messages
-            if any(getattr(m, "role", None) == "assistant" for m in messages):
+            newest_pos: int | None = None
+            for idx in range(len(messages) - 1, -1, -1):
+                m = messages[idx]
+                if isinstance(m, Message) and m.role == "user" and not m._ephemeral:
+                    newest_pos = idx
+                    break
+            if newest_pos is None:
+                return False
+            if any(getattr(m, "role", None) == "assistant" for m in messages[newest_pos + 1 :]):
                 return False
 
-            newest = self._newest_real_user_message(list(messages))
-            latest_text = (getattr(newest, "text", "") or "").strip() if newest is not None else ""
+            newest = messages[newest_pos]
+            latest_text = (getattr(newest, "text", "") or "").strip()
             expected = (admitted_query or "").strip()
             if not expected or not latest_text:
                 return False
-            # ``admitted_query`` is ``active_routing_query`` from the classification
-            # path (stripped + worker-preamble stripped); compare both raw and
-            # preamble-stripped forms so wrapper and plain prompts both match while
-            # a newer user query never does.
             from local_operator.session_factory import _strip_generated_worker_preamble
 
             if (
@@ -14317,10 +14391,8 @@ class Session:
                 self._team_ever_attached = True
                 logger.warning("team auto-attach failed; continuing unteamed", exc_info=True)
                 return False
-            # ``attach_team`` already refreshed frontend state and recorded team
-            # state; no duplicate refresh and no extra model-visible custom row.
             logger.info(
-                "team auto-attached %s from opening classification",
+                "team auto-attached %s from pre-call classification",
                 getattr(team, "name", "") or clean,
             )
             return True
@@ -22347,6 +22419,11 @@ class Session:
 
             member_correction(self, message.text)
         self._user_messages.append((key, self._operator_message_stamp_ms(message)))
+        # Explicit or indirect team refusal on opener, follow-up, or drained steer
+        # latches for the rest of the session: 0 auto-attach AND 0 `team:` lines.
+        if _is_team_refusal_text(getattr(message, "text", "") or ""):
+            self._team_suggestions_declined = True
+            logger.info("team suggestions disabled after explicit user refusal")
         return True
 
     def _operator_message_stamp_ms(self, message: AgentMessage) -> int:

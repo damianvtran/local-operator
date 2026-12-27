@@ -196,6 +196,10 @@ class Candidate:
     name: str
     description: str
     resource_url: str
+    #: Optional display label / extra addressing keys (team metadata today).
+    #: Defaults keep the four-field structural ``CandidateLike`` contract intact.
+    label: str = ""
+    aliases: tuple[str, ...] = ()
 
 
 #: The row type ``shortlist`` preserves: it decides WHICH rows travel and hands back
@@ -421,6 +425,41 @@ def shortlist(
             named = 1.0 if item.name and item.name.lower() in lowered_query else 0.0
             if item.name and _stems(item.name) & query_stems:
                 named = 1.0
+            # Display labels and extra addressing aliases (team metadata) carry the
+            # same product/domain signal as ``name``. Aliases are address keys so an
+            # exact alias token/phrase counts as a name mention; labels count as a
+            # mention on a full-phrase match or when ALL label tokens appear as words
+            # (a lone shared generic word like "Development" must not score a name hit).
+            label = str(getattr(item, "label", "") or "").strip()
+            aliases = getattr(item, "aliases", None) or ()
+            label_stems = _stems(label) if label else set()
+            extra_stems: set[str] = set(label_stems)
+            if label:
+                if len(label) >= 4 and label.lower() in lowered_query:
+                    named = 1.0
+                elif label_stems and label_stems <= query_stems:
+                    named = 1.0
+            compact_query = "".join(ch for ch in lowered_query if ch.isalnum())
+            for alias_raw in list(aliases)[:8]:
+                alias = str(alias_raw or "").strip()
+                if not alias:
+                    continue
+                alias_stems = _stems(alias)
+                extra_stems |= alias_stems
+                compact_alias = "".join(ch for ch in alias.lower() if ch.isalnum())
+                if (
+                    (len(alias) >= 3 and alias.lower() in lowered_query)
+                    or (len(compact_alias) >= 4 and compact_alias in compact_query)
+                    or (alias_stems and alias_stems <= query_stems)
+                ):
+                    named = 1.0
+            if extra_stems:
+                union_all = query_stems | line_stems | extra_stems
+                overlap = (
+                    len(query_stems & (line_stems | extra_stems)) / len(union_all)
+                    if union_all
+                    else overlap
+                )
             scored.append((overlap + named, position))
         # Highest score first, discovery order as the tie-break, then the survivors
         # go back in the caller's order — this decides WHICH rows travel, not how
@@ -432,8 +471,17 @@ def shortlist(
 
 
 def candidate_line(candidate: CandidateLike, limit: int | None = None) -> str:
-    """``"name: description"``, trimmed to ``limit`` chars when one is given."""
-    line = f"{candidate.name}: {candidate.description}" if candidate.description else candidate.name
+    """``"name: description"``, trimmed to ``limit`` chars when one is given.
+
+    Team rows also carry bounded addressing ``aliases`` in the option/state line
+    (``(aka …)``) so the classifier sees them in both criteria and ``state``.
+    """
+    desc = candidate.description
+    aliases = tuple(getattr(candidate, "aliases", ()) or ())
+    if aliases and getattr(candidate, "kind", "") == "team":
+        aka = f" (aka {', '.join(aliases[:2])})"
+        desc = f"{desc}{aka}" if desc else aka.strip()
+    line = f"{candidate.name}: {desc}" if desc else candidate.name
     if limit is not None and limit > 0 and len(line) > limit:
         # The ellipsis is inside the limit, not after it: "trimmed to 60 chars"
         # has to mean the LINE is 60 chars, or the cap is a suggestion. Marking
@@ -510,7 +558,8 @@ def candidates_digest(candidates: Sequence[Candidate]) -> str:
     hit the previous answer in the session cache.
     """
     payload = "\n".join(
-        f"{candidate.kind}:{candidate.name}:{candidate.resource_url}:{candidate.description}"
+        f"{candidate.kind}:{candidate.name}:{candidate.resource_url}:{candidate.description}:"
+        f"{getattr(candidate, 'label', '')}:{','.join(getattr(candidate, 'aliases', ()) or ())}"
         for candidate in candidates
     )
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()

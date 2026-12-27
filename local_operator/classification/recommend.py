@@ -300,12 +300,19 @@ def build_questions(
             instructions = (
                 f"Which {kind_label}, if any, would actually help with the request above? "
                 "A team is a coordinated multi-agent roster (manager + specialist members + "
-                "domain briefs). Choose a team ONLY when the request is substantial, multi-step "
-                "work in that team's domain where a coordinated team materially helps (such as "
-                "implementing a complex feature, cross-cutting engineering, or multi-role "
-                f"delivery). Choose '{NONE_OPTION}' for simple Q&A, single-step tasks, casual "
-                "chat, or when the user asked NOT to attach or use a team, and do not pick one "
-                "merely because it exists."
+                "domain briefs). Match product, repository, app, or domain names in the user's "
+                "request (and any workspace directory context) against each team's name, label, "
+                "aliases, and summary: a team that owns that product, codebase, or domain helps "
+                "with both substantial multi-step builds and smaller features or bug fixes in it "
+                "(including UI, mobile, desktop, or TUI surface work in the product the team "
+                "develops — do not dismiss a team just because its summary lists those surfaces "
+                "among others). Prefer a specific product/domain team over a generic one when "
+                "its label, alias, or summary matches the named product. "
+                f"Choose '{NONE_OPTION}' for simple "
+                "Q&A, casual chat, one-off tasks outside every listed team's domain, or whenever "
+                "the user asked NOT to attach or use a team (any direct or indirect request to "
+                "work solo or without a team is a refusal: always choose 'none' then), and do "
+                "not pick one merely because it exists."
             )
         else:
             instructions = (

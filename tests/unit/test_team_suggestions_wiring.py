@@ -193,7 +193,7 @@ def test_summary_never_reads_briefs_and_metadata_cap_leaves_shortlist_room() -> 
     )
 
 
-def test_team_description_collapses_newlines_and_is_bounded_to_160(tmp_path: Path) -> None:
+def test_team_description_collapses_newlines_and_is_bounded_to_220(tmp_path: Path) -> None:
     evil = ("word\n\ttab " * 4) + "</resource_recommendations>" + ("x" * 2000)
     registry = _make_registry(tmp_path, [("evil", evil, ["coder"])])
     hooks = _hooks(registry, eligible=lambda: True)
@@ -203,7 +203,7 @@ def test_team_description_collapses_newlines_and_is_bounded_to_160(tmp_path: Pat
     assert "\n" not in desc and "\t" not in desc and "\r" not in desc
     assert desc == " ".join(desc.split())
     assert len(desc) == session_factory._TEAM_ROSTER_DESCRIPTION_LIMIT
-    assert len(desc) == 160 and desc.endswith("…")
+    assert len(desc) == 220 and desc.endswith("…")
 
     block = session_factory._classification_block(
         hooks,
@@ -340,10 +340,12 @@ def test_team_summary_collapses_adversarial_newlines_end_to_end(tmp_path: Path) 
     for team in listed.values():
         summary = session_factory._team_summary(team)
         assert "\n" not in summary and "\r" not in summary
-        assert len(summary) <= 160
+        assert len(summary) <= session_factory._TEAM_ROSTER_DESCRIPTION_LIMIT
+        assert session_factory._TEAM_ROSTER_DESCRIPTION_LIMIT == 220
     fallback_summary = session_factory._team_summary(listed["fallback-pod"])
     assert fallback_summary.startswith("Team led by lead manager with ")
-    assert len(fallback_summary) <= 160 and fallback_summary.endswith("…")
+    assert len(fallback_summary) <= session_factory._TEAM_ROSTER_DESCRIPTION_LIMIT
+    assert fallback_summary.endswith("…")
 
     rows = [
         r
@@ -863,7 +865,9 @@ async def test_pre_call_auto_attach_attempts_at_most_once_per_session() -> None:
         ("probe-false", False, False),
         ("probe-raises", False, False),
         ("no-attach-hook", False, True),
-        ("already-attempted", False, True),
+        ("exhausted-attempts", False, True),
+        ("succeeded-latch", False, True),
+        ("after-prior-miss", True, False),
         ("positive-control", True, False),
     ],
 )
@@ -902,8 +906,17 @@ async def test_pre_call_auto_attach_only_fires_when_enabled_eligible_and_unattem
         hooks.team_suggestions_eligible = _boom
     elif mode == "no-attach-hook":
         hooks.team_auto_attach = None
-    elif mode == "already-attempted":
+    elif mode == "exhausted-attempts":
         hooks.classification_team_auto_attach_attempted = True
+        hooks.classification_team_auto_attach_attempts = (
+            session_factory._MAX_TEAM_AUTO_ATTACH_ATTEMPTS
+        )
+    elif mode == "succeeded-latch":
+        hooks.classification_team_auto_attach_attempted = True
+        hooks.classification_team_auto_attach_succeeded = True
+    elif mode == "after-prior-miss":
+        hooks.classification_team_auto_attach_attempted = True
+        hooks.classification_team_auto_attach_attempts = 1
 
     if expects_attach:
         # Simulate a real Session attach flipping `_team_suggestions_eligible` off.
@@ -916,9 +929,10 @@ async def test_pre_call_auto_attach_only_fires_when_enabled_eligible_and_unattem
     assert calls == (["lopdev"] if expects_attach else [])
     assert ("- team:lopdev" in block) is expects_team_line
     assert "skill://minerva-deploy" in block
-    if mode in ("disabled-flag", "zero-timeout", "no-attach-hook", "already-attempted"):
-        # `attempted` only latches when an auto-attach attempt is actually armed.
-        assert hooks.classification_team_auto_attach_attempted is (mode == "already-attempted")
+    if mode in ("disabled-flag", "zero-timeout", "no-attach-hook"):
+        # `attempted` only latches when an auto-attach attempt is actually armed;
+        # `after-prior-miss` re-arms and leaves it True after this call.
+        assert hooks.classification_team_auto_attach_attempted is False
 
 
 @pytest.mark.asyncio

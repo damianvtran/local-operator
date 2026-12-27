@@ -330,26 +330,61 @@ async def test_switch_team_discloses_prior_team_then_detach_frees_slot(
 
 
 @pytest.mark.asyncio
-async def test_opening_prompt_window_and_resumed_session_rules(
+async def test_early_unteamed_window_and_resumed_session_rules(
     tmp_path: Path, registries: Any
 ) -> None:
     session = _build_session(tmp_path, registries)
     try:
         assert session._team_suggestions_new_chat is True
         assert session._team_suggestions_eligible() is True
-        # First operator prompt admitted: still inside the opening task.
-        await asyncio.wait_for(session.prompt("Build a cross-cutting feature"), timeout=20)
-        assert len(session._user_messages) == 1
-        assert session._team_suggestions_eligible() is True
-        # Second operator prompt admitted: no longer the opening request.
-        await asyncio.wait_for(session.prompt("Now do a second thing"), timeout=20)
-        assert len(session._user_messages) >= 2
+        # First four admitted operator messages on a never-attached, never-declined
+        # session stay inside the early-unteamed window.
+        from local_operator.session.session import (
+            _TEAM_SUGGESTIONS_WINDOW_USER_MESSAGES,
+        )
+
+        limit = _TEAM_SUGGESTIONS_WINDOW_USER_MESSAGES
+        assert limit == 4
+        for i in range(1, limit + 1):
+            await asyncio.wait_for(session.prompt(f"Follow-up {i}"), timeout=20)
+            assert len(session._user_messages) == i
+            assert session._team_suggestions_eligible() is True
+        # Fifth operator message crosses the bounded early window (never forever).
+        await asyncio.wait_for(session.prompt("Fifth message on an established chat"), timeout=20)
+        assert len(session._user_messages) == limit + 1
         assert session._team_suggestions_eligible() is False
     finally:
         await session.dispose()
 
-    # A resumed session with prior user turns is NEVER suggestion-eligible.
-    resumed = _build_session(tmp_path, registries, directory=tmp_path / "sess")
+    # Retroactive/refresh rule: a resumed session (even created on an older build)
+    # still inside the early-unteamed window IS suggestion-eligible on its next
+    # turn on the new runtime, while an established (>window) solo history is not.
+    early_dir = tmp_path / "sess-early-resume"
+    early = _build_session(tmp_path, registries, directory=early_dir)
+    try:
+        await asyncio.wait_for(early.prompt("Clarifying local app detail"), timeout=20)
+        await asyncio.wait_for(early.prompt("Second detail on same app"), timeout=20)
+    finally:
+        await early.dispose()
+    resumed_early = _build_session(tmp_path, registries, directory=early_dir)
+    try:
+        assert len(resumed_early._user_messages) >= 2
+        assert resumed_early._team_suggestions_new_chat is False
+        assert resumed_early._team_suggestions_eligible() is True
+        assert resumed_early._build_tool_context().team_control is not None
+    finally:
+        await resumed_early.dispose()
+
+    # Established solo history (> window) never gets team candidates on resume,
+    # and a never-attached history counts operator rows replayed from disk.
+    old_dir = tmp_path / "sess-old-established"
+    old = _build_session(tmp_path, registries, directory=old_dir)
+    try:
+        for i in range(5):
+            await asyncio.wait_for(old.prompt(f"Established turn {i}"), timeout=20)
+    finally:
+        await old.dispose()
+    resumed = _build_session(tmp_path, registries, directory=old_dir)
     try:
         assert resumed._team_suggestions_new_chat is False
         assert resumed._team_suggestions_eligible() is False
@@ -730,7 +765,11 @@ async def test_queued_steer_blocks_auto_attach_only_while_queue_non_empty(
         await session._turn_lock.acquire()
         session._operator_turn_open = True
         session._context.messages.append(Message.user("Build a feature"))
-        session._steering_queue.put_nowait(Message.user("do not attach a team"))
+        # A NON-refusal steer queued: `_steering_queue` non-emptiness alone blocks
+        # auto-attach, and while queued `team_suggestions_eligible` stays True.
+        # (A refusal steer queued is stricter — suppresses eligibility AND latches
+        # once drained into `_user_messages`; covered in test_team_s1_reliability.)
+        session._steering_queue.put_nowait(Message.user("and make the error message clearer"))
 
         assert not session._steering_queue.empty()
         assert session._team_suggestions_eligible() is True, "steer not yet drained into user ring"
@@ -1606,7 +1645,13 @@ async def test_real_prompt_empty_team_registry_stock_wait_and_positive_control(
         assert hooks.classification_team_auto_attach_timeout_s == 1.0
         assert hooks.classification_wait_s == 0.05
 
-        classifier = _SignalClassifier(_team_and_skill_rec(), delay=0.4, timeout_s=2.0)
+        # Gate-based classifier (never answers until released below): proves by
+        # causal order, independent of host CPU load, that the non-armed turn
+        # returned on `waitMs` rather than waiting on preflight + vendor answer.
+        release_classifier = asyncio.Event()
+        classifier = _SignalClassifier(
+            _team_and_skill_rec(), gate=release_classifier, timeout_s=5.0
+        )
         hooks.classifier = classifier
         hooks.index = cast(Any, _DelayedIndex(delay=0.0))
         hooks.team_auto_attach = hooks.team_auto_attach  # keep Session's real attach hook
@@ -1621,25 +1666,26 @@ async def test_real_prompt_empty_team_registry_stock_wait_and_positive_control(
 
         cls_leg = cls_leg_ms[0] if cls_leg_ms else elapsed_ms
         print(f"R3_METRIC real_session_empty_registry_classification_leg_ms={cls_leg:.1f}")
-        assert cls_leg < 150.0, (
-            f"knowledge-block classification leg must return in stock waitMs budget, "
-            f"took {cls_leg:.1f} ms"
-        )
-        assert (
-            elapsed_ms < 200.0
-        ), f"expected stock waitMs budget (~50 ms), took {elapsed_ms:.1f} ms"
+        # Deterministic causality checks (load-avg independent): `session.prompt`
+        # finished while the classifier was STILL parked on `release_classifier`,
+        # so the turn provably did not wait for classification.
+        assert not release_classifier.is_set()
+        assert not classifier.answered.is_set()
         assert hooks.classification_team_auto_attach_attempted is False
+        # Let the already-running shielded request reach the classifier to prove
+        # exact single-build / single-request counts (still blocked on gate).
+        await asyncio.wait_for(classifier.started.wait(), timeout=5.0)
         assert len(classifier.requests) == 1
         team_cands = [c for c in classifier.requests[0].candidates if c.kind == "team"]
         assert team_cands == []
         assert req_calls == 1, f"_classification_request called {req_calls} times, expected 1"
+        assert not classifier.answered.is_set()
         assert session.active_team is None
         assert _persisted_team_name(session) == ""
 
-        # Drain the shielded background classification task cleanly before dispose.
+        # Release and drain the shielded background task cleanly before dispose.
+        release_classifier.set()
         outstanding = [o.task for o in hooks.classification_outstanding]
-        for t in outstanding:
-            t.cancel()
         if outstanding:
             await asyncio.gather(*outstanding, return_exceptions=True)
     finally:
@@ -1705,13 +1751,15 @@ async def test_real_prompt_empty_team_registry_stock_wait_and_positive_control(
 async def test_real_prompt_session_abort_during_auto_attach_wait_returns_prompt_normally(
     tmp_path: Path, registries: Any, budget_ms: int
 ) -> None:
-    """R3-2: `session.abort()` (Esc/Stop) at t≈100 ms ends widened wait in <150 ms.
+    """R3-2: `session.abort()` (Esc/Stop) during pre-call wait ends the budgeted wait early.
 
     `session.abort()` fires `self._signal.abort()` without cancelling the
     `session.prompt` task; `session.prompt` must return NORMALLY (no CancelledError
     escaping), cancel the inner classification task, leave `classification_outstanding`
     empty, never attach afterwards, and leak 0 waiter tasks or unretrieved exceptions.
-    Budget 1000 and 5000 ms both must return in the same <150 ms window.
+    The return bound is enforced relative to each configured budget and well before
+    the classifier's 2 s answer rather than a fixed <150 ms wall threshold, which
+    shared-host load spikes (loadavg 65-108) trip on event-loop scheduling alone.
     """
     await _warm_process_prompt(tmp_path, registries, f"warm-abort-{budget_ms}")
     session = _real_prompt_session(
@@ -1752,14 +1800,17 @@ async def test_real_prompt_session_abort_during_auto_attach_wait_returns_prompt_
         t_abort = loop.time()
         session.abort("user pressed Esc")
         # Normal return — `pytest.raises` is NOT used: any exception fails the test.
-        await asyncio.wait_for(prompt_task, timeout=5.0)
+        # Bound is strictly below both `budget_ms` (1 s / 5 s) and the 2 s classifier:
+        # a broken abort path that waited out `budget_ms` trips this deadline.
+        return_bound_s = min(budget_ms / 2000.0, 0.8)
+        await asyncio.wait_for(prompt_task, timeout=return_bound_s)
         abort_return_ms = (loop.time() - t_abort) * 1000
         print(
             f"R3_METRIC session_abort_return_ms budget_ms={budget_ms} "
             f"value={abort_return_ms:.1f}"
         )
 
-        assert abort_return_ms < 150.0, f"abort->prompt return took {abort_return_ms:.1f} ms"
+        assert abort_return_ms < return_bound_s * 1000.0
         if inner_tasks:
             await asyncio.gather(*inner_tasks, return_exceptions=True)
         assert all(t.cancelled() for t in inner_tasks), "abort must cancel inner classification"
