@@ -609,8 +609,11 @@ No new await or network hop is added to the turn's `waitMs` path.
 ## 8. Configuration keys
 
 All under `values.classification` (`Section` scoped to new sessions, since the service is built
-per session), each with a module-level default constant next to the code that reads it and an
-entry in `_consumer_defaults()` in `tests/unit/test_settings_io.py`:
+per session). The settings-page keys each have an entry in `_consumer_defaults()` in
+`tests/unit/test_settings_io.py`; `teamAutoAttach` and `teamAutoAttachTimeoutMs` are wiring-owned
+config-file keys read in `_attach_classification` (no `/settings` UI row, so no new i18n strings)
+with defaults pinned by `DEFAULT_CLASSIFICATION_TEAM_AUTO_ATTACH` and
+`DEFAULT_CLASSIFICATION_TEAM_AUTO_ATTACH_TIMEOUT_MS` in `session_factory.py`:
 
 | key | kind | default | meaning |
 | --- | --- | --- | --- |
@@ -620,8 +623,10 @@ entry in `_consumer_defaults()` in `tests/unit/test_settings_io.py`:
 | `timeoutMs` | int | `1500` | per-call deadline (the vendor's budget, and the breaker's clock) |
 | `waitMs` | int | `50` | how long a TURN waits for an answer; a slower one is delivered to that turn's next step, or — once the turn has ended — to the next message (§5a rule 6) |
 | `maxStateChars` | int | `6000` | hard cap on the serialized state |
-| `maxCandidates` | int | `12` | candidates sent per kind, chosen by local relevance when the catalogue is larger |
+| `maxCandidates` | int | `12` | candidates sent per kind, chosen by local relevance when the catalogue is larger (`team` rows additionally capped at 6 after shortlist) |
 | `maxRecommendations` | int | `3` | recommendations injected per message |
+| `teamAutoAttach` | bool | `true` | opening-prompt background auto-attach of System 1's team pick (rides the same classification task, `<team>` brief in model call #1, no `team:` advisory lines); `false` = PR #5963 advisory `team:` lines only |
+| `teamAutoAttachTimeoutMs` | int | `1200` | background watcher budget for `teamAutoAttach`, clamped `0`..`10000` (`0` disables auto-attach waiting); turn's foreground wait stays `waitMs` and watcher timeout shields (never cancels) the classification call |
 
 `values.effort.auto` is the precedent for the SHAPE (`model/effort_classifier.py:17-23`); its
 "off, because an upgrade must never silently change behaviour or spend" rule was followed until

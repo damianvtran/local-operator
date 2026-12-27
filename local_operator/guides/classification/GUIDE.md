@@ -46,8 +46,10 @@ the CLI spells it `classification.<key>`, which is what `lop config list` prints
 | `timeoutMs` | `1500` | the CALL's deadline, and the breaker's clock |
 | `waitMs` | `50` | how long a TURN waits for an answer |
 | `maxStateChars` | `6000` | cap on the serialized state |
-| `maxCandidates` | `12` | candidates sent per kind |
+| `maxCandidates` | `12` | candidates sent per kind (`team` candidates are also capped at `6`) |
 | `maxRecommendations` | `3` | resources added per message |
+| `teamAutoAttach` | `true` | on a new chat's opening prompt, auto-attach System 1's team pick in the background (`false` = advisory `team:` lines only) |
+| `teamAutoAttachTimeoutMs` | `1200` | how long the background auto-attach watcher waits (`0` disables auto-attach waiting; clamped `0`–`10000`) |
 
 Nothing this layer does is drawn into the chat: a suggestion changes the prompt, not
 the transcript. The `notice` key is retired — it gated a one-line message in the chat
@@ -67,22 +69,47 @@ when ALL of these hold:
   on this session, and the session can self-attach (top-level, not a subagent,
   confined, side conversation or unattended inventory).
 
+At most **6** `team` candidates (the top 6 by shortlist relevance, bounded
+by `maxCandidates` when lower) are sent to System 1 in that same single request.
 Each team row is a single-line summary built from registry metadata only (never
-hydrated brief files) and renders in `<resource_recommendations>` as a token line
-like `project:`, with an explicit attach hint:
+hydrated brief files).
 
-```
-- team:<name> — <summary> (attach with team op='attach' name='<name>' if it fits and the user has not declined a team)
-```
+Two modes are controlled by `teamAutoAttach`:
 
-Classification itself **never** attaches a team. The agent decides whether to
-call `team(op='attach', name='<name>')`, and can ignore the hint whenever the user
-asked not to use a team. Eligibility is re-checked at render time on every model
-step, so attaching (or detaching) a team mid-turn suppresses a late-arriving team
-line. In the state budget ladder `team` drops after `project` and `tool` and
-before `mcp`, `guide` and `skill`. When no team is suggested — or the layer is off,
-times out, or finds nothing — degradation is byte-identical: the prompt is
-exactly what it was before.
+- **`teamAutoAttach: true` (default — opening auto-attach).** A background watcher
+  rides the **same** classification task the turn already launched — never a
+  second vendor call and never extra turn latency (the turn still waits at most
+  `waitMs`). If System 1 picks a team within `teamAutoAttachTimeoutMs` (default
+  1200 ms) and the session is still on its opening turn — turn lock held, not
+  aborted or disposed, no assistant reply emitted yet, latest user query still
+  matching, and every eligibility gate above still true — Local Operator attaches
+  that exact team (`registry.get_team_by_name`) synchronously on the event loop,
+  so `<team>` brief lands in model call #1's system prompt. The watcher shields
+  the classification call: a watcher timeout never cancels it, and late
+  skill/guide answers still deliver on later steps as usual. Setting
+  `teamAutoAttachTimeoutMs: 0` disables auto-attach waiting (auto-attach never
+  fires, without error). In this mode `team:` advisory lines are omitted from
+  `<resource_recommendations>` on both immediate and late/pending deliveries — a
+  hit already carries `<team>`, and a passive line was measured ignored by models.
+- **`teamAutoAttach: false` (advisory mode).** Team candidates render in
+  `<resource_recommendations>` as token lines like `project:`, with an explicit
+  attach hint:
+
+  ```
+  - team:<name> — <summary> (attach with team op='attach' name='<name>' if it fits and the user has not declined a team)
+  ```
+
+  In advisory mode classification **never** attaches a team. The agent decides
+  whether to call `team(op='attach', name='<name>')`, and can ignore the hint
+  whenever the user asked not to use a team. Eligibility is re-checked at render
+  time on every model step, so attaching (or detaching) a team mid-turn suppresses
+  a late-arriving team line.
+
+In both modes, if a failed auto-attach occurs it is rolled back best-effort and
+never retried on that session. In the state budget ladder `team` drops after
+`project` and `tool` and before `mcp`, `guide` and `skill`. When no team is
+suggested — or the layer is off, times out, or finds nothing — degradation is
+byte-identical: the prompt is exactly what it was before.
 
 ## The cascade, and a login for each leg
 

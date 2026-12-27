@@ -14127,6 +14127,84 @@ class Session:
         except Exception:  # noqa: BLE001 — a classification probe never raises
             return False
 
+    def _auto_attach_team_from_classification(self, team_name: str, admitted_query: str) -> bool:
+        """Attach System 1's team pick on turn 1 before model call #1, or decline.
+
+        Synchronous on the loop thread (called by ``session_factory``'s background
+        watcher) and NEVER raises. Every guard is re-checked here at the moment of
+        mutation rather than trusting the classification's arrival-time snapshot:
+        between the vendor answering and this callback running, the turn could have
+        finished, aborted, been superseded by a steer, or already emitted an
+        assistant message — and a team attached after that would rewrite a persona
+        mid-reply instead of landing in model call #1's system blocks.
+        """
+        try:
+            if self._disposed or self._abort_requested:
+                return False
+            # ``_turn_lock`` is held across ``prompt()`` and ``_operator_turn_open``
+            # spans lock-acquire to the turn's ``finally`` for operator prompts
+            # (excludes on-demand compaction and wake deliveries holding the lock).
+            if not (self._turn_lock.locked() and self._operator_turn_open):
+                return False
+            # Covers active_team is None, never-attached / never-declined, new-chat
+            # flag, len(_user_messages) <= 1, ``team`` tool held, and
+            # ``_team_control_available()`` (subagent / side / confined / disposed).
+            if not self._team_suggestions_eligible():
+                return False
+
+            messages = self._context.messages
+            if any(getattr(m, "role", None) == "assistant" for m in messages):
+                return False
+
+            newest = self._newest_real_user_message(list(messages))
+            latest_text = (getattr(newest, "text", "") or "").strip() if newest is not None else ""
+            expected = (admitted_query or "").strip()
+            if not expected or not latest_text:
+                return False
+            # ``admitted_query`` is ``active_routing_query`` from the classification
+            # path (stripped + worker-preamble stripped); compare both raw and
+            # preamble-stripped forms so wrapper and plain prompts both match while
+            # a newer user query never does.
+            from local_operator.session_factory import _strip_generated_worker_preamble
+
+            if (
+                latest_text != expected
+                and _strip_generated_worker_preamble(latest_text) != expected
+            ):
+                return False
+
+            clean = (team_name or "").strip()
+            if not clean:
+                return False
+            registry = self.team_registry
+            if registry is None or not callable(getattr(registry, "get_team_by_name", None)):
+                return False
+            try:
+                team = registry.get_team_by_name(clean)
+            except Exception:  # noqa: BLE001 — lookup failure declines auto-attach
+                return False
+            if team is None:
+                return False
+            try:
+                self.attach_team(team)
+            except Exception:  # noqa: BLE001 — fail closed on partial attach
+                try:
+                    self.attach_team(None)
+                except Exception:  # noqa: BLE001 — rollback is best-effort
+                    pass
+                self._team_ever_attached = True
+                logger.warning("team auto-attach failed; continuing unteamed", exc_info=True)
+                return False
+            # ``attach_team`` already refreshed frontend state and recorded team
+            # state; no duplicate refresh and no extra model-visible custom row.
+            logger.info(
+                "team auto-attached %s from opening classification",
+                getattr(team, "name", "") or clean,
+            )
+            return True
+        except Exception:  # noqa: BLE001 — this hook must never raise into the watcher
+            return False
+
     def _team_control(self, action: str, *, name: str | None = None) -> dict[str, Any]:
         """Synchronous ``ToolContext.team_control`` door (attach/detach/status).
 
@@ -23233,6 +23311,7 @@ class Session:
         # conversation-scoped teams), plus this session's live eligibility probe.
         hooks.team_registry = self.team_registry
         hooks.team_suggestions_eligible = self._team_suggestions_eligible
+        hooks.team_auto_attach = self._auto_attach_team_from_classification
         if hooks.org_hub_available:
             hooks.aida_team_routing = self._aida_is_hers()
 

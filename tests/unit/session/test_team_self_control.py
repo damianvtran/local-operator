@@ -23,7 +23,13 @@ from local_operator.agent_profiles import install_seed
 from local_operator.agents import AgentRegistry
 from local_operator.classification.context import Candidate
 from local_operator.classification.recommend import Recommendation, render_block
-from local_operator.harness.types import StreamEndEvent, StreamTextDelta, ToolContext
+from local_operator.harness.types import (
+    Message,
+    StreamEndEvent,
+    StreamTextDelta,
+    TextContent,
+    ToolContext,
+)
 from local_operator.resume import read_session_attachment
 from local_operator.session.goal import GoalState
 from local_operator.session.session import Session
@@ -536,3 +542,320 @@ async def test_agent_scout_then_scout_team_attach_switch_and_detach_stay_control
         assert session._team_control_available() is True
     finally:
         await session.dispose()
+
+
+# ---------------------------------------------------------------------------
+# Opening-message teamAutoAttach: Session guards and real prompt() integration
+# ---------------------------------------------------------------------------
+
+
+class _DelayedIndex:
+    skills: list[Any] = []
+
+    def __init__(self, delay: float = 0.0) -> None:
+        self.delay = delay
+
+    async def select(self, query: str, **kwargs: Any) -> list[Any]:
+        if self.delay:
+            await asyncio.sleep(self.delay)
+        return []
+
+
+class _DelayedClassifier:
+    def __init__(self, rec: Recommendation, *, delay: float = 0.0, timeout_s: float = 2.0) -> None:
+        self.rec = rec
+        self.delay = delay
+        self.timeout_s = timeout_s
+        self.requests: list[Any] = []
+
+    async def recommend_resources(self, request: Any) -> Recommendation:
+        self.requests.append(request)
+        if self.delay:
+            await asyncio.sleep(self.delay)
+        return self.rec
+
+
+@pytest.mark.asyncio
+async def test_auto_attach_happy_path_mutates_no_messages_and_never_retries(
+    tmp_path: Path, registries: Any
+) -> None:
+    session = _build_session(tmp_path, registries)
+    try:
+        await session._turn_lock.acquire()
+        session._operator_turn_open = True
+        session._context.messages.append(Message.user("Build a feature"))
+        count_before = len(session._context.messages)
+
+        assert session._auto_attach_team_from_classification("lopdev", "Build a feature") is True
+        assert session.active_team_name == "lopdev"
+        assert "Ship reviewed work together." in session._goal_state.team_brief
+        assert len(session._context.messages) == count_before
+        assert session._team_suggestions_eligible() is False
+        # Second call refuses: eligibility now fails closed after a real attach.
+        assert session._auto_attach_team_from_classification("lopdev", "Build a feature") is False
+    finally:
+        session._operator_turn_open = False
+        session._turn_lock.release()
+        await session.dispose()
+
+    rollback_session = _build_session(tmp_path, registries, directory=tmp_path / "rollback")
+    try:
+        await rollback_session._turn_lock.acquire()
+        rollback_session._operator_turn_open = True
+        rollback_session._context.messages.append(Message.user("Build a feature"))
+
+        original_attach = rollback_session.attach_team
+        calls: list[Any] = []
+
+        def _flaky_attach(team: Any, **kwargs: Any) -> Any:
+            calls.append(team)
+            if team is None:
+                return original_attach(team, **kwargs)
+            # Simulate a partial attach that raised mid-mutation.
+            rollback_session.active_team = team
+            rollback_session._goal_state.team_brief = "half-attached brief"
+            raise RuntimeError("simulated attach failure")
+
+        rollback_session.attach_team = _flaky_attach  # type: ignore[method-assign]
+        assert (
+            rollback_session._auto_attach_team_from_classification("lopdev", "Build a feature")
+            is False
+        )
+        # Best-effort rollback detached cleanly, and never-attached latch armed.
+        assert rollback_session.active_team is None
+        assert rollback_session._goal_state.team_brief == ""
+        assert rollback_session._team_ever_attached is True
+        assert len(calls) == 2
+
+        # Never retried on the same session.
+        assert (
+            rollback_session._auto_attach_team_from_classification("lopdev", "Build a feature")
+            is False
+        )
+        assert len(calls) == 2
+    finally:
+        rollback_session._operator_turn_open = False
+        rollback_session._turn_lock.release()
+        await rollback_session.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "no-turn-lock",
+        "non-operator-lock",
+        "abort-requested",
+        "disposed",
+        "assistant-replied",
+        "query-superseded",
+        "declined",
+        "side-conversation",
+        "unknown-team",
+        "partial-team-name",
+        "blank-team-name",
+    ],
+)
+async def test_auto_attach_guards_fail_closed_before_mutation(
+    tmp_path: Path, registries: Any, mode: str
+) -> None:
+    session = _build_session(tmp_path, registries, directory=tmp_path / mode)
+    lock_acquired = False
+    try:
+        text = "Build a feature"
+        team_name = "lopdev"
+        admitted = text
+        if mode != "no-turn-lock":
+            await session._turn_lock.acquire()
+            lock_acquired = True
+            session._operator_turn_open = True
+        session._context.messages.append(Message.user(text))
+
+        if mode == "non-operator-lock":
+            session._operator_turn_open = False
+        elif mode == "abort-requested":
+            session._abort_requested = True
+        elif mode == "disposed":
+            session._disposed = True
+        elif mode == "assistant-replied":
+            session._context.messages.append(
+                Message(role="assistant", content=[TextContent(text="Partial reply")])
+            )
+        elif mode == "query-superseded":
+            session._context.messages.append(Message.user("Different newer prompt"))
+            # Keep operator stamp ring at len 1 so ONLY guard 4 can catch this.
+            session._user_messages.clear()
+            session._user_messages.append(("m2", 1))
+        elif mode == "declined":
+            session._team_suggestions_declined = True
+        elif mode == "side-conversation":
+            session._side_conversation = True
+        elif mode == "unknown-team":
+            team_name = "does-not-exist"
+        elif mode == "partial-team-name":
+            team_name = "lop"
+        elif mode == "blank-team-name":
+            team_name = "   "
+
+        assert session._auto_attach_team_from_classification(team_name, admitted) is False
+        assert session.active_team is None
+        assert session._goal_state.team_brief == ""
+        assert session._team_ever_attached is False
+    finally:
+        session._disposed = False if mode == "disposed" else session._disposed
+        session._abort_requested = False
+        session._operator_turn_open = False
+        if lock_acquired and session._turn_lock.locked():
+            session._turn_lock.release()
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_real_prompt_auto_attach_lands_in_model_call_1_system_blocks(
+    tmp_path: Path, registries: Any
+) -> None:
+    from local_operator.tools.builtin import build_read_tool
+
+    team_tool = build_team_tool(ToolContext(cwd=str(tmp_path), team_registry=registries[1]))
+    assert team_tool is not None
+    stream = _text_stream()
+    session = _build_session(tmp_path, registries, tools=[team_tool, build_read_tool()])
+    classifier = _DelayedClassifier(Recommendation(resources=(_team_candidate_row(),)), delay=0.08)
+    try:
+        session._stream_fn = stream
+        hooks = session._knowledge_hooks
+        assert hooks is not None
+        assert callable(hooks.team_auto_attach)
+        hooks.classification_team_auto_attach = True
+        hooks.classification_team_auto_attach_timeout_s = 1.2
+        hooks.classification_wait_s = 0.02
+        hooks.classifier = classifier
+        # Embedder/index selection outlives classification+attach, like the live
+        # path (~1.7 s blocks vs ~0.5 s classify), so team_brief is read after attach.
+        hooks.index = cast(Any, _DelayedIndex(delay=0.4))
+        session._team_suggestions_eligible()  # memoize subagent bit on loop thread
+        # Warm the thread pool + cached roster so cold ``to_thread`` startup is
+        # not charged inside the timing window.
+        await session_factory._classification_request_async(hooks, "warmup")
+
+        await asyncio.wait_for(
+            session.prompt("Build a cross-cutting local-operator feature"), timeout=20
+        )
+        await asyncio.sleep(0.01)
+
+        assert len(classifier.requests) == 1
+        assert session.active_team_name == "lopdev"
+        assert len(stream.requests) >= 1
+        call_1_system = "\n".join(stream.requests[0].system_blocks)
+        assert "<team>" in call_1_system
+        assert "Ship reviewed work together." in call_1_system
+        assert "team:lopdev" not in call_1_system
+        assert "- team:" not in call_1_system
+        assert (
+            hooks.classification_team_auto_attach_watched_task_ids
+            == [hooks.classification_team_auto_attach_watched_task_ids[0]]
+            and len(hooks.classification_team_auto_attach_watched_task_ids) == 1
+        )
+        assert hooks.classification_team_auto_attach_watchers == set()
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_real_prompt_team_auto_attach_false_keeps_advisory_lines_and_no_attach(
+    tmp_path: Path, registries: Any
+) -> None:
+    from local_operator.tools.builtin import build_read_tool
+
+    team_tool = build_team_tool(ToolContext(cwd=str(tmp_path), team_registry=registries[1]))
+    assert team_tool is not None
+    stream = _text_stream()
+    session = _build_session(tmp_path, registries, tools=[team_tool, build_read_tool()])
+    classifier = _DelayedClassifier(Recommendation(resources=(_team_candidate_row(),)), delay=0.0)
+    try:
+        session._stream_fn = stream
+        hooks = session._knowledge_hooks
+        assert hooks is not None
+        hooks.classification_team_auto_attach = False
+        hooks.classification_wait_s = 0.5
+        hooks.classifier = classifier
+        hooks.index = cast(Any, _DelayedIndex(delay=0.0))
+        session._team_suggestions_eligible()
+        await session_factory._classification_request_async(hooks, "warmup")
+
+        await asyncio.wait_for(session.prompt("Build a local-operator feature"), timeout=20)
+
+        assert len(classifier.requests) == 1
+        assert session.active_team is None
+        assert session._team_ever_attached is False
+        call_1_system = "\n".join(stream.requests[0].system_blocks)
+        assert "- team:lopdev" in call_1_system
+        assert "<team>" not in call_1_system
+        assert hooks.classification_team_auto_attach_watched_task_ids == []
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_real_prompt_auto_attach_never_fires_after_turn_or_dispose(
+    tmp_path: Path, registries: Any
+) -> None:
+    # Turn finishes well before classifier answers: late answer must not attach.
+    stream = _text_stream()
+    session = _build_session(tmp_path, registries)
+    classifier = _DelayedClassifier(Recommendation(resources=(_team_candidate_row(),)), delay=0.35)
+    try:
+        session._stream_fn = stream
+        hooks = session._knowledge_hooks
+        assert hooks is not None
+        hooks.classification_team_auto_attach = True
+        hooks.classification_wait_s = 0.01
+        hooks.classification_team_auto_attach_timeout_s = 2.0
+        hooks.classifier = classifier
+        hooks.index = cast(Any, _DelayedIndex(delay=0.0))
+        saw_calls: list[tuple[str, bool]] = []
+        orig = session._auto_attach_team_from_classification
+
+        def _spy(name: str, query: str) -> bool:
+            result = orig(name, query)
+            saw_calls.append((name, result))
+            return result
+
+        hooks.team_auto_attach = _spy
+
+        await asyncio.wait_for(session.prompt("Build a local-operator feature"), timeout=20)
+        assert session.active_team is None
+        # Watcher fires when classifier finishes (~0.35s), AFTER the turn ended:
+        # Session's own guard must refuse the attach.
+        await asyncio.sleep(0.5)
+        assert saw_calls == [("lopdev", False)]
+        assert session.active_team is None
+    finally:
+        await session.dispose()
+
+    # Dispose while classification + watcher are still running: watchers cancelled
+    # with outstanding classification tasks and nothing attaches afterwards.
+    s2 = _build_session(tmp_path, registries, directory=tmp_path / "dispose-case")
+    slow = _DelayedClassifier(Recommendation(resources=(_team_candidate_row(),)), delay=1.0)
+    try:
+        s2._stream_fn = _text_stream()
+        hooks2 = s2._knowledge_hooks
+        assert hooks2 is not None
+        session_factory.attach_classification_dispose(s2, hooks2)
+        hooks2.classification_team_auto_attach = True
+        hooks2.classification_wait_s = 0.01
+        hooks2.classification_team_auto_attach_timeout_s = 5.0
+        hooks2.classifier = slow
+        hooks2.index = cast(Any, _DelayedIndex(delay=0.0))
+
+        prompt_task = asyncio.create_task(s2.prompt("Build a local-operator feature"))
+        await asyncio.sleep(0.08)
+        assert hooks2.classification_team_auto_attach_watchers
+        await s2.dispose()
+        assert hooks2.classification_team_auto_attach_watchers == set()
+        assert hooks2.classification_team_auto_attach_watched_task_ids == []
+        await asyncio.gather(prompt_task, return_exceptions=True)
+        assert slow.requests and not hooks2.classification_outstanding
+        assert s2.active_team is None
+    finally:
+        await s2.dispose()
