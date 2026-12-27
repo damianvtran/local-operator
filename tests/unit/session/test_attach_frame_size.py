@@ -712,6 +712,17 @@ _BOUNDED_COLLECTION_FIELDS = {
     # One replacement snapshot, never a per-turn receipt/history collection:
     # bounded conversation/token/anchor/kind plus a two-integer SQLite watermark.
     "attention": "latest outcome, one retained human reply and read watermark, not history",
+    # At most ONE pending location consent card per session, replaced whole on
+    # publish and cleared to None on settle/expiry (broker._prompt_snapshot).
+    # Fixed 12-key shape: constant kind/origin/status/prompt literals, two
+    # 13-digit ms timestamps, closed precision ("precise"/"approximate") and
+    # target_surface ("web"/"mobile"/"desktop") tokens, fixed 23-char
+    # request_id ("lr_"+20 hex) and 64-char nonce (token_hex(32)), plus
+    # session_id and target_device_id (browserId UUID / install id). Zero
+    # free-text query/label strings; cannot grow with conversation length or
+    # child count. Marginal _line_bytes cost at widest shape (16-char
+    # session_id, 64-char device id) measured at 471 B, paid from filler below.
+    "location_prompt": "one fixed-shape pending location card dict, cleared on settle",
     "context_breakdown": "one entry per tool; bounded by the tool inventory",
     # Issue #2014: three short identifiers (speaker / team / role_of_speaker),
     # REBUILT from the session on every refresh rather than appended to. It can
@@ -1671,6 +1682,22 @@ def _all_year_base_fixture(tmp_path_factory: pytest.TempPathFactory) -> dict[str
         ],
         "pending_gates_total": 20,
         "peer_cycle_display": _busy_peer_cycle_display(session_id="s1", epoch="e1"),
+        # The single pending remote location card at its widest producer shape
+        # (broker._prompt_snapshot: fixed literals, closed tokens, hex ids).
+        "location_prompt": {
+            "request_id": "lr_" + "0" * 20,
+            "session_id": "0123456789abcdef",
+            "kind": "fix",
+            "nonce": "a" * 64,
+            "created_at_ms": 1_799_000_000_000,
+            "expires_at_ms": 1_799_000_060_000,
+            "precision": "approximate",
+            "origin": "device_gps",
+            "target_surface": "desktop",
+            "target_device_id": "d_" + "0" * 62,
+            "status": "pending",
+            "prompt": "Share your location with Local Operator?",
+        },
         # Every switch kind refused at the publish clip, with a UUID-width
         # request id and the longest refusal code: the field's widest shape.
         "settings_results": {
@@ -1729,14 +1756,19 @@ def _all_year_base_fixture(tmp_path_factory: pytest.TempPathFactory) -> dict[str
         #    same frame with its default `{}` (2,812 - 1,554 B). Paid from
         #    free-text goal space (1,677 - 1,258 = 419).
         #
-        # All three preserve the instrument's TOTAL and its existing excess
+        # 4. `location_prompt` charges 471 B: real `sync_wire_payload` frame
+        #    with the widest populated card above minus the same frame with
+        #    `None` (2,144 - 1,673 B). Paid from title and goal filler (96 from
+        #    title -> 100, 375 from goal -> 44; free pool 615 -> 144 B).
+        #
+        # All four preserve the instrument's TOTAL and its existing excess
         # allowance rather than increasing a wire cap to hide the cost. The
         # charges are additive because the bytes they occupy are additive, so
         # taking each from the pool is the only way the worst-case TOTAL stays
         # where it has always been: leaving any charge out would leave its
         # field unbudgeted.
-        conversation_title="a" * 196,
-        goal="g" * 419,
+        conversation_title="a" * 100,
+        goal="g" * 44,
         cwd="/" + "d" * 500,
         **populated,
     )

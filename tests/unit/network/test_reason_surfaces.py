@@ -250,9 +250,49 @@ _DECLARED_RAW_READS: dict[tuple[str, str, str], tuple[int, str]] = {
     # operator token, ``answered_in_chat`` | ``moot``, validated against that set in
     # ``mobile/types.py`` and forwarded to the engine, where it picks the agent-facing
     # copy. It is never rendered to a person as a reason and carries no peer prose.
+    # Two reads now live under the outermost ``build_app`` qualname: the dial
+    # ``ask_dismiss`` token below, plus warm ``location_cancel``'s validated
+    # ``CANCEL_REASON_MAP`` token (closed map -> "cancelled"/"declined"/"os_denied",
+    # forwarded to the session handle, never rendered). The cold ``ask_dismiss``
+    # read moved into module-level ``_local_command_cold_paths`` (declared next),
+    # so ``build_app`` net count stayed 2 while its mix changed.
     ("local_operator/mobile/daemon.py", "build_app", "reason"): (
         2,
-        "ask_dismiss closed-set operator token (cold + dial arms), never rendered",
+        "dial ask_dismiss closed token, and warm location_cancel CANCEL_REASON_MAP token, "
+        "both forwarded to handlers and never rendered",
+    ),
+    # Moved verbatim out of ``build_app`` when cold paths were extracted into a
+    # module-level helper: the cold ``ask_dismiss`` closed-set reason token into
+    # ``dismiss_cold`` (picks agent-facing copy, never rendered to a person).
+    ("local_operator/mobile/daemon.py", "_local_command_cold_paths", "reason"): (
+        1,
+        "cold ask_dismiss closed-set token moved from build_app into dismiss_cold, never rendered",
+    ),
+    # ``location_cancel`` HTTP route forwarded to a live session: ``str()`` of
+    # ``validate_cancel_body``'s output (closed ``CANCEL_REASON_MAP`` values),
+    # passed as the ``reason=`` kwarg of ``location_cancel``, never rendered here.
+    ("local_operator/mobile/daemon.py", "_forward_location_command", "reason"): (
+        1,
+        "validate_cancel_body closed CANCEL_REASON_MAP token forwarded as kwarg, never rendered",
+    ),
+    # Error branch only: selects the machine error ``code`` token from broker
+    # ``reason``/``code``/``status`` (closed codes like ``not_target_device``,
+    # ``unverified_caller``) into JSON ``status``/``error``/``code`` fields with
+    # an HTTP status from ``_location_http_status_for`` — never a sentence.
+    ("local_operator/mobile/daemon.py", "_location_cancel_response_dict", "reason"): (
+        1,
+        "machine cancel error code mapped to JSON code fields and HTTP status, not a sentence",
+    ),
+    # ``str()`` normalisation of the cancel reason token into the canonical
+    # HMAC-signed courier frame dict BEFORE signing so daemon and runtime sign
+    # byte-identical fields; a wire frame key, never rendered text.
+    (
+        "local_operator/mobile/daemon.py",
+        "MobileDaemon._attach_location_courier_proof",
+        "reason",
+    ): (
+        1,
+        "str-normalised cancel token written into HMAC-signed wire frame dict, never rendered",
     ),
     # The Guard relay twin's consent card (L2d, ``mobile/guard_relay.consent_card``): the
     # ``str()`` normalises the queued prompt's reason TOKEN (``new_org`` | ``widened`` | ...,
@@ -272,10 +312,18 @@ _DECLARED_RAW_READS: dict[tuple[str, str, str], tuple[int, str]] = {
     # record's ``ended_reason`` exactly as a routed ``/jobs cancel`` reason is. It is
     # this device's operator prose about this device's child, never a peer's token;
     # the ack the surface renders is the handle's own ``detail`` ("paused").
+    # Four reads: the two above, plus ``location_cancel``'s two arms — (3) the
+    # closed reason token forwarded to ``cancel_location_request`` (``"cancelled"``
+    # or ``CANCEL_REASON_MAP`` values) and (4) ``str(out_d.get("reason") or st ...)``
+    # selecting the broker's machine refusal code (``not_target_device``,
+    # ``unverified_caller``, ``unknown_or_closed_request``) mapped to a closed
+    # ``code``/``status`` + HTTP status ``AckDetail`` fields. ``peer_reason_words``
+    # is mesh-link refusal vocabulary and would corrupt these domain tokens.
     ("local_operator/session/runtime/server.py", "RuntimeServer._dispatch", "reason"): (
-        2,
-        "ask_dismiss closed-set token, and child_pause's operator-typed stop note stamped "
-        "on the job record; neither is a peer code rendered raw",
+        4,
+        "ask_dismiss closed token, child_pause operator stop note, and location_cancel's "
+        "closed reason token plus broker machine refusal code mapped to status/code fields; "
+        "none is a peer code rendered raw",
     ),
     # The composer family's ack fold (``child_input``/``child_set_model``/``child_pause``):
     # ``detail`` is the sentence ``SubagentComms`` itself wrote for the outcome ("queued
