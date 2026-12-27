@@ -326,9 +326,7 @@ def test_operator_anchor_mismatch_names_a_file_only_peer_too(monkeypatch) -> Non
     row = readiness.operator_row(
         _member(),
         _facts(
-            operator=_peer_anchor(
-                _OLD_ANCHOR_KEY_ID, verify_only=True, level="operator-file-only"
-            )
+            operator=_peer_anchor(_OLD_ANCHOR_KEY_ID, verify_only=True, level="operator-file-only")
         ),
         peer_label="lop-remote-node-2",
     )
