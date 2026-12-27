@@ -8640,6 +8640,28 @@ class FrontendStateStore:
         frozen = self._freeze_for_install(state)
         subscribers = self._install(frozen)
         self._rebuild_derived(state)
+        self._fan_out_snapshot(state, subscribers, started, cpu_started)
+
+    def notify_current_snapshot(self) -> None:
+        """Finish a deferred viewer rollover without cloning or reinstalling state.
+
+        The owner may have advanced during history load. Capture the immutable
+        state and its audience together, then serialize outside the join lock.
+        Reinstalling even the current state would reset the follower's caches.
+        """
+        started, cpu_started = time.perf_counter(), _process_cpu_s()
+        with self._publish_lock:
+            state, subscribers = self._state, list(self._subscribers)
+        if subscribers:
+            self._fan_out_snapshot(state, subscribers, started, cpu_started)
+
+    def _fan_out_snapshot(
+        self,
+        state: FrontendSessionState,
+        subscribers: list[Callable[[FrontendUpdate], None]],
+        started: float,
+        cpu_started: float,
+    ) -> None:
         update = FrontendUpdate(
             epoch=state.epoch,
             sequence=state.sequence,
@@ -8776,18 +8798,17 @@ class FrontendStateStore:
         self._apply_update(update)
         return self.state
 
-    def apply_update_view(self, update: FrontendUpdate) -> PublicStateView:
+    def apply_update_view(self, update: FrontendUpdate, *, publish: bool = True) -> PublicStateView:
         """Apply ``update`` and return the result cloned lazily, field by field.
 
-        The same reducer, the same subscriber publication and the same
-        exceptions as :meth:`apply_update`; only the returned value differs. The
-        view captures the canonical state installed when the reducer returns,
-        which is the object ``apply_update``'s trailing ``state`` read clones.
+        ``publish=False`` folds a delta into a pending full rollover. Only the
+        fan-out is deferred: the same reducer and strict sequence check still
+        run, and the caller still sees the updated view and any resync debt.
         """
-        self._apply_update(update)
+        self._apply_update(update, publish=publish)
         return PublicStateView(self._state)
 
-    def _apply_update(self, update: FrontendUpdate) -> None:
+    def _apply_update(self, update: FrontendUpdate, *, publish: bool = True) -> None:
         """Apply one already-validated ordered delta from the runtime.
 
         A DEGRADED delta advances the sequence and touches nothing else. The
@@ -8802,9 +8823,10 @@ class FrontendStateStore:
         refusing it here would desynchronise this store from the transport's
         gap check and refuse every later delta. Recovering the shed fields is
         the SUBSCRIBER's job — ``AttachedSession`` forces a fresh ``frontend_sync``
-        off the same flag — which is why the delta is still published below: an
-        in-process subscriber and the resync path must see the same event, or
-        the two disagree about whether state is trustworthy.
+        off the same flag. An established stream still receives the degraded
+        delta. During a deferred bind the facade sees the flag directly, so a
+        missing body triggers the same resync without publishing ahead of the
+        first full snapshot.
         """
         started, cpu_started = time.perf_counter(), _process_cpu_s()
         if update.epoch != self._state.epoch or update.sequence != self._state.sequence + 1:
@@ -8829,7 +8851,8 @@ class FrontendStateStore:
             subscribers = self._install(
                 self._state.model_copy(update={"sequence": update.sequence})
             )
-            self._fan_out(subscribers, update, started, cpu_started, "apply-degraded")
+            if publish:
+                self._fan_out(subscribers, update, started, cpu_started, "apply-degraded")
             return
         # The roster is copied PER ROW below, and only for rows that changed: a
         # whole-``changes`` deep copy was ~2.5 ms of a 252-row delta on its own,
@@ -9091,7 +9114,8 @@ class FrontendStateStore:
                 if job.id in bodies or (job.id in recorded and recorded[job.id][1] is job)
             }
         self._todo_sequences = todo_sequences
-        self._fan_out(subscribers, update, started, cpu_started, "apply")
+        if publish:
+            self._fan_out(subscribers, update, started, cpu_started, "apply")
 
     def _reusable_job(
         self, job_id: str, prior: JobState | None, received: Any, update: FrontendUpdate

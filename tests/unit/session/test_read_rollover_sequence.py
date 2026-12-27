@@ -29,6 +29,7 @@ from local_operator.session.attached import READ_ATTACH_BUDGET_S
 from local_operator.session.frontend_state import (
     FrontendSessionState,
     FrontendSync,
+    FrontendUpdate,
     sync_wire_payload,
 )
 from tests.unit.session.test_ownerless_read import (
@@ -72,7 +73,9 @@ async def _send(owner: _FakeOwner, *frames: dict[str, Any]) -> None:
         await writer.drain()
 
 
-async def _assert_stream_survives(viewer: Any, owner: _FakeOwner) -> None:
+async def _assert_stream_survives(
+    viewer: Any, owner: _FakeOwner, frames: list[FrontendUpdate]
+) -> None:
     store = viewer._frontend_store
     assert store is not None
     client = viewer._client
@@ -85,6 +88,93 @@ async def _assert_stream_survives(viewer: Any, owner: _FakeOwner) -> None:
     assert client.connected, "a live connection was torn down over its own in-order delta"
     assert not viewer._recovering
     assert store.state.sequence == 3
+    # The owner may win or lose the race to fold delta 2 into the initial
+    # snapshot. Either way the full frame must lead a contiguous stream.
+    assert frames[0].changes["session_id"] == SESSION
+    assert [u.sequence for u in frames] in ([1, 2, 3], [2, 3])
+    assert all("session_id" not in u.changes for u in frames[1:])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["quiet", "buffered", "delta", "cancel", "refused"])
+async def test_desktop_warm_publishes_only_the_finished_rollover(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    """The opening stream is already listening. There may never be a next delta."""
+    await _seed(tmp_path)
+    owner = _FakeOwner(SESSION, tmp_path)
+    await owner.start()
+    _publish_live(tmp_path, owner)
+    viewer = await _cold_viewer(tmp_path)
+    loading, resume = asyncio.Event(), asyncio.Event()
+    load = viewer._load_frontend_history
+    frames: list[tuple[FrontendUpdate, bool, bool]] = []
+
+    async def hold_history(sync: FrontendSync) -> None:
+        loading.set()
+        await resume.wait()
+        if outcome == "refused":
+            raise ValueError("invalid history")
+        await load(sync)
+
+    def observe(update: FrontendUpdate) -> None:
+        # A sparse update at the rollover's sequence would make the renderer
+        # reject the full snapshot as stale. Observe every frame, not just full ones.
+        frames.append((update, viewer.is_cold, viewer.verified_at is not None))
+
+    monkeypatch.setattr(viewer, "_load_frontend_history", hold_history)
+    unsubscribe = viewer.subscribe_frontend_updates(observe)
+    second: list[FrontendUpdate] = []
+    unsubscribe_second = viewer.subscribe_frontend_updates(second.append)
+    warm = asyncio.create_task(viewer.warm_runtime())
+    try:
+        await _until(lambda: viewer._client is not None and bool(owner._writers), why="no dial")
+        delta = _delta(2)
+        delta["data"]["changes"] = {"active_duration_s": 12.5}
+        if outcome == "buffered":
+            await _send(owner, _sync(1), delta)
+        else:
+            await _send(owner, _sync(1))
+        await _until(loading.is_set, why="sync never reached history")
+        if outcome != "quiet":
+            if outcome != "buffered":
+                await _send(owner, delta)
+            await _until(lambda: viewer.frontend_state.sequence == 2, why="delta not applied")
+        assert viewer.is_cold and not frames and not second
+        if outcome == "cancel":
+            warm.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await warm
+            assert viewer.is_cold and not frames and not second
+            return
+        store = viewer._frontend_store
+        assert store is not None
+        current = store.state_reference()
+        resume.set()
+        await warm
+        if outcome == "refused":
+            assert viewer.is_cold and not frames and not second
+            return
+        ((update, cold, verified),) = frames
+        assert not cold and verified
+        assert update.changes["session_id"] == SESSION
+        assert update.sequence == (1 if outcome == "quiet" else 2)
+        assert update.changes["active_duration_s"] == (0.0 if outcome == "quiet" else 12.5)
+        assert store.state_reference() is current, "a rollover must not reinstall the snapshot"
+        if outcome != "quiet":
+            await _assert_stream_survives(viewer, owner, second)
+            assert [(u.sequence, c, v) for u, c, v in frames] == [
+                (2, False, True),
+                (3, False, True),
+            ]
+        assert second == [u for u, _, _ in frames]
+    finally:
+        warm.cancel()
+        await asyncio.gather(warm, return_exceptions=True)
+        unsubscribe()
+        unsubscribe_second()
+        await viewer.dispose()
+        await owner.stop()
 
 
 @pytest.mark.asyncio
@@ -95,13 +185,16 @@ async def test_a_late_landing_sync_keeps_the_deltas_behind_it(tmp_path: Path) ->
     await owner.start()
     _publish_live(tmp_path, owner)
     viewer = await _cold_viewer(tmp_path)
+    frames: list[FrontendUpdate] = []
+    unsubscribe = viewer.subscribe_frontend_updates(frames.append)
     try:
         assert await viewer.attach_existing(budget=0.2) is False
         assert viewer.attaching, "the read should have retained its dial"
         await _send(owner, _sync(1), _delta(2))
         await _until(lambda: not viewer.is_cold, why="the late sync never landed")
-        await _assert_stream_survives(viewer, owner)
+        await _assert_stream_survives(viewer, owner, frames)
     finally:
+        unsubscribe()
         await viewer.dispose()
         await owner.stop()
 
@@ -114,6 +207,8 @@ async def test_an_in_budget_read_sync_keeps_the_deltas_behind_it(tmp_path: Path)
     await owner.start()
     _publish_live(tmp_path, owner)
     viewer = await _cold_viewer(tmp_path)
+    frames: list[FrontendUpdate] = []
+    unsubscribe = viewer.subscribe_frontend_updates(frames.append)
     try:
         task = asyncio.create_task(viewer.attach_existing(budget=READ_ATTACH_BUDGET_S))
         await _until(lambda: owner.conns >= 1 and bool(owner._writers), why="no dial")
@@ -121,7 +216,8 @@ async def test_an_in_budget_read_sync_keeps_the_deltas_behind_it(tmp_path: Path)
         await _until(lambda: viewer._client is not None, why="no client")
         await _send(owner, _sync(1), _delta(2))
         assert await task is True
-        await _assert_stream_survives(viewer, owner)
+        await _assert_stream_survives(viewer, owner, frames)
     finally:
+        unsubscribe()
         await viewer.dispose()
         await owner.stop()
