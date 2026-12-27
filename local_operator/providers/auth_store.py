@@ -1136,9 +1136,7 @@ def _selection_lane() -> ThreadPoolExecutor:
     global _SELECTION_LANE
     with _SELECTION_LANE_LOCK:
         if _SELECTION_LANE is None:
-            _SELECTION_LANE = ThreadPoolExecutor(
-                max_workers=1, thread_name_prefix="lop-auth-read"
-            )
+            _SELECTION_LANE = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lop-auth-read")
         return _SELECTION_LANE
 
 
@@ -1910,6 +1908,13 @@ class AuthStore:
         # while still letting cold/idle sessions re-pick via reset-soonest.
         self._sticky_success_at: dict[tuple[str, str], float] = {}
         self._round_robin: dict[str, int] = {}
+        # Serializes the selection state the worker lane (``_rows_in_selection_order``)
+        # and the loop thread share: the ``_round_robin`` cursor, the
+        # ``_deprioritized`` marks and the selection order built from them. One
+        # re-entrant lock per store -- a store is independent state, and
+        # ``_selection_order`` nests ``_active_demotions`` and
+        # ``clear_deprioritized`` on the same thread.
+        self._selection_lock = threading.RLock()
         # A successful desktop account read identifies the person shown in the
         # UI. Keep row identity only, separate from anonymous request rotation.
         self._desktop_login: dict[str, tuple[int, int]] = {}
@@ -2371,7 +2376,14 @@ class AuthStore:
         else:
             self._conn.close()
         if self._usage_cache is not None:
-            self._usage_cache.close()
+            # A build without serialized sqlite (``threadsafety < 3``) keeps the
+            # routing reader thread-bound to the lane worker that opened it, so
+            # closing it from here raises ``ProgrammingError``; releasing an
+            # optional evidence reader can never fail a store close.
+            try:
+                self._usage_cache.close()
+            except Exception:  # noqa: BLE001 -- optional reader; close is best-effort
+                logger.debug("auth store close: usage cache close failed", exc_info=True)
             self._usage_cache = None
 
     @property
@@ -5980,8 +5992,9 @@ class AuthStore:
         base are one credential pool, so a demotion earned under one spelling
         must reorder the other's selection too.
         """
-        marks = self._deprioritized.setdefault(self._storage_id(provider), {})
-        marks[credential_id] = self._now_ms() + DEPRIORITIZE_TTL_MS
+        with self._selection_lock:
+            marks = self._deprioritized.setdefault(self._storage_id(provider), {})
+            marks[credential_id] = self._now_ms() + DEPRIORITIZE_TTL_MS
 
     def clear_deprioritized(
         self, provider: str, credential_id: int | Iterable[int] | None = None
@@ -5994,17 +6007,22 @@ class AuthStore:
         drop the marks belonging to rows in another tier that it never saw.
         """
         provider = self._storage_id(provider)
-        marks = self._deprioritized.get(provider)
-        if marks is None:
-            return
-        if credential_id is None:
-            self._deprioritized.pop(provider, None)
-            return
-        ids = {credential_id} if isinstance(credential_id, int) else {int(i) for i in credential_id}
-        for one in ids:
-            marks.pop(one, None)
-        if not marks:
-            self._deprioritized.pop(provider, None)
+        with self._selection_lock:
+            marks = self._deprioritized.get(provider)
+            if marks is None:
+                return
+            if credential_id is None:
+                self._deprioritized.pop(provider, None)
+                return
+            ids = (
+                {credential_id}
+                if isinstance(credential_id, int)
+                else {int(i) for i in credential_id}
+            )
+            for one in ids:
+                marks.pop(one, None)
+            if not marks:
+                self._deprioritized.pop(provider, None)
 
     def _active_demotions(self, provider: str) -> set[int]:
         """Ids still demoted, dropping any whose TTL has passed.
@@ -6022,18 +6040,45 @@ class AuthStore:
         # all-demoted branches only clear marks outside ``read_only``.
         lend = set(current_lend_demotions())
         provider = self._storage_id(provider)
-        marks = self._deprioritized.get(provider)
-        if not marks:
-            return lend
-        now = self._now_ms()
-        for cid in [cid for cid, until in marks.items() if until <= now]:
-            marks.pop(cid, None)
-        if not marks:
-            self._deprioritized.pop(provider, None)
-            return lend
-        return set(marks) | lend
+        with self._selection_lock:
+            marks = self._deprioritized.get(provider)
+            if not marks:
+                return lend
+            now = self._now_ms()
+            # Snapshot before popping: iterating the live dict while removing
+            # expired marks works on CPython but is not a contract, and a loop
+            # thread may be adding a mark to the same dict right here.
+            for cid, until in list(marks.items()):
+                if until <= now:
+                    marks.pop(cid, None)
+            if not marks:
+                self._deprioritized.pop(provider, None)
+                return lend
+            return set(marks) | lend
 
     def _selection_order(
+        self,
+        rows: list[StoredCredential],
+        provider: str,
+        session_id: str | None,
+        *,
+        read_only: bool = False,
+        model_id: str = "",
+    ) -> list[StoredCredential]:
+        """The selection order for ``rows``, serialized against the worker lane.
+
+        ``_rows_in_selection_order`` runs this on the ``lop-auth-read`` worker
+        while loop-thread callers still run it inline, and the body reads then
+        writes shared selection state (the ``_round_robin`` cursor, the
+        ``_deprioritized`` marks). One re-entrant lock per store owns every
+        access to that state, so a concurrent mutate cannot race the read.
+        """
+        with self._selection_lock:
+            return self._selection_order_locked(
+                rows, provider, session_id, read_only=read_only, model_id=model_id
+            )
+
+    def _selection_order_locked(
         self,
         rows: list[StoredCredential],
         provider: str,
@@ -7660,29 +7705,41 @@ class AuthStore:
         question once per rung (the serve-stall dump of 2026-12-25 caught the
         loop thread inside ``usage_cache.close`` from the voice probe's
         ``has_persisted_credential``). A worker thread is safe for both: the
-        store's connection is ``check_same_thread=False`` behind its mutex, and
-        the usage cache's read-only handle is opened with
-        ``check_same_thread=False`` too because its owner may close it from the
-        loop. The caller gets the unfiltered rows too, because the tiers branch
-        on whether their tier held anything.
+        store's connection is ``check_same_thread=False`` behind the mutex
+        ``_SerializedConnection`` holds, and the usage cache's read-only routing
+        reader is opened with ``check_same_thread=False`` too
+        (``usage_cache._SHARE_ACROSS_THREADS``) so the handle this worker opened
+        may be closed from the loop by ``AuthStore.close`` -- it has no mutex of
+        its own; it is only ever touched by the one lane worker and that close.
+        Both rest on sqlite's serialized build: under ``threadsafety < 3`` the
+        handles stay thread-bound, the lane's single worker keeps its own reads
+        and per-tier closes on one thread, and the cross-thread closes such a
+        build can raise on (``AuthStore.close``; ``_reset_candidates``' finally
+        when a loop-thread caller closes a handle a worker opened) swallow the
+        ``ProgrammingError``. The caller gets the unfiltered rows too, because
+        the tiers branch on whether their tier held anything.
         """
 
         def read() -> tuple[list[StoredCredential], list[StoredCredential]]:
-            rows = self._usable_key_rows(
-                provider,
-                credential_type,
-                source,
-                ignore_demotions=ignore_demotions,
-                model_id=model_id,
-                session_id=session_id,
-                exclude_keys=exclude_keys,
-                exclude_credential_ids=exclude_credential_ids,
-            )
-            if exclude_source is not None:
-                rows = [row for row in rows if row.data.get("source") != exclude_source]
-            ordered = self._selection_order(
-                rows, provider, session_id, read_only=read_only, model_id=model_id
-            )
+            # One critical section for the whole selection: the row filter and
+            # the order it produces must see the same demotion marks, and the
+            # round-robin cursor / mark sweep inside are shared with the loop.
+            with self._selection_lock:
+                rows = self._usable_key_rows(
+                    provider,
+                    credential_type,
+                    source,
+                    ignore_demotions=ignore_demotions,
+                    model_id=model_id,
+                    session_id=session_id,
+                    exclude_keys=exclude_keys,
+                    exclude_credential_ids=exclude_credential_ids,
+                )
+                if exclude_source is not None:
+                    rows = [row for row in rows if row.data.get("source") != exclude_source]
+                ordered = self._selection_order(
+                    rows, provider, session_id, read_only=read_only, model_id=model_id
+                )
             return rows, ordered
 
         return await asyncio.get_running_loop().run_in_executor(

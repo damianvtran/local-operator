@@ -40,13 +40,15 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from typing import Any
 
 
 def build_fixture(root: Path, sessions: int, turns: int, pad: int) -> None:
-    from local_operator.session import index_read_model, transcript_index as ti
+    from local_operator.session import index_read_model
+    from local_operator.session import transcript_index as ti
     from local_operator.session.transcript import TRANSCRIPT_FILENAME, TranscriptEntry
 
-    def line(eid: str, ts: float, etype: str, payload: dict) -> bytes:
+    def line(eid: str, ts: float, etype: str, payload: dict[str, Any]) -> bytes:
         return (
             TranscriptEntry(id=eid, ts=ts, type=etype, payload=payload).to_json().encode() + b"\n"
         )
@@ -117,7 +119,7 @@ def build_fixture(root: Path, sessions: int, turns: int, pad: int) -> None:
     index_read_model.reset_for_tests()
 
 
-def measure(root: Path, sessions: int, limit_turns: int, fanout: int) -> dict:
+def measure(root: Path, sessions: int, limit_turns: int, fanout: int) -> dict[str, Any]:
     from local_operator.session import condensed_reader, index_read_model, open_io
     from local_operator.session import transcript_index as ti
 
@@ -133,9 +135,12 @@ def measure(root: Path, sessions: int, limit_turns: int, fanout: int) -> dict:
         while not stop.is_set():
             frames = sys._current_frames()
             for th in threading.enumerate():
-                if not (th.name.startswith("asyncio_") or th.name.startswith("lop-io")):
+                ident = th.ident
+                if ident is None or not (
+                    th.name.startswith("asyncio_") or th.name.startswith("lop-io")
+                ):
                     continue
-                frame = frames.get(th.ident)
+                frame = frames.get(ident)
                 while frame is not None:
                     name = frame.f_code.co_filename
                     if "condensed_reader" in name or name.endswith("session/transcript.py"):
@@ -144,7 +149,7 @@ def measure(root: Path, sessions: int, limit_turns: int, fanout: int) -> dict:
                     frame = frame.f_back
             time.sleep(0.005)
 
-    async def main() -> dict:
+    async def main() -> dict[str, Any]:
         loop = asyncio.get_running_loop()
         lags: list[float] = []
         done = asyncio.Event()
@@ -199,7 +204,7 @@ def measure(root: Path, sessions: int, limit_turns: int, fanout: int) -> dict:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     parser.add_argument("--fixture", type=Path, help="fixture root (default: a fresh temp dir)")
     parser.add_argument("--sessions", type=int, default=8)
     parser.add_argument("--turns", type=int, default=8)

@@ -8,6 +8,7 @@ does NOT count as well as what does, on a real ``AuthStore`` over a temp db.
 
 from __future__ import annotations
 
+import sqlite3
 import time
 from pathlib import Path
 from typing import Any, Iterator
@@ -307,3 +308,27 @@ async def test_the_probe_reads_its_tiers_off_the_loop(
     assert await store.has_persisted_credential("elevenlabs") is True
     assert probe.names() == {"_usable_key_rows", "_selection_order"}
     assert probe.blocked == []
+
+
+def test_a_thread_bound_usage_cache_close_cannot_fail_the_store_close(
+    store: AuthStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On sqlite ``threadsafety < 3`` the routing reader stays thread-bound.
+
+    Closing it from the loop then raises ``ProgrammingError`` (the handle was
+    opened on the ``lop-auth-read`` worker); releasing an optional evidence
+    reader may never fail ``AuthStore.close``.
+    """
+
+    class _ThreadBoundCache:
+        closed = False
+
+        def close(self) -> None:
+            self.closed = True
+            raise sqlite3.ProgrammingError("SQLite objects created in a thread can only be used")
+
+    cache = _ThreadBoundCache()
+    monkeypatch.setattr(store, "_usage_cache", cache)
+    store.close()
+    assert cache.closed is True
+    assert store.closed is True

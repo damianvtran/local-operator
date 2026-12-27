@@ -260,6 +260,57 @@ async def test_unbound_offload_runs_on_the_bounded_open_lane_not_the_default_exe
 
 
 @pytest.mark.asyncio
+async def test_blocking_offload_never_occupies_the_bounded_parse_lane() -> None:
+    """A blocking call must not saturate ``lop-io-open`` against unbound reads.
+
+    ``SessionOwner.locate`` is synchronous by contract and its remote
+    implementation is a relay round trip bounded at 5 s; offloaded onto the
+    two-worker parse lane, two concurrent remote attaches held both workers and
+    every unbound read queued behind them (measured 884-951 ms wait against
+    27-72 ms for a bound read).
+    """
+    loop = asyncio.get_running_loop()
+    release = threading.Event()
+    entered = [asyncio.Event() for _ in range(open_io._FALLBACK_WORKERS)]
+    names: list[str] = []
+
+    def hold(slot: int) -> str:
+        names.append(threading.current_thread().name)
+        loop.call_soon_threadsafe(entered[slot].set)
+        _hold_until(release)
+        return f"blocked-{slot}"
+
+    blockers = [
+        asyncio.create_task(open_io.offload_blocking(hold, slot)) for slot in range(len(entered))
+    ]
+    try:
+        for event in entered:
+            await asyncio.wait_for(event.wait(), _WAIT)
+        started = time.monotonic()
+        lane = await asyncio.wait_for(
+            open_io.offload(lambda: threading.current_thread().name), timeout=2.0
+        )
+        elapsed = time.monotonic() - started
+        assert lane.startswith("lop-io-open_")
+        assert elapsed < 1.0
+    finally:
+        release.set()
+        assert await asyncio.gather(*blockers) == [
+            f"blocked-{slot}" for slot in range(len(entered))
+        ]
+    assert len(names) == open_io._FALLBACK_WORKERS
+    assert not any(name.startswith("lop-io-open") for name in names)
+
+    # A parse lane bound by the caller is ignored too: a socket wait must never
+    # hold the snapshot lane either.
+    async def fail_if_called(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("offload_blocking used the bound parse lane")
+
+    with open_io.use_worker(fail_if_called):
+        assert await open_io.offload_blocking(lambda: "blocking-lane") == "blocking-lane"
+
+
+@pytest.mark.asyncio
 async def test_worker_trace_fails_open_and_does_not_sample_unscoped_opens(
     output: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

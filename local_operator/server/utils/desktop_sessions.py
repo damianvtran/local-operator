@@ -1002,6 +1002,13 @@ def _open_io_lane(
 
     A PEER'S conversation is answered by the owner over the wire, so its reads
     keep the fallback lane instead (same rule as the ``acquire`` binding).
+
+    CONTEXTVAR LEAKAGE: ``use_worker`` sets a ContextVar, and every task created
+    inside this decorated route (``asyncio.create_task`` / an executor hop) copies
+    the context -- so a task the route spawns and leaves behind keeps this lane
+    binding after the ``with`` block exits (see ``open_io.use_worker``). Fine for
+    the bounded reads these three routes start; do not spawn long-lived
+    background work from inside them.
     """
 
     @functools.wraps(method)
@@ -15008,3 +15015,12 @@ class DesktopSessions:
         # Every bridge is gone, so no open can await a build any more; drop the
         # queued ones rather than let the interpreter's exit join run them.
         shutdown_snapshot_pool()
+        # The lazy process-wide lanes these reads start go with the host too, so a
+        # serve stop (or a closed TestClient) leaves no worker still running
+        # reads nobody will await: ``open_io``'s unbound lane and the auth tier
+        # lane (imported here, not at module load, to keep this module's import
+        # graph free of the providers package). Both restart lazily on next use.
+        open_io.shutdown_fallback_pool()
+        from local_operator.providers.auth_store import shutdown_selection_lane
+
+        shutdown_selection_lane()

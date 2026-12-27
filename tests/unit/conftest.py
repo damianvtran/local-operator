@@ -167,3 +167,24 @@ def _vpn_never_reaches_supervisor(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(vpn_install, "_launchctl", forbidden_launchctl, raising=False)
     monkeypatch.setattr(vpn_install, "_systemctl", forbidden_systemctl, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _release_lazy_io_lanes() -> Iterator[None]:
+    """Release the process-wide worker lanes a unit cell may have started.
+
+    ``open_io``'s unbound parse lane (``lop-io-open``) and ``auth_store``'s
+    tier-read lane (``lop-auth-read``) are module-level pools created on first
+    use and shared by the whole process, so their idle workers would outlive
+    the cell that started them and be reported against it -- the same leak
+    ``shutdown_snapshot_pool`` closes for the desktop snapshot pool. Looked up
+    through ``sys.modules`` so a cell that never touched a lane pays nothing
+    and nothing is imported just to shut it down.
+    """
+    yield
+    open_io_module: Any = sys.modules.get("local_operator.session.open_io")
+    if open_io_module is not None:
+        open_io_module.shutdown_fallback_pool(wait=True)
+    auth_store_module: Any = sys.modules.get("local_operator.providers.auth_store")
+    if auth_store_module is not None:
+        auth_store_module.shutdown_selection_lane(wait=True)

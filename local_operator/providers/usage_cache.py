@@ -815,13 +815,18 @@ class UsageCacheStore:
                 logger.debug("usage cache: failed routing reader close", exc_info=True)
 
     def close(self) -> None:
-        if self._conn is not None:
-            self._conn.close()
-            self._conn = None
+        # Drop the reference FIRST: on a sqlite build without serialized threads
+        # the handle is bound to the thread that opened it (the auth lane's
+        # worker), so a close from the loop raises ``ProgrammingError`` -- the
+        # store must not be left holding a half-closed handle afterwards. The
+        # deallocator closes the connection without that thread check.
+        conn, self._conn = self._conn, None
         self._conn_identity = None
         # AuthStore closes its optional reader after each ranking. Retry a
         # temporary availability failure on the NEXT ranking, never per account.
         self._routing_read_unavailable = False
+        if conn is not None:
+            conn.close()
 
     @property
     def db_path(self) -> Path:
