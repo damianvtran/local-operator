@@ -405,31 +405,31 @@ def _read_only_store_unavailable(store: Any) -> bool:
 def local_anchor_identity() -> dict[str, str]:
     """This device's operator anchor identity — public data only; never raises.
 
-    ``{"key_id", "spki_fp"}`` from
+    ``{"key_id"}`` from
     :func:`local_operator.network.approvals.local_anchor_trio` — THE reader the
     onboarding request files its anchor trio with, over
     ``operator.trust.load_local_anchor`` (the installed, usable anchor first; the
-    staged statement after it). A peer is compared against the pair a NEW
+    staged statement after it). A peer is compared against the key a NEW
     approval would PLANT there; a second reader here would name a key the
     approval does not install.
 
-    Both values are public anchor data — the values ``lop operator anchor export``
+    The key id is public anchor data — the value ``lop operator anchor export``
     prints to compare, the same convention ``mirror_authority.state_fact``
-    follows for ``key_id`` — never key material. ``""`` means "not knowable
-    here": an anchor that cannot be read is never a mismatch.
+    follows — never key material. The short grouped fingerprint a person reads is
+    DERIVED from it here (:func:`_short_anchor_fp`), so the value PRINTED is the
+    digest that was COMPARED, never a separate claimed one (review round 1,
+    MINOR-2). ``""`` means "not knowable here": an anchor that cannot be read is
+    never a mismatch.
     """
     try:
         from local_operator.network.approvals import local_anchor_trio
 
         trio = local_anchor_trio()
     except Exception:  # noqa: BLE001 — an unreadable anchor is not knowable, not a crash
-        return {"key_id": "", "spki_fp": ""}
+        return {"key_id": ""}
     if not isinstance(trio, Mapping):
-        return {"key_id": "", "spki_fp": ""}
-    return {
-        "key_id": _bounded(trio.get("key_id") or "", 80),
-        "spki_fp": _bounded(trio.get("spki_fp") or "", 40),
-    }
+        return {"key_id": ""}
+    return {"key_id": _bounded(trio.get("key_id") or "", 80)}
 
 
 def _short_anchor_fp(key_id: str) -> str:
@@ -455,14 +455,16 @@ def operator_fact() -> dict[str, Any]:
     ``operator-presence`` and still hold no key, because the anchor says which
     backend the OPERATOR's machine uses, not what this machine has.
 
-    ``anchor_key_id``/``anchor_spki_fp`` (ADDITIVE ON THE WIRE, 2026-12-26): the
-    public identity of THIS device's operator anchor, from the same reader an
-    onboarding request names its anchor with (:func:`local_anchor_identity`).
-    A signed approval is verified against the anchor INSTALLED THERE, so a peer
-    pinning another key refuses every signature this device makes; a viewer needs
-    both identities to see that (:func:`operator_row`'s mismatch row). Absent
-    from an older peer's answer and ``""`` when no anchor is readable: a reader
-    takes either as "not knowable", never as a mismatch.
+    ``anchor_key_id`` (ADDITIVE ON THE WIRE, 2026-12-26): the public key id of
+    THIS device's operator anchor, from the same reader an onboarding request
+    names its anchor with (:func:`local_anchor_identity`). A signed approval is
+    verified against the anchor INSTALLED THERE, so a peer pinning another key
+    refuses every signature this device makes; a viewer needs both key ids to see
+    that (:func:`operator_row`'s mismatch row) and derives the fingerprints it
+    prints from those same ids. Absent from an older peer's answer and ``""``
+    when no anchor is readable: a reader takes either as "not knowable", never as
+    a mismatch. Nothing else travels: a fingerprint beside the id would be a
+    second source for one digest, free to disagree with the key compared.
     """
     identity = local_anchor_identity()
     try:
@@ -478,7 +480,6 @@ def operator_fact() -> dict[str, Any]:
             "presence": False,
             "verify_only": False,
             "anchor_key_id": identity["key_id"],
-            "anchor_spki_fp": identity["spki_fp"],
         }
     level = _bounded(report.get("level") or "unreported", 60)
     installed_levels = ("operator-presence", "operator-file-only")
@@ -495,7 +496,6 @@ def operator_fact() -> dict[str, Any]:
         "presence": bool(report.get("presence")),
         "verify_only": verify_only,
         "anchor_key_id": identity["key_id"],
-        "anchor_spki_fp": identity["spki_fp"],
     }
 
 
@@ -4112,21 +4112,33 @@ def _anchor_mismatch_row(
     and an absent key on EITHER side is "not knowable" — ``None`` here, so the row
     reads byte-for-byte as it always has: never a mismatch, no new ok-claim either.
 
-    DIRECTION decides the sentence, because the side that PINS the other key is the
-    side whose anchor must be replaced: a verify-only peer is a node pinning an
-    anchor (that peer is set up again); a peer that signs is the operator's own
-    device, so the stale anchor is this device's.
+    DIRECTION comes from WHO CAN SIGN, never from the peer's ``verify_only`` alone
+    (review round 1, MAJOR-1): a verify-only VIEWER (a node running ``ready``) looking
+    at a verify-only node is two nodes pinning different anchors, and naming the
+    peer as the stale side there was a false FAIL whose remedy re-planted the same
+    key. ``self_signs`` is this host's own answer — the ``_can_sign_here`` probe that
+    produces ``verify_only`` in :func:`operator_fact` — and ``peer_signs`` is the
+    peer's ``verify_only`` inverted, since a host that is not verify-only holds the
+    private half for the anchor it names. Exactly ONE signer means the other side
+    pins the stale anchor; both or neither means this report cannot say which, and
+    the row then names both fingerprints and claims no side.
+
+    Both displayed fingerprints are derived from the key ids that were COMPARED
+    (:func:`_short_anchor_fp`): a fingerprint printed beside the compared digest
+    could only disagree with it (review round 1, MINOR-2).
     """
     peer_key_id = _bounded(fact.get("anchor_key_id") or "", 80).strip()
-    own = local_anchor_identity()
-    own_key_id = own["key_id"]
+    own_key_id = local_anchor_identity()["key_id"]
     if not peer_key_id or not own_key_id or peer_key_id == own_key_id:
         return None
-    peer_fp = _bounded(fact.get("anchor_spki_fp") or "", 40).strip() or _short_anchor_fp(
-        peer_key_id
-    )
-    own_fp = own["spki_fp"] or _short_anchor_fp(own_key_id)
-    if fact.get("verify_only"):
+    peer_fp = _short_anchor_fp(peer_key_id)
+    own_fp = _short_anchor_fp(own_key_id)
+    # The host probe runs ONLY on the mismatch branch — a healthy report pays no
+    # keychain read — and asks about the key this device names as its own anchor:
+    # a staged-only statement cannot borrow whatever other key the host holds.
+    self_signs = _can_sign_here(own_key_id)
+    peer_signs = not fact.get("verify_only")
+    if self_signs and not peer_signs:
         detail = (
             f"operator authority on {peer_label} is pinned to a different operator key: "
             f"the anchor installed there is {peer_fp}, this device's operator anchor is "
@@ -4137,11 +4149,11 @@ def _anchor_mismatch_row(
             # §2.9: a product action, never a terminal command. A NEW approval is what
             # re-installs the anchor this device holds now.
             f"ask Local Operator to set up operator authority on {peer_label} again "
-            "(one approval, answered with Touch ID, and one admin password prompt): the "
-            "new approval installs this device's current operator key there, then "
-            "approvals for offloaded work can be answered from your devices"
+            "(one approval and one admin password prompt): the new approval installs "
+            "this device's current operator key there, then approvals for offloaded "
+            "work can be answered from your devices"
         ]
-    else:
+    elif peer_signs and not self_signs:
         detail = (
             f"operator authority on {peer_label} signs with a different operator key "
             f"than the anchor installed here: {peer_label} signs with {peer_fp}, while "
@@ -4150,9 +4162,22 @@ def _anchor_mismatch_row(
         )
         remedies = [
             f"ask Local Operator to set up operator authority on this machine again "
-            f"from {peer_label} (one approval, answered with Touch ID, and one admin "
-            f"password prompt): the new approval pins {peer_label}'s operator key here, "
-            "then approvals for offloaded work can be answered from your devices"
+            f"from {peer_label} (one approval and one admin password prompt): the new "
+            f"approval pins {peer_label}'s operator key here, then approvals for "
+            "offloaded work can be answered from your devices"
+        ]
+    else:
+        # NEITHER side signs (two nodes) or BOTH do (two operator devices): this
+        # report cannot tell which anchor is the stale one, so it claims neither.
+        detail = (
+            f"this device pins {own_fp}, {peer_label} pins {peer_fp} — only one of them "
+            "can be the operator's current key, so an approval for offloaded work can "
+            "verify on only one of the two"
+        )
+        remedies = [
+            "compare those two fingerprints with the key you sign approvals with, then "
+            "ask Local Operator to set up operator authority on whichever side does "
+            "not match (one approval and one admin password prompt)"
         ]
     return _capability_row(
         device_id=member.device_id,
