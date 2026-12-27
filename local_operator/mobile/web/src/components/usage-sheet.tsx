@@ -44,9 +44,9 @@ import { cn } from "../lib/cn";
 import {
 	accountKey, buildUsageModel, countdown, nextUltraResetAt, refreshPhase, resetAttemptBusy, resetAttemptDone,
 	resetAttemptSettled, resetAttemptStart, resetFlowCancel, resetFlowConfirm,
-	resetFlowSettle, resetFlowStart, resetFlowLate, resetOutcomeKey, resetRefreshPhase, resetTarget,
+	resetFlowSettle, resetFlowStart, resetFlowLate, resetOutcomeKey, resetRefreshPhase, resetTarget, runRateAnchorId,
 	RESET_ATTEMPTS_EMPTY, RESET_FLOW_IDLE,
-	type RefreshPhase, type ResetAttempts, type ResetFlow, type ResetTarget, type UsageAccount, type UsageRow,
+	type RefreshPhase, type ResetAttempts, type ResetFlow, type ResetTarget, type SpendRunRateSummary, type UsageAccount, type UsageRow,
 } from "./usage-sheet.model";
 
 const t = messageRuntime.t;
@@ -173,7 +173,8 @@ function Bar({ row, dim, valueText }: { row: UsageRow; dim: boolean; valueText: 
 	</div>;
 }
 
-function LimitRow({ row, dim, now, locale }: { row: UsageRow; dim: boolean; now: number; locale: string }) {
+function LimitRow({ row, dim, now, locale, runRate }: { row: UsageRow; dim: boolean; now: number; locale: string; runRate?: SpendRunRateSummary | null }) {
+	const [hintOpen, setHintOpen] = useState(false);
 	const label = rowLabel(row);
 	const value = amountText(row);
 	// Python's tone "unknown" means "no fraction to judge against", not "nothing
@@ -184,6 +185,8 @@ function LimitRow({ row, dim, now, locale }: { row: UsageRow; dim: boolean; now:
 	const tone = row.limit.unlimited || row.tone === "unknown" ? "" : toneWord(row.tone);
 	const reset = validTime(row.limit.resets_at_ms) ? row.limit.resets_at_ms : null;
 	const resetText = reset !== null ? countdownText(reset, now) : null;
+	const detail = typeof row.limit.detail === "string" && row.limit.detail.trim() !== "" ? row.limit.detail : null;
+	const detailHint = typeof row.limit.detail_hint === "string" && row.limit.detail_hint.trim() !== "" ? row.limit.detail_hint : null;
 	const a11y = tone
 		? resetText !== null ? t("relay.shell.usage.row_a11y_reset", { label, value, tone, reset: resetText }) : t("relay.shell.usage.row_a11y", { label, value, tone })
 		: resetText !== null ? t("relay.shell.usage.row_a11y_bare_reset", { label, value, reset: resetText }) : t("relay.shell.usage.row_a11y_bare", { label, value });
@@ -193,13 +196,75 @@ function LimitRow({ row, dim, now, locale }: { row: UsageRow; dim: boolean; now:
 			<span className="shrink-0 font-mono text-mono-sm tabular-nums text-ink-muted">{value}</span>
 		</div>
 		<Bar row={row} dim={dim} valueText={a11y} />
+		{detail !== null && (detailHint !== null ? (
+			<div className="flex min-w-0 items-start gap-1.5 text-meta text-ink-dim">
+				<p className="min-w-0 flex-1 break-words" title={detailHint}>{detail}</p>
+				<button type="button" onClick={() => setHintOpen((open) => !open)} aria-expanded={hintOpen}
+					aria-label={t("relay.shell.usage.detail_hint_label")} title={detailHint}
+					className="-my-3 inline-flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-xs text-ink-dim hover:text-ink-muted"
+					data-testid="detail-hint-toggle">
+					<svg aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" className="h-3.5 w-3.5">
+						<circle cx="8" cy="8" r="6.5" />
+						<path d="M8 7.2v3.6" strokeLinecap="round" />
+						<circle cx="8" cy="5.1" r="0.8" fill="currentColor" stroke="none" />
+					</svg>
+				</button>
+			</div>
+		) : <p className="min-w-0 break-words text-meta text-ink-dim">{detail}</p>)}
+		{detail !== null && detailHint !== null && hintOpen && (
+			<p className="min-w-0 break-words text-meta text-ink-muted" data-testid="detail-hint">{detailHint}</p>
+		)}
 		{(tone || reset !== null) && <div className="flex min-w-0 items-center justify-between gap-3 text-meta">
 			<span className={cn("min-w-0 truncate", row.tone === "exhausted" && !dim ? "text-danger" : "text-ink-dim")}>{tone}</span>
 			{reset !== null && <ResetToggle at={reset} now={now} locale={locale} />}
 		</div>}
 		{row.kind === "paid" && row.limit.available === false && <p className="text-meta text-danger"><span aria-hidden>✕ </span>{t("relay.shell.usage.blocked")}</p>}
 		{row.kind === "paid" && row.limit.available === null && <p className="text-meta text-ink-dim">{t("relay.shell.usage.eligibility_unknown")}</p>}
+		{runRate && <SpendRunRateRow rate={runRate} locale={locale} />}
 	</div>;
+}
+
+/** Narrow currency amount for rate suffixes: `$412.18`, never a long localized
+ *  currency word (`دولار أمريكي`) repeated before `/day` and `/mo`. */
+function compactUsd(value: number, locale: string): string {
+	const rounded = Math.round(value * 100) / 100;
+	const options: Intl.NumberFormatOptions = {
+		style: "currency", currency: "USD", currencyDisplay: "narrowSymbol",
+		minimumFractionDigits: 2, maximumFractionDigits: 2,
+	};
+	try { return new Intl.NumberFormat(locale, options).format(rounded); }
+	catch { return new Intl.NumberFormat(undefined, options).format(rounded); }
+}
+
+/** Attached run-rate lane at the bottom of its anchor spend row: label left,
+ *  `/day · /mo` pair right when both fit on one line; `flex-wrap` lets the pair
+ *  drop whole onto a second line on narrow/locale widths instead of squeezing
+ *  the label to 0px or overflowing the card horizontally. Scope hint for screen
+ *  readers only (attachment under the anchor row carries scope visually). */
+function SpendRunRateRow({ rate, locale }: { rate: SpendRunRateSummary; locale: string }) {
+	const scopeHint = rate.scope === "key"
+		? t("relay.shell.usage.run_rate_scope_key")
+		: t("relay.shell.usage.run_rate_scope_account");
+	const dailyAmount = compactUsd(rate.dailyUsd, locale);
+	const monthlyAmount = compactUsd(rate.monthlyUsd, locale);
+	return (
+		<div
+			role="group"
+			aria-label={t("relay.shell.usage.daily_run_rate")}
+			className="flex min-w-0 flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5"
+			data-run-rate=""
+		>
+			<span className="min-w-0 text-meta text-ink-muted" data-testid="run-rate-label">
+				{t("relay.shell.usage.daily_run_rate")}
+			</span>
+			<span className="ms-auto whitespace-nowrap font-mono text-mono-sm tabular-nums" data-testid="run-rate-amounts">
+				<span className="text-ink-muted">{t("relay.shell.usage.run_rate_per_day_amount", { amount: dailyAmount })}</span>
+				<span className="text-ink-dim">{" · "}</span>
+				<span className="text-ink-dim">{t("relay.shell.usage.run_rate_per_month_amount", { amount: monthlyAmount })}</span>
+			</span>
+			<span className="sr-only">{scopeHint}</span>
+		</div>
+	);
 }
 
 function Note({ glyph, tone, children }: { glyph: string; tone: string; children: string }) {
@@ -416,6 +481,7 @@ function AccountCard({ account, name, now, locale, flow, attempts, busy, exhaust
 		escapeDismiss.current = null;
 		escapeOwner.current = null;
 	}
+	const anchorId = runRateAnchorId(account.rows, account.runRate);
 	return <div ref={cardRef} tabIndex={-1} className="flex flex-col gap-3 rounded-sm bg-surface px-3 py-2.5 outline-none">
 		{/* THE HEADER LINE WRAPS, IN TWO ATOMIC UNITS (D2/U5/D8). The right unit
 		    -- the tone word plus the percent -- never splits, so a wrap can only
@@ -462,7 +528,8 @@ function AccountCard({ account, name, now, locale, flow, attempts, busy, exhaust
 		{mine !== null && <ResetPanel flow={mine} name={name}
 			busy={mine.kind === "busy"} onCancel={dismiss}
 			onConfirm={() => onResetConfirm(key, mine.target)} />}
-		{account.rows.map((row, index) => <LimitRow key={index} row={row} dim={dim} now={now} locale={locale} />)}
+		{account.rows.map((row, index) => <LimitRow key={index} row={row} dim={dim} now={now} locale={locale} runRate={anchorId !== null && row.limit.id === anchorId ? account.runRate : null} />)}
+		{account.runRate !== null && anchorId === null && <SpendRunRateRow rate={account.runRate} locale={locale} />}
 		{(account.reauth || account.state === "unavailable" || account.continues || account.familyRestricted || notes) && <div className="flex flex-col gap-1">
 			{account.reauth && <Note glyph="↻" tone="text-warning">{t("relay.shell.usage.reauth")}</Note>}
 			{!account.reauth && notes && <Note glyph="ⓘ" tone="text-ink-muted">{notes}</Note>}

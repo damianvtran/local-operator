@@ -626,6 +626,32 @@ def test_get_keeps_original_keys_and_adds_only(monkeypatch):
     assert original_limit <= set(rows[0]["limits"][0])
 
 
+def test_phone_usage_projection_projects_detail_hint():
+    report = UsageReport(
+        provider="openai",
+        limits=[
+            UsageLimit(
+                "openai:credits",
+                "Extra credits",
+                UsageAmount(remaining=62500, unit="credits"),
+                detail="~15,625–81,250 local messages",
+                detail_hint="Rough estimate from OpenAI of how many messages extra credits buy.",
+                paid_fallback=True,
+                available=True,
+            ),
+            UsageLimit("openai:plain", "Plain", UsageAmount(remaining=1, unit="credits")),
+        ],
+    )
+    rows = mobile._phone_usage_projection([report])
+    limits = {row["id"]: row for row in rows[0]["limits"]}
+    assert limits["openai:credits"]["detail"] == "~15,625–81,250 local messages"
+    assert (
+        limits["openai:credits"]["detail_hint"]
+        == "Rough estimate from OpenAI of how many messages extra credits buy."
+    )
+    assert limits["openai:plain"]["detail_hint"] == ""
+
+
 def test_refresh_updated_time_counts_only_reports_this_refresh_fetched(monkeypatch):
     """A reauth account's last-good row keeps yesterday's fetched_at; it must
     not become the status line's "Updated" time (review round 1, R2). The
@@ -1402,3 +1428,45 @@ def test_reset_identity_refuses_an_api_key_row_and_an_unlabelled_one(monkeypatch
     unlabelled = _FakeResetController(_snapshot(1), [_fake_row(1, None)])
     _serve_reset_controller(monkeypatch, unlabelled)
     assert mobile._phone_reset_identity("openai", 0, 1) is None
+
+
+def test_phone_usage_label_localizes_extra_credits_and_api_key_spend() -> None:
+    from local_operator.i18n.keys import providers_openai as ko
+    from local_operator.i18n.keys import relay_shell as kr
+    from local_operator.i18n.messages import render_resolved
+    from local_operator.providers.usage import phone_usage_label
+
+    extra_label = render_resolved(ko.usage_extra_credits())
+    assert extra_label == "Extra credits"
+    lim_extra = UsageLimit(
+        id="openai:credits",
+        label=extra_label,
+        amount=UsageAmount(remaining=62500.0, unit="credits"),
+        window="lifetime",
+    )
+    assert (
+        phone_usage_label(UsageReport(provider="openai", limits=[lim_extra]), lim_extra)
+        == "Extra credits"
+    )
+
+    api_label = render_resolved(kr.usage_api_key_spend())
+    assert api_label == "API key spend"
+    lim_api = UsageLimit(
+        id="openai:key-spend",
+        label=api_label,
+        amount=UsageAmount(used=12.5, unit="usd"),
+        window="lifetime",
+        status="unknown",
+        shared=False,
+    )
+    assert (
+        phone_usage_label(UsageReport(provider="openai", limits=[lim_api]), lim_api)
+        == "API key spend"
+    )
+    # Arbitrary upstream/untrusted label on a matching id is never passed through.
+    evil = UsageLimit(
+        id="openai:key-spend",
+        label="evil@example.test internal tier",
+        amount=UsageAmount(used=12.5, unit="usd"),
+    )
+    assert phone_usage_label(UsageReport(provider="openai", limits=[evil]), evil) is None

@@ -30,6 +30,7 @@ afterEach(() => {
 });
 
 const limit = (over: Partial<PhoneUsageLimit> = {}): PhoneUsageLimit => ({
+	id: "test:limit",
 	amount: { used: null, limit: null, remaining: null, used_fraction: 0.2, unit: "percent" },
 	paid_fallback: false, available: null, unlimited: false, supersedes_tiers: false,
 	family_cap: false, shared: true, window: "5h", family: "unknown",
@@ -46,6 +47,66 @@ it("an empty cache is not a measured zero credit balance", async () => {
 	render(<UsageSheet open onClose={() => undefined} />);
 	expect(await screen.findByText("No providers are reporting usage.")).toBeTruthy();
 	expect(screen.queryByText(/0 credits/)).toBeNull();
+});
+
+it("renders an attached run-rate lane without altering row figures or card binding", async () => {
+	vi.mocked(getUsage).mockResolvedValue(envelope([report({
+		provider: "openrouter",
+		provider_name: "OpenRouter",
+		limits: [
+			limit({ id: "openrouter:spend", window: "lifetime", label: "Key spend", detail: "$10.00 today · $40.00 this week · $120.00 this month", amount: { used: 9187.69, limit: null, remaining: null, used_fraction: null, unit: "usd" } }),
+			limit({ id: "openrouter:total-spend", window: "lifetime", label: "Total spend", amount: { used: 42399.18, limit: null, remaining: null, used_fraction: null, unit: "usd" } }),
+		],
+		spend_run_rate: { daily_usd: 14.25, monthly_usd: 427.5, scope: "key" },
+	})]));
+	render(<UsageSheet open onClose={() => undefined} />);
+	const day = await screen.findByText("$14.25/day");
+	const lane = day.closest("[data-run-rate]") as HTMLElement;
+	expect(lane).toBeTruthy();
+	expect(day.parentElement?.textContent).toContain("$427.50/mo");
+	const detail = screen.getByText("$10.00 today · $40.00 this week · $120.00 this month");
+	expect(detail.parentElement).toBe(lane.parentElement);
+	expect(lane.parentElement?.lastElementChild).toBe(lane);
+	expect(screen.getByText("Daily run rate")).toBeTruthy();
+	expect(screen.queryByText("Monthly run rate")).toBeNull();
+});
+
+it("makes detail_hint touch-discoverable via toggle with aria-expanded, and omits button without hint", async () => {
+	messageRuntime.registerBundle("relay.shell", "en", {
+		...BUNDLED_OWNED["relay.shell"].en,
+		"relay.shell.usage.detail_hint_label": "What this means",
+	});
+	const hint = "Rough estimate from OpenAI of how many messages your remaining extra credits can buy.";
+	const detailText = "~15,625–81,250 local messages · ~1,200–3,000 cloud tasks";
+	vi.mocked(getUsage).mockResolvedValue(envelope([report({
+		provider: "openai",
+		limits: [
+			limit({ id: "openai:credits", window: "lifetime", label: "Extra credits", detail: detailText, detail_hint: hint, amount: { used: null, limit: null, remaining: 62500, used_fraction: null, unit: "credits" } }),
+			limit({ id: "openai:plain", window: "lifetime", label: "Plain", detail: "plain detail", detail_hint: "", amount: { used: null, limit: null, remaining: 1, used_fraction: null, unit: "credits" } }),
+		],
+	})]));
+	render(<UsageSheet open onClose={() => undefined} />);
+	const detailEl = await screen.findByText(detailText);
+	expect(detailEl.getAttribute("title")).toBe(hint);
+	expect(screen.queryByTestId("detail-hint")).toBeNull();
+	expect(screen.getByText("plain detail").hasAttribute("title")).toBe(false);
+
+	// Accessible button with translated aria-label and SVG aria-hidden icon.
+	const btn = screen.getByRole("button", { name: "What this means" });
+	expect(btn.getAttribute("type")).toBe("button");
+	expect(btn.getAttribute("aria-expanded")).toBe("false");
+	expect(btn.querySelector("svg")?.getAttribute("aria-hidden")).toBe("true");
+
+	// Tap opens inline hint text and flips aria-expanded; second tap closes it.
+	fireEvent.click(btn);
+	expect(btn.getAttribute("aria-expanded")).toBe("true");
+	expect(screen.getByTestId("detail-hint").textContent).toBe(hint);
+	fireEvent.click(btn);
+	expect(btn.getAttribute("aria-expanded")).toBe("false");
+	expect(screen.queryByTestId("detail-hint")).toBeNull();
+
+	// Row without detail_hint renders no hint toggle button.
+	expect(screen.getAllByTestId("detail-hint-toggle").length).toBe(1);
 });
 
 it("paints the cached GET, then refreshes unforced on open", async () => {

@@ -383,5 +383,50 @@
     "role": "usage sheet display",
     "tone": "Factual, concise; no guarantee beyond explicit eligibility.",
     "note": "Same as row_a11y_bare plus the reset phrase (resets_in or reset_now). Not shown visually."
+  },
+  "relay.shell.usage.daily_run_rate": {
+    "role": "usage sheet display",
+    "tone": "Factual, concise; no guarantee beyond explicit eligibility.",
+    "note": "Label for estimated USD spend per day in the run-rate footer at the bottom of a usage card on the phone's usage sheet. Sentence case, concise."
+  },
+  "relay.shell.usage.monthly_run_rate": {
+    "role": "usage sheet display",
+    "tone": "Factual, concise; no guarantee beyond explicit eligibility.",
+    "note": "Label for estimated USD spend per 30-day month in the run-rate footer at the bottom of a usage card on the phone's usage sheet. Sentence case, concise."
+  },
+  "relay.shell.usage.run_rate_per_day_amount": {
+    "role": "usage sheet display",
+    "tone": "Factual, concise; no guarantee beyond explicit eligibility.",
+    "note": "Daily velocity value in the phone run-rate footer (e.g. '14.25 USD/day'), mirroring desktop run_rate_per_day_amount. {amount} is the preformatted localized USD amount string (already rounded to 2 decimals, e.g. '14.25 USD') and the template appends '/day'. No 'used' or 'left' wording — this is velocity, not cumulative spend."
+  },
+  "relay.shell.usage.run_rate_per_month_amount": {
+    "role": "usage sheet display",
+    "tone": "Factual, concise; no guarantee beyond explicit eligibility.",
+    "note": "Monthly velocity value in the phone run-rate footer (e.g. '427.50 USD/mo'), mirroring desktop run_rate_per_month_amount. {amount} is the preformatted localized USD amount string (already rounded to 2 decimals, e.g. '427.50 USD') and the template appends '/mo'. No 'used' or 'left' wording — this is velocity, not cumulative spend."
+  },
+  "relay.shell.usage.run_rate_scope_account": {
+    "role": "cached usage sheet display",
+    "tone": "Factual, concise; no guarantee beyond explicit eligibility.",
+    "note": "Small caption under the run-rate footer for a shared USD wallet estimated from balance drawdown."
+  },
+  "relay.shell.usage.run_rate_scope_key": {
+    "role": "cached usage sheet display",
+    "tone": "Factual, concise; no guarantee beyond explicit eligibility.",
+    "note": "Small caption under the run-rate footer clarifying the estimate covers only this API key's spend."
+  },
+  "relay.shell.usage.api_key_spend": {
+    "role": "usage row label",
+    "tone": "Concise noun phrase; sentence case.",
+    "note": "Label for the non-quota meter row showing metered API-key USD spend observed by lop on this computer. Applies to any API-key provider; 'API' stays a technical acronym."
+  },
+  "relay.shell.usage.api_key_spend_hint": {
+    "role": "usage row info tooltip",
+    "tone": "Plain, factual explanation for non-experts.",
+    "note": "Explains relay.shell.usage.api_key_spend: local lop-observed metered API spend on this machine only (provider-reported charges when present, published token rates otherwise), excluding other apps/devices. 'lop' is the product name and stays untranslated."
+  },
+  "relay.shell.usage.detail_hint_label": {
+    "role": "info toggle accessible label",
+    "tone": "Short question; sentence case.",
+    "note": "aria-label for the small info button beside a usage detail line that expands the plain-language explanation (detail_hint) on touch devices."
   }
 }

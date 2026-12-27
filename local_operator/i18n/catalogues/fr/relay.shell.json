@@ -75,5 +75,14 @@
   "relay.shell.usage.row_a11y": "{label} : {value}, {tone}",
   "relay.shell.usage.row_a11y_reset": "{label} : {value}, {tone}, {reset}",
   "relay.shell.usage.row_a11y_bare": "{label} : {value}",
-  "relay.shell.usage.row_a11y_bare_reset": "{label} : {value}, {reset}"
+  "relay.shell.usage.row_a11y_bare_reset": "{label} : {value}, {reset}",
+  "relay.shell.usage.daily_run_rate": "Dépense / jour",
+  "relay.shell.usage.monthly_run_rate": "Dépense / mois",
+  "relay.shell.usage.run_rate_per_day_amount": "{amount}/jour",
+  "relay.shell.usage.run_rate_per_month_amount": "{amount}/mois",
+  "relay.shell.usage.run_rate_scope_account": "Estimation à partir des dépenses récentes du compte.",
+  "relay.shell.usage.run_rate_scope_key": "Estimation à partir des dépenses récentes de cette clé API.",
+  "relay.shell.usage.api_key_spend": "Dépense de la clé API",
+  "relay.shell.usage.api_key_spend_hint": "Dépense effectuée via lop sur cet ordinateur avec votre clé API facturée à l’usage (frais du fournisseur lorsqu’ils sont communiqués, sinon tarifs des tokens du modèle). Les dépenses d’autres applications ou appareils ne sont pas incluses.",
+  "relay.shell.usage.detail_hint_label": "Ce que cela signifie"
 }

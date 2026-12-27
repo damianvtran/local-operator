@@ -42,6 +42,7 @@ afterEach(() => {
 });
 
 const limit = (over: Partial<PhoneUsageLimit> = {}): PhoneUsageLimit => ({
+	id: "test:limit",
 	amount: { used: null, limit: null, remaining: null, used_fraction: 0.2, unit: "percent" },
 	paid_fallback: false, available: null, unlimited: false, supersedes_tiers: false,
 	family_cap: false, shared: true, window: "5h", family: "unknown",

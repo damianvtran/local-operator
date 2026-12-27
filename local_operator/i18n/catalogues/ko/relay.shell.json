@@ -75,5 +75,14 @@
   "relay.shell.usage.row_a11y": "{label}: {value}, {tone}",
   "relay.shell.usage.row_a11y_reset": "{label}: {value}, {tone}, {reset}",
   "relay.shell.usage.row_a11y_bare": "{label}: {value}",
-  "relay.shell.usage.row_a11y_bare_reset": "{label}: {value}, {reset}"
+  "relay.shell.usage.row_a11y_bare_reset": "{label}: {value}, {reset}",
+  "relay.shell.usage.daily_run_rate": "일일 사용 금액",
+  "relay.shell.usage.monthly_run_rate": "월간 사용 금액",
+  "relay.shell.usage.run_rate_per_day_amount": "{amount}/일",
+  "relay.shell.usage.run_rate_per_month_amount": "{amount}/월",
+  "relay.shell.usage.run_rate_scope_account": "최근 계정 사용 금액을 기준으로 추정해요.",
+  "relay.shell.usage.run_rate_scope_key": "이 API 키의 최근 사용 금액을 기준으로 추정해요.",
+  "relay.shell.usage.api_key_spend": "API 키 사용 금액",
+  "relay.shell.usage.api_key_spend_hint": "이 컴퓨터의 lop에서 발생한 종량제 API 키 사용 금액이에요. 공급자가 보고한 요금이 있으면 그 요금을, 없으면 모델 토큰 요금을 기준으로 계산해요. 다른 앱이나 기기에서 발생한 사용 금액은 포함되지 않아요.",
+  "relay.shell.usage.detail_hint_label": "이 항목의 의미"
 }

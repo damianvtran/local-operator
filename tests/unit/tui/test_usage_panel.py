@@ -395,10 +395,13 @@ def test_a_budget_that_holds_a_meter_shows_it() -> None:
     # (Budget 1 paints the heading alone, which the base tree did too.)
     assert painted == [2, 3, 4, 5], painted
     # And the annotation is not lost to the fix: given a card that fits the whole
-    # block, every row is painted, the split included.
+    # block, every informative row is painted, the split included. Decorative
+    # spacer air never spends budget ahead of a detail (D1).
     panel._offset = body.blocks[0][0]
     full, _ = panel._window_rows(body, len(body.lines))
-    assert _row_indices(body, full) == list(range(len(body.lines))), [row.plain for row in full]
+    assert _row_indices(body, full) == [
+        i for i in range(len(body.lines)) if body.lines[i].plain.strip()
+    ], [row.plain for row in full]
 
 
 def _scrolling_reports() -> list[UsageReport]:
@@ -434,30 +437,41 @@ def _width_reports() -> list[UsageReport]:
     ]
 
 
-def test_an_annotation_never_paints_wider_than_its_meter() -> None:
-    """D3: at 60 columns the balance row's right edge is 35 cells while a split
-    is a fixed 37-cell string, so measuring the annotation against the card let
-    it protrude two cells past the numbers column and break the block's edge.
+def test_an_annotation_stays_within_body_width_without_meter_ink_cap() -> None:
+    """Detail rows cap to the card's full body width, never meter ink rstrip.
 
-    Asserted against the METER'S INK (trailing padding is not something a reader
-    can see): every width the panel can be asked for, the annotation fits inside
-    the row it annotates, and where it has to be cut it says so.
+    Measuring against `meter.plain.rstrip()` sliced spend dollar figures
+    mid-number on rows whose bar/countdown cells are empty. A detail still
+    lives directly under its meter in `body.details` (droppable decoration),
+    never exceeds `width`, ellipsizes overflow with a visible marker on narrow
+    cards, and uses AA-contrast `muted` ink rather than low-contrast `dim`.
     """
+    from rich.style import Style
+
+    from local_operator.tui import theme as theme_mod
+
+    muted_color = Style(color=theme_mod.semantic_color("muted")).color
     for width in (120, 100, 89, 80, 74, 69, 49, 40):
-        lines = build_usage_body(_width_reports(), width, 0.0).lines
-        meter = next(line for line in lines if "Balance (USD)" in line.plain)
-        detail = lines[lines.index(meter) + 1]
-        assert cell_len(detail.plain.rstrip()) <= cell_len(meter.plain.rstrip()), (
-            width,
-            meter.plain.rstrip(),
-            detail.plain.rstrip(),
-        )
-    # At the width the defect was measured on, the split is CUT — not wrapped,
-    # not allowed to spill — and the ellipsis is the only thing dropped from it.
-    narrow = build_usage_body(_width_reports(), 49, 0.0).lines
-    row = next(line for line in narrow if "USD paid" in line.plain)
+        body = build_usage_body(_width_reports(), width, 0.0)
+        lines = body.lines
+        for full in (
+            "800.00 CNY paid · 63.00 CNY granted",
+            "100.00 USD paid · 20.00 USD granted",
+        ):
+            detail_idx = next(i for i, line in enumerate(lines) if full[:12] in line.plain)
+            detail = lines[detail_idx]
+            assert cell_len(detail.plain.rstrip()) <= width, (width, detail.plain)
+            assert detail_idx in body.details
+            assert "Balance (" in lines[detail_idx - 1].plain
+            assert isinstance(detail.style, Style) and detail.style.color == muted_color
+            # Full body width fits the complete detail (34-35 indented cells)
+            # even where the meter's own ink stops well before it.
+            assert detail.plain.rstrip() == f"  {full}", (width, detail.plain)
+
+    narrow = build_usage_body(_width_reports(), 24, 0.0).lines
+    row = next(line for line in narrow if "CNY paid" in line.plain)
     assert row.plain.rstrip().endswith("…"), row.plain
-    assert cell_len(row.plain.rstrip()) <= 35, row.plain
+    assert cell_len(row.plain.rstrip()) <= 24, row.plain
 
 
 def test_amounts_print_the_unit_label_not_the_raw_key() -> None:
@@ -4296,8 +4310,14 @@ def _check_openrouter_frame(
     visible_ids = {
         meter_ids[i] for i, text in enumerate(expected_rows) if any(text in row for row in lines)
     }
-    overflow = len(body.skeleton().lines) > budget
-    assert (panel._max_offset() > 0) == overflow, (panel._max_offset(), budget)
+    # Overflow is real scrollability: skeleton meters fitting in ``budget`` does
+    # NOT mean the report is unscrollable when attached details still overflow
+    # (D1). When ``max_offset == 0`` all meters and all details are on screen.
+    overflow = panel._max_offset() > 0
+    if not overflow:
+        assert len(body.skeleton().lines) <= budget or not body.details
+        painted_details = {i for i in window_rows if i in body.details}
+        assert painted_details == set(body.details), (painted_details, body.details)
     position_rows = [row for row in lines if _MARKER.match(row)]
     if overflow:
         # Scroll is possible AND indicated whenever meters overflow.

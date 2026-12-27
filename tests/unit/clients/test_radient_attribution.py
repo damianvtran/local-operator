@@ -657,7 +657,15 @@ async def test_fetch_radient_balance_and_api_embedder_attribution() -> None:
     async with httpx.AsyncClient(transport=httpx.MockTransport(balance_handler)) as client:
         report = await fetch_radient_balance(client, "oauth-tok")
     assert report is not None
-    assert len(balance_wire) == 2
+    # /me, /tenants/{t}/billing/credits, and best-effort /me/spend/series (whose
+    # mock reply lacks buckets so balance-only fallback is used) all carry bearer
+    # auth and Radient client attribution headers.
+    assert len(balance_wire) == 3
+    assert {r.url.path for r in balance_wire} == {
+        "/v1/me",
+        "/v1/tenants/t_123/billing/credits",
+        "/v1/me/spend/series",
+    }
     for sent in balance_wire:
         _assert_attribution_headers(sent.headers)
         assert sent.headers["authorization"] == "Bearer oauth-tok"

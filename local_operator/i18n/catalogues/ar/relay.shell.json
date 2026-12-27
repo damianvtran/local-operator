@@ -75,5 +75,14 @@
   "relay.shell.usage.row_a11y": "{label}: {value}، {tone}",
   "relay.shell.usage.row_a11y_reset": "{label}: {value}، {tone}، {reset}",
   "relay.shell.usage.row_a11y_bare": "{label}: {value}",
-  "relay.shell.usage.row_a11y_bare_reset": "{label}: {value}، {reset}"
+  "relay.shell.usage.row_a11y_bare_reset": "{label}: {value}، {reset}",
+  "relay.shell.usage.daily_run_rate": "معدل الإنفاق اليومي",
+  "relay.shell.usage.monthly_run_rate": "معدل الإنفاق الشهري",
+  "relay.shell.usage.run_rate_per_day_amount": "{amount}/يوم",
+  "relay.shell.usage.run_rate_per_month_amount": "{amount}/شهر",
+  "relay.shell.usage.run_rate_scope_account": "التقدير بناءً على الإنفاق الأخير للحساب.",
+  "relay.shell.usage.run_rate_scope_key": "التقدير بناءً على الإنفاق الأخير لمفتاح API هذا.",
+  "relay.shell.usage.api_key_spend": "إنفاق مفتاح API",
+  "relay.shell.usage.api_key_spend_hint": "الإنفاق عبر lop على هذا الكمبيوتر بمفتاح API بنظام الدفع حسب الاستخدام (رسوم المزوّد عند توفّرها، وإلا وفق أسعار توكنات النموذج). لا يشمل ذلك الإنفاق من التطبيقات أو الأجهزة الأخرى.",
+  "relay.shell.usage.detail_hint_label": "ما معنى هذا؟"
 }

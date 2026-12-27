@@ -1,0 +1,8 @@
+{
+  "providers.openai.usage.credits_estimate_hint": "Ước tính sơ bộ từ OpenAI về số tin nhắn mà số tín dụng bổ sung còn lại có thể mua. Khoảng này trải từ chi phí mỗi tin nhắn thấp đến cao tùy thuộc vào mô hình và kích thước ngữ cảnh. Tin nhắn cục bộ là các tin nhắn Codex tương tác trong terminal hoặc IDE của bạn, còn tác vụ trên đám mây chạy Codex trên đám mây. Số lượng thực tế có thể thay đổi.",
+  "providers.openai.usage.est_cloud_one": "~{count, number} tác vụ trên đám mây",
+  "providers.openai.usage.est_cloud_range": "~{low, number}–{high, number} tác vụ trên đám mây",
+  "providers.openai.usage.est_local_one": "~{count, number} tin nhắn cục bộ",
+  "providers.openai.usage.est_local_range": "~{low, number}–{high, number} tin nhắn cục bộ",
+  "providers.openai.usage.extra_credits": "Tín dụng bổ sung"
+}

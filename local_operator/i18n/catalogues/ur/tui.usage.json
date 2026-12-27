@@ -38,5 +38,12 @@
   "tui.usage.resets.confirm_title_account": "{identity} · اکاؤنٹ {account} کا استعمال ری سیٹ کریں؟",
   "tui.usage.resets.dismiss": "ہٹائیں",
   "tui.usage.resets.recheck": "دوبارہ جانچ",
-  "tui.usage.resets.changed": "{identity} کے ری سیٹ کریڈٹس بدل گئے — کچھ خرچ نہیں ہوا"
+  "tui.usage.resets.changed": "{identity} کے ری سیٹ کریڈٹس بدل گئے — کچھ خرچ نہیں ہوا",
+  "tui.usage.daily_run_rate": "روزانہ خرچ",
+  "tui.usage.monthly_run_rate": "ماہانہ خرچ",
+  "tui.usage.run_rate_per_day_amount": "{amount}/دن",
+  "tui.usage.run_rate_per_month_amount": "{amount}/ماہ",
+  "tui.usage.run_rate_scope_account": "حالیہ اکاؤنٹ خرچ سے تخمینہ لگایا گیا ہے۔",
+  "tui.usage.run_rate_scope_key": "اس API کلید کے حالیہ خرچ سے تخمینہ لگایا گیا ہے۔",
+  "tui.usage.run_rate_scope_own": "آپ کے اپنے حالیہ استعمال سے تخمینہ لگایا گیا ہے، تنظیم کے کل خرچ سے نہیں۔"
 }

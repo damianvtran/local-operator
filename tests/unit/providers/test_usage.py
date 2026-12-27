@@ -93,7 +93,8 @@ def _capture_client(payload, status: int = 200) -> tuple[httpx.AsyncClient, list
         ({"unlimited": True, "balance": "0"}, {"reached": False}, "healthy"),
     ],
 )
-async def test_openai_payable_credits_health(patch, spend, expected) -> None:
+async def test_openai_payable_credits_health(patch, spend, expected, monkeypatch) -> None:
+    monkeypatch.setenv("LOP_LANG", "en")
     # Exact sanitized WHAM shape relayed from Aida's read-only live probe.
     payload = {
         "rate_limit": {
@@ -125,6 +126,150 @@ async def test_openai_payable_credits_health(patch, spend, expected) -> None:
         assert credit.amount.limit is None and credit.amount.used is None
         assert credit.amount.fraction() is None
         assert credit.amount.remaining == pytest.approx(float(payload["credits"]["balance"]))
+        # Single-element lists are point estimates; unlimited suppresses counts.
+        if payload["credits"]["unlimited"]:
+            assert credit.detail == "" and credit.detail_hint == ""
+        else:
+            assert credit.detail == "~100 local messages · ~200 cloud tasks"
+            assert "extra credits" in credit.detail_hint
+
+
+async def _openai_credit_row(monkeypatch, credits_patch: dict[str, Any]):
+    monkeypatch.setenv("LOP_LANG", "en")
+    payload = {
+        "rate_limit": {
+            "allowed": False,
+            "limit_reached": True,
+            "primary_window": {"used_percent": 100, "limit_window_seconds": 18000},
+        },
+        "credits": {
+            "has_credits": True,
+            "unlimited": False,
+            "overage_limit_reached": False,
+            "balance": "62500",
+            **credits_patch,
+        },
+        "spend_control": {"reached": False, "individual_limit": None},
+        "rate_limit_reset_credits": {"available_count": 0, "applicable_available_count": 0},
+    }
+    async with _client_for(payload) as client:
+        report = await fetch_usage(client, "openai", access_token="synthetic-oauth")
+    assert report is not None
+    credit = next(row for row in report.limits if row.id == "openai:credits")
+    return credit, report
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "credits_patch,expected_detail,expect_hint,expected_health",
+    [
+        # Zero capacity conveys nothing: the operator's "0/0" case vanishes.
+        (
+            {"balance": "0", "approx_local_messages": [0, 0], "approx_cloud_messages": [0, 0]},
+            "",
+            False,
+            "depleted",
+        ),
+        ({"approx_local_messages": [0], "approx_cloud_messages": [0]}, "", False, "healthy"),
+        # A zero bound in only ONE scope suppresses just that scope's estimate.
+        (
+            {"approx_local_messages": [0, 0], "approx_cloud_messages": [1200, 3000]},
+            "~1,200–3,000 cloud tasks",
+            True,
+            "healthy",
+        ),
+        (
+            {"approx_local_messages": [0], "approx_cloud_messages": [1200, 3000]},
+            "~1,200–3,000 cloud tasks",
+            True,
+            "healthy",
+        ),
+        # Single-element [count] lists (existing probe shape) use point keys.
+        (
+            {"approx_local_messages": [100], "approx_cloud_messages": [200]},
+            "~100 local messages · ~200 cloud tasks",
+            True,
+            "healthy",
+        ),
+        # Real WHAM fixture: [low, high] min–max message-buying range, not used/limit.
+        (
+            {"approx_local_messages": [15625, 81250], "approx_cloud_messages": [1200, 3000]},
+            "~15,625–81,250 local messages · ~1,200–3,000 cloud tasks",
+            True,
+            "healthy",
+        ),
+        # Equal endpoints collapse to a point estimate (no dash); reversed sort ascending.
+        (
+            {"approx_local_messages": [50, 50], "approx_cloud_messages": [7, 7]},
+            "~50 local messages · ~7 cloud tasks",
+            True,
+            "healthy",
+        ),
+        (
+            {"approx_local_messages": [81250, 15625], "approx_cloud_messages": [3000, 1200]},
+            "~15,625–81,250 local messages · ~1,200–3,000 cloud tasks",
+            True,
+            "healthy",
+        ),
+        # Unlimited-credit accounts never show message-count estimates.
+        (
+            {
+                "unlimited": True,
+                "approx_local_messages": [15625, 81250],
+                "approx_cloud_messages": [1200, 3000],
+            },
+            "",
+            False,
+            "healthy",
+        ),
+        # Malformed / hostile wire shapes never leak into display text.
+        (
+            {"approx_local_messages": [True, 5], "approx_cloud_messages": ["100", 200]},
+            "",
+            False,
+            "healthy",
+        ),
+        (
+            {"approx_local_messages": [10.5, 20], "approx_cloud_messages": [-1, 5]},
+            "",
+            False,
+            "healthy",
+        ),
+        (
+            {"approx_local_messages": [10, 20, 30], "approx_cloud_messages": "1200"},
+            "",
+            False,
+            "healthy",
+        ),
+        (
+            {"approx_local_messages": [10, 20, 30], "approx_cloud_messages": None},
+            "",
+            False,
+            "healthy",
+        ),
+        ({}, "", False, "healthy"),
+    ],
+)
+async def test_openai_credit_estimates_detail_and_hint(
+    monkeypatch, credits_patch, expected_detail, expect_hint, expected_health
+) -> None:
+    credit, report = await _openai_credit_row(monkeypatch, credits_patch)
+    assert credit.detail == expected_detail
+    assert (credit.detail_hint != "") is expect_hint
+    if expect_hint:
+        assert "extra credits" in credit.detail_hint
+        assert "Codex" in credit.detail_hint
+    assert "/" not in credit.detail
+
+    # Display copy/hint never changes routing, eligibility or quota health.
+    assert credit.amount.unit == "credits"
+    assert credit.amount.remaining == pytest.approx(
+        62500.0 if "balance" not in credits_patch else float(credits_patch["balance"])
+    )
+    assert credit.paid_fallback is True
+    assert credit.available is True
+    assert credit.unlimited is (credits_patch.get("unlimited", False) is True)
+    assert usage_health(report, "gpt-5.3-codex", reserve_percent=99).state == expected_health
 
 
 @pytest.mark.asyncio
@@ -2424,10 +2569,18 @@ def test_usage_kinds_distinguishes_no_endpoint_from_no_credential() -> None:
     """Those look identical in an empty table, and only the second is actionable."""
     from local_operator.providers.usage import usage_kinds
 
-    assert usage_kinds("anthropic") == (True, False)  # OAuth only
+    assert usage_kinds("anthropic") == (True, True)  # OAuth quota + local metered API-key spend
+    assert usage_kinds("openai") == (True, True)
+    assert usage_kinds("xai") == (True, True)
     assert usage_kinds("openrouter") == (True, True)  # OAuth-minted key and API key share route
     assert usage_kinds("kimi") == (True, True)  # both routes
-    assert usage_kinds("google") == (False, False)  # no endpoint at all
+    assert usage_kinds("google") == (False, True)  # AI Studio metered ledger spend, no OAuth route
+    assert usage_kinds("google-vertex") == (
+        False,
+        True,
+    )  # metered cloud spend, no OAuth quota route
+    assert usage_kinds("google-ai-ultra") == (True, False)  # passive subscription observation only
+    assert usage_kinds("ollama") == (False, False)  # self-hosted local: never metered
 
 
 def test_the_advertised_set_is_the_dispatch_table() -> None:
@@ -2447,7 +2600,21 @@ def test_the_advertised_set_is_the_dispatch_table() -> None:
     # Muse and Google AI Ultra join the live fetchers with passive observation
     # routes: without dispatch entries, signed-in accounts disappear from
     # usage_kinds and every usage surface.
-    assert usage_mod.USAGE_PROVIDERS is not None and len(usage_mod.USAGE_PROVIDERS) == 15
+    assert {
+        "radient",
+        "openrouter",
+        "deepseek",
+        "kimi",
+        "anthropic",
+        "openai",
+        "xai",
+        "google",
+        "google-vertex",
+        "bedrock",
+        "mistral",
+        "together",
+    } <= usage_mod.USAGE_PROVIDERS
+    assert "ollama" not in usage_mod.USAGE_PROVIDERS
     assert not hasattr(usage_mod, "OAUTH_USAGE_PROVIDERS")
 
 
@@ -3447,6 +3614,9 @@ async def test_radient_usage_resolves_authenticated_tenant_without_tunnel_billin
         assert request.url.host == "api.radienthq.com"
         if request.url.path == "/v1/me":
             return httpx.Response(200, json={"result": {"account": {"tenant_id": "tenant-123"}}})
+        if request.url.path == "/v1/me/spend/series":
+            # Best-effort own-spend series: unavailable here leaves balance alone.
+            return httpx.Response(404, json={"msg": "not deployed"})
         assert request.url.path == "/v1/tenants/tenant-123/billing/credits"
         return httpx.Response(200, json={"result": {"balance": balance}})
 
@@ -3458,7 +3628,13 @@ async def test_radient_usage_resolves_authenticated_tenant_without_tunnel_billin
     assert report.limits[0].amount.remaining == float(balance)
     assert report.limits[0].amount.limit is None
     assert report.limits[0].effective_status() == ("ok" if float(balance) > 0 else "exhausted")
-    assert len(requests) == 2
+    assert [lim.id for lim in report.limits] == ["radient:balance"]
+    assert len(requests) == 3
+    assert {r.url.path for r in requests} == {
+        "/v1/me",
+        "/v1/tenants/tenant-123/billing/credits",
+        "/v1/me/spend/series",
+    }
 
 
 @pytest.mark.asyncio
@@ -3503,7 +3679,14 @@ async def test_radient_balance_does_not_follow_redirects_or_use_plain_api_keys()
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(handler), follow_redirects=True
     ) as client:
+        # Plain API keys now have their own route (`/me/spend/series` ONLY — never
+        # OAuth `/me` or tenant billing) and must never follow a redirect.
         assert await fetch_usage(client, "radient", api_key="not-an-oauth-login") is None
-        assert not requests
+        assert len(requests) == 1
+        assert requests[0].url.path == "/v1/me/spend/series"
+        assert requests[0].headers["authorization"] == "Bearer not-an-oauth-login"
+        # OAuth tokens resolve /me first and likewise never follow redirects.
         assert await fetch_usage(client, "radient", access_token="selected-login") is None
-    assert len(requests) == 1
+    assert len(requests) == 2
+    assert requests[1].url.path == "/v1/me"
+    assert all(r.url.host == "api.radienthq.com" for r in requests)

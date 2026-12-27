@@ -1,0 +1,37 @@
+{
+  "schema": 1,
+  "locale": "ar",
+  "namespace": "providers.radient",
+  "history_sha256": "3691ca1cce11c6851b30bf7cfbc11378fb8a32d586c5ed7698e73f046c4cace3",
+  "entries": [
+    {
+      "locale": "ar",
+      "namespace": "providers.radient",
+      "source_sha256": "2956c64c6a3b269d905ba73fc29a40bee86d17ef321aef7f28cbd0fd5e2b4c63",
+      "target_sha256": "d8bd48e2d54906cdf454cd8d7d967e21016f8c6965d6568c53a427a5063f5950",
+      "context_sha256": "ab83b2a4ecabc86264d65ed2b181a5d0d172fed7d771a5276506a5308bd0b8b7",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "date": "2026-12-26"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "date": "2026-12-26",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "Independent audit of full ar/providers.radient (4 keys). 0 BLOCKER/MAJOR; placeholders, trailing 24h/7d/30d windows, key vs own spend & balance parity verified. Windows explicit.",
+      "head": "f8b2ae4b47efd2121336fd5b1b15d0928529b9a6",
+      "keys_reviewed": [
+        "providers.radient.usage.credit_balance",
+        "providers.radient.usage.key_spend",
+        "providers.radient.usage.spend_periods",
+        "providers.radient.usage.user_spend"
+      ]
+    }
+  ]
+}

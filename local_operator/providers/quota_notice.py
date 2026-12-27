@@ -203,15 +203,21 @@ def evaluate_quota_notice(
                 # incomplete, so "every account is dead" is unprovable.
                 return QuotaVerdict("unknown", default_kind, model_free)
         oauth_route, api_route = usage_kinds(provider)
-        if api_key_present and oauth_route and api_route:
-            # An OAuth login AND a live API key, where the API-key route
-            # exists but was NOT fetched (the fetcher only runs it when no
-            # OAuth identity is stored — Kimi's two products, Z.AI's two
-            # sign-ins). The skipped route's numbers are unproven, so the
-            # verdict cannot speak for the account. Conservative by design:
-            # a same-fetcher pair (Z.AI runs one fetcher for both routes)
-            # loses a notice it could perhaps have earned, and a false
-            # "empty" costs more than a missed one.
+        if api_key_present and provider in ("kimi", "zai") and oauth_route and api_route:
+            # ONLY providers whose fetcher SKIPS API-key reporting when an OAuth
+            # identity is stored (``_fetch_provider`` runs the API-key route only
+            # when ``expected`` OAuth identities is empty — Kimi's coding plan vs
+            # Moonshot wallet split, and Z.AI's coding-plan key share). Because
+            # the skipped key's spend is unproven, OAuth health alone cannot
+            # speak for every credential the user might resend on.
+            #
+            # Never derive this from ``oauth_route and api_route`` alone: that
+            # turns true for ANY dual-mode provider once an ``api_kind`` slot is
+            # registered (Radient's per-credential ``radient-spend`` slot,
+            # OpenAI/Anthropic/xAI local metered-ledger ``api_kind``). Those
+            # providers DO fetch their OAuth reports per stored credential —
+            # nothing about OAuth quota is unproven — and skipping them silenced
+            # real ``depleted`` / Radient ``unverified`` notices.
             return QuotaVerdict("unknown", default_kind, model_free)
 
     depleted_health = []

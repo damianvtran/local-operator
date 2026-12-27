@@ -17833,9 +17833,21 @@ def _phone_usage_projection(
             # Allowlisted local labels only; omitting ``label`` when None keeps
             # every other row's wire shape byte-for-byte unchanged.
             label = phone_usage_label(report, limit)
+            # Secondary composition/period detail is rendered generically under
+            # rows that carry it (e.g. Radient spend windows) and null otherwise.
+            detail = (
+                limit.detail if isinstance(limit.detail, str) and limit.detail.strip() else None
+            )
             limits.append(
                 {
+                    # Stable non-localized id so clients anchor run rates by id
+                    # rather than by translated row label.
+                    "id": limit.id,
                     **({"label": label} if label is not None else {}),
+                    "detail": detail,
+                    # Optional tooltip explanation for `detail`; empty string
+                    # when the row carries no hint.
+                    "detail_hint": limit.detail_hint,
                     "amount": {
                         "used": finite(amount.used),
                         "limit": finite(amount.limit),
@@ -17895,6 +17907,24 @@ def _phone_usage_projection(
             # reported 0 stays 0: nothing was withheld, there is simply nothing
             # to spend.
             resets_available = None
+        raw_rate = getattr(report, "spend_run_rate", None)
+        spend_run_rate = None
+        if raw_rate is not None and not isinstance(raw_rate, dict):
+            r_daily = finite(getattr(raw_rate, "daily_usd", None))
+            r_monthly = finite(getattr(raw_rate, "monthly_usd", None))
+            r_scope = getattr(raw_rate, "scope", None)
+            if (
+                r_daily is not None
+                and r_daily >= 0
+                and r_monthly is not None
+                and r_monthly >= 0
+                and r_scope in ("key", "account")
+            ):
+                spend_run_rate = {
+                    "daily_usd": r_daily,
+                    "monthly_usd": r_monthly,
+                    "scope": r_scope,
+                }
         result.append(
             {
                 "provider": provider,
@@ -17910,6 +17940,7 @@ def _phone_usage_projection(
                 "account_index": account_index,
                 "account_count": account_count,
                 "state": usage_report_state(report),
+                "spend_run_rate": spend_run_rate,
                 "credential_invalid": report.credential_invalid,
                 "resets_available": resets_available,
                 # The pointer at ONE stored login, offered only where there is a

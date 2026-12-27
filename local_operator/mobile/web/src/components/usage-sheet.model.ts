@@ -49,6 +49,14 @@ export type UsageAccount = {
 	continues: boolean;
 	/** A family cap is exhausted and no paid allowance supersedes family caps. */
 	familyRestricted: boolean;
+	/** Estimated daily/monthly USD spend run rate, or null when unmeasured/hidden. */
+	runRate: SpendRunRateSummary | null;
+};
+
+export type SpendRunRateSummary = {
+	dailyUsd: number;
+	monthlyUsd: number;
+	scope: "key" | "account";
 };
 
 export type UsageProvider = {
@@ -130,6 +138,37 @@ function reportState(report: PhoneUsageReport): NonNullable<PhoneUsageReport["st
 	return report.unavailable || !report.limits.length ? "unavailable" : "available";
 }
 
+/** Validated run-rate estimate, shown only while current usage numbers are shown
+ *  (same visibility rule as live rows: unavailable/reauth cards carry no current
+ *  reading to extrapolate from). Never inferred from quota fractions. */
+export function spendRunRate(report: PhoneUsageReport): SpendRunRateSummary | null {
+	const raw = report.spend_run_rate;
+	if (!raw || typeof raw !== "object") return null;
+	if (!finite(raw.daily_usd) || raw.daily_usd < 0) return null;
+	if (!finite(raw.monthly_usd) || raw.monthly_usd < 0) return null;
+	if (raw.scope !== "key" && raw.scope !== "account") return null;
+	const state = reportState(report);
+	if (state === "unavailable" || state === "reauth_required") return null;
+	return { dailyUsd: raw.daily_usd, monthlyUsd: raw.monthly_usd, scope: raw.scope };
+}
+
+/** Limit id whose row group carries the run rate (mirrors the desktop/TUI anchor
+ *  rule, keyed on stable non-localized `limit.id`, never translated label text).
+ *  `null` means no row matched, so the caller draws one fallback lane after rows. */
+export function runRateAnchorId(rows: UsageRow[], rate: SpendRunRateSummary | null): string | null {
+	if (rate === null) return null;
+	const ids = new Set(rows.map((row) => row.limit.id));
+	if (rate.scope === "key") {
+		if (ids.has("openrouter:spend")) return "openrouter:spend";
+		if (ids.has("radient:key-spend")) return "radient:key-spend";
+		const firstKeySpend = rows.find((row) => row.limit.id.endsWith(":key-spend"));
+		return firstKeySpend ? firstKeySpend.limit.id : null;
+	}
+	if (ids.has("radient:user-spend")) return "radient:user-spend";
+	const firstDetail = rows.find((row) => typeof row.limit.detail === "string" && row.limit.detail.trim() !== "");
+	return firstDetail ? firstDetail.limit.id : null;
+}
+
 function ultraResetAt(limit: PhoneUsageLimit): number | null {
 	return limit.window === "1mo" && limit.shared && limit.exhausted && finite(limit.resets_at_ms)
 		? limit.resets_at_ms : null;
@@ -198,6 +237,7 @@ export function buildUsageModel(reports: PhoneUsageReport[], collator: Intl.Coll
 				continues: paidContinues && sharedSpent,
 				familyRestricted: rows.some((row) => row.kind === "family" && row.limit.exhausted)
 					&& !rows.some((row) => row.limit.payable && row.limit.supersedes_tiers),
+				runRate: spendRunRate(report),
 			};
 		});
 		let attention = 3;

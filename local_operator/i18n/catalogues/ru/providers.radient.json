@@ -1,0 +1,6 @@
+{
+  "providers.radient.usage.credit_balance": "Баланс кредитов (USD)",
+  "providers.radient.usage.key_spend": "Расход ключа",
+  "providers.radient.usage.spend_periods": "{daily} за 24 ч · {weekly} за 7 дней · {monthly} за 30 дней",
+  "providers.radient.usage.user_spend": "Личный расход"
+}

@@ -1189,6 +1189,10 @@ class UsageBody:
     blocks: tuple[tuple[int, int], ...] = ()
     notes: frozenset[int] = frozenset()
     details: frozenset[int] = frozenset()
+    #: Line indices of run-rate lane rows attached to a spend row above them.
+    #: Mapped into ``skeleton()`` so the window selector keeps each lane in the
+    #: same atomic unit as its anchor meter rather than treating it as its own row.
+    lanes: frozenset[int] = frozenset()
 
     def content_rows(self) -> tuple[int, ...]:
         """Composed rows that are not annotations, in order.
@@ -1236,6 +1240,7 @@ class UsageBody:
                 for start, end in self.blocks
             ),
             notes=frozenset(bisect.bisect_left(rows, note) for note in self.notes),
+            lanes=frozenset(bisect.bisect_left(rows, lane) for lane in self.lanes),
         )
 
 
@@ -1258,6 +1263,114 @@ def _current_ultra_report(report: UsageReport, now_ms: float) -> UsageReport:
     if limits:
         return replace(report, limits=limits)
     return replace(report, limits=[], fetched_at=0, notes=_tu(_ultra.usage_allowance_unknown()))
+
+
+def _spend_run_rate_anchor_id(report) -> str | None:  # noqa: ANN001
+    """Id of the spend row this report's run rate attaches to, or None.
+
+    Mirrors the desktop's anchor rule so every surface binds a key run rate to
+    its key-spend row and an account run rate to its user-spend row (or the
+    first annotated row, e.g. DeepSeek's balance drawdown) instead of floating
+    as a detached card footer. ``None`` selects the post-rows fallback lane.
+    """
+    from local_operator.providers.spend_run_rate import valid_spend_run_rate
+
+    rr = valid_spend_run_rate(getattr(report, "spend_run_rate", None))
+    if rr is None:
+        return None
+    limits = list(getattr(report, "limits", None) or [])
+    if rr.scope == "key":
+        for candidate in ("openrouter:spend", "radient:key-spend"):
+            if any(getattr(limit, "id", None) == candidate for limit in limits):
+                return candidate
+        # Generic ``*:key-spend`` rows from any metered API-key provider attach
+        # inline under the first such row in report order.
+        for limit in limits:
+            lid = getattr(limit, "id", None)
+            if isinstance(lid, str) and lid.endswith(":key-spend"):
+                return lid
+        return None
+    if rr.scope != "account":
+        return None
+    for limit in limits:
+        if getattr(limit, "id", None) == "radient:user-spend":
+            return "radient:user-spend"
+    first_detail = next((limit for limit in limits if getattr(limit, "detail", "")), None)
+    if first_detail is None:
+        return None
+    return getattr(first_detail, "id", None) or None
+
+
+def _append_spend_run_rate(
+    report,  # noqa: ANN001
+    lines: list[Text],
+    cuts: set[int],
+    details: set[int],
+    width: int,
+    columns: _Columns,
+    *,
+    lanes: set[int] | None = None,
+) -> None:
+    """Append the compact attached run-rate lane lines (caller closes cuts).
+
+    Run rates live on ``report.spend_run_rate``, NEVER in ``report.limits``, so
+    they cannot enter ``collect_stats``, ``binding_limit``, meter bars or quota
+    verdicts. Lane rows are NEVER added to ``details``. Cut placement is owned
+    by the caller so an attached lane and its anchor meter/detail close ONE
+    shared cut with no interior boundary between them. Scope is carried by
+    attachment under the anchor spend row, so no scope-hint row is drawn.
+    """
+    from local_operator.providers.spend_run_rate import valid_spend_run_rate
+
+    rr = valid_spend_run_rate(getattr(report, "spend_run_rate", None))
+    if rr is None:
+        return
+    muted = Style(color=theme_mod.semantic_color("muted"))
+    value_style = muted
+    daily_v = _t(_x.run_rate_per_day_amount(amount=f"{rr.daily_usd:.2f} USD"))
+    monthly_v = _t(_x.run_rate_per_month_amount(amount=f"{rr.monthly_usd:.2f} USD"))
+    pair_v = f"{daily_v} · {monthly_v}"
+    lbl = _t(_x.daily_run_rate())
+    # Subordinate metadata: indented to align with `detail` above (TIER_INDENT),
+    # `muted` ink like detail, pair's right edge aligned with meter numbers.
+    indent = TIER_INDENT
+    indent_w = cell_len(indent)
+    num_end = 2 + columns.label + ((2 + columns.bar) if columns.bar else 0) + 2 + columns.numbers
+
+    if indent_w + cell_len(lbl) + 2 + cell_len(pair_v) <= width:
+        min_re = indent_w + cell_len(lbl) + 2 + cell_len(pair_v)
+        right_edge = min(width, max(num_end, min_re))
+        gap = max(2, right_edge - indent_w - cell_len(lbl) - cell_len(pair_v))
+        if lanes is not None:
+            lanes.add(len(lines))
+        row = Text()
+        row.append(indent + lbl + " " * gap, style=muted)
+        row.append(daily_v, style=value_style)
+        row.append(" · ", style=muted)
+        row.append(monthly_v, style=muted)
+        lines.append(row)
+        return
+
+    # Narrow/locale fallback: two rows where the label ellipsizes FIRST and the
+    # dollar figures (with /day and /mo suffixes) are never cut.
+    for r_lbl, r_val, v_style in (
+        (lbl, daily_v, value_style),
+        (_t(_x.monthly_run_rate()), monthly_v, muted),
+    ):
+        avail_label = max(1, width - cell_len(r_val) - indent_w - 1)
+        lbl_f = truncate_cells(r_lbl, avail_label)
+        right_edge = min(width, max(num_end, indent_w + cell_len(lbl_f) + 1 + cell_len(r_val)))
+        gap = max(1, right_edge - indent_w - cell_len(lbl_f) - cell_len(r_val))
+        while indent_w + cell_len(lbl_f) + gap + cell_len(r_val) > width and gap > 1:
+            gap -= 1
+        if lanes is not None:
+            lanes.add(len(lines))
+        row = Text()
+        row.append(indent + lbl_f, style=muted)
+        row.append(" " * gap)
+        row.append(r_val, style=v_style)
+        row.truncate(max(1, width), overflow="ellipsis")
+        lines.append(row)
 
 
 def build_usage_body(  # noqa: ANN001
@@ -1288,6 +1401,7 @@ def build_usage_body(  # noqa: ANN001
     blocks: list[tuple[int, int]] = []
     notes: set[int] = set()
     details: set[int] = set()
+    lanes: set[int] = set()
     if not reports:
         return UsageBody(lines, frozenset({0}))
 
@@ -1465,11 +1579,13 @@ def build_usage_body(  # noqa: ANN001
             if muse_note:
                 cuts.add(len(lines))
                 notes.add(len(lines) - 1)
+        anchor_limit_id = _spend_run_rate_anchor_id(report)
         if not report.limits:
             # Unknown quota is not evidence that the account has no limits.
             # The retained Muse qualifier already states the unknown outcome.
             if not muse_note:
                 lines.append(Text(_t(_x.no_windows()), style=dim))
+            _append_spend_run_rate(report, lines, cuts, details, width, columns, lanes=lanes)
             cuts.add(len(lines))
             blocks.append((block_start, len(lines)))
             continue
@@ -1490,24 +1606,93 @@ def build_usage_body(  # noqa: ANN001
                 lines.append(row)
                 details.add(len(lines) - 1)
             if detail and not paid_note:
-                # Indented under its meter and truncated to the row it
-                # ANNOTATES — the meter's own ink, not the card's width. A
-                # balance row's right edge is wherever its number ends, which at
-                # 60 columns is 35 cells (the bar has collapsed to a single dot)
-                # while a split is a fixed 37-cell string; measuring the split
-                # against the card let it out-paint the row it annotates and take
-                # the block's right edge with it.
-                row = Text(f"{TIER_INDENT}{detail}", style=dim)
-                row.truncate(max(1, cell_len(meter.plain.rstrip())), overflow="ellipsis")
+                # Indented under its meter and capped to the full body width:
+                # measuring against `meter.plain.rstrip()` collapsed a spend
+                # row's countdown-free meter to ~38-58 cells and sliced dollar
+                # figures mid-number. `muted` keeps AA contrast; the row stays
+                # in `details` so short viewports still shed it before meters.
+                row = Text(
+                    f"{TIER_INDENT}{detail}",
+                    style=Style(color=theme_mod.semantic_color("muted")),
+                )
+                row.truncate(max(1, width), overflow="ellipsis")
                 lines.append(row)
                 details.add(len(lines) - 1)
-            # The cut closes the meter's GROUP — it is where a block-aligned
-            # window may stop. It does not make the pair indivisible: windows are
-            # chosen over the meters, so a budget that cannot hold the split
-            # keeps the meter and drops the annotation.
+            if limit.id == anchor_limit_id:
+                # Atomic anchor group: meter + detail + run-rate lane share ONE
+                # closing cut AFTER the lane — no interior cut lets a window
+                # slice start on the run-rate lane without its anchor meter.
+                # Ordinary meters keep their cut after meter (+ detail), so
+                # their detail stays droppable decoration in `_window_rows`.
+                _append_spend_run_rate(report, lines, cuts, details, width, columns, lanes=lanes)
+            cuts.add(len(lines))
+        if anchor_limit_id is None:
+            # Fallback only when no spend row matched the anchor rule.
+            _append_spend_run_rate(report, lines, cuts, details, width, columns, lanes=lanes)
             cuts.add(len(lines))
         blocks.append((block_start, len(lines)))
-    return UsageBody(lines, frozenset(cuts), tuple(blocks), frozenset(notes), frozenset(details))
+    return UsageBody(
+        lines,
+        frozenset(cuts),
+        tuple(blocks),
+        frozenset(notes),
+        frozenset(details),
+        frozenset(lanes),
+    )
+
+
+def _unit_at(
+    body: UsageBody,
+    i: int,
+    lanes: frozenset[int],
+    headings: set[int],
+    notes: frozenset[int],
+    cuts: frozenset[int],
+) -> list[int] | None:
+    """Informative unit starting at content index ``i``, or ``None`` if not a start."""
+    total = len(body.lines)
+    if i in lanes:
+        # Orphan lane (caller gave it its own cut): still its own unit so it
+        # remains reachable by scrolling rather than silently dropped.
+        unit = [i]
+        j = i + 1
+        while j < total and j in lanes:
+            unit.append(j)
+            j += 1
+        return unit
+    if not (
+        i in headings
+        or i in notes
+        or (i + 1) in cuts
+        or (i + 1) in lanes
+        or body.lines[i].plain.strip()
+    ):
+        # Decorative air only. Non-blank text rows (e.g. a provider-level note
+        # that shares one trailing cut with the block) are informative units so
+        # they never vanish behind a neighbouring unit's boundary.
+        return None
+    unit = [i]
+    j = i + 1
+    while j < total and j in lanes:
+        unit.append(j)
+        j += 1
+    return unit
+
+
+def _informative_row_count(body: UsageBody) -> int:
+    """Number of informative content rows (excludes interior decorative blanks)."""
+    headings = {block_start for block_start, _ in body.blocks}
+    total = 0
+    i = 0
+    n = len(body.lines)
+    while i < n:
+        unit = _unit_at(body, i, body.lanes, headings, body.notes, body.cuts)
+        if unit is None:
+            i += 1
+            continue
+        total += len(unit)
+        i = unit[-1] + 1
+    return total
 
 
 class UsagePanel(Static):
@@ -2623,24 +2808,29 @@ class UsagePanel(Static):
         return self._fit()[2]
 
     def _max_offset(self) -> int:
-        """The furthest composed row the viewport may start at.
+        """Largest composed row offset the viewport clamps to.
 
-        Measured in content space (see :meth:`UsageBody.skeleton`): annotations
-        are not rows the reader scrolled to, and clamping against the composed
-        body would let a scroll position rest on a detail whose meter is behind
-        it — a split floating under the title with nothing it could belong to.
-
-        The bottom stop is one viewport above the end of the content tree, NOT
-        the heading of whichever block contains that row. Snapping back to an
-        oversized block's heading made its middle and tail unreachable: every
-        Down, End and thumb drag was clamped straight back to that heading.
+        Returns ``0`` only when one offset-0 window already shows everything the
+        reader can scroll to: all skeleton rows fit and every attached detail is
+        painted. When the informative skeleton fits but its details overflow
+        ``budget`` (D1), ``max_offset`` must still be positive so scrolling can
+        bring each hidden breakdown into a window with room for it. The bottom
+        stop is the last non-detail body row (never a mid-group detail row), and
+        ``_window_rows`` maps it to the final window position.
         """
         body = self._body()
         budget = self._body_budget()
         content = body.skeleton()
-        if len(content.lines) <= budget:
+        if budget <= 0 or not content.lines:
             return 0
-        return body.row_at(len(content.lines) - budget)
+        if budget >= len(body.lines):
+            return 0
+        if len(content.lines) <= budget:
+            rows, _ = self._window_indices(body, budget, 0)
+            painted = set(rows)
+            if all(d in painted for d in body.details):
+                return 0
+        return max(1, body.row_at(len(content.lines) - 1))
 
     # -- scrollbar -----------------------------------------------------------
     # ONE source of truth for "which composed rows are the scrolling viewport",
@@ -2669,15 +2859,17 @@ class UsagePanel(Static):
         return 2 + (1 if self._note_shown() else 0), budget
 
     def _scrolling_rows(self, body: UsageBody) -> int:
-        """How many rows the scroll chrome counts: the METERS, not the annotations.
+        """Track length basis shared by the scrollbar painter, hit test and drag.
 
-        ONE source of truth for the three consumers — the painter, the hit test
-        and the drag — for the reason the bar's own comment gives: a bar drawn
-        from one total and dragged by another sits under the pointer in one place
-        and moves from another. Annotations are droppable decoration, so they are
-        not part of the list the reader is scrolling.
+        Normally the skeleton length. When attached details overflow a skeleton
+        that otherwise fits (``_max_offset() > 0`` while skeleton rows fit in
+        ``budget``), the report still scrolls — return at least ``budget + 1`` so
+        the thumb is shorter than the track and the drag target stays grabbable.
         """
-        return len(body.skeleton().lines)
+        sk_lines = len(body.skeleton().lines)
+        if self._max_offset() > 0:
+            return max(sk_lines, self._body_budget() + 1)
+        return sk_lines
 
     def _scrollbar_thumb(self, total: int, budget: int) -> tuple[int, int]:
         """``(thumb_top, thumb_len)`` inside a ``budget``-tall track.
@@ -3198,18 +3390,14 @@ class UsagePanel(Static):
 
     def _compose_rows(self) -> list[Text]:
         body = self._body()
-        content = body.skeleton()
         lines = body.lines
         budget = self._body_budget()
         self._offset = max(0, min(self._offset, self._max_offset()))
-        # "Scrolled" is about the METERS, not the annotations. The card's scroll
-        # chrome — the position marker, the `↑↓ scroll` hint, the bar — is a
-        # statement about the numbers, and an annotation the window chose to drop
-        # is decoration the reader was never promised. Keyed off the composed
-        # body instead, a card whose meters ALL fit would raise a marker and a
-        # scroll hint that cannot move the moment a split had to be dropped,
-        # which is the dead key the hint's own rule exists to avoid.
-        scrolled = len(content.lines) > budget
+        # "Scrolled" is exactly ``_max_offset() > 0``: the scroll chrome (marker,
+        # `↑↓ scroll` hint, bar) is raised iff scrolling can reveal rows the
+        # current window hides — either more meters, or attached details whose
+        # groups overflow ``budget`` — so the hint never advertises a dead key.
+        scrolled = self._max_offset() > 0
         window, shown_end = self._window_rows(body, budget)
         first_row, _ = self._body_region(budget)
         self._chip_hits = self._chip_regions(body, window, self._window_content_rows, first_row)
@@ -3270,134 +3458,163 @@ class UsagePanel(Static):
         # `scrolled`. It adds no row and changes no width, so `_repaint`'s pinned
         # height and `_body_budget` are untouched.
         if scrolled:
-            self._paint_scrollbar(rows, budget, len(content.lines))
+            self._paint_scrollbar(rows, budget, self._scrolling_rows(body))
         return rows
 
     def _window_rows(self, body: UsageBody, budget: int) -> tuple[list[Text], int]:
         """Visible rows plus the source position represented by their tail.
 
-        A short viewport slides over the informative rows of a provider block
-        (heading, staleness notes, meters) rather than raw line numbers: on
-        initial open a tall block shows its heading and FIRST meters, and each
-        scroll step advances that slice so every meter is reachable, down to a
-        final window anchored on the bottom of the report. Decorative blank
-        rows are only painted back into gaps between the chosen rows after
-        meters have taken the room they need (and painted in `_window_rows`
-        before any leftover slots go to details).
+        Informative rows (headings, staleness notes, meters and their attached
+        run-rate lanes) are chosen purely from the detail-free skeleton via
+        :meth:`_select_rows` so a detail can never cost a meter its slot. Leftover
+        ``budget`` goes to attached ``details`` of the meters in that window by
+        deterministic offset-rotated round-robin, never to decorative blanks.
 
-        A staleness note keeps its place ahead of the meters it qualifies:
-        `items` in `_select_rows` orders each block's notes before its meters,
-        so the initial slice reserves those notes first rather than dropping
-        the sentence that says an old meter is old.
-
-        Windowing works on the detail-free tree (:meth:`UsageBody.skeleton`) and
-        paints details afterwards, out of rows the meters did not need. Two rules
-        follow:
-
-        * a detail is never painted without its meter directly above it in the
-          same window — not as the window's first row, at any scroll offset;
-        * the meter always wins a tie. An annotation never costs the window a
-          meter row at the same content position and budget.
+        * a detail paints only when its own meter (``detail - 1``) is in the same
+          window directly above it — never orphaned, never above another meter
+          or ``Total spend``, and never between another meter and its lane;
+        * because the offset-rotated starting candidate advances on every
+          integer offset, a window position held across several offsets cycles
+          through ALL co-visible candidates instead of letting the topmost
+          meter's detail monopolize small ``room``.
         """
-        content = body.skeleton()
-        kept = body.content_rows()
-        start = bisect.bisect_left(kept, self._offset)
-        selected, content_end = self._select_rows(content, start, budget)
-        rows = [kept[index] for index in selected]
-        room = budget - len(rows)
-        if room > 0:
-            # Only rows the meters did not need may go to an annotation, and
-            # they go to the ones nearest the tail first: a compacted window is
-            # anchored on its last rows and a scrolled one is read from the
-            # bottom up, so the split next to the tail is the one being looked
-            # for.
-            for index in reversed(selected):
-                if room <= 0:
-                    break
-                detail = kept[index] + 1
-                if detail in body.details:
-                    rows.append(detail)
-                    room -= 1
-            rows.sort()
-        end = kept[content_end] if content_end < len(kept) else len(body.lines)
-        # The content indices travel on the widget rather than in the return
-        # value: the window has callers that only want the rows, and the chip
-        # hit-test is the one consumer that must map a painted row back to the
-        # block it belongs to. Recording them here (one derivation, the one the
-        # paints use) is what keeps a click target from landing one row off the
-        # glyph it belongs to.
+        rows, end = self._window_indices(body, budget, self._offset)
+        # Recorded only here (never in ``_window_indices``): ``_max_offset``
+        # probes offset 0 through ``_window_indices`` and must not clobber the
+        # content indices belonging to the frame the caller is reading.
         self._window_content_rows = rows
         return [body.lines[row] for row in rows], end
 
+    def _window_indices(self, body: UsageBody, budget: int, offset: int) -> tuple[list[int], int]:
+        """Painted ``body`` row indices (sorted) and footer tail position.
+
+        Pure in ``(body, budget, offset)``: side-effect-free so :meth:`_max_offset`
+        can probe offset ``0`` without touching ``_window_content_rows``.
+        """
+        if budget <= 0:
+            return [], 0
+        kept = body.content_rows()
+        content = body.skeleton()
+        start = bisect.bisect_left(kept, offset)
+        selected, content_end = self._select_rows(content, start, budget)
+        rows = [kept[cidx] for cidx in selected]
+        row_set = set(rows)
+        room = max(0, budget - len(rows))
+        if room > 0 and body.details:
+            # Only details whose anchor meter is painted in this window (never
+            # a lane or another detail row above them: d-1 is the meter line).
+            cands = [d for d in sorted(body.details) if (d - 1) in row_set]
+            if cands:
+                m = len(cands)
+                shift = offset % m
+                for detail in cands[shift:] + cands[:shift]:
+                    if room <= 0:
+                        break
+                    rows.append(detail)
+                    room -= 1
+        rows.sort()
+        end = kept[content_end] if content_end < len(kept) else len(body.lines)
+        return rows, end
+
     def _select_rows(self, body: UsageBody, start: int, budget: int) -> tuple[list[int], int]:
-        """Which rows the window shows, as indices into a detail-free body.
+        """Which skeleton rows the window shows, as indices into ``body``.
 
-        Split out from :meth:`_window_rows` because the choice is made over the
-        meters alone: an annotation must never be able to cost a window a
-        number, so the selection cannot see the details at all. Also pure in
-        ``(body, start, budget)`` so a body and its skeleton choose identical
-        meter rows at the same content position.
+        Pure in ``(body, start, budget)`` and blind to ``details``: ``_window_rows``
+        passes ``body.skeleton()`` for both an annotated body and its bare
+        skeleton, so at the same content ``start`` both paint identical
+        non-detail rows and a detail never costs an informative row its slot.
 
-        ``items`` lists every informative skeleton row in order — headings
-        (``blocks`` starts), notes (``notes``) and meter/window rows (a cut at
-        ``index + 1``) — leaving out decorative blanks. Each block's notes sit
-        ahead of its meters, so a slice starting at a heading automatically
-        reserves those notes before spending rows on meters (an unlabelled
-        stale number is worse than one fewer number). Slicing ``items`` rather
-        than tail-slicing a single oversized block gives three guarantees at
-        once: initial open (``start == 0``) leads with the heading and its FIRST
-        meters, successive ``start`` values slide through every item in turn,
-        and the last slice (``pos == max_k``) ends on the report's final items.
+        ``units`` groups each heading, each staleness note, and each meter with
+        its immediately attached run-rate ``lanes`` into one indivisible unit, so
+        a window slice never starts on a lane without its anchor meter (D2).
+        Decorative blanks are never in ``units`` and never returned here — they
+        may not spend ``budget`` ahead of informative rows or details.
 
-        ``content_end`` is one past the last selected index, so the footer's
-        source position reflects the tail actually painted rather than the end
-        of a compacted block whose later meters are still hidden.
+        The window's starting unit index ``pos`` sweeps proportionally from ``0``
+        to the bottom anchor ``pos_limit`` as ``start`` runs from ``0`` to the
+        end of the content. ``pos_limit`` is the earliest unit index whose
+        remaining tail fits inside ``interior_info_budget`` (an informative
+        budget that reserves ``budget - interior_info_budget`` rows of ``room``
+        for details), so every detail-bearing meter unit is selected with
+        detail ``room`` either when it leads the window (``pos == u``) or in the
+        bottom tail window (``pos_limit``). Initial open (``pos == 0``) still
+        packs the full ``budget`` with informative units. This interior reserve
+        is what makes overflowed details reachable: greedy packing to full
+        ``budget`` at every position would fill every row with informative
+        meters while earlier meters are still visible (``room == 0`` at every
+        offset where those meters' details could be shown).
         """
         total = len(body.lines)
         if total == 0 or budget <= 0:
             return [], 0
         start = max(0, min(start, total - 1))
         headings = {block_start for block_start, _ in body.blocks}
-        cuts = body.cuts
         notes = body.notes
-        items = [index for index in range(total) if index in headings or index + 1 in cuts]
-        if not items:
+        lanes = body.lanes
+        cuts = body.cuts
+
+        units: list[list[int]] = []
+        i = 0
+        while i < total:
+            unit = _unit_at(body, i, lanes, headings, notes, cuts)
+            if unit is None:
+                i += 1
+                continue
+            units.append(unit)
+            i = unit[-1] + 1
+
+        if not units:
             end = min(start + budget, total)
             return list(range(start, end)), end
 
-        count = len(items)
-        if count <= budget:
-            chosen = items
+        count = len(units)
+        reserve = min(6, max(0, budget - 3), max(0, budget // 3))
+        interior_info_budget = max(1, budget - reserve)
+        suffix_rows = [0] * (count + 1)
+        for k in range(count - 1, -1, -1):
+            suffix_rows[k] = suffix_rows[k + 1] + len(units[k])
+        # Bottom anchor: earliest unit index from which the remaining tail's
+        # informative units all fit inside ``interior_info_budget``, leaving
+        # ``room`` for the tail's attached details (never a 1-row tail sliver).
+        # Every detail-bearing meter unit is then selected with ``room`` either
+        # at ``pos = u`` (when ``u <= pos_limit``) or in the bottom window at
+        # ``pos_limit`` (when ``u > pos_limit``).
+        pos_limit = next(
+            (s for s in range(count) if suffix_rows[s] <= interior_info_budget),
+            count - 1,
+        )
+        span = max(total - 1, 1)
+        pos = min(pos_limit, (start * pos_limit + span // 2) // span) if start < span else pos_limit
+        if pos == 0:
+            info_budget = budget
         else:
-            max_k = max(0, count - budget)
-            pos = min(bisect.bisect_left(items, start), max_k)
-            chosen = items[pos : pos + budget]
-            # Hold back a trailing provider heading (and its notes) whose first
-            # meter did not fit: quiet ground above the meta beats announcing a
-            # provider with no numbers under it. A slice with no meter at all
-            # (e.g. a staleness note budgeted ahead of meters, or a note-only
-            # block) keeps its rows intact.
-            last_meter = None
-            for offset, index in enumerate(chosen):
-                if index + 1 in cuts and index not in notes and index not in headings:
-                    last_meter = offset
-            if last_meter is not None:
-                chosen = chosen[: last_meter + 1]
+            info_budget = interior_info_budget
 
-        # Put interior decorative blanks back with leftover budget BEFORE
-        # `_window_rows` spends anything on details — chosen here, on the
-        # skeleton alone, so a body and its skeleton select identical rows.
-        chosen_set = set(chosen)
-        if len(chosen_set) < budget:
-            for index in range(chosen[0], chosen[-1] + 1):
-                if len(chosen_set) >= budget:
-                    break
-                if index not in chosen_set:
-                    # `chosen` is contiguous in `items`, so a gap inside its
-                    # span is always a decorative blank row, never a meter.
-                    chosen_set.add(index)
+        chosen_blocks: list[list[int]] = []
+        n = 0
+        for k in range(pos, count):
+            unit = units[k]
+            if chosen_blocks and n + len(unit) > info_budget:
+                break
+            if not chosen_blocks and len(unit) > info_budget:
+                chosen_blocks.append(unit[:info_budget])
+                break
+            chosen_blocks.append(unit)
+            n += len(unit)
 
-        selected = sorted(chosen_set)
+        # Hold back trailing provider headings/notes with no meter under them
+        # when the slice cut before the end of the report's units.
+        if chosen_blocks and (pos + len(chosen_blocks)) < count:
+            last_meter_block = None
+            for offset_i, blk in enumerate(chosen_blocks):
+                if blk and blk[0] not in notes and blk[0] not in headings:
+                    last_meter_block = offset_i
+            if last_meter_block is not None:
+                chosen_blocks = chosen_blocks[: last_meter_block + 1]
+
+        selected = sorted({index for blk in chosen_blocks for index in blk})
+        if not selected:
+            return [], 0
         return selected, selected[-1] + 1
 
     def _window_end(self, body: UsageBody, start: int, budget: int) -> int:

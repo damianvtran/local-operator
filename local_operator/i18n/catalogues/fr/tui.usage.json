@@ -38,5 +38,12 @@
   "tui.usage.resets.confirm_title_account": "Réinitialiser l’utilisation de {identity} · compte {account} ?",
   "tui.usage.resets.dismiss": "ignorer",
   "tui.usage.resets.recheck": "revérifier",
-  "tui.usage.resets.changed": "Crédits de réinit. modifiés pour {identity} — rien n’a été débité"
+  "tui.usage.resets.changed": "Crédits de réinit. modifiés pour {identity} — rien n’a été débité",
+  "tui.usage.daily_run_rate": "Dépense / jour",
+  "tui.usage.monthly_run_rate": "Dépense / mois",
+  "tui.usage.run_rate_per_day_amount": "{amount}/jour",
+  "tui.usage.run_rate_per_month_amount": "{amount}/mois",
+  "tui.usage.run_rate_scope_account": "Estimation à partir des dépenses récentes du compte.",
+  "tui.usage.run_rate_scope_key": "Estimation à partir des dépenses récentes de cette clé API.",
+  "tui.usage.run_rate_scope_own": "Estimation à partir de votre utilisation récente, non de la dépense totale de l’organisation."
 }

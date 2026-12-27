@@ -1,0 +1,8 @@
+{
+  "providers.openai.usage.credits_estimate_hint": "Приблизна оцінка OpenAI того, скільки повідомлень можна оплатити рештою додаткових кредитів. Діапазон охоплює вартість одного повідомлення від нижчої до вищої залежно від моделі та розміру контексту. Локальні повідомлення — це інтерактивні повідомлення Codex у терміналі або IDE, а хмарні завдання запускають Codex у хмарі. Фактична кількість повідомлень може відрізнятися.",
+  "providers.openai.usage.est_cloud_one": "Хмарні завдання: ~{count, number}",
+  "providers.openai.usage.est_cloud_range": "Хмарні завдання: ~{low, number}–{high, number}",
+  "providers.openai.usage.est_local_one": "Локальні повідомлення: ~{count, number}",
+  "providers.openai.usage.est_local_range": "Локальні повідомлення: ~{low, number}–{high, number}",
+  "providers.openai.usage.extra_credits": "Додаткові кредити"
+}

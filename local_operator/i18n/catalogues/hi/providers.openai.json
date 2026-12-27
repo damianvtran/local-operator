@@ -1,0 +1,8 @@
+{
+  "providers.openai.usage.credits_estimate_hint": "यह OpenAI का मोटा अनुमान है कि आपके शेष अतिरिक्त क्रेडिट से कितने संदेश खरीदे जा सकते हैं। यह रेंज मॉडल और संदर्भ के आकार के अनुसार प्रति संदेश कम से अधिक लागत तक फैली होती है। स्थानीय संदेश आपके टर्मिनल या IDE में इंटरैक्टिव Codex संदेश होते हैं, जबकि क्लाउड कार्य क्लाउड में Codex चलाते हैं। वास्तविक संख्या अलग-अलग होती है।",
+  "providers.openai.usage.est_cloud_one": "~{count, number} क्लाउड कार्य",
+  "providers.openai.usage.est_cloud_range": "~{low, number}–{high, number} क्लाउड कार्य",
+  "providers.openai.usage.est_local_one": "~{count, number} स्थानीय संदेश",
+  "providers.openai.usage.est_local_range": "~{low, number}–{high, number} स्थानीय संदेश",
+  "providers.openai.usage.extra_credits": "अतिरिक्त क्रेडिट"
+}

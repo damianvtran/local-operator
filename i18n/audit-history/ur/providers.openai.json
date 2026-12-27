@@ -1,0 +1,64 @@
+{
+  "schema": 1,
+  "locale": "ur",
+  "namespace": "providers.openai",
+  "history_sha256": "3258da33c40ab3ae21e2767ccf4d878bae14b9dd8fd1888e0abdae55187fe34d",
+  "entries": [
+    {
+      "locale": "ur",
+      "namespace": "providers.openai",
+      "source_sha256": "2613fe8ae68f08cb348b6b3b152642df035a5620fba2f1bfc5a4537ddf52371b",
+      "target_sha256": "79aca67c567c7c805c3dceb7f55d464fe825b3f84985118fe2716430ba171e93",
+      "context_sha256": "4cb84801a77b42003a07080ed87a91dff3cdbfb97124c92afa34373ce7eb68d4",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "date": "2026-12-26"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "date": "2026-12-26",
+        "result": "passed",
+        "findings": 1,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "Independent audit of full ur/providers.openai (5 keys). 0 BLOCKER/MAJOR; placeholders, estimate-not-quota meaning & range order verified. Nit: '~' and en dash written as native approx/range words (ICU RTL order verified).",
+      "head": "f8b2ae4b47efd2121336fd5b1b15d0928529b9a6",
+      "keys_reviewed": [
+        "providers.openai.usage.credits_estimate_hint",
+        "providers.openai.usage.est_cloud_one",
+        "providers.openai.usage.est_cloud_range",
+        "providers.openai.usage.est_local_one",
+        "providers.openai.usage.est_local_range"
+      ]
+    },
+    {
+      "locale": "ur",
+      "namespace": "providers.openai",
+      "source_sha256": "d84f212251c7c5087c8ba8482de60e2216d82bf04c3de88249bcebc13301a926",
+      "target_sha256": "bb163b870353d410b0868f7227f7079412c94185677d397a988b1be498c0869c",
+      "context_sha256": "7c4c7999d154dc38d685b3bd07d9ff9fe104d6265d364568f58ead7e1e8633bf",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "date": "2026-12-26"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "date": "2026-12-26",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "Independent audit of 1 new key extra_credits in ur/providers.openai (0 BLOCKER/MAJOR). Paid overage credit term matches credits_estimate_hint & credit_balance (not plan quota); concise label, consistent across usage card.",
+      "head": "ed81a7ec473f2a3d57c721cacabdc35977012545",
+      "keys_reviewed": [
+        "providers.openai.usage.extra_credits"
+      ]
+    }
+  ]
+}

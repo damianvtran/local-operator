@@ -1,0 +1,6 @@
+{
+  "providers.radient.usage.credit_balance": "点数余额（USD）",
+  "providers.radient.usage.key_spend": "密钥支出",
+  "providers.radient.usage.spend_periods": "{daily}过去24小时 · {weekly}过去7天 · {monthly}过去30天",
+  "providers.radient.usage.user_spend": "个人支出"
+}

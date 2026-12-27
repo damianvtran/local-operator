@@ -1,0 +1,8 @@
+{
+  "providers.openai.usage.credits_estimate_hint": "남은 추가 크레딧으로 살 수 있는 메시지 수에 대한 OpenAI의 대략적인 추정치예요. 범위는 모델과 컨텍스트 크기에 따라 메시지당 비용이 낮은 쪽에서 높은 쪽까지 해당해요. 로컬 메시지는 터미널이나 IDE에서 주고받는 대화형 Codex 메시지예요. 클라우드 작업은 클라우드에서 Codex를 실행해요. 실제 메시지 수는 달라질 수 있어요.",
+  "providers.openai.usage.est_cloud_one": "~{count, number}개 클라우드 작업",
+  "providers.openai.usage.est_cloud_range": "~{low, number}–{high, number}개 클라우드 작업",
+  "providers.openai.usage.est_local_one": "~{count, number}개 로컬 메시지",
+  "providers.openai.usage.est_local_range": "~{low, number}–{high, number}개 로컬 메시지",
+  "providers.openai.usage.extra_credits": "추가 크레딧"
+}

@@ -1,0 +1,32 @@
+{
+  "providers.openai.usage.credits_estimate_hint": {
+    "role": "annotation",
+    "tone": "plain",
+    "note": "Plain-language explanation shown in an info tooltip beside the Extra credits estimate detail line on hover-capable surfaces. It has no placeholders. It clarifies that OpenAI's message counts are rough estimates of what the remaining extra-credit balance can buy (not used/limit quotas), that the low-to-high range reflects lower-to-higher cost per message by model and context size, and that local messages are interactive Codex CLI/IDE messages while cloud tasks run Codex in the cloud."
+  },
+  "providers.openai.usage.est_cloud_one": {
+    "role": "annotation",
+    "tone": "plain",
+    "note": "Single-value OpenAI extra-credit estimate of how many Codex cloud tasks the remaining extra credits can buy, joined after a middle dot (·) with the local-message estimate on the same detail line. {count, number} is a non-negative integer passed as a Python int formatted with ICU number (group thousands by locale convention). '~' means approximate. 'cloud tasks' are Codex tasks running in OpenAI's cloud, not interactive terminal/IDE messages. Keep concise; never replace '~' with 'used/limit' or add '/'."
+  },
+  "providers.openai.usage.est_cloud_range": {
+    "role": "annotation",
+    "tone": "plain",
+    "note": "Min–max OpenAI extra-credit estimate of how many Codex cloud tasks the remaining extra credits can buy, joined after a middle dot (·) with the local-message estimate on the same detail line. {low, number} and {high, number} are non-negative integers passed as Python ints with low <= high, formatted with ICU number (group thousands by locale convention). '~' means approximate and the en dash (–, U+2013) separates low from high — NEVER replace the en dash with '/' (that reads as a used/limit fraction). 'cloud tasks' are Codex tasks running in OpenAI's cloud. Keep concise."
+  },
+  "providers.openai.usage.est_local_one": {
+    "role": "annotation",
+    "tone": "plain",
+    "note": "Single-value OpenAI extra-credit estimate of how many interactive Codex local messages the remaining extra credits can buy, joined before a middle dot (·) with the cloud-task estimate on the same detail line. {count, number} is a non-negative integer passed as a Python int formatted with ICU number (group thousands by locale convention). '~' means approximate. 'local messages' are interactive Codex messages in the terminal CLI or IDE, not cloud tasks. Keep concise; never add '/'."
+  },
+  "providers.openai.usage.est_local_range": {
+    "role": "annotation",
+    "tone": "plain",
+    "note": "Min–max OpenAI extra-credit estimate of how many interactive Codex local messages the remaining extra credits can buy, joined before a middle dot (·) with the cloud-task estimate on the same detail line. {low, number} and {high, number} are non-negative integers passed as Python ints with low <= high, formatted with ICU number (group thousands by locale convention). '~' means approximate and the en dash (–, U+2013) separates low from high — NEVER replace the en dash with '/' (that reads as a used/limit fraction). 'local messages' are interactive Codex messages in the terminal CLI or IDE. Keep concise."
+  },
+  "providers.openai.usage.extra_credits": {
+    "role": "annotation",
+    "tone": "concise",
+    "note": "Label for OpenAI's paid overage credit balance row (openai:credits) on the ChatGPT subscription usage card. Names the paid credits bought on top of the plan, not plan message quota."
+  }
+}

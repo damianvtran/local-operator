@@ -9,12 +9,20 @@ from __future__ import annotations
 from ..messages import Msg
 
 
+def daily_run_rate() -> Msg:
+    return Msg("tui.usage.daily_run_rate", {})
+
+
 def exhausted(*, value: str) -> Msg:
     return Msg("tui.usage.exhausted", {"value": value})
 
 
 def fetching() -> Msg:
     return Msg("tui.usage.fetching", {})
+
+
+def monthly_run_rate() -> Msg:
+    return Msg("tui.usage.monthly_run_rate", {})
 
 
 def near_limit(*, value: str) -> Msg:
@@ -143,6 +151,26 @@ def resets_recheck() -> Msg:
 
 def resets_in(*, value: str) -> Msg:
     return Msg("tui.usage.resets_in", {"value": value})
+
+
+def run_rate_per_day_amount(*, amount: str) -> Msg:
+    return Msg("tui.usage.run_rate_per_day_amount", {"amount": amount})
+
+
+def run_rate_per_month_amount(*, amount: str) -> Msg:
+    return Msg("tui.usage.run_rate_per_month_amount", {"amount": amount})
+
+
+def run_rate_scope_account() -> Msg:
+    return Msg("tui.usage.run_rate_scope_account", {})
+
+
+def run_rate_scope_key() -> Msg:
+    return Msg("tui.usage.run_rate_scope_key", {})
+
+
+def run_rate_scope_own() -> Msg:
+    return Msg("tui.usage.run_rate_scope_own", {})
 
 
 def showing_prefix() -> Msg:

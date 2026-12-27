@@ -1,0 +1,22 @@
+{
+  "providers.radient.usage.credit_balance": {
+    "role": "label",
+    "tone": "plain",
+    "note": "Usage row label for the Radient account's remaining prepaid credit balance in USD. Keep concise for narrow usage panels."
+  },
+  "providers.radient.usage.key_spend": {
+    "role": "label",
+    "tone": "plain",
+    "note": "Usage row label for Radient spend on one API key (not total organization spend), with 24h, 7d and 30d spend amounts in its detail line. Keep concise."
+  },
+  "providers.radient.usage.spend_periods": {
+    "role": "annotation",
+    "tone": "plain",
+    "note": "Detail line under a Radient spend row summarizing spend in chronological order over trailing 24 hours, 7 days, and 30 days. {daily} is preformatted USD spend over the trailing 24 hours, {weekly} is preformatted USD spend over the trailing 7 days, and {monthly} is preformatted USD spend over the trailing 30 days (such as $1.23; {monthly} names 30d, not a calendar month). Render {daily} first, then {weekly}, then {monthly}, separated by the middle-dot separator pattern or natural list punctuation."
+  },
+  "providers.radient.usage.user_spend": {
+    "role": "label",
+    "tone": "plain",
+    "note": "Usage row label for the signed-in Radient user's OWN spend across their own credentials (never total organization/tenant spend). Keep concise."
+  }
+}

@@ -171,6 +171,9 @@ export function getSessions(): Promise<{
 
 export type PhoneUsageTone = "ok" | "warning" | "exhausted" | "unknown";
 export type PhoneUsageLimit = {
+	/* Stable non-localized backend id (e.g. `openrouter:spend`, `radient:user-spend`)
+	   so the sheet anchors run rates by id, never by translated label text. */
+	id: string;
 	amount: { used: number | null; limit: number | null; remaining: number | null;
 		used_fraction: number | null; unit: string };
 	paid_fallback: boolean;
@@ -191,6 +194,11 @@ export type PhoneUsageLimit = {
 	/* Additive allowlisted local label from newer daemons (OpenRouter rows);
 	   absent on older daemons, where rowLabel uses window/family fallbacks. */
 	label?: string | null;
+	/* Secondary composition/period detail from the daemon (null/absent on older
+	   daemons or rows without a detail line). */
+	detail?: string | null;
+	/* Optional tooltip explanation for `detail` from newer daemons. */
+	detail_hint?: string | null;
 };
 export type PhoneUsageReport = {
 	provider: string; limits: PhoneUsageLimit[]; unavailable: boolean; fetched_at: number;
@@ -206,6 +214,14 @@ export type PhoneUsageReport = {
 	   vendor reported nothing trustworthy; only the count crosses the tunnel for
 	   a row with nothing to spend. */
 	resets_available?: number | null;
+	/* Backend-computed run rate on this key/account's own USD spend. Additive
+	   and optional: older daemons omit it (or send null when data is too thin).
+	   Never org-wide spend and never a quota window. */
+	spend_run_rate?: {
+		daily_usd: number;
+		monthly_usd: number;
+		scope: string;
+	} | null;
 	/* An ALIAS for the one stored login this row describes: `r1:<hex>`, an HMAC
 	   of the row's identity key under a secret the daemon never publishes.
 	   Published ONLY on a row with a credit to spend. It names no person and is

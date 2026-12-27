@@ -75,5 +75,14 @@
   "relay.shell.usage.row_a11y": "{label}：{value}，{tone}",
   "relay.shell.usage.row_a11y_reset": "{label}：{value}，{tone}，{reset}",
   "relay.shell.usage.row_a11y_bare": "{label}：{value}",
-  "relay.shell.usage.row_a11y_bare_reset": "{label}：{value}，{reset}"
+  "relay.shell.usage.row_a11y_bare_reset": "{label}：{value}，{reset}",
+  "relay.shell.usage.daily_run_rate": "每日支出",
+  "relay.shell.usage.monthly_run_rate": "每月支出",
+  "relay.shell.usage.run_rate_per_day_amount": "{amount}/天",
+  "relay.shell.usage.run_rate_per_month_amount": "{amount}/月",
+  "relay.shell.usage.run_rate_scope_account": "根据近期账户支出估算。",
+  "relay.shell.usage.run_rate_scope_key": "根据此API密钥的近期支出估算。",
+  "relay.shell.usage.api_key_spend": "API密钥支出",
+  "relay.shell.usage.api_key_spend_hint": "在此电脑上通过lop使用按量付费API密钥产生的支出（优先按提供商报告的费用计算，未提供时按模型token费率估算）。不包括其他应用或设备的支出。",
+  "relay.shell.usage.detail_hint_label": "含义说明"
 }

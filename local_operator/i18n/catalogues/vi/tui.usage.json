@@ -38,5 +38,12 @@
   "tui.usage.resets.confirm_title_account": "Đặt lại lượng sử dụng cho {identity} · tài khoản {account}?",
   "tui.usage.resets.dismiss": "đóng",
   "tui.usage.resets.recheck": "kiểm tra lại",
-  "tui.usage.resets.changed": "Lượt đặt lại của {identity} đã thay đổi — chưa dùng lượt nào"
+  "tui.usage.resets.changed": "Lượt đặt lại của {identity} đã thay đổi — chưa dùng lượt nào",
+  "tui.usage.daily_run_rate": "Chi tiêu / ngày",
+  "tui.usage.monthly_run_rate": "Chi tiêu / tháng",
+  "tui.usage.run_rate_per_day_amount": "{amount}/ngày",
+  "tui.usage.run_rate_per_month_amount": "{amount}/tháng",
+  "tui.usage.run_rate_scope_account": "Ước tính từ chi tiêu tài khoản gần đây.",
+  "tui.usage.run_rate_scope_key": "Ước tính từ chi tiêu gần đây của khóa API này.",
+  "tui.usage.run_rate_scope_own": "Ước tính từ lượng sử dụng gần đây của riêng bạn, không phải tổng chi tiêu của tổ chức."
 }

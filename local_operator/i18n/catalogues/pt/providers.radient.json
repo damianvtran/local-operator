@@ -1,0 +1,6 @@
+{
+  "providers.radient.usage.credit_balance": "Saldo de créditos (USD)",
+  "providers.radient.usage.key_spend": "Gastos da chave",
+  "providers.radient.usage.spend_periods": "{daily} em 24h · {weekly} em 7 dias · {monthly} em 30 dias",
+  "providers.radient.usage.user_spend": "Seu gasto"
+}

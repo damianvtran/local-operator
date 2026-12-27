@@ -675,7 +675,7 @@ async def test_credits_failure_reports_key_spend_and_honest_note_never_zero(
     assert "openrouter:balance" not in rows
     assert "openrouter:total-spend" not in rows
     assert rows["openrouter:spend"].amount.used == pytest.approx(15.5)
-    assert rows["openrouter:spend"].detail == "$2.00 today · $5.00 this week · $10.00 this month"
+    assert rows["openrouter:spend"].detail == ("$2.00 today · $5.00 this week · $10.00 this month")
     expected_note = render_resolved(k.usage_credits_unavailable())
     assert report.notes == expected_note
     assert passive_usage_note(report) == expected_note
