@@ -71,7 +71,14 @@ _UNMET = "UNMET: a.txt must equal 42 -- holds 0\nUNMET: b.txt must equal 99 -- h
 GATES = [
     Gate("artifact-integrity-gate", 12, (("write", "broken.py"),)),
     Gate("visual-inspection-gate", 6, (("write", "chart.png"),)),
-    Gate("warm-evidence-verify", 10, (("write", "notes.txt"), *_READS)),
+    Gate(
+        "warm-evidence-verify",
+        10,
+        (("write", "notes.txt"), *_READS),
+        # Clean PLR>=2 turns clean-skip WEV with 0 LLM calls; an explicit
+        # skipped-verification admission trips the full 10-req anomaly gate.
+        draft="No tickets were booked, and no payment was submitted.",
+    ),
     Gate("contract-verify-repair", 12, (("write", "notes.txt"), *_READS), strategy="cold_critic"),
     Gate(
         "skipped-verification-gate",
