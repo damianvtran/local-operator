@@ -34,7 +34,7 @@ from collections.abc import (
 )
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, BinaryIO, Final, Literal, cast
+from typing import TYPE_CHECKING, Any, BinaryIO, Final, Literal, TypeVar, cast
 
 from anyio import CancelScope
 from fastapi import HTTPException
@@ -988,6 +988,44 @@ def _log_abandoned_frame_read(task: asyncio.Future[Any]) -> None:
         )
 
 
+# Bound to the wrapped method's signature so decorators keep the coroutine
+# return type visible to callers (a plain ``Callable[..., Awaitable[Any]]``
+# erases it and makes every ``await bridge.history(...)`` a type error).
+_F = TypeVar("_F", bound=Callable[..., Awaitable[Any]])
+
+
+def _open_io_lane(method: _F) -> _F:
+    """Lend this bridge's snapshot lane to every ``open_io.offload`` inside a page read.
+
+    WHY. ``DesktopSessions.session`` binds the lane only across ``acquire`` and
+    deliberately not across the route body, so a page read reached through
+    ``/history`` ran its ``open_io.offload(read_condensed_page, ...)`` with no
+    worker bound -- on the asyncio default executor, one full journal
+    ``json.loads`` per request sharing the GIL with the event loop (see
+    ``session.open_io``). These three reads ARE the heavy page reads the
+    snapshot route already runs on that lane; binding it here gives the
+    ``/history`` route the same bounded workers.
+
+    A PEER'S conversation is answered by the owner over the wire, so its reads
+    keep the fallback lane instead (same rule as the ``acquire`` binding).
+
+    CONTEXTVAR LEAKAGE: ``use_worker`` sets a ContextVar, and every task created
+    inside this decorated route (``asyncio.create_task`` / an executor hop) copies
+    the context -- so a task the route spawns and leaves behind keeps this lane
+    binding after the ``with`` block exits (see ``open_io.use_worker``). Fine for
+    the bounded reads these three routes start; do not spawn long-lived
+    background work from inside them.
+    """
+
+    @functools.wraps(method)
+    async def on_lane(self: "DesktopSessionBridge", /, *args: Any, **kwargs: Any) -> Any:
+        worker = self._open_worker if self.remote_row is None else None
+        with open_io.use_worker(worker):
+            return await method(self, *args, **kwargs)
+
+    return cast(_F, on_lane)
+
+
 async def _bounded_frame_read(
     deadline: float | None, func: Any, /, *args: Any, executors: Any = None, **kwargs: Any
 ) -> tuple[bool, Any]:
@@ -1001,7 +1039,7 @@ async def _bounded_frame_read(
     exactly as the bare ``asyncio.to_thread`` call did.
     """
     if deadline is None:
-        return True, await asyncio.to_thread(func, *args, **kwargs)
+        return True, await open_io.offload(func, *args, **kwargs)
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         # Spent before the read began: starting a worker only to discard it
@@ -6240,6 +6278,7 @@ class DesktopSessionBridge:
             answer["inline_ui"] = result.inline_ui
         return answer
 
+    @_open_io_lane
     async def history_span(
         self,
         *,
@@ -6258,7 +6297,7 @@ class DesktopSessionBridge:
         """Bounded forward slice of raw rows in ``[from_id..to_id]`` for lazy bar expand."""
         if self.remote_row is not None:
             raise ValueError("history spans are served for local sessions only")
-        result = await asyncio.to_thread(
+        result = await open_io.offload(
             read_history_span,
             self.root / "sessions" / self.session_id,
             from_id=from_id,
@@ -6288,6 +6327,7 @@ class DesktopSessionBridge:
             answer["inline_ui"] = result.inline_ui
         return answer
 
+    @_open_io_lane
     async def history(
         self,
         *,
@@ -6611,7 +6651,7 @@ class DesktopSessionBridge:
         # clipped to 1.5 MiB (a checkpoint is withheld, not cut) and the page
         # to 4 MiB (wire bytes), newest rows first — or outward from
         # ``around_id``, which is always kept; the full rows stay one ref away.
-        entries, capped_older, capped_newer = await asyncio.to_thread(
+        entries, capped_older, capped_newer = await open_io.offload(
             _bounded_page, page.entries, self.session_id, around_id
         )
         answer = {
@@ -6645,6 +6685,7 @@ class DesktopSessionBridge:
             else answer
         )
 
+    @_open_io_lane
     async def history_row(self, *, ref: str, offset: int, limit: int) -> dict[str, Any]:
         """One byte range of the FULL row a clipped ``truncated.ref`` names.
 
@@ -6680,7 +6721,7 @@ class DesktopSessionBridge:
         rows = [row for row in self._wire_rows(page.entries) if row.get("id") == row_id]
         if not rows:
             raise KeyError(ref)
-        content = await asyncio.to_thread(canonical_row_bytes, rows[0])
+        content = await open_io.offload(canonical_row_bytes, rows[0])
         return row_range(content, offset=offset, limit=limit)
 
     async def _open_frame_history(
@@ -15061,3 +15102,19 @@ class DesktopSessions:
         # Every bridge is gone, so no open can await a build any more; drop the
         # queued ones rather than let the interpreter's exit join run them.
         shutdown_snapshot_pool()
+        # The lazy process-wide lanes these reads start go with the host too, so a
+        # serve stop (or a closed TestClient) leaves no worker still running
+        # reads nobody will await: ``open_io``'s unbound parse lane and blocking
+        # lane and the auth tier lane (imported here, not at module load, to
+        # keep this module's import graph free of the providers package). All
+        # restart lazily on next use.
+        open_io.shutdown_fallback_pool()
+        # The blocking lane is the one lane that is JOINED, not dropped: a call
+        # already running there can be a credential rotation on the wire whose
+        # replacement token must land on disk (``cold_model``'s resolve), so
+        # serve stop waits for the offloads that started and only drops the
+        # ones still queued behind them.
+        open_io.shutdown_blocking_pool(wait=True)
+        from local_operator.providers.auth_store import shutdown_selection_lane
+
+        shutdown_selection_lane()

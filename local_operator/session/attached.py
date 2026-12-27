@@ -3953,7 +3953,16 @@ class AttachedSession:
             # owner delegates to that same function, so THIS DEVICE'S BEHAVIOUR IS
             # UNCHANGED, and a remote owner asks the peer and reproduces both of
             # its states ("no owner" and "an owner that published no record").
-            record, owner = await open_io.offload(self._owner.locate)
+            # ``offload_blocking``, NOT ``offload``: ``locate`` is synchronous by
+            # contract, and the remote implementation (``RemoteOwner.locate``)
+            # is a blocking relay round trip bounded at 5 s. On the bounded parse
+            # lane two concurrent remote attaches held both workers and every
+            # unbound read queued behind them (measured 884-951 ms against 27-72
+            # ms for a bound read). It does not ride the loop's default executor
+            # either: that pool is shared with every other ``to_thread`` in the
+            # process, so anything parked on it would hold this lookup (see
+            # ``open_io.offload_blocking``).
+            record, owner = await open_io.offload_blocking(self._owner.locate)
             if _owner_lookup_trace is not None:
                 # Observe the existing result before local recovery can turn
                 # PID-only into a record. Memo/retained/cancelled reads that
@@ -3977,7 +3986,12 @@ class AttachedSession:
                 # ``locate`` has already asked the peer both of the questions this
                 # fallback exists for, and its answer is the only one that can be
                 # true here.
-                record = await open_io.offload(dialable_owner_record, self._config_dir, owner)
+                # Same rule as ``locate`` above: a whole-registry scan over the
+                # run directory is not a bounded file read, so it stays off the
+                # bounded parse lane (``offload_blocking``).
+                record = await open_io.offload_blocking(
+                    dialable_owner_record, self._config_dir, owner
+                )
             if record is None or self._disposed:
                 if budget is not None:
                     self._note_read_cold_reason(record, owner)
