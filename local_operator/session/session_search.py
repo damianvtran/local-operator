@@ -403,8 +403,10 @@ def search_store(
     is for a surface that has already revealed them (the picker's toggle) and
     leaves the same body search available over that population.
 
-    ``skipped`` forwards to per-row failure handling: a session whose own
-    per-row reads raise is left out of the search and its id appended there.
+    ``skipped`` opts into collecting per-row read failures: when given a list,
+    a session whose own per-row reads raise is left out of the search and its id
+    appended there. Omitted, every existing caller keeps its contract unchanged
+    (a per-row exception reaches the caller, just like ``recent_session_rows``).
 
     ``cancel`` is an optional cooperative cancellation token (``threading.Event``):
     checked at phase boundaries and every ~16 verified candidates; a cancelled
@@ -420,15 +422,15 @@ def search_store(
     historical ``recent_session_rows`` + ``build_index`` + ``search_rows`` path.
     Empty queries and caller-supplied ``rows`` preserve ``search_rows`` exactly.
     """
+    import logging
+    import sqlite3
+
     from local_operator.resume import SearchScan
     from local_operator.session.deep_search import (
         SearchSources,
         deep_matches,
         foreground,
     )
-    import logging
-    import sqlite3
-
     from local_operator.session.errors import SessionStoreUnavailable
     from local_operator.session.search_store_index import SearchIndexUnavailable
 
@@ -436,15 +438,18 @@ def search_store(
         from local_operator.session import search_store_index as _store_index
 
         try:
-            return _store_index.search(
-                config_dir,
-                query,
-                limit=limit,
-                strict=strict,
-                include_archived=include_archived,
-                skipped=skipped,
-                cancel=cancel,
-            )
+            # Enter foreground() so deep_search's worker yields via _yield_to_search()
+            # for the duration of the query; foreground never takes _index_run_lock.
+            with foreground():
+                return _store_index.search(
+                    config_dir,
+                    query,
+                    limit=limit,
+                    strict=strict,
+                    include_archived=include_archived,
+                    skipped=skipped,
+                    cancel=cancel,
+                )
         except SessionStoreUnavailable:
             # ``strict=True`` membership contract: an unreadable existing store
             # must surface, never be laundered into a fallback or ``[]``.

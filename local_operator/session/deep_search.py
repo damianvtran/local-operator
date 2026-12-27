@@ -337,7 +337,6 @@ def _refresh(path: Path, sources: SearchSources) -> None:
 
 _lock = threading.Lock()
 _index_run_lock = threading.Lock()
-_index_run_lock = threading.Lock()
 _pending: dict[Path, SearchSources] = {}
 _worker: threading.Thread | None = None
 _searches = 0

@@ -15042,9 +15042,7 @@ class DesktopSessions:
                 pin.released = True
         for pin in pins:
             await self._teardown_resident_pin(pin, cancel_heartbeat=True)
-        inflight: list[asyncio.Task[Any]] = [
-            task for _, _, task in self._inflight_lists.values()
-        ]
+        inflight: list[asyncio.Task[Any]] = [task for _, _, task in self._inflight_lists.values()]
         self._inflight_lists.clear()
         for fl in self._inflight_searches.values():
             fl.cancel.set()

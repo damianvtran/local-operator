@@ -478,6 +478,9 @@ def write_mark(
     if landed != bool(on):
         return MarkResult(False, CODE_MARK_FAILED)
     _touch_changes(Path(config_dir))
+    from local_operator.session import _search_dirty
+
+    _search_dirty.note_session(directory)
     return MarkResult(True)
 
 

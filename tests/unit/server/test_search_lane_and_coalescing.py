@@ -13,7 +13,11 @@ from starlette.requests import Request
 from local_operator.server.routes.desktop_sessions import search_sessions
 from local_operator.server.utils import desktop_sessions as ds_mod
 from local_operator.server.utils.desktop_sessions import DesktopSessions
-from local_operator.server.utils.executors import ServerExecutors, get_executors, run_search
+from local_operator.server.utils.executors import (
+    ServerExecutors,
+    get_executors,
+    run_search,
+)
 from local_operator.session.session_search import RANK_BODY, SessionMatch, SessionRow
 
 
@@ -29,9 +33,7 @@ def test_run_search_uses_lop_io_search_pool_and_fallback() -> None:
             assert get_executors(executors) is executors
 
             async def name_on_pool() -> str:
-                return await run_search(
-                    executors, lambda: threading.current_thread().name
-                )
+                return await run_search(executors, lambda: threading.current_thread().name)
 
             names = await asyncio.gather(*(name_on_pool() for _ in range(2)))
             assert all(n.startswith("lop-io-search") for n in names), names
@@ -89,9 +91,7 @@ async def test_caller_cancel_refcount_keeps_shared_flight_for_remaining_waiter(
     worker_started = threading.Event()
     worker_cancel_observed = threading.Event()
 
-    def fake_search_store(
-        root, query, *, cancel: threading.Event | None = None, **kwargs
-    ):
+    def fake_search_store(root, query, *, cancel: threading.Event | None = None, **kwargs):
         assert isinstance(cancel, threading.Event)
         worker_started.set()
         # Worker finishes cooperatively only when shared cancel event fires.
@@ -204,9 +204,7 @@ async def test_route_disconnect_event_reaches_desktop_search() -> None:
     # Prevent errors() wrapper from trying to read non-JSON body context by letting
     # the handler return normally once its cancel Event is set.
     result = await asyncio.wait_for(
-        search_sessions(
-            req, q="mfa", limit=10, include_archived=False, include_peers=False
-        ),
+        search_sessions(req, q="mfa", limit=10, include_archived=False, include_peers=False),
         timeout=5.0,
     )
     assert result is not None

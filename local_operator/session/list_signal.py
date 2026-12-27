@@ -92,6 +92,9 @@ def touch_session_list_epoch(config_root: Path) -> None:
 
 def touch_session_list_for_session(session_dir: Path) -> None:
     """Ring the store's doorbell for ``<root>/sessions/<id>`` (best-effort, else no-op)."""
+    from local_operator.session import _search_dirty
+
+    _search_dirty.note_session(session_dir)
     root = session_list_root_for_session(session_dir)
     if root is not None:
         touch_session_list_epoch(root)
