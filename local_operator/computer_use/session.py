@@ -2031,15 +2031,17 @@ class ComputerSession(Session):
             directive_event = directive
             if directive_event is None:
                 candidate_directive = current_directive(bus, generation)
-                if self._claim_turn_directive(candidate_directive):
+                if candidate_directive is not None and self._claim_turn_directive(
+                    candidate_directive
+                ):
                     directive_event = candidate_directive
-                    if candidate_directive.goal().strip():
+                    if directive_event.goal().strip():
                         # A GOAL directive claimed in Lane 1's own utterance pass
                         # runs in its own detached task (``_spawn_goal_directive``)
                         # — its System-1 command plan outlives this lane task,
                         # which ``_finish_hud`` cancels at turn end.
                         self._spawn_goal_directive(
-                            candidate_directive,
+                            directive_event,
                             turn_id=turn_id,
                             generation=generation,
                             snapshot=snapshot,

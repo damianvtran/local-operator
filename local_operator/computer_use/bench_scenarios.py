@@ -507,10 +507,12 @@ async def _command_sequence(env: ScenarioEnv) -> ScenarioOutcome:
 
 
 #: One background-model round trip, in seconds — the measured median for the
-#: evidence session (b78fd6119b59, 22:46:08-22:49:44Z, v0.133.2): 25 tool-call
-#: rounds over a 201.0 s span (20 ``computer`` calls + 5 ``computer_hud`` calls).
-#: For the 20 ``computer`` calls, the tool-result row → next assistant row gap is
-#: n=20, total 173.7 s, median 8.86 s, min 4.64 s, max 13.62 s (transcript row
+#: evidence session (b78fd6119b59, 22:46:08-22:49:44Z, v0.133.2): 23 assistant
+#: tool-call rounds = 25 tool calls (20 ``computer``, 2 ``computer_hud``,
+#: 2 ``browser``, 1 ``web_search``) over a ~200 s span (201.0 s between the
+#: first and last ``computer`` call completions, usage.at_ms). For the 20
+#: ``computer`` calls, the tool-result row → next assistant row gap is n=20,
+#: total 173.7 s, median 8.86 s, min 4.64 s, max 13.62 s (transcript row
 #: timestamps); tool execution is 20 calls, 28.8 s from the assistant
 #: ``usage.at_ms`` to the tool row (median 0.65 s). Used ONLY for the round-trip
 #: portion the scenario reports — the scenario itself measures tool calls
