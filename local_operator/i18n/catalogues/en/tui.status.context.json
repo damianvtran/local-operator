@@ -9,13 +9,13 @@
     "role": "status band activity caption",
     "tone": "plain, one word"
   },
-  "tui.status.band.verifying": {
-    "note": "The status band's activity caption while the completion gate is running its post-answer verification, in place of the generic `working`. Same constraints as `tui.status.band.working`: one word, suppressed while the shimmer already shows activity.",
+  "tui.status.band.working": {
+    "note": "Suppressed while the shimmer already shows activity (shimmer_enabled): the accent glyph is the signal and this word is only its caption. One word by design; it rides at the end of the band's left side.",
     "role": "status band activity caption",
     "tone": "plain, one word"
   },
-  "tui.status.band.working": {
-    "note": "Suppressed while the shimmer already shows activity (shimmer_enabled): the accent glyph is the signal and this word is only its caption. One word by design; it rides at the end of the band's left side.",
+  "tui.status.band_verifying": {
+    "note": "The status band's activity caption while the completion gate is running its post-answer verification, in place of the generic `working`. Same constraints as `tui.status.band.working`: one word, suppressed while the shimmer already shows activity.",
     "role": "status band activity caption",
     "tone": "plain, one word"
   },
