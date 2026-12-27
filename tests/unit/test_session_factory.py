@@ -676,6 +676,7 @@ async def test_the_tool_roster_follows_the_sessions_final_inventory(
             "code_requests",
             "secret",
             "overview",
+            "team",
         ]
         cached = session_factory._classification_roster(hooks)
         assert [row.name for row in cached if row.kind == "tool"] == [
@@ -688,6 +689,7 @@ async def test_the_tool_roster_follows_the_sessions_final_inventory(
             "code_requests",
             "secret",
             "overview",
+            "team",
         ]
         # A later inventory write rebuilds both the roster and its cache: the
         # cache key carries the tool term, so the change is visible on the

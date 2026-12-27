@@ -37,8 +37,8 @@ In scope:
 
 1. `local_operator/classification/` — a vendor-agnostic decision client (Jev today, another
    model tomorrow) with a cascade: **Radient → TypeSafe → OpenRouter**.
-2. Skill, guide, MCP-server and project recommendations, rendered as a short advisory block,
-   computed once per user message.
+2. Skill, guide, MCP-server, tool, project and (new-chat-only) team recommendations,
+   rendered as a short advisory block, computed once per user message.
 3. An API-key-only login for the TypeSafe (Jev) provider, kept out of the chat model list.
 4. Configuration keys, cost logging, and metering.
 5. The Radient server-side `POST /v1/decisions` route that makes the first cascade leg real.
@@ -199,14 +199,14 @@ def vendor_status(config_dir: Path | None, settings: Mapping[str, Any] | None = 
 Recommendation layer (same package, `recommend.py`):
 
 ```python
-ResourceKind = Literal["skill", "guide", "mcp", "project"]
+ResourceKind = Literal["skill", "guide", "mcp", "project", "tool", "team"]
 
 @dataclass(frozen=True)
 class Candidate:
     kind: ResourceKind
-    name: str                       # skill/guide name, MCP server id, or project name
+    name: str                       # skill/guide name, MCP server id, tool/project/team name
     description: str                # harness-owned text only (see §6 security note)
-    resource_url: str               # "skill://x" | "guide://x" | "mcp://x" | "project:<name>"
+    resource_url: str               # "skill://x" | "guide://x" | "mcp://x" | "tool://x" | "project:<name>" | "team:<name>"
 
 @dataclass(frozen=True)
 class RecommendationRequest:
@@ -324,7 +324,9 @@ not tool results. What goes out is:
     "skills": ["name: description", …],
     "guides": ["name: description", …],
     "mcp_servers": ["name: description", …],
-    "projects": ["name: <status> · <description>", …]
+    "projects": ["name: <status> · <description>", …],
+    "tools": ["name: <description>", …],
+    "teams": ["name: <summary>", …]
   }
 }
 ```
@@ -334,7 +336,7 @@ Budgeting, applied in this order until the serialized state fits `values.classif
 
 1. drop `context` entirely;
 2. trim each candidate line to 120 chars, then to 60;
-3. drop the lowest-priority candidate kind (project → tool → mcp → guide → skill);
+3. drop the lowest-priority candidate kind (project → tool → team → mcp → guide → skill);
 4. truncate `request` to the remaining budget, appending `" …[truncated]"`.
 
 `context` is whatever short, representative, already-redacted string the caller can supply — in
@@ -447,17 +449,22 @@ default and say so — not to exceed the budget silently.
 
 - **Option text must be harness-owned.** Only the skill/guide description as discovered from the
   local filesystem, the MCP server's own name plus harness-written capability hints
-  (`mcp/resources.py:_CAPABILITY_HINTS`), and — for the `project` kind — the operator's OWN
-  stored project metadata (name, status, description), which is operator-authored text routed
-  back to the operator's own model. Never config-authored or remote-authored prose as an
-  *option description*: that reintroduces the prompt-injection surface `mcp/resources.py:10-13`
-  deliberately excludes. Remote text may still be part of `state` as untrusted data — the model
-  is judging a request, and the answer is only a suggestion.
+  (`mcp/resources.py:_CAPABILITY_HINTS`), and — for the `project` and `team` kinds — the
+  operator's OWN stored metadata (project name/status/description; team `name`, `description`
+  summary and roster role names from `list_teams()` metadata, never hydrated brief files),
+  which is operator-authored text routed back to the operator's own model. Never
+  config-authored or remote-authored prose as an *option description*: that reintroduces the
+  prompt-injection surface `mcp/resources.py:10-13` deliberately excludes. Remote text may
+  still be part of `state` as untrusted data — the model is judging a request, and the answer
+  is only a suggestion.
 - The state carries the user's own message, which may contain anything. It goes through the same
   redaction boundary as any other outbound text before it leaves the process; if a caller has
   nothing to redact, it passes the raw text and that is recorded here as a known limit.
 - The classifier's answers are **advisory**. Nothing in this layer may gate a capability, change
-  an approval tier, or alter a tool's availability.
+  an approval tier, or alter a tool's availability. In particular, a `team` recommendation never
+  attaches a team: the agent decides whether to call `team(op='attach', name=...)` itself, which
+  preserves explicit user instructions such as "do not attach a team" and avoids a background
+  task mutating session identity mid-turn.
 - No secrets in `state`, ever — including no credential values that may appear inside a request.
 
 ## 7. Wiring
@@ -470,10 +477,15 @@ reusing it means one classification per user message with no new freeze machiner
 Sequence per user message:
 
 1. build the candidate list — the same discovered skills/guides the router sees, the configured
-   MCP server names with their capability hints, and the operator's own project rows. The list is
-   resolved **per message** for freshness: the cached roster is keyed on a fingerprint of the
-   skill tree (roots plus per-file `(mtime_ns, size)`, ~0.29 ms at 8 roots / 57 skills) and on
-   the projects store's `(count, max(updated_at))`, so a skill installed or a project written
+   MCP server names with their capability hints, the operator's own project rows, the session's
+   own tool roster, and (only while the session's team-suggestion probe holds) team metadata rows.
+   Team rows are offered only on a brand-new chat's opening operator prompt when no team has ever
+   been attached, the session can self-attach (top-level, unconfinement, not unattended), and it
+   holds the `team` tool; they are read via `list_teams()` metadata off-loop and capped by
+   `shortlist`/`select_candidates` per kind. The roster is cached against the
+   skill-tree fingerprint (roots plus per-file `(mtime_ns, size)`, ~0.29 ms at 8 roots / 57 skills),
+   the projects store's `(count, max(updated_at))`, the tool roster, and the team metadata
+   signature plus team-suggestion eligibility, so a skill installed or a project written
    mid-conversation is a candidate on the very next message — after a steer, in the parent session
    and in any child started afterwards. The skill-tree fingerprint is also what RE-OPENS the frozen
    knowledge block — not the projects one: the frozen block is the embedder's selection, and
@@ -542,9 +554,16 @@ These may help with this request — read the ones that actually fit, ignore the
 </resource_recommendations>
 ```
 
-The one kind-aware line: a project renders as `- project:<name> — <status> · <description>`,
-because `project:<name>` is a tool token, not a readable resource — the line has to carry what
-the project is. Every other kind stays a bare URL.
+The two kind-aware token lines: a project renders as
+`- project:<name> — <status> · <description>`, because `project:<name>` is a tool token, not a
+readable resource — the line has to carry what the project is. A team renders as
+`- team:<name> — <summary> (attach with team op='attach' name='<name>' if it fits and the user has not declined a team)`,
+because `team:<name>` is likewise not a `read` URL and the model needs the summary plus the
+exact optional tool call. Every other kind stays a bare URL. `team` is asked in the same
+`DecisionRequest` (`recommend_team`, `QUESTION_KIND_ORDER` = `skill, guide, mcp, team, tool, project`)
+with a team-specific rubric (only substantial multi-step domain work; `none` for simple Q&A,
+casual chat, or when the user asked not to use a team) and drops after `project`/`tool` and before
+`mcp`/`guide`/`skill` in `KIND_DROP_ORDER`.
 
 Phrasing rules: advisory ("may help", "ignore the rest"), never imperative, never exclusive, and
 never a claim that a resource is authoritative for the turn. A wrong recommendation must cost a
@@ -590,8 +609,11 @@ No new await or network hop is added to the turn's `waitMs` path.
 ## 8. Configuration keys
 
 All under `values.classification` (`Section` scoped to new sessions, since the service is built
-per session), each with a module-level default constant next to the code that reads it and an
-entry in `_consumer_defaults()` in `tests/unit/test_settings_io.py`:
+per session). The settings-page keys each have an entry in `_consumer_defaults()` in
+`tests/unit/test_settings_io.py`; `teamAutoAttach` and `teamAutoAttachTimeoutMs` are wiring-owned
+config-file keys read in `_attach_classification` (no `/settings` UI row, so no new i18n strings)
+with defaults pinned by `DEFAULT_CLASSIFICATION_TEAM_AUTO_ATTACH` and
+`DEFAULT_CLASSIFICATION_TEAM_AUTO_ATTACH_TIMEOUT_MS` in `session_factory.py`:
 
 | key | kind | default | meaning |
 | --- | --- | --- | --- |
@@ -601,8 +623,32 @@ entry in `_consumer_defaults()` in `tests/unit/test_settings_io.py`:
 | `timeoutMs` | int | `1500` | per-call deadline (the vendor's budget, and the breaker's clock) |
 | `waitMs` | int | `50` | how long a TURN waits for an answer; a slower one is delivered to that turn's next step, or — once the turn has ended — to the next message (§5a rule 6) |
 | `maxStateChars` | int | `6000` | hard cap on the serialized state |
-| `maxCandidates` | int | `12` | candidates sent per kind, chosen by local relevance when the catalogue is larger |
+| `maxCandidates` | int | `12` | candidates sent per kind, chosen by local relevance when the catalogue is larger (`team` rows additionally capped at 6 after shortlist) |
 | `maxRecommendations` | int | `3` | recommendations injected per message |
+| `teamAutoAttach` | bool | `true` | opening-prompt pre-model-call auto-attach of System 1's team pick (armed only when the request contains `team` candidates), awaited and attached synchronously inside the knowledge-block gather before model call #1's `system_blocks` freeze (at most once per session); `false` = suggestion-only advisory `team:` lines with stock `waitMs` wait |
+| `teamAutoAttachTimeoutMs` | int | `1000` | max pre-model-call wait for opening auto-attach inside the gather, clamped `0`..`10000` and bounded by classification `timeoutMs` (negative integers clamp to `0`; `0` disables auto-attach → advisory mode); a shielded timeout never cancels the classification call, while turn abort (`session.abort()`) ends the wait and cancels the in-flight call |
+
+`teamAutoAttach` never runs a background watcher and never attaches mid-stream. The opening
+classification leg inside `_select_knowledge_block`'s `asyncio.gather` builds its request
+once and arms auto-attach only if that request carries ≥1 `team` candidate (an empty
+`teams/` registry never arms and pays stock `waitMs`). When armed, it waits up to
+`min(max(waitMs, teamAutoAttachTimeoutMs), _classification_deadline_s(classifier))`
+(fast answers return immediately) raced against the run's `AbortSignal` via
+`hooks.team_auto_attach_abort_signal`: `session.abort()` (TUI Esc/Stop) cancels the
+classification call, prunes `classification_outstanding` and returns `None` immediately
+(without raising `CancelledError` into `Session.prompt`), while an outer task cancel
+(`prompt_task.cancel()`) cancels and re-raises `CancelledError`. On an in-budget answer it calls
+`Session._auto_attach_team_from_classification` synchronously on the loop on an in-budget
+non-skipped team pick (re-checking turn lock/`_operator_turn_open`, not disposed/aborted,
+`_steering_queue` empty, `_team_suggestions_eligible()`, no assistant message yet, and
+matching latest user query), and returns before `_make_system_blocks_provider` snapshots
+`goal_state.team_brief` — so `<team>` is in model call #1's own `request.system_blocks` and
+partial failures roll back via `attach_team(None)` with `_team_ever_attached = True`. The
+attempt latch (`classification_team_auto_attach_attempted`) fires at most once per session.
+`team:` advisory lines are omitted only when `_is_recommendation_eligible` finds
+`team_suggestions_eligible()` false (e.g. a team IS attached) — never stripped by the static
+`teamAutoAttach` flag — so budget misses, declined attaches, late harvests, and the
+Vertex-hints detached route all still render `team:` lines while unteamed and eligible.
 
 `values.effort.auto` is the precedent for the SHAPE (`model/effort_classifier.py:17-23`); its
 "off, because an upgrade must never silently change behaviour or spend" rule was followed until

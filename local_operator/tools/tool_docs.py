@@ -283,8 +283,16 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
     # -- team ---------------------------------------------------------------
     "team": ToolDocNotes(
         ops=(
-            ToolDocOp(op="list", blurb="What teams exist."),
+            ToolDocOp(op="list", blurb="What teams exist (first line: active team)."),
             ToolDocOp(op="show", blurb="A team's roster, briefs and project."),
+            ToolDocOp(
+                op="attach",
+                blurb="Attach a team to THIS session; you run as its manager next step.",
+            ),
+            ToolDocOp(
+                op="detach",
+                blurb="Detach THIS session's team and free its agent slot.",
+            ),
             ToolDocOp(
                 op="create/update",
                 blurb="Author a roster, or change its members and briefs.",
@@ -299,6 +307,12 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             ),
         ),
         notes=(
+            "SELF-ASSIGN: ``op='attach' name='<team>'`` binds a registered team to "
+            "THIS session (you run as its manager from the next model step of this "
+            "turn, replacing any attached profile — receipt names it). "
+            "``op='detach'`` removes it and frees the agent slot; ``list``'s first "
+            "line shows the active team. Advisory suggestions never attach on "
+            "their own; never attach when the user asked not to use a team.\n"
             "A clean local agent creates/updates/reverts account agents and teams "
             "ITSELF (a hub-linked row too: that edits the local copy; publishing is "
             "separate). A run that read peer/Bridge/remote input files a proposal in "

@@ -1145,7 +1145,12 @@ MEASURED_TOKENS: dict[str, int] = {
     # (+74), the same params and notes line as ``agent``.
     # RE-MEASURED (merge of main #3777 + paged show, PR #3804 round 1):
     # 1574 -> 1646 (+72), the same params and notes line as ``agent``.
-    "team": 1646,
+    # RE-MEASURED (System 1 team suggestions + team self-attach): 1646 -> 1833
+    # (+187), the ``attach``/``detach`` op enum values, parameter descriptions,
+    # two op rows and the SELF-ASSIGN notes paragraph; measured via this test's
+    # own ``render_tool_doc`` + ``count_text_tokens`` arm, and the ONLY entry
+    # that moved. ``team`` schema is deferred, so start context is unchanged.
+    "team": 1833,
     "team_delete": 86,
     # RE-MEASURED (Gen 9 PR 1): 536 -> 541 (+5), showing the compact
     # ``op='init', items=[...]`` call shape in ``build_todo_tool`` description.
