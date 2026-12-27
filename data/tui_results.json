@@ -1,0 +1,2434 @@
+{
+  "pure_summary": {
+    "nonrisk": {
+      "nonrisk_byte_mismatches_vs_base": 0,
+      "field_or_hint_mismatches_vs_base": 0,
+      "overlap_count": 0,
+      "min_bar_when_hint_on": null,
+      "min_fill_when_hint_on": null,
+      "label_min_when_hint_on": null,
+      "prefixes_when_hint_on": [],
+      "runout_on_off_flicker": 0,
+      "hint_on_bodyW_min": null,
+      "hint_on_termW_min": null,
+      "rights_equal_base_widths_of_88": 88,
+      "rows_checked": 0
+    },
+    "quiet_estimates": {
+      "nonrisk_byte_mismatches_vs_base": 0,
+      "field_or_hint_mismatches_vs_base": 0,
+      "overlap_count": 0,
+      "min_bar_when_hint_on": null,
+      "min_fill_when_hint_on": null,
+      "label_min_when_hint_on": null,
+      "prefixes_when_hint_on": [],
+      "runout_on_off_flicker": 0,
+      "hint_on_bodyW_min": null,
+      "hint_on_termW_min": null,
+      "rights_equal_base_widths_of_88": 88,
+      "rows_checked": 0
+    },
+    "risk_5h_only": {
+      "nonrisk_byte_mismatches_vs_base": 0,
+      "field_or_hint_mismatches_vs_base": 0,
+      "overlap_count": 0,
+      "min_bar_when_hint_on": 8,
+      "min_fill_when_hint_on": 2,
+      "label_min_when_hint_on": 6,
+      "prefixes_when_hint_on": [
+        "resets in "
+      ],
+      "runout_on_off_flicker": 0,
+      "hint_on_bodyW_min": 59,
+      "hint_on_termW_min": 70,
+      "rights_equal_base_widths_of_88": 88,
+      "rows_checked": 106
+    },
+    "risk_week_only": {
+      "nonrisk_byte_mismatches_vs_base": 0,
+      "field_or_hint_mismatches_vs_base": 0,
+      "overlap_count": 0,
+      "min_bar_when_hint_on": 8,
+      "min_fill_when_hint_on": 2,
+      "label_min_when_hint_on": 6,
+      "prefixes_when_hint_on": [
+        "resets in "
+      ],
+      "runout_on_off_flicker": 0,
+      "hint_on_bodyW_min": 60,
+      "hint_on_termW_min": 71,
+      "rights_equal_base_widths_of_88": 88,
+      "rows_checked": 104
+    },
+    "risk_both_one": {
+      "nonrisk_byte_mismatches_vs_base": 0,
+      "field_or_hint_mismatches_vs_base": 0,
+      "overlap_count": 0,
+      "min_bar_when_hint_on": 8,
+      "min_fill_when_hint_on": 5,
+      "label_min_when_hint_on": 6,
+      "prefixes_when_hint_on": [
+        "resets in "
+      ],
+      "runout_on_off_flicker": 0,
+      "hint_on_bodyW_min": 59,
+      "hint_on_termW_min": 70,
+      "rights_equal_base_widths_of_88": 88,
+      "rows_checked": 106
+    },
+    "risk_multi": {
+      "nonrisk_byte_mismatches_vs_base": 0,
+      "field_or_hint_mismatches_vs_base": 0,
+      "overlap_count": 0,
+      "min_bar_when_hint_on": 8,
+      "min_fill_when_hint_on": 2,
+      "label_min_when_hint_on": 13,
+      "prefixes_when_hint_on": [
+        "resets in "
+      ],
+      "runout_on_off_flicker": 0,
+      "hint_on_bodyW_min": 68,
+      "hint_on_termW_min": 79,
+      "rights_equal_base_widths_of_88": 88,
+      "rows_checked": 176
+    },
+    "apikey_plus_sub": {
+      "nonrisk_byte_mismatches_vs_base": 0,
+      "field_or_hint_mismatches_vs_base": 0,
+      "overlap_count": 0,
+      "min_bar_when_hint_on": 8,
+      "min_fill_when_hint_on": 6,
+      "label_min_when_hint_on": 7,
+      "prefixes_when_hint_on": [
+        "resets in "
+      ],
+      "runout_on_off_flicker": 0,
+      "hint_on_bodyW_min": 66,
+      "hint_on_termW_min": 77,
+      "rights_equal_base_widths_of_88": 88,
+      "rows_checked": 92
+    },
+    "long_labels": {
+      "nonrisk_byte_mismatches_vs_base": 0,
+      "field_or_hint_mismatches_vs_base": 0,
+      "overlap_count": 0,
+      "min_bar_when_hint_on": 8,
+      "min_fill_when_hint_on": 4,
+      "label_min_when_hint_on": 23,
+      "prefixes_when_hint_on": [
+        "resets in "
+      ],
+      "runout_on_off_flicker": 0,
+      "hint_on_bodyW_min": 77,
+      "hint_on_termW_min": 88,
+      "rights_equal_base_widths_of_88": 88,
+      "rows_checked": 70
+    },
+    "long_de_labels_multi": {
+      "nonrisk_byte_mismatches_vs_base": 0,
+      "field_or_hint_mismatches_vs_base": 0,
+      "overlap_count": 0,
+      "min_bar_when_hint_on": 8,
+      "min_fill_when_hint_on": 6,
+      "label_min_when_hint_on": 29,
+      "prefixes_when_hint_on": [
+        "resets in "
+      ],
+      "runout_on_off_flicker": 0,
+      "hint_on_bodyW_min": 105,
+      "hint_on_termW_min": 116,
+      "rights_equal_base_widths_of_88": 88,
+      "rows_checked": 21
+    },
+    "stress": {
+      "nonrisk_byte_mismatches_vs_base": 0,
+      "field_or_hint_mismatches_vs_base": 0,
+      "overlap_count": 0,
+      "min_bar_when_hint_on": 8,
+      "min_fill_when_hint_on": 1,
+      "label_min_when_hint_on": 13,
+      "prefixes_when_hint_on": [
+        "resets in "
+      ],
+      "runout_on_off_flicker": 0,
+      "hint_on_bodyW_min": 89,
+      "hint_on_termW_min": 100,
+      "rights_equal_base_widths_of_88": 88,
+      "rows_checked": 115
+    },
+    "long_amt": {
+      "nonrisk_byte_mismatches_vs_base": 0,
+      "field_or_hint_mismatches_vs_base": 0,
+      "overlap_count": 0,
+      "min_bar_when_hint_on": 8,
+      "min_fill_when_hint_on": 4,
+      "label_min_when_hint_on": 13,
+      "prefixes_when_hint_on": [
+        "resets in "
+      ],
+      "runout_on_off_flicker": 0,
+      "hint_on_bodyW_min": 87,
+      "hint_on_termW_min": 98,
+      "rights_equal_base_widths_of_88": 88,
+      "rows_checked": 50
+    }
+  },
+  "after_bar_dips_in_same_regime_where_base_grows": [],
+  "boundary_step_count": 9,
+  "boundary_steps_sample": [
+    [
+      "risk_5h_only",
+      58,
+      59,
+      21,
+      8,
+      22,
+      14
+    ],
+    [
+      "risk_week_only",
+      59,
+      60,
+      22,
+      8,
+      23,
+      15
+    ],
+    [
+      "risk_both_one",
+      58,
+      59,
+      21,
+      8,
+      22,
+      14
+    ],
+    [
+      "risk_multi",
+      67,
+      68,
+      23,
+      8,
+      24,
+      16
+    ],
+    [
+      "apikey_plus_sub",
+      65,
+      66,
+      21,
+      8,
+      22,
+      14
+    ],
+    [
+      "long_labels",
+      76,
+      77,
+      22,
+      8,
+      23,
+      15
+    ],
+    [
+      "long_de_labels_multi",
+      104,
+      105,
+      23,
+      8,
+      24,
+      16
+    ],
+    [
+      "stress",
+      88,
+      89,
+      23,
+      8,
+      24,
+      16
+    ],
+    [
+      "long_amt",
+      86,
+      87,
+      21,
+      8,
+      22,
+      14
+    ]
+  ],
+  "base_bar_own_dip_count": 11,
+  "base_bar_own_dips_sample": [
+    [
+      "nonrisk",
+      34,
+      35,
+      4,
+      0
+    ],
+    [
+      "quiet_estimates",
+      34,
+      35,
+      4,
+      0
+    ],
+    [
+      "risk_5h_only",
+      34,
+      35,
+      4,
+      0
+    ],
+    [
+      "risk_week_only",
+      34,
+      35,
+      4,
+      0
+    ],
+    [
+      "risk_both_one",
+      34,
+      35,
+      4,
+      0
+    ],
+    [
+      "risk_multi",
+      41,
+      42,
+      4,
+      0
+    ],
+    [
+      "apikey_plus_sub",
+      41,
+      42,
+      4,
+      0
+    ],
+    [
+      "long_labels",
+      42,
+      43,
+      4,
+      0
+    ],
+    [
+      "long_de_labels_multi",
+      73,
+      74,
+      4,
+      0
+    ],
+    [
+      "stress",
+      62,
+      63,
+      4,
+      0
+    ],
+    [
+      "long_amt",
+      62,
+      63,
+      4,
+      0
+    ]
+  ],
+  "nonrisk_live_resize_equal": false,
+  "nonrisk_live_resize_byte_equal_to_fresh": true,
+  "app_checks": [
+    {
+      "scenario": "nonrisk",
+      "term_w": 80,
+      "theme": "dark",
+      "panel_region": [
+        3,
+        9,
+        74,
+        9
+      ],
+      "content_w": 70,
+      "cols": {
+        "label": 6,
+        "bar": 33,
+        "numbers": 8,
+        "reset": 15,
+        "runout": 0,
+        "prefix": "resets in "
+      },
+      "n_lines": 7,
+      "n_hint_rows": 0,
+      "bad_hint_rows": [],
+      "sample_hint_lines": [],
+      "nonrisk_lines_sample": [
+        "Usage  just now",
+        "──────────────────────────────────────────────────────────────────────",
+        "anthropic  ·  5 hour 42%, resets in 1h42m",
+        "● 5 hour  █████████████░░░░░░░░░░░░░░░░░░░  42% used  resets in 1h42m",
+        "● 7 day   ██████████░░░░░░░░░░░░░░░░░░░░░░  30% used  resets in 4d   ",
+        "2 windows · r refresh · esc close"
+      ]
+    },
+    {
+      "scenario": "risk_5h_only",
+      "term_w": 60,
+      "theme": "dark",
+      "panel_region": [
+        3,
+        8,
+        54,
+        9
+      ],
+      "content_w": 50,
+      "cols": {
+        "label": 6,
+        "bar": 13,
+        "numbers": 8,
+        "reset": 15,
+        "runout": 0,
+        "prefix": "resets in "
+      },
+      "n_lines": 7,
+      "n_hint_rows": 0,
+      "bad_hint_rows": [],
+      "sample_hint_lines": [],
+      "nonrisk_lines_sample": [
+        "Usage  just now",
+        "──────────────────────────────────────────────────",
+        "anthropic  ·  5 hour 68%, resets in 1h42m",
+        "● 5 hour  ████████░░░░  68% used  resets in 1h42m",
+        "● 7 day   ████░░░░░░░░  30% used  resets in 4d   ",
+        "2 windows · r refresh · esc close"
+      ]
+    },
+    {
+      "scenario": "risk_5h_only",
+      "term_w": 80,
+      "theme": "dark",
+      "panel_region": [
+        3,
+        9,
+        74,
+        9
+      ],
+      "content_w": 70,
+      "cols": {
+        "label": 6,
+        "bar": 19,
+        "numbers": 8,
+        "reset": 15,
+        "runout": 12,
+        "prefix": "resets in "
+      },
+      "n_lines": 7,
+      "n_hint_rows": 1,
+      "bad_hint_rows": [],
+      "sample_hint_lines": [
+        "● 5 hour  ████████████░░░░░░  68% used  resets in 1h42m  out in ~1h5m"
+      ],
+      "nonrisk_lines_sample": [
+        "Usage  just now",
+        "──────────────────────────────────────────────────────────────────────",
+        "anthropic  ·  5 hour 68%, resets in 1h42m",
+        "● 5 hour  ████████████░░░░░░  68% used  resets in 1h42m  out in ~1h5m",
+        "● 7 day   █████░░░░░░░░░░░░░  30% used  resets in 4d                 ",
+        "2 windows · r refresh · esc close"
+      ]
+    },
+    {
+      "scenario": "risk_multi",
+      "term_w": 60,
+      "theme": "dark",
+      "panel_region": [
+        3,
+        6,
+        54,
+        13
+      ],
+      "content_w": 50,
+      "cols": {
+        "label": 13,
+        "bar": 6,
+        "numbers": 8,
+        "reset": 15,
+        "runout": 0,
+        "prefix": "resets in "
+      },
+      "n_lines": 11,
+      "n_hint_rows": 0,
+      "bad_hint_rows": [],
+      "sample_hint_lines": [],
+      "nonrisk_lines_sample": [
+        "Usage  just now",
+        "──────────────────────────────────────────────────",
+        "anthropic  ·  5 hour 68%, resets in 1h42m",
+        "● 5 hour         ███░░  68% used  resets in 1h42m",
+        "● 7 day          ██░░░  30% used  resets in 4d   ",
+        "openai  ·  7 day 74%, resets in 6d"
+      ]
+    },
+    {
+      "scenario": "risk_multi",
+      "term_w": 72,
+      "theme": "dark",
+      "panel_region": [
+        3,
+        7,
+        66,
+        13
+      ],
+      "content_w": 62,
+      "cols": {
+        "label": 13,
+        "bar": 18,
+        "numbers": 8,
+        "reset": 15,
+        "runout": 0,
+        "prefix": "resets in "
+      },
+      "n_lines": 11,
+      "n_hint_rows": 0,
+      "bad_hint_rows": [],
+      "sample_hint_lines": [],
+      "nonrisk_lines_sample": [
+        "Usage  just now",
+        "──────────────────────────────────────────────────────────────",
+        "anthropic  ·  5 hour 68%, resets in 1h42m",
+        "● 5 hour         ████████████░░░░░  68% used  resets in 1h42m",
+        "● 7 day          █████░░░░░░░░░░░░  30% used  resets in 4d   ",
+        "openai  ·  7 day 74%, resets in 6d"
+      ]
+    },
+    {
+      "scenario": "risk_multi",
+      "term_w": 80,
+      "theme": "dark",
+      "panel_region": [
+        3,
+        7,
+        74,
+        13
+      ],
+      "content_w": 70,
+      "cols": {
+        "label": 13,
+        "bar": 10,
+        "numbers": 8,
+        "reset": 15,
+        "runout": 14,
+        "prefix": "resets in "
+      },
+      "n_lines": 11,
+      "n_hint_rows": 3,
+      "bad_hint_rows": [],
+      "sample_hint_lines": [
+        "● 5 hour         ██████░░░  68% used  resets in 1h42m  out in ~1h5m  ",
+        "● 7 day          ███████░░  74% used  resets in 6d     out in ~2d4h  ",
+        "● Monthly total  ██████░░░  72% used  resets in 23d    out in ~12d18h"
+      ],
+      "nonrisk_lines_sample": [
+        "Usage  just now",
+        "──────────────────────────────────────────────────────────────────────",
+        "anthropic  ·  5 hour 68%, resets in 1h42m",
+        "● 5 hour         ██████░░░  68% used  resets in 1h42m  out in ~1h5m  ",
+        "● 7 day          ███░░░░░░  30% used  resets in 4d                   ",
+        "openai  ·  7 day 74%, resets in 6d"
+      ]
+    },
+    {
+      "scenario": "risk_multi",
+      "term_w": 100,
+      "theme": "dark",
+      "panel_region": [
+        3,
+        7,
+        94,
+        13
+      ],
+      "content_w": 90,
+      "cols": {
+        "label": 13,
+        "bar": 24,
+        "numbers": 8,
+        "reset": 15,
+        "runout": 14,
+        "prefix": "resets in "
+      },
+      "n_lines": 11,
+      "n_hint_rows": 3,
+      "bad_hint_rows": [],
+      "sample_hint_lines": [
+        "● 5 hour         ████████████████░░░░░░░░  68% used  resets in 1h42m  out in ~1h5m  ",
+        "● 7 day          ██████████████████░░░░░░  74% used  resets in 6d     out in ~2d4h  ",
+        "● Monthly total  █████████████████░░░░░░░  72% used  resets in 23d    out in ~12d18h"
+      ],
+      "nonrisk_lines_sample": [
+        "Usage  just now",
+        "──────────────────────────────────────────────────────────────────────────────────────────",
+        "anthropic  ·  5 hour 68%, resets in 1h42m",
+        "● 5 hour         ████████████████░░░░░░░░  68% used  resets in 1h42m  out in ~1h5m  ",
+        "● 7 day          ███████░░░░░░░░░░░░░░░░░  30% used  resets in 4d                   ",
+        "openai  ·  7 day 74%, resets in 6d"
+      ]
+    },
+    {
+      "scenario": "risk_multi",
+      "term_w": 120,
+      "theme": "dark",
+      "panel_region": [
+        8,
+        7,
+        104,
+        13
+      ],
+      "content_w": 100,
+      "cols": {
+        "label": 13,
+        "bar": 24,
+        "numbers": 8,
+        "reset": 15,
+        "runout": 14,
+        "prefix": "resets in "
+      },
+      "n_lines": 11,
+      "n_hint_rows": 3,
+      "bad_hint_rows": [],
+      "sample_hint_lines": [
+        "● 5 hour         ████████████████░░░░░░░░  68% used  resets in 1h42m  out in ~1h5m  ",
+        "● 7 day          ██████████████████░░░░░░  74% used  resets in 6d     out in ~2d4h  ",
+        "● Monthly total  █████████████████░░░░░░░  72% used  resets in 23d    out in ~12d18h"
+      ],
+      "nonrisk_lines_sample": [
+        "Usage  just now",
+        "────────────────────────────────────────────────────────────────────────────────────────────────────",
+        "anthropic  ·  5 hour 68%, resets in 1h42m",
+        "● 5 hour         ████████████████░░░░░░░░  68% used  resets in 1h42m  out in ~1h5m  ",
+        "● 7 day          ███████░░░░░░░░░░░░░░░░░  30% used  resets in 4d                   ",
+        "openai  ·  7 day 74%, resets in 6d"
+      ]
+    },
+    {
+      "scenario": "long_labels",
+      "term_w": 80,
+      "theme": "dark",
+      "panel_region": [
+        3,
+        9,
+        74,
+        9
+      ],
+      "content_w": 70,
+      "cols": {
+        "label": 23,
+        "bar": 16,
+        "numbers": 8,
+        "reset": 15,
+        "runout": 0,
+        "prefix": "resets in "
+      },
+      "n_lines": 7,
+      "n_hint_rows": 0,
+      "bad_hint_rows": [],
+      "sample_hint_lines": [],
+      "nonrisk_lines_sample": [
+        "Usage  just now",
+        "──────────────────────────────────────────────────────────────────────",
+        "anthropic  ·  Kontingent Fünf Stunden 72%, resets in 1h30m",
+        "● Kontingent Fünf Stunden  ███████████░░░░  72% used  resets in 1h30m",
+        "● الحد الأسبوعي الإجمالي   ████████░░░░░░░  55% used  resets in 1h30m",
+        "2 windows · r refresh · esc close"
+      ]
+    },
+    {
+      "scenario": "risk_multi",
+      "term_w": 80,
+      "theme": "light",
+      "panel_region": [
+        3,
+        7,
+        74,
+        13
+      ],
+      "content_w": 70,
+      "cols": {
+        "label": 13,
+        "bar": 10,
+        "numbers": 8,
+        "reset": 15,
+        "runout": 14,
+        "prefix": "resets in "
+      },
+      "n_lines": 11,
+      "n_hint_rows": 3,
+      "bad_hint_rows": [],
+      "sample_hint_lines": [
+        "● 5 hour         ██████░░░  68% used  resets in 1h42m  out in ~1h5m  ",
+        "● 7 day          ███████░░  74% used  resets in 6d     out in ~2d4h  ",
+        "● Monthly total  ██████░░░  72% used  resets in 23d    out in ~12d18h"
+      ],
+      "nonrisk_lines_sample": [
+        "Usage  just now",
+        "──────────────────────────────────────────────────────────────────────",
+        "anthropic  ·  5 hour 68%, resets in 1h42m",
+        "● 5 hour         ██████░░░  68% used  resets in 1h42m  out in ~1h5m  ",
+        "● 7 day          ███░░░░░░  30% used  resets in 4d                   ",
+        "openai  ·  7 day 74%, resets in 6d"
+      ]
+    }
+  ],
+  "live_resize_trace_risk_multi": [
+    {
+      "term_w": 60,
+      "content_w": 50,
+      "cols": [
+        13,
+        6,
+        0,
+        "resets in "
+      ],
+      "n_hint_rows": 0,
+      "sample": "● 7 day          ██░░░  30% used  resets in 4d   ",
+      "overlaps_or_bad": false
+    },
+    {
+      "term_w": 72,
+      "content_w": 62,
+      "cols": [
+        13,
+        18,
+        0,
+        "resets in "
+      ],
+      "n_hint_rows": 0,
+      "sample": "● 7 day          █████░░░░░░░░░░░░  30% used  resets in 4d   ",
+      "overlaps_or_bad": false
+    },
+    {
+      "term_w": 73,
+      "content_w": 63,
+      "cols": [
+        13,
+        19,
+        0,
+        "resets in "
+      ],
+      "n_hint_rows": 0,
+      "sample": "● 7 day          █████░░░░░░░░░░░░░  30% used  resets in 4d   ",
+      "overlaps_or_bad": false
+    },
+    {
+      "term_w": 74,
+      "content_w": 64,
+      "cols": [
+        13,
+        20,
+        0,
+        "resets in "
+      ],
+      "n_hint_rows": 0,
+      "sample": "● 7 day          ██████░░░░░░░░░░░░░  30% used  resets in 4d   ",
+      "overlaps_or_bad": false
+    },
+    {
+      "term_w": 75,
+      "content_w": 65,
+      "cols": [
+        13,
+        21,
+        0,
+        "resets in "
+      ],
+      "n_hint_rows": 0,
+      "sample": "● 7 day          ██████░░░░░░░░░░░░░░  30% used  resets in 4d   ",
+      "overlaps_or_bad": false
+    },
+    {
+      "term_w": 76,
+      "content_w": 66,
+      "cols": [
+        13,
+        22,
+        0,
+        "resets in "
+      ],
+      "n_hint_rows": 0,
+      "sample": "● 7 day          ██████░░░░░░░░░░░░░░░  30% used  resets in 4d   ",
+      "overlaps_or_bad": false
+    },
+    {
+      "term_w": 77,
+      "content_w": 67,
+      "cols": [
+        13,
+        23,
+        0,
+        "resets in "
+      ],
+      "n_hint_rows": 0,
+      "sample": "● 7 day          ███████░░░░░░░░░░░░░░░  30% used  resets in 4d   ",
+      "overlaps_or_bad": false
+    },
+    {
+      "term_w": 78,
+      "content_w": 68,
+      "cols": [
+        13,
+        8,
+        14,
+        "resets in "
+      ],
+      "n_hint_rows": 0,
+      "sample": "● 7 day          ███████░░░░░░░░░░░░░░░░  30% used  resets in 4d   ",
+      "overlaps_or_bad": false
+    },
+    {
+      "term_w": 79,
+      "content_w": 69,
+      "cols": [
+        13,
+        9,
+        14,
+        "resets in "
+      ],
+      "n_hint_rows": 3,
+      "sample": "● 5 hour         █████░░░  68% used  resets in 1h42m  out in ~1h5m  ",
+      "overlaps_or_bad": false
+    },
+    {
+      "term_w": 80,
+      "content_w": 70,
+      "cols": [
+        13,
+        10,
+        14,
+        "resets in "
+      ],
+      "n_hint_rows": 3,
+      "sample": "● 5 hour         ██████░░░  68% used  resets in 1h42m  out in ~1h5m  ",
+      "overlaps_or_bad": false
+    },
+    {
+      "term_w": 81,
+      "content_w": 71,
+      "cols": [
+        13,
+        11,
+        14,
+        "resets in "
+      ],
+      "n_hint_rows": 3,
+      "sample": "● 5 hour         ███████░░░  68% used  resets in 1h42m  out in ~1h5m  ",
+      "overlaps_or_bad": false
+    },
+    {
+      "term_w": 100,
+      "content_w": 90,
+      "cols": [
+        13,
+        24,
+        14,
+        "resets in "
+      ],
+      "n_hint_rows": 3,
+      "sample": "● 5 hour         ████████████████░░░░░░░░  68% used  resets in 1h42m  out in ~1h5m  ",
+      "overlaps_or_bad": false
+    },
+    {
+      "term_w": 120,
+      "content_w": 100,
+      "cols": [
+        13,
+        24,
+        14,
+        "resets in "
+      ],
+      "n_hint_rows": 3,
+      "sample": "● 5 hour         ████████████████░░░░░░░░  68% used  resets in 1h42m  out in ~1h5m  ",
+      "overlaps_or_bad": false
+    },
+    {
+      "term_w": 80,
+      "content_w": 70,
+      "cols": [
+        13,
+        10,
+        14,
+        "resets in "
+      ],
+      "n_hint_rows": 3,
+      "sample": "● 5 hour         ██████░░░  68% used  resets in 1h42m  out in ~1h5m  ",
+      "overlaps_or_bad": false
+    },
+    {
+      "term_w": 72,
+      "content_w": 62,
+      "cols": [
+        13,
+        18,
+        0,
+        "resets in "
+      ],
+      "n_hint_rows": 0,
+      "sample": "● 7 day          █████░░░░░░░░░░░░  30% used  resets in 4d   ",
+      "overlaps_or_bad": false
+    },
+    {
+      "term_w": 60,
+      "content_w": 50,
+      "cols": [
+        13,
+        6,
+        0,
+        "resets in "
+      ],
+      "n_hint_rows": 0,
+      "sample": "● 7 day          ██░░░  30% used  resets in 4d   ",
+      "overlaps_or_bad": false
+    },
+    {
+      "term_w": 50,
+      "content_w": 40,
+      "cols": [
+        13,
+        3,
+        0,
+        "in "
+      ],
+      "n_hint_rows": 0,
+      "sample": "● 7 day          █░  30% used  in 4d   ",
+      "overlaps_or_bad": false
+    },
+    {
+      "term_w": 60,
+      "content_w": 50,
+      "cols": [
+        13,
+        6,
+        0,
+        "resets in "
+      ],
+      "n_hint_rows": 0,
+      "sample": "● 7 day          ██░░░  30% used  resets in 4d   ",
+      "overlaps_or_bad": false
+    },
+    {
+      "term_w": 80,
+      "content_w": 70,
+      "cols": [
+        13,
+        10,
+        14,
+        "resets in "
+      ],
+      "n_hint_rows": 3,
+      "sample": "● 5 hour         ██████░░░  68% used  resets in 1h42m  out in ~1h5m  ",
+      "overlaps_or_bad": false
+    }
+  ],
+  "locale_tui": {
+    "en": {
+      "active": "en",
+      "risk_multi_hints": [
+        "out in ~1h5m",
+        "out in ~2d4h",
+        "out in ~12d18h"
+      ],
+      "risk_multi_widths": [
+        {
+          "term_w": 60,
+          "runout": 0,
+          "bar": 5,
+          "base_bar": 5,
+          "label": 13,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● 5 hour         ███░░  68% used  resets in 1h42m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 72,
+          "runout": 0,
+          "bar": 17,
+          "base_bar": 17,
+          "label": 13,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● 5 hour         ████████████░░░░░  68% used  resets in 1h42m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 80,
+          "runout": 14,
+          "bar": 9,
+          "base_bar": 25,
+          "label": 13,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● 5 hour         ██████░░░  68% used  resets in 1h42m  out in ~1h5m  ",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 100,
+          "runout": 14,
+          "bar": 24,
+          "base_bar": 40,
+          "label": 13,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● 5 hour         ████████████████░░░░░░░░  68% used  resets in 1h42m  out in ~1h5m  ",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 120,
+          "runout": 14,
+          "bar": 24,
+          "base_bar": 40,
+          "label": 13,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● 5 hour         ████████████████░░░░░░░░  68% used  resets in 1h42m  out in ~1h5m  ",
+          "any_hint_ellipsized": false
+        }
+      ],
+      "long_labels_hints": [
+        "out in ~1h20m"
+      ],
+      "long_labels_widths": [
+        {
+          "term_w": 60,
+          "runout": 0,
+          "bar": 2,
+          "base_bar": 2,
+          "label": 16,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● Kontingent Fünf…  █░  72% used  resets in 1h30m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 72,
+          "runout": 0,
+          "bar": 10,
+          "base_bar": 10,
+          "label": 20,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● Kontingent Fünf Stu…  ███████░░░  72% used  resets in 1h30m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 80,
+          "runout": 0,
+          "bar": 15,
+          "base_bar": 15,
+          "label": 23,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● Kontingent Fünf Stunden  ███████████░░░░  72% used  resets in 1h30m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 100,
+          "runout": 13,
+          "bar": 20,
+          "base_bar": 35,
+          "label": 23,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● Kontingent Fünf Stunden  ██████████████░░░░░░  72% used  resets in 1h30m  out in ~1h20m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 120,
+          "runout": 13,
+          "bar": 25,
+          "base_bar": 40,
+          "label": 23,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● Kontingent Fünf Stunden  ██████████████████░░░░░░░  72% used  resets in 1h30m  out in ~1h20m",
+          "any_hint_ellipsized": false
+        }
+      ]
+    },
+    "ar": {
+      "active": "ar",
+      "risk_multi_hints": [
+        "تنفد خلال ~1h5m",
+        "تنفد خلال ~2d4h",
+        "تنفد خلال ~12d18h"
+      ],
+      "risk_multi_widths": [
+        {
+          "term_w": 60,
+          "runout": 0,
+          "bar": 5,
+          "base_bar": 5,
+          "label": 13,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● 5 hour         ███░░  68% used  resets in 1h42m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 72,
+          "runout": 0,
+          "bar": 17,
+          "base_bar": 17,
+          "label": 13,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● 5 hour         ████████████░░░░░  68% used  resets in 1h42m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 80,
+          "runout": 0,
+          "bar": 25,
+          "base_bar": 25,
+          "label": 13,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● 5 hour         █████████████████░░░░░░░░  68% used  resets in 1h42m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 100,
+          "runout": 17,
+          "bar": 21,
+          "base_bar": 40,
+          "label": 13,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● 5 hour         ██████████████░░░░░░░  68% used  resets in 1h42m  تنفد خلال ~1h5m  ",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 120,
+          "runout": 17,
+          "bar": 21,
+          "base_bar": 40,
+          "label": 13,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● 5 hour         ██████████████░░░░░░░  68% used  resets in 1h42m  تنفد خلال ~1h5m  ",
+          "any_hint_ellipsized": false
+        }
+      ],
+      "long_labels_hints": [
+        "تنفد خلال ~1h20m"
+      ],
+      "long_labels_widths": [
+        {
+          "term_w": 60,
+          "runout": 0,
+          "bar": 2,
+          "base_bar": 2,
+          "label": 16,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● Kontingent Fünf…  █░  72% used  resets in 1h30m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 72,
+          "runout": 0,
+          "bar": 10,
+          "base_bar": 10,
+          "label": 20,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● Kontingent Fünf Stu…  ███████░░░  72% used  resets in 1h30m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 80,
+          "runout": 0,
+          "bar": 15,
+          "base_bar": 15,
+          "label": 23,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● Kontingent Fünf Stunden  ███████████░░░░  72% used  resets in 1h30m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 100,
+          "runout": 16,
+          "bar": 17,
+          "base_bar": 35,
+          "label": 23,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● Kontingent Fünf Stunden  ████████████░░░░░  72% used  resets in 1h30m  تنفد خلال ~1h20m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 120,
+          "runout": 16,
+          "bar": 22,
+          "base_bar": 40,
+          "label": 23,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● Kontingent Fünf Stunden  ████████████████░░░░░░  72% used  resets in 1h30m  تنفد خلال ~1h20m",
+          "any_hint_ellipsized": false
+        }
+      ]
+    },
+    "es": {
+      "active": "es",
+      "risk_multi_hints": [
+        "se agota en ~1h5m",
+        "se agota en ~2d4h",
+        "se agota en ~12d18h"
+      ],
+      "risk_multi_widths": [
+        {
+          "term_w": 60,
+          "runout": 0,
+          "bar": 5,
+          "base_bar": 5,
+          "label": 13,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● 5 hour         ███░░  68% used  resets in 1h42m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 72,
+          "runout": 0,
+          "bar": 17,
+          "base_bar": 17,
+          "label": 13,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● 5 hour         ████████████░░░░░  68% used  resets in 1h42m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 80,
+          "runout": 0,
+          "bar": 25,
+          "base_bar": 25,
+          "label": 13,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● 5 hour         █████████████████░░░░░░░░  68% used  resets in 1h42m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 100,
+          "runout": 19,
+          "bar": 19,
+          "base_bar": 40,
+          "label": 13,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● 5 hour         █████████████░░░░░░  68% used  resets in 1h42m  se agota en ~1h5m  ",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 120,
+          "runout": 19,
+          "bar": 19,
+          "base_bar": 40,
+          "label": 13,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● 5 hour         █████████████░░░░░░  68% used  resets in 1h42m  se agota en ~1h5m  ",
+          "any_hint_ellipsized": false
+        }
+      ],
+      "long_labels_hints": [
+        "se agota en ~1h20m"
+      ],
+      "long_labels_widths": [
+        {
+          "term_w": 60,
+          "runout": 0,
+          "bar": 2,
+          "base_bar": 2,
+          "label": 16,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● Kontingent Fünf…  █░  72% used  resets in 1h30m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 72,
+          "runout": 0,
+          "bar": 10,
+          "base_bar": 10,
+          "label": 20,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● Kontingent Fünf Stu…  ███████░░░  72% used  resets in 1h30m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 80,
+          "runout": 0,
+          "bar": 15,
+          "base_bar": 15,
+          "label": 23,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● Kontingent Fünf Stunden  ███████████░░░░  72% used  resets in 1h30m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 100,
+          "runout": 18,
+          "bar": 15,
+          "base_bar": 35,
+          "label": 23,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● Kontingent Fünf Stunden  ███████████░░░░  72% used  resets in 1h30m  se agota en ~1h20m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 120,
+          "runout": 18,
+          "bar": 20,
+          "base_bar": 40,
+          "label": 23,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● Kontingent Fünf Stunden  ██████████████░░░░░░  72% used  resets in 1h30m  se agota en ~1h20m",
+          "any_hint_ellipsized": false
+        }
+      ]
+    },
+    "fr": {
+      "active": "fr",
+      "risk_multi_hints": [
+        "épuisé dans ~1h5m",
+        "épuisé dans ~2d4h",
+        "épuisé dans ~12d18h"
+      ],
+      "risk_multi_widths": [
+        {
+          "term_w": 60,
+          "runout": 0,
+          "bar": 5,
+          "base_bar": 5,
+          "label": 13,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● 5 hour         ███░░  68% used  resets in 1h42m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 72,
+          "runout": 0,
+          "bar": 17,
+          "base_bar": 17,
+          "label": 13,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● 5 hour         ████████████░░░░░  68% used  resets in 1h42m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 80,
+          "runout": 0,
+          "bar": 25,
+          "base_bar": 25,
+          "label": 13,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● 5 hour         █████████████████░░░░░░░░  68% used  resets in 1h42m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 100,
+          "runout": 19,
+          "bar": 19,
+          "base_bar": 40,
+          "label": 13,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● 5 hour         █████████████░░░░░░  68% used  resets in 1h42m  épuisé dans ~1h5m  ",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 120,
+          "runout": 19,
+          "bar": 19,
+          "base_bar": 40,
+          "label": 13,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● 5 hour         █████████████░░░░░░  68% used  resets in 1h42m  épuisé dans ~1h5m  ",
+          "any_hint_ellipsized": false
+        }
+      ],
+      "long_labels_hints": [
+        "épuisé dans ~1h20m"
+      ],
+      "long_labels_widths": [
+        {
+          "term_w": 60,
+          "runout": 0,
+          "bar": 2,
+          "base_bar": 2,
+          "label": 16,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● Kontingent Fünf…  █░  72% used  resets in 1h30m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 72,
+          "runout": 0,
+          "bar": 10,
+          "base_bar": 10,
+          "label": 20,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● Kontingent Fünf Stu…  ███████░░░  72% used  resets in 1h30m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 80,
+          "runout": 0,
+          "bar": 15,
+          "base_bar": 15,
+          "label": 23,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● Kontingent Fünf Stunden  ███████████░░░░  72% used  resets in 1h30m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 100,
+          "runout": 18,
+          "bar": 15,
+          "base_bar": 35,
+          "label": 23,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● Kontingent Fünf Stunden  ███████████░░░░  72% used  resets in 1h30m  épuisé dans ~1h20m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 120,
+          "runout": 18,
+          "bar": 20,
+          "base_bar": 40,
+          "label": 23,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● Kontingent Fünf Stunden  ██████████████░░░░░░  72% used  resets in 1h30m  épuisé dans ~1h20m",
+          "any_hint_ellipsized": false
+        }
+      ]
+    },
+    "hi": {
+      "active": "hi",
+      "risk_multi_hints": [
+        "~1h5m में कोटा ख़त्म",
+        "~2d4h में कोटा ख़त्म",
+        "~12d18h में कोटा ख़त्म"
+      ],
+      "risk_multi_widths": [
+        {
+          "term_w": 60,
+          "runout": 0,
+          "bar": 5,
+          "base_bar": 5,
+          "label": 13,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● 5 hour         ███░░  68% used  resets in 1h42m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 72,
+          "runout": 0,
+          "bar": 17,
+          "base_bar": 17,
+          "label": 13,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● 5 hour         ████████████░░░░░  68% used  resets in 1h42m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 80,
+          "runout": 0,
+          "bar": 25,
+          "base_bar": 25,
+          "label": 13,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● 5 hour         █████████████████░░░░░░░░  68% used  resets in 1h42m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 100,
+          "runout": 16,
+          "bar": 22,
+          "base_bar": 40,
+          "label": 13,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● 5 hour         ███████████████░░░░░░░  68% used  resets in 1h42m  ~1h5m में कोटा ख़त्म",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 120,
+          "runout": 16,
+          "bar": 22,
+          "base_bar": 40,
+          "label": 13,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● 5 hour         ███████████████░░░░░░░  68% used  resets in 1h42m  ~1h5m में कोटा ख़त्म",
+          "any_hint_ellipsized": false
+        }
+      ],
+      "long_labels_hints": [
+        "~1h20m में कोटा ख़त्म"
+      ],
+      "long_labels_widths": [
+        {
+          "term_w": 60,
+          "runout": 0,
+          "bar": 2,
+          "base_bar": 2,
+          "label": 16,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● Kontingent Fünf…  █░  72% used  resets in 1h30m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 72,
+          "runout": 0,
+          "bar": 10,
+          "base_bar": 10,
+          "label": 20,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● Kontingent Fünf Stu…  ███████░░░  72% used  resets in 1h30m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 80,
+          "runout": 0,
+          "bar": 15,
+          "base_bar": 15,
+          "label": 23,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● Kontingent Fünf Stunden  ███████████░░░░  72% used  resets in 1h30m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 100,
+          "runout": 15,
+          "bar": 18,
+          "base_bar": 35,
+          "label": 23,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● Kontingent Fünf Stunden  █████████████░░░░░  72% used  resets in 1h30m  ~1h20m में कोटा ख़त्म",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 120,
+          "runout": 15,
+          "bar": 23,
+          "base_bar": 40,
+          "label": 23,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● Kontingent Fünf Stunden  █████████████████░░░░░░  72% used  resets in 1h30m  ~1h20m में कोटा ख़त्म",
+          "any_hint_ellipsized": false
+        }
+      ]
+    },
+    "ko": {
+      "active": "ko",
+      "risk_multi_hints": [
+        "~1h5m 후 소진",
+        "~2d4h 후 소진",
+        "~12d18h 후 소진"
+      ],
+      "risk_multi_widths": [
+        {
+          "term_w": 60,
+          "runout": 0,
+          "bar": 5,
+          "base_bar": 5,
+          "label": 13,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● 5 hour         ███░░  68% used  resets in 1h42m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 72,
+          "runout": 0,
+          "bar": 17,
+          "base_bar": 17,
+          "label": 13,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● 5 hour         ████████████░░░░░  68% used  resets in 1h42m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 80,
+          "runout": 15,
+          "bar": 8,
+          "base_bar": 25,
+          "label": 13,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● 5 hour         █████░░░  68% used  resets in 1h42m  ~1h5m 후 소진     ",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 100,
+          "runout": 15,
+          "bar": 23,
+          "base_bar": 40,
+          "label": 13,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● 5 hour         ████████████████░░░░░░░  68% used  resets in 1h42m  ~1h5m 후 소진     ",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 120,
+          "runout": 15,
+          "bar": 23,
+          "base_bar": 40,
+          "label": 13,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● 5 hour         ████████████████░░░░░░░  68% used  resets in 1h42m  ~1h5m 후 소진     ",
+          "any_hint_ellipsized": false
+        }
+      ],
+      "long_labels_hints": [
+        "~1h20m 후 소진"
+      ],
+      "long_labels_widths": [
+        {
+          "term_w": 60,
+          "runout": 0,
+          "bar": 2,
+          "base_bar": 2,
+          "label": 16,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● Kontingent Fünf…  █░  72% used  resets in 1h30m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 72,
+          "runout": 0,
+          "bar": 10,
+          "base_bar": 10,
+          "label": 20,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● Kontingent Fünf Stu…  ███████░░░  72% used  resets in 1h30m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 80,
+          "runout": 0,
+          "bar": 15,
+          "base_bar": 15,
+          "label": 23,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● Kontingent Fünf Stunden  ███████████░░░░  72% used  resets in 1h30m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 100,
+          "runout": 14,
+          "bar": 19,
+          "base_bar": 35,
+          "label": 23,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● Kontingent Fünf Stunden  ██████████████░░░░░  72% used  resets in 1h30m  ~1h20m 후 소진   ",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 120,
+          "runout": 14,
+          "bar": 24,
+          "base_bar": 40,
+          "label": 23,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● Kontingent Fünf Stunden  █████████████████░░░░░░░  72% used  resets in 1h30m  ~1h20m 후 소진   ",
+          "any_hint_ellipsized": false
+        }
+      ]
+    },
+    "pt": {
+      "active": "pt",
+      "risk_multi_hints": [
+        "esgota em ~1h5m",
+        "esgota em ~2d4h",
+        "esgota em ~12d18h"
+      ],
+      "risk_multi_widths": [
+        {
+          "term_w": 60,
+          "runout": 0,
+          "bar": 5,
+          "base_bar": 5,
+          "label": 13,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● 5 hour         ███░░  68% used  resets in 1h42m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 72,
+          "runout": 0,
+          "bar": 17,
+          "base_bar": 17,
+          "label": 13,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● 5 hour         ████████████░░░░░  68% used  resets in 1h42m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 80,
+          "runout": 0,
+          "bar": 25,
+          "base_bar": 25,
+          "label": 13,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● 5 hour         █████████████████░░░░░░░░  68% used  resets in 1h42m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 100,
+          "runout": 17,
+          "bar": 21,
+          "base_bar": 40,
+          "label": 13,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● 5 hour         ██████████████░░░░░░░  68% used  resets in 1h42m  esgota em ~1h5m  ",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 120,
+          "runout": 17,
+          "bar": 21,
+          "base_bar": 40,
+          "label": 13,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● 5 hour         ██████████████░░░░░░░  68% used  resets in 1h42m  esgota em ~1h5m  ",
+          "any_hint_ellipsized": false
+        }
+      ],
+      "long_labels_hints": [
+        "esgota em ~1h20m"
+      ],
+      "long_labels_widths": [
+        {
+          "term_w": 60,
+          "runout": 0,
+          "bar": 2,
+          "base_bar": 2,
+          "label": 16,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● Kontingent Fünf…  █░  72% used  resets in 1h30m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 72,
+          "runout": 0,
+          "bar": 10,
+          "base_bar": 10,
+          "label": 20,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● Kontingent Fünf Stu…  ███████░░░  72% used  resets in 1h30m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 80,
+          "runout": 0,
+          "bar": 15,
+          "base_bar": 15,
+          "label": 23,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● Kontingent Fünf Stunden  ███████████░░░░  72% used  resets in 1h30m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 100,
+          "runout": 16,
+          "bar": 17,
+          "base_bar": 35,
+          "label": 23,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● Kontingent Fünf Stunden  ████████████░░░░░  72% used  resets in 1h30m  esgota em ~1h20m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 120,
+          "runout": 16,
+          "bar": 22,
+          "base_bar": 40,
+          "label": 23,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● Kontingent Fünf Stunden  ████████████████░░░░░░  72% used  resets in 1h30m  esgota em ~1h20m",
+          "any_hint_ellipsized": false
+        }
+      ]
+    },
+    "ru": {
+      "active": "ru",
+      "risk_multi_hints": [
+        "исчерпание: ~1h5m",
+        "исчерпание: ~2d4h",
+        "исчерпание: ~12d18h"
+      ],
+      "risk_multi_widths": [
+        {
+          "term_w": 60,
+          "runout": 0,
+          "bar": 5,
+          "base_bar": 5,
+          "label": 13,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● 5 hour         ███░░  68% used  resets in 1h42m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 72,
+          "runout": 0,
+          "bar": 17,
+          "base_bar": 17,
+          "label": 13,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● 5 hour         ████████████░░░░░  68% used  resets in 1h42m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 80,
+          "runout": 0,
+          "bar": 25,
+          "base_bar": 25,
+          "label": 13,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● 5 hour         █████████████████░░░░░░░░  68% used  resets in 1h42m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 100,
+          "runout": 19,
+          "bar": 19,
+          "base_bar": 40,
+          "label": 13,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● 5 hour         █████████████░░░░░░  68% used  resets in 1h42m  исчерпание: ~1h5m  ",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 120,
+          "runout": 19,
+          "bar": 19,
+          "base_bar": 40,
+          "label": 13,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● 5 hour         █████████████░░░░░░  68% used  resets in 1h42m  исчерпание: ~1h5m  ",
+          "any_hint_ellipsized": false
+        }
+      ],
+      "long_labels_hints": [
+        "исчерпание: ~1h20m"
+      ],
+      "long_labels_widths": [
+        {
+          "term_w": 60,
+          "runout": 0,
+          "bar": 2,
+          "base_bar": 2,
+          "label": 16,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● Kontingent Fünf…  █░  72% used  resets in 1h30m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 72,
+          "runout": 0,
+          "bar": 10,
+          "base_bar": 10,
+          "label": 20,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● Kontingent Fünf Stu…  ███████░░░  72% used  resets in 1h30m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 80,
+          "runout": 0,
+          "bar": 15,
+          "base_bar": 15,
+          "label": 23,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● Kontingent Fünf Stunden  ███████████░░░░  72% used  resets in 1h30m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 100,
+          "runout": 18,
+          "bar": 15,
+          "base_bar": 35,
+          "label": 23,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● Kontingent Fünf Stunden  ███████████░░░░  72% used  resets in 1h30m  исчерпание: ~1h20m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 120,
+          "runout": 18,
+          "bar": 20,
+          "base_bar": 40,
+          "label": 23,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● Kontingent Fünf Stunden  ██████████████░░░░░░  72% used  resets in 1h30m  исчерпание: ~1h20m",
+          "any_hint_ellipsized": false
+        }
+      ]
+    },
+    "uk": {
+      "active": "uk",
+      "risk_multi_hints": [
+        "вичерпання: ~1h5m",
+        "вичерпання: ~2d4h",
+        "вичерпання: ~12d18h"
+      ],
+      "risk_multi_widths": [
+        {
+          "term_w": 60,
+          "runout": 0,
+          "bar": 5,
+          "base_bar": 5,
+          "label": 13,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● 5 hour         ███░░  68% used  resets in 1h42m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 72,
+          "runout": 0,
+          "bar": 17,
+          "base_bar": 17,
+          "label": 13,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● 5 hour         ████████████░░░░░  68% used  resets in 1h42m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 80,
+          "runout": 0,
+          "bar": 25,
+          "base_bar": 25,
+          "label": 13,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● 5 hour         █████████████████░░░░░░░░  68% used  resets in 1h42m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 100,
+          "runout": 19,
+          "bar": 19,
+          "base_bar": 40,
+          "label": 13,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● 5 hour         █████████████░░░░░░  68% used  resets in 1h42m  вичерпання: ~1h5m  ",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 120,
+          "runout": 19,
+          "bar": 19,
+          "base_bar": 40,
+          "label": 13,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● 5 hour         █████████████░░░░░░  68% used  resets in 1h42m  вичерпання: ~1h5m  ",
+          "any_hint_ellipsized": false
+        }
+      ],
+      "long_labels_hints": [
+        "вичерпання: ~1h20m"
+      ],
+      "long_labels_widths": [
+        {
+          "term_w": 60,
+          "runout": 0,
+          "bar": 2,
+          "base_bar": 2,
+          "label": 16,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● Kontingent Fünf…  █░  72% used  resets in 1h30m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 72,
+          "runout": 0,
+          "bar": 10,
+          "base_bar": 10,
+          "label": 20,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● Kontingent Fünf Stu…  ███████░░░  72% used  resets in 1h30m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 80,
+          "runout": 0,
+          "bar": 15,
+          "base_bar": 15,
+          "label": 23,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● Kontingent Fünf Stunden  ███████████░░░░  72% used  resets in 1h30m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 100,
+          "runout": 18,
+          "bar": 15,
+          "base_bar": 35,
+          "label": 23,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● Kontingent Fünf Stunden  ███████████░░░░  72% used  resets in 1h30m  вичерпання: ~1h20m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 120,
+          "runout": 18,
+          "bar": 20,
+          "base_bar": 40,
+          "label": 23,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● Kontingent Fünf Stunden  ██████████████░░░░░░  72% used  resets in 1h30m  вичерпання: ~1h20m",
+          "any_hint_ellipsized": false
+        }
+      ]
+    },
+    "ur": {
+      "active": "ur",
+      "risk_multi_hints": [
+        "~1h5m میں ختم",
+        "~2d4h میں ختم",
+        "~12d18h میں ختم"
+      ],
+      "risk_multi_widths": [
+        {
+          "term_w": 60,
+          "runout": 0,
+          "bar": 5,
+          "base_bar": 5,
+          "label": 13,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● 5 hour         ███░░  68% used  resets in 1h42m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 72,
+          "runout": 0,
+          "bar": 17,
+          "base_bar": 17,
+          "label": 13,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● 5 hour         ████████████░░░░░  68% used  resets in 1h42m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 80,
+          "runout": 15,
+          "bar": 8,
+          "base_bar": 25,
+          "label": 13,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● 5 hour         █████░░░  68% used  resets in 1h42m  ~1h5m میں ختم  ",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 100,
+          "runout": 15,
+          "bar": 23,
+          "base_bar": 40,
+          "label": 13,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● 5 hour         ████████████████░░░░░░░  68% used  resets in 1h42m  ~1h5m میں ختم  ",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 120,
+          "runout": 15,
+          "bar": 23,
+          "base_bar": 40,
+          "label": 13,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● 5 hour         ████████████████░░░░░░░  68% used  resets in 1h42m  ~1h5m میں ختم  ",
+          "any_hint_ellipsized": false
+        }
+      ],
+      "long_labels_hints": [
+        "~1h20m میں ختم"
+      ],
+      "long_labels_widths": [
+        {
+          "term_w": 60,
+          "runout": 0,
+          "bar": 2,
+          "base_bar": 2,
+          "label": 16,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● Kontingent Fünf…  █░  72% used  resets in 1h30m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 72,
+          "runout": 0,
+          "bar": 10,
+          "base_bar": 10,
+          "label": 20,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● Kontingent Fünf Stu…  ███████░░░  72% used  resets in 1h30m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 80,
+          "runout": 0,
+          "bar": 15,
+          "base_bar": 15,
+          "label": 23,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● Kontingent Fünf Stunden  ███████████░░░░  72% used  resets in 1h30m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 100,
+          "runout": 14,
+          "bar": 19,
+          "base_bar": 35,
+          "label": 23,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● Kontingent Fünf Stunden  ██████████████░░░░░  72% used  resets in 1h30m  ~1h20m میں ختم",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 120,
+          "runout": 14,
+          "bar": 24,
+          "base_bar": 40,
+          "label": 23,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● Kontingent Fünf Stunden  █████████████████░░░░░░░  72% used  resets in 1h30m  ~1h20m میں ختم",
+          "any_hint_ellipsized": false
+        }
+      ]
+    },
+    "vi": {
+      "active": "vi",
+      "risk_multi_hints": [
+        "hết sau ~1h5m",
+        "hết sau ~2d4h",
+        "hết sau ~12d18h"
+      ],
+      "risk_multi_widths": [
+        {
+          "term_w": 60,
+          "runout": 0,
+          "bar": 5,
+          "base_bar": 5,
+          "label": 13,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● 5 hour         ███░░  68% used  resets in 1h42m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 72,
+          "runout": 0,
+          "bar": 17,
+          "base_bar": 17,
+          "label": 13,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● 5 hour         ████████████░░░░░  68% used  resets in 1h42m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 80,
+          "runout": 15,
+          "bar": 8,
+          "base_bar": 25,
+          "label": 13,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● 5 hour         █████░░░  68% used  resets in 1h42m  hết sau ~1h5m  ",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 100,
+          "runout": 15,
+          "bar": 23,
+          "base_bar": 40,
+          "label": 13,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● 5 hour         ████████████████░░░░░░░  68% used  resets in 1h42m  hết sau ~1h5m  ",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 120,
+          "runout": 15,
+          "bar": 23,
+          "base_bar": 40,
+          "label": 13,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● 5 hour         ████████████████░░░░░░░  68% used  resets in 1h42m  hết sau ~1h5m  ",
+          "any_hint_ellipsized": false
+        }
+      ],
+      "long_labels_hints": [
+        "hết sau ~1h20m"
+      ],
+      "long_labels_widths": [
+        {
+          "term_w": 60,
+          "runout": 0,
+          "bar": 2,
+          "base_bar": 2,
+          "label": 16,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● Kontingent Fünf…  █░  72% used  resets in 1h30m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 72,
+          "runout": 0,
+          "bar": 10,
+          "base_bar": 10,
+          "label": 20,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● Kontingent Fünf Stu…  ███████░░░  72% used  resets in 1h30m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 80,
+          "runout": 0,
+          "bar": 15,
+          "base_bar": 15,
+          "label": 23,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● Kontingent Fünf Stunden  ███████████░░░░  72% used  resets in 1h30m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 100,
+          "runout": 14,
+          "bar": 19,
+          "base_bar": 35,
+          "label": 23,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● Kontingent Fünf Stunden  ██████████████░░░░░  72% used  resets in 1h30m  hết sau ~1h20m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 120,
+          "runout": 14,
+          "bar": 24,
+          "base_bar": 40,
+          "label": 23,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● Kontingent Fünf Stunden  █████████████████░░░░░░░  72% used  resets in 1h30m  hết sau ~1h20m",
+          "any_hint_ellipsized": false
+        }
+      ]
+    },
+    "zh-CN": {
+      "active": "zh-CN",
+      "risk_multi_hints": [
+        "~1h5m后耗尽",
+        "~2d4h后耗尽",
+        "~12d18h后耗尽"
+      ],
+      "risk_multi_widths": [
+        {
+          "term_w": 60,
+          "runout": 0,
+          "bar": 5,
+          "base_bar": 5,
+          "label": 13,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● 5 hour         ███░░  68% used  resets in 1h42m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 72,
+          "runout": 0,
+          "bar": 17,
+          "base_bar": 17,
+          "label": 13,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● 5 hour         ████████████░░░░░  68% used  resets in 1h42m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 80,
+          "runout": 13,
+          "bar": 10,
+          "base_bar": 25,
+          "label": 13,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● 5 hour         ███████░░░  68% used  resets in 1h42m  ~1h5m后耗尽     ",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 100,
+          "runout": 13,
+          "bar": 25,
+          "base_bar": 40,
+          "label": 13,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● 5 hour         █████████████████░░░░░░░░  68% used  resets in 1h42m  ~1h5m后耗尽     ",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 120,
+          "runout": 13,
+          "bar": 25,
+          "base_bar": 40,
+          "label": 13,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● 5 hour         █████████████████░░░░░░░░  68% used  resets in 1h42m  ~1h5m后耗尽     ",
+          "any_hint_ellipsized": false
+        }
+      ],
+      "long_labels_hints": [
+        "~1h20m后耗尽"
+      ],
+      "long_labels_widths": [
+        {
+          "term_w": 60,
+          "runout": 0,
+          "bar": 2,
+          "base_bar": 2,
+          "label": 16,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● Kontingent Fünf…  █░  72% used  resets in 1h30m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 72,
+          "runout": 0,
+          "bar": 10,
+          "base_bar": 10,
+          "label": 20,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● Kontingent Fünf Stu…  ███████░░░  72% used  resets in 1h30m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 80,
+          "runout": 0,
+          "bar": 15,
+          "base_bar": 15,
+          "label": 23,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● Kontingent Fünf Stunden  ███████████░░░░  72% used  resets in 1h30m",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 100,
+          "runout": 12,
+          "bar": 21,
+          "base_bar": 35,
+          "label": 23,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● Kontingent Fünf Stunden  ███████████████░░░░░░  72% used  resets in 1h30m  ~1h20m后耗尽   ",
+          "any_hint_ellipsized": false
+        },
+        {
+          "term_w": 120,
+          "runout": 12,
+          "bar": 26,
+          "base_bar": 40,
+          "label": 23,
+          "prefix": "resets in ",
+          "ok": true,
+          "hint_sample": "● Kontingent Fünf Stunden  ███████████████████░░░░░░░  72% used  resets in 1h30m  ~1h20m后耗尽   ",
+          "any_hint_ellipsized": false
+        }
+      ]
+    }
+  }
+}
