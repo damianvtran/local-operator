@@ -84,9 +84,9 @@ async def test_turn_start_baseline_is_captured_after_the_admitted_append(
 
         assert admitted.done(), "the owner-ACK future resolves on the durable append"
         assert seen.get("capture_called") is True, "the armed baseline is still captured"
-        assert seen.get("capture_saw_admitted_done") is True, (
-            "the turn-start scan ran ahead of the admitted append again"
-        )
+        assert (
+            seen.get("capture_saw_admitted_done") is True
+        ), "the turn-start scan ran ahead of the admitted append again"
         assert seen.get("gate_saw_admitted_done") is True
         # The captured values still land on the session for the ledger.
         assert session._turn_baseline_stats == {"a.txt": (1, 2)}

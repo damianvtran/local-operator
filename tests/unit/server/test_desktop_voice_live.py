@@ -2699,9 +2699,9 @@ def test_live_owner_ack_budget_keeps_the_visible_receipt_sub_second() -> None:
     the budget only bounds the answer's latency and must stay well inside the
     1-2 s target after speech end.
     """
-    assert 0 < desktop_voice._LIVE_OWNER_ACK_TIMEOUT_S <= 0.75, (
-        desktop_voice._LIVE_OWNER_ACK_TIMEOUT_S
-    )
+    assert (
+        0 < desktop_voice._LIVE_OWNER_ACK_TIMEOUT_S <= 0.75
+    ), desktop_voice._LIVE_OWNER_ACK_TIMEOUT_S
 
 
 def test_busy_owner_answers_queued_inside_the_short_live_ack_budget(
