@@ -1,0 +1,932 @@
+{
+  "head": "0210572a63db2b7269d8c60e6d55858fd9490f66",
+  "base": "9a1576e065ecd297ff6d71dcb35117938474e782",
+  "method": "Real OperatorApp via run_test(size=(W,H)), mounted UsagePanel (local_operator.tcss active), panel.show_reports(reports, now_ms=NOW) with panel._now pinned to NOW; scripts.visual_capture.save_capture -> rsvg-convert PNG. Pure sweep calls _measure_columns + _limit_row from base_src (git archive of base commit) and worktree over body_w=28..101; exact span positions from _Columns fields; cell overlap counted on non-space characters by cell_len.",
+  "bar_min_cells_constant": 8,
+  "bar_min_cells_references_in_usage_panel_py": 1,
+  "overlap_count_across_444_after_sweep_rows": 0,
+  "key_rows_by_terminal_width": [
+    {
+      "scenario": "5h_only",
+      "terminal_width": 60,
+      "body_content_width": 49,
+      "before": {
+        "bar": 12,
+        "label": 6,
+        "prefix": "resets in ",
+        "over": 0,
+        "min_filled": 4
+      },
+      "after": {
+        "bar": 4,
+        "label": 6,
+        "prefix": "in ",
+        "ro": 13,
+        "over": 0,
+        "overlaps": 0,
+        "min_filled": 1
+      },
+      "after_row_sample": "\u25cf 5 hour  \u2588\u2588\u2588\u2591  68% used  in 1h54m  run-out ~1h5m"
+    },
+    {
+      "scenario": "5h_only",
+      "terminal_width": 72,
+      "body_content_width": 61,
+      "before": {
+        "bar": 24,
+        "label": 6,
+        "prefix": "resets in ",
+        "over": 0,
+        "min_filled": 8
+      },
+      "after": {
+        "bar": 9,
+        "label": 6,
+        "prefix": "resets in ",
+        "ro": 13,
+        "over": 0,
+        "overlaps": 0,
+        "min_filled": 3
+      },
+      "after_row_sample": "\u25cf 5 hour  \u2588\u2588\u2588\u2588\u2588\u2588\u2591\u2591\u2591  68% used  resets in 1h54m  run-out ~1h5m"
+    },
+    {
+      "scenario": "5h_only",
+      "terminal_width": 80,
+      "body_content_width": 69,
+      "before": {
+        "bar": 32,
+        "label": 6,
+        "prefix": "resets in ",
+        "over": 0,
+        "min_filled": 11
+      },
+      "after": {
+        "bar": 17,
+        "label": 6,
+        "prefix": "resets in ",
+        "ro": 13,
+        "over": 0,
+        "overlaps": 0,
+        "min_filled": 6
+      },
+      "after_row_sample": "\u25cf 5 hour  \u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2591\u2591\u2591\u2591\u2591  68% used  resets in 1h54m  run-out ~1h5m"
+    },
+    {
+      "scenario": "5h_only",
+      "terminal_width": 100,
+      "body_content_width": 89,
+      "before": {
+        "bar": 40,
+        "label": 6,
+        "prefix": "resets in ",
+        "over": -12,
+        "min_filled": 14
+      },
+      "after": {
+        "bar": 37,
+        "label": 6,
+        "prefix": "resets in ",
+        "ro": 13,
+        "over": 0,
+        "overlaps": 0,
+        "min_filled": 13
+      },
+      "after_row_sample": "\u25cf 5 hour  \u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591  68% used  resets in 1h54m  run-out ~1h5m"
+    },
+    {
+      "scenario": "5h_only",
+      "terminal_width": 120,
+      "body_content_width": 99,
+      "before": {
+        "bar": 40,
+        "label": 6,
+        "prefix": "resets in ",
+        "over": -22,
+        "min_filled": 14
+      },
+      "after": {
+        "bar": 40,
+        "label": 6,
+        "prefix": "resets in ",
+        "ro": 13,
+        "over": -7,
+        "overlaps": 0,
+        "min_filled": 14
+      },
+      "after_row_sample": "\u25cf 5 hour  \u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591  68% used  resets in 1h54m  run-out ~1h5m"
+    },
+    {
+      "scenario": "5h_only",
+      "terminal_width": 48,
+      "body_content_width": 37,
+      "before": {
+        "bar": 0,
+        "label": 6,
+        "prefix": "resets in ",
+        "over": -2,
+        "min_filled": null
+      },
+      "after": {
+        "bar": 0,
+        "label": 3,
+        "prefix": "",
+        "ro": 13,
+        "over": 0,
+        "overlaps": 0,
+        "min_filled": null
+      },
+      "after_row_sample": "\u25cf 5\u2026   68% used  1h54m  run-out ~1h5m"
+    },
+    {
+      "scenario": "5h_only",
+      "terminal_width": 40,
+      "body_content_width": 29,
+      "before": {
+        "bar": 0,
+        "label": 6,
+        "prefix": "in ",
+        "over": -1,
+        "min_filled": null
+      },
+      "after": {
+        "bar": 7,
+        "label": 1,
+        "prefix": "",
+        "ro": 0,
+        "over": 0,
+        "overlaps": 0,
+        "min_filled": 2
+      },
+      "after_row_sample": "\u25cf \u2026  \u2588\u2588\u2588\u2588\u2588\u2591\u2591  68% used  1h54m"
+    },
+    {
+      "scenario": "weekly_only",
+      "terminal_width": 60,
+      "body_content_width": 49,
+      "before": {
+        "bar": 12,
+        "label": 6,
+        "prefix": "resets in ",
+        "over": 0,
+        "min_filled": 3
+      },
+      "after": {
+        "bar": 4,
+        "label": 6,
+        "prefix": "in ",
+        "ro": 13,
+        "over": 0,
+        "overlaps": 0,
+        "min_filled": 1
+      },
+      "after_row_sample": "\u25cf 5 hour  \u2588\u2591\u2591\u2591  22% used  in 3h24m               "
+    },
+    {
+      "scenario": "weekly_only",
+      "terminal_width": 72,
+      "body_content_width": 61,
+      "before": {
+        "bar": 24,
+        "label": 6,
+        "prefix": "resets in ",
+        "over": 0,
+        "min_filled": 5
+      },
+      "after": {
+        "bar": 9,
+        "label": 6,
+        "prefix": "resets in ",
+        "ro": 13,
+        "over": 0,
+        "overlaps": 0,
+        "min_filled": 2
+      },
+      "after_row_sample": "\u25cf 5 hour  \u2588\u2588\u2591\u2591\u2591\u2591\u2591\u2591\u2591  22% used  resets in 3h24m               "
+    },
+    {
+      "scenario": "weekly_only",
+      "terminal_width": 80,
+      "body_content_width": 69,
+      "before": {
+        "bar": 32,
+        "label": 6,
+        "prefix": "resets in ",
+        "over": 0,
+        "min_filled": 7
+      },
+      "after": {
+        "bar": 17,
+        "label": 6,
+        "prefix": "resets in ",
+        "ro": 13,
+        "over": 0,
+        "overlaps": 0,
+        "min_filled": 4
+      },
+      "after_row_sample": "\u25cf 5 hour  \u2588\u2588\u2588\u2588\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591  22% used  resets in 3h24m               "
+    },
+    {
+      "scenario": "weekly_only",
+      "terminal_width": 100,
+      "body_content_width": 89,
+      "before": {
+        "bar": 40,
+        "label": 6,
+        "prefix": "resets in ",
+        "over": -12,
+        "min_filled": 9
+      },
+      "after": {
+        "bar": 37,
+        "label": 6,
+        "prefix": "resets in ",
+        "ro": 13,
+        "over": 0,
+        "overlaps": 0,
+        "min_filled": 8
+      },
+      "after_row_sample": "\u25cf 5 hour  \u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591  22% used  resets in 3h24m               "
+    },
+    {
+      "scenario": "weekly_only",
+      "terminal_width": 120,
+      "body_content_width": 99,
+      "before": {
+        "bar": 40,
+        "label": 6,
+        "prefix": "resets in ",
+        "over": -22,
+        "min_filled": 9
+      },
+      "after": {
+        "bar": 40,
+        "label": 6,
+        "prefix": "resets in ",
+        "ro": 13,
+        "over": -7,
+        "overlaps": 0,
+        "min_filled": 9
+      },
+      "after_row_sample": "\u25cf 5 hour  \u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591  22% used  resets in 3h24m               "
+    },
+    {
+      "scenario": "weekly_only",
+      "terminal_width": 48,
+      "body_content_width": 37,
+      "before": {
+        "bar": 0,
+        "label": 6,
+        "prefix": "resets in ",
+        "over": -2,
+        "min_filled": null
+      },
+      "after": {
+        "bar": 0,
+        "label": 3,
+        "prefix": "",
+        "ro": 13,
+        "over": 0,
+        "overlaps": 0,
+        "min_filled": null
+      },
+      "after_row_sample": "\u25cf 5\u2026   22% used  3h24m               "
+    },
+    {
+      "scenario": "weekly_only",
+      "terminal_width": 40,
+      "body_content_width": 29,
+      "before": {
+        "bar": 0,
+        "label": 6,
+        "prefix": "in ",
+        "over": -1,
+        "min_filled": null
+      },
+      "after": {
+        "bar": 7,
+        "label": 1,
+        "prefix": "",
+        "ro": 0,
+        "over": 0,
+        "overlaps": 0,
+        "min_filled": 2
+      },
+      "after_row_sample": "\u25cf \u2026  \u2588\u2588\u2591\u2591\u2591\u2591\u2591  22% used  3h24m"
+    },
+    {
+      "scenario": "both_one",
+      "terminal_width": 60,
+      "body_content_width": 49,
+      "before": {
+        "bar": 12,
+        "label": 6,
+        "prefix": "resets in ",
+        "over": 0,
+        "min_filled": 3
+      },
+      "after": {
+        "bar": 4,
+        "label": 6,
+        "prefix": "in ",
+        "ro": 13,
+        "over": 0,
+        "overlaps": 0,
+        "min_filled": 1
+      },
+      "after_row_sample": "\u25cf 5 hour  \u2588\u2588\u2588\u2591  68% used  in 1h54m  run-out ~1h5m"
+    },
+    {
+      "scenario": "both_one",
+      "terminal_width": 72,
+      "body_content_width": 61,
+      "before": {
+        "bar": 24,
+        "label": 6,
+        "prefix": "resets in ",
+        "over": 0,
+        "min_filled": 5
+      },
+      "after": {
+        "bar": 9,
+        "label": 6,
+        "prefix": "resets in ",
+        "ro": 13,
+        "over": 0,
+        "overlaps": 0,
+        "min_filled": 2
+      },
+      "after_row_sample": "\u25cf 5 hour  \u2588\u2588\u2588\u2588\u2588\u2588\u2591\u2591\u2591  68% used  resets in 1h54m  run-out ~1h5m"
+    },
+    {
+      "scenario": "both_one",
+      "terminal_width": 80,
+      "body_content_width": 69,
+      "before": {
+        "bar": 32,
+        "label": 6,
+        "prefix": "resets in ",
+        "over": 0,
+        "min_filled": 7
+      },
+      "after": {
+        "bar": 17,
+        "label": 6,
+        "prefix": "resets in ",
+        "ro": 13,
+        "over": 0,
+        "overlaps": 0,
+        "min_filled": 4
+      },
+      "after_row_sample": "\u25cf 5 hour  \u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2591\u2591\u2591\u2591\u2591  68% used  resets in 1h54m  run-out ~1h5m"
+    },
+    {
+      "scenario": "both_one",
+      "terminal_width": 100,
+      "body_content_width": 89,
+      "before": {
+        "bar": 40,
+        "label": 6,
+        "prefix": "resets in ",
+        "over": -12,
+        "min_filled": 9
+      },
+      "after": {
+        "bar": 37,
+        "label": 6,
+        "prefix": "resets in ",
+        "ro": 13,
+        "over": 0,
+        "overlaps": 0,
+        "min_filled": 8
+      },
+      "after_row_sample": "\u25cf 5 hour  \u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591  68% used  resets in 1h54m  run-out ~1h5m"
+    },
+    {
+      "scenario": "both_one",
+      "terminal_width": 120,
+      "body_content_width": 99,
+      "before": {
+        "bar": 40,
+        "label": 6,
+        "prefix": "resets in ",
+        "over": -22,
+        "min_filled": 9
+      },
+      "after": {
+        "bar": 40,
+        "label": 6,
+        "prefix": "resets in ",
+        "ro": 13,
+        "over": -7,
+        "overlaps": 0,
+        "min_filled": 9
+      },
+      "after_row_sample": "\u25cf 5 hour  \u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591  68% used  resets in 1h54m  run-out ~1h5m"
+    },
+    {
+      "scenario": "both_one",
+      "terminal_width": 48,
+      "body_content_width": 37,
+      "before": {
+        "bar": 0,
+        "label": 6,
+        "prefix": "resets in ",
+        "over": -2,
+        "min_filled": null
+      },
+      "after": {
+        "bar": 0,
+        "label": 3,
+        "prefix": "",
+        "ro": 13,
+        "over": 0,
+        "overlaps": 0,
+        "min_filled": null
+      },
+      "after_row_sample": "\u25cf 5\u2026   68% used  1h54m  run-out ~1h5m"
+    },
+    {
+      "scenario": "both_one",
+      "terminal_width": 40,
+      "body_content_width": 29,
+      "before": {
+        "bar": 0,
+        "label": 6,
+        "prefix": "in ",
+        "over": -1,
+        "min_filled": null
+      },
+      "after": {
+        "bar": 7,
+        "label": 1,
+        "prefix": "",
+        "ro": 0,
+        "over": 0,
+        "overlaps": 0,
+        "min_filled": 2
+      },
+      "after_row_sample": "\u25cf \u2026  \u2588\u2588\u2588\u2588\u2588\u2591\u2591  68% used  1h54m"
+    },
+    {
+      "scenario": "multi",
+      "terminal_width": 60,
+      "body_content_width": 49,
+      "before": {
+        "bar": 4,
+        "label": 13,
+        "prefix": "resets in ",
+        "over": 0,
+        "min_filled": 1
+      },
+      "after": {
+        "bar": 0,
+        "label": 12,
+        "prefix": "",
+        "ro": 15,
+        "over": 0,
+        "overlaps": 0,
+        "min_filled": null
+      },
+      "after_row_sample": "\u25cf 5 hour        74% used  1h54m   run-out ~45m   "
+    },
+    {
+      "scenario": "multi",
+      "terminal_width": 72,
+      "body_content_width": 61,
+      "before": {
+        "bar": 16,
+        "label": 13,
+        "prefix": "resets in ",
+        "over": 0,
+        "min_filled": 2
+      },
+      "after": {
+        "bar": 0,
+        "label": 13,
+        "prefix": "resets in ",
+        "ro": 15,
+        "over": -1,
+        "overlaps": 0,
+        "min_filled": null
+      },
+      "after_row_sample": "\u25cf 5 hour         74% used  resets in 1h54m   run-out ~45m   "
+    },
+    {
+      "scenario": "multi",
+      "terminal_width": 80,
+      "body_content_width": 69,
+      "before": {
+        "bar": 24,
+        "label": 13,
+        "prefix": "resets in ",
+        "over": 0,
+        "min_filled": 4
+      },
+      "after": {
+        "bar": 7,
+        "label": 13,
+        "prefix": "resets in ",
+        "ro": 15,
+        "over": 0,
+        "overlaps": 0,
+        "min_filled": 1
+      },
+      "after_row_sample": "\u25cf 5 hour         \u2588\u2588\u2588\u2588\u2588\u2591\u2591  74% used  resets in 1h54m   run-out ~45m   "
+    },
+    {
+      "scenario": "multi",
+      "terminal_width": 100,
+      "body_content_width": 89,
+      "before": {
+        "bar": 40,
+        "label": 13,
+        "prefix": "resets in ",
+        "over": -4,
+        "min_filled": 6
+      },
+      "after": {
+        "bar": 27,
+        "label": 13,
+        "prefix": "resets in ",
+        "ro": 15,
+        "over": 0,
+        "overlaps": 0,
+        "min_filled": 4
+      },
+      "after_row_sample": "\u25cf 5 hour         \u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2591\u2591\u2591\u2591\u2591\u2591\u2591  74% used  resets in 1h54m   run-out ~45m   "
+    },
+    {
+      "scenario": "multi",
+      "terminal_width": 120,
+      "body_content_width": 99,
+      "before": {
+        "bar": 40,
+        "label": 13,
+        "prefix": "resets in ",
+        "over": -14,
+        "min_filled": 6
+      },
+      "after": {
+        "bar": 37,
+        "label": 13,
+        "prefix": "resets in ",
+        "ro": 15,
+        "over": 0,
+        "overlaps": 0,
+        "min_filled": 6
+      },
+      "after_row_sample": "\u25cf 5 hour         \u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591  74% used  resets in 1h54m   run-out ~45m   "
+    },
+    {
+      "scenario": "multi",
+      "terminal_width": 48,
+      "body_content_width": 37,
+      "before": {
+        "bar": 0,
+        "label": 12,
+        "prefix": "in ",
+        "over": -2,
+        "min_filled": null
+      },
+      "after": {
+        "bar": 14,
+        "label": 1,
+        "prefix": "",
+        "ro": 0,
+        "over": 0,
+        "overlaps": 0,
+        "min_filled": 2
+      },
+      "after_row_sample": "\u25cf \u2026  \u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2591\u2591\u2591\u2591  74% used  1h54m "
+    },
+    {
+      "scenario": "multi",
+      "terminal_width": 40,
+      "body_content_width": 29,
+      "before": {
+        "bar": 0,
+        "label": 9,
+        "prefix": "",
+        "over": 0,
+        "min_filled": null
+      },
+      "after": {
+        "bar": 6,
+        "label": 1,
+        "prefix": "",
+        "ro": 0,
+        "over": 0,
+        "overlaps": 0,
+        "min_filled": 1
+      },
+      "after_row_sample": "\u25cf \u2026  \u2588\u2588\u2588\u2588\u2591\u2591  74% used  1h54m "
+    },
+    {
+      "scenario": "long_amt",
+      "terminal_width": 60,
+      "body_content_width": 49,
+      "before": {
+        "bar": 0,
+        "label": 9,
+        "prefix": "",
+        "over": 0,
+        "min_filled": null
+      },
+      "after": {
+        "bar": 6,
+        "label": 1,
+        "prefix": "",
+        "ro": 0,
+        "over": 0,
+        "overlaps": 0,
+        "min_filled": 4
+      },
+      "after_row_sample": "\u25cf \u2026  \u2588\u2588\u2588\u2588\u2591\u2591                       74% used  1h54m"
+    },
+    {
+      "scenario": "long_amt",
+      "terminal_width": 72,
+      "body_content_width": 61,
+      "before": {
+        "bar": 0,
+        "label": 20,
+        "prefix": "",
+        "over": -1,
+        "min_filled": null
+      },
+      "after": {
+        "bar": 0,
+        "label": 6,
+        "prefix": "",
+        "ro": 13,
+        "over": 0,
+        "overlaps": 0,
+        "min_filled": null
+      },
+      "after_row_sample": "\u25cf 5 hour                       74% used  1h54m  run-out ~45m "
+    },
+    {
+      "scenario": "long_amt",
+      "terminal_width": 80,
+      "body_content_width": 69,
+      "before": {
+        "bar": 4,
+        "label": 20,
+        "prefix": "in ",
+        "over": 0,
+        "min_filled": 3
+      },
+      "after": {
+        "bar": 0,
+        "label": 14,
+        "prefix": "",
+        "ro": 13,
+        "over": 0,
+        "overlaps": 0,
+        "min_filled": null
+      },
+      "after_row_sample": "\u25cf 5 hour                               74% used  1h54m  run-out ~45m "
+    },
+    {
+      "scenario": "long_amt",
+      "terminal_width": 100,
+      "body_content_width": 89,
+      "before": {
+        "bar": 17,
+        "label": 20,
+        "prefix": "resets in ",
+        "over": 0,
+        "min_filled": 13
+      },
+      "after": {
+        "bar": 2,
+        "label": 20,
+        "prefix": "resets in ",
+        "ro": 13,
+        "over": 0,
+        "overlaps": 0,
+        "min_filled": 1
+      },
+      "after_row_sample": "\u25cf 5 hour                \u2588\u2591                       74% used  resets in 1h54m  run-out ~45m "
+    },
+    {
+      "scenario": "long_amt",
+      "terminal_width": 120,
+      "body_content_width": 99,
+      "before": {
+        "bar": 27,
+        "label": 20,
+        "prefix": "resets in ",
+        "over": 0,
+        "min_filled": 20
+      },
+      "after": {
+        "bar": 12,
+        "label": 20,
+        "prefix": "resets in ",
+        "ro": 13,
+        "over": 0,
+        "overlaps": 0,
+        "min_filled": 9
+      },
+      "after_row_sample": "\u25cf 5 hour                \u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2591\u2591\u2591                       74% used  resets in 1h54m  run-out ~45m "
+    },
+    {
+      "scenario": "long_amt",
+      "terminal_width": 48,
+      "body_content_width": 37,
+      "before": {
+        "bar": 0,
+        "label": 4,
+        "prefix": "",
+        "over": 0,
+        "min_filled": null
+      },
+      "after": {
+        "bar": 0,
+        "label": 4,
+        "prefix": "",
+        "ro": 0,
+        "over": 0,
+        "overlaps": 0,
+        "min_filled": null
+      },
+      "after_row_sample": "\u25cf 5 h\u2026                       74% used"
+    },
+    {
+      "scenario": "long_amt",
+      "terminal_width": 40,
+      "body_content_width": 29,
+      "before": {
+        "bar": 0,
+        "label": 1,
+        "prefix": "",
+        "over": 5,
+        "min_filled": null
+      },
+      "after": {
+        "bar": 0,
+        "label": 1,
+        "prefix": "",
+        "ro": 0,
+        "over": 5,
+        "overlaps": 0,
+        "min_filled": null
+      },
+      "after_row_sample": "\u25cf \u2026                       74% used"
+    }
+  ],
+  "fine_sweep_nonmonotonic_examples": {
+    "5h_only_bodyW_49_50_53": [
+      {
+        "scen": "5h_only",
+        "body_w": 49,
+        "bar": 4,
+        "label": 6,
+        "num": 8,
+        "rst": 8,
+        "ro": 13,
+        "prefix": "in ",
+        "max_row_len": 49,
+        "over": 0,
+        "overlaps": 0,
+        "min_filled": 1,
+        "sample_row0": "\u25cf 5 hour  \u2588\u2588\u2588\u2591  68% used  in 1h54m  run-out ~1h5m",
+        "sample_row_last": "\u25cf 7 day   \u2588\u2591\u2591\u2591  35% used  in 4d4h                "
+      },
+      {
+        "scen": "5h_only",
+        "body_w": 50,
+        "bar": 0,
+        "label": 6,
+        "num": 8,
+        "rst": 15,
+        "ro": 13,
+        "prefix": "resets in ",
+        "max_row_len": 50,
+        "over": 0,
+        "overlaps": 0,
+        "min_filled": null,
+        "sample_row0": "\u25cf 5 hour  68% used  resets in 1h54m  run-out ~1h5m",
+        "sample_row_last": "\u25cf 7 day   35% used  resets in 4d4h                "
+      },
+      {
+        "scen": "5h_only",
+        "body_w": 53,
+        "bar": 1,
+        "label": 6,
+        "num": 8,
+        "rst": 15,
+        "ro": 13,
+        "prefix": "resets in ",
+        "max_row_len": 53,
+        "over": 0,
+        "overlaps": 0,
+        "min_filled": 0,
+        "sample_row0": "\u25cf 5 hour  \u2591  68% used  resets in 1h54m  run-out ~1h5m",
+        "sample_row_last": "\u25cf 7 day   \u2591  35% used  resets in 4d4h                "
+      }
+    ],
+    "multi_bodyW_55_56_and_62_63": [
+      {
+        "scen": "multi",
+        "body_w": 55,
+        "bar": 0,
+        "label": 13,
+        "num": 8,
+        "rst": 9,
+        "ro": 15,
+        "prefix": "in ",
+        "max_row_len": 53,
+        "over": -2,
+        "overlaps": 0,
+        "min_filled": null,
+        "sample_row0": "\u25cf 5 hour         74% used  in 1h54m   run-out ~45m   ",
+        "sample_row_last": "\u25cf Monthly total  62% used  in 23d23h  run-out ~12d18h"
+      },
+      {
+        "scen": "multi",
+        "body_w": 56,
+        "bar": 1,
+        "label": 13,
+        "num": 8,
+        "rst": 9,
+        "ro": 15,
+        "prefix": "in ",
+        "max_row_len": 56,
+        "over": 0,
+        "overlaps": 0,
+        "min_filled": 0,
+        "sample_row0": "\u25cf 5 hour         \u2591  74% used  in 1h54m   run-out ~45m   ",
+        "sample_row_last": "\u25cf Monthly total  \u2591  62% used  in 23d23h  run-out ~12d18h"
+      },
+      {
+        "scen": "multi",
+        "body_w": 62,
+        "bar": 0,
+        "label": 13,
+        "num": 8,
+        "rst": 16,
+        "ro": 15,
+        "prefix": "resets in ",
+        "max_row_len": 60,
+        "over": -2,
+        "overlaps": 0,
+        "min_filled": null,
+        "sample_row0": "\u25cf 5 hour         74% used  resets in 1h54m   run-out ~45m   ",
+        "sample_row_last": "\u25cf Monthly total  62% used  resets in 23d23h  run-out ~12d18h"
+      },
+      {
+        "scen": "multi",
+        "body_w": 63,
+        "bar": 1,
+        "label": 13,
+        "num": 8,
+        "rst": 16,
+        "ro": 15,
+        "prefix": "resets in ",
+        "max_row_len": 63,
+        "over": 0,
+        "overlaps": 0,
+        "min_filled": 0,
+        "sample_row0": "\u25cf 5 hour         \u2591  74% used  resets in 1h54m   run-out ~45m   ",
+        "sample_row_last": "\u25cf Monthly total  \u2591  62% used  resets in 23d23h  run-out ~12d18h"
+      }
+    ],
+    "long_amt_bodyW_55_56": [
+      {
+        "scen": "long_amt",
+        "body_w": 55,
+        "bar": 12,
+        "label": 1,
+        "num": 29,
+        "rst": 5,
+        "ro": 0,
+        "prefix": "",
+        "max_row_len": 55,
+        "over": 0,
+        "overlaps": 0,
+        "min_filled": 9,
+        "sample_row0": "\u25cf \u2026  \u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2591\u2591\u2591                       74% used  1h54m",
+        "sample_row_last": "\u25cf \u2026  \u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2591\u2591            1234 req / 1460 req  4h   "
+      },
+      {
+        "scen": "long_amt",
+        "body_w": 56,
+        "bar": 0,
+        "label": 1,
+        "num": 29,
+        "rst": 5,
+        "ro": 13,
+        "prefix": "",
+        "max_row_len": 56,
+        "over": 0,
+        "overlaps": 0,
+        "min_filled": null,
+        "sample_row0": "\u25cf \u2026                       74% used  1h54m  run-out ~45m ",
+        "sample_row_last": "\u25cf \u2026            1234 req / 1460 req  4h                  "
+      }
+    ]
+  }
+}
