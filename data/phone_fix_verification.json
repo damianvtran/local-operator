@@ -1,0 +1,467 @@
+[
+  [
+    {
+      "label": "DE Kontingent leer unfixed @360",
+      "innerW": 360,
+      "hOver": false,
+      "hintCount": 3,
+      "clippedCount": 3,
+      "rows": [
+        {
+          "toneSpanText": "Innerhalb des Limits · Kontingent leer ~1h 5m",
+          "toneSpanClientW": 172,
+          "toneSpanScrollW": 255,
+          "clipped": true,
+          "hintW": 141.2,
+          "hintGapToReset": 12,
+          "resetW": 128.1,
+          "resetText": "setzt zurück in 1h 53m",
+          "rowHeight": 168.4,
+          "metaHeight": 20,
+          "ariaValuetext": null,
+          "rowTitle": "5-Stunden-Fenster"
+        },
+        {
+          "toneSpanText": "Nahe am Kontingentlimit · Kontingent leer ~2d 4h",
+          "toneSpanClientW": 181,
+          "toneSpanScrollW": 278,
+          "clipped": true,
+          "hintW": 140,
+          "hintGapToReset": 12,
+          "resetW": 119.2,
+          "resetText": "setzt zurück in 5d 2h",
+          "rowHeight": 168.4,
+          "metaHeight": 20,
+          "ariaValuetext": null,
+          "rowTitle": "5-Stunden-Fenster"
+        },
+        {
+          "toneSpanText": "Innerhalb des Limits · Kontingent leer ~12d 18h",
+          "toneSpanClientW": 166,
+          "toneSpanScrollW": 265,
+          "clipped": true,
+          "hintW": 151.1,
+          "hintGapToReset": 12,
+          "resetW": 134,
+          "resetText": "setzt zurück in 23d 23h",
+          "rowHeight": 168.4,
+          "metaHeight": 20,
+          "ariaValuetext": null,
+          "rowTitle": "5-Stunden-Fenster"
+        }
+      ]
+    },
+    {
+      "label": "DE leer in ~ unfixed @360",
+      "innerW": 360,
+      "hOver": false,
+      "hintCount": 3,
+      "clippedCount": 3,
+      "rows": [
+        {
+          "toneSpanText": "Innerhalb des Limits · leer in ~1h 5m",
+          "toneSpanClientW": 172,
+          "toneSpanScrollW": 203,
+          "clipped": true,
+          "hintW": 89.8,
+          "hintGapToReset": 12,
+          "resetW": 128.1,
+          "resetText": "setzt zurück in 1h 53m",
+          "rowHeight": 168.4,
+          "metaHeight": 20,
+          "ariaValuetext": null,
+          "rowTitle": "5-Stunden-Fenster"
+        },
+        {
+          "toneSpanText": "Nahe am Kontingentlimit · leer in ~2d 4h",
+          "toneSpanClientW": 181,
+          "toneSpanScrollW": 227,
+          "clipped": true,
+          "hintW": 88.6,
+          "hintGapToReset": 12,
+          "resetW": 119.2,
+          "resetText": "setzt zurück in 5d 2h",
+          "rowHeight": 168.4,
+          "metaHeight": 20,
+          "ariaValuetext": null,
+          "rowTitle": "5-Stunden-Fenster"
+        },
+        {
+          "toneSpanText": "Innerhalb des Limits · leer in ~12d 18h",
+          "toneSpanClientW": 166,
+          "toneSpanScrollW": 213,
+          "clipped": true,
+          "hintW": 99.7,
+          "hintGapToReset": 12,
+          "resetW": 134,
+          "resetText": "setzt zurück in 23d 23h",
+          "rowHeight": 168.4,
+          "metaHeight": 20,
+          "ariaValuetext": null,
+          "rowTitle": "5-Stunden-Fenster"
+        }
+      ]
+    },
+    {
+      "label": "DE leer in ~ unfixed @390",
+      "innerW": 390,
+      "hOver": false,
+      "hintCount": 3,
+      "clippedCount": 2,
+      "rows": [
+        {
+          "toneSpanText": "Innerhalb des Limits · leer in ~1h 5m",
+          "toneSpanClientW": 202,
+          "toneSpanScrollW": 203,
+          "clipped": false,
+          "hintW": 89.8,
+          "hintGapToReset": 12,
+          "resetW": 128.1,
+          "resetText": "setzt zurück in 1h 53m",
+          "rowHeight": 168.4,
+          "metaHeight": 20,
+          "ariaValuetext": null,
+          "rowTitle": "5-Stunden-Fenster"
+        },
+        {
+          "toneSpanText": "Nahe am Kontingentlimit · leer in ~2d 4h",
+          "toneSpanClientW": 211,
+          "toneSpanScrollW": 227,
+          "clipped": true,
+          "hintW": 88.6,
+          "hintGapToReset": 12,
+          "resetW": 119.2,
+          "resetText": "setzt zurück in 5d 2h",
+          "rowHeight": 168.4,
+          "metaHeight": 20,
+          "ariaValuetext": null,
+          "rowTitle": "5-Stunden-Fenster"
+        },
+        {
+          "toneSpanText": "Innerhalb des Limits · leer in ~12d 18h",
+          "toneSpanClientW": 196,
+          "toneSpanScrollW": 213,
+          "clipped": true,
+          "hintW": 99.7,
+          "hintGapToReset": 12,
+          "resetW": 134,
+          "resetText": "setzt zurück in 23d 23h",
+          "rowHeight": 168.4,
+          "metaHeight": 20,
+          "ariaValuetext": null,
+          "rowTitle": "5-Stunden-Fenster"
+        }
+      ]
+    }
+  ],
+  [
+    {
+      "label": "DE Kontingent leer fix @360",
+      "innerW": 360,
+      "hOver": false,
+      "hintCount": 3,
+      "clippedCount": 0,
+      "rows": [
+        {
+          "toneSpanText": " · Kontingent leer ~1h 5m",
+          "toneSpanClientW": 138,
+          "toneSpanScrollW": 138,
+          "clipped": false,
+          "hintW": 137.8,
+          "hintGapToReset": 46.1,
+          "resetW": 128.1,
+          "resetText": "setzt zurück in 1h 53m",
+          "rowHeight": 168.4,
+          "metaHeight": 20,
+          "ariaValuetext": null,
+          "rowTitle": "5-Stunden-Fenster"
+        },
+        {
+          "toneSpanText": " · Kontingent leer ~2d 4h",
+          "toneSpanClientW": 137,
+          "toneSpanScrollW": 137,
+          "clipped": false,
+          "hintW": 136.7,
+          "hintGapToReset": 56.2,
+          "resetW": 119.2,
+          "resetText": "setzt zurück in 5d 2h",
+          "rowHeight": 168.4,
+          "metaHeight": 20,
+          "ariaValuetext": null,
+          "rowTitle": "5-Stunden-Fenster"
+        },
+        {
+          "toneSpanText": " · Kontingent leer ~12d 18h",
+          "toneSpanClientW": 148,
+          "toneSpanScrollW": 148,
+          "clipped": false,
+          "hintW": 147.7,
+          "hintGapToReset": 30.2,
+          "resetW": 134,
+          "resetText": "setzt zurück in 23d 23h",
+          "rowHeight": 168.4,
+          "metaHeight": 20,
+          "ariaValuetext": null,
+          "rowTitle": "5-Stunden-Fenster"
+        }
+      ]
+    },
+    {
+      "label": "DE leer in ~ fix @360",
+      "innerW": 360,
+      "hOver": false,
+      "hintCount": 3,
+      "clippedCount": 0,
+      "rows": [
+        {
+          "toneSpanText": " · leer in ~1h 5m",
+          "toneSpanClientW": 86,
+          "toneSpanScrollW": 86,
+          "clipped": false,
+          "hintW": 86.4,
+          "hintGapToReset": 97.5,
+          "resetW": 128.1,
+          "resetText": "setzt zurück in 1h 53m",
+          "rowHeight": 168.4,
+          "metaHeight": 20,
+          "ariaValuetext": null,
+          "rowTitle": "5-Stunden-Fenster"
+        },
+        {
+          "toneSpanText": " · leer in ~2d 4h",
+          "toneSpanClientW": 85,
+          "toneSpanScrollW": 85,
+          "clipped": false,
+          "hintW": 85.2,
+          "hintGapToReset": 107.6,
+          "resetW": 119.2,
+          "resetText": "setzt zurück in 5d 2h",
+          "rowHeight": 168.4,
+          "metaHeight": 20,
+          "ariaValuetext": null,
+          "rowTitle": "5-Stunden-Fenster"
+        },
+        {
+          "toneSpanText": " · leer in ~12d 18h",
+          "toneSpanClientW": 96,
+          "toneSpanScrollW": 96,
+          "clipped": false,
+          "hintW": 96.3,
+          "hintGapToReset": 81.6,
+          "resetW": 134,
+          "resetText": "setzt zurück in 23d 23h",
+          "rowHeight": 168.4,
+          "metaHeight": 20,
+          "ariaValuetext": null,
+          "rowTitle": "5-Stunden-Fenster"
+        }
+      ]
+    },
+    {
+      "label": "DE leer in ~ fix @390",
+      "innerW": 390,
+      "hOver": false,
+      "hintCount": 3,
+      "clippedCount": 0,
+      "rows": [
+        {
+          "toneSpanText": " · leer in ~1h 5m",
+          "toneSpanClientW": 86,
+          "toneSpanScrollW": 86,
+          "clipped": false,
+          "hintW": 86.4,
+          "hintGapToReset": 127.5,
+          "resetW": 128.1,
+          "resetText": "setzt zurück in 1h 53m",
+          "rowHeight": 168.4,
+          "metaHeight": 20,
+          "ariaValuetext": null,
+          "rowTitle": "5-Stunden-Fenster"
+        },
+        {
+          "toneSpanText": " · leer in ~2d 4h",
+          "toneSpanClientW": 85,
+          "toneSpanScrollW": 85,
+          "clipped": false,
+          "hintW": 85.2,
+          "hintGapToReset": 137.6,
+          "resetW": 119.2,
+          "resetText": "setzt zurück in 5d 2h",
+          "rowHeight": 168.4,
+          "metaHeight": 20,
+          "ariaValuetext": null,
+          "rowTitle": "5-Stunden-Fenster"
+        },
+        {
+          "toneSpanText": " · leer in ~12d 18h",
+          "toneSpanClientW": 96,
+          "toneSpanScrollW": 96,
+          "clipped": false,
+          "hintW": 96.3,
+          "hintGapToReset": 111.6,
+          "resetW": 134,
+          "resetText": "setzt zurück in 23d 23h",
+          "rowHeight": 168.4,
+          "metaHeight": 20,
+          "ariaValuetext": null,
+          "rowTitle": "5-Stunden-Fenster"
+        }
+      ]
+    }
+  ],
+  [
+    {
+      "label": "AR localized fix @360",
+      "innerW": 360,
+      "hOver": false,
+      "hintCount": 3,
+      "clippedCount": 0,
+      "rows": [
+        {
+          "toneSpanText": " · ينفد خلال ~1س 5د",
+          "toneSpanClientW": 99,
+          "toneSpanScrollW": 99,
+          "clipped": false,
+          "hintW": 98.8,
+          "hintGapToReset": -312,
+          "resetW": 124.8,
+          "resetText": "يُعاد الضبط خلال 1س 53د",
+          "rowHeight": 168.4,
+          "metaHeight": 20,
+          "ariaValuetext": null,
+          "rowTitle": "5 ساعات"
+        },
+        {
+          "toneSpanText": " · ينفد خلال ~2ي 4س",
+          "toneSpanClientW": 104,
+          "toneSpanScrollW": 104,
+          "clipped": false,
+          "hintW": 103.6,
+          "hintGapToReset": -312,
+          "resetW": 121.8,
+          "resetText": "يُعاد الضبط خلال 5ي 2س",
+          "rowHeight": 168.4,
+          "metaHeight": 20,
+          "ariaValuetext": null,
+          "rowTitle": "5 ساعات"
+        },
+        {
+          "toneSpanText": " · ينفد خلال ~12ي 18س",
+          "toneSpanClientW": 115,
+          "toneSpanScrollW": 115,
+          "clipped": false,
+          "hintW": 114.7,
+          "hintGapToReset": -312,
+          "resetW": 136.7,
+          "resetText": "يُعاد الضبط خلال 23ي 23س",
+          "rowHeight": 168.4,
+          "metaHeight": 20,
+          "ariaValuetext": null,
+          "rowTitle": "5 ساعات"
+        }
+      ]
+    },
+    {
+      "label": "EN both fix @360",
+      "innerW": 360,
+      "hOver": false,
+      "hintCount": 3,
+      "clippedCount": 0,
+      "rows": [
+        {
+          "toneSpanText": " · run-out ~1h 5m",
+          "toneSpanClientW": 94,
+          "toneSpanScrollW": 94,
+          "clipped": false,
+          "hintW": 94.4,
+          "hintGapToReset": 124.6,
+          "resetW": 93,
+          "resetText": "resets in 1h 53m",
+          "rowHeight": 168.4,
+          "metaHeight": 20,
+          "ariaValuetext": null,
+          "rowTitle": "5-hour"
+        },
+        {
+          "toneSpanText": " · run-out ~2d 4h",
+          "toneSpanClientW": 93,
+          "toneSpanScrollW": 93,
+          "clipped": false,
+          "hintW": 93.3,
+          "hintGapToReset": 134.6,
+          "resetW": 84.1,
+          "resetText": "resets in 5d 2h",
+          "rowHeight": 168.4,
+          "metaHeight": 20,
+          "ariaValuetext": null,
+          "rowTitle": "5-hour"
+        },
+        {
+          "toneSpanText": " · run-out ~12d 18h",
+          "toneSpanClientW": 104,
+          "toneSpanScrollW": 104,
+          "clipped": false,
+          "hintW": 104.3,
+          "hintGapToReset": 108.7,
+          "resetW": 99,
+          "resetText": "resets in 23d 23h",
+          "rowHeight": 168.4,
+          "metaHeight": 20,
+          "ariaValuetext": null,
+          "rowTitle": "5-hour"
+        }
+      ]
+    },
+    {
+      "label": "EN both unfixed @360",
+      "innerW": 360,
+      "hOver": false,
+      "hintCount": 3,
+      "clippedCount": 0,
+      "rows": [
+        {
+          "toneSpanText": "Within limit · run-out ~1h 5m",
+          "toneSpanClientW": 161,
+          "toneSpanScrollW": 161,
+          "clipped": false,
+          "hintW": 97.8,
+          "hintGapToReset": 58.1,
+          "resetW": 93,
+          "resetText": "resets in 1h 53m",
+          "rowHeight": 168.4,
+          "metaHeight": 20,
+          "ariaValuetext": null,
+          "rowTitle": "5-hour"
+        },
+        {
+          "toneSpanText": "Near limit · run-out ~2d 4h",
+          "toneSpanClientW": 151,
+          "toneSpanScrollW": 151,
+          "clipped": false,
+          "hintW": 96.6,
+          "hintGapToReset": 77.2,
+          "resetW": 84.1,
+          "resetText": "resets in 5d 2h",
+          "rowHeight": 168.4,
+          "metaHeight": 20,
+          "ariaValuetext": null,
+          "rowTitle": "5-hour"
+        },
+        {
+          "toneSpanText": "Within limit · run-out ~12d 18h",
+          "toneSpanClientW": 171,
+          "toneSpanScrollW": 171,
+          "clipped": false,
+          "hintW": 107.7,
+          "hintGapToReset": 42.2,
+          "resetW": 99,
+          "resetText": "resets in 23d 23h",
+          "rowHeight": 168.4,
+          "metaHeight": 20,
+          "ariaValuetext": null,
+          "rowTitle": "5-hour"
+        }
+      ]
+    }
+  ]
+]
