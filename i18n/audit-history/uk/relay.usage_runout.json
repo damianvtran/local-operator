@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "uk",
   "namespace": "relay.usage_runout",
-  "history_sha256": "ac703b7d3036ce0dec3bc8e3de15ebc56851d0cab63042312f151994db6dfb6e",
+  "history_sha256": "620c63bee2b6e44e53be19e0cc60cd6406d8fb7f7c15dfd2ae3d7baec3e43a70",
   "entries": [
     {
       "locale": "uk",
@@ -53,6 +53,27 @@
         "relay.usage_runout.runout_hint_title"
       ],
       "note": "i18n-auditor audit (no MT) PASS: вичерпання native (not in uk.md ban table), matches вичерпано/Скидання:, 0 NBSP or ASCII apostrophe, U+0020 spaces; hint keeps квоти/поточного темпу/скидання. cell_len eta 17@1h5m (19@23h59m noted), hint 73."
+    },
+    {
+      "locale": "uk",
+      "namespace": "relay.usage_runout",
+      "source_sha256": "fd2b985b912557abe4c4561fe13239e641bb81a96ebaf12e558f93970ec42619",
+      "context_sha256": "e5f4c8a5a3c58885951c1fb7ca0d5b61965d5daa04ea9acfe51cdb87148217e8",
+      "target_sha256": "b20ea4d22bfd22779811db2bdf28b0fa2f4e10fa678fa361fd54115071c793e7",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "tr-fruk-r2-uk",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "fallback": "none observed",
+        "date": "2026-12-27"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator audit-remediation receipt for shortened runout_eta (PR #5995 D4)"
     }
   ]
 }

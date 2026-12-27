@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "fr",
   "namespace": "relay.usage_runout",
-  "history_sha256": "2f12989dd09071d338c6e787c6d3ce2525dc21169d575aa3fc73146a982e313f",
+  "history_sha256": "fe53b14d8b7f1dc1ef6ddbacc309d0791c78d1dee2255a09fe6e5f0590528015",
   "entries": [
     {
       "locale": "fr",
@@ -53,6 +53,27 @@
         "relay.usage_runout.runout_hint_title"
       ],
       "note": "i18n-auditor audit (no MT) PASS: épuisé dans matches Épuisé + fr.md participle style, parallel to réinitialisation dans, U+2019; hint keeps rythme actuel + pas la réinitialisation. cell_len eta 17@1h5m (19@23h59m noted), hint 80."
+    },
+    {
+      "locale": "fr",
+      "namespace": "relay.usage_runout",
+      "source_sha256": "fd2b985b912557abe4c4561fe13239e641bb81a96ebaf12e558f93970ec42619",
+      "context_sha256": "e5f4c8a5a3c58885951c1fb7ca0d5b61965d5daa04ea9acfe51cdb87148217e8",
+      "target_sha256": "c52df54eae9b26df333a3e449b0ba5b74b7508148210f4cf85673d089266330e",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "tr-fruk-r2-fr",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "fallback": "none observed",
+        "date": "2026-12-27"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator audit-remediation receipt for shortened runout_eta (PR #5995 D4)"
     }
   ]
 }
