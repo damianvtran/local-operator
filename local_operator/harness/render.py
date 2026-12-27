@@ -471,10 +471,14 @@ def _default_convert_to_llm(
                 if status == "ready" and handle:
                     text = (
                         f"[location-response] status=ready request_id={req_id} handle={handle}. "
-                        f'Call places with near="handle:{handle}" to finish the earlier request now.'
+                        f'Call places with near="handle:{handle}" '
+                        "to finish the earlier request now."
                     )
                 else:
-                    text = f"[location-response] status={status} request_id={req_id}; no coordinates delivered."
+                    text = (
+                        f"[location-response] status={status} request_id={req_id}; "
+                        "no coordinates delivered."
+                    )
             rendered = _injected_user_message(text, message.id)
             if getattr(message, "_ephemeral", False):
                 rendered._ephemeral = True

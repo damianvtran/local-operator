@@ -133,7 +133,8 @@ _OPERATOR_ONLY_REASONS = {
         "Settings > Privacy > Location access"
     ),
     "privacy.location_ip_fallback": (
-        "it controls approximate network-area location from your IP address, which only you can enable in "
+        "it controls approximate network-area location from your IP address, "
+        "which only you can enable in "
         "Settings > Privacy > Location access"
     ),
 }

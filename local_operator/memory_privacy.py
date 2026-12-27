@@ -302,7 +302,10 @@ def _places_stub_copy(message: Any) -> Any:
             "card_stub": True,
             "place_ids": stub["place_ids"],
             "cost_usd": stub["cost_usd"],
-            "message": "Google Maps details not retained in stored history. Call places action='details' with these place_ids to refresh.",
+            "message": (
+                "Google Maps details not retained in stored history. "
+                "Call places action='details' with these place_ids to refresh."
+            ),
         },
         separators=(",", ":"),
     )

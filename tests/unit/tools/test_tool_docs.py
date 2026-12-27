@@ -1202,7 +1202,7 @@ MEASURED_TOKENS: dict[str, int] = {
     "web_search": 201,
     # 137 -> 133 (-4, Gen 24 PR #5776): built-in wire schema diet.
     "write": 133,
-    "places": 1441,
+    "places": 1435,
 }
 
 #: The SAME ledger's other arm: ``agent``/``task`` rendered against a

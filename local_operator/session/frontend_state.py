@@ -4358,7 +4358,8 @@ class FrontendSessionState(BaseModel):
     #: from a session (attached or cold-pane), which always carries all three
     #: keys.
     effective_identity: dict[str, str] = Field(default_factory=dict)
-    #: Published ONLY after Layer-1 location consent is granted and ONLY for remote mobile/web capture; local Mac GPS never writes here. Never contains lat/lng.
+    #: Published ONLY after Layer-1 location consent is granted and ONLY for remote
+    #: mobile/web capture; local Mac GPS never writes here. Never contains lat/lng.
     location_prompt: dict[str, Any] | None = None
     selected_model: FrontendModelSpec | None = None
     effective_model: FrontendModelSpec | None = None
