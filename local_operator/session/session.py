@@ -8318,6 +8318,10 @@ class Session:
         # from disk, whereas ``_team_suggestions_eligible`` is also called from
         # the off-loop prefetch worker and must stay pure in-memory.
         self._team_subagent_cache: bool | None = None
+        # Memoized server-owned non-chat shape probe (config run / Computer
+        # Copilot): reads birth sidecars once on the loop so off-loop probes
+        # never touch disk after warmup.
+        self._team_non_chat_cache: bool | None = None
         # Peer-arrival signal behind ToolContext.peer_arrival, so a blocking
         # `wait` can park on "a message reached my mailbox" alongside its job
         # settle events. Owned by the session because the ToolContext is
@@ -14119,27 +14123,78 @@ class Session:
         self._team_subagent_cache = value
         return value
 
+    def _team_non_chat_shape(self) -> bool:
+        """Memoized server-owned non-chat shape probe (pure in-memory after warmup).
+
+        Configuration runs and Computer Copilot sessions carry a fixed
+        server-owned preamble and speaker that a team attach would replace.
+        Birth markers/purpose are immutable for the session's life, so cache the
+        verdict once; unreadable or conflicting markers fail closed to ``True``.
+        """
+        cached = self._team_non_chat_cache
+        if cached is not None:
+            return cached
+        try:
+            directory = getattr(self._transcript, "directory", None)
+            if not directory:
+                value = False
+            else:
+                from local_operator.session_factory import (
+                    is_computer_copilot_dir,
+                    is_config_run_dir,
+                )
+
+                session_dir = Path(directory)
+                value = bool(is_config_run_dir(session_dir) or is_computer_copilot_dir(session_dir))
+        except Exception:  # noqa: BLE001 — unreadable/conflicting markers fail closed
+            value = True
+        self._team_non_chat_cache = value
+        return value
+
+    def _team_declared_op_allowed(self, op: str) -> bool:
+        """Whether the declared ``ops`` scope (if any) admits ``team(op=op)``.
+
+        Matches ``_scope_declared_ops``: ``None`` means unscoped, while an empty
+        ``frozenset`` means every op of ``team`` was scoped out.
+        """
+        allowed = (self._declared_tool_ops or {}).get("team")
+        return allowed is None or op in allowed
+
     def _team_control_available(self) -> bool:
         """Whether THIS session may self-attach/detach its own team assignment.
 
-        Subagent children carry a delegated role brief and speaker that a team
-        attach would clobber mid-task, so team self-assignment belongs to
-        top-level conversation owners only. Construction-time confinement,
-        side conversations, unattended inventories and disposing sessions also
-        stay with ``/team``. Runtime shell confinement from a read-only profile
-        or scout-managed team does NOT revoke self-control (see
-        ``_team_ctor_confined``).
+        ``task`` subagent children carry a delegated role brief and speaker that
+        a team attach would clobber mid-task, and server-owned configuration runs
+        and Computer Copilot sessions carry a fixed server-owned speaker, so
+        team self-assignment belongs to conversation-owning sessions across
+        surfaces (TUI, desktop/web, mobile/relay, headless ``exec``, SDK, spawned
+        workstreams and mesh peers). Construction-time confinement, side
+        conversations, disposing sessions, sessions not holding ``team`` in
+        ``self._tools``, and sessions whose declared ``ops`` scope excludes both
+        ``attach`` and ``detach`` stay with ``/team``.
+
+        Approval posture (``_declared_tools_unattended``) is NOT an ownership
+        boundary: a host that explicitly grants ``team`` in its declared tool
+        inventory has approved that reach whether or not a tty is attached, and
+        the declared ``tools`` allowlist and ``ops`` scopes remain the enforcement.
+        Runtime shell confinement from a read-only profile or scout-managed team
+        does NOT revoke self-control (see ``_team_ctor_confined``).
         """
         try:
-            if self._team_is_subagent():
+            if self._team_is_subagent() or self._team_non_chat_shape():
                 return False
             if self._team_ctor_confined:
                 return False
             if (
                 self._side_conversation
-                or self._declared_tools_unattended
                 or getattr(self, "_disposed", False)
                 or getattr(self, "_owned_work_closing", False)
+            ):
+                return False
+            if not any(getattr(tool, "name", "") == "team" for tool in self._tools):
+                return False
+            if not (
+                self._team_declared_op_allowed("attach") or self._team_declared_op_allowed("detach")
             ):
                 return False
             return callable(getattr(self, "attach_team", None))
@@ -14150,9 +14205,13 @@ class Session:
         """System 1 team-suggestion gate (never raises; in-memory after memoization).
 
         Safe to invoke from the off-loop prefetch worker thread: reads only
-        immutable/loop-maintained scalar flags and the bounded operator-message
-        ring's length, plus the memoized subagent bit. Pure in-memory after first
-        memoization (first ``_team_is_subagent()`` may read ``origin.json`` once).
+        immutable/loop-maintained scalar flags, the bounded operator-message
+        ring's length, ``_declared_tool_ops`` and ``self._tools``, plus the
+        memoized subagent and non-chat-shape bits (warmed on the loop in
+        ``_refresh_tool_roster``; first ``_team_is_subagent()``/
+        ``_team_non_chat_shape()`` on an unrefreshed host may read sidecars once).
+        Requires ``team`` ``attach`` in the declared ``ops`` scope so System 1
+        auto-attach never bypasses a scope that admits read-only ``team`` ops.
         """
         try:
             if (
@@ -14163,6 +14222,8 @@ class Session:
             ):
                 return False
             if not self._team_control_available():
+                return False
+            if not self._team_declared_op_allowed("attach"):
                 return False
             if not any(getattr(tool, "name", "") == "team" for tool in self._tools):
                 return False
@@ -14284,8 +14345,24 @@ class Session:
                 "can_control": self._team_control_available(),
             }
         if action == "attach":
+            if not self._team_declared_op_allowed("attach"):
+                return {
+                    "ok": False,
+                    "error": (
+                        "team attach is excluded by this session's declared team "
+                        "ops scope; the user can attach one with /team <name>"
+                    ),
+                }
             return self._team_control_attach(name)
         if action == "detach":
+            if not self._team_declared_op_allowed("detach"):
+                return {
+                    "ok": False,
+                    "error": (
+                        "team detach is excluded by this session's declared team "
+                        "ops scope; the user can clear a team with /team clear"
+                    ),
+                }
             return self._team_control_detach()
         return {"ok": False, "error": f"unknown team control action {action!r}."}
 
@@ -23412,6 +23489,10 @@ class Session:
         # Team kind: the EXACT scoped registry ``team`` attaches from (including
         # conversation-scoped teams), plus this session's live eligibility probe.
         hooks.team_registry = self.team_registry
+        # Warm the disk-reading memoized probes here on the session loop so the
+        # off-loop prefetch worker only ever reads in-memory cached values.
+        self._team_is_subagent()
+        self._team_non_chat_shape()
         hooks.team_suggestions_eligible = self._team_suggestions_eligible
         hooks.team_auto_attach = self._auto_attach_team_from_classification
         # Resolved per call, never captured once: ``self._signal`` is created at

@@ -1354,3 +1354,99 @@ async def test_pre_aborted_signal_skips_wait_and_late_release_never_attaches() -
     finally:
         loop.set_exception_handler(old_handler)
         await _settle_hooks(hooks2, cancel=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("eligible", [True, False])
+async def test_declared_surface_eligibility_gates_team_candidates_and_auto_attach(
+    tmp_path: Path, eligible: bool
+) -> None:
+    """Ineligible sessions get no team candidates in the request and no auto-attach."""
+    registry = _make_registry(
+        tmp_path, [("lopdev", "Ship local-operator features", ["coder", "reviewer"])]
+    )
+    attached: list[str] = []
+    base_eligible = eligible
+    hooks = _hooks(registry, eligible=lambda: base_eligible and not attached)
+    hooks.index = cast(Any, _SlowIndex(delay=0.0))
+    hooks.classifier = _SeamClassifier(Recommendation(resources=(_lop_team_row(),)))
+    hooks.classification_team_auto_attach = True
+    hooks.classification_team_auto_attach_timeout_s = 2.0
+    calls: list[tuple[str, str]] = []
+
+    def _attach(name: str, query: str) -> bool:
+        calls.append((name, query))
+        attached.append(name)
+        return True
+
+    hooks.team_auto_attach = _attach
+
+    block = await asyncio.wait_for(
+        session_factory._select_knowledge_block(
+            hooks, "build a cross-cutting local-operator feature", task_id=f"t-{eligible}"
+        ),
+        timeout=5.0,
+    )
+    seam = cast(_SeamClassifier, hooks.classifier)
+    assert len(seam.requests) == 1
+    sent_kinds = {getattr(c, "kind", None) for c in seam.requests[0].candidates}
+    assert "team:lopdev" not in block
+    if eligible:
+        assert "team" in sent_kinds
+        assert calls == [("lopdev", "build a cross-cutting local-operator feature")]
+        assert attached == ["lopdev"]
+    else:
+        assert "team" not in sent_kinds
+        assert calls == []
+        assert attached == []
+    await _settle_hooks(hooks, cancel=True)
+
+
+@pytest.mark.asyncio
+async def test_system1_none_option_refusal_maps_to_zero_team_attach_even_when_eligible() -> None:
+    """The real `build_questions`/`collect_resources` refusal contract prevents auto-attach."""
+    from local_operator.classification.recommend import (
+        NONE_OPTION,
+        build_questions,
+        collect_resources,
+    )
+    from local_operator.classification.types import Answer, DecisionResponse
+
+    candidates = (
+        _lop_team_row(),
+        _skill_row(),
+    )
+    plan = build_questions(candidates, limit=10)
+    team_qids = [qid for qid, kind in plan.kinds.items() if kind == "team"]
+    assert team_qids, "team candidates must produce a team question"
+    tq = team_qids[0]
+    answers = {tq: Answer(id=tq, kind="choice", value=NONE_OPTION)}
+    # Also pick a real skill candidate to prove the refusal is selective, not all-none.
+    skill_qids = [qid for qid, kind in plan.kinds.items() if kind == "skill"]
+    if skill_qids:
+        sq = skill_qids[0]
+        opt = next(k for k in plan.options[sq] if k != NONE_OPTION)
+        answers[sq] = Answer(id=sq, kind="choice", value=opt)
+    resp = DecisionResponse(vendor="test", model="test", answers=answers)
+    picked = collect_resources(resp, plan, max_recommendations=5)
+    assert [c.kind for c in picked] == ["skill"]
+
+    registry = SimpleNamespace(list_teams=lambda: [_no_brief_touch_team("lopdev", "Ship features")])
+    hooks = _hooks(registry, eligible=lambda: True)
+    hooks.index = cast(Any, _SlowIndex(delay=0.0))
+    hooks.classifier = _SeamClassifier(Recommendation(resources=picked))
+    hooks.classification_team_auto_attach = True
+    hooks.classification_team_auto_attach_timeout_s = 1.0
+    calls: list[str] = []
+    hooks.team_auto_attach = lambda name, query: bool(calls.append(name)) or True
+
+    block = await asyncio.wait_for(
+        session_factory._select_knowledge_block(
+            hooks, "Implement the feature but do not attach a team", task_id="t-refuse"
+        ),
+        timeout=5.0,
+    )
+    assert calls == []
+    assert "team:lopdev" not in block
+    assert "skill://" in block
+    await _settle_hooks(hooks, cancel=True)

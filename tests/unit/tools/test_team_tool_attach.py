@@ -158,12 +158,56 @@ async def test_attach_and_detach_without_team_control_return_clean_team_error(
     ctx = _context(registry, None)
     res_attach = await execute_team("tc", {"op": "attach", "name": "lopdev"}, None, None, ctx)
     assert res_attach.is_error and "/team" in _text_of(res_attach)
+    assert "does not hold team self-control" in _text_of(res_attach)
+    assert "top-level session owners" not in _text_of(res_attach)
     res_detach = await execute_team("tc", {"op": "detach"}, None, None, ctx)
     assert res_detach.is_error and "/team" in _text_of(res_detach)
     assert "/team clear" in _text_of(res_detach)
+    assert "does not hold team self-control" in _text_of(res_detach)
+    assert "top-level session owners" not in _text_of(res_detach)
 
     none_ctx_attach = await execute_team("tc", {"op": "attach", "name": "lopdev"}, None, None, None)
     assert none_ctx_attach.is_error and "/team" in _text_of(none_ctx_attach)
+
+
+@pytest.mark.asyncio
+async def test_declared_ops_scope_refusals_surface_without_attaching(
+    registry: Any,
+) -> None:
+    control = _ControlRecorder(
+        [
+            {
+                "ok": False,
+                "error": (
+                    "team attach is excluded by this session's declared team "
+                    "ops scope; the user can attach one with /team <name>"
+                ),
+            }
+        ]
+    )
+    res_attach = await execute_team(
+        "tc", {"op": "attach", "name": "lopdev"}, None, None, _context(registry, control)
+    )
+    assert res_attach.is_error
+    assert "ops scope" in _text_of(res_attach)
+    assert "is attached to this session;" not in _text_of(res_attach)
+
+    control_detach = _ControlRecorder(
+        [
+            {
+                "ok": False,
+                "error": (
+                    "team detach is excluded by this session's declared team "
+                    "ops scope; the user can clear a team with /team clear"
+                ),
+            }
+        ]
+    )
+    res_detach = await execute_team(
+        "tc", {"op": "detach"}, None, None, _context(registry, control_detach)
+    )
+    assert res_detach.is_error
+    assert "ops scope" in _text_of(res_detach)
 
 
 @pytest.mark.asyncio

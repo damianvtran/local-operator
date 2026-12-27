@@ -66,8 +66,22 @@ when ALL of these hold:
   conversation or a later follow-up turn);
 - no team is attached and none has been attached yet this session;
 - teams exist in the exact registry the `team` tool uses, the `team` tool is held
-  on this session, and the session can self-attach (top-level, not a subagent,
-  confined, side conversation or unattended inventory).
+  on this session, and the session can self-attach `team(op='attach')`.
+
+Team self-attach and suggestions apply to conversation-owning sessions across
+TUI, desktop/web, mobile and mobile relay / remote prompts, headless `exec`
+(including `--tools` and profile `tools:` inventories that hold `team`), SDK
+`declared` inventories, agent-spawned `sessions(op='spawn')` workstreams and
+agent-shell `exec` runs, and mesh peer sessions. Approval posture (an unattended
+or non-tty inventory) is not a boundary; the declared `tools` and `ops` scopes are.
+Excluded: `task` subagent children, construction-time confined sessions, side
+conversations, disposing/closing sessions, server-owned configuration runs and
+Computer Copilot sessions, sessions whose held tools omit `team`, and sessions
+whose declared `ops` scope on `team` excludes `attach` (an `ops` scope that omits
+`attach` but includes `detach` still binds `team_control` for detach, without
+suggestions or auto-attach). `team` tool self-attach itself works on any turn of
+an eligible session; suggestions and auto-attach stay opening-message-only.
+Explicit user refusal ("do not attach a team") always wins over both.
 
 At most **6** `team` candidates (the top 6 by shortlist relevance, bounded
 by `maxCandidates` when lower) are sent to System 1 in that same single request.
