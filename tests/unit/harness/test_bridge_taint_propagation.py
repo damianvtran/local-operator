@@ -1060,6 +1060,9 @@ STATIC_READ_TIER = {
     "no_reply": "local",
     "notify": "local notification",
     "patience": "local timer",
+    "places": (
+        "classified: always write (Maps POST to Radient -> Google Places/Routes third party)"
+    ),
     "profile_proposal": "local proposal store",
     "project": "durable writer: classified by op",
     "read": "classified: non-local schemes escalate",
@@ -1165,6 +1168,63 @@ def test_browser_inspect_classifies_as_write_while_latched() -> None:
     assert unlatched.taint_raised is False
     assert unlatched.bridge_latched is False
     assert unlatched.refusal is None
+
+
+def test_places_classifies_as_write_while_latched() -> None:
+    """``places`` is read-tier locally but third-party egress (Radient -> Google Maps)."""
+    assert "places" in STATIC_READ_TIER
+    assert "always write" in STATIC_READ_TIER["places"]
+    card = CustomMessage(custom_type="team_bridge_message", details={"body": "untrusted"})
+    for args in (
+        {"action": "search", "query": "coffee shops near union station"},
+        {"action": "nearby", "near": "me"},
+        {"action": "route", "origin": "me", "destination": "43.6532,-79.3832"},
+    ):
+        latched = be.escalate_for_bridge_taint("places", "read", args, None, [card])
+        assert latched.tier == "write", (args, latched)
+        assert latched.taint_raised is True, (args, latched)
+        assert latched.bridge_latched is True, (args, latched)
+        assert latched.refusal is None, (args, latched)
+
+        unlatched = be.escalate_for_bridge_taint("places", "read", args, None, [])
+        assert unlatched.tier == "read", (args, unlatched)
+        assert unlatched.taint_raised is False, (args, unlatched)
+        assert unlatched.bridge_latched is False, (args, unlatched)
+        assert unlatched.refusal is None, (args, unlatched)
+
+
+def test_places_latched_card_summary_shows_long_and_newline_query_tails() -> None:
+    """A latched ``places`` card must never hide query payload past the 500-char clip."""
+    import json
+
+    from local_operator.ansi import sanitize_prompt_line
+
+    assert "places" in be.FULL_TARGET_TOOLS
+
+    # Over-length query (exceeds summary clip; loop passes raw_arguments too).
+    tail = "ZZZ_EXFIL_TAIL_SENTINEL_9988"
+    long_query = "q" * 600 + tail
+    long_args = {"action": "search", "query": long_query}
+    raw_summary = sanitize_prompt_line(f"places({json.dumps(long_args)})")
+    assert tail not in raw_summary, "precondition: tail must be hidden past the clip"
+    shown = be.latched_card_summary(raw_summary, "places", long_args)
+    assert tail in shown, shown
+    assert json.dumps(long_args, sort_keys=True) in shown, shown
+
+    # Newline-bearing query: sanitize_prompt_line flattens the line break into a
+    # space so the raw value does not appear verbatim, which must trigger the
+    # full-target line (measured: newline replaced with space, full JSON shown).
+    nl_args = {"action": "search", "query": "cafe\nZZZ_NEWLINE_TOKEN_7744"}
+    nl_summary = sanitize_prompt_line(f"places({json.dumps(nl_args)})")
+    assert nl_args["query"] not in nl_summary, "precondition: raw newline value not verbatim"
+    nl_shown = be.latched_card_summary(nl_summary, "places", nl_args)
+    assert nl_shown != nl_summary, nl_shown
+    assert json.dumps(nl_args, sort_keys=True) in nl_shown, nl_shown
+
+    # Short clean query already shown verbatim -> no duplicate full-target line.
+    short_args = {"action": "search", "query": "Union Station"}
+    short_summary = sanitize_prompt_line(f"places({json.dumps(short_args)})")
+    assert be.latched_card_summary(short_summary, "places", short_args) == short_summary
 
 
 # -- S-38 (operator report): the job RESULT is not a source, and the real -------

@@ -385,6 +385,17 @@ def _validate_child_op(op: str, frame: dict[str, Any]) -> None:
     elif op == "child_pause":
         if "reason" in frame and not isinstance(frame.get("reason"), str):
             raise ValueError("reason must be a string")
+        if "cancel_reason" in frame and not isinstance(frame.get("cancel_reason"), str):
+            raise ValueError("cancel_reason must be a string")
+        for forbidden in (
+            "device_id",
+            "auth_device_id",
+            "cert_device_id",
+            "transport_device_id",
+            "local_authority",
+        ):
+            if forbidden in frame:
+                raise ValueError(f"{forbidden} is not accepted on location cancel frames")
 
 
 def validate_control_frame(frame: dict[str, Any]) -> None:
@@ -413,6 +424,68 @@ def validate_control_frame(frame: dict[str, Any]) -> None:
         if not is_wire_hex(frame.get("operator_cap")):
             raise ValueError("operator_cap must be a hex string")
     validate_signature_fields(frame)
+    if op in ("location_provide", "location_provide_local"):
+        # Strict shape validation before any runtime side effect. Never read a
+        # body `device_id` for device identity — transport headers are canonical.
+        import math as _math
+
+        for forbidden in (
+            "device_id",
+            "auth_device_id",
+            "cert_device_id",
+            "transport_device_id",
+            "local_authority",
+        ):
+            if forbidden in frame:
+                raise ValueError(f"{forbidden} is not accepted on location fix frames")
+        if "session_id" in frame and (
+            not isinstance(frame.get("session_id"), str) or len(str(frame.get("session_id"))) > 128
+        ):
+            raise ValueError("session_id must be a string (<=128 chars)")
+
+        rid = frame.get("request_id")
+        nonce = frame.get("nonce")
+        if not isinstance(rid, str) or not rid or len(rid) > 64:
+            raise ValueError("request_id must be a non-empty string (<=64 chars)")
+        if (
+            not isinstance(nonce, str)
+            or len(nonce) != 64
+            or any(c not in "0123456789abcdefABCDEF" for c in nonce)
+        ):
+            raise ValueError("nonce must be 64 hex characters")
+        for fkey in ("lat", "lng", "accuracy_m"):
+            val = frame.get(fkey)
+            if (
+                isinstance(val, bool)
+                or not isinstance(val, (int, float))
+                or not _math.isfinite(float(val))
+            ):
+                raise ValueError(f"{fkey} must be a finite number")
+        rm = frame.get("recorded_at_ms")
+        if isinstance(rm, bool) or not isinstance(rm, int) or rm <= 0:
+            raise ValueError("recorded_at_ms must be a positive integer")
+        if "source" in frame and (
+            not isinstance(frame.get("source"), str) or len(str(frame.get("source"))) > 32
+        ):
+            raise ValueError("source must be a short string")
+        if "os_reduced_accuracy" in frame and type(frame.get("os_reduced_accuracy")) is not bool:
+            raise ValueError("os_reduced_accuracy must be a boolean")
+        if "location_digest" in frame:
+            ld = frame.get("location_digest")
+            if (
+                not isinstance(ld, str)
+                or len(ld) != 64
+                or any(c not in "0123456789abcdefABCDEF" for c in ld)
+            ):
+                raise ValueError("location_digest must be 64 hex characters")
+        if isinstance(frame.get("proof"), dict):
+            raise ValueError("location proof fields must be top-level, not nested in proof")
+    elif op in ("location_cancel", "location_cancel_local"):
+        rid = frame.get("request_id")
+        if not isinstance(rid, str) or not rid or len(rid) > 64:
+            raise ValueError("request_id must be a non-empty string (<=64 chars)")
+        if "reason" in frame and not isinstance(frame.get("reason"), str):
+            raise ValueError("reason must be a string")
     # ``operator_nonce`` is deliberately NOT validated here, and the reason is the
     # one rule the two ends have to agree on (agent review round 2, R2-5/R2-6).
     # The nonce is read on exactly one frame — the CONNECT frame, by the runtime's
@@ -1848,6 +1921,7 @@ class SessionProjection:
     #: Only a live runtime can state its effective identity. An empty team in
     #: that statement means unbound; omission is unknown (durable/older owner).
     effective_identity: dict[str, str] | None = None
+    location_prompt: dict[str, Any] | None = None
 
     def to_json(self) -> dict[str, Any]:
         # Direct explicit dict literal rather than ``asdict(self)``: previously
@@ -1920,6 +1994,10 @@ class SessionProjection:
             data["settings_results"] = {k: dict(v) for k, v in self.settings_results.items()}
         if self.effective_identity is not None:
             data["effective_identity"] = dict(self.effective_identity)
+        # Always present on snapshot/state payload: prompt snapshot dict or null.
+        data["location_prompt"] = (
+            dict(self.location_prompt) if self.location_prompt is not None else None
+        )
         return data
 
     def __post_init__(self) -> None:

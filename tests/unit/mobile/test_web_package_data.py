@@ -293,8 +293,15 @@ def test_relay_web_unit_tests_are_kept_out_of_the_wheel() -> None:
         "*.test.tsx",
         "*check-condense-parity-*.mjs",
         "*contrast-contract.mjs",
+        # Uncompiled macOS location-helper .app build bundles stay out of wheels
+        # (make_macos_wheel.py injects the prebuilt binary into macOS wheels);
+        # Swift/plist sources still ship below for source wheels and local builds.
+        "places/LOPLocation.app/**",
+        "places/macos/LOPLocation.app/**",
     ]
     globs = _package_data_globs()
+    assert "places/macos/*.swift" in globs
+    assert "places/macos/*.plist" in globs
     tests = [relative for relative in _tree_files() if relative.endswith((".test.ts", ".test.tsx"))]
     assert tests, "no relay web unit tests found; this check would be vacuous"
     assert not [relative for relative in tests if _shipped(relative, globs)]

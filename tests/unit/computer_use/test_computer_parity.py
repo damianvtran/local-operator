@@ -2647,3 +2647,41 @@ def test_wait_until_rejects_bool_timeout_ms() -> None:
                 until="ax_change",
                 timeout_ms=cast(Any, bad_bool),
             )
+
+
+@pytest.mark.asyncio
+async def test_location_device_id_forwarded_to_base_prompt_and_steer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ComputerSession.prompt/steer must not drop the originating phone's id."""
+    from local_operator.session.session import Session
+
+    seen_prompt: list[str | None] = []
+    seen_steer: list[str | None] = []
+
+    async def _fake_prompt(self: Any, *args: Any, **kwargs: Any) -> None:
+        seen_prompt.append(kwargs.get("location_device_id"))
+
+    def _fake_steer(self: Any, *args: Any, **kwargs: Any) -> None:
+        seen_steer.append(kwargs.get("location_device_id"))
+
+    monkeypatch.setattr(Session, "prompt", _fake_prompt)
+    monkeypatch.setattr(Session, "steer", _fake_steer)
+    monkeypatch.setattr(ComputerSession, "_cancel_reflex_lane", lambda *a, **k: None)
+    monkeypatch.setattr(ComputerSession, "_cancel_goal_directives", lambda *a, **k: None)
+    monkeypatch.setattr(ComputerSession, "_sync_turn_bus_generation", lambda *a, **k: None)
+
+    cs = object.__new__(ComputerSession)
+    cs._turn_lock = asyncio.Lock()
+    cs._computer_turn_generation = 0
+    cs._turn_token = None
+    cs._pending_hud_steer = None
+    cs._hud_tail = None
+    cs._active_ledger = None
+    cs._steered_workers_context = None
+    cs._turn_reflex_abort = None
+
+    await cs.prompt("where am I", harness_injected=True, location_device_id="phone-abc")
+    cs.steer("", location_device_id="phone-abc")
+    assert seen_prompt == ["phone-abc"]
+    assert seen_steer == ["phone-abc"]

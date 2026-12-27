@@ -17,6 +17,7 @@ from local_operator.harness.approval import (
     GATE_SPECS,
     GOOGLE_WORKSPACE_CONSENT_GATE,
     GUARD_CONSENT_GATE,
+    LOCATION_CONSENT_GATE,
     MUSIC_UPLOAD_GATE,
     PLUGIN_SEND_CONFIRM_GATE,
     VAULT_SHARE_GATE,
@@ -60,7 +61,7 @@ from local_operator.tui.widgets.approval import ApprovalPrompt, approval_questio
 # ---------------------------------------------------------------------------
 
 
-def test_gate_specs_registry_covers_all_eight_gates_and_derives_never_auto_approved() -> None:
+def test_gate_specs_registry_covers_all_registered_gates_and_derives_never_auto_approved() -> None:
     expected = {
         ACCOUNT_PROFILE_GATE: ApprovalGateSpec(
             name=ACCOUNT_PROFILE_GATE,
@@ -116,6 +117,14 @@ def test_gate_specs_registry_covers_all_eight_gates_and_derives_never_auto_appro
             plain_text_detail=False,
             detail_review=False,
             one_shot=False,
+            profile_card=False,
+        ),
+        LOCATION_CONSENT_GATE: ApprovalGateSpec(
+            name=LOCATION_CONSENT_GATE,
+            person_only=True,
+            plain_text_detail=True,
+            detail_review=True,
+            one_shot=True,
             profile_card=False,
         ),
         MUSIC_UPLOAD_GATE: ApprovalGateSpec(

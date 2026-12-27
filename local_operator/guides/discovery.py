@@ -61,12 +61,21 @@ def _radient_guard(config_dir: Path | None) -> bool:
     return guard_available(config_dir)
 
 
+def _radient_maps(config_dir: Path | None) -> bool:
+    # Radient-only: places tool is built iff a Radient credential exists (or
+    # RADIENT_API_KEY is set). Keep guide and tool appearing/disappearing together.
+    from local_operator.places.availability import places_radient_available
+
+    return places_radient_available(config_dir)
+
+
 #: ``requires:`` value -> predicate over the session's config root. An UNKNOWN
 #: value fails closed: a typo must hide a gated guide, never publish it.
 GUIDE_PREDICATES: dict[str, Callable[[Path | None], bool]] = {
     "radient-team": _radient_team,
     "radient-vault": _radient_vault,
     "radient-guard": _radient_guard,
+    "radient-maps": _radient_maps,
 }
 
 

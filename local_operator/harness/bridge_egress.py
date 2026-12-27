@@ -1134,6 +1134,16 @@ def _classify(
     """The tainted-session tier for one call. May raise; the caller fails closed."""
     if tool_name == "web_fetch":
         return "write", None
+    if tool_name == "places":
+        # ``approval_tier="read"`` only because no local state is mutated, but
+        # every call POSTs query/address text and origin/destination/near coords
+        # (including device GPS for ``near="me"``) to the Radient Maps wrapper,
+        # which forwards them to Google Places / Routes / Geocoding (a third
+        # party) and spends the operator's Radient balance. Unlike ``web_search``
+        # against index-only providers there is no public-index tier to exempt:
+        # a latched session asks a person before sending bridge-derived text or
+        # location coordinates to Google.
+        return "write", None
     if tool_name in {"inspect_command", "inspect_target", "eval", "browser_inspect"}:
         # The completion verifiers' shell reads, read-only eval kernel, and
         # loopback CDP browser inspector:
@@ -1398,12 +1408,22 @@ def ack_refused_notice(source: Any = None) -> str:
 # -- the full target on a latched card (S-46) ------------------------------------
 
 #: Tools whose card must show the egress target IN FULL while latched: the
-#: egress-capable read tools, ``browser`` (its describer shows a URL, but
-#: ``evaluate`` code and form values can carry a payload past it), and the two
-#: schedulers whose single approval arms unattended future calls
-#: (``monitor``/``wake`` creation).
+#: egress-capable read tools (including ``places``, whose ``query``/``near`` /
+#: ``origin`` arguments can exceed or carry newlines past the 500-char JSON
+#: summary clip), ``browser`` (its describer shows a URL, but ``evaluate``
+#: code and form values can carry a payload past it), and the two schedulers
+#: whose single approval arms unattended future calls (``monitor``/``wake``).
 FULL_TARGET_TOOLS = frozenset(
-    {"web_fetch", "read", "web_search", "web_read", "monitor", "wake", "browser"}
+    {
+        "web_fetch",
+        "read",
+        "web_search",
+        "web_read",
+        "monitor",
+        "wake",
+        "browser",
+        "places",
+    }
 )
 
 #: Render bound for the full-target line, not a policy threshold: RFC 9110

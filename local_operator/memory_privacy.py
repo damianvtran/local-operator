@@ -277,7 +277,57 @@ def retained_arguments(
     return arguments, raw, False
 
 
+def _places_stub_copy(message: Any) -> Any:
+    """Return a stubbed copy for persisted ``places`` tool results, else ``None``.
+
+    Google Places content (names, addresses, ratings, hours, coordinates) is not
+    retained in durable history; ``place_id`` + ``cost`` + ``card_stub: True``
+    survive so a later turn can call ``action="details"`` to refresh live.
+    """
+    details = getattr(message, "details", None)
+    pp = getattr(message, "provider_payload", None)
+    if details is None and isinstance(pp, dict):
+        details = pp.get("details")
+    tool_name = getattr(message, "tool_name", None)
+    is_places_card = isinstance(details, dict) and details.get("kind") == "places_card"
+    if tool_name != "places" and not is_places_card:
+        return None
+    from local_operator.harness.types import TextContent
+    from local_operator.places.present import build_places_stub_details
+
+    stub = build_places_stub_details(details if isinstance(details, dict) else None)
+    stub_text = json.dumps(
+        {
+            "status": "stub",
+            "card_stub": True,
+            "place_ids": stub["place_ids"],
+            "cost_usd": stub["cost_usd"],
+            "message": (
+                "Google Maps details not retained in stored history. "
+                "Call places action='details' with these place_ids to refresh."
+            ),
+        },
+        separators=(",", ":"),
+    )
+    new_pp = dict(pp) if isinstance(pp, dict) else {}
+    new_pp["details"] = stub
+    updates: dict[str, Any] = {
+        "content": [TextContent(text=stub_text)],
+        "provider_payload": new_pp,
+    }
+    try:
+        fields = type(message).model_fields
+    except AttributeError:
+        fields = {}
+    if "details" in fields:
+        updates["details"] = stub
+    return message.model_copy(update=updates)
+
+
 def retained_message(message: Any) -> Any:
+    stubbed = _places_stub_copy(message)
+    if stubbed is not None:
+        return stubbed
     calls = getattr(message, "tool_calls", None)
     if not calls or not any(is_memory(call.name, call.arguments) for call in calls):
         return message

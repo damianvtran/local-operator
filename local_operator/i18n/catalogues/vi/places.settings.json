@@ -1,0 +1,22 @@
+{
+  "places.settings.description": "Kiểm soát khi nào Local Operator có thể đọc vị trí thiết bị của bạn cho bản đồ và địa điểm. Áp dụng ngay.",
+  "places.settings.location_access_choice_allow_description": "Cho phép vị trí trên các thiết bị đã có bản ghi Allow; tự nó không phê duyệt thiết bị mới.",
+  "places.settings.location_access_choice_allow_label": "Cho phép",
+  "places.settings.location_access_choice_ask_description": "Hỏi trên thiết bị này trước khi chia sẻ vị trí, trừ khi thiết bị đó đã có bản ghi Allow.",
+  "places.settings.location_access_choice_ask_label": "Hỏi trước",
+  "places.settings.location_access_choice_deny_description": "Chặn vị trí thiết bị ở mọi nơi và hủy ngay các yêu cầu vị trí đang chờ.",
+  "places.settings.location_access_choice_deny_label": "Từ chối",
+  "places.settings.location_access_help": "Hỏi trước khi dùng vị trí của bạn, hoặc cho phép các thiết bị đã ghi nhớ. “Từ chối” chặn mọi vị trí thiết bị cho đến khi bạn bật lại truy cập vị trí.",
+  "places.settings.location_access_label": "Truy cập vị trí",
+  "places.settings.location_ip_fallback_help": "Khi GPS của thiết bị không khả dụng, ước tính khu vực cấp thành phố từ vị trí mạng. Có thể sai khi dùng mạng di động hoặc VPN.",
+  "places.settings.location_ip_fallback_label": "Khu vực ước tính qua mạng",
+  "places.settings.location_precision_choice_balanced_description": "Độ chính xác cấp đường phố phù hợp với hầu hết tìm kiếm gần đây và đường đi.",
+  "places.settings.location_precision_choice_balanced_label": "Cân bằng",
+  "places.settings.location_precision_choice_coarse_description": "Độ chính xác cấp khu vực với mức tiêu hao pin thấp hơn.",
+  "places.settings.location_precision_choice_coarse_label": "Gần đúng",
+  "places.settings.location_precision_choice_precise_description": "Độ chính xác GPS cao nhất có sẵn cho việc đi bộ hoặc điểm hẹn chính xác.",
+  "places.settings.location_precision_choice_precise_label": "Chính xác",
+  "places.settings.location_precision_help": "Độ chính xác GPS ưu tiên cho tìm kiếm gần đây và đường đi trên thiết bị này.",
+  "places.settings.location_precision_label": "Độ chính xác vị trí",
+  "places.settings.title": "Quyền riêng tư vị trí"
+}

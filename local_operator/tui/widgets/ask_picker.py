@@ -3529,9 +3529,14 @@ class AskPickerScreen(Container):
             f"{CURSOR} " if selected else " " * GUTTER_CELLS,
             style=ground + Style(color=theme_mod.semantic_color("muted")),
         )
+        # Letter shortcuts (`y.` / `n.` / `A.` on approval prompts) are answer
+        # affordances, not inert ordinals: `faint` measured 1.49:1 on `overlay`
+        # and `dim` 3.43:1, ghosting unselected `n. ` beside `y. `. Paint letter
+        # keys in `fg` (>=7:1 on overlay/surface) regardless of cursor position;
+        # ordinal-only ask rows keep their existing ramp.
         row.append(
             f"{self._row_number(index):<{NUMBER_CELLS}}",
-            style=ground + (dim if selected else faint),
+            style=ground + fg if self.row_key(index) else ground + (dim if selected else faint),
         )
         spent = GUTTER_CELLS + NUMBER_CELLS
         typed = bool(self.state.typed.strip())

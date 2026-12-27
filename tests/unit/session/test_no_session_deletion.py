@@ -6051,6 +6051,22 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "in this call via tempfile.mkdtemp(prefix='lo-rt-') under /tmp (or tempdir); "
         "never accepts a session path.",
     ),
+    (
+        "local_operator/session/runtime/courier_auth.py::bind_posix_bootstrap",
+        "os.unlink",
+        "Unlinks ONLY the hash-named /tmp/lop-lcc-<sha256-prefix>.sock Unix domain "
+        "socket inode from posix_socket_path(config_dir) while holding the exclusive "
+        "sibling flock; it is a socket inode under /tmp and can never reach a "
+        "directory or any path under sessions/.",
+    ),
+    (
+        "local_operator/session/runtime/courier_auth.py::cleanup_posix_bootstrap_files",
+        "os.unlink",
+        "Unlinks ONLY the inode-verified hash-named /tmp/lop-lcc-<sha256-prefix>.sock "
+        "Unix domain socket inode from posix_socket_path(config_dir) (os.stat "
+        "st_ino equality check while holding flock); can never reach a directory "
+        "or any path under sessions/.",
+    ),
 )
 
 

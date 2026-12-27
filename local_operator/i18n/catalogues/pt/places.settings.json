@@ -1,0 +1,22 @@
+{
+  "places.settings.description": "Controla quando o Local Operator pode ler a localização do seu dispositivo para mapas e lugares. Aplica-se imediatamente.",
+  "places.settings.location_access_choice_allow_description": "Permite a localização em dispositivos com um recibo “Permitir” existente; não aprova novos dispositivos por si só.",
+  "places.settings.location_access_choice_allow_label": "Permitir",
+  "places.settings.location_access_choice_ask_description": "Pergunta neste dispositivo antes de compartilhar sua localização, salvo se ele já tiver um recibo “Permitir”.",
+  "places.settings.location_access_choice_ask_label": "Perguntar",
+  "places.settings.location_access_choice_deny_description": "Bloqueia a localização do dispositivo em todos os lugares e cancela imediatamente os pedidos de localização pendentes.",
+  "places.settings.location_access_choice_deny_label": "Negar",
+  "places.settings.location_access_help": "Pergunta antes de usar sua localização ou permite dispositivos memorizados. Negar bloqueia toda a localização do dispositivo até você reativá-la.",
+  "places.settings.location_access_label": "Acesso à localização",
+  "places.settings.location_ip_fallback_help": "Quando o GPS do dispositivo não está disponível, estima uma área em nível de cidade pela rede. Pode ser imprecisa em dados móveis ou com VPN.",
+  "places.settings.location_ip_fallback_label": "Área de rede aproximada",
+  "places.settings.location_precision_choice_balanced_description": "Precisão em nível de rua adequada para a maioria das buscas próximas e rotas.",
+  "places.settings.location_precision_choice_balanced_label": "Equilibrada",
+  "places.settings.location_precision_choice_coarse_description": "Precisão em nível de bairro com menor uso de bateria.",
+  "places.settings.location_precision_choice_coarse_label": "Aproximada",
+  "places.settings.location_precision_choice_precise_description": "Maior precisão de GPS disponível para caminhadas ou pontos de encontro exatos.",
+  "places.settings.location_precision_choice_precise_label": "Precisa",
+  "places.settings.location_precision_help": "Precisão de GPS preferida para buscas próximas e rotas neste dispositivo.",
+  "places.settings.location_precision_label": "Precisão da localização",
+  "places.settings.title": "Privacidade da localização"
+}

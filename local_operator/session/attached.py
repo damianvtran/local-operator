@@ -13067,6 +13067,20 @@ class AttachedSession:
             raise ConnectionError("not attached")
         return await client.supplement_cancel(anchor, job)
 
+    async def submit_location_fix_local(self, frame: dict[str, Any]) -> dict[str, Any]:
+        client = self._client
+        if client is None or not client.connected:
+            raise ConnectionError("not attached")
+        return await client.location_provide_local(frame)
+
+    async def cancel_location_request_local(
+        self, request_id: str, reason: str = "cancelled"
+    ) -> dict[str, Any]:
+        client = self._client
+        if client is None or not client.connected:
+            raise ConnectionError("not attached")
+        return await client.location_cancel_local(request_id, reason)
+
     async def supplement_steer(self, anchor: str, job: str, text: str) -> str:
         """Cut the in-flight attempt and start version + 1 with ``text``."""
         client = self._client

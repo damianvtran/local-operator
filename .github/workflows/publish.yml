@@ -730,11 +730,14 @@ jobs:
             -mmacosx-version-min=11 -bundle -o "$SENSOR" packaging/macos/siginfo.c
           codesign --force --options runtime --timestamp --sign "$IDENTITY_SHA" "$SENSOR"
           codesign -dv --verbose=4 "$SENSOR" 2>&1 | grep '^Timestamp='
+          bash scripts/build-lopl-location-helper.sh \
+            --output-dir "$RUNNER_TEMP/LOPLocation.app"
           python3 packaging/macos/make_macos_wheel.py \
             --wheel "$(ls dist/local_operator-*-py3-none-any.whl)" \
             --app "$RUNNER_TEMP/lop-keyagent.app" \
             --launcher "$RUNNER_TEMP/Local Operator.lopruntime" \
             --sensor "$SENSOR" \
+            --location-app "$RUNNER_TEMP/LOPLocation.app" \
             --out-dir dist/ | tee "$RUNNER_TEMP/macos-wheel.txt"
           MACOS_WHEEL="$(cat "$RUNNER_TEMP/macos-wheel.txt")"
           # Two properties of the SHIPPING artefact, checked on the real wheel
