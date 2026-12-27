@@ -13,6 +13,7 @@ Covers:
 from __future__ import annotations
 
 import math
+import os
 import sqlite3
 from collections.abc import Sequence
 from datetime import datetime, timezone
@@ -578,6 +579,68 @@ def test_schema_ddl_once_per_db_path_and_recreate(tmp_path, monkeypatch) -> None
     c2 = srr._open_history_db(db2, 5.0)
     c2.close()
     assert calls["ddl"] == 3
+
+
+def test_schema_cache_guard_rechecks_tables_on_inode_reuse(tmp_path, monkeypatch) -> None:
+    """Reused (st_dev, st_ino) on an empty recreated DB must not skip DDL.
+
+    Linux tmpfs/overlayfs can hand a brand-new file the exact inode of a deleted
+    DB. Simulate that on any OS by pre-populating ``_INITIALIZED_DBS`` with the
+    new file's real ``(st_dev, st_ino)`` while the file itself has no tables.
+    """
+    db = tmp_path / "reused" / "spend.db"
+    first = srr._open_history_db(db, 5.0)
+    first.close()
+
+    for suffix in ("", "-wal", "-shm"):
+        f = Path(str(db) + suffix)
+        if f.exists():
+            f.unlink()
+    raw = sqlite3.connect(str(db))
+    raw.close()
+    st = os.stat(db)
+    resolved = os.path.abspath(str(db))
+    # Pretend the cache already initialized THIS exact (device, inode).
+    srr._INITIALIZED_DBS[resolved] = (st.st_dev, st.st_ino)
+
+    calls = {"ddl": 0}
+    real_connect = sqlite3.connect
+
+    class CountingConn(sqlite3.Connection):
+        def executescript(self, script):
+            calls["ddl"] += 1
+            return super().executescript(script)
+
+    def traced_connect(*args, **kwargs):
+        kwargs["factory"] = CountingConn
+        return real_connect(*args, **kwargs)
+
+    monkeypatch.setattr(srr.sqlite3, "connect", traced_connect)
+    conn = srr._open_history_db(db, 5.0)
+    try:
+        assert calls["ddl"] == 1, calls
+        conn.execute(
+            "INSERT INTO anchors (series_key, anchor_t_ms, cum_usd, kind)"
+            " VALUES ('s', 1, 1.0, 'poll')"
+        )
+        conn.execute("INSERT INTO balances (series_key, t_ms, bal_usd) VALUES ('s', 1, 2.0)")
+        assert conn.execute("SELECT COUNT(*) FROM anchors").fetchone()[0] == 1
+        expected_tables = {
+            part.strip().split()[0]
+            for part in srr.SCHEMA_SQL.split("CREATE TABLE IF NOT EXISTS")[1:]
+        }
+        assert expected_tables
+        found = {
+            row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        assert expected_tables <= found
+    finally:
+        conn.close()
+
+    # Once repaired, subsequent opens hit the cache without re-running DDL.
+    again = srr._open_history_db(db, 5.0)
+    again.close()
+    assert calls["ddl"] == 1, calls
 
 
 def test_thin_points_runs_on_bounded_cadence_not_every_poll(tmp_path) -> None:

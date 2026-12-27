@@ -900,10 +900,20 @@ async def test_desktop_account_selector_and_static_model_route(store, tmp_path, 
 
     from local_operator.config import ConfigManager
     from local_operator.env import get_env_config
+    from local_operator.providers.usage import USAGE_PROVIDERS, usage_supported
     from local_operator.server.routes import auth, desktop_catalogues, models
 
     a, b = _seed(store, "A"), _seed(store, "B")
-    foreign = store.upsert_credential("google", {"type": "api_key", "key": "fixture-foreign-key"})
+    # `google` is now a metered API-key usage provider (usage_supported('google')
+    # is True, so a stored google key makes it usage_reportable and flips
+    # probe_available). Use a genuinely non-usage API-key provider for the
+    # foreign non-queryable account row.
+    foreign_provider = "ollama"
+    assert usage_supported(foreign_provider) is False
+    assert foreign_provider not in USAGE_PROVIDERS
+    foreign = store.upsert_credential(
+        foreign_provider, {"type": "api_key", "key": "fixture-foreign-key"}
+    )
     gate = "isolated-desktop-test-capability"
     monkeypatch.setenv("LOCAL_OPERATOR_DESKTOP_TOKEN", gate)
     app = FastAPI()

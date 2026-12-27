@@ -98,8 +98,9 @@ RESET_DROP_FRAC = 0.5
 SUSPECT_KIND = "suspect"
 
 # Per-process guards so SQLite schema DDL and Python thinning do not re-run on every
-# poll. DDL identity is (device, inode) so deleting/recreating a DB at the same path
-# re-runs DDL; thinning is scoped per (resolved DB path, series_key).
+# poll. DDL identity is (device, inode) plus a sqlite_master table check, because
+# tmpfs/overlayfs can reuse a deleted DB's inode for a brand-new empty file;
+# thinning is scoped per (resolved DB path, series_key).
 _SCHEMA_LOCK = threading.Lock()
 _INITIALIZED_DBS: dict[str, tuple[int, int]] = {}
 _THIN_LOCK = threading.Lock()
@@ -120,6 +121,27 @@ CREATE TABLE IF NOT EXISTS balances (
   PRIMARY KEY (series_key, t_ms)
 );
 """
+
+#: Every table created by ``SCHEMA_SQL`` (keep in sync when adding tables there).
+_SCHEMA_TABLES: tuple[str, ...] = ("anchors", "balances")
+
+
+def _has_history_schema(conn: sqlite3.Connection) -> bool:
+    """True when this open connection already has every ``SCHEMA_SQL`` table."""
+    placeholders = ",".join("?" for _ in _SCHEMA_TABLES)
+    try:
+        found = {
+            row[0]
+            for row in conn.execute(
+                f"SELECT name FROM sqlite_master WHERE type='table' "
+                f"AND name IN ({placeholders})",
+                _SCHEMA_TABLES,
+            )
+        }
+    except sqlite3.OperationalError:
+        # Unreadable/empty schema header: fall back to idempotent DDL.
+        return False
+    return found == set(_SCHEMA_TABLES)
 
 
 def valid_spend_run_rate(raw: Any) -> SpendRunRate | None:
@@ -545,7 +567,9 @@ def _open_history_db(path: Path | None, timeout_s: float) -> sqlite3.Connection:
         with _SCHEMA_LOCK:
             st = os.stat(resolved) if os.path.exists(resolved) else None
             ident = (st.st_dev, st.st_ino) if st is not None else None
-            if ident is None or _INITIALIZED_DBS.get(resolved) != ident:
+            cached = ident is not None and _INITIALIZED_DBS.get(resolved) == ident
+            if not (cached and _has_history_schema(conn)):
+                # SCHEMA_SQL uses CREATE TABLE IF NOT EXISTS, so re-running it is safe.
                 conn.executescript(SCHEMA_SQL)
                 st_after = os.stat(resolved)
                 _INITIALIZED_DBS[resolved] = (st_after.st_dev, st_after.st_ino)
