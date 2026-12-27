@@ -3,5 +3,6 @@
   "providers.openai.usage.est_cloud_one": "~{count, number} क्लाउड कार्य",
   "providers.openai.usage.est_cloud_range": "~{low, number}–{high, number} क्लाउड कार्य",
   "providers.openai.usage.est_local_one": "~{count, number} स्थानीय संदेश",
-  "providers.openai.usage.est_local_range": "~{low, number}–{high, number} स्थानीय संदेश"
+  "providers.openai.usage.est_local_range": "~{low, number}–{high, number} स्थानीय संदेश",
+  "providers.openai.usage.extra_credits": "अतिरिक्त क्रेडिट"
 }

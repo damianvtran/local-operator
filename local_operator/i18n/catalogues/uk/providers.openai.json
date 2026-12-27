@@ -3,5 +3,6 @@
   "providers.openai.usage.est_cloud_one": "Хмарні завдання: ~{count, number}",
   "providers.openai.usage.est_cloud_range": "Хмарні завдання: ~{low, number}–{high, number}",
   "providers.openai.usage.est_local_one": "Локальні повідомлення: ~{count, number}",
-  "providers.openai.usage.est_local_range": "Локальні повідомлення: ~{low, number}–{high, number}"
+  "providers.openai.usage.est_local_range": "Локальні повідомлення: ~{low, number}–{high, number}",
+  "providers.openai.usage.extra_credits": "Додаткові кредити"
 }

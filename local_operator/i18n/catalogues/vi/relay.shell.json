@@ -81,5 +81,8 @@
   "relay.shell.usage.run_rate_per_day_amount": "{amount}/ngày",
   "relay.shell.usage.run_rate_per_month_amount": "{amount}/tháng",
   "relay.shell.usage.run_rate_scope_account": "Ước tính từ chi tiêu tài khoản gần đây.",
-  "relay.shell.usage.run_rate_scope_key": "Ước tính từ chi tiêu gần đây của khóa API này."
+  "relay.shell.usage.run_rate_scope_key": "Ước tính từ chi tiêu gần đây của khóa API này.",
+  "relay.shell.usage.api_key_spend": "Chi tiêu của khóa API",
+  "relay.shell.usage.api_key_spend_hint": "Chi tiêu từ khóa API trả theo mức sử dụng qua lop trên máy tính này (phí do nhà cung cấp báo cáo nếu có, nếu không thì tính theo đơn giá token của mô hình). Không bao gồm chi tiêu từ các ứng dụng khác hoặc thiết bị khác.",
+  "relay.shell.usage.detail_hint_label": "Ý nghĩa của mục này"
 }

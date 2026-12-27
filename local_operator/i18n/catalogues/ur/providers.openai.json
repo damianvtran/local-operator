@@ -3,5 +3,6 @@
   "providers.openai.usage.est_cloud_one": "کلاؤڈ ٹاسکس: تقریباً {count, number}",
   "providers.openai.usage.est_cloud_range": "کلاؤڈ ٹاسکس: تقریباً {low, number} تا {high, number}",
   "providers.openai.usage.est_local_one": "مقامی پیغامات: تقریباً {count, number}",
-  "providers.openai.usage.est_local_range": "مقامی پیغامات: تقریباً {low, number} تا {high, number}"
+  "providers.openai.usage.est_local_range": "مقامی پیغامات: تقریباً {low, number} تا {high, number}",
+  "providers.openai.usage.extra_credits": "اضافی کریڈٹ"
 }

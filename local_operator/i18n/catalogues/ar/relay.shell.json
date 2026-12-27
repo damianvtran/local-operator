@@ -81,5 +81,8 @@
   "relay.shell.usage.run_rate_per_day_amount": "{amount}/يوم",
   "relay.shell.usage.run_rate_per_month_amount": "{amount}/شهر",
   "relay.shell.usage.run_rate_scope_account": "التقدير بناءً على الإنفاق الأخير للحساب.",
-  "relay.shell.usage.run_rate_scope_key": "التقدير بناءً على الإنفاق الأخير لمفتاح API هذا."
+  "relay.shell.usage.run_rate_scope_key": "التقدير بناءً على الإنفاق الأخير لمفتاح API هذا.",
+  "relay.shell.usage.api_key_spend": "إنفاق مفتاح API",
+  "relay.shell.usage.api_key_spend_hint": "الإنفاق عبر lop على هذا الكمبيوتر بمفتاح API بنظام الدفع حسب الاستخدام (رسوم المزوّد عند توفّرها، وإلا وفق أسعار توكنات النموذج). لا يشمل ذلك الإنفاق من التطبيقات أو الأجهزة الأخرى.",
+  "relay.shell.usage.detail_hint_label": "ما معنى هذا؟"
 }

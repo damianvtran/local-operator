@@ -3,5 +3,6 @@
   "providers.openai.usage.est_cloud_one": "Облачные задачи: ~{count, number}",
   "providers.openai.usage.est_cloud_range": "Облачные задачи: ~{low, number}–{high, number}",
   "providers.openai.usage.est_local_one": "Локальные сообщения: ~{count, number}",
-  "providers.openai.usage.est_local_range": "Локальные сообщения: ~{low, number}–{high, number}"
+  "providers.openai.usage.est_local_range": "Локальные сообщения: ~{low, number}–{high, number}",
+  "providers.openai.usage.extra_credits": "Дополнительные кредиты"
 }

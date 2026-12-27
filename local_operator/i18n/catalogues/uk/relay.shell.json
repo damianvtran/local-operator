@@ -81,5 +81,8 @@
   "relay.shell.usage.run_rate_per_day_amount": "{amount}/день",
   "relay.shell.usage.run_rate_per_month_amount": "{amount}/місяць",
   "relay.shell.usage.run_rate_scope_account": "Оцінено на основі недавніх витрат облікового запису.",
-  "relay.shell.usage.run_rate_scope_key": "Оцінено на основі недавніх витрат цього ключа API."
+  "relay.shell.usage.run_rate_scope_key": "Оцінено на основі недавніх витрат цього ключа API.",
+  "relay.shell.usage.api_key_spend": "Витрати ключа API",
+  "relay.shell.usage.api_key_spend_hint": "Витрати за вашим ключем API з оплатою за використання через lop на цьому комп’ютері (суми списань провайдера, якщо вони відомі, інакше — за тарифами на токени моделі). Витрати з інших застосунків і з інших пристроїв не враховуються.",
+  "relay.shell.usage.detail_hint_label": "Що це означає"
 }

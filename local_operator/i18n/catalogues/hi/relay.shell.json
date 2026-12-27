@@ -81,5 +81,8 @@
   "relay.shell.usage.run_rate_per_day_amount": "{amount}/दिन",
   "relay.shell.usage.run_rate_per_month_amount": "{amount}/माह",
   "relay.shell.usage.run_rate_scope_account": "खाते के हालिया खर्च से अनुमानित।",
-  "relay.shell.usage.run_rate_scope_key": "इस API कुंजी के हालिया खर्च से अनुमानित।"
+  "relay.shell.usage.run_rate_scope_key": "इस API कुंजी के हालिया खर्च से अनुमानित।",
+  "relay.shell.usage.api_key_spend": "API कुंजी का खर्च",
+  "relay.shell.usage.api_key_spend_hint": "इस कंप्यूटर पर lop के ज़रिए आपकी उपयोग के अनुसार भुगतान वाली API कुंजी पर हुआ खर्च (प्रोवाइडर के चार्ज रिपोर्ट होने पर वही, अन्यथा मॉडल टोकन की दरों के अनुसार)। अन्य ऐप या डिवाइस से हुआ खर्च इसमें शामिल नहीं है।",
+  "relay.shell.usage.detail_hint_label": "इसका क्या मतलब है"
 }

@@ -3,5 +3,6 @@
   "providers.openai.usage.est_cloud_one": "~{count, number}项云端任务",
   "providers.openai.usage.est_cloud_range": "~{low, number}–{high, number}项云端任务",
   "providers.openai.usage.est_local_one": "~{count, number}条本地消息",
-  "providers.openai.usage.est_local_range": "~{low, number}–{high, number}条本地消息"
+  "providers.openai.usage.est_local_range": "~{low, number}–{high, number}条本地消息",
+  "providers.openai.usage.extra_credits": "额外点数"
 }

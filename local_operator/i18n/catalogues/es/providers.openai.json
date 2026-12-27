@@ -3,5 +3,6 @@
   "providers.openai.usage.est_cloud_one": "~{count, number} tareas en la nube",
   "providers.openai.usage.est_cloud_range": "~{low, number}–{high, number} tareas en la nube",
   "providers.openai.usage.est_local_one": "~{count, number} mensajes locales",
-  "providers.openai.usage.est_local_range": "~{low, number}–{high, number} mensajes locales"
+  "providers.openai.usage.est_local_range": "~{low, number}–{high, number} mensajes locales",
+  "providers.openai.usage.extra_credits": "Créditos extra"
 }

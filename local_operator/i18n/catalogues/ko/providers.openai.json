@@ -3,5 +3,6 @@
   "providers.openai.usage.est_cloud_one": "~{count, number}개 클라우드 작업",
   "providers.openai.usage.est_cloud_range": "~{low, number}–{high, number}개 클라우드 작업",
   "providers.openai.usage.est_local_one": "~{count, number}개 로컬 메시지",
-  "providers.openai.usage.est_local_range": "~{low, number}–{high, number}개 로컬 메시지"
+  "providers.openai.usage.est_local_range": "~{low, number}–{high, number}개 로컬 메시지",
+  "providers.openai.usage.extra_credits": "추가 크레딧"
 }

@@ -81,5 +81,8 @@
   "relay.shell.usage.run_rate_per_day_amount": "{amount}/jour",
   "relay.shell.usage.run_rate_per_month_amount": "{amount}/mois",
   "relay.shell.usage.run_rate_scope_account": "Estimation à partir des dépenses récentes du compte.",
-  "relay.shell.usage.run_rate_scope_key": "Estimation à partir des dépenses récentes de cette clé API."
+  "relay.shell.usage.run_rate_scope_key": "Estimation à partir des dépenses récentes de cette clé API.",
+  "relay.shell.usage.api_key_spend": "Dépense de la clé API",
+  "relay.shell.usage.api_key_spend_hint": "Dépense effectuée via lop sur cet ordinateur avec votre clé API facturée à l’usage (frais du fournisseur lorsqu’ils sont communiqués, sinon tarifs des tokens du modèle). Les dépenses d’autres applications ou appareils ne sont pas incluses.",
+  "relay.shell.usage.detail_hint_label": "Ce que cela signifie"
 }
