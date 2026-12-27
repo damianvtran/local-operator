@@ -3291,9 +3291,10 @@ unchanged from the rule above: only a MECHANICAL rebase/merge of main, or a
 harness-only delta proved by `scripts/harness_delta_proof.py`, keeps rounds
 fresh on its proof; a commit that changes anything the shipping pipeline
 consumes — `tests/` included — gets at least a delta check, and any executable
-change, minor fixes included, gets a numbered
-`### Agent review — round <N>` delta round scoped `<prev-head>..<head>` by an
-independent reviewer, plus QA if a QA'd surface moved.
+change, minor fixes included, gets a delta check recorded as a later pass of
+round 2 (`### Agent review — round 2 (delta check)`) scoped
+`<prev-head>..<head>` by an independent reviewer, so the round number stays the
+wave count, plus QA if a QA'd surface moved.
 
 ## macOS login items: Background Task Management attribution
 

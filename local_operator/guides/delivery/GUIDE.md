@@ -66,7 +66,7 @@ Deduplicate fixes in ONE ledger; the coder lane that implemented it (resume its 
 
 Recheck `<prev-head>..<head>` plus direct neighbors; retain evidence only with byte/source compatibility proof. After two failed cycles, freeze the ledger, root-cause/transition table, and exit criteria; escalate persistent unknowns to delegator/operator — never hunt for an external "owner". Never waives BLOCKER/MAJOR or evidence gates.
 
-A moved base (rebase OR merge of main) uses `scripts/rebase_proof.py`'s `### Rebase proof` (range-diff `=`, byte-identical patch, no overlap). MECHANICAL keeps clean code/QA rounds; CI guards cross-file breaks. Else run one `old-head..new-head` delta round per `AGENTS.md`.
+A moved base (rebase OR merge of main) uses `scripts/rebase_proof.py`'s `### Rebase proof` (range-diff `=`, byte-identical patch, no overlap). MECHANICAL keeps clean code/QA rounds; CI guards cross-file breaks. Else run one `old-head..new-head` delta check per `AGENTS.md`.
 
 ## Review economy
 
@@ -80,7 +80,7 @@ A moved base (rebase OR merge of main) uses `scripts/rebase_proof.py`'s `### Reb
 - **Convergence check.** After two consecutive remediation pushes that each introduce a new gating defect (not the same unfixed finding), stop and post a convergence checkpoint: restated contract, remaining gating risks, one decision — focused fix, split, or redesign.
 - **Gate parity first.** Run the repo's local gate list before requesting review (local-operator: `scripts/affected_tests.py --evidence`, plus the named census/inventory tests that pin a new field, op, reason, tool, or read-tier entry). A full-suite gate failure on an already-reviewed head costs a push and a delta check.
 - **Hygiene.** Pushed heads only; one comment/stream/round; no `re-pin`/`addendum`. Amend own round (`gh api -X PATCH`) only for typos/provenance pre-remediation; never alter `Scope:`.
-- **Tone & stop.** Problem, evidence, fix; disagree once with evidence, then settle.
+- **Tone & stop.** Problem, evidence, fix; disagree once with evidence, then settle. Past ~2x diff growth from the original change, split the follow-on into its own PR.
 
 ## Manager: orient and verify, do not research
 
