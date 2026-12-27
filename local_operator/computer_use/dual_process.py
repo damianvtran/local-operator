@@ -136,6 +136,7 @@ REFLEX_DESKTOP_ACTIONS: frozenset[str] = frozenset(
         "scroll",
         "type",
         "key",
+        "command_goal",
     }
 )
 
@@ -341,6 +342,10 @@ class ReflexDecision(BaseModel):
     worker_goal: str | None = Field(default=None, max_length=512)
     text_to_type: str | None = Field(default=None, max_length=2000)
     keys: list[str] | None = Field(default=None, max_length=8)
+    #: A compact multi-step goal for the fast System-1 ``command`` planner
+    #: (``action_kind="command_goal"``): the fast vision tier plans and runs the
+    #: goal's on-screen steps inside one call while the background loop thinks on.
+    goal: str | None = Field(default=None, max_length=2000)
 
 
 @dataclass(frozen=True)
@@ -486,6 +491,56 @@ def decision_from_directive(
         fields.setdefault("hud_text", text[:2000])
     hint = " ".join(event.plan_hint().split())
     fields.setdefault("hud_step", hint[:60] if hint else "Following plan")
+    try:
+        return ReflexDecision.model_validate(fields)
+    except ValidationError:
+        return None
+
+
+def decision_from_goal_directive(
+    event: TurnEvent | None,
+    *,
+    current_generation: int | None = None,
+) -> ReflexDecision | None:
+    """Turn a GOAL directive into the fast loop's multi-step command decision.
+
+    A goal directive (``TurnEvent.goal()``) is the background brain handing the
+    fast loop a compact goal instead of one concrete step: the reflex lane runs
+    it through the same System-1 vision planner ``computer(op='command')`` uses,
+    so several on-screen steps land while the background loop keeps thinking.
+    The directive's optional ``action`` mapping may still carry reflex decision
+    fields (e.g. ``target_app_id``). Generation-fenced and fail-closed like
+    :func:`decision_from_directive`: a stale event or an empty goal is inert.
+    """
+    if not isinstance(event, TurnEvent) or event.kind != "directive":
+        return None
+    if current_generation is not None and not event.is_current(int(current_generation)):
+        return None
+    goal = " ".join(event.goal().split())
+    if not goal:
+        return None
+    raw_action = event.payload.get("action")
+    fields: dict[str, Any] = (
+        {
+            str(k): v
+            for k, v in raw_action.items()
+            if str(k) in ReflexDecision.model_fields and v is not None
+        }
+        if isinstance(raw_action, Mapping)
+        else {}
+    )
+    fields.update(
+        {
+            "action_kind": "command_goal",
+            "intent_class": "safe_immediate_action",
+            "needs_system2": False,
+            "confidence": 1.0,
+            "goal": goal[:2000],
+        }
+    )
+    hint = " ".join(event.plan_hint().split())
+    if hint:
+        fields.setdefault("hud_step", hint[:60])
     try:
         return ReflexDecision.model_validate(fields)
     except ValidationError:
@@ -663,6 +718,15 @@ async def evaluate_reflex_safety(
         goal = (decision.worker_goal or "").strip()
         if not goal:
             return SafetyVerdict(False, "missing_worker_goal")
+        return SafetyVerdict(True, "ok", normalized_app_id=normalized_app)
+
+    if decision.action_kind == "command_goal":
+        # The goal runs through ``computer(op='command')``, which re-checks the
+        # target with the policy store and routes every action through the
+        # shared act/batch pipeline (lease, guardrails, settle). Here the goal
+        # must be non-empty; the app target was already validated above.
+        if not (decision.goal or "").strip():
+            return SafetyVerdict(False, "missing_command_goal")
         return SafetyVerdict(True, "ok", normalized_app_id=normalized_app)
 
     if decision.action_kind == "type":
@@ -2099,6 +2163,36 @@ async def execute_safe_reflex_action(
     app_id = decision.target_app_id or normalized_app_id
     if not app_id or normalize_app_id(app_id) != normalized_app_id:
         return False, None, "missing_target_app_id"
+    if decision.action_kind == "command_goal":
+        # Hand the goal to the SAME System-1 multi-step planner ``op='command'``
+        # exposes to the background loop: one tool call runs several planned
+        # steps (its own window screenshots, shared act/batch policy) instead of
+        # one action per directive.
+        goal = (decision.goal or "").strip()
+        if not goal:
+            return False, None, "missing_command_goal"
+        command_args: dict[str, Any] = {
+            "op": "command",
+            "command": goal,
+            "app_id": app_id,
+            "cursor_scope": "desktop",
+        }
+        result = await dispatch(command_args)
+        details = result.details or {}
+        if result.is_error:
+            raw_code = details.get("code")
+            if isinstance(raw_code, str) and raw_code.strip():
+                norm_code = raw_code.strip().lower()
+                if norm_code in ("invalid_params", "invalid_arguments", "bad_request"):
+                    return False, None, ErrorCode.INVALID_REQUEST.value
+                try:
+                    return False, None, ErrorCode(norm_code).value
+                except ValueError:
+                    return False, None, ErrorCode.ACTION_FAILED.value
+            return False, None, "tool_refused"
+        if details.get("ok") is not True:
+            return False, None, "action_failed"
+        return True, None, None
     # Dedicated Computer reflexes are visible foreground requests. This is a
     # presentation hint, not permission to act outside the vetted target.
     args: dict[str, Any] = {"op": "act", "app_id": app_id, "cursor_scope": "desktop"}
@@ -2258,6 +2352,7 @@ __all__ = [
     "build_reflex_user_prompt",
     "classify_launch_track",
     "decision_from_directive",
+    "decision_from_goal_directive",
     "deterministic_ack_step",
     "evaluate_reflex_safety",
     "execute_safe_reflex_action",

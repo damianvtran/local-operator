@@ -701,7 +701,12 @@ MEASURED_TOKENS: dict[str, int] = {
     # loop: new op row + note + widened `command` description): trimmed redundant
     # mode/cursor_scope/settle/return_* prose and per-op field hints back to 8,150
     # chars; 2166 -> 2165 deferred tokens; no other tool moved.
-    "computer": 2165,
+    # RE-MEASURED 2026-12-26 via this ledger (on-screen fast loop: `command` is the
+    # default for a multi-step goal — no prior observe, longer default budget): the
+    # command op blurb and its notes line were rewritten; the doc sits at 8,187
+    # chars (5 under the 8,192-char soft cap); 2165 -> 2174 deferred tokens; no
+    # other tool moved.
+    "computer": 2174,
     "console": 1228,
     # The ordered-hunks and anchor-line descriptions were shortened without
     # changing their contract; this is the measured tool://edit cost (347 -> 326).

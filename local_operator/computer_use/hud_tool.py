@@ -173,6 +173,16 @@ class ComputerHudParams(BaseModel):
             "turn-bus directive, e.g. 'click Send in the Slack dialog')."
         ),
     )
+    goal: str | None = Field(
+        default=None,
+        max_length=HUD_TEXT_MAX_CHARS,
+        description=(
+            "Optional compact multi-step goal handed to the fast System-1 loop: it "
+            "plans and runs several on-screen steps toward the goal itself (like "
+            "op='command') while you keep thinking, e.g. 'search OpenTable for 2 at "
+            "7pm and select the first available slot'."
+        ),
+    )
     plan_hint: str | None = Field(
         default=None,
         max_length=HUD_STEP_MAX_CHARS,
@@ -262,16 +272,26 @@ def build_computer_hud_tool(session: Any) -> AgentTool:
             source="system2",
         )
         directive_text = (params.directive or "").strip()
-        if directive_text:
-            # Share the next concrete on-screen step with the reflex loop over the
+        goal_text = (params.goal or "").strip()
+        if directive_text or goal_text:
+            # Share the next concrete on-screen step (or a compact multi-step
+            # goal the fast loop plans itself) with the reflex loop over the
             # per-conversation turn bus (no-op when no reflex loop is listening).
             publish = getattr(live_session, "publish_turn_directive", None)
             if callable(publish):
-                publish(
-                    directive_text,
-                    (params.plan_hint or "").strip(),
-                    action=params.action,
-                )
+                if goal_text:
+                    publish(
+                        directive_text or goal_text,
+                        (params.plan_hint or "").strip(),
+                        action=params.action,
+                        goal=goal_text,
+                    )
+                else:
+                    publish(
+                        directive_text,
+                        (params.plan_hint or "").strip(),
+                        action=params.action,
+                    )
         return ToolResult(
             tool_call_id=tool_call_id,
             tool_name=COMPUTER_HUD_TOOL_NAME,

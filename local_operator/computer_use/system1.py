@@ -121,7 +121,9 @@ class VisualGroundingResult(BaseModel):
 CommandPlanMode = Literal["vision", "unavailable"]
 
 #: Actions one ``command`` step may carry (executed sequentially in one batch).
-COMMAND_MAX_ACTIONS_PER_STEP = 4
+#: 6 lets ONE fast-vision round land a whole form/submit sequence (click, type,
+#: key, click, click) instead of paying another vision round trip for it.
+COMMAND_MAX_ACTIONS_PER_STEP = 6
 
 #: Ceiling on vision-authored action durations (wait/drag ``duration_ms``,
 #: wait_until ``timeout_ms``): a fast-model plan can never hold the single
