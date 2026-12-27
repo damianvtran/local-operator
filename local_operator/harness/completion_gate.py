@@ -3057,7 +3057,7 @@ _EARLY_SURRENDER_PASSIVE_UNCOMPLETED_TX_RE = re.compile(
 )
 _EARLY_SURRENDER_PENDING_STATE_RE = re.compile(
     r"\b(?:still(?:\s+(?:shows?|showing|reads?|reading|displays?|displaying|is|are|remains?|in))?|"
-    r"remains?(?:\s+(?:in|as|at))?)\s+(?:a\s+|the\s+|status\s+)?['\"`*]?"
+    r"remains?(?:\s+(?:in|as|at))?)\s+(?:a\s+|the\s+|status\s+)?['\"`*]{0,2}"
     r"(?:pending\s+(?:payment|confirmation|submission|checkout|approval|booking|order)|"
     r"awaiting\s+(?:payment|confirmation|checkout)|unpaid)\b",
     re.IGNORECASE,
@@ -3109,6 +3109,40 @@ _EARLY_SURRENDER_CROSS_INACTION_RE = re.compile(
     r"did\s+not\s+(?:edit|fix|change|correct|repair|resolve)\s+(?:it|them|that|this))\b",
     re.IGNORECASE,
 )
+_EARLY_SURRENDER_PAST_RESOLVED_VERB_RE = re.compile(
+    r"\b(?:fixed|repaired|corrected|resolved|eliminated|removed|"
+    r"cleaned\s+up|addressed|patched)\b",
+    re.IGNORECASE,
+)
+_EARLY_SURRENDER_VERB_NEGATION_RE = re.compile(
+    r"\b(?:not|n't|never|cannot|can't|couldn't|didn't|haven't|hasn't|wasn't|"
+    r"weren't|failed\s+to|unable\s+to|without\s+having|without)\b",
+    re.IGNORECASE,
+)
+_EARLY_SURRENDER_CONTRAST_SPLIT_RE = re.compile(
+    r"[;—]|\b(?:but|however|though|although|yet|while|whereas)\b",
+    re.IGNORECASE,
+)
+
+
+def _has_unnegated_past_resolution(text: str) -> bool:
+    """Return True when ``text`` contains an unnegated past-tense resolution verb."""
+    for match in _EARLY_SURRENDER_PAST_RESOLVED_VERB_RE.finditer(text):
+        clause_prefix = _EARLY_SURRENDER_CLAUSE_SPLIT_RE.split(text[: match.start()])[-1]
+        if _EARLY_SURRENDER_VERB_NEGATION_RE.search(clause_prefix) is None:
+            return True
+    return False
+
+
+def _contrastive_clause_for_match(text: str, match: re.Match[str]) -> str:
+    """Return the contrastive clause slice containing ``match``."""
+    start = 0
+    for sep in _EARLY_SURRENDER_CONTRAST_SPLIT_RE.finditer(text):
+        if sep.end() <= match.start():
+            start = sep.end()
+        elif sep.start() >= match.end():
+            return text[start : sep.start()]
+    return text[start:]
 
 
 def _has_clause_leading_negation(normalized: str, match: re.Match[str]) -> bool:
@@ -3276,7 +3310,11 @@ def detect_early_surrender_admissions(
                     and _EARLY_SURRENDER_SENTENCE_SCOPE_EXEMPTION_RE.search(prev_norm) is None
                     and _EARLY_SURRENDER_RESOLVED_HISTORY_RE.search(prev_norm) is None
                     and _matches_unnegated_early_surrender(
-                        _EARLY_SURRENDER_CROSS_DEFECT_CUE_RE, prev_norm
+                        _EARLY_SURRENDER_CROSS_DEFECT_CUE_RE,
+                        prev_norm,
+                        extra_exempt=lambda m: _has_unnegated_past_resolution(
+                            _contrastive_clause_for_match(prev_norm, m)
+                        ),
                     )
                 ):
                     matched = True

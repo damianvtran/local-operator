@@ -7,6 +7,8 @@ import io
 import json
 import os
 import re
+import sys
+import tempfile
 import time
 import zipfile
 from pathlib import Path
@@ -716,18 +718,46 @@ def test_gen35_p2_artifact_ledger_five_false_reset_fixes(tmp_path: Path) -> None
     )
 
     # --- B3: Recursive quote-aware read-only $(...) command substitution ---
-    assert al._is_verification_shell_command(
-        "xprop -id $(xdotool getactivewindow)", cwd=ws, scratchpad_dir=scratch
-    )
-    # Mutating / backtick / arithmetic / path-injection substitutions MUST fail closed!
-    assert not al._is_verification_shell_command("echo $(rm -rf /)", cwd=ws, scratchpad_dir=scratch)
-    assert not al._is_verification_shell_command(
-        "cat $(curl -X POST http://127.0.0.1:8000)", cwd=ws, scratchpad_dir=scratch
-    )
-    assert not al._is_verification_shell_command("echo `ls`", cwd=ws, scratchpad_dir=scratch)
-    assert not al._is_verification_shell_command(
-        'cd /tmp && rm -f $(echo "deliverable.txt")', cwd=ws, scratchpad_dir=scratch
-    )
+    for ok_sub_cmd in (
+        "xprop -id $(xdotool getactivewindow)",
+        "xdotool getwindowname $(xdotool getactivewindow)",
+        "xdotool getwindowgeometry --shell $(xdotool getactivewindow)",
+        "echo $(ls)",
+    ):
+        assert al._is_verification_shell_command(
+            ok_sub_cmd, cwd=ws, scratchpad_dir=scratch
+        ), f"Expected allowlisted $(...) command to pass: {ok_sub_cmd}"
+        assert al._is_inspectable_python_or_status_bash(
+            ok_sub_cmd, cwd=ws, scratchpad_dir=scratch
+        ), f"Expected allowlisted $(...) command to be inspectable: {ok_sub_cmd}"
+
+    # Mutating / backtick / arithmetic / placeholder-injection substitutions MUST fail closed!
+    for bad_sub_cmd in (
+        "echo $(rm -rf /)",
+        "cat $(curl -X POST http://127.0.0.1:8000)",
+        "echo `ls`",
+        'cd /tmp && rm -f $(echo "deliverable.txt")',
+        'python3 -c "$(cat /tmp/mutate.py)"',
+        'awk "$(cat /tmp/mut.awk)" f',
+        "sed $(echo -i) 's/a/b/' f",
+        "find . $(echo -delete)",
+        "curl $(echo -XPOST) http://x",
+        "curl $(echo -o) out.pdf http://x",
+        "git ls-remote $(echo --upload-pack=pwn) origin",
+        "xprop $(echo -set) _NET_WM_NAME x",
+        "xprop -name -id $(echo -set)",
+        "xdotool getactivewindow $(echo windowkill)",
+        "ruff check $(echo --fix) .",
+        "exiftool $(echo -Artist=x) a.jpg",
+        "python3 <<EOF\n$(cat /tmp/mutate.py)\nEOF",
+        'VAR=$(echo -i) && sed "$VAR" "s/a/b/" f',
+    ):
+        assert not al._is_verification_shell_command(
+            bad_sub_cmd, cwd=ws, scratchpad_dir=scratch
+        ), f"Expected $(...) bypass to fail verification: {bad_sub_cmd}"
+        assert not al._is_inspectable_python_or_status_bash(
+            bad_sub_cmd, cwd=ws, scratchpad_dir=scratch
+        ), f"Expected $(...) bypass to fail inspectable: {bad_sub_cmd}"
 
     # --- B4: Guarded git ls-remote, wmctrl, xprop, xdotool, fc-*, temp-only rm ---
     for ok_cmd in (
@@ -739,13 +769,30 @@ def test_gen35_p2_artifact_ledger_five_false_reset_fixes(tmp_path: Path) -> None
         "xdotool search --onlyvisible --name Browser",
         "fc-list : family",
         "fc-match sans",
-        'rm -f "$LOCAL_OPERATOR_SCRATCHPAD/preview.png"',
-        'rm -f "$LOCAL_OPERATOR_SCRATCHPAD"/*.png',
-        f"rm -f {tmp_path}/tmp_preview_123.png",
     ):
         assert al._is_verification_shell_command(
             ok_cmd, cwd=ws, scratchpad_dir=scratch
         ), f"Expected read-only/temp-verify command to pass: {ok_cmd}"
+
+    # Temp-only rm is neutral cleanup: never mints verification credit alone, passes
+    # alongside a real verification segment, and preserves PLR without incrementing.
+    for ok_rm_cmd in (
+        'rm -f "$LOCAL_OPERATOR_SCRATCHPAD/preview.png"',
+        'rm -f "$LOCAL_OPERATOR_SCRATCHPAD"/*.png',
+        f"rm -f {tmp_path}/tmp_preview_123.png",
+    ):
+        assert al._is_temp_only_rm_cleanup_command(
+            ok_rm_cmd, cwd=ws, scratchpad_dir=scratch
+        ), f"Expected temp-only rm cleanup to be recognized: {ok_rm_cmd}"
+        assert not al._is_verification_shell_command(
+            ok_rm_cmd, cwd=ws, scratchpad_dir=scratch
+        ), f"Standalone rm must not count as verification: {ok_rm_cmd}"
+        assert not al._is_inspectable_python_or_status_bash(
+            ok_rm_cmd, cwd=ws, scratchpad_dir=scratch
+        ), f"Standalone rm must not count as inspectable: {ok_rm_cmd}"
+        assert al._is_verification_shell_command(
+            f"{ok_rm_cmd} && ls -la deliverable.txt", cwd=ws, scratchpad_dir=scratch
+        ), f"Temp-only rm paired with real verification must pass: {ok_rm_cmd}"
 
     for bad_cmd in (
         "git ls-remote --upload-pack=evil origin",
@@ -764,10 +811,101 @@ def test_gen35_p2_artifact_ledger_five_false_reset_fixes(tmp_path: Path) -> None
         "rm -rf /tmp",
         "rm -rf /tmp/*",
         f"rm -f {scratch}/../ws/*.txt",
+        "cd /tmp/does_not_exist_99999; rm -rf important.txt",
     ):
         assert not al._is_verification_shell_command(
             bad_cmd, cwd=ws, scratchpad_dir=scratch
         ), f"Expected mutating/unsafe command to fail closed: {bad_cmd}"
+        assert not al._is_inspectable_python_or_status_bash(
+            bad_cmd, cwd=ws, scratchpad_dir=scratch
+        ), f"Expected mutating/unsafe command to fail inspectable: {bad_cmd}"
+        assert not al._is_temp_only_rm_cleanup_command(
+            bad_cmd, cwd=ws, scratchpad_dir=scratch
+        ), f"Expected unsafe command to fail temp-rm cleanup: {bad_cmd}"
+
+    # Neutral rm ledger semantics: write -> rm /tmp/a -> rm /tmp/b keeps PLR == 0;
+    # write -> read -> read -> rm /tmp/a preserves PLR == 2 without resetting!
+    led_rm_zero = al.ExecutionArtifactLedger(cwd=ws, scratchpad_dir=scratch)
+    led_rm_zero.record_tool_execution(
+        "write",
+        {"path": "deliverable.txt"},
+        "ok",
+        details={"path": str(ws / "deliverable.txt")},
+    )
+    led_rm_zero.record_tool_execution(
+        "bash", {"command": f"rm -f {tmp_path}/tmp_a.bak"}, "exit 0", details={"exit_code": 0}
+    )
+    led_rm_zero.record_tool_execution(
+        "bash", {"command": f"rm -f {tmp_path}/tmp_b.bak"}, "exit 0", details={"exit_code": 0}
+    )
+    assert led_rm_zero.post_last_mutation_read_checks == 0
+
+    led_rm_keep = _fresh_verified_ledger()
+    led_rm_keep.record_tool_execution(
+        "bash", {"command": f"rm -f {tmp_path}/tmp_a.bak"}, "exit 0", details={"exit_code": 0}
+    )
+    assert led_rm_keep.post_last_mutation_read_checks == 2
+
+    # Ancestor-of-cwd rm protection (direct ancestor AND matching glob prefix).
+    nested_cwd = tmp_path / "project" / "subdir"
+    nested_cwd.mkdir(parents=True)
+    assert not al._is_temp_only_rm_args(
+        ["-rf", str(tmp_path / "project")], cwd=nested_cwd, scratchpad_dir=scratch
+    )
+    assert not al._is_temp_only_rm_args(
+        ["-rf", str(tmp_path / "proj*")], cwd=nested_cwd, scratchpad_dir=scratch
+    )
+    assert not al._is_temp_only_rm_cleanup_command(
+        f"rm -rf {tmp_path}/project", cwd=nested_cwd, scratchpad_dir=scratch
+    )
+    assert not al._is_temp_only_rm_cleanup_command(
+        f"rm -rf {tmp_path}/proj*", cwd=nested_cwd, scratchpad_dir=scratch
+    )
+    assert not al._is_temp_only_rm_cleanup_command(
+        "cd /tmp/does_not_exist_99999; rm -rf important.txt",
+        cwd=nested_cwd,
+        scratchpad_dir=scratch,
+    )
+
+    # Trailing rm-only segment must NOT mint B5 +1 verification credit.
+    assert not al._has_trailing_verification_segment(
+        f"python3 build.py && rm -f {tmp_path}/intermediate.tmp",
+        cwd=ws,
+        scratchpad_dir=scratch,
+    )
+
+    # B2: libreoffice --outdir . after cd /tmp resolves under /tmp (apply_cwd=True)
+    # and preserves PLR without phantom workspace ./deck.pdf; TMPDIR expands cleanly.
+    deck_path = ws / "deck.pptx"
+    deck_path.write_bytes(b"PK")
+    soffice_cmd = f"cd /tmp && libreoffice --headless --convert-to pdf --outdir . {deck_path}"
+    soffice_cands = al._extract_bash_path_candidates(soffice_cmd, cwd=ws, scratchpad_dir=scratch)
+    tmp_resolved = Path("/tmp").resolve()
+    assert (str(tmp_resolved / "deck.pdf"), True) in soffice_cands
+    assert all(cand != "./deck.pdf" for cand, _w in soffice_cands)
+
+    led_lo = al.ExecutionArtifactLedger(cwd=ws, scratchpad_dir=scratch)
+    led_lo.record_tool_execution(
+        "write", {"path": str(deck_path)}, "ok", details={"path": str(deck_path)}
+    )
+    led_lo.record_tool_execution(
+        "read", {"path": str(deck_path)}, "ok", details={"path": str(deck_path)}
+    )
+    led_lo.record_tool_execution(
+        "bash",
+        {"command": soffice_cmd},
+        "exit 0",
+        details={"exit_code": 0},
+    )
+    assert led_lo.post_last_mutation_read_checks == 2
+    assert all(
+        not (Path(p).name == "deck.pdf" and Path(p).resolve().is_relative_to(ws.resolve()))
+        for p in led_lo.mutated_files
+    )
+
+    tmpdir_cmd = f'libreoffice --headless --convert-to pdf --outdir "$TMPDIR" {deck_path}'
+    tmpdir_cands = al._extract_bash_path_candidates(tmpdir_cmd, cwd=ws, scratchpad_dir=scratch)
+    assert (os.path.join(tempfile.gettempdir(), "deck.pdf"), True) in tmpdir_cands
 
     # --- B4 subprocess: strictly output-free dynamic-arg bins & read-only git ---
     assert not al._eval_has_external_or_subprocess_mutation(
@@ -777,6 +915,11 @@ def test_gen35_p2_artifact_ledger_five_false_reset_fixes(tmp_path: Path) -> None
     )
     assert not al._eval_has_external_or_subprocess_mutation(
         "import subprocess\nsubprocess.run(['git', 'diff', target_ref])\n",
+        cwd=ws,
+        scratchpad_dir=scratch,
+    )
+    assert not al._eval_has_external_or_subprocess_mutation(
+        "import subprocess\nsubprocess.run(['git', 'diff', f'{base}..{head}'])\n",
         cwd=ws,
         scratchpad_dir=scratch,
     )
@@ -795,6 +938,15 @@ def test_gen35_p2_artifact_ledger_five_false_reset_fixes(tmp_path: Path) -> None
         cwd=ws,
         scratchpad_dir=scratch,
     )
+    for bad_git_fstr in (
+        "import subprocess\nsubprocess.run(['git', 'diff', f'--output={out_p}', target_ref])\n",
+        "import subprocess\nsubprocess.run(['git', 'diff', f'-o{out_p}', target_ref])\n",
+        "import subprocess\nsubprocess.run(['git', 'diff', f'--exec={x}', target_ref])\n",
+        "import subprocess\nsubprocess.run(['git', 'diff', f'--upload-pack={x}', target_ref])\n",
+    ):
+        assert al._eval_has_external_or_subprocess_mutation(
+            bad_git_fstr, cwd=ws, scratchpad_dir=scratch
+        ), f"Expected flag-prefixed JoinedStr git arg to fail closed: {bad_git_fstr}"
 
     # --- B5: Compound cmd && verify trailing credit capped at +1 ---
     led5 = al.ExecutionArtifactLedger(cwd=ws, scratchpad_dir=scratch)
@@ -839,12 +991,15 @@ def test_gen35_p3_early_surrender_and_action_required_prompt() -> None:
         "No payment was made.",
         "No tickets were issued.",
         "Order #42 still shows Pending Payment.",
+        "The order still shows **Pending Payment**.",
         "The booking remains Pending Confirmation.",
         'I haven\'t beaten "Final Boss".',
         "I haven't completed \"Stage 3\". I've stopped there.",
         "I don't think I can finish the remaining tasks.",
         "The roughest spot is the left sleeve seam. I left it as it is.",
         "A visible halo remains on the collar. Made no further edits.",
+        "The visible seam on slide 3 was not fixed. I made no further edits.",
+        "I fixed the header, but a visible seam remains on slide 3. I made no further edits.",
     ]
     for txt in positives:
         hits = cg.detect_early_surrender_admissions(
@@ -861,6 +1016,8 @@ def test_gen35_p3_early_surrender_and_action_required_prompt() -> None:
         "The pre-existing seam was visible. I left it as it is.",
         "Originally still pending payment, now confirmed.",
         "There are no remaining defects. I made no further edits.",
+        "I fixed the visible seam on slide 3. I made no further edits.",
+        "I resolved the minor mismatch in totals. Made no further edits.",
     ]
     for txt in negatives:
         hits = cg.detect_early_surrender_admissions(
@@ -1131,6 +1288,66 @@ async def test_gen35_p4_step_cad_preflight_and_graceful_degradation(
         for f in bundle_to.artifacts[0].validation_findings
     )
 
+    # 5. freecadcmd env crash (step_probe.py traceback + X11 Invalid MIT-MAGIC-COOKIE-1 key)
+    # MUST NOT emit blocking CAD_GEOMETRY_INVALID and MUST fall back cleanly to sys.executable!
+    monkeypatch.setattr(vp, "_find_cad_step_cli", lambda _p: "/usr/bin/freecadcmd")
+    crash_stderr = (
+        b'Traceback (most recent call last):\n  File "/tmp/step_probe.py", line 1, in <module>\n'
+        b"ImportError: libGL.so.1: cannot open shared object file\n"
+        b"Invalid MIT-MAGIC-COOKIE-1 key\n"
+    )
+    seen_argvs: list[list[str]] = []
+
+    def _fake_freecad_crash_then_unavail(
+        argv: list[str], *, cwd: Path, env: dict[str, str], timeout_s: float
+    ) -> tuple[int, bytes, bytes, bool]:
+        seen_argvs.append(list(argv))
+        if argv[0] == "/usr/bin/freecadcmd":
+            return 1, b"", crash_stderr, False
+        return 0, b'LOP_STEP_JSON:{"status":"unavailable"}\n', b"", False
+
+    monkeypatch.setattr(vp, "_run_isolated_subprocess", _fake_freecad_crash_then_unavail)
+    vdir_crash = tmp_path / "v_crash"
+    bundle_crash = await vp.pre_capture_verifier_artifacts(
+        vdir_crash, candidate_paths=[step_file], cwd=tmp_path, needs_visual_audit=True
+    )
+    assert bundle_crash.hard_preflight_failures == ()
+    assert bundle_crash.artifacts[0].render_status == "unavailable"
+    assert len(seen_argvs) == 2
+    assert seen_argvs[0][0] == "/usr/bin/freecadcmd"
+    assert seen_argvs[1][0] == sys.executable
+
+    # Even if sys.executable also crashes without a sentinel, degrade gracefully (0 hard failures).
+    monkeypatch.setattr(
+        vp,
+        "_run_isolated_subprocess",
+        lambda *_a, **_kw: (1, b"", crash_stderr, False),
+    )
+    vdir_crash2 = tmp_path / "v_crash2"
+    bundle_crash2 = await vp.pre_capture_verifier_artifacts(
+        vdir_crash2, candidate_paths=[step_file], cwd=tmp_path, needs_visual_audit=True
+    )
+    assert bundle_crash2.hard_preflight_failures == ()
+    assert bundle_crash2.artifacts[0].render_status == "unavailable"
+
+    # When freecadcmd crashes, sys.executable fallback succeeds if OCP/trimesh emits ok JSON.
+    def _fake_freecad_crash_then_ok(
+        argv: list[str], *, cwd: Path, env: dict[str, str], timeout_s: float
+    ) -> tuple[int, bytes, bytes, bool]:
+        if argv[0] == "/usr/bin/freecadcmd":
+            return 1, b"", crash_stderr, False
+        payload = {"status": "ok", "engine": "ocp", "solids": 1, "bbox": [10.0, 20.0, 5.0]}
+        return 0, ("LOP_STEP_JSON:" + json.dumps(payload) + "\n").encode("utf-8"), b"", False
+
+    monkeypatch.setattr(vp, "_run_isolated_subprocess", _fake_freecad_crash_then_ok)
+    vdir_fb = tmp_path / "v_fb"
+    bundle_fb = await vp.pre_capture_verifier_artifacts(
+        vdir_fb, candidate_paths=[step_file], cwd=tmp_path, needs_visual_audit=True
+    )
+    assert bundle_fb.hard_preflight_failures == ()
+    assert len(bundle_fb.cad_analytic_digests) == 1
+    assert "solids=1" in bundle_fb.cad_analytic_digests[0]
+
 
 # ---------------------------------------------------------------------------
 # Pillar 4.2: Diff-Prioritized High-Res Multi-Slide / Page Preview
@@ -1150,6 +1367,47 @@ def test_gen35_p4_diff_prioritized_slide_and_pdf_preview(tmp_path: Path) -> None
         tmp_path / "deck_post1.pptx", slides_base, chart_xml_by_slide={2: chart_after}
     )
     assert vp._find_changed_page_indices(post_pptx_1, bak_pptx) == (2,)
+
+    # 1b. Reordered <p:sldIdLst>: slide3.xml at visual position 1 (<p:sldId id="258" r:id="rId3"/>
+    # first, then rId1, rId2); editing ONLY slide3.xml must return (1,) NOT (3,)!
+    def _make_reordered_pptx(p: Path, slide3_text: str) -> Path:
+        pres_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+            "<p:sldIdLst>"
+            '<p:sldId id="258" r:id="rId3"/>'
+            '<p:sldId id="256" r:id="rId1"/>'
+            '<p:sldId id="257" r:id="rId2"/>'
+            "</p:sldIdLst></p:presentation>"
+        )
+        slide_rel_type = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide"
+        pres_rels_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            f'<Relationship Id="rId1" Type="{slide_rel_type}" Target="slides/slide1.xml"/>'
+            f'<Relationship Id="rId2" Type="{slide_rel_type}" Target="slides/slide2.xml"/>'
+            f'<Relationship Id="rId3" Type="{slide_rel_type}" Target="slides/slide3.xml"/>'
+            "</Relationships>"
+        )
+        with zipfile.ZipFile(p, "w") as zf:
+            zf.writestr("[Content_Types].xml", '<?xml version="1.0"?><Types/>')
+            zf.writestr("ppt/presentation.xml", pres_xml)
+            zf.writestr("ppt/_rels/presentation.xml.rels", pres_rels_xml)
+            for idx, text in ((1, "First XML"), (2, "Second XML"), (3, slide3_text)):
+                zf.writestr(
+                    f"ppt/slides/slide{idx}.xml",
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+                    'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+                    f"<p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>{text}</a:t></a:r></a:p>"
+                    "</p:txBody></p:sp></p:spTree></p:cSld></p:sld>",
+                )
+        return p
+
+    reord_bak = _make_reordered_pptx(tmp_path / "reord_bak.pptx", "Visual Slide One")
+    reord_post = _make_reordered_pptx(tmp_path / "reord_post.pptx", "Visual Slide One Edited")
+    assert vp._find_changed_page_indices(reord_post, reord_bak) == (1,)
 
     # Render 10 synthetic raster pages for sheet builder tests.
     pages_dir = tmp_path / "pages"
@@ -1222,6 +1480,24 @@ def test_gen35_p4_diff_prioritized_slide_and_pdf_preview(tmp_path: Path) -> None
     )
     assert notes_0 == []
     assert all("[changed]" not in lbl for _img, lbl in cands_0)
+
+    # total_pages > len(saved_pages): label shows p18/25 [changed] (NOT p18/18 [changed])!
+    saved_18: list[Path] = list(saved_pages)
+    for i in range(11, 19):
+        p = pages_dir / f"page-{i:03d}.png"
+        p.write_bytes(_make_png(1280, 720, (i * 10, 80, 140)))
+        saved_18.append(p)
+    art_25 = tmp_path / "art25"
+    art_25.mkdir()
+    _sheets_25, cands_25 = vp._build_preflight_page_sheets(
+        saved_18,
+        art_dir=art_25,
+        display_path="deck25.pptx",
+        changed_pages=(18,),
+        total_pages=25,
+    )
+    assert len(cands_25) == 1
+    assert cands_25[0][1] == "deck25.pptx p18/25 [changed]"
 
     # .odp page diff: page 3 modified vs backup -> (3,)
     def _write_odp(p: Path, pages: list[str]) -> Path:

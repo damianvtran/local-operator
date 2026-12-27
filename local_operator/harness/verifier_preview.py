@@ -2473,8 +2473,30 @@ def _probe_and_render_step_subprocess(
 
     total_deadline = time.monotonic() + max(1.5, float(timeout_s))
     step_timeout = max(1.0, min(8.0, float(timeout_s) * 0.6))
+
+    # Parse sentinel line ``LOP_STEP_JSON:{...}`` (handles freecadcmd banners cleanly).
+    sentinel = "LOP_STEP_JSON:"
+
+    def _parse_step_sentinel(out_bytes: bytes, err_bytes: bytes) -> dict[str, Any] | None:
+        combined_text = (
+            out_bytes.decode("utf-8", errors="replace")
+            + "\n"
+            + err_bytes.decode("utf-8", errors="replace")
+        )
+        for line in reversed(combined_text.splitlines()):
+            pos = line.find(sentinel)
+            if pos != -1:
+                raw_json = line[pos + len(sentinel) :].strip()
+                try:
+                    parsed = json.loads(raw_json)
+                    if isinstance(parsed, dict):
+                        return parsed
+                except Exception:  # noqa: BLE001
+                    continue
+        return None
+
     argv = [cad_cli, str(probe_script)] if cad_cli else [sys.executable, str(probe_script)]
-    rc, out, err, timed_out = _run_isolated_subprocess(
+    _rc, out, err, timed_out = _run_isolated_subprocess(
         argv, cwd=tmp_root, env=sub_env, timeout_s=step_timeout
     )
     if timed_out:
@@ -2483,35 +2505,32 @@ def _probe_and_render_step_subprocess(
         meta = f"STEP probe timed out ({step_timeout:.0f}s)"
         return findings, hard_failures, meta, analytic_digest, labeled_views
 
-    # Parse sentinel line ``LOP_STEP_JSON:{...}`` (handles freecadcmd banners cleanly).
-    sentinel = "LOP_STEP_JSON:"
-    payload: dict[str, Any] | None = None
-    combined_text = (
-        out.decode("utf-8", errors="replace") + "\n" + err.decode("utf-8", errors="replace")
-    )
-    for line in reversed(combined_text.splitlines()):
-        pos = line.find(sentinel)
-        if pos != -1:
-            raw_json = line[pos + len(sentinel) :].strip()
-            try:
-                parsed = json.loads(raw_json)
-                if isinstance(parsed, dict):
-                    payload = parsed
-                    break
-            except Exception:  # noqa: BLE001
-                continue
+    payload = _parse_step_sentinel(out, err)
+    # If ``freecadcmd`` exited without emitting a sentinel (e.g. headless X11/libGL
+    # crash), fall back to ``sys.executable`` (OCP / cadquery / trimesh) when budget allows.
+    if payload is None and cad_cli:
+        rem_fallback = total_deadline - time.monotonic()
+        if rem_fallback >= 1.0:
+            fb_timeout = min(step_timeout, rem_fallback)
+            _fb_rc, fb_out, fb_err, fb_timed_out = _run_isolated_subprocess(
+                [sys.executable, str(probe_script)],
+                cwd=tmp_root,
+                env=sub_env,
+                timeout_s=fb_timeout,
+            )
+            if fb_timed_out:
+                msg = f"CAD_GEOMETRY_PROBE_TIMEOUT ({src.name}: timed out probing STEP geometry)"
+                findings.append(
+                    {"code": "CAD_GEOMETRY_PROBE_TIMEOUT", "message": msg, "blocking": False}
+                )
+                meta = f"STEP probe timed out ({fb_timeout:.0f}s)"
+                return findings, hard_failures, meta, analytic_digest, labeled_views
+            payload = _parse_step_sentinel(fb_out, fb_err)
 
     if payload is None:
-        # If freecadcmd failed with non-zero exit and no sentinel, degrade gracefully
-        # unless stderr clearly reports a corrupt STEP load error.
-        if rc != 0:
-            err_tail = err.decode("utf-8", errors="replace").strip()[:220]
-            if err_tail and any(
-                tok in err_tail.lower() for tok in ("step", "invalid", "corrupt", "parse error")
-            ):
-                msg = f"CAD_GEOMETRY_INVALID ({src.name}: {err_tail})"
-                findings.append({"code": "CAD_GEOMETRY_INVALID", "message": msg, "blocking": True})
-                hard_failures.append(msg)
+        # Never infer blocking CAD_GEOMETRY_INVALID from raw stderr substrings when no
+        # sentinel was parsed (env/display/loader crashes degrade to unavailable; real
+        # corrupt/empty STEP files emit LOP_STEP_JSON:{"status": "invalid"|"error"}).
         return findings, hard_failures, meta, analytic_digest, labeled_views
 
     status = payload.get("status")
@@ -3028,11 +3047,22 @@ def _pptx_slide_digests(path: Path, *, max_pages: int = 40) -> list[str] | None:
                 for elem in pres_root.iter():
                     if _xml_ns_and_local(elem.tag)[1] != "sldid":
                         continue
+                    # ``<p:sldId id="256" r:id="rId2"/>`` puts unqualified numeric ``id``
+                    # before relationships-namespaced ``r:id``; prefer the relationships
+                    # namespace (or an attribute value present in ``rid_to_target``).
                     rid = ""
+                    fallback_rid = ""
                     for ak, av in elem.attrib.items():
-                        if _xml_ns_and_local(ak)[1] == "id" and av.strip():
-                            rid = av.strip()
+                        ns, local = _xml_ns_and_local(ak)
+                        cand = av.strip()
+                        if local != "id" or not cand:
+                            continue
+                        if "relationships" in ns:
+                            rid = cand
                             break
+                        if not fallback_rid and cand in rid_to_target:
+                            fallback_rid = cand
+                    rid = rid or fallback_rid
                     tgt = rid_to_target.get(rid, "")
                     if not tgt:
                         continue
@@ -3244,18 +3274,20 @@ def _build_preflight_page_sheets(
     art_dir: Path,
     display_path: str,
     changed_pages: Sequence[int] = (),
+    total_pages: int | None = None,
     max_initial_images: int = 2,
     changed_note_out: list[str] | None = None,
 ) -> tuple[list[str], list[tuple[ImageContent, str]]]:
     """Assemble bounded single-page sheets (<=2), diff-prioritized high-res sheets, or grids."""
     sheet_paths: list[str] = []
     inline_candidates: list[tuple[ImageContent, str]] = []
-    total = len(saved_pages)
-    valid_changed = sorted({int(p) for p in changed_pages if 1 <= int(p) <= total})
+    saved_count = len(saved_pages)
+    display_total = max(saved_count, int(total_pages)) if total_pages is not None else saved_count
+    valid_changed = sorted({int(p) for p in changed_pages if 1 <= int(p) <= saved_count})
 
     # Diff-prioritized high-resolution mode for >6-page documents/decks where a
     # strict subset of slides/pages changed vs baseline.
-    if total > 6 and 0 < len(valid_changed) < total:
+    if display_total > 6 and 0 < len(valid_changed) < display_total:
         if len(valid_changed) <= 2:
             for idx, page_num in enumerate(valid_changed, start=1):
                 try:
@@ -3265,7 +3297,7 @@ def _build_preflight_page_sheets(
                     saved_sheet = _save_image_content(b_img, art_dir / f"sheet-changed-{idx:02d}")
                     sheet_paths.append(str(saved_sheet))
                     inline_candidates.append(
-                        (b_img, f"{display_path} p{page_num}/{total} [changed]")
+                        (b_img, f"{display_path} p{page_num}/{display_total} [changed]")
                     )
                 except Exception:  # noqa: BLE001
                     continue
@@ -3327,7 +3359,7 @@ def _build_preflight_page_sheets(
                 )
                 saved_sheet = _save_image_content(b_img, art_dir / f"sheet-{idx:02d}")
                 sheet_paths.append(str(saved_sheet))
-                inline_candidates.append((b_img, f"{display_path} p{idx}/{len(saved_pages)}"))
+                inline_candidates.append((b_img, f"{display_path} p{idx}/{display_total}"))
             except Exception:  # noqa: BLE001
                 continue
         return sheet_paths, inline_candidates
@@ -4031,6 +4063,7 @@ def _preflight_render_one(
                             art_dir=art_dir,
                             display_path=display_path,
                             changed_pages=changed_pages,
+                            total_pages=total_pages,
                             changed_note_out=changed_slide_notes_local,
                         )
                         if suffix in (".pptx", ".pptm", ".odp"):
@@ -4113,6 +4146,7 @@ def _preflight_render_one(
                         art_dir=art_dir,
                         display_path=display_path,
                         changed_pages=changed_pages_pdf,
+                        total_pages=total_pages,
                         changed_note_out=changed_slide_notes_local,
                     )
 

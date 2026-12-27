@@ -22,6 +22,7 @@ filesystem/git delta scans.
 from __future__ import annotations
 
 import ast
+import fnmatch
 import hashlib
 import os
 import re
@@ -3083,8 +3084,12 @@ def _is_python_verify_invocation(
         if tok == "-c":
             if idx + 1 >= n:
                 return False
+            if _CMD_SUB_PLACEHOLDER in args[idx + 1]:
+                return False
             return not _is_mutating_eval_code(args[idx + 1])
         if tok.startswith("-c") and len(tok) > 2:
+            if _CMD_SUB_PLACEHOLDER in tok[2:]:
+                return False
             return not _is_mutating_eval_code(tok[2:])
         if tok in {"-W", "-X"}:
             idx += 2
@@ -3096,7 +3101,8 @@ def _is_python_verify_invocation(
         # or stdin heredoc (``python3 - <<'PY'``) whose body is non-mutating.
         if tok == "-":
             return bool(heredoc_bodies) and all(
-                not _is_mutating_eval_code(body) for body in heredoc_bodies
+                _CMD_SUB_PLACEHOLDER not in body and not _is_mutating_eval_code(body)
+                for body in heredoc_bodies
             )
         script_path = Path(tok)
         script_name = script_path.name.lower()
@@ -3109,7 +3115,10 @@ def _is_python_verify_invocation(
         return False
     # Bare ``python3 <<'PY'`` (no script or -c argument; heredoc piped on stdin).
     if heredoc_bodies:
-        return all(not _is_mutating_eval_code(body) for body in heredoc_bodies)
+        return all(
+            _CMD_SUB_PLACEHOLDER not in body and not _is_mutating_eval_code(body)
+            for body in heredoc_bodies
+        )
     return False
 
 
@@ -3475,6 +3484,81 @@ def _is_readonly_xprop_args(args: Sequence[str]) -> bool:
     return True
 
 
+_XDOTOOL_SINGLE_WINDOW_QUERY_SUBS: frozenset[str] = frozenset(
+    {"getwindowgeometry", "getwindowpid", "getwindowname"}
+)
+_XPROP_VALUE_FLAGS: frozenset[str] = frozenset(
+    {"-display", "-d", "-name", "-font", "-len", "-format"}
+)
+
+
+def _is_segment_cmdsub_allowed(
+    words: Sequence[str],
+    cmd: str,
+    rest: Sequence[str],
+    *,
+    segment: Sequence[_ShellToken],
+    heredoc_bodies: Sequence[str] = (),
+) -> bool:
+    """Enforce a strict value-position allowlist whenever ``_CMD_SUB_PLACEHOLDER`` appears.
+
+    Fail closed for all commands except verified non-flag value slots on
+    ``xprop -id $(...)``, single-window ``xdotool`` queries, and redirect-free
+    ``echo``/``printf``, preventing ``$(...)`` flag/code injection into read-only
+    parsers (``python3 -c``, ``awk``, ``sed``, ``find``, ``curl``, ``git``, etc.).
+    """
+    if any(_CMD_SUB_PLACEHOLDER in body for body in heredoc_bodies):
+        return False
+    if not any(_CMD_SUB_PLACEHOLDER in w for w in words):
+        return True
+    # Reject placeholder inside env assignments, command wrappers, or the binary name.
+    prefix_len = len(words) - len(rest)
+    if any(_CMD_SUB_PLACEHOLDER in w for w in words[:prefix_len]):
+        return False
+    if cmd == "xprop":
+        idx = 0
+        n = len(rest)
+        saw_id_sub = False
+        while idx < n:
+            tok = rest[idx]
+            if tok == "-id":
+                if idx + 1 >= n:
+                    return False
+                val = rest[idx + 1]
+                if _CMD_SUB_PLACEHOLDER in val:
+                    if val != _CMD_SUB_PLACEHOLDER:
+                        return False
+                    saw_id_sub = True
+                idx += 2
+                continue
+            if tok in _XPROP_VALUE_FLAGS:
+                if idx + 1 >= n or _CMD_SUB_PLACEHOLDER in rest[idx + 1]:
+                    return False
+                idx += 2
+                continue
+            if _CMD_SUB_PLACEHOLDER in tok:
+                return False
+            idx += 1
+        return saw_id_sub
+    if cmd == "xdotool":
+        if len(rest) < 2 or rest[0].lower() not in _XDOTOOL_SINGLE_WINDOW_QUERY_SUBS:
+            return False
+        sub = rest[0].lower()
+        middle = rest[1:-1]
+        if middle:
+            if sub != "getwindowgeometry" or any(m.lower() != "--shell" for m in middle):
+                return False
+        return rest[-1] == _CMD_SUB_PLACEHOLDER
+    if cmd in {"echo", "printf"}:
+        if cmd == "printf" and any(tok == "-v" or tok.startswith("-v") for tok in rest):
+            return False
+        _w, has_any_redirect = _extract_segment_words_and_check_redirects(
+            segment, allow_temp_redirects=False
+        )
+        return not has_any_redirect
+    return False
+
+
 def _is_readonly_xdotool_args(args: Sequence[str]) -> bool:
     """Return True strictly for read-only ``xdotool`` query commands (rejects chained mutations)."""
     if not args:
@@ -3503,7 +3587,16 @@ def _is_readonly_xdotool_args(args: Sequence[str]) -> bool:
         if low in _XDOTOOL_BOOL_FLAGS:
             idx += 1
             continue
-        if tok == _CMD_SUB_PLACEHOLDER or _XDOTOOL_WINID_RE.match(tok):
+        if tok == _CMD_SUB_PLACEHOLDER:
+            if (
+                args[0].lower() not in _XDOTOOL_SINGLE_WINDOW_QUERY_SUBS
+                or idx != n - 1
+                or any(m.lower() != "--shell" for m in args[1:-1])
+            ):
+                return False
+            idx += 1
+            continue
+        if _XDOTOOL_WINID_RE.match(tok):
             idx += 1
             continue
         if in_search and not tok.startswith("-"):
@@ -3557,6 +3650,12 @@ def _is_temp_only_rm_args(
             scratch_root = scratchpad_dir.expanduser().resolve()
         except OSError:
             scratch_root = scratchpad_dir.expanduser()
+    cwd_root: Path | None = None
+    if cwd is not None:
+        try:
+            cwd_root = cwd.expanduser().resolve()
+        except OSError:
+            cwd_root = Path(os.path.abspath(str(cwd.expanduser())))
 
     resolve_base = base_cwd if base_cwd is not None else cwd
     for raw_p in paths:
@@ -3592,6 +3691,27 @@ def _is_temp_only_rm_args(
                 not glob_parts or glob_parts[0] in {"*", "**", "*.*"}
             ):
                 return False
+            # Reject any glob whose static parent is an ancestor of ``cwd_root``
+            # whenever the glob could match an ancestor component of ``cwd_root``
+            # (e.g. ``rm -rf /tmp/.../proj*`` when ``cwd`` is ``/tmp/.../project/subdir``).
+            if cwd_root is not None:
+                try:
+                    if cwd_root == resolved_prefix:
+                        return False
+                    if cwd_root.is_relative_to(resolved_prefix):
+                        rel_parts = cwd_root.relative_to(resolved_prefix).parts
+                        for g_idx, g_part in enumerate(glob_parts):
+                            if g_part == "**" or "[" in g_part:
+                                return False
+                            if g_idx >= len(rel_parts):
+                                return False
+                            if fnmatch.fnmatchcase(rel_parts[g_idx].lower(), g_part.lower()):
+                                if g_idx == len(glob_parts) - 1 or g_idx == len(rel_parts) - 1:
+                                    return False
+                                continue
+                            break
+                except ValueError:
+                    pass
             continue
 
         if not _is_temp_or_scratchpad_path(
@@ -3601,7 +3721,79 @@ def _is_temp_only_rm_args(
         resolved = _resolve_lexical_path(expanded, resolve_base)
         if resolved in temp_roots or (scratch_root is not None and resolved == scratch_root):
             return False
+        # Never allow deleting ``cwd`` or any ancestor directory of ``cwd`` (e.g. when
+        # ``cwd`` lives under ``/tmp`` or pytest ``tmp_path``).
+        if cwd_root is not None:
+            try:
+                if cwd_root == resolved or cwd_root.is_relative_to(resolved):
+                    return False
+            except ValueError:
+                pass
+        if scratch_root is not None:
+            try:
+                if scratch_root.is_relative_to(resolved):
+                    return False
+            except ValueError:
+                pass
     return True
+
+
+def _is_temp_only_rm_cleanup_command(
+    command: str,
+    *,
+    cwd: Path | None = None,
+    scratchpad_dir: Path | None = None,
+) -> bool:
+    """Return True when ``command`` consists solely of neutral setup + temp-only ``rm``.
+
+    Used to preserve ``post_last_mutation_read_checks`` across benign temp/scratchpad
+    cleanup without resetting PLR and without minting fake verification credit.
+    Only propagates ``cd`` targets across ``&&`` (never ``;``, ``||``, ``|``, ``&``, or ``\\n``).
+    """
+    stripped = command.strip()
+    if not stripped or _has_command_substitution(stripped):
+        return False
+    try:
+        tokens = _tokenize_shell(stripped)
+    except ValueError:
+        return False
+    segments_with_ops = _split_shell_segments_with_ops(tokens)
+    if not segments_with_ops:
+        return False
+    cd_strict_cwd: Path | None = cwd
+    saw_temp_rm = False
+    for preceding_op, segment in segments_with_ops:
+        if preceding_op is not None and preceding_op != "&&":
+            cd_strict_cwd = cwd
+        words, has_mutating_redirect = _extract_segment_words_and_check_redirects(
+            segment,
+            allow_temp_redirects=False,
+            cwd=cwd,
+            base_cwd=cd_strict_cwd,
+            scratchpad_dir=scratchpad_dir,
+        )
+        if has_mutating_redirect:
+            return False
+        unwrapped = _unwrap_shell_verify_command(words)
+        if unwrapped is None:
+            continue
+        cmd, rest = unwrapped
+        if cmd in _SHELL_NEUTRAL_SETUP_BINS:
+            if cmd == "cd":
+                new_dir = _resolve_static_cd_target(
+                    rest, cwd=cwd, effective_cwd=cd_strict_cwd, scratchpad_dir=scratchpad_dir
+                )
+                cd_strict_cwd = new_dir if new_dir is not None else cwd
+            continue
+        if cmd == "rm":
+            if not _is_temp_only_rm_args(
+                rest, cwd=cwd, base_cwd=cd_strict_cwd, scratchpad_dir=scratchpad_dir
+            ):
+                return False
+            saw_temp_rm = True
+            continue
+        return False
+    return saw_temp_rm
 
 
 def _resolve_static_cd_target(
@@ -3707,10 +3899,6 @@ def _is_verification_segment_words(
         return _is_readonly_xprop_args(rest)
     if cmd == "xdotool":
         return _is_readonly_xdotool_args(rest)
-    if cmd == "rm":
-        return _is_temp_only_rm_args(
-            rest, cwd=cwd, base_cwd=base_cwd, scratchpad_dir=scratchpad_dir
-        )
     if cmd == "pdfimages":
         return any(tok == "-list" for tok in rest)
     if cmd == "unzip":
@@ -3840,9 +4028,12 @@ def _is_verification_shell_command(
     heredoc_cursor = 0
     saw_check_segment = False
     effective_cwd: Path | None = base_cwd if base_cwd is not None else cwd
+    cd_strict_cwd: Path | None = base_cwd if base_cwd is not None else cwd
     for preceding_op, segment in segments_with_ops:
         if preceding_op in {"||", "|", "|&", "&"}:
             effective_cwd = cwd
+        if preceding_op is not None and preceding_op != "&&":
+            cd_strict_cwd = cwd
         seg_heredoc_count = sum(1 for tok in segment if tok.is_op and tok.value == "<<")
         seg_heredocs = heredoc_bodies[heredoc_cursor : heredoc_cursor + seg_heredoc_count]
         heredoc_cursor += seg_heredoc_count
@@ -3853,15 +4044,35 @@ def _is_verification_shell_command(
             return False
         unwrapped = _unwrap_shell_verify_command(words)
         if unwrapped is None:
+            if any(_CMD_SUB_PLACEHOLDER in w for w in words) or any(
+                _CMD_SUB_PLACEHOLDER in b for b in seg_heredocs
+            ):
+                return False
             continue
         cmd, rest = unwrapped
+        if not _is_segment_cmdsub_allowed(
+            words, cmd, rest, segment=segment, heredoc_bodies=seg_heredocs
+        ):
+            return False
         if cmd in _SHELL_NEUTRAL_SETUP_BINS:
             if cmd == "cd":
                 new_dir = _resolve_static_cd_target(
                     rest, cwd=cwd, effective_cwd=effective_cwd, scratchpad_dir=scratchpad_dir
                 )
                 effective_cwd = new_dir if new_dir is not None else cwd
+                new_strict_dir = _resolve_static_cd_target(
+                    rest, cwd=cwd, effective_cwd=cd_strict_cwd, scratchpad_dir=scratchpad_dir
+                )
+                cd_strict_cwd = new_strict_dir if new_strict_dir is not None else cwd
             continue
+        if cmd == "rm":
+            if _is_temp_only_rm_args(
+                rest, cwd=cwd, base_cwd=cd_strict_cwd, scratchpad_dir=scratchpad_dir
+            ):
+                # Neutral temp/scratchpad cleanup: allowed alongside real verification
+                # segments, but never mints verification credit on its own.
+                continue
+            return False
         if _is_read_only_shell_segment_words(cmd, rest) or _is_verification_segment_words(
             cmd,
             rest,
@@ -3894,8 +4105,12 @@ def _extract_python_inline_or_scratch_body(
             idx += 1
             break
         if tok == "-c":
-            return args[idx + 1] if idx + 1 < n else None
+            if idx + 1 >= n or _CMD_SUB_PLACEHOLDER in args[idx + 1]:
+                return None
+            return args[idx + 1]
         if tok.startswith("-c") and len(tok) > 2:
+            if _CMD_SUB_PLACEHOLDER in tok[2:]:
+                return None
             return tok[2:]
         if tok == "-m" or tok.startswith("-m"):
             return None
@@ -3906,7 +4121,9 @@ def _extract_python_inline_or_scratch_body(
             idx += 1
             continue
         if tok == "-":
-            return "\n".join(heredoc_bodies) if heredoc_bodies else None
+            if not heredoc_bodies or any(_CMD_SUB_PLACEHOLDER in b for b in heredoc_bodies):
+                return None
+            return "\n".join(heredoc_bodies)
         if _is_temp_or_scratchpad_path(
             tok, cwd=cwd, base_cwd=base_cwd, scratchpad_dir=scratchpad_dir
         ):
@@ -3920,7 +4137,9 @@ def _extract_python_inline_or_scratch_body(
             except OSError:
                 return None
         return None
-    return "\n".join(heredoc_bodies) if heredoc_bodies else None
+    if not heredoc_bodies or any(_CMD_SUB_PLACEHOLDER in b for b in heredoc_bodies):
+        return None
+    return "\n".join(heredoc_bodies)
 
 
 def _is_inspectable_python_or_status_bash(
@@ -3960,9 +4179,12 @@ def _is_inspectable_python_or_status_bash(
     heredoc_cursor = 0
     saw_inspect = False
     effective_cwd: Path | None = cwd
+    cd_strict_cwd: Path | None = cwd
     for preceding_op, segment in segments_with_ops:
         if preceding_op in {"||", "|", "|&", "&"}:
             effective_cwd = cwd
+        if preceding_op is not None and preceding_op != "&&":
+            cd_strict_cwd = cwd
         seg_heredoc_count = sum(1 for tok in segment if tok.is_op and tok.value == "<<")
         seg_heredocs = heredoc_bodies[heredoc_cursor : heredoc_cursor + seg_heredoc_count]
         heredoc_cursor += seg_heredoc_count
@@ -3977,15 +4199,34 @@ def _is_inspectable_python_or_status_bash(
             return False
         unwrapped = _unwrap_shell_verify_command(words)
         if unwrapped is None:
+            if any(_CMD_SUB_PLACEHOLDER in w for w in words) or any(
+                _CMD_SUB_PLACEHOLDER in b for b in seg_heredocs
+            ):
+                return False
             continue
         cmd, rest = unwrapped
+        if not _is_segment_cmdsub_allowed(
+            words, cmd, rest, segment=segment, heredoc_bodies=seg_heredocs
+        ):
+            return False
         if cmd in _SHELL_NEUTRAL_SETUP_BINS:
             if cmd == "cd":
                 new_dir = _resolve_static_cd_target(
                     rest, cwd=cwd, effective_cwd=effective_cwd, scratchpad_dir=scratchpad_dir
                 )
                 effective_cwd = new_dir if new_dir is not None else cwd
+                new_strict_dir = _resolve_static_cd_target(
+                    rest, cwd=cwd, effective_cwd=cd_strict_cwd, scratchpad_dir=scratchpad_dir
+                )
+                cd_strict_cwd = new_strict_dir if new_strict_dir is not None else cwd
             continue
+        if cmd == "rm":
+            if _is_temp_only_rm_args(
+                rest, cwd=cwd, base_cwd=cd_strict_cwd, scratchpad_dir=scratchpad_dir
+            ):
+                # Neutral temp/scratchpad cleanup: never sets saw_inspect on its own.
+                continue
+            return False
         if _is_read_only_shell_segment_words(cmd, rest) or _is_verification_segment_words(
             cmd,
             rest,
@@ -4019,7 +4260,9 @@ def _is_inspectable_python_or_status_bash(
     return saw_inspect
 
 
-_TRIVIAL_TRAILING_SHELL_BINS: frozenset[str] = frozenset({"echo", "printf", "true", ":", "sleep"})
+_TRIVIAL_TRAILING_SHELL_BINS: frozenset[str] = frozenset(
+    {"echo", "printf", "true", ":", "sleep", "rm"}
+)
 
 
 def _has_trailing_verification_segment(
@@ -4072,11 +4315,16 @@ def _has_trailing_verification_segment(
 
     # Propagate static ``cd`` targets forward so trailing segments know effective_cwd.
     effective_cwds: list[Path | None] = []
+    strict_cwds: list[Path | None] = []
     eff_cwd: Path | None = cwd
+    strict_cwd: Path | None = cwd
     for op, chain_toks, _c_heredocs in chains:
         if op in {"||", "&"}:
             eff_cwd = cwd
+        if op is not None and op != "&&":
+            strict_cwd = cwd
         effective_cwds.append(eff_cwd)
+        strict_cwds.append(strict_cwd)
         pipe_segs = _split_shell_segments(chain_toks)
         if len(pipe_segs) == 1:
             words, has_redir = _extract_segment_words_and_check_redirects(
@@ -4088,6 +4336,10 @@ def _has_trailing_verification_segment(
                     unwrapped[1], cwd=cwd, effective_cwd=eff_cwd, scratchpad_dir=scratchpad_dir
                 )
                 eff_cwd = new_dir if new_dir is not None else cwd
+                new_strict = _resolve_static_cd_target(
+                    unwrapped[1], cwd=cwd, effective_cwd=strict_cwd, scratchpad_dir=scratchpad_dir
+                )
+                strict_cwd = new_strict if new_strict is not None else cwd
 
     # Walk backward from the final chain across strict sequential connectors.
     saw_substantive_trailing = False
@@ -4096,13 +4348,14 @@ def _has_trailing_verification_segment(
         if op not in {"&&", ";", "\n"}:
             break
         chain_cwd = effective_cwds[idx]
+        chain_strict_cwd = strict_cwds[idx]
         pipe_segs = _split_shell_segments(chain_toks)
         if not pipe_segs:
             continue
         chain_ok = True
         chain_substantive = False
         hc_pos = 0
-        for p_seg in pipe_segs:
+        for p_idx, p_seg in enumerate(pipe_segs):
             p_hc = sum(1 for t in p_seg if t.is_op and t.value == "<<")
             p_bodies = c_heredocs[hc_pos : hc_pos + p_hc]
             hc_pos += p_hc
@@ -4124,6 +4377,15 @@ def _has_trailing_verification_segment(
                 continue
             cmd, rest = unwrapped
             if cmd in _SHELL_NEUTRAL_SETUP_BINS:
+                continue
+            if cmd == "rm":
+                # Only propagate cd across ``&&`` (never ``|`` inside a pipeline either).
+                rm_base = chain_strict_cwd if p_idx == 0 else cwd
+                if not _is_temp_only_rm_args(
+                    rest, cwd=cwd, base_cwd=rm_base, scratchpad_dir=scratchpad_dir
+                ):
+                    chain_ok = False
+                    break
                 continue
             is_ro = _is_read_only_shell_segment_words(cmd, rest) or _is_verification_segment_words(
                 cmd,
@@ -5438,12 +5700,31 @@ def _is_dynamic_readonly_git_subprocess(elts: Sequence[ast.expr]) -> bool:
         return False
     for tail in elts[idx:]:
         piece = _extract_constant_str(tail)
-        if piece is None:
+        if piece is not None:
+            if piece in _GIT_SUBPROCESS_DISALLOWED_FLAGS or piece.startswith(
+                ("--output=", "--exec=", "--upload-pack=", "-o")
+            ):
+                return False
             continue
-        if piece in _GIT_SUBPROCESS_DISALLOWED_FLAGS or piece.startswith(
-            ("--output=", "--exec=", "--upload-pack=", "-o")
+        # Reject flag-prefixed dynamic strings (e.g. ``f"--output={p}"``, ``f"-o{p}"``,
+        # ``"--output=" + p``, or ``"--output={}".format(p)``).
+        if isinstance(tail, ast.JoinedStr) and tail.values:
+            first = tail.values[0]
+            if isinstance(first, ast.Constant) and isinstance(first.value, str):
+                if first.value.startswith("-"):
+                    return False
+        elif isinstance(tail, ast.BinOp) and isinstance(tail.op, ast.Add):
+            left_str = _extract_constant_str(tail.left)
+            if left_str is not None and left_str.startswith("-"):
+                return False
+        elif (
+            isinstance(tail, ast.Call)
+            and isinstance(tail.func, ast.Attribute)
+            and tail.func.attr == "format"
         ):
-            return False
+            fmt_str = _extract_constant_str(tail.func.value)
+            if fmt_str is not None and fmt_str.startswith("-"):
+                return False
     return True
 
 
@@ -6054,6 +6335,8 @@ def _extract_bash_path_candidates(
     shell_vars = _extract_simple_shell_vars(command, home_str=home_str)
     if scratchpad_dir is not None and "LOCAL_OPERATOR_SCRATCHPAD" not in shell_vars:
         shell_vars["LOCAL_OPERATOR_SCRATCHPAD"] = str(scratchpad_dir)
+    if "TMPDIR" not in shell_vars:
+        shell_vars["TMPDIR"] = tempfile.gettempdir()
     effective_cwd: Path | None = cwd
 
     def _expand(raw: str) -> str:
@@ -6256,7 +6539,11 @@ def _extract_bash_path_candidates(
                     src_expanded = _expand(segment[tok_i].value).strip().strip("\"'")
                     stem = Path(src_expanded).stem if src_expanded else ""
                     if stem:
-                        _add(os.path.join(soffice_outdir, f"{stem}.{out_ext}"), True)
+                        _add(
+                            os.path.join(soffice_outdir, f"{stem}.{out_ext}"),
+                            True,
+                            apply_cwd=True,
+                        )
 
         # Classify positional tokens by command semantics.
         for pos_rank, tok_i in enumerate(positionals):
@@ -7821,7 +8108,17 @@ class ExecutionArtifactLedger:
                     scratchpad_dir=self._scratchpad_dir,
                 )
             )
-            is_inspect_cmd = is_verification_cmd or is_inspect_bash
+            is_temp_rm_cleanup = (
+                is_mutating_cmd
+                and not is_verification_cmd
+                and not is_inspect_bash
+                and _is_temp_only_rm_cleanup_command(
+                    command,
+                    cwd=self._cwd,
+                    scratchpad_dir=self._scratchpad_dir,
+                )
+            )
+            is_inspect_cmd = is_verification_cmd or is_inspect_bash or is_temp_rm_cleanup
             pre_step_mtimes = dict(self._mutated_file_mtimes) if is_inspect_cmd else {}
             pre_step_sizes = dict(self._mutated_file_sizes) if is_inspect_cmd else {}
             step_mutated_deliverable = False
@@ -7862,6 +8159,24 @@ class ExecutionArtifactLedger:
             ):
                 step_mutated_deliverable = True
             if is_mutating_cmd:
+                # Non-verification python/status bash scripts require real
+                # pre-step directory-mtime provenance so disk-delta cleanliness
+                # is positively proven (never inferred on synthetic ledger calls).
+                has_delta_proof = bool(pre_step_dir_mtimes)
+                is_pure_verify_pass = (
+                    (is_verification_cmd or (is_inspect_bash and has_delta_proof))
+                    and had_prior_mutation
+                    and not command_failed
+                    and not step_mutated_deliverable
+                )
+                is_neutral_temp_cleanup = (
+                    is_temp_rm_cleanup and not command_failed and not step_mutated_deliverable
+                )
+                if is_neutral_temp_cleanup:
+                    # Neutral temp/scratchpad-only cleanup (like B1 scratchpad write):
+                    # preserves post_last_mutation_read_checks without resetting or
+                    # minting fake verification credit.
+                    return
                 self._file_mutation_count += 1
                 self._indirect_mutation_count += 1
                 self._last_indirect_mutation_seq = self._step_seq
@@ -7874,17 +8189,6 @@ class ExecutionArtifactLedger:
                         raw_summary=stored,
                         exit_status=exit_status,
                     )
-                )
-                # Non-verification python/status bash scripts require real
-                # pre-step directory-mtime provenance so disk-delta cleanliness
-                # is positively proven (never inferred on synthetic ledger calls).
-                has_delta_proof = bool(pre_step_dir_mtimes)
-                is_pure_verify_pass = (
-                    is_inspect_cmd
-                    and (is_verification_cmd or has_delta_proof)
-                    and had_prior_mutation
-                    and not command_failed
-                    and not step_mutated_deliverable
                 )
                 if is_pure_verify_pass:
                     self._note_post_mutation_read_check(is_error)
