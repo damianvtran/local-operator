@@ -21,11 +21,13 @@ import asyncio
 import base64
 import hashlib
 import json
+import logging
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import types
 from pathlib import Path
@@ -240,6 +242,334 @@ def test_the_static_check_is_cached_per_process_and_snapshot() -> None:
     # A recycled pid (new pidversion) is a different process: re-checked.
     assert verifier.verify(_token(pidversion=_PIDVERSION + 1)).ok
     assert backend.static_calls == 2
+
+
+class _ConcurrentBackend(_Backend):
+    """Thread-safe ``_Backend`` with call counters and an optional static-check gate.
+
+    A slow or gated ``static_bundle_status`` stands in for the nested-bundle
+    ``SecStaticCodeCheckValidity`` that stampeded on cold attach (incident a-ff11).
+    Gate waits are bounded so a failing test reports instead of hanging.
+    """
+
+    def __init__(self, *, static_delay: float = 0.2) -> None:
+        super().__init__()
+        self.static_delay = static_delay
+        self.static_gate: threading.Event | None = None
+        self.static_started = threading.Event()
+        self.guest_calls = 0
+        self.start_calls = 0
+        self.exec_calls = 0
+        self.live_main_calls = 0
+        self.max_static_in_flight = 0
+        self._static_in_flight = 0
+        self._counts_lock = threading.Lock()
+        self.facts_by_pid: dict[int, GuestFacts] = {}
+
+    def guest_facts(self, token: bytes) -> GuestFacts:
+        pid, _ = app_attest.parse_token(token)
+        with self._counts_lock:
+            self.guest_calls += 1
+        return self.facts_by_pid.get(pid, self.facts)
+
+    def process_start(self, pid: int) -> float | None:
+        with self._counts_lock:
+            self.start_calls += 1
+        return super().process_start(pid)
+
+    def static_bundle_status(self, bundle: str) -> int:
+        with self._counts_lock:
+            self.static_calls += 1
+            self._static_in_flight += 1
+            self.max_static_in_flight = max(self.max_static_in_flight, self._static_in_flight)
+        try:
+            self.static_started.set()
+            if self.static_gate is not None:
+                self.static_gate.wait(timeout=5.0)
+            if self.static_delay:
+                time.sleep(self.static_delay)
+            return self.static_status
+        finally:
+            with self._counts_lock:
+                self._static_in_flight -= 1
+
+    def exec_path(self, pid: int) -> str:
+        with self._counts_lock:
+            self.exec_calls += 1
+        return super().exec_path(pid)
+
+    def live_main_executable(self, token: bytes) -> str | None:
+        with self._counts_lock:
+            self.live_main_calls += 1
+        return super().live_main_executable(token)
+
+
+class _CtimeSource:
+    """Thread-safe ``newest_ctime`` stand-in with a call counter and live value."""
+
+    def __init__(self, value: float = 500.0) -> None:
+        self.value = value
+        self.calls = 0
+        self._lock = threading.Lock()
+
+    def __call__(self, bundle: Path) -> float:
+        with self._lock:
+            self.calls += 1
+            return self.value
+
+
+def _verify_all(verifier: AppAttestVerifier, tokens: list[bytes]) -> list[app_attest.Verdict]:
+    """Call ``verify`` for every token on simultaneous threads behind a barrier."""
+    barrier = threading.Barrier(len(tokens))
+    results: list[app_attest.Verdict | None] = [None] * len(tokens)
+
+    def run(index: int, token: bytes) -> None:
+        barrier.wait(timeout=5.0)
+        results[index] = verifier.verify(token)
+
+    threads = [threading.Thread(target=run, args=(i, tok)) for i, tok in enumerate(tokens)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=15.0)
+    assert not any(t.is_alive() for t in threads), "verify threads hung"
+    assert all(r is not None for r in results)
+    return [r for r in results if r is not None]
+
+
+def test_concurrent_cold_verifies_coalesce_into_one_static_check() -> None:
+    """Cold-cache stampede regression (incident a-ff11, session 18edd73642f3).
+
+    On a fresh runtime the desktop's warmer (``asks.list``) and its click prover
+    (``dial``) call ``verify`` concurrently against an empty ``_static_cache``.
+    They must share ONE nested static check, never one per dial, while each
+    caller still pays for its own per-token checks.
+    """
+    n = 8
+    backend = _ConcurrentBackend(static_delay=0.2)
+    ctime = _CtimeSource(500.0)
+    verifier = _verifier(backend, ctime=ctime)
+
+    results = _verify_all(verifier, [_token()] * n)
+
+    assert results == [app_attest.Verdict(True, "ok", _PID)] * n
+    assert backend.static_calls == 1
+    assert backend.max_static_in_flight == 1
+    # Per-token verification is NEVER coalesced: every caller checks its own
+    # start time, guest facts/DR/flags/entitlements and step-6 vnode paths.
+    assert backend.guest_calls == n
+    assert backend.start_calls == n
+    assert backend.exec_calls == n
+    assert backend.live_main_calls == n
+    # 2 walks bracket the one static check (before/after); each of the N-1
+    # coalesced callers also runs the cached branch's baseline equality check.
+    assert ctime.calls == n + 1
+
+
+def test_warm_verifies_do_not_block_on_an_unrelated_cold_fill() -> None:
+    """A cached key returns while a different key's cold static check is blocked."""
+    backend = _ConcurrentBackend(static_delay=0.0)
+    verifier = _verifier(backend)
+    warm_pid, cold_pid = _PID, _PID + 1
+    assert verifier.verify(_token(pid=warm_pid)).ok
+
+    gate = threading.Event()
+    backend.static_gate = gate
+    cold_results: list[app_attest.Verdict] = []
+    cold_thread = threading.Thread(
+        target=lambda: cold_results.append(verifier.verify(_token(pid=cold_pid)))
+    )
+    cold_thread.start()
+    try:
+        assert backend.static_started.wait(timeout=5.0)
+        warm_results: list[app_attest.Verdict] = []
+        warm_thread = threading.Thread(
+            target=lambda: warm_results.append(verifier.verify(_token(pid=warm_pid)))
+        )
+        warm_thread.start()
+        warm_thread.join(timeout=2.0)
+        assert not warm_thread.is_alive(), "warm caller blocked behind a cold fill"
+        assert warm_results == [app_attest.Verdict(True, "ok", warm_pid)]
+        assert cold_thread.is_alive()  # cold fill is still inside the gate
+        # 1 pre-warm fill + 1 in-flight cold fill: the warm hit added none.
+        assert backend.static_calls == 2
+    finally:
+        gate.set()
+        cold_thread.join(timeout=5.0)
+    assert not cold_thread.is_alive()
+    assert cold_results == [app_attest.Verdict(True, "ok", cold_pid)]
+
+
+def test_coalesced_waiters_refuse_when_ctime_changes_after_the_fill() -> None:
+    """Coalesced callers run the cached ctime check, not blind trust in the winner."""
+    backend = _ConcurrentBackend(static_delay=0.0)
+    gate = threading.Event()
+    backend.static_gate = gate
+    lock = threading.Lock()
+    calls = 0
+    current_ctime = 500.0
+
+    def ctime(bundle: Path) -> float:
+        nonlocal calls, current_ctime
+        with lock:
+            calls += 1
+            value = current_ctime
+            # Call 1 is the winner's `before`, call 2 its `after`. Mutate the
+            # tree right after `after` snapshots it: the winner's bracket holds
+            # and caches baseline 500.0, while every caller that runs the cached
+            # branch afterwards must see 501.0 and refuse.
+            if calls == 2:
+                current_ctime = 501.0
+            return value
+
+    verifier = _verifier(backend, ctime=ctime)
+    n = 6
+    results: list[app_attest.Verdict | None] = [None] * n
+
+    def run(index: int) -> None:
+        results[index] = verifier.verify(_token())
+
+    winner = threading.Thread(target=run, args=(0,))
+    winner.start()
+    try:
+        assert backend.static_started.wait(timeout=5.0)
+        # _static_cache is still empty while the winner is inside static_bundle_status.
+        waiters = [threading.Thread(target=run, args=(i,)) for i in range(1, n)]
+        for t in waiters:
+            t.start()
+        gate.set()
+        winner.join(timeout=10.0)
+        for t in waiters:
+            t.join(timeout=10.0)
+        assert not winner.is_alive()
+        assert not any(t.is_alive() for t in waiters)
+    finally:
+        gate.set()
+    assert results[0] == app_attest.Verdict(True, "ok", _PID)
+    assert results[1:] == [app_attest.Verdict(False, "modified-after-launch", _PID)] * (n - 1)
+    assert backend.static_calls == 1
+
+
+def test_concurrent_ctime_mutation_during_static_check_refuses_every_caller() -> None:
+    """A tree mutating across `before`/`after` refuses every concurrent caller."""
+    backend = _ConcurrentBackend(static_delay=0.02)
+    lock = threading.Lock()
+    current = 1000.0
+    moving = True
+
+    def moving_ctime(bundle: Path) -> float:
+        nonlocal current
+        with lock:
+            current += 1.0
+            return current
+
+    def read_ctime(bundle: Path) -> float:
+        if moving:
+            return moving_ctime(bundle)
+        return 2000.0
+
+    verifier = _verifier(backend, ctime=read_ctime)
+    results = _verify_all(verifier, [_token()] * 8)
+    assert results == [app_attest.Verdict(False, "modified-after-launch", _PID)] * 8
+    # A TOCTOU refusal is never cached as a permanent verdict: once the tree is
+    # stable and passes the static check, the genuine app verifies.
+    moving = False
+    assert verifier.verify(_token()) == app_attest.Verdict(True, "ok", _PID)
+
+
+def test_concurrent_refused_static_check_is_coalesced_and_never_ok() -> None:
+    """A failed nested static check is shared by cold callers and never returns ok."""
+    n = 8
+    backend = _ConcurrentBackend(static_delay=0.15)
+    backend.static_status = -67054
+    ctime = _CtimeSource(500.0)
+    verifier = _verifier(backend, ctime=ctime)
+
+    results = _verify_all(verifier, [_token()] * n)
+
+    assert results == [app_attest.Verdict(False, "static:-67054", _PID)] * n
+    assert backend.static_calls == 1
+    assert backend.guest_calls == n
+    assert ctime.calls == n + 1
+
+
+def test_concurrent_forged_guest_facts_refuse_while_a_cold_fill_is_blocked() -> None:
+    """Forged guest_facts refuse per token and never queue on a slow static fill."""
+    backend = _ConcurrentBackend(static_delay=0.0)
+    gate = threading.Event()
+    backend.static_gate = gate
+    verifier = _verifier(backend)
+
+    bad_dr = GuestFacts(
+        status=0, requirement_status=-67050, cs_flags=_GOOD_FLAGS, main_executable=_EXE
+    )
+    debugged = GuestFacts(
+        status=0,
+        requirement_status=0,
+        cs_flags=_GOOD_FLAGS | CS_DEBUGGED,
+        main_executable=_EXE,
+    )
+    bad_ent = GuestFacts(
+        status=0,
+        requirement_status=0,
+        cs_flags=_GOOD_FLAGS,
+        main_executable=_EXE,
+        entitlements=frozenset({app_attest.FORBIDDEN_ENTITLEMENTS[0]}),
+    )
+    forged_pids = [_PID + 10, _PID + 11, _PID + 12]
+    backend.facts_by_pid = dict(zip(forged_pids, [bad_dr, debugged, bad_ent]))
+
+    legit_results: list[app_attest.Verdict] = []
+    legit = threading.Thread(target=lambda: legit_results.append(verifier.verify(_token())))
+    legit.start()
+    try:
+        assert backend.static_started.wait(timeout=5.0)
+        forged = _verify_all(verifier, [_token(pid=p) for p in forged_pids])
+        assert [r.ok for r in forged] == [False, False, False]
+        assert [r.reason for r in forged] == [
+            "requirement:-67050",
+            f"debuggable:{_GOOD_FLAGS | CS_DEBUGGED:#x}",
+            "entitlement:allow-dyld-environment-variables",
+        ]
+        # None of the forged callers reached static_bundle_status.
+        assert backend.static_calls == 1
+        assert legit.is_alive()  # the legitimate cold fill is still gated
+    finally:
+        gate.set()
+        legit.join(timeout=5.0)
+    assert legit_results == [app_attest.Verdict(True, "ok", _PID)]
+
+    # Warm cache never bypasses guest_facts either: same pid, bad facts now.
+    backend.facts_by_pid[_PID] = bad_dr
+    assert verifier.verify(_token()) == app_attest.Verdict(False, "requirement:-67050", _PID)
+    assert backend.static_calls == 1
+
+
+def test_a_raising_static_fill_releases_the_single_flight_lock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An exception inside the cold fill must not strand later callers."""
+    backend = _ConcurrentBackend(static_delay=0.0)
+    calls = 0
+
+    def flaky_static(bundle: str) -> int:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("SecStaticCode failure")
+        return 0
+
+    monkeypatch.setattr(backend, "static_bundle_status", flaky_static)
+    verifier = _verifier(backend)
+    first = verifier.verify(_token())
+    assert first.ok is False and first.reason == "error:RuntimeError"
+
+    second_results: list[app_attest.Verdict] = []
+    second = threading.Thread(target=lambda: second_results.append(verifier.verify(_token())))
+    second.start()
+    second.join(timeout=5.0)
+    assert not second.is_alive(), "single-flight lock leaked across an exception"
+    assert second_results == [app_attest.Verdict(True, "ok", _PID)]
 
 
 def test_r1_m1_an_in_place_write_to_a_helper_after_the_first_verify_is_refused(
@@ -573,6 +903,39 @@ async def test_listener_records_frames_only_for_a_verified_peer(short_root: Path
     assert replies == [{"ok": False, "reason": "requirement:-67050"}]
     assert not bad.table.consume("sid-1", "a-1", "respond", {"q1": ["Yes"]}, [])
     await bad.close()
+
+
+@pytest.mark.asyncio
+async def test_accept_log_reports_verify_ms(
+    short_root: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The accept-time verdict log carries the end-to-end verify duration in ms."""
+
+    class _SlowVerifier:
+        def verify(self, token: bytes) -> app_attest.Verdict:
+            time.sleep(0.03)
+            return app_attest.Verdict(True, "ok", 1)
+
+    service = AttestService("sid-ms", verifier=_SlowVerifier(), token_of=lambda s: _token())
+    path = await service.start(short_root / "run")
+    assert path is not None
+    try:
+        with caplog.at_level(logging.INFO, logger=app_attest.__name__):
+            replies = await _dial(path, [])
+    finally:
+        await service.close()
+    assert replies == [{"ok": True}]
+
+    lines = [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == app_attest.__name__ and r.getMessage().startswith("attest: peer=")
+    ]
+    assert len(lines) == 1
+    fields = lines[0].split()
+    assert fields[:4] == ["attest:", "peer=1", "verdict=ok", "reason=ok"]
+    assert len(fields) == 5 and fields[4].startswith("verify_ms="), lines[0]
+    assert float(fields[4].partition("=")[2]) >= 15.0
 
 
 @pytest.mark.asyncio
