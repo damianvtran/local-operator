@@ -49012,7 +49012,7 @@ class Session:
                             "",
                             tool_calls_arguments=call_args_map,
                         )
-            await self._transcript.compact_file()
+            await self._transcript.compact_file(opportunistic=True)
         except OSError as exc:
             logger.warning("could not journal pruned tool outputs: %s", exc)
 
