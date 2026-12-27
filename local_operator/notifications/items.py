@@ -73,14 +73,20 @@ def open_asks(
     if unreadable is not None:
         kwargs["unreadable"] = unreadable
     rows = ask_store.index_asks(config_dir, include_orphans=True, **kwargs)
+    # One sessions root for the whole filter: building ``session_dir`` per row
+    # constructed Path objects per open ask on this polled read path.
+    sessions_root = os.path.join(os.fspath(config_dir), ask_store.SESSIONS_DIRNAME)
     return [
         row
         for row in rows
-        if ask_store.is_outstanding(row.get("status")) and _owner_present_or_gone(config_dir, row)
+        if ask_store.is_outstanding(row.get("status"))
+        and _owner_present_or_gone(config_dir, row, sessions_root)
     ]
 
 
-def _owner_present_or_gone(config_dir: Path | str, row: Mapping[str, Any]) -> bool:
+def _owner_present_or_gone(
+    config_dir: Path | str, row: Mapping[str, Any], sessions_root: str | None = None
+) -> bool:
     """Keep an ask whose conversation is here, or PROVABLY deleted; drop the rest.
 
     WHY (orphan-ask review round 1, Q-U1). The index reader used to unlink an
@@ -97,7 +103,10 @@ def _owner_present_or_gone(config_dir: Path | str, row: Mapping[str, Any]) -> bo
     from local_operator.asks import store as ask_store
 
     session_id = str(row.get("session_id") or "")
-    if ask_store.session_dir(Path(config_dir), session_id).is_dir():
+    if sessions_root is None:
+        sessions_root = os.path.join(os.fspath(config_dir), ask_store.SESSIONS_DIRNAME)
+    # ``session_id`` is an index filename stem, never a path with a separator.
+    if os.path.isdir(os.path.join(sessions_root, session_id)):
         return True
     from local_operator.asks.orphans import session_gone
 

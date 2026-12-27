@@ -46,8 +46,9 @@ import secrets
 import tempfile
 import threading
 import time
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Iterable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, NoReturn
 
 from local_operator.asks.surfaces import weakest_surface
 
@@ -1904,36 +1905,34 @@ def _scan_index(
     :func:`_shown_rows` copies only the rows it keeps. Nothing here may write to
     an entry.
 
-    Every call still does its own scan with its own stats, so no reader is
-    served anything older than its own request; that is why there is no
-    single-flight or time window here.
+    The raw listing comes from :func:`_scan_asks_directory`, which memoizes an
+    unchanged directory behind its own signature and coalesces concurrent
+    scans; the per-entry checks below (session directory present, TTL sweep,
+    ``include_orphans``, ``unreadable``) still run FRESH on every call against
+    the caller's own ``now``, so no caller is served a verdict older than its
+    own request.
     """
     root = Path(config_dir)
     directory = asks_dir(root)
+    directory_str = os.fspath(directory)
     stamp = now if now is not None else now_ms()
-    cache = _dir_cache()
-    skipped: set[str] | None = set() if unreadable is not None else None
     try:
-        scanned = cache.scan_entries(
-            directory,
-            _parse_entry_file,
-            suffix=".json",
-            skip_dotfiles=True,
-            copy_fn=None,
-            raise_on_error=True,
-            skipped=skipped,
-        )
+        scanned, skipped_names = _scan_asks_directory(directory_str)
     except OSError:
         if unreadable is not None:
             raise
         logger.warning("ask index: cannot list %s", directory, exc_info=True)
         return {}
-    if unreadable is not None and skipped:
-        unreadable.update(name.removesuffix(".json") for name in skipped)
+    if unreadable is not None and skipped_names:
+        unreadable.update(name.removesuffix(".json") for name in skipped_names)
     index: dict[str, Mapping[str, Any]] = {}
+    # One sessions root for the whole loop: ``session_dir(root, id)`` built two
+    # ``Path`` objects per entry, and pathlib construction was most of a warm
+    # scan's cost on a loaded host.
+    sessions_root = os.path.join(os.fspath(root), SESSIONS_DIRNAME)
     for name, entry in scanned:
         session_id = name[: -len(".json")]
-        exists = session_dir(root, session_id).is_dir()
+        exists = os.path.isdir(os.path.join(sessions_root, session_id))
         if not exists:
             if include_orphans and not entry_is_stale(entry, stamp, session_exists=True):
                 index[session_id] = entry
@@ -1945,10 +1944,221 @@ def _scan_index(
                 stale_path.unlink()
             except OSError:
                 pass
-            cache.invalidate(stale_path)
+            _dir_cache().invalidate(stale_path)
+            # The directory moved under the memo that produced this listing.
+            _INDEX_MEMOS.pop(directory_str, None)
             continue
         index[session_id] = entry
     return index
+
+
+# ---------------------------------------------------------------------------
+# Shared aggregate scan: directory-signature memo + single-flight
+# ---------------------------------------------------------------------------
+#
+# WHY. The desktop polls the aggregate readers (``/v1/desktop/asks``,
+# ``/v1/desktop/sessions`` whose urgent-ask extras call ``open_asks``, the
+# approvals and notifications routes, Team Bridge) from many worker threads at
+# once, and every call used to scan the whole ``asks/`` directory: 61 files on
+# a real store, one stat and one shared-lock cache lookup each. A burst of
+# those polls therefore repeated the same scan N times and convoyed on the stat
+# cache's single lock, starving the same worker pool that session opens use.
+# Two layers fix that no caller is served anything older than its own request:
+#
+# 1. DIRECTORY-SIGNATURE MEMO. A scan records the ``asks/`` directory's own
+#    signature (dev, ino, mtime, ctime) taken BEFORE it lists the files --
+#    stat-before-read, as StatFileCache does per file. Entries are only ever
+#    published by ``write_entry`` (staged write + ``os.replace``) or removed by
+#    an unlink, and both move that directory timestamp, so a later call whose
+#    own ``os.stat`` sees the same signature reuses the entries with no scandir
+#    and no per-file stats. Filesystem timestamps can be coarse (Linux jiffies),
+#    so a directory whose timestamp is within ``_DIR_MEMO_QUIET_NS`` of the scan
+#    is "racy" and is rescanned until it has been quiet: a change made after the
+#    recorded stat is then guaranteed to carry a newer timestamp than it.
+# 2. SINGLE-FLIGHT WITH A FOLLOW-UP. Concurrent scans of the same directory
+#    share one run: the first caller scans, every caller that arrives while a
+#    run is under way waits for it and shares the NEXT run (the ``SharedReads``
+#    pattern of ``server/utils/shared_reads.py``), so each caller's state comes
+#    from a directory stat taken after it asked -- a check of its own.
+
+#: How long the asks directory must have been quiet before its signature is
+#: trusted to mean "unchanged since that scan". Wider than the coarsest
+#: filesystem timestamp granularity (Linux jiffies, <= 10 ms), so a change made
+#: after the recorded stat always carries a newer timestamp.
+_DIR_MEMO_QUIET_NS = 100_000_000
+
+_ScanResult = tuple[tuple[tuple[str, Mapping[str, Any]], ...], frozenset[str]]
+_EMPTY_SCAN: _ScanResult = ((), frozenset())
+
+
+class _DirMemo:
+    """The last raw scan of one asks directory and the signature it started from.
+
+    ``sig`` is ``None`` for a memorized ABSENT directory: a stat that failed
+    with ``FileNotFoundError`` is itself the evidence, and any later stat that
+    succeeds simply misses the memo.
+    """
+
+    __slots__ = ("entries", "quiet", "sig", "skipped")
+
+    def __init__(
+        self,
+        sig: tuple[int, int, int, int] | None,
+        quiet: bool,
+        entries: tuple[tuple[str, Mapping[str, Any]], ...],
+        skipped: frozenset[str],
+    ) -> None:
+        self.sig = sig
+        self.quiet = quiet
+        self.entries = entries
+        self.skipped = skipped
+
+
+class _ScanFlight:
+    """One in-flight (or queued) scan that concurrent callers wait on."""
+
+    __slots__ = ("done", "error", "previous", "value")
+
+    def __init__(self, previous: "_ScanFlight | None") -> None:
+        self.previous = previous
+        self.done = threading.Event()
+        self.value: _ScanResult | None = None
+        self.error: BaseException | None = None
+
+
+#: Guards the flight tables; only ever held for dict bookkeeping (never across a
+#: stat, a scan or a wait). ``_INDEX_MEMOS`` holds immutable ``_DirMemo``
+#: objects swapped atomically, so it needs no lock.
+_SCAN_LOCK = threading.Lock()
+#: One memo per asks directory, keyed by its path string (bounded below).
+_INDEX_MEMOS: dict[str, _DirMemo] = {}
+_MEMO_LIMIT = 64
+_RUNNING_SCANS: dict[str, _ScanFlight] = {}
+_QUEUED_SCANS: dict[str, _ScanFlight] = {}
+
+
+def _remember_memo(directory_str: str, memo: _DirMemo) -> None:
+    _INDEX_MEMOS[directory_str] = memo
+    for old in list(_INDEX_MEMOS):
+        if len(_INDEX_MEMOS) <= _MEMO_LIMIT:
+            break
+        if old != directory_str:
+            _INDEX_MEMOS.pop(old, None)
+
+
+def _dir_memo_signature(info: os.stat_result) -> tuple[int, int, int, int]:
+    return (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _memoized_scan(directory_str: str) -> _ScanResult | None:
+    """The memoized raw scan when the directory's own stat still matches it."""
+    memo = _INDEX_MEMOS.get(directory_str)
+    if memo is None or not memo.quiet:
+        return None
+    try:
+        info = os.stat(directory_str)
+    except FileNotFoundError:
+        # A memorized absence stays a hit only while the directory is absent.
+        if memo.sig is None:
+            return (memo.entries, memo.skipped)
+        return None
+    except OSError:
+        return None  # the scan path classifies unreadable directories
+    if memo.sig is None or memo.sig != _dir_memo_signature(info):
+        return None
+    return (memo.entries, memo.skipped)
+
+
+def _scan_directory_now(directory_str: str) -> _ScanResult:
+    """One raw scan: stat-before-read memo check, scandir only on a miss."""
+    scan_started_ns = time.time_ns()
+    try:
+        info = os.stat(directory_str)
+    except FileNotFoundError:
+        _remember_memo(directory_str, _DirMemo(None, True, (), frozenset()))
+        return _EMPTY_SCAN
+    except OSError:
+        _INDEX_MEMOS.pop(directory_str, None)
+        raise
+    sig = _dir_memo_signature(info)
+    memo = _INDEX_MEMOS.get(directory_str)
+    if memo is not None and memo.quiet and memo.sig == sig:
+        return (memo.entries, memo.skipped)
+    skipped: set[str] = set()
+    scanned = _dir_cache().scan_entries(
+        directory_str,
+        _parse_entry_file,
+        suffix=".json",
+        skip_dotfiles=True,
+        copy_fn=None,
+        raise_on_error=True,
+        skipped=skipped,
+    )
+    entries = tuple(scanned)
+    if skipped:
+        # A partial scan is not memoized: the failures keep being retried.
+        _INDEX_MEMOS.pop(directory_str, None)
+        return (entries, frozenset(skipped))
+    quiet = max(info.st_mtime_ns, info.st_ctime_ns) < scan_started_ns - _DIR_MEMO_QUIET_NS
+    _remember_memo(directory_str, _DirMemo(sig, quiet, entries, frozenset()))
+    return (entries, frozenset())
+
+
+def _raise_scan_error(error: BaseException) -> NoReturn:
+    if isinstance(error, OSError) and error.errno is not None:
+        # Each waiter gets its own exception: sharing one object across threads
+        # would let them race on its __traceback__.
+        raise type(error)(error.errno, error.strerror, error.filename) from None
+    raise error
+
+
+def _scan_asks_directory(directory_str: str) -> _ScanResult:
+    """Raw scan of ``asks/``, memoized and shared across concurrent callers."""
+    hit = _memoized_scan(directory_str)
+    if hit is not None:
+        return hit
+    with _SCAN_LOCK:
+        flight = _QUEUED_SCANS.get(directory_str)
+        runner = False
+        if flight is None:
+            running = _RUNNING_SCANS.get(directory_str)
+            flight = _ScanFlight(running)
+            if running is None:
+                _RUNNING_SCANS[directory_str] = flight
+            else:
+                _QUEUED_SCANS[directory_str] = flight
+            runner = True
+    if not runner:
+        flight.done.wait()
+        if flight.error is not None:
+            _raise_scan_error(flight.error)
+        result = flight.value
+        assert result is not None
+        return result
+    value: _ScanResult = _EMPTY_SCAN
+    error: BaseException | None = None
+    try:
+        if flight.previous is not None:
+            flight.previous.done.wait()
+            # From here on a new caller is too late for this run.
+            with _SCAN_LOCK:
+                _RUNNING_SCANS[directory_str] = flight
+                if _QUEUED_SCANS.get(directory_str) is flight:
+                    del _QUEUED_SCANS[directory_str]
+        value = _scan_directory_now(directory_str)
+    except BaseException as exc:  # noqa: BLE001 -- handed to every waiter below
+        error = exc
+    with _SCAN_LOCK:
+        if _RUNNING_SCANS.get(directory_str) is flight:
+            del _RUNNING_SCANS[directory_str]
+        if _QUEUED_SCANS.get(directory_str) is flight:
+            del _QUEUED_SCANS[directory_str]
+    flight.value = value
+    flight.error = error
+    flight.done.set()
+    if error is not None:
+        raise error
+    return value
 
 
 def index_asks(
