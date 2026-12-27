@@ -480,7 +480,11 @@ Sequence per user message:
    MCP server names with their capability hints, the operator's own project rows, the session's
    own tool roster, and (only while the session's team-suggestion probe holds) team metadata rows.
    Team rows are offered only on a brand-new chat's opening operator prompt when no team has ever
-   been attached, the session can self-attach (top-level, unconfinement, not unattended), and it
+   been attached, the session can self-attach `attach` (conversation-owning across
+   TUI/desktop/mobile/relay/headless `exec`/SDK/spawned workstreams/mesh peers: not a
+   `task` subagent, side conversation, construction-time confined, disposing, or
+   server-owned config-run/Computer Copilot shape, and not excluded by declared
+   `tools`/`ops` scope — unattended approval posture alone is NOT an exclusion), and it
    holds the `team` tool; they are read via `list_teams()` metadata off-loop and capped by
    `shortlist`/`select_candidates` per kind. The roster is cached against the
    skill-tree fingerprint (roots plus per-file `(mtime_ns, size)`, ~0.29 ms at 8 roots / 57 skills),

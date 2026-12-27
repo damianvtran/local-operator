@@ -467,9 +467,10 @@ async def _op_attach(context: ToolContext | None, tool_call_id: str, name: str) 
         return _error(
             tool_call_id,
             "team",
-            "self-attaching a team is not available in this session (team "
-            "self-assignment is limited to top-level session owners). The user "
-            "can attach one with /team <name>.",
+            "self-attaching a team is not available in this session because this "
+            "session does not hold team self-control (subagent, side, confined, "
+            "or server-owned non-chat session, or declared tool/op scope without "
+            "team attach). The user can attach one with /team <name>.",
         )
     try:
         result = control("attach", name=clean)
@@ -510,8 +511,9 @@ async def _op_detach(context: ToolContext | None, tool_call_id: str) -> ToolResu
             tool_call_id,
             "team",
             "detaching a team through this tool is not available in this session "
-            "(team self-assignment is limited to top-level session owners). The "
-            "user can detach one with /team clear.",
+            "because this session does not hold team self-control (subagent, side, "
+            "confined, or server-owned non-chat session, or declared tool/op scope "
+            "without team detach). The user can detach one with /team clear.",
         )
     try:
         result = control("detach")

@@ -359,7 +359,7 @@ async def test_opening_prompt_window_and_resumed_session_rules(
 
 
 @pytest.mark.asyncio
-async def test_subagent_confined_side_and_unattended_sessions_fail_closed(
+async def test_subagent_confined_side_and_closing_sessions_fail_closed(
     tmp_path: Path, registries: Any
 ) -> None:
     cases: list[tuple[str, dict[str, Any], dict[str, Any]]] = [
@@ -367,7 +367,6 @@ async def test_subagent_confined_side_and_unattended_sessions_fail_closed(
         ("confinement", {"confinement_root": str(tmp_path)}, {}),
         ("shell-write-confinement", {"shell_write_root": str(tmp_path)}, {}),
         ("side", {}, {"_side_conversation": True}),
-        ("unattended", {}, {"_declared_tools_unattended": True}),
         ("disposed", {}, {"_disposed": True}),
         ("closing", {}, {"_owned_work_closing": True}),
     ]
@@ -1957,5 +1956,800 @@ async def test_team_control_attach_label_fallback_ambiguity_and_slug_hint(
         failed_list = session._team_control("attach", name="zzz-does-not-exist")
         assert failed_list["ok"] is False and "slug" in failed_list["error"]
         assert session.active_team_name == "lopdev"
+    finally:
+        await session.dispose()
+
+
+def _declared_capable_tools(tmp_path: Path, teams: TeamRegistry) -> list[Any]:
+    from local_operator.tools.builtin import (
+        build_bash_tool,
+        build_edit_tool,
+        build_read_tool,
+        build_write_tool,
+    )
+
+    team_tool = build_team_tool(ToolContext(cwd=str(tmp_path), team_registry=teams))
+    assert team_tool is not None
+    return [
+        build_read_tool(),
+        build_bash_tool(),
+        build_write_tool(),
+        build_edit_tool(),
+        team_tool,
+    ]
+
+
+def _exec_args(**kwargs: Any) -> Any:
+    from local_operator.exec_mode import ExecArgs
+
+    args = ExecArgs(**kwargs)
+    # Keep real prompt turns single-model-call for `system_blocks` assertions.
+    args.completion_verification = "off"
+    return args
+
+
+def _non_tty_stdin(monkeypatch: pytest.MonkeyPatch) -> None:
+    import io
+    import sys
+
+    monkeypatch.setattr(sys, "stdin", io.StringIO(""))
+
+
+async def _prepare_real_team_prompt(session: Session, rec: Recommendation) -> tuple[Any, Any, Any]:
+    """Wire stock classification config onto a real Session (only vendor/index stubbed)."""
+    stream = _text_stream()
+    session._stream_fn = stream
+    classifier = _SignalClassifier(rec, timeout_s=3.0)
+    hooks = session._knowledge_hooks
+    assert hooks is not None
+    hooks.classification_team_auto_attach = True
+    hooks.classification_team_auto_attach_timeout_s = 2.0
+    hooks.classification_wait_s = 0.05
+    hooks.classifier = classifier
+    hooks.index = cast(Any, _DelayedIndex(delay=0.0))
+    session._team_suggestions_eligible()
+    await session_factory._classification_request_async(hooks, "roster warmup")
+    return hooks, stream, classifier
+
+
+def _assert_team_in_call_1_system_blocks(session: Session, stream: Any) -> None:
+    assert len(stream.requests) == 1
+    req1 = stream.requests[0]
+    assert any(
+        "<team>" in block and "lopdev" in block and "Ship reviewed work together." in block
+        for block in req1.system_blocks
+    ), "expected <team> brief in model call #1 system_blocks"
+    assert session.active_team_name == "lopdev"
+    assert session.active_agent == "manager"
+    assert _persisted_team_name(session) == "lopdev"
+
+
+@pytest.mark.asyncio
+async def test_unattended_declared_inventory_with_team_keeps_self_control(
+    tmp_path: Path, registries: Any
+) -> None:
+    session = _build_session(
+        tmp_path,
+        registries,
+        directory=tmp_path / "sdk-unattended",
+        tools=_declared_capable_tools(tmp_path, registries[1]),
+    )
+    try:
+        session.set_tool_inventory(["read", "bash", "team"], unattended=True)
+        assert session._declared_tools_unattended is True
+        ctx = session._build_tool_context()
+        assert ctx.team_control is not None
+        assert session._team_control_available() is True
+        assert session._team_suggestions_eligible() is True
+
+        attached = await execute_team("tc1", {"op": "attach", "name": "lopdev"}, None, None, ctx)
+        assert not attached.is_error, attached.text
+        assert session.active_team_name == "lopdev"
+        detached = await execute_team("tc2", {"op": "detach"}, None, None, ctx)
+        assert not detached.is_error, detached.text
+        assert session.active_team is None
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_surface_prompts_auto_attach_in_call_1_system_blocks(
+    tmp_path: Path, registries: Any
+) -> None:
+    """TUI, mobile, relay/remote and mesh prompts all reach the shared System 1 leg."""
+    surfaces: list[tuple[str, dict[str, Any]]] = [
+        ("tui", {"input_surface": "tui", "owner_typed": True}),
+        ("desktop", {"input_surface": "desktop", "owner_typed": True}),
+        ("mobile", {"input_surface": "mobile", "owner_typed": True}),
+        ("mobile-relay", {"input_surface": "remote", "owner_typed": False}),
+        (
+            "agent-shell-machine",
+            {"input_surface": "remote", "owner_typed": False, "machine_input": True},
+        ),
+        (
+            "mesh-peer",
+            {
+                "input_surface": "remote",
+                "owner_typed": False,
+                "mesh_origin": {"origin_device": "peer-node-1", "link": "lan"},
+            },
+        ),
+    ]
+    # Every conversation surface binds `team_control` and can attach/detach by name.
+    for label, _kw in surfaces:
+        s0 = _build_session(tmp_path, registries, directory=tmp_path / f"surface-ctl-{label}")
+        try:
+            assert s0._build_tool_context().team_control is not None, label
+            assert s0._team_suggestions_eligible() is True, label
+            assert s0._team_control("attach", name="lopdev")["ok"] is True, label
+            assert s0.active_team_name == "lopdev", label
+            assert s0._team_control("detach")["ok"] is True, label
+            assert s0.active_team is None, label
+        finally:
+            await s0.dispose()
+
+    for label, prompt_kw in surfaces:
+        session = _real_prompt_session(
+            tmp_path, registries, directory=tmp_path / f"surface-{label}"
+        )
+        try:
+            assert session._build_tool_context().team_control is not None, label
+            assert session._team_suggestions_eligible() is True, label
+            _hooks, stream, classifier = await _prepare_real_team_prompt(
+                session, _team_and_skill_rec()
+            )
+            query = f"Implement a complex cross-cutting local-operator feature ({label})"
+            await asyncio.wait_for(session.prompt(query, **prompt_kw), timeout=20)
+            assert len(classifier.requests) == 1, label
+            _assert_team_in_call_1_system_blocks(session, stream)
+        finally:
+            await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_headless_exec_tools_and_profile_allowlist_auto_attach(
+    tmp_path: Path, registries: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real `exec_startup.apply_startup` with non-tty stdin (`unattended=True`)."""
+    from local_operator.agent_profiles import seed_tags
+    from local_operator.agents import AgentEditFields
+    from local_operator.exec_startup import apply_startup
+    from local_operator.tools.builtin import build_read_tool
+
+    _non_tty_stdin(monkeypatch)
+
+    # 1) Explicit `--tools` including `team`.
+    s_tools = _real_prompt_session(tmp_path, registries, directory=tmp_path / "exec-tools")
+    try:
+        apply_startup(
+            s_tools,
+            _exec_args(tools="bash,read,write,team"),
+            team=None,
+        )
+        assert s_tools._declared_tools_unattended is True
+        assert {t.name for t in s_tools._tools} <= {"bash", "read", "write", "team"}
+        assert s_tools._build_tool_context().team_control is not None
+        assert s_tools._team_suggestions_eligible() is True
+        _h, stream, _c = await _prepare_real_team_prompt(s_tools, _team_and_skill_rec())
+        await asyncio.wait_for(
+            s_tools.prompt(
+                "Ship a cross-cutting local-operator session feature end to end",
+                input_surface="remote",
+                owner_typed=False,
+                machine_input=True,
+            ),
+            timeout=20,
+        )
+        _assert_team_in_call_1_system_blocks(s_tools, stream)
+    finally:
+        await s_tools.dispose()
+
+    # 2) Profile `tools:` allowlist including `team` (`--profile` without `--tools`).
+    agents = registries[0]
+    role_name = "team-worker-role"
+    tags = list(
+        seed_tags(
+            cast(
+                Any,
+                type(
+                    "P",
+                    (),
+                    {
+                        "tools": ("read", "team"),
+                        "effort": None,
+                        "saver": None,
+                        "may_delegate": False,
+                        "action_class": "reactive",
+                    },
+                )(),
+            )
+        )
+    )
+    from local_operator.agent_profiles import AgentProfile
+
+    tags = list(seed_tags(AgentProfile(name=role_name, tools=("read", "team"))))
+    agent_row = agents.create_agent(
+        AgentEditFields(
+            name=role_name,
+            label="Team Worker Role",
+            description="Role declaring team tool",
+            tags=tags,
+            categories=["role"],
+            security_prompt=None,
+            hosting=None,
+            model=None,
+            last_message=None,
+            temperature=None,
+            top_p=None,
+            top_k=None,
+            max_tokens=None,
+            stop=None,
+            frequency_penalty=None,
+            presence_penalty=None,
+            seed=None,
+            current_working_directory=None,
+        )
+    )
+    agents.set_agent_system_prompt(agent_row.id, "You are a role with a tools allowlist.")
+
+    s_prof = _build_session(
+        tmp_path,
+        registries,
+        directory=tmp_path / "exec-profile",
+        tools=_declared_capable_tools(tmp_path, registries[1]),
+    )
+    try:
+        apply_startup(s_prof, _exec_args(profile=role_name), team=None)
+        assert s_prof._declared_tools_unattended is True
+        assert tuple(s_prof.attached_profile_tools) == ("read", "team")
+        assert {t.name for t in s_prof._tools} <= {"read", "team"}
+        assert "team" in {t.name for t in s_prof._tools}
+        assert s_prof._build_tool_context().team_control is not None
+        assert s_prof._team_suggestions_eligible() is True
+        _h, stream, _c = await _prepare_real_team_prompt(s_prof, _team_and_skill_rec())
+        await asyncio.wait_for(
+            s_prof.prompt(
+                "Deliver a multi-step local-operator runtime capability",
+                input_surface="tui",
+                owner_typed=True,
+            ),
+            timeout=20,
+        )
+        _assert_team_in_call_1_system_blocks(s_prof, stream)
+    finally:
+        await s_prof.dispose()
+
+    # Keep linters quiet if builtin import order changes.
+    assert build_read_tool is not None
+
+
+@pytest.mark.asyncio
+async def test_agent_spawned_workstream_and_shell_origins_allow_team_control(
+    tmp_path: Path, registries: Any
+) -> None:
+    from local_operator.resume import (
+        ORIGIN_AGENT_SHELL,
+        ORIGIN_AGENT_WORKSTREAM,
+        mark_session_origin,
+    )
+
+    for label, origin in (
+        ("workstream", ORIGIN_AGENT_WORKSTREAM),
+        ("agent-shell", ORIGIN_AGENT_SHELL),
+    ):
+        directory = tmp_path / f"origin-{label}"
+        mark_session_origin(directory, origin, opened_by="opener-session-1")
+        session = _real_prompt_session(tmp_path, registries, directory=directory)
+        try:
+            assert session._origin_parent_session_id == ""
+            assert session._is_subagent_session() is False
+            assert session._build_tool_context().team_control is not None
+            assert session._team_suggestions_eligible() is True
+            _h, stream, _c = await _prepare_real_team_prompt(session, _team_and_skill_rec())
+            await asyncio.wait_for(
+                session.prompt(
+                    f"Build a complex feature for {label} workstream",
+                    input_surface="remote",
+                    owner_typed=False,
+                    machine_input=True,
+                ),
+                timeout=20,
+            )
+            _assert_team_in_call_1_system_blocks(session, stream)
+            # `team` tool attach/detach also work on ANY later turn.
+            assert session._team_control("detach")["ok"] is True
+            assert session._team_control("attach", name="designpod")["ok"] is True
+            assert session.active_team_name == "designpod"
+        finally:
+            await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_declared_inventory_without_team_blocks_control_and_auto_attach(
+    tmp_path: Path, registries: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_operator.exec_startup import apply_startup
+
+    _non_tty_stdin(monkeypatch)
+
+    for label, declare in (
+        (
+            "exec-no-team",
+            lambda s: apply_startup(s, _exec_args(tools="bash,read,write"), team=None),
+        ),
+        ("sdk-no-team", lambda s: s.set_tool_inventory(["read", "bash", "write"], unattended=True)),
+    ):
+        session = _build_session(
+            tmp_path,
+            registries,
+            directory=tmp_path / f"missing-{label}",
+            tools=_declared_capable_tools(tmp_path, registries[1]),
+        )
+        try:
+            declare(session)
+            assert "team" not in {t.name for t in session._tools}
+            assert session._declared_tools_unattended is True
+            assert session._team_control_available() is False
+            assert session._build_tool_context().team_control is None
+            assert session._team_suggestions_eligible() is False
+            assert session._team_control("attach", name="lopdev")["ok"] is False
+
+            attach_calls: list[Any] = []
+            orig_attach = session.attach_team
+
+            def _spy(team: Any, **kw: Any) -> Any:
+                attach_calls.append(team)
+                return orig_attach(team, **kw)
+
+            session.attach_team = _spy  # type: ignore[method-assign]
+            hooks, _stream, classifier = await _prepare_real_team_prompt(
+                session, _team_and_skill_rec()
+            )
+            assert hooks.team_suggestions_eligible() is False
+            query = f"Build a cross-cutting feature {label}"
+            await asyncio.wait_for(
+                session.prompt(
+                    query, input_surface="remote", owner_typed=False, machine_input=True
+                ),
+                timeout=20,
+            )
+            assert attach_calls == []
+            assert session.active_team is None
+            # No `team` candidates were even offered to System 1.
+            for req in classifier.requests:
+                assert all(getattr(c, "kind", None) != "team" for c in req.candidates)
+            assert session._auto_attach_team_from_classification("lopdev", query) is False
+        finally:
+            await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_team_ops_scope_enforced_on_tool_control_and_auto_attach(
+    tmp_path: Path, registries: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A) Attach and detach both scoped out (also with unattended=False like config runs).
+    for idx, unattended in enumerate((False, True)):
+        session = _build_session(
+            tmp_path,
+            registries,
+            directory=tmp_path / f"ops-none-{idx}",
+            tools=_declared_capable_tools(tmp_path, registries[1]),
+        )
+        try:
+            session.set_tool_inventory(
+                ["read", "bash", "team"],
+                unattended=unattended,
+                ops={"team": ("list", "show", "create", "update")},
+            )
+            assert session._team_control_available() is False
+            assert session._build_tool_context().team_control is None
+            assert session._team_suggestions_eligible() is False
+            a = session._team_control("attach", name="lopdev")
+            d = session._team_control("detach")
+            assert a["ok"] is False and d["ok"] is False
+
+            # Defense in depth inside `_team_control` itself (even if availability were bypassed).
+            with monkeypatch.context() as m:
+                m.setattr(session, "_team_control_available", lambda: True)
+                a_direct = session._team_control("attach", name="lopdev")
+                d_direct = session._team_control("detach")
+            assert a_direct["ok"] is False and "ops scope" in a_direct["error"]
+            assert d_direct["ok"] is False and "ops scope" in d_direct["error"]
+
+            # Scoped `team` tool in `_tools` refuses attach at execute wrapper too.
+            scoped_team = next(t for t in session._tools if t.name == "team")
+            res = await scoped_team.execute(
+                "tc-ops",
+                {"op": "attach", "name": "lopdev"},
+                None,
+                None,
+                session._build_tool_context(),
+            )
+            assert res.is_error
+            assert session.active_team is None
+
+            attach_calls: list[Any] = []
+            orig_attach = session.attach_team
+
+            def _spy(team: Any, **kw: Any) -> Any:
+                attach_calls.append(team)
+                return orig_attach(team, **kw)
+
+            session.attach_team = _spy  # type: ignore[method-assign]
+            _h, _stream, _c = await _prepare_real_team_prompt(session, _team_and_skill_rec())
+            query = f"Implement a big feature ops-none {idx}"
+            await asyncio.wait_for(
+                session.prompt(query, input_surface="tui", owner_typed=True),
+                timeout=20,
+            )
+            assert attach_calls == []
+            assert session.active_team is None
+            assert session._auto_attach_team_from_classification("lopdev", query) is False
+        finally:
+            await session.dispose()
+
+    # B) `attach` allowed, `detach` scoped out -> control bound for attach, detach refused.
+    s_attach_only = _build_session(
+        tmp_path,
+        registries,
+        directory=tmp_path / "ops-attach-only",
+        tools=_declared_capable_tools(tmp_path, registries[1]),
+    )
+    try:
+        s_attach_only.set_tool_inventory(
+            ["read", "team"],
+            unattended=False,
+            ops={"team": ("list", "show", "attach")},
+        )
+        ctx = s_attach_only._build_tool_context()
+        assert ctx.team_control is not None
+        assert s_attach_only._team_suggestions_eligible() is True
+
+        ok_attach = await execute_team("t1", {"op": "attach", "name": "lopdev"}, None, None, ctx)
+        assert not ok_attach.is_error, ok_attach.text
+        assert s_attach_only.active_team_name == "lopdev"
+
+        no_detach = await execute_team("t2", {"op": "detach"}, None, None, ctx)
+        assert no_detach.is_error and "ops scope" in no_detach.text
+        assert s_attach_only.active_team_name == "lopdev"
+        direct_d = s_attach_only._team_control("detach")
+        assert direct_d["ok"] is False and "ops scope" in direct_d["error"]
+        assert s_attach_only._team_suggestions_eligible() is False
+    finally:
+        await s_attach_only.dispose()
+
+    # C) `attach` scoped out, `detach` allowed -> detach works, no suggestions/auto-attach.
+    s_detach_only = _build_session(
+        tmp_path,
+        registries,
+        directory=tmp_path / "ops-detach-only",
+        tools=_declared_capable_tools(tmp_path, registries[1]),
+    )
+    try:
+        s_detach_only.set_tool_inventory(
+            ["read", "team"],
+            unattended=False,
+            ops={"team": ("list", "detach")},
+        )
+        assert s_detach_only._build_tool_context().team_control is not None
+        assert s_detach_only._team_suggestions_eligible() is False
+        a = s_detach_only._team_control("attach", name="lopdev")
+        assert a["ok"] is False and "ops scope" in a["error"]
+        s_detach_only.attach_team(registries[1].get_team_by_name("lopdev"))
+        assert s_detach_only.active_team_name == "lopdev"
+        d = s_detach_only._team_control("detach")
+        assert d["ok"] is True and s_detach_only.active_team is None
+        assert s_detach_only._auto_attach_team_from_classification("lopdev", "q") is False
+    finally:
+        await s_detach_only.dispose()
+
+
+@pytest.mark.asyncio
+async def test_config_run_and_computer_copilot_shapes_fail_closed(
+    tmp_path: Path, registries: Any
+) -> None:
+    from local_operator.resume import (
+        ORIGIN_AGENT_CONFIG,
+        ORIGIN_COMPUTER_COPILOT,
+        mark_session_origin,
+    )
+    from local_operator.session.retention import AGENTS_CONFIG_PURPOSE, COMPUTER_SHAPE
+    from local_operator.session_factory import (
+        is_computer_copilot_dir,
+        is_config_run_dir,
+    )
+
+    def _write_desktop(d: Path, payload: dict[str, Any]) -> None:
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "desktop.json").write_text(json.dumps(payload), encoding="utf-8")
+
+    cases: list[tuple[str, Any, Any]] = [
+        ("config-origin", lambda d: mark_session_origin(d, ORIGIN_AGENT_CONFIG), is_config_run_dir),
+        (
+            "config-purpose",
+            lambda d: _write_desktop(d, {"purpose": AGENTS_CONFIG_PURPOSE}),
+            is_config_run_dir,
+        ),
+        (
+            "computer-origin",
+            lambda d: mark_session_origin(d, ORIGIN_COMPUTER_COPILOT),
+            is_computer_copilot_dir,
+        ),
+        (
+            "computer-shape",
+            lambda d: _write_desktop(d, {"shape": COMPUTER_SHAPE}),
+            is_computer_copilot_dir,
+        ),
+        # Conflicting Computer origin is a validator FAULT -> must fail CLOSED.
+        (
+            "computer-conflicting-origin",
+            lambda d: (
+                _write_desktop(d, {"shape": COMPUTER_SHAPE}),
+                mark_session_origin(d, "user"),
+            ),
+            None,
+        ),
+    ]
+    for label, setup_marker, predicate in cases:
+        directory = tmp_path / f"non-chat-{label}"
+        setup_marker(directory)
+        if predicate is not None:
+            assert predicate(directory) is True, label
+
+        session = _real_prompt_session(tmp_path, registries, directory=directory)
+        try:
+            assert session._team_non_chat_shape() is True, label
+            assert session._team_control_available() is False, label
+            assert session._build_tool_context().team_control is None, label
+            assert session._team_suggestions_eligible() is False, label
+            assert session._team_control("attach", name="lopdev")["ok"] is False, label
+            assert session._team_control("detach")["ok"] is False, label
+
+            attach_calls: list[Any] = []
+            orig_attach = session.attach_team
+
+            def _spy(team: Any, **kw: Any) -> Any:
+                attach_calls.append(team)
+                return orig_attach(team, **kw)
+
+            session.attach_team = _spy  # type: ignore[method-assign]
+            _h, _stream, _c = await _prepare_real_team_prompt(session, _team_and_skill_rec())
+            await asyncio.wait_for(
+                session.prompt(f"Build a complex feature ({label})", input_surface="desktop"),
+                timeout=20,
+            )
+            assert attach_calls == [], label
+            assert session.active_team is None, label
+        finally:
+            await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_task_subagent_shapes_still_refused_with_team_tool(
+    tmp_path: Path, registries: Any
+) -> None:
+    from local_operator.resume import ORIGIN_SUBAGENT, mark_session_origin
+
+    sub_origin_dir = tmp_path / "sub-origin"
+    mark_session_origin(sub_origin_dir, ORIGIN_SUBAGENT, parent="parent-xyz")
+    variants: list[tuple[str, Path, dict[str, Any]]] = [
+        ("job-id", tmp_path / "sub-job", {"job_id": "job-abc"}),
+        ("parent-kw", tmp_path / "sub-parent", {"parent_session_id": "parent-abc"}),
+        ("origin-marker", sub_origin_dir, {}),
+    ]
+    for label, directory, init_kw in variants:
+        session = _build_session(
+            tmp_path,
+            registries,
+            directory=directory,
+            tools=_declared_capable_tools(tmp_path, registries[1]),
+            **init_kw,
+        )
+        try:
+            session.set_tool_inventory(["read", "bash", "team"], unattended=True)
+            assert "team" in {t.name for t in session._tools}
+            assert session._team_is_subagent() is True, label
+            assert session._team_control_available() is False, label
+            assert session._build_tool_context().team_control is None, label
+            assert session._team_suggestions_eligible() is False, label
+            assert session._team_control("attach", name="lopdev")["ok"] is False, label
+            assert session._auto_attach_team_from_classification("lopdev", "q") is False
+        finally:
+            await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_declared_inventory_containment_across_team_attach_detach(
+    tmp_path: Path, registries: Any
+) -> None:
+    declared = ["read", "bash", "team"]
+    full_tools = _declared_capable_tools(tmp_path, registries[1])
+    session = _build_session(
+        tmp_path,
+        registries,
+        directory=tmp_path / "containment",
+        tools=full_tools,
+    )
+    try:
+        session.set_tool_inventory(declared, unattended=True)
+        names = {t.name for t in session._tools}
+        assert names <= set(declared) and "team" in names
+
+        for _ in range(2):
+            a = session._team_control("attach", name="lopdev")
+            assert a["ok"] is True
+            assert {t.name for t in session._tools} <= set(declared)
+            assert {t.name for t in session._context.tools} <= set(declared)
+            # Simulate a full-surface refresh (MCP/capability merge) mid-session.
+            session.refresh_tools(full_tools)
+            assert {t.name for t in session._tools} <= set(declared)
+            assert not ({"write", "edit"} & {t.name for t in session._context.tools})
+            d = session._team_control("detach")
+            assert d["ok"] is True
+            assert {t.name for t in session._tools} <= set(declared)
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_off_loop_eligibility_probe_performs_no_disk_reads_after_warmup(
+    tmp_path: Path, registries: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    from local_operator import session_factory as sf
+
+    session = _real_prompt_session(tmp_path, registries)
+    try:
+        # Warm on the loop via set_knowledge_hooks -> _refresh_tool_roster.
+        session._refresh_tool_roster()
+        assert session._team_subagent_cache is not None
+        assert session._team_non_chat_cache is not None
+
+        def _disk_forbidden(*args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("off-loop eligibility probe touched disk")
+
+        monkeypatch.setattr(Path, "read_text", _disk_forbidden)
+        monkeypatch.setattr(sf, "is_config_run_dir", _disk_forbidden)
+        monkeypatch.setattr(sf, "is_computer_copilot_dir", _disk_forbidden)
+
+        results: list[bool] = []
+        worker = threading.Thread(
+            target=lambda: results.append(session._team_suggestions_eligible())
+        )
+        worker.start()
+        worker.join(timeout=5)
+        assert not worker.is_alive()
+        assert results == [True]
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_explicit_refusal_and_queued_steer_never_attach_on_unattended_or_machine_input(
+    tmp_path: Path, registries: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exercise the REAL System 1 `none`-option refusal mapping + guard pipeline."""
+    from local_operator.classification.recommend import (
+        NONE_OPTION,
+        build_questions,
+        collect_resources,
+    )
+    from local_operator.classification.types import Answer, DecisionResponse
+    from local_operator.exec_startup import apply_startup
+
+    _non_tty_stdin(monkeypatch)
+    session = _build_session(
+        tmp_path,
+        registries,
+        directory=tmp_path / "refusal-unattended",
+        tools=_declared_capable_tools(tmp_path, registries[1]),
+    )
+    try:
+        apply_startup(session, _exec_args(tools="read,team"), team=None)
+        assert session._declared_tools_unattended is True
+        assert session._team_suggestions_eligible() is True
+
+        # Build the REAL question plan for this session's roster and answer `none`
+        # on the team question (the System 1 opt-out contract) while still picking
+        # a non-team candidate on another question to prove selective refusal.
+        plan = build_questions([_team_candidate_row(), _skill_candidate_row()], limit=10)
+        team_qids = [qid for qid, kind in plan.kinds.items() if kind == "team"]
+        assert len(team_qids) == 1, "team question must be present on this eligible session"
+        team_qid = team_qids[0]
+        answers: dict[str, Answer] = {
+            team_qid: Answer(id=team_qid, kind="choice", value=NONE_OPTION)
+        }
+        other_qids = [qid for qid in plan.options if qid != team_qid]
+        if other_qids:
+            qid0 = other_qids[0]
+            non_none = [k for k in plan.options[qid0] if k != NONE_OPTION]
+            if non_none:
+                answers[qid0] = Answer(id=qid0, kind="choice", value=non_none[0])
+        response = DecisionResponse(vendor="stub", model="stub", answers=answers)
+        refused_picks = collect_resources(response, plan, max_recommendations=5)
+        assert all(
+            c.kind != "team" for c in refused_picks
+        ), "the real System 1 refusal mapping must drop the `none` team answer"
+        refusal_rec = Recommendation(resources=refused_picks)
+
+        attach_calls: list[Any] = []
+        orig_attach = session.attach_team
+
+        def _spy(team: Any, **kw: Any) -> Any:
+            attach_calls.append(team)
+            return orig_attach(team, **kw)
+
+        session.attach_team = _spy  # type: ignore[method-assign]
+        hooks, stream, _c = await _prepare_real_team_prompt(session, refusal_rec)
+        query = "Implement the feature but do not attach a team"
+        await asyncio.wait_for(
+            session.prompt(
+                query,
+                input_surface="remote",
+                owner_typed=False,
+                machine_input=True,
+            ),
+            timeout=20,
+        )
+        assert attach_calls == []
+        assert session.active_team is None
+        assert not any("<team>" in b for b in stream.requests[0].system_blocks)
+
+        # Also on a skipped classification pass (`skipped="no-vendor"` etc.) -> 0 attaches.
+        session2 = _build_session(
+            tmp_path,
+            registries,
+            directory=tmp_path / "refusal-skipped",
+            tools=_declared_capable_tools(tmp_path, registries[1]),
+        )
+        try:
+            session2.set_tool_inventory(["read", "team"], unattended=True)
+            calls2: list[Any] = []
+            orig2 = session2.attach_team
+
+            def _spy2(team: Any, **kw: Any) -> Any:
+                calls2.append(team)
+                return orig2(team, **kw)
+
+            session2.attach_team = _spy2  # type: ignore[method-assign]
+            await _prepare_real_team_prompt(session2, Recommendation(skipped="no-vendor"))
+            await asyncio.wait_for(
+                session2.prompt(
+                    "Build a solo cross-cutting feature without a team",
+                    input_surface="remote",
+                    owner_typed=False,
+                    machine_input=True,
+                ),
+                timeout=20,
+            )
+            assert calls2 == []
+            assert session2.active_team is None
+        finally:
+            await session2.dispose()
+
+        # Queued steer "do not attach a team" still blocks auto-attach on unattended runs.
+        s3 = _real_prompt_session(tmp_path, registries, directory=tmp_path / "refusal-steer")
+        try:
+            s3.set_tool_inventory(["read", "team"], unattended=True)
+            _h3, _st3, classifier3 = await _prepare_real_team_prompt(s3, _team_and_skill_rec())
+
+            class _SteerOnCallClassifier:
+                timeout_s = 3.0
+
+                async def recommend_resources(self, request: Any) -> Recommendation:
+                    classifier3.requests.append(request)
+                    s3._steering_queue.put_nowait(Message.user("do not attach a team"))
+                    return _team_and_skill_rec()
+
+            s3._knowledge_hooks.classifier = _SteerOnCallClassifier()  # type: ignore[union-attr]
+            q3 = "Implement this cross-cutting feature"
+            await asyncio.wait_for(
+                s3.prompt(q3, input_surface="remote", owner_typed=False, machine_input=True),
+                timeout=20,
+            )
+            assert s3.active_team is None
+        finally:
+            await s3.dispose()
     finally:
         await session.dispose()
