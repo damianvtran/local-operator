@@ -1,0 +1,29 @@
+{
+  "schema": 1,
+  "locale": "ru",
+  "namespace": "relay.usage_runout",
+  "history_sha256": "1d1c48f44ec6868e4bb8274141104cf06b76d07f1d35ee42830db5741749462b",
+  "entries": [
+    {
+      "locale": "ru",
+      "namespace": "relay.usage_runout",
+      "source_sha256": "fd2b985b912557abe4c4561fe13239e641bb81a96ebaf12e558f93970ec42619",
+      "context_sha256": "e5f4c8a5a3c58885951c1fb7ca0d5b61965d5daa04ea9acfe51cdb87148217e8",
+      "target_sha256": "b166503c49a8f2f36218a846dae9cba5dec46c610a3709b32365e4a60426b8ce",
+      "translator": {
+        "agent": "i18n-translator (lopdev team, PR #5995 translator pass; did not author the English source)",
+        "session": "0db8df5828c2",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "fallback": "none observed",
+        "date": "2026-12-27"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator-only receipt, PR #5995 (feat/quota-runout-eta, English source head 837fe5947fa1e8da3ef41007f98406d4d081f260), direct LLM reasoning (no MT service). New namespace relay.usage_runout (2 keys: runout_eta, runout_hint_title), complete 2/2 in ru, ru/relay.usage_runout.json created; en key set, placeholder name and kind parity verified via message_arguments and render_message. Sources read: i18n/glossary.md, i18n/style-guides/ru.md, en source + .context.json sidecar, locale relay.shell.json and wire.settings.json. runout_eta (maxCells 18): 17 display cells (rich.cells.cell_len) at sidecar benchmark {value}='1h5m'. libellé court à deux-points calqué sur relay.shell.usage.reset « Сброс: {when} » (initiale minuscule comme resets_in « сброс через {countdown} ») ; « исчерпание » = substantif corpus (wire.settings « исчерпании квоты »), clairement distinct de « сброс » (reset) ; « исчерпание через » donnait 22 cellules > 18, forme à deux-points = 17 cellules à {value}=1h5m (<= maxCells 18 ; cible <=14 non atteinte). runout_hint_title (maxCells 80): 78 display cells, keeping projected time until quota runs out + current burn/consumption rate + explicit not-the-reset-time distinction. « Расчётное время » (temps calculé/projeté, durée) + « до исчерпания квоты » (jusqu’à épuisement du quota) + « при текущем темпе расхода » (au rythme de consommation actuel — burn rate explicite via « темпе расхода ») + « не время сброса » (pas le temps de reset, « сброс » de resets_in) ; « ё » conforme corpus ru, pas de point final, 78 cellules (<= 80). Independent audit NOT performed (auditor agent/model null, result pending): with relay.usage_runout carried by this locale and last row status 'translated', generate.py's per-locale _shipped_locales() gate holds this locale out of regenerated shipped.json and generate.py --check reports shipped/bundled artifacts stale until an independent i18n-auditor appends a 'passed' row for this source_sha256. Per repo precedent (6e7a0d84353, 271eceee714), generated shipping/bundle artifacts are left for the post-audit regeneration pass and not committed by this translator pass. No rendered-frame, pseudo-localization or native-speaker audit claimed."
+    }
+  ]
+}

@@ -1,0 +1,4 @@
+{
+  "relay.usage_runout.runout_eta": "esgota em ~{value}",
+  "relay.usage_runout.runout_hint_title": "Tempo estimado até a cota se esgotar no ritmo atual, não o horário de reinício"
+}

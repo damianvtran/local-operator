@@ -1,0 +1,4 @@
+{
+  "relay.usage_runout.runout_eta": "épuisé dans ~{value}",
+  "relay.usage_runout.runout_hint_title": "Temps estimé avant épuisement du quota au rythme actuel, pas la réinitialisation"
+}
