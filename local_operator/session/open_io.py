@@ -30,8 +30,23 @@ _worker: ContextVar[_Worker | None] = ContextVar("open_worker", default=None)
 #: the pool this module cannot reach from the session layer.
 _FALLBACK_WORKERS = 2
 
+#: Width of the lane :func:`offload_blocking` uses for calls that can BLOCK.
+#:
+#: WHY ITS OWN LANE. These calls wait on the network (``RemoteOwner.locate`` is
+#: a synchronous relay round trip bounded at 5 s) or start their own event loop
+#: (``cold_model.resolve_context_metadata``), so they must not hold a parse
+#: worker -- see :func:`offload_blocking`. Nor may they ride the loop's default
+#: executor through ``asyncio.to_thread``: it is shared with every other
+#: ``to_thread`` in the process, and anything that blocks it (a caller that
+#: swapped in a one-worker default executor, a saturated ``to_thread`` crowd)
+#: then holds every conversation open behind it. Four workers: the calls are
+#: rare (one per remote attach or model resolve) and each can wait seconds, so
+#: a one-worker lane would just move the head-of-line stall here.
+_BLOCKING_WORKERS = 4
+
 _pool_lock = threading.Lock()
 _pool: ThreadPoolExecutor | None = None
+_blocking_pool: ThreadPoolExecutor | None = None
 _lane = threading.local()
 
 
@@ -48,6 +63,19 @@ def _fallback_pool() -> ThreadPoolExecutor:
     return pool
 
 
+def _blocking_lane() -> ThreadPoolExecutor:
+    global _blocking_pool
+    pool = _blocking_pool
+    if pool is None:
+        with _pool_lock:
+            if _blocking_pool is None:
+                _blocking_pool = ThreadPoolExecutor(
+                    max_workers=_BLOCKING_WORKERS, thread_name_prefix="lop-io-block"
+                )
+            pool = _blocking_pool
+    return pool
+
+
 def shutdown_fallback_pool(*, wait: bool = False) -> None:
     """Stop the fallback lane (``wait=True`` joins its workers).
 
@@ -59,6 +87,20 @@ def shutdown_fallback_pool(*, wait: bool = False) -> None:
     global _pool
     with _pool_lock:
         pool, _pool = _pool, None
+    if pool is not None:
+        pool.shutdown(wait=wait, cancel_futures=True)
+
+
+def shutdown_blocking_pool(*, wait: bool = False) -> None:
+    """Stop the blocking lane (``wait=True`` joins its workers).
+
+    Same contract as :func:`shutdown_fallback_pool` for the lane
+    :func:`offload_blocking` rides; the next blocking offload starts a fresh
+    pool.
+    """
+    global _blocking_pool
+    with _pool_lock:
+        pool, _blocking_pool = _blocking_pool, None
     if pool is not None:
         pool.shutdown(wait=wait, cancel_futures=True)
 
@@ -87,8 +129,8 @@ def use_worker(worker: _Worker | None) -> Iterator[None]:
         _worker.reset(token)
 
 
-async def _on_fallback(fn: Callable[_P, _T], args: Any, kwargs: Any) -> _T:
-    """Run ``fn`` on the fallback lane, carrying this task's context across."""
+async def _run_on(pool: ThreadPoolExecutor, fn: Callable[_P, _T], args: Any, kwargs: Any) -> _T:
+    """Run ``fn`` on one of this module's lanes, carrying the task's context across."""
     ctx = contextvars.copy_context()
 
     def call() -> _T:
@@ -101,7 +143,7 @@ async def _on_fallback(fn: Callable[_P, _T], args: Any, kwargs: Any) -> _T:
         finally:
             _lane.inside = False
 
-    return await asyncio.get_running_loop().run_in_executor(_fallback_pool(), call)
+    return await asyncio.get_running_loop().run_in_executor(pool, call)
 
 
 async def offload(fn: Callable[_P, _T], /, *args: _P.args, **kwargs: _P.kwargs) -> _T:
@@ -118,7 +160,7 @@ async def offload(fn: Callable[_P, _T], /, *args: _P.args, **kwargs: _P.kwargs) 
         return await worker(fn, *args, **kwargs)
     if getattr(_lane, "inside", False):
         return fn(*args, **kwargs)
-    return await _on_fallback(fn, args, kwargs)
+    return await _run_on(_fallback_pool(), fn, args, kwargs)
 
 
 async def offload_blocking(fn: Callable[_P, _T], /, *args: _P.args, **kwargs: _P.kwargs) -> _T:
@@ -132,13 +174,18 @@ async def offload_blocking(fn: Callable[_P, _T], /, *args: _P.args, **kwargs: _P
     ``lop-io-open`` and every unbound read queued behind them (measured
     884-951 ms wait against 27-72 ms for a bound read). The same holds for a
     resolve that runs its own ``asyncio.run`` (``cold_model.resolve_context_metadata``).
-    These calls go back to ``asyncio.to_thread`` -- the loop's default executor,
-    what they rode before ``offload`` stopped falling back to it -- and ignore any
-    bound parse lane for the same reason: a parse worker must never sit behind a
-    socket wait.
+    These calls ride their own bounded lane (:data:`_BLOCKING_WORKERS`,
+    ``lop-io-block``) -- never ``lop-io-open`` and never ``asyncio.to_thread``:
+    the loop's default executor is shared with every other ``to_thread`` in the
+    process, so anything that blocks it holds every cold open and create behind
+    it (``test_desktop_cold_worker_trace`` swaps in a one-worker default
+    executor blocked on an event and requires both inside 5 s). A parse worker
+    must never sit behind a socket wait, and a socket wait must never sit
+    behind whoever else is using the default executor. Any bound parse lane is
+    ignored for the same reason.
     """
     if getattr(_lane, "inside", False):
         # Already inside one of our own workers (see ``offload``): run inline
         # instead of queueing on a pool from a thread that owns its own loop.
         return fn(*args, **kwargs)
-    return await asyncio.to_thread(fn, *args, **kwargs)
+    return await _run_on(_blocking_lane(), fn, args, kwargs)

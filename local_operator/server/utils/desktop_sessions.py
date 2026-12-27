@@ -15021,10 +15021,12 @@ class DesktopSessions:
         shutdown_snapshot_pool()
         # The lazy process-wide lanes these reads start go with the host too, so a
         # serve stop (or a closed TestClient) leaves no worker still running
-        # reads nobody will await: ``open_io``'s unbound lane and the auth tier
-        # lane (imported here, not at module load, to keep this module's import
-        # graph free of the providers package). Both restart lazily on next use.
+        # reads nobody will await: ``open_io``'s unbound parse lane and blocking
+        # lane and the auth tier lane (imported here, not at module load, to
+        # keep this module's import graph free of the providers package). All
+        # restart lazily on next use.
         open_io.shutdown_fallback_pool()
+        open_io.shutdown_blocking_pool()
         from local_operator.providers.auth_store import shutdown_selection_lane
 
         shutdown_selection_lane()

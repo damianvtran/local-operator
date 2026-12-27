@@ -49,6 +49,7 @@ def _release_open_lane() -> Iterator[None]:
     """
     yield
     open_io.shutdown_fallback_pool(wait=True)
+    open_io.shutdown_blocking_pool(wait=True)
 
 
 def _rows(path: Path) -> list[dict[str, Any]]:
@@ -271,7 +272,9 @@ async def test_blocking_offload_never_occupies_the_bounded_parse_lane() -> None:
     """
     loop = asyncio.get_running_loop()
     release = threading.Event()
-    entered = [asyncio.Event() for _ in range(open_io._FALLBACK_WORKERS)]
+    # Saturate the blocking lane itself: every worker it owns is held, so the
+    # parse lane below is only free if the two lanes really are separate.
+    entered = [asyncio.Event() for _ in range(open_io._BLOCKING_WORKERS)]
     names: list[str] = []
 
     def hold(slot: int) -> str:
@@ -298,7 +301,8 @@ async def test_blocking_offload_never_occupies_the_bounded_parse_lane() -> None:
         assert await asyncio.gather(*blockers) == [
             f"blocked-{slot}" for slot in range(len(entered))
         ]
-    assert len(names) == open_io._FALLBACK_WORKERS
+    assert len(names) == open_io._BLOCKING_WORKERS
+    assert all(name.startswith("lop-io-block") for name in names)
     assert not any(name.startswith("lop-io-open") for name in names)
 
     # A parse lane bound by the caller is ignored too: a socket wait must never
@@ -308,6 +312,44 @@ async def test_blocking_offload_never_occupies_the_bounded_parse_lane() -> None:
 
     with open_io.use_worker(fail_if_called):
         assert await open_io.offload_blocking(lambda: "blocking-lane") == "blocking-lane"
+
+
+@pytest.mark.asyncio
+async def test_blocking_offload_ignores_a_blocked_default_executor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A blocked loop default executor must not hold a cold open or create.
+
+    ``test_desktop_cold_worker_trace`` swaps the loop's default executor for a
+    one-worker pool parked on an event and requires a cold frame plus a create
+    to finish inside 5 s. ``offload_blocking`` is on that path
+    (``attach_existing`` -> ``SessionOwner.locate``), so riding
+    ``asyncio.to_thread`` made it queue behind the parked worker forever.
+    """
+    loop = asyncio.get_running_loop()
+    release = threading.Event()
+    carried: ContextVar[str] = ContextVar("blocking_lane_context", default="unset")
+    carried.set("carried")
+    with ThreadPoolExecutor(max_workers=1) as blocked, monkeypatch.context() as m:
+        m.setattr(loop, "_default_executor", blocked)
+        barrier = blocked.submit(release.wait, _WAIT)
+        try:
+            # The default executor really is parked: anything sent to it queues.
+            queued = blocked.submit(lambda: "default")
+            assert not queued.done()
+            started = time.monotonic()
+            name, seen = await asyncio.wait_for(
+                open_io.offload_blocking(lambda: (threading.current_thread().name, carried.get())),
+                timeout=2.0,
+            )
+            elapsed = time.monotonic() - started
+            assert not queued.done()
+            assert name.startswith("lop-io-block")
+            assert seen == "carried"
+            assert elapsed < 1.0
+        finally:
+            release.set()
+        barrier.result(_WAIT)
 
 
 @pytest.mark.asyncio
