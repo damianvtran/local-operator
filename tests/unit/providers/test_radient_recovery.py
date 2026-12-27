@@ -888,3 +888,133 @@ def test_api_key_row_resolves_as_the_probe_bearer(tmp_path) -> None:
     store = AuthStore(tmp_path / "auth.db")
     store.upsert_credential("radient", {"type": "api_key", "key": "key-9"})
     assert rr._resolve_token(store) == "key-9"
+
+
+# ---------------------------------------------------------------------------
+# Unlimited billing modes (postpaid / comp) — never the out-of-credits ladder
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    [
+        ("postpaid", "Metered usage — billed monthly to your Radient card on file"),
+        ("comp", "Complimentary usage"),
+    ],
+)
+def test_unlimited_billing_mode_recovery_line_names_the_billing_not_a_topup(
+    mode: str, expected: str
+) -> None:
+    for signed_in in (True, False, None):
+        facts = rr.RecoveryFacts(
+            signed_in=signed_in,
+            verification=_verification(signup_grant="pending"),
+            billing_mode=mode,
+        )
+        line = rr.recovery_line(facts)
+        assert line == expected
+        assert expected in line
+        assert "Add credit" not in line and "No credit" not in line
+
+
+@pytest.mark.parametrize("mode", ["", "prepaid", "POSTPAID", "Comp", "enterprise", " comp "])
+def test_unknown_billing_mode_keeps_the_prepaid_recovery_line(mode: str) -> None:
+    """Fail-safe: an unknown or malformed mode is prepaid, never unlimited."""
+    assert rr.recovery_line(_facts(billing_mode=mode)) == rr.recovery_line(_facts())
+    assert rr.unlimited_mode_line(mode) is None
+
+
+def test_parse_me_reads_the_account_billing_mode() -> None:
+    for mode in ("postpaid", "comp"):
+        probe = rr.parse_me(
+            {
+                "result": {
+                    "account": {"tenant_id": "t-1", "billing_mode": mode},
+                    "verification": {"email_verified": True, "signup_grant": "claimed"},
+                }
+            }
+        )
+        assert probe.billing_mode == mode
+        assert probe.verification is not None and probe.verification.signup_grant == "claimed"
+    for mode in ("prepaid", "Postpaid", "enterprise", "", None, True, 3, ["comp"]):
+        probe = rr.parse_me({"result": {"account": {"tenant_id": "t-1", "billing_mode": mode}}})
+        assert probe.billing_mode == ""
+    # A body without a result / account (or not a mapping at all) is the empty probe.
+    assert rr.parse_me({"result": {"account": None}}) == rr.MeProbe()
+    assert rr.parse_me("not a payload") == rr.MeProbe()
+
+
+@pytest.mark.asyncio
+async def test_fetch_me_probe_reads_the_account_billing_mode_over_the_wire() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "result": {
+                    "account": {"tenant_id": "t-1", "billing_mode": "comp"},
+                    "verification": {"email_verified": False, "signup_grant": "pending"},
+                }
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        probe = await rr.fetch_me_probe(client, "tok-1")
+        # The older view still answers just the verification object.
+        verification = await rr.fetch_me_verification(client, "tok-1")
+    assert probe.billing_mode == "comp"
+    assert probe.verification is not None and probe.verification.signup_grant == "pending"
+    assert verification == probe.verification
+
+
+def test_fetch_me_probe_sync_reads_the_account_billing_mode() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, json={"result": {"account": {"tenant_id": "t-1", "billing_mode": "postpaid"}}}
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        probe = rr.fetch_me_probe_sync(client, "tok-1")
+        assert rr.fetch_me_verification_sync(client, "tok-1") is None
+    assert probe.billing_mode == "postpaid"
+
+
+@pytest.mark.asyncio
+async def test_get_recovery_facts_carries_the_account_billing_mode(tmp_path, monkeypatch) -> None:
+    async def probe(token: str) -> rr.MeProbe:
+        return rr.MeProbe(
+            verification=rr.parse_verification({"email_verified": True, "signup_grant": "claimed"}),
+            billing_mode="comp",
+        )
+
+    monkeypatch.setattr(rr, "_probe_verification_async", probe)
+    store = _oauth_store(tmp_path)
+    facts = await rr.get_recovery_facts(store=store)
+    assert facts.billing_mode == "comp"
+    assert rr.recovery_line(facts) == "Complimentary usage"
+
+
+def test_get_recovery_facts_sync_carries_the_account_billing_mode(tmp_path, monkeypatch) -> None:
+    def probe(token: str) -> rr.MeProbe:
+        return rr.MeProbe(billing_mode="postpaid")
+
+    monkeypatch.setattr(rr, "_probe_verification_sync", probe)
+    store = _oauth_store(tmp_path)
+    facts = rr.get_recovery_facts_sync(store=store)
+    assert facts.billing_mode == "postpaid"
+    assert rr.recovery_line(facts) == (
+        "Metered usage — billed monthly to your Radient card on file"
+    )
+
+
+@pytest.mark.asyncio
+async def test_get_recovery_facts_tolerates_a_pre_mode_probe_value(tmp_path, monkeypatch) -> None:
+    """A probe seam answering the pre-mode VerificationFacts shape claims no mode."""
+
+    async def probe(token: str) -> rr.VerificationFacts | None:
+        return rr.parse_verification({"email_verified": True, "signup_grant": "claimed"})
+
+    monkeypatch.setattr(rr, "_probe_verification_async", probe)
+    store = _oauth_store(tmp_path)
+    facts = await rr.get_recovery_facts(store=store)
+    assert facts.billing_mode == ""
+    assert facts.verification is not None and facts.verification.signup_grant == "claimed"

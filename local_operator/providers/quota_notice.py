@@ -38,6 +38,11 @@ THE HONESTY RULES, each one load-bearing:
   genuinely different products) and, conservatively, on Z.AI (whose two
   routes run the same fetcher — a missed notice there is the accepted cost,
   because a false "empty" costs more than a missed one).
+- A Radient account on an unlimited billing mode (``postpaid`` / ``comp``,
+  carried on the probed ``RecoveryFacts``) is never warned about: it funds
+  usage outside the prepaid balance, so an empty balance report is not
+  evidence it cannot send. ``evaluate_quota_notice`` answers ``ok`` for it and
+  the copy path has no "No credit left" title or top-up button.
 - Radient's sentence is NOT authored here, and neither is its classification.
   ``radient_recovery.recovery_line`` owns every Radient string and
   ``radient_recovery.account_state`` owns the verified / unverified /
@@ -72,6 +77,7 @@ from local_operator.providers.radient_recovery import (
     RecoveryFacts,
     account_state,
     recovery_line,
+    unlimited_mode_line,
 )
 from local_operator.providers.registry import get_provider_definition, provider_brand
 from local_operator.providers.usage import (
@@ -221,6 +227,13 @@ def evaluate_quota_notice(
             return QuotaVerdict("unknown", default_kind, model_free)
 
     depleted_health = []
+    facts = radient_facts if radient_facts is not None else RecoveryFacts(signed_in=None)
+    if default_kind == "radient" and unlimited_mode_line(facts.billing_mode) is not None:
+        # A postpaid/comp tenant funds usage outside the prepaid balance, so
+        # an empty prepaid balance is not evidence the account cannot send
+        # (a cached report can still say so right after a mode flip). Never
+        # raise the "No credit left on Radient" / top-up notice for it.
+        return QuotaVerdict("ok", default_kind, model_free)
     for report in reports:
         if report.usage_unavailable or report.credential_invalid:
             return QuotaVerdict("unknown", default_kind, model_free)
@@ -261,7 +274,6 @@ def evaluate_quota_notice(
     resets_at_ms = now_ms + min(resets_after) if resets_after else None
     age_ms = max(0, now_ms - max(report.fetched_at for report in reports))
     state: QuotaState = "limit_reached" if kind == "subscription" else "depleted"
-    facts = radient_facts if radient_facts is not None else RecoveryFacts(signed_in=None)
     if kind == "radient" and account_state(facts) == "unverified":
         state = "unverified"
     title, body, actions = _compose(
@@ -342,6 +354,12 @@ def _compose(
     if kind == "radient":
         # The sentence and the unverified/verified split both come from
         # radient_recovery; this branch only turns them into buttons.
+        unlimited = unlimited_mode_line(radient_facts.billing_mode)
+        if unlimited is not None:
+            # A postpaid/comp tenant has no prepaid balance to run out of:
+            # never the "No credit left on Radient" title or a top-up button.
+            # The sentence says how usage is billed and offers no purchase CTA.
+            return (unlimited, "", ())
         line = recovery_line(radient_facts)
         verification = radient_facts.verification
         if state == "unverified" and verification is not None:

@@ -42,6 +42,11 @@ and written for this surface):
 * state unreadable (signed out, offline, ``/me`` failed, older backend) — a
   neutral message naming BOTH links conditionally. It never claims a state it
   could not read.
+* unlimited billing mode (``account.billing_mode`` from the same ``/me`` read is
+  ``postpaid`` or ``comp``) — the account funds usage outside the prepaid
+  balance, so there is nothing to verify or top up: the sentence names how the
+  account is billed instead (``unlimited_mode_line``). Anything else — absent
+  on an older backend, ``prepaid``, unknown — keeps the ladder above.
 
 THE TRIGGER IS THE 402, NOT THE QUOTA KIND. A 429 is a rate limit whose remedy
 is waiting, and advice about balances would be wrong for it. The gate therefore
@@ -116,6 +121,8 @@ from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlsplit
 
 import httpx
+
+from local_operator.providers.billing_mode import COMP, POSTPAID, normalize_mode
 
 if TYPE_CHECKING:  # pragma: no cover - import cycle guard, typing only
     from local_operator.providers.auth_store import AuthStore
@@ -219,6 +226,21 @@ class VerificationFacts:
 
 
 @dataclass(frozen=True)
+class MeProbe:
+    """What one ``GET /me`` probe establishes about the Radient account.
+
+    ``verification`` is the frozen ``verification`` object (or ``None`` when
+    the payload could not be read); ``billing_mode`` is the account's
+    unlimited billing mode (``postpaid`` / ``comp``) or ``""`` for prepaid
+    and for every value this build does not recognise. Both ride one probe
+    because they come from the same read.
+    """
+
+    verification: VerificationFacts | None = None
+    billing_mode: str = ""
+
+
+@dataclass(frozen=True)
 class RecoveryFacts:
     """What the recovery text is built from.
 
@@ -230,10 +252,17 @@ class RecoveryFacts:
     signed in" would be a claim the evidence cannot support (the frozen
     contract words the signed-out case as neutral too). Only ``True``
     continues to the verification branches.
+
+    ``billing_mode`` is the unlimited billing mode from ``/me``'s
+    ``account.billing_mode`` (``postpaid`` / ``comp``), or ``""`` for prepaid
+    and unknown. An unlimited tenant has no prepaid balance to run out of, so
+    the out-of-credits remedy does not apply to it: :func:`recovery_line`
+    answers with the mode sentence instead.
     """
 
     signed_in: bool | None
     verification: VerificationFacts | None = None
+    billing_mode: str = ""
 
 
 #: The process cache: ``(expires_at_monotonic, facts)``. One slot, because the
@@ -406,6 +435,9 @@ def account_state(facts: RecoveryFacts) -> AccountState:
     - ``unreadable`` — everything else (no probe answer, an older backend with
       no ``verification``, an unrecognised shape): a claim about the account
       would be a guess, so callers render the neutral text.
+
+    The billing mode is NOT part of this ladder: an unlimited-mode account
+    answers through :func:`unlimited_mode_line` before the ladder is consulted.
     """
     verification = facts.verification
     if verification is None:
@@ -415,6 +447,31 @@ def account_state(facts: RecoveryFacts) -> AccountState:
     if verification.signup_grant in ("pending", "expired") or verification.email_verified is False:
         return "unverified"
     return "unreadable"
+
+
+def unlimited_mode_line(mode: str) -> str | None:
+    """The sentence for an unlimited billing mode, or ``None`` for prepaid.
+
+    A postpaid or comp tenant funds usage outside the prepaid balance, so the
+    out-of-credits ladder (verify for free credits / top up) is not true of
+    it; the sentence only names how the account is billed:
+
+    - ``postpaid`` — "Metered usage — billed monthly to your Radient card on file"
+    - ``comp`` — "Complimentary usage"
+
+    Only the two exact unlimited modes get a sentence; anything else
+    (``""``, ``prepaid``, an unknown or corrupt value) returns ``None`` so the
+    caller keeps the prepaid answer.
+    """
+    mode = normalize_mode(mode)
+    from local_operator.i18n.keys import providers_radient as kr
+    from local_operator.i18n.messages import render_resolved
+
+    if mode == POSTPAID:
+        return render_resolved(kr.recovery_metered())
+    if mode == COMP:
+        return render_resolved(kr.recovery_complimentary())
+    return None
 
 
 def recovery_line(facts: RecoveryFacts) -> str:
@@ -434,7 +491,14 @@ def recovery_line(facts: RecoveryFacts) -> str:
        case as neutral, and a 402 proves a credential WAS spent somewhere this
        process may not see (an env key, a runtime override), so "you are not
        signed in" would be a claim it cannot support.
+
+    An unlimited-mode account (``postpaid`` / ``comp``) bypasses that ladder:
+    it has no prepaid balance to run out of, so the sentence names how usage
+    is billed instead of asking for a verification or a top-up.
     """
+    unlimited = unlimited_mode_line(facts.billing_mode)
+    if unlimited is not None:
+        return unlimited
     verification = facts.verification
     state = account_state(facts)
     if verification is not None and state != "unreadable":
@@ -486,15 +550,35 @@ def _resolve_token(store: AuthStore) -> str | None:
     return os.environ.get("RADIENT_API_KEY") or None
 
 
-async def fetch_me_verification(
-    client: httpx.AsyncClient, access_token: str
-) -> VerificationFacts | None:
-    """The verification object read through a caller-supplied client.
+def parse_me(payload: Any) -> MeProbe:
+    """Parse one ``/me`` body into the verification facts and billing mode.
+
+    Tolerant on purpose: a non-mapping body, or a missing/malformed
+    ``verification`` or ``account``, simply yields the empty probe (both
+    fields absent) rather than an error — an older backend is a valid
+    answer, and the callers render their neutral text for it. The mode
+    normalises through ``providers.billing_mode``: only the exact
+    ``postpaid`` / ``comp`` values count, everything else is prepaid.
+    """
+    result = payload.get("result") if isinstance(payload, Mapping) else None
+    if not isinstance(result, Mapping):
+        return MeProbe()
+    account = result.get("account")
+    return MeProbe(
+        verification=parse_verification(result.get("verification")),
+        billing_mode=normalize_mode(
+            account.get("billing_mode") if isinstance(account, Mapping) else None
+        ),
+    )
+
+
+async def fetch_me_probe(client: httpx.AsyncClient, access_token: str) -> MeProbe:
+    """One ``GET /me``: the verification object and the account's billing mode.
 
     Mirrors ``fetch_radient_balance``'s read pattern (the same URL base, a
     bearer header and ``follow_redirects=False``); every failure — transport,
-    non-200, unparseable body, absent object — answers ``None``. Never raises:
-    a probe is a read, not a routing decision.
+    non-200, unparseable body, absent fields — answers an empty :class:`MeProbe`.
+    Never raises: a probe is a read, not a routing decision.
     """
     from local_operator.providers.usage import RADIENT_API_URL
 
@@ -506,18 +590,29 @@ async def fetch_me_verification(
             follow_redirects=False,
         )
         if response.status_code != 200:
-            return None
+            return MeProbe()
         payload = response.json()
     except (httpx.HTTPError, ValueError):
-        return None
-    result = payload.get("result") if isinstance(payload, Mapping) else None
-    if not isinstance(result, Mapping):
-        return None
-    return parse_verification(result.get("verification"))
+        return MeProbe()
+    return parse_me(payload)
 
 
-def fetch_me_verification_sync(client: httpx.Client, access_token: str) -> VerificationFacts | None:
-    """The synchronous twin of :func:`fetch_me_verification` (headless path)."""
+async def fetch_me_verification(
+    client: httpx.AsyncClient, access_token: str
+) -> VerificationFacts | None:
+    """The verification object read through a caller-supplied client (the pre-mode view).
+
+    Answers ``None`` on every failure — transport, non-200, unparseable body,
+    absent object. :func:`fetch_me_probe` is the full read (it also carries
+    the account's billing mode); this wrapper keeps the older name for callers
+    that only ask the verification question. Never raises: a probe is a read,
+    not a routing decision.
+    """
+    return (await fetch_me_probe(client, access_token)).verification
+
+
+def fetch_me_probe_sync(client: httpx.Client, access_token: str) -> MeProbe:
+    """The synchronous twin of :func:`fetch_me_probe` (headless path)."""
     from local_operator.providers.usage import RADIENT_API_URL
 
     try:
@@ -528,26 +623,42 @@ def fetch_me_verification_sync(client: httpx.Client, access_token: str) -> Verif
             follow_redirects=False,
         )
         if response.status_code != 200:
-            return None
+            return MeProbe()
         payload = response.json()
     except (httpx.HTTPError, ValueError):
-        return None
-    result = payload.get("result") if isinstance(payload, Mapping) else None
-    if not isinstance(result, Mapping):
-        return None
-    return parse_verification(result.get("verification"))
+        return MeProbe()
+    return parse_me(payload)
 
 
-async def _probe_verification_async(token: str) -> VerificationFacts | None:
-    """One bounded probe, over a client this module owns. The network seam tests arm."""
+def fetch_me_verification_sync(client: httpx.Client, access_token: str) -> VerificationFacts | None:
+    """The synchronous twin of :func:`fetch_me_verification` (headless path)."""
+    return fetch_me_probe_sync(client, access_token).verification
+
+
+async def _probe_verification_async(token: str) -> MeProbe:
+    """One bounded ``/me`` probe, over a client this module owns. The network seam tests arm."""
     async with httpx.AsyncClient(timeout=_PROBE_TIMEOUT, follow_redirects=False) as client:
-        return await fetch_me_verification(client, token)
+        return await fetch_me_probe(client, token)
 
 
-def _probe_verification_sync(token: str) -> VerificationFacts | None:
-    """One bounded probe, over a client this module owns. The network seam tests arm."""
+def _probe_verification_sync(token: str) -> MeProbe:
+    """One bounded ``/me`` probe, over a client this module owns. The network seam tests arm."""
     with httpx.Client(timeout=_PROBE_TIMEOUT, follow_redirects=False) as client:
-        return fetch_me_verification_sync(client, token)
+        return fetch_me_probe_sync(client, token)
+
+
+def _probe_fields(probed: Any) -> tuple[VerificationFacts | None, str]:
+    """``(verification, billing_mode)`` from whatever a probe seam returned.
+
+    The production seam answers a :class:`MeProbe`. A bare ``VerificationFacts``
+    (or ``None``) is the pre-mode probe shape — the private seam is also what
+    tests patch — and carries no billing-mode claim, so it reads as prepaid.
+    """
+    if isinstance(probed, MeProbe):
+        return probed.verification, probed.billing_mode
+    if isinstance(probed, VerificationFacts):
+        return probed, ""
+    return None, ""
 
 
 async def get_recovery_facts(
@@ -582,11 +693,11 @@ async def get_recovery_facts(
     if token is None:
         return RecoveryFacts(signed_in=False)
     try:
-        verification = await _probe_verification_async(token)
+        verification, billing_mode = _probe_fields(await _probe_verification_async(token))
     except Exception:  # noqa: BLE001 — the probe swallows, but the contract is absolute
         logger.debug("Radient recovery: probe failed", exc_info=True)
-        verification = None
-    facts = RecoveryFacts(signed_in=True, verification=verification)
+        verification, billing_mode = None, ""
+    facts = RecoveryFacts(signed_in=True, verification=verification, billing_mode=billing_mode)
     _remember(facts, now)
     return facts
 
@@ -621,11 +732,11 @@ def get_recovery_facts_sync(
     if token is None:
         return RecoveryFacts(signed_in=False)
     try:
-        verification = _probe_verification_sync(token)
+        verification, billing_mode = _probe_fields(_probe_verification_sync(token))
     except Exception:  # noqa: BLE001 — the probe swallows, but the contract is absolute
         logger.debug("Radient recovery: probe failed", exc_info=True)
-        verification = None
-    facts = RecoveryFacts(signed_in=True, verification=verification)
+        verification, billing_mode = None, ""
+    facts = RecoveryFacts(signed_in=True, verification=verification, billing_mode=billing_mode)
     _remember(facts, now)
     return facts
 

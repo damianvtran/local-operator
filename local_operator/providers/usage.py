@@ -87,6 +87,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from local_operator.clients.radient_attribution import radient_client_headers
+from local_operator.providers.billing_mode import POSTPAID, unlimited_mode
 from local_operator.providers.registry import (
     credential_provider_id,
     get_provider_definition,
@@ -1496,6 +1497,14 @@ async def fetch_radient_balance(client: httpx.AsyncClient, access_token: str) ->
     strictly additive and best-effort: a non-200 (e.g. 404 before `agent-server`
     deploys) or malformed payload leaves the original `radient:balance` row and
     ``UsageReport`` semantics untouched.
+
+    ``billing_mode`` on the credits read names a postpaid or comp tenant, whose
+    usage is not funded from the prepaid balance. For them the USD
+    ``radient:balance`` row is dropped (leftover prepaid credit is not what pays
+    for the next request) and one unlimited ``UsageLimit`` row takes its place —
+    the exact shape ``usage_health`` reads healthy — while the spend row stays
+    exactly as it is for every tenant. Any other mode — absent on an older
+    backend, corrupt, or ``prepaid`` — keeps today's balance path unchanged.
     """
 
     async def read(path: str) -> dict[str, Any] | None:
@@ -1527,24 +1536,51 @@ async def fetch_radient_balance(client: httpx.AsyncClient, access_token: str) ->
         return_exceptions=True,
     )
     credits = credits_res if isinstance(credits_res, dict) else None
+    mode = unlimited_mode(credits)
     raw = credits.get("balance") if credits else None
     balance = None if isinstance(raw, bool) else _num(raw)
-    if balance is None:
+    if not mode and balance is None:
         return None
 
     from local_operator.i18n.keys import providers_radient as kr
     from local_operator.i18n.messages import render_resolved
 
-    limits = [
-        UsageLimit(
-            id="radient:balance",
-            label=render_resolved(kr.usage_credit_balance()),
-            amount=UsageAmount(remaining=balance),
-            window="lifetime",
-            status="ok" if balance > 0 else "exhausted",
-            shared=True,
+    limits: list[UsageLimit] = []
+    if mode:
+        # The row `usage_health` reads healthy from (design §6.3 M2): a paid
+        # fallback that is explicitly available and unlimited, with no
+        # denominator so `fraction()` is None and no meter percentage is
+        # invented, tier empty and shared so no tier cap applies. The label
+        # names how the tenant is billed instead of quoting a balance.
+        limits.append(
+            UsageLimit(
+                id="radient:unlimited",
+                label=render_resolved(
+                    kr.usage_metered_label() if mode == POSTPAID else kr.usage_complimentary_label()
+                ),
+                amount=UsageAmount(),
+                window="lifetime",
+                paid_fallback=True,
+                available=True,
+                unlimited=True,
+                shared=True,
+            )
         )
-    ]
+    elif balance is not None:
+        limits.append(
+            UsageLimit(
+                id="radient:balance",
+                label=render_resolved(kr.usage_credit_balance()),
+                amount=UsageAmount(remaining=balance),
+                window="lifetime",
+                status="ok" if balance > 0 else "exhausted",
+                shared=True,
+            )
+        )
+    if not limits:
+        # Nothing left to report: the existing "no data" path returns None
+        # rather than an empty UsageReport.
+        return None
     run_rate: SpendRunRate | None = None
     if isinstance(series_res, dict) and _valid_usd_series_result(series_res):
         if series_res.get("scope") == "account":
@@ -4057,6 +4093,8 @@ def phone_usage_label(report: UsageReport, limit: UsageLimit) -> str | None:
             render_resolved(kr.usage_credit_balance()),
             render_resolved(kr.usage_key_spend()),
             render_resolved(kr.usage_user_spend()),
+            render_resolved(kr.usage_metered_label()),
+            render_resolved(kr.usage_complimentary_label()),
         }
         return limit.label if limit.label in allowed_radient else None
     if report.provider != "openrouter":

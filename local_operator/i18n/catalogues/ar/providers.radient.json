@@ -1,6 +1,10 @@
 {
+  "providers.radient.recovery.complimentary": "استخدام مجاني",
+  "providers.radient.recovery.metered": "استخدام مقيس — يُفوتر شهريًا على بطاقتك المحفوظة في Radient",
+  "providers.radient.usage.complimentary_label": "Radient — مجاني",
   "providers.radient.usage.credit_balance": "رصيد الاعتمادات (USD)",
   "providers.radient.usage.key_spend": "إنفاق المفتاح",
+  "providers.radient.usage.metered_label": "Radient — استخدام مقيس (فوترة شهرية)",
   "providers.radient.usage.spend_periods": "{daily} آخر 24 ساعة · {weekly} آخر 7 أيام · {monthly} آخر 30 يومًا",
   "providers.radient.usage.user_spend": "إنفاقك"
 }

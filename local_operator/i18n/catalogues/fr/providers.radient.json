@@ -1,6 +1,10 @@
 {
+  "providers.radient.recovery.complimentary": "Utilisation offerte",
+  "providers.radient.recovery.metered": "Utilisation facturée à l’usage — facturation mensuelle sur votre carte enregistrée dans votre compte Radient",
+  "providers.radient.usage.complimentary_label": "Radient — offert",
   "providers.radient.usage.credit_balance": "Solde de crédits (USD)",
   "providers.radient.usage.key_spend": "Dépense de la clé",
+  "providers.radient.usage.metered_label": "Radient — facturation à l’usage (mensuelle)",
   "providers.radient.usage.spend_periods": "{daily} sur 24 h · {weekly} sur 7 jours · {monthly} sur 30 jours",
   "providers.radient.usage.user_spend": "Vos dépenses"
 }

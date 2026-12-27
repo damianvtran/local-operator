@@ -323,11 +323,29 @@ def _status_text(
     return "\n".join(lines)
 
 
+def _billing_line(quote: dict[str, Any]) -> str:
+    """The quote's Radient line: the billing mode for unlimited, else the balance.
+
+    A postpaid or comp tenant funds tunnel usage without a prepaid balance, so
+    printing one (or a zero) would misstate what pays for it. The mode label
+    is the same wording the console's tunnels strip prints. Anything else —
+    including an older backend without ``billing_mode`` — keeps today's line.
+    """
+    from local_operator.providers.billing_mode import COMP, unlimited_mode
+
+    mode = unlimited_mode(quote)
+    if mode == COMP:
+        return _t(tunnel_status.quote_complimentary())
+    if mode:
+        return _t(tunnel_status.quote_metered())
+    return f"Radient balance: USD {quote['balance_usd']}"
+
+
 def _billing_summary(quote: dict[str, Any]) -> str:
     return (
         f"Monthly underlying cost: USD {quote['monthly_cost_usd']}\n"
         f"Monthly tunnel price: USD {quote['monthly_price_usd']}\n"
-        f"Radient balance: USD {quote['balance_usd']}\n"
+        f"{_billing_line(quote)}\n"
         f"Amount due: USD {quote['amount_due_usd']}\n"
         "Billing and credit: https://console.radienthq.com/dashboard/tunnels"
     )
@@ -338,7 +356,16 @@ def _positive_balance(quote: dict[str, Any]) -> bool:
 
     Missing/boolean/nonfinite amounts are unavailable, never a free-account
     shortcut. This reads the fresh owner-pinned quote, not the usage cache.
+
+    A postpaid or comp tenant funds usage without a prepaid balance: the
+    quote's ``billing_mode`` makes this gate pass whatever ``balance_usd``
+    says (or omits). A missing or unknown mode keeps the balance test, so an
+    unrecognised value can never unlock enrollment.
     """
+    from local_operator.providers.billing_mode import unlimited_mode
+
+    if unlimited_mode(quote):
+        return True
     value = quote.get("balance_usd")
     if isinstance(value, bool) or not isinstance(value, (str, int, float)):
         return False

@@ -1,4 +1,19 @@
 {
+  "providers.radient.recovery.complimentary": {
+    "role": "status",
+    "tone": "plain",
+    "note": "One-line account billing status shown when a Radient request could not be served and the account is on the complimentary (comp) billing mode: its usage is not billed at all. Replaces the out-of-credits / top-up remedy for that account, which has no prepaid balance to run out of. Not an apology and not a call to action; state it as a plain fact."
+  },
+  "providers.radient.recovery.metered": {
+    "role": "status",
+    "tone": "plain",
+    "note": "One-line account billing status shown when a Radient request could not be served and the account is on the postpaid (metered) billing mode: usage is billed monthly to the card on file instead of drawn from prepaid credit. Replaces the out-of-credits / top-up remedy for that account. Keep 'billed monthly', the card-on-file meaning and the Radient product name; no call to action."
+  },
+  "providers.radient.usage.complimentary_label": {
+    "role": "label",
+    "tone": "plain",
+    "note": "Usage row label for a Radient account on the complimentary (comp) billing mode: usage costs nothing. The same row replaces the prepaid credit balance row and carries no amount or percentage. The leading 'Radient — ' names the product and separates it from the status word; keep it as one label for narrow usage panels."
+  },
   "providers.radient.usage.credit_balance": {
     "role": "label",
     "tone": "plain",
@@ -8,6 +23,11 @@
     "role": "label",
     "tone": "plain",
     "note": "Usage row label for Radient spend on one API key (not total organization spend), with 24h, 7d and 30d spend amounts in its detail line. Keep concise."
+  },
+  "providers.radient.usage.metered_label": {
+    "role": "label",
+    "tone": "plain",
+    "note": "Usage row label for a Radient account on the postpaid (metered) billing mode: usage is billed monthly instead of drawn from prepaid credit. The same row replaces the prepaid credit balance row and carries no amount or percentage. Keep the 'billed monthly' meaning and the Radient product name; one label for narrow usage panels."
   },
   "providers.radient.usage.spend_periods": {
     "role": "annotation",

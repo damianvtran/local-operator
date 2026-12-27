@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ko",
   "namespace": "tunnel.status",
-  "history_sha256": "cde8126fab9b9210f41ae718330a77a7251f90935d58ce028a79b9f01fe66496",
+  "history_sha256": "d1f945c151f6b8b136d274d1c3550ccdb980b7f687d45eb20b97d97f5298fb21",
   "entries": [
     {
       "locale": "ko",
@@ -22,6 +22,34 @@
       },
       "status": "passed",
       "note": "Idiomatic native audit pass for ar/ko/pt/uk expansion (session d500b4018780): translated by openrouter/anthropic/claude-sonnet-5.5; primary independent native audit by openrouter/openai/gpt-6.1-sol, all BLOCKER/MAJOR findings remediated and verified 0 verifier errors. Key parity 24 keys vs en; target sha256 63f8c4d5a8785e3e."
+    },
+    {
+      "locale": "ko",
+      "namespace": "tunnel.status",
+      "source_sha256": "10811ab773b475004cee892999e173b65b6f374e01161eba6883b1d25d2cd1a8",
+      "target_sha256": "9fd7be523c4d78a09ddc9676aa2d9492df8a9563c75340ba52dbf9d6927b90e8",
+      "context_sha256": "61787f3eb88b28692cb8a44b45ce0a1f5426e76be79699f76b9aa13b5393d18a",
+      "translator": {
+        "agent": "i18n translator pass — independent LLM translator, `task` subagent on the radientdev team, job bba655729562 (session 4e564e23e113); superseded the coder's LLM draft; did not audit its own translation",
+        "model": "radient/auto",
+        "date": "2026-12-27"
+      },
+      "auditor": {
+        "agent": "independent translation auditor — `task` subagent on the radientdev team, Wave-1 job e20622025d28 (session a7c301dc6d55) and Wave-2 delta re-audit job 1279ea435187; did not translate or edit any value it judged",
+        "model": "radient/auto",
+        "date": "2026-12-27",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "2026-12-27 billing-mode delta (2 new keys). Independent LLM translator pass then independent audit: Wave-1 APPROVED — TERMINAL (0 BLOCKER, 0 MAJOR); Wave-2 delta re-audit APPROVED — TERMINAL after the batched fixes (FR-1 MINOR, ZH-1/KO-1 width NITs) — findings=0, unresolved blocker/major=0. One non-blocking fr width NIT deferred.",
+      "keys_audited": 2,
+      "keys_reviewed": [
+        "tunnel.status.quote.metered",
+        "tunnel.status.quote.complimentary"
+      ],
+      "round": "a1"
     }
   ]
 }
