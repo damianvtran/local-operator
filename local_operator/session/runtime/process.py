@@ -6265,7 +6265,21 @@ STALL_BEAT_WINDOW_S = 300.0
 
 #: How often a LIVE runtime looks at its own ``inbox.jsonl`` for rows a sender
 #: queued because this runtime did not answer in time. See :func:`_watch_live_inbox`.
-LIVE_INBOX_POLL_S = 1.0
+#:
+#: 0.25 s, not 1.0 s (measured 2026-12-27 12:07): a live voice admission whose
+#: owner ACK expired inside ``desktop_voice._LIVE_OWNER_ACK_TIMEOUT_S`` (now
+#: 0.5 s) puts the words in this spool and the HUD paints ``queued`` — the
+#: spool is then the ONLY thing that starts the turn, and this poll interval is
+#: a straight additive delay on it (0.5 s budget + up to 1.0 s poll = a 1.5 s
+#: floor before the turn could even begin). The tick costs one ``stat`` of an
+#: almost-always absent/empty file plus the in-memory STT-handoff cursor
+#: (``ingest_stt_handoffs`` returns on one ``stat`` with no sidecar — see
+#: ``Session.pending_channel_records``' throttling note), so 4 ticks/s is
+#: noise next to the poll it replaces, and it is only paid while the runtime is
+#: alive. The at-most-once guarantee is unchanged: a row delivered here and a
+#: socket copy of the same ``command_id`` dedupe on the durable index
+#: (``_run_owner_prompt`` -> ``has_admitted_command``).
+LIVE_INBOX_POLL_S = 0.25
 
 #: How long the watcher may skip an UNCHANGED inbox after a pass that delivered
 #: nothing (PR #3447 review m1). Rows a live pass deliberately leaves -- peer
