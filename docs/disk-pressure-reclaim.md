@@ -74,14 +74,23 @@ when **all** hold; the first that fails is the reported reason:
 | idle ≥ `--min-idle-minutes` (default and **floor 60**; lower is rejected, exit 2) | `recent`; walk bound hit or unreadable → `idle-unproven` |
 | no git operation half-done (rebase/merge/cherry-pick/revert/bisect markers in its gitdir) | `operation-in-progress` |
 | clean: `git status --porcelain --untracked-files=all --ignored` shows no changes | `dirty` |
-| no **gitignored content** at all (a `.env`, a nested repo under an ignored `tmp/`, even `node_modules`) and no nested `.git` | `ignored-content` |
+| no **gitignored content** other than approved regenerable build/runtime directories (`.venv`, `__pycache__`, `node_modules`, `dist`) and no nested `.git` | `ignored-content` |
 | pushed (HEAD contained in a remote-tracking ref, branch at HEAD) **or** merged (HEAD an ancestor of `origin/HEAD`\|`origin/main`\|`origin/master`) | `unpushed` |
 
 *Why ignored content keeps the worktree.* Removal destroys nothing but the
 working-tree directory (branch refs and objects stay in the shared repository), so
-gitignored files are exactly what could be lost for good. There is deliberately
-**no build-cache carve-out**: delete a cache directory yourself if you want that
-worktree reclaimed.
+gitignored files are exactly what could be lost for good: a `.env`, a local
+config, a nested repository with unpushed commits under an ignored `tmp/`.
+
+*The one exception (operator-approved, 2026-12-26).* A worktree whose ONLY
+gitignored entries are known-regenerable build/runtime directories is treated as
+if it had none and continues through the remaining predicates. The approved set is
+EXACTLY `.venv`, `__pycache__`, `node_modules` (directory or symlink) and `dist`:
+a regular file carrying one of those names, any other ignored name, a symlink of
+another name, a mixed set (e.g. `.venv` + `.env`) and any nested Git repository
+(including one inside an approved directory) still keep the worktree as
+`ignored-content`. Delete other caches yourself if you want that worktree
+reclaimed.
 
 *Repeated or overlapping `--repo` arguments* (the same repository, or a linked
 worktree of it) are collapsed to one enumeration. `--min-idle-minutes` below 60 is
