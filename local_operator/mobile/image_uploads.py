@@ -28,8 +28,9 @@ from local_operator.session.attachments import (
 from local_operator.tunnels.gateway import MAX_BODY_BYTES as CHUNK_BYTES
 
 CAPABILITY = {"version": 1, "available": True, "chunk_bytes": CHUNK_BYTES}
-# The relay's composer and continuation-command.ts both carry eight images.
-# Bound the relay-wide working set at one maximal composer, not one per caller.
+# Match MAX_LIBRARY_PHOTOS in the native picker (attach.ts). Selection count
+# is independent of the relay-wide byte and concurrent reader budgets.
+_MAX_BATCH_IMAGES = 10
 _MAX_BYTES = MAX_ATTACHMENT_UPLOAD_BYTES * COMPOSER_MAX_IMAGES
 _SHA = re.compile("[0-9a-f]{64}")
 _MIMES = {"image/png", "image/jpeg", "image/webp", "image/gif"}
@@ -214,7 +215,7 @@ class ImageUploads:
         if total > MAX_ATTACHMENT_UPLOAD_BYTES:
             raise OverflowError("image_too_large")
         if (
-            not 0 <= index < COMPOSER_MAX_IMAGES
+            not 0 <= index < _MAX_BATCH_IMAGES
             or not 0 <= offset < total
             or offset % CHUNK_BYTES
             or not _SHA.fullmatch(sha)
@@ -286,7 +287,7 @@ class ImageUploads:
         hashes = body.get("image_uploads")
         if (
             not isinstance(hashes, list)
-            or not 0 < len(hashes) <= COMPOSER_MAX_IMAGES
+            or not 0 < len(hashes) <= _MAX_BATCH_IMAGES
             or not all(isinstance(s, str) and _SHA.fullmatch(s) for s in hashes)
         ):
             raise ValueError("invalid_image_uploads")
