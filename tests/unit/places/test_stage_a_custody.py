@@ -212,8 +212,8 @@ async def test_custody_rotation_preserves_push_and_refuses_revoked_unpaired(cfg:
 
 
 async def ac_post_enroll_revoked(cfg: Path, body: dict[str, Any]) -> dict[str, Any]:
-    # Must run inside a running loop; helper named async below.
-    raise AssertionError("call _ac_post_enroll instead")
+    """Exercise the real HTTP enroll endpoint for a revoked or unpaired install_id."""
+    return await _http_enroll(cfg, body)
 
 
 async def _http_enroll(cfg: Path, body: dict[str, Any]) -> dict[str, Any]:
@@ -699,7 +699,7 @@ async def test_push_declined_phone_end_to_end_http_fix_roundtrip(
         resolve_task = asyncio.create_task(
             b.resolve_location(
                 precision="coarse",
-                scope="network_approx",
+                scope=consent_mod.SCOPE_DEVICE_GPS,
                 origin={"kind": "mobile", "device_id": install_id},
             )
         )
@@ -733,7 +733,11 @@ async def test_push_declined_phone_end_to_end_http_fix_roundtrip(
         assert r_fix.json().get("status") == "accepted"
 
         res = await asyncio.wait_for(resolve_task, timeout=10)
-        assert res.get("status") == "ready", res
+        assert res.get("status") == "location_ready", res
+        handle_row = b.resolve_handle(str(res["handle"]))
+        assert handle_row is not None
+        assert float(handle_row["lat"]) == 43.6532
+        assert float(handle_row["lng"]) == -79.3832
 
         # 6. Per-device revoke with same verified pair revokes this install_id receipt only.
         r_rev = await ac.post(

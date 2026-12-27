@@ -764,7 +764,7 @@ def frame_authority(frame: dict[str, Any]) -> Authority | None:
         return transition_authority("", "", approved=bool(frame.get("approved")))
     if op == "bridge_decide":
         return transition_authority("", "", approved=True)
-    return "authority-increasing"
+    return transition_authority(str(frame.get("command", "")), str(frame.get("args", "")))
 
 
 def signature_target(frame: dict[str, Any]) -> tuple[str, str] | None:
@@ -785,6 +785,15 @@ def signature_target(frame: dict[str, Any]) -> tuple[str, str] | None:
     ``None`` for an ordinary frame, matching :func:`frame_authority`: an
     ordinary frame needs no authority and therefore has no signature target.
     """
+    # ``location_provide`` lives in ``LOCATION_AUTHORITY_OPS`` (kept disjoint from
+    # ``AUTHORITY_OPS`` so the seam's ``derived == AUTHORITY_OPS`` invariant holds),
+    # yet ``_location_authority_admitted`` verifies its ``operator_sig`` via
+    # ``_operator_signature_check`` — which derives ``(action, request_id)`` here.
+    # The other location ops admit only spawn-capability or daemon callers, so they
+    # deliberately have no signature target (never ``"loosen"``).
+    if frame.get("op") == "location_provide":
+        request_id = frame.get("request_id")
+        return "location", request_id if isinstance(request_id, str) else ""
     if frame.get("op") not in AUTHORITY_OPS:
         return None
     if frame_authority(frame) != "authority-increasing":
@@ -801,8 +810,6 @@ def signature_target(frame: dict[str, Any]) -> tuple[str, str] | None:
             return "decide", ""
         return "decide", f"{ask_id}#{question_id}#{word}"
     request_id = frame.get("request_id")
-    if frame.get("op") == "location_provide":
-        return "location", request_id if isinstance(request_id, str) else ""
     action = "approve" if frame.get("op") == "approval_answer" else "loosen"
     return action, request_id if isinstance(request_id, str) else ""
 
