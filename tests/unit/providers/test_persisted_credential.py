@@ -282,3 +282,28 @@ async def test_the_store_row_is_read_off_the_event_loop(
     # Still a probe: a failure on the worker thread is "no credential", not an error.
     monkeypatch.setattr(registry, "provider_secret_value", broken)
     assert await store.get_persisted_api_key("openai-key") is None
+
+
+@pytest.mark.asyncio
+async def test_the_probe_reads_its_tiers_off_the_loop(
+    store: AuthStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The readiness probe's SQLite tier reads must leave the event loop free.
+
+    The serve-stall dump of 2026-12-25 caught the loop thread inside
+    ``usage_cache.close`` from this probe's ``has_persisted_credential``: both
+    ``_usable_key_rows`` and the ``_selection_order`` ranking ran inline.
+    """
+    from tests.unit.server.loop_probe import LoopProbe
+
+    store.upsert_credential("elevenlabs", {"type": "api_key", "source": "login", "key": "k"})
+    probe = LoopProbe()
+    monkeypatch.setattr(
+        AuthStore, "_usable_key_rows", probe.wrap("_usable_key_rows", AuthStore._usable_key_rows)
+    )
+    monkeypatch.setattr(
+        AuthStore, "_selection_order", probe.wrap("_selection_order", AuthStore._selection_order)
+    )
+    assert await store.has_persisted_credential("elevenlabs") is True
+    assert probe.names() == {"_usable_key_rows", "_selection_order"}
+    assert probe.blocked == []

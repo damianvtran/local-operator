@@ -58,7 +58,9 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import contextvars
 import dataclasses
+import functools
 import hashlib
 import json
 import logging
@@ -75,6 +77,7 @@ import zlib
 from _thread import LockType
 from collections import OrderedDict
 from collections.abc import Collection, Iterable, Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Literal
@@ -1115,6 +1118,37 @@ _SHARED_STORES_MAX = 8
 #: chmods, measured at ~1.6 ms and up to 9.2 ms under fleet load), so two
 #: threads racing for the first store must produce ONE connection, not two.
 _SHARED_STORES_LOCK = threading.Lock()
+
+#: The one worker ``AuthStore._rows_in_selection_order`` reads a tier on.
+#:
+#: WHY A LANE OF OUR OWN. ``asyncio.to_thread`` rides the process-wide default
+#: executor (up to 32 threads), so a burst of concurrent resolves -- every open
+#: window polls the voice/STT readiness probe, which asks per rung -- fanned the
+#: store's ONE serialized SQLite connection out over many threads at once. It
+#: also puts the read in the same queue as every transcript parse in flight. A
+#: single worker keeps the tier reads serialized exactly as they were on the
+#: loop, just off it.
+_SELECTION_LANE: ThreadPoolExecutor | None = None
+_SELECTION_LANE_LOCK = threading.Lock()
+
+
+def _selection_lane() -> ThreadPoolExecutor:
+    global _SELECTION_LANE
+    with _SELECTION_LANE_LOCK:
+        if _SELECTION_LANE is None:
+            _SELECTION_LANE = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="lop-auth-read"
+            )
+        return _SELECTION_LANE
+
+
+def shutdown_selection_lane(*, wait: bool = False) -> None:
+    """Stop the tier-read lane (``wait=True`` joins its worker); tests use it."""
+    global _SELECTION_LANE
+    with _SELECTION_LANE_LOCK:
+        lane, _SELECTION_LANE = _SELECTION_LANE, None
+    if lane is not None:
+        lane.shutdown(wait=wait, cancel_futures=True)
 
 
 def _canonical_config_root(config_root: Path | None) -> Path:
@@ -6485,7 +6519,10 @@ class AuthStore:
             return [ResetCandidate(row.id) for row in rows]
         finally:
             if self._usage_cache is not None:
-                self._usage_cache.close()
+                try:
+                    self._usage_cache.close()
+                except Exception:  # noqa: BLE001 -- releasing a handle can never fail a resolve
+                    logger.debug("account pick: cache close failed", exc_info=True)
 
     def quota_eligibility(
         self,
@@ -7599,6 +7636,59 @@ class AuthStore:
                 return key, current
         return None, None
 
+    async def _rows_in_selection_order(
+        self,
+        provider: str,
+        credential_type: str,
+        *,
+        source: str | None,
+        ignore_demotions: bool,
+        model_id: str,
+        session_id: str | None,
+        read_only: bool,
+        exclude_keys: Collection[str] | None,
+        exclude_credential_ids: Collection[int] | None,
+        exclude_source: str | None = None,
+    ) -> tuple[list[StoredCredential], list[StoredCredential]]:
+        """The usable rows AND their selection order, read off the event loop.
+
+        Both halves are one synchronous SQLite read: ``_usable_key_rows`` lists
+        and filters the rows, ``_selection_order`` ranks them by cached usage
+        evidence (opening, querying and closing ``usage_cache.db``). Run on the
+        loop -- as the tiers of ``_resolve`` used to run them -- every caller
+        held the whole server for the duration, and a readiness probe asks the
+        question once per rung (the serve-stall dump of 2026-12-25 caught the
+        loop thread inside ``usage_cache.close`` from the voice probe's
+        ``has_persisted_credential``). A worker thread is safe for both: the
+        store's connection is ``check_same_thread=False`` behind its mutex, and
+        the usage cache's read-only handle is opened with
+        ``check_same_thread=False`` too because its owner may close it from the
+        loop. The caller gets the unfiltered rows too, because the tiers branch
+        on whether their tier held anything.
+        """
+
+        def read() -> tuple[list[StoredCredential], list[StoredCredential]]:
+            rows = self._usable_key_rows(
+                provider,
+                credential_type,
+                source,
+                ignore_demotions=ignore_demotions,
+                model_id=model_id,
+                session_id=session_id,
+                exclude_keys=exclude_keys,
+                exclude_credential_ids=exclude_credential_ids,
+            )
+            if exclude_source is not None:
+                rows = [row for row in rows if row.data.get("source") != exclude_source]
+            ordered = self._selection_order(
+                rows, provider, session_id, read_only=read_only, model_id=model_id
+            )
+            return rows, ordered
+
+        return await asyncio.get_running_loop().run_in_executor(
+            _selection_lane(), functools.partial(contextvars.copy_context().run, read)
+        )
+
     async def _resolve(
         self,
         provider: str,
@@ -7700,23 +7790,22 @@ class AuthStore:
             )
 
         # 3. OAuth credential (skipped when the caller wants API-key rows only)
-        oauth_rows = (
-            []
+        oauth_rows, oauth_ordered = (
+            ([], [])
             if persisted_kinds is not None and "oauth" not in persisted_kinds
-            else self._usable_key_rows(
+            else await self._rows_in_selection_order(
                 provider,
                 "oauth",
                 source=None,
                 ignore_demotions=ignore_demotions,
                 model_id=model_id,
                 session_id=session_id,
+                read_only=read_only,
                 exclude_keys=exclude_keys,
                 exclude_credential_ids=exclude_credential_ids,
             )
         )
-        for row in self._selection_order(
-            oauth_rows, provider, session_id, read_only=read_only, model_id=model_id
-        ):
+        for row in oauth_ordered:
             try:
                 creds = await self._ensure_oauth_fresh(row, force=force_refresh)
             except LendClaimPendingError:
@@ -7740,23 +7829,22 @@ class AuthStore:
 
         # 4. API key persisted by interactive login
         api_key_tiers = persisted_kinds is None or "api_key" in persisted_kinds
-        login_rows = (
-            self._usable_key_rows(
+        login_rows, login_ordered = (
+            await self._rows_in_selection_order(
                 provider,
                 "api_key",
                 source="login",
                 ignore_demotions=ignore_demotions,
                 model_id=model_id,
                 session_id=session_id,
+                read_only=read_only,
                 exclude_keys=exclude_keys,
                 exclude_credential_ids=exclude_credential_ids,
             )
             if api_key_tiers
-            else []
+            else ([], [])
         )
-        for row in self._selection_order(
-            login_rows, provider, session_id, read_only=read_only, model_id=model_id
-        ):
+        for row in login_ordered:
             key = row.data.get("key")
             if key:
                 pin(row.id)
@@ -7780,27 +7868,23 @@ class AuthStore:
             return env_key, None
 
         # 6. Stored api_key without source="login" (e.g. broker migration)
-        stored_rows = [
-            row
-            for row in (
-                self._usable_key_rows(
-                    provider,
-                    "api_key",
-                    source=None,
-                    ignore_demotions=ignore_demotions,
-                    model_id=model_id,
-                    session_id=session_id,
-                    exclude_keys=exclude_keys,
-                    exclude_credential_ids=exclude_credential_ids,
-                )
-                if api_key_tiers
-                else []
+        stored_rows, stored_ordered = (
+            await self._rows_in_selection_order(
+                provider,
+                "api_key",
+                source=None,
+                ignore_demotions=ignore_demotions,
+                model_id=model_id,
+                session_id=session_id,
+                read_only=read_only,
+                exclude_keys=exclude_keys,
+                exclude_credential_ids=exclude_credential_ids,
+                exclude_source="login",
             )
-            if row.data.get("source") != "login"
-        ]
-        for row in self._selection_order(
-            stored_rows, provider, session_id, read_only=read_only, model_id=model_id
-        ):
+            if api_key_tiers
+            else ([], [])
+        )
+        for row in stored_ordered:
             key = row.data.get("key")
             if key:
                 pin(row.id)

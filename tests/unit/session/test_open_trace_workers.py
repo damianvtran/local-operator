@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
+import functools
 import json
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextvars import ContextVar
 from pathlib import Path
@@ -15,7 +17,7 @@ from typing import Any, ParamSpec, TypeVar
 
 import pytest
 
-from local_operator.session import open_trace
+from local_operator.session import open_io, open_trace
 from local_operator.session.open_trace import ColdOpenTrace, ColdWorkerPhase
 
 _WAIT = 10  # Deadlock backstop, not a performance assertion.
@@ -35,6 +37,18 @@ def output(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     path = tmp_path / "trace.jsonl"
     monkeypatch.setattr(open_trace, "_PATH", str(path))
     return path
+
+
+@pytest.fixture(autouse=True)
+def _release_open_lane() -> Iterator[None]:
+    """An unbound ``open_io.offload`` starts the module's ``lop-io-open`` lane.
+
+    That lane is process-wide by design, so its two idle workers would outlive
+    this test and be reported against it; release them here, exactly as the
+    server-route tests release the snapshot pool.
+    """
+    yield
+    open_io.shutdown_fallback_pool(wait=True)
 
 
 def _rows(path: Path) -> list[dict[str, Any]]:
@@ -92,18 +106,28 @@ async def _shape(output: Path, *, cpu_work: bool) -> tuple[dict[str, Any], dict[
         points["body_cpu"] = time.thread_time_ns() - cpu_start
         return result
 
-    # Install a private default executor on only this test's event loop. The
-    # wrapper itself must keep using that default; no product pool is changed.
+    # A private, one-worker lane for THIS traced read only. The traced worker
+    # used to ride the loop's default executor (``to_thread``); ``open_io`` now
+    # runs a read whose caller bound no worker on its own bounded lane
+    # (``test_unbound_offload_runs_on_the_bounded_open_lane...``), so the gated
+    # pool is lent through the documented ``use_worker`` seam instead of by
+    # replacing the loop's default.
     pool = _GatedPool()
     loop.set_default_executor(pool)
+
+    async def gated(fn: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
+        ctx = contextvars.copy_context()
+        return await loop.run_in_executor(pool, functools.partial(ctx.run, fn, *args, **kwargs))
+
     prior = asyncio.create_task(asyncio.to_thread(blocker))
     target: asyncio.Task[object] | None = None
     try:
         await asyncio.wait_for(blocker_entered.wait(), _WAIT)
         pool.watch = True
-        target = asyncio.create_task(
-            trace.worker(_PHASE, work, _SECRET, phase=_SECRET, func=_SECRET)
-        )
+        with open_io.use_worker(gated):
+            target = asyncio.create_task(
+                trace.worker(_PHASE, work, _SECRET, phase=_SECRET, func=_SECRET)
+            )
         await asyncio.wait_for(pool.queued.wait(), _WAIT)
         assert pool.target_running is not None and not pool.target_running()
         points["queue_release"] = time.monotonic_ns()
@@ -208,6 +232,31 @@ async def test_worker_preserves_error_and_running_worker_cancellation(output: Pa
         release.set()
         await asyncio.wait_for(exited.wait(), _WAIT)
     assert [r["stage"] for r in _rows(output)] == ["cold.summary", "cold.worker", "cold.summary"]
+
+
+@pytest.mark.asyncio
+async def test_unbound_offload_runs_on_the_bounded_open_lane_not_the_default_executor() -> None:
+    """A read with no bound worker must not ride the asyncio default executor.
+
+    That executor is process-wide, grows to 32 threads and is shared with every
+    ``to_thread`` in the process; the serve-stall dumps found it full of
+    ``condensed_reader`` -> ``transcript.from_json`` threads holding the GIL
+    away from the loop. ``open_io`` keeps its own lane instead, capped at
+    ``_FALLBACK_WORKERS`` however many reads ask at once.
+    """
+    loop = asyncio.get_running_loop()
+    pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="not-the-open-lane")
+    loop.set_default_executor(pool)
+    try:
+        on_default = await asyncio.to_thread(lambda: threading.current_thread().name)
+        names = await asyncio.gather(
+            *(open_io.offload(lambda: threading.current_thread().name) for _ in range(8))
+        )
+    finally:
+        pool.shutdown(wait=True)
+    assert on_default.startswith("not-the-open-lane")
+    assert all(name.startswith("lop-io-open_") for name in names)
+    assert len(set(names)) <= open_io._FALLBACK_WORKERS
 
 
 @pytest.mark.asyncio
