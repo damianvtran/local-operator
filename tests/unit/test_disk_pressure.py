@@ -905,18 +905,128 @@ def test_ignored_nested_repo_with_unpushed_commit_is_kept(fx: Fx) -> None:
     assert (nested / "important.txt").read_text() == "irreplaceable"
 
 
-def test_ignored_build_output_is_not_carved_out(fx: Fx) -> None:
-    """No vocabulary exception: even a `node_modules`-shaped ignored dir keeps it."""
-    wt = fx.worktree("built")
-    (wt / ".gitignore").write_text("node_modules/\n")
-    git(wt, "add", ".gitignore")
+def _ignored_worktree(
+    fx: Fx, name: str, ignores: str, tracked: dict[str, str] | None = None
+) -> Path:
+    """A pushed, committed worktree whose `.gitignore` carries ``ignores``."""
+    wt = fx.worktree(name)
+    (wt / ".gitignore").write_text(ignores)
+    for rel, body in (tracked or {}).items():
+        target = wt / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(body)
+    git(wt, "add", "-A")
     git(wt, "commit", "-qm", "ignore")
-    git(wt, "push", "-q", "origin", "built")
-    (wt / "node_modules").mkdir()
-    (wt / "node_modules" / "x.js").write_text("x")
+    git(wt, "push", "-q", "origin", name)
+    return wt
+
+
+@pytest.mark.parametrize(
+    "shape",
+    ["venv", "nested_pycache", "node_modules_dir", "node_modules_symlink", "dist"],
+)
+def test_regenerable_ignored_directories_do_not_keep_the_tree(fx: Fx, shape: str) -> None:
+    """Operator-approved policy (2026-12-26): a worktree whose ONLY ignored
+    entries are `.venv`, `__pycache__`, `node_modules` (dir or symlink) or
+    `dist` proceeds through the reclaim predicates like a clean tree."""
+    name = "regen-" + shape.replace("_", "-")
+    ignores = {
+        "venv": ".venv/\n",
+        "nested_pycache": "__pycache__/\n",
+        "node_modules_dir": "node_modules/\n",
+        "node_modules_symlink": "node_modules\n",
+        "dist": "dist/\n",
+    }[shape]
+    tracked = {"pkg/mod.py": ""} if shape == "nested_pycache" else None
+    wt = _ignored_worktree(fx, name, ignores, tracked)
+    if shape == "venv":
+        (wt / ".venv" / "bin").mkdir(parents=True)
+        (wt / ".venv" / "bin" / "python").write_text("#!/bin/sh\n")
+    elif shape == "nested_pycache":
+        (wt / "pkg" / "__pycache__").mkdir()
+        (wt / "pkg" / "__pycache__" / "mod.cpython-314.pyc").write_bytes(b"\0")
+    elif shape == "node_modules_dir":
+        (wt / "node_modules" / "dep").mkdir(parents=True)
+        (wt / "node_modules" / "dep" / "index.js").write_text("x")
+    elif shape == "node_modules_symlink":
+        store = fx.root / "pnpm-store"
+        store.mkdir()
+        os.symlink(store, wt / "node_modules")
+    else:
+        (wt / "dist" / "assets").mkdir(parents=True)
+        (wt / "dist" / "assets" / "app.js").write_text("x")
     fx.idle(wt)
-    item = by_path(plan_for(fx), wt)
-    assert item.code == "ignored-content", item.reason
+    plan = plan_for(fx)
+    item = by_path(plan, wt)
+    assert (item.action, item.code) == (dp.ACTION_RECLAIM, "reclaim"), item.reason
+    result = dp.apply(plan, fx.cfg, confirmation=dp.CONFIRMATION_TYPED)
+    assert result.exit_code == 0 and not wt.exists()
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [
+        "env",
+        "arbitrary_name",
+        "regular_file_named_venv",
+        "mixed_venv_and_env",
+        "symlinked_venv",
+        "unknown_cache",
+    ],
+)
+def test_non_regenerable_ignored_content_still_keeps_the_tree(fx: Fx, shape: str) -> None:
+    """The approved set is EXACTLY four directory names: nothing else sheds."""
+    name = "keep-" + shape.replace("_", "-")
+    ignores = {
+        "env": ".env\n",
+        "arbitrary_name": "scratch-dir/\n",
+        "regular_file_named_venv": ".venv\n",
+        "mixed_venv_and_env": ".venv/\n.env\n",
+        "symlinked_venv": ".venv\n",
+        "unknown_cache": ".cache/\n",
+    }[shape]
+    wt = _ignored_worktree(fx, name, ignores)
+    if shape == "env":
+        (wt / ".env").write_text("SECRET=1\n")
+    elif shape == "arbitrary_name":
+        (wt / "scratch-dir").mkdir()
+        (wt / "scratch-dir" / "notes.txt").write_text("work")
+    elif shape == "regular_file_named_venv":
+        (wt / ".venv").write_text("not a directory")
+    elif shape == "mixed_venv_and_env":
+        (wt / ".venv").mkdir()
+        (wt / ".venv" / "pyvenv.cfg").write_text("home = /usr/bin\n")
+        (wt / ".env").write_text("SECRET=1\n")
+    elif shape == "symlinked_venv":
+        os.symlink(fx.root, wt / ".venv")
+    else:
+        (wt / ".cache" / "tool").mkdir(parents=True)
+        (wt / ".cache" / "tool" / "state").write_text("x")
+    fx.idle(wt)
+    plan = plan_for(fx)
+    item = by_path(plan, wt)
+    assert (item.action, item.code) == (dp.ACTION_KEEP, "ignored-content"), item.reason
+    assert item.hint
+    result = dp.apply(plan, fx.cfg, confirmation=dp.CONFIRMATION_TYPED)
+    assert result.exit_code == 0 and wt.exists()
+
+
+def test_nested_repo_inside_approved_directory_still_keeps(fx: Fx) -> None:
+    """A nested Git repository is NOT regenerable, even under an approved name."""
+    wt = _ignored_worktree(fx, "nested-approved", "node_modules/\n")
+    nested = wt / "node_modules" / "dep"
+    nested.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(nested)], check=True)
+    (nested / "important.txt").write_text("irreplaceable")
+    git(nested, "add", "-A")
+    git(nested, "commit", "-qm", "unpushed work")
+    fx.idle(wt)
+    plan = plan_when_idle(fx, wt)
+    item = by_path(plan, wt)
+    assert item.code == "ignored-content", _why(item, wt)
+    assert "nested git" in item.reason, item.reason
+    dp.apply(plan, fx.cfg, confirmation=dp.CONFIRMATION_TYPED)
+    assert (nested / "important.txt").read_text() == "irreplaceable"
 
 
 def test_untracked_nested_repo_is_kept_not_reclaimed(fx: Fx) -> None:
