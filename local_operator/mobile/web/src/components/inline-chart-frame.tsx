@@ -165,6 +165,11 @@ export type DataTable = {
 	/** Optional per-column emphasis (series `highlightSeries`). */
 	highlightColumns?: boolean[];
 	rows: { label?: string; cells: string[]; highlight?: boolean }[];
+	/** Prose columns (timelines) align start and wrap anywhere instead of
+	 * numeric end-aligned nowrap cells, keeping narrow tables inside the column. */
+	textColumns?: boolean;
+	/** Overrides the highlighted-row summary caption when provided (`""` hides it). */
+	caption?: string;
 };
 
 /**
@@ -173,9 +178,11 @@ export type DataTable = {
  * root's `aria-describedby` points at it: hidden referenced content still
  * contributes the description, so a screen reader hears every value.
  */
-export function ChartBlock({ title, table, children }: {
+export function ChartBlock({ title, table, toggleLabel, children }: {
 	title: string;
 	table: DataTable;
+	/** Disclosure label override; defaults to "Chart data" for existing charts. */
+	toggleLabel?: string;
 	children: (args: { width: number; titleId: string; tableId: string }) => ReactNode;
 }) {
 	const titleId = useId();
@@ -207,7 +214,7 @@ export function ChartBlock({ title, table, children }: {
 	const emphasised = table.rows.filter((row) => row.highlight)
 		.map((row) => row.label ?? row.cells.join(", "));
 	const emphasisedColumns = table.columns.filter((_, i) => table.highlightColumns?.[i]);
-	const emphasisedText = [...emphasised, ...emphasisedColumns].join(", ");
+	const emphasisedText = table.caption ?? [...emphasised, ...emphasisedColumns].join(", ");
 	return (
 		// 16px margin + the transcript's 8px gap = the 24px block rhythm. No card,
 		// border or fill: the chart sits on the message ground (spec §1), so the
@@ -217,7 +224,7 @@ export function ChartBlock({ title, table, children }: {
 			<div ref={ref} className="mt-1 min-w-0">{width > 0 && children({ width, titleId, tableId })}</div>
 			<button type="button" aria-expanded={open} aria-controls={tableId} onClick={() => setOpen(!open)}
 				className="mt-3 inline-flex min-h-11 items-center gap-1 rounded-sm text-meta text-ink-muted focus-visible:outline-accent">
-				{messageRuntime.t("relay.chart.data_toggle")}
+				{toggleLabel ?? messageRuntime.t("relay.chart.data_toggle")}
 				<svg aria-hidden="true" viewBox="0 0 12 12" className={`size-3 transition-transform duration-120 motion-reduce:transition-none ${open ? "rotate-180" : ""}`}>
 					<path d="M3 4.5 6 7.5 9 4.5" className="fill-none stroke-current" strokeWidth={1.5} strokeLinecap="round" strokeLinejoin="round" />
 				</svg>
@@ -233,7 +240,7 @@ export function ChartBlock({ title, table, children }: {
 						<tr className="h-7">
 							{table.rows.some((row) => row.label !== undefined) && <th scope="col" className="px-2 text-start font-medium wrap-anywhere"><bdi>{table.corner ?? ""}</bdi></th>}
 							{table.columns.map((column, i) => <th key={i} scope="col" data-highlighted={table.highlightColumns?.[i] ? "" : undefined}
-								className={`px-2 text-end wrap-anywhere ${table.highlightColumns?.[i] ? "font-semibold text-ink" : "font-medium"}`}><bdi>{column}</bdi></th>)}
+								className={`px-2 ${table.textColumns ? "text-start" : "text-end"} wrap-anywhere ${table.highlightColumns?.[i] ? "font-semibold text-ink" : "font-medium"}`}><bdi>{column}</bdi></th>)}
 						</tr>
 					</thead>
 					<tbody>
@@ -242,7 +249,9 @@ export function ChartBlock({ title, table, children }: {
 								className={`h-7 border-t border-hairline ${row.highlight ? "font-semibold" : ""}`}>
 								{row.label !== undefined && <th scope="row" className={`px-2 text-start wrap-anywhere ${row.highlight ? "font-semibold text-ink" : "font-normal text-ink-muted"}`}><bdi>{row.label}</bdi></th>}
 								{row.cells.map((cell, j) => <td key={j} data-highlighted={row.highlight ? "" : undefined}
-									className={`px-2 text-end tabular-nums whitespace-nowrap ${row.highlight ? "font-semibold" : ""}`}><bdi>{cell}</bdi></td>)}
+									className={table.textColumns
+										? `px-2 text-start wrap-anywhere ${row.highlight ? "font-semibold" : "font-normal"}`
+										: `px-2 text-end tabular-nums whitespace-nowrap ${row.highlight ? "font-semibold" : ""}`}><bdi>{cell}</bdi></td>)}
 							</tr>
 						))}
 					</tbody>

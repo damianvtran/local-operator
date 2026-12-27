@@ -1,17 +1,6 @@
 {
   "locales": [
-    "en",
-    "fr",
-    "es",
-    "zh-CN",
-    "ru",
-    "vi",
-    "ur",
-    "hi",
-    "ar",
-    "ko",
-    "pt",
-    "uk"
+    "en"
   ],
   "schema": 1
 }

@@ -8,20 +8,23 @@ from typing import TypedDict
 # canonical one-line examples here keep a model from guessing a shape the closed
 # validator would drop WITHOUT gating a basic chart on a guide-read round trip
 # (models given "read the guide before your first block" rarely emitted charts at
-# all). Non-chart component shapes stay on demand via guide://inline-ui.
+# all). `timeline` gets a one-liner too so history never degenerates into a bar
+# chart of years-since; other non-chart shapes stay on demand via guide://inline-ui.
+# Kept <1000 chars (pinned by test_inline_image_grid) to bound prompt overhead.
 INSTRUCTIONS = (
     "Inline visuals: a top-level lop-ui fence renders charts (bar, line, pie, scatter, "
-    "histogram, heatmap, series), tables, spreadsheets, image grids, cards. Prefer visuals "
-    "over Markdown tables or long prose for comparisons, trends, rankings; highlight the "
-    "subject. Shapes: chart "
-    '{"type":"bar","title":"T","data":[["A",1],["B",2]],"highlight":["A"]} (line for trends); '
+    "histogram, heatmap, series), timelines, tables, spreadsheets, image grids, cards. Prefer "
+    "visuals for comparisons, trends, rankings; highlight the subject. Use timeline (not bar of "
+    "years-since) for history, chronology, or milestones; line for numeric trends over time. "
+    "Shapes: "
+    'bar {"type":"bar","title":"T","data":[["A",1],["B",2]],"highlight":["A"]}; '
     'table {"type":"table","title":"T","columns":["A","B"],"rows":[["x",1]]}; '
+    'timeline {"type":"timeline","title":"T","events":[{"date":"1833",'
+    '"label":"Factory Act","description":"Inspectors added"}],"highlight":["Factory Act"]} '
+    "(1–32 events, date verbatim, highlight 1–8 labels); "
     'image_grid {"type":"image_grid","title":"Pair","columns":2,'
     '"images":[{"src":"/abs/b1.png","label":"Before"},{"src":"/abs/a1.png","label":"After"}]} '
-    "(columns int 1–4 default 2; images 1–16, split >16 into multiple grids; title required "
-    "≤256; item keys src+label only (no caption/alt/extra); label ≤128 single-line plain text; "
-    "src .png/.jpg/.jpeg/.webp/.gif/.bmp /abs/... (preferred over ~/...; no URL/relative/.. "
-    "or <>; ≤1024). Row-major [before, after] pairs (3 pairs = 6 items). "
+    "(cols 1–4 default 2; 1–16 local raster /abs/... paths). "
     "Other types: guide://inline-ui. Keep takeaway in prose."
 )
 
