@@ -874,10 +874,13 @@ def _persist_samples(
     if not items:
         return 0
     written = 0
-    # Pruning/cap enforcement runs at most once per 10min per process across writes so
-    # hot-path polls do 1 indexed point read + at most 1 row insert per window.
+    # Pruning/cap enforcement runs on the first write of the process, then at most
+    # once per 10min per process across writes so hot-path polls do 1 indexed point
+    # read + at most 1 row insert per window. time.monotonic() counts from boot, so
+    # defaulting a missing key to 0.0 would skip initial maintenance on machines
+    # booted less than 10min ago (and after test clears).
     now_s = time.monotonic()
-    should_maintain = now_s - _LAST_MAINTENANCE.get("t", 0.0) >= 600.0
+    should_maintain = "t" not in _LAST_MAINTENANCE or (now_s - _LAST_MAINTENANCE["t"]) >= 600.0
     if should_maintain:
         _LAST_MAINTENANCE["t"] = now_s
 

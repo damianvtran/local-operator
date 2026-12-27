@@ -661,6 +661,74 @@ def test_retention_and_expired_instance_pruning(tmp_path: Path) -> None:
     conn.close()
 
 
+def test_first_persist_runs_maintenance_even_when_monotonic_below_interval(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Regression: time.monotonic() is boot uptime, so a missing _LAST_MAINTENANCE["t"]
+    # defaulted to 0.0 skipped initial pruning on hosts booted <10min ago.
+    db = tmp_path / "spend_history.db"
+    store_key = "openai|5h|test-window"
+    old_t = T0 - qr.QUOTA_RETENTION_MS - 2 * DAY_MS
+    old_reset = T0 - 10 * HOUR_MS
+    conn = _open_history_db(db, 1.0)
+    with conn:
+        conn.executemany(
+            "INSERT INTO quota_samples (window_key, resets_ms, observed_at_ms, used_ratio) "
+            "VALUES (?, ?, ?, ?)",
+            [
+                (store_key, old_reset, old_t, 0.5),
+                (store_key, T0 + 2 * HOUR_MS, T0 - 2 * HOUR_MS, 0.2),
+            ],
+        )
+    conn.close()
+    qr._LAST_MAINTENANCE.clear()
+    now_s = 120.0
+    monkeypatch.setattr(qr.time, "monotonic", lambda: now_s)
+    try:
+        assert (
+            qr._persist_samples([(store_key, T0 + 5 * HOUR_MS, T0, 0.25)], now_ms=T0, db_path=db)
+            == 1
+        )
+        conn = sqlite3.connect(str(db))
+        rows = conn.execute(
+            "SELECT resets_ms, observed_at_ms FROM quota_samples WHERE window_key = ?",
+            (store_key,),
+        ).fetchall()
+        assert (old_reset, old_t) not in rows
+        assert (T0 + 2 * HOUR_MS, T0 - 2 * HOUR_MS) in rows
+        assert (T0 + 5 * HOUR_MS, T0) in rows
+        # Seed another expired row after the first run to detect an unwanted second maintenance.
+        with conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO quota_samples "
+                "(window_key, resets_ms, observed_at_ms, used_ratio) "
+                "VALUES (?, ?, ?, ?)",
+                (store_key, old_reset, old_t, 0.5),
+            )
+        conn.close()
+
+        now_s = 120.0 + 100.0
+        assert (
+            qr._persist_samples(
+                [(store_key, T0 + 5 * HOUR_MS, T0 + 100_000, 0.30)],
+                now_ms=T0 + 100_000,
+                db_path=db,
+            )
+            == 1
+        )
+        conn = sqlite3.connect(str(db))
+        rows_after = conn.execute(
+            "SELECT resets_ms, observed_at_ms FROM quota_samples WHERE window_key = ?",
+            (store_key,),
+        ).fetchall()
+        conn.close()
+        assert (old_reset, old_t) in rows_after
+        assert (T0 + 5 * HOUR_MS, T0) in rows_after
+        assert (T0 + 5 * HOUR_MS, T0 + 100_000) in rows_after
+    finally:
+        qr._LAST_MAINTENANCE.clear()
+
+
 def test_history_db_shared_with_spend_run_rate_and_fail_open(tmp_path: Path) -> None:
     db = tmp_path / "spend_history.db"
     # Pre-existing anchors/balances schema created by spend_run_rate opener
