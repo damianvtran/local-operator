@@ -352,6 +352,67 @@ async def test_blocking_offload_ignores_a_blocked_default_executor(
         barrier.result(_WAIT)
 
 
+def test_blocking_offload_is_joined_by_the_loop_that_shut_down() -> None:
+    """A normal loop shutdown still drains a blocking offload it started.
+
+    ``offload_blocking`` no longer queues on the loop's default executor (the
+    test above), but the loop's teardown has to keep JOINING its work:
+    ``asyncio.run`` awaits ``loop.shutdown_default_executor()`` before it
+    returns, and a cold resolve that is mid credential rotation when its viewer
+    is cancelled must be persisted before that returns. The real-path proof is
+    ``tests/unit/session/test_cold_account_context.py``::
+    ``test_normal_loop_shutdown_drains_refresh_after_viewer_cancellation``; this
+    pins the primitive it rests on.
+    """
+    entered, release, joining, drained = (
+        threading.Event(),
+        threading.Event(),
+        threading.Event(),
+        threading.Event(),
+    )
+    order: list[str] = []
+
+    def blocked() -> str:
+        entered.set()
+        _hold_until(release)
+        order.append("offload-finished")
+        return "drained"
+
+    async def viewer() -> None:
+        loop = asyncio.get_running_loop()
+        shutdown = loop.shutdown_default_executor
+
+        async def at_shutdown(*args: Any, **kwargs: Any) -> None:
+            # Signal the join as soon as the loop is inside it, exactly as the
+            # cold-account drain test observes its refresh.
+            loop.call_soon(joining.set)
+            await shutdown(*args, **kwargs)
+            drained.set()
+
+        loop.shutdown_default_executor = at_shutdown  # type: ignore[method-assign]
+        task = asyncio.create_task(open_io.offload_blocking(blocked))
+        assert await asyncio.to_thread(entered.wait, _WAIT)
+        task.cancel()  # the viewer went away; the offload is already running
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    def run() -> None:
+        asyncio.run(viewer())
+        order.append("loop-returned")
+
+    owner = threading.Thread(target=run, daemon=True)
+    owner.start()
+    try:
+        assert joining.wait(_WAIT), "loop teardown never reached its join"
+        assert not drained.is_set(), "loop shutdown escaped the blocking offload it started"
+    finally:
+        release.set()
+    owner.join(_WAIT)
+    assert not owner.is_alive()
+    # The offload finished BEFORE ``asyncio.run`` returned, not after it.
+    assert order == ["offload-finished", "loop-returned"]
+
+
 @pytest.mark.asyncio
 async def test_worker_trace_fails_open_and_does_not_sample_unscoped_opens(
     output: Path, monkeypatch: pytest.MonkeyPatch

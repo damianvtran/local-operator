@@ -3958,8 +3958,10 @@ class AttachedSession:
             # is a blocking relay round trip bounded at 5 s. On the bounded parse
             # lane two concurrent remote attaches held both workers and every
             # unbound read queued behind them (measured 884-951 ms against 27-72
-            # ms for a bound read); the default executor is wide enough for a
-            # few socket waits.
+            # ms for a bound read). It does not ride the loop's default executor
+            # either: that pool is shared with every other ``to_thread`` in the
+            # process, so anything parked on it would hold this lookup (see
+            # ``open_io.offload_blocking``).
             record, owner = await open_io.offload_blocking(self._owner.locate)
             if _owner_lookup_trace is not None:
                 # Observe the existing result before local recovery can turn

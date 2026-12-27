@@ -15026,7 +15026,12 @@ class DesktopSessions:
         # keep this module's import graph free of the providers package). All
         # restart lazily on next use.
         open_io.shutdown_fallback_pool()
-        open_io.shutdown_blocking_pool()
+        # The blocking lane is the one lane that is JOINED, not dropped: a call
+        # already running there can be a credential rotation on the wire whose
+        # replacement token must land on disk (``cold_model``'s resolve), so
+        # serve stop waits for the offloads that started and only drops the
+        # ones still queued behind them.
+        open_io.shutdown_blocking_pool(wait=True)
         from local_operator.providers.auth_store import shutdown_selection_lane
 
         shutdown_selection_lane()

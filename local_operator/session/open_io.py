@@ -6,8 +6,8 @@ import asyncio
 import contextvars
 import threading
 from collections.abc import Awaitable, Callable, Iterator
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from typing import Any, ParamSpec, TypeVar
 
@@ -129,8 +129,21 @@ def use_worker(worker: _Worker | None) -> Iterator[None]:
         _worker.reset(token)
 
 
-async def _run_on(pool: ThreadPoolExecutor, fn: Callable[_P, _T], args: Any, kwargs: Any) -> _T:
-    """Run ``fn`` on one of this module's lanes, carrying the task's context across."""
+async def _run_on(
+    pool: ThreadPoolExecutor,
+    fn: Callable[_P, _T],
+    args: Any,
+    kwargs: Any,
+    *,
+    joined_at_loop_shutdown: bool,
+) -> _T:
+    """Run ``fn`` on one of this module's lanes, carrying the task's context across.
+
+    ``joined_at_loop_shutdown`` attaches the join handle
+    :func:`_join_at_loop_shutdown` describes, so the caller's loop still drains
+    this call when it shuts down. Only :func:`offload_blocking` wants it -- a
+    bounded parse read has nothing to persist (see :func:`offload`).
+    """
     ctx = contextvars.copy_context()
 
     def call() -> _T:
@@ -143,7 +156,49 @@ async def _run_on(pool: ThreadPoolExecutor, fn: Callable[_P, _T], args: Any, kwa
         finally:
             _lane.inside = False
 
-    return await asyncio.get_running_loop().run_in_executor(pool, call)
+    loop = asyncio.get_running_loop()
+    future = pool.submit(call)
+    if joined_at_loop_shutdown:
+        _join_at_loop_shutdown(loop, future)
+    return await asyncio.wrap_future(future, loop=loop)
+
+
+def _join_at_loop_shutdown(loop: asyncio.AbstractEventLoop, future: Future[Any]) -> None:
+    """Make ``loop``'s own teardown wait for ``future`` -- without queueing it there.
+
+    WHY. A blocking offload must not WAIT IN the loop's default executor: that
+    pool is shared with every other ``to_thread`` in the process, so anything
+    holding it (``test_desktop_cold_worker_trace`` swaps in a one-worker default
+    executor parked on an event) holds every cold open and create behind it.
+    But the loop's teardown still has to JOIN the work it started. ``asyncio.run``
+    awaits ``loop.shutdown_default_executor()`` before it returns, so work that
+    rode that executor was joined there: a cold resolve's credential rotation,
+    already on the wire when its viewer is cancelled, was persisted before the
+    loop returned (``tests/unit/session/test_cold_account_context.py``::
+    ``test_normal_loop_shutdown_drains_refresh_after_viewer_cancellation``).
+    Moving the call onto our own lane would drop that join and leave the
+    rotation racing the loop's return.
+
+    So the call runs on the lane and only a join handle -- a job that blocks one
+    default-executor worker on ``future.result()`` -- goes to the default
+    executor. The caller awaits ``future`` itself, so a parked default executor
+    delays neither the call nor its answer, and the worker spent waiting is the
+    one ``asyncio.to_thread`` used to spend running the call.
+    """
+
+    def join() -> None:
+        # The caller owns the outcome: a failure, or the lane's shutdown
+        # cancelling an offload that never started, is reported to whoever
+        # awaits the call -- this handle only holds the join.
+        with suppress(BaseException):
+            future.result()
+
+    try:
+        loop.run_in_executor(None, join)
+    except RuntimeError:
+        # The loop already shut its default executor down (it is past the
+        # teardown join and closing), so there is nothing left to join.
+        pass
 
 
 async def offload(fn: Callable[_P, _T], /, *args: _P.args, **kwargs: _P.kwargs) -> _T:
@@ -160,7 +215,7 @@ async def offload(fn: Callable[_P, _T], /, *args: _P.args, **kwargs: _P.kwargs) 
         return await worker(fn, *args, **kwargs)
     if getattr(_lane, "inside", False):
         return fn(*args, **kwargs)
-    return await _run_on(_fallback_pool(), fn, args, kwargs)
+    return await _run_on(_fallback_pool(), fn, args, kwargs, joined_at_loop_shutdown=False)
 
 
 async def offload_blocking(fn: Callable[_P, _T], /, *args: _P.args, **kwargs: _P.kwargs) -> _T:
@@ -183,9 +238,16 @@ async def offload_blocking(fn: Callable[_P, _T], /, *args: _P.args, **kwargs: _P
     must never sit behind a socket wait, and a socket wait must never sit
     behind whoever else is using the default executor. Any bound parse lane is
     ignored for the same reason.
+
+    THE LOOP STILL DRAINS IT. Being off the default executor's QUEUE is not
+    being off its teardown: a join handle for the call goes to the caller
+    loop's default executor (:func:`_join_at_loop_shutdown`), so a loop that
+    shuts down normally does not return while a blocking offload it started is
+    still in flight -- the credential rotation a cancelled cold resolve already
+    sent is persisted before ``asyncio.run`` returns.
     """
     if getattr(_lane, "inside", False):
         # Already inside one of our own workers (see ``offload``): run inline
         # instead of queueing on a pool from a thread that owns its own loop.
         return fn(*args, **kwargs)
-    return await _run_on(_blocking_lane(), fn, args, kwargs)
+    return await _run_on(_blocking_lane(), fn, args, kwargs, joined_at_loop_shutdown=True)
