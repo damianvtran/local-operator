@@ -13703,7 +13703,8 @@ def _pending_request(state: Any) -> PendingRequest | None:
             [str(pid) for pid in ids if isinstance(pid, str)]
             if (ids := getattr(state, "profile_proposal_ids", None)) and isinstance(ids, list)
             else None
-        ) or None,
+        )
+        or None,
     )
 
 

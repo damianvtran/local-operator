@@ -32,6 +32,13 @@ from tests.unit.session.test_account_profile_consent import MODEL
 from tests.unit.session.test_account_profile_consent import stores as profile_stores
 from tests.unit.test_profile_proposals import _agent, _prompt
 
+
+def _rec(root: Path, pid: str) -> dict[str, Any]:
+    rec = P.stored_record(root, pid)
+    assert rec is not None, f"missing stored proposal {pid}"
+    return rec
+
+
 stores = profile_stores
 pytestmark = pytest.mark.asyncio
 
@@ -150,8 +157,11 @@ async def test_parked_chat_gate_settles_on_agents_accept_without_double_apply(st
         text = "".join(b.text for b in result.content if hasattr(b, "text"))
         assert "(already approved)" in text and rec["id"] in text
         await _wait_for(lambda: not handle._pending_futures and handle._projection.pending is None)
-        assert session._frontend_state_store is None or session._frontend_state_store.state.pending_gate is None
-        rec_after = P.stored_record(root, rec["id"])
+        assert (
+            session._frontend_state_store is None
+            or session._frontend_state_store.state.pending_gate is None
+        )
+        rec_after = _rec(root, rec["id"])
         assert rec_after["state"] == "accepted" and rec_after["decided_by"] == "desktop"
         assert _prompt(root, rec["_agent_id"]) == "Applied by desktop."
     finally:
@@ -159,7 +169,9 @@ async def test_parked_chat_gate_settles_on_agents_accept_without_double_apply(st
     assert handle._proposal_reconcile_task is None
 
 
-async def test_parked_chat_gate_settles_on_agents_reject_without_reject_overwrite(stores, monkeypatch):
+async def test_parked_chat_gate_settles_on_agents_reject_without_reject_overwrite(
+    stores, monkeypatch
+):
     root, session, handle, _stream = await _rig(stores, monkeypatch)
     try:
         rec = _file_untrusted(root, "recon-rej", "Rejected in Agents.")
@@ -177,9 +189,9 @@ async def test_parked_chat_gate_settles_on_agents_reject_without_reject_overwrit
         text = "".join(b.text for b in result.content if hasattr(b, "text"))
         assert rec["id"] in text and "rejected" in text.lower(), text
         assert "owner confirmation is required" not in text
-        rec_after = P.stored_record(root, rec["id"])
+        rec_after = _rec(root, rec["id"])
         assert rec_after["state"] == "rejected" and rec_after["decided_by"] == "desktop"
-        assert _prompt(root, rec["_agent_id"]) == f"Before recon-rej."
+        assert _prompt(root, rec["_agent_id"]) == "Before recon-rej."
         await _wait_for(lambda: not handle._pending_futures and handle._projection.pending is None)
     finally:
         await handle.dispose()
@@ -203,7 +215,7 @@ async def test_explicit_chat_deny_rejects_store_and_notes_denied(stores, monkeyp
         text = "".join(b.text for b in result.content if hasattr(b, "text"))
         assert not result.is_error, text
         assert "Denied proposal(s)" in text and "rejected and profiles unchanged." in text
-        rec_after = P.stored_record(root, rec["id"])
+        rec_after = _rec(root, rec["id"])
         assert rec_after["state"] == "rejected"
         assert rec_after["note"] == "Denied in conversation"
         assert rec_after["decided_by"] == f"conversation:{session._session_id}"
@@ -225,8 +237,10 @@ async def test_timeout_and_abort_leave_proposal_pending(stores, monkeypatch):
             ),
             timeout=10,
         )
-        assert r1.is_error and "Not applied" in "".join(b.text for b in r1.content if hasattr(b, "text"))
-        assert P.stored_record(root, rec1["id"])["state"] == "pending"
+        assert r1.is_error and "Not applied" in "".join(
+            b.text for b in r1.content if hasattr(b, "text")
+        )
+        assert _rec(root, rec1["id"])["state"] == "pending"
 
         # 2. Stop / abort resolving pending futures False (not via approval_answer).
         monkeypatch.setattr(handle, "_gate_timeout_s", lambda: 60.0)
@@ -241,7 +255,7 @@ async def test_timeout_and_abort_leave_proposal_pending(stores, monkeypatch):
         handle._deny_pending_gates()
         r2 = await asyncio.wait_for(task, timeout=10)
         assert r2.is_error
-        assert P.stored_record(root, rec2["id"])["state"] == "pending"
+        assert _rec(root, rec2["id"])["state"] == "pending"
         assert not handle._explicit_gate_denials
     finally:
         await handle.dispose()
@@ -278,7 +292,7 @@ async def test_multi_ids_parks_one_bound_gate_and_applies_all(stores, monkeypatc
         text = "".join(b.text for b in result.content if hasattr(b, "text"))
         assert not result.is_error, text
         for i, r in enumerate(recs):
-            stored = P.stored_record(root, r["id"])
+            stored = _rec(root, r["id"])
             assert stored["state"] == "accepted"
             assert stored["decided_by"] == f"conversation:{session._session_id}"
             assert _prompt(root, r["_agent_id"]) == f"Batch body {i}."
@@ -369,9 +383,7 @@ async def test_open_ask_closes_and_delivers_non_consent_host_notice_waking_idle_
 
 
 async def test_tool_schema_shared_concurrency_and_param_rules(stores):
-    rec_tool = build_profile_proposal_tool(
-        ToolContext(cwd=".", agent_registry=stores["agents"])
-    )
+    rec_tool = build_profile_proposal_tool(ToolContext(cwd=".", agent_registry=stores["agents"]))
     assert rec_tool is not None
     assert rec_tool.concurrency == "shared"
     assert "ids" in rec_tool.parameters["properties"]
@@ -397,3 +409,464 @@ async def test_tool_schema_shared_concurrency_and_param_rules(stores):
             ToolContext(cwd=".", agent_registry=stores["agents"]),
         )
         assert r.is_error, bad
+
+
+def _ask_question(qid: str, text: str, opt_hint: str) -> dict[str, Any]:
+    return {
+        "id": qid,
+        "question": text,
+        "header": "Review",
+        "options": [
+            {"label": "Yes", "description": f"{opt_hint} yes"},
+            {"label": "No", "description": f"{opt_hint} no"},
+        ],
+        "multi": False,
+        "secret": False,
+        "persist": False,
+    }
+
+
+def _file_for_session(root: Path, name: str, body: str, session_id: str) -> dict[str, Any]:
+    row, before = _agent(root, name=name, prompt=f"Before {name}.")
+    rec = P.file(
+        root,
+        profile_kind="agent",
+        operation="update",
+        target_id=row.id,
+        name=name,
+        before=before,
+        after={**before, "instructions": body},
+        session_id=session_id,
+        trust="untrusted",
+    )
+    rec["_agent_id"] = row.id
+    return rec
+
+
+def _custom_messages(session: Session, custom_type: str) -> list[CustomMessage]:
+    out: list[CustomMessage] = []
+    for entry in session._transcript.entries():
+        msg = _entry_to_message(entry)
+        if isinstance(msg, CustomMessage) and msg.custom_type == custom_type:
+            out.append(msg)
+    return out
+
+
+async def _reopen_session(root: Path, sdir: Path, stores: dict[str, Any]) -> tuple[Session, Any]:
+    transcript = Transcript(sdir)
+    stream = _AckStream("Reopened ack.")
+    session = Session(
+        model=MODEL,
+        stream_fn=stream,
+        tools=[],
+        transcript=transcript,
+        system_blocks_provider=lambda: ["stable"],
+        agent_registry=stores["agents"],
+        team_registry=stores["teams"],
+        owner_prompt_consent=True,
+    )
+    session._config_dir = Path(root)
+    return session, transcript
+
+
+async def test_major2_reconcile_withdrawal_keeps_clean_trust_across_reopen(stores, monkeypatch):
+    from local_operator.harness.message_types import ASK_WITHDRAWN_MESSAGE_TYPE
+    from local_operator.session.input_classifiers import _profile_input_class
+
+    root, session, handle, _stream = await _rig(stores, monkeypatch)
+    sdir = Path(root) / "sessions" / "reconcile-session"
+    rec = _file_untrusted(root, "m2-clean", "Clean body.")
+    queue = session.ask_queue()
+    assert queue is not None
+    enq = queue.enqueue(
+        [_ask_question("q1", f"Apply proposal {rec['id']}?", rec["id"])],
+        3600,
+    )
+    assert enq.get("ok"), enq
+    ask_id = enq["details"]["ask_id"]
+    assert session._reconstruct_profile_trust() is False
+
+    handle._cancel_proposal_reconcile_task()
+    P.apply(root, rec["id"], actor="desktop")
+    out = await handle.reconcile_profile_proposals()
+    assert out["asks"] == 1, out
+    assert queue.find(ask_id)["status"] == "withdrawn"
+
+    await _wait_for(
+        lambda: bool(_custom_messages(session, ASK_WITHDRAWN_MESSAGE_TYPE)),
+        timeout=8.0,
+    )
+    withdraw_msgs = _custom_messages(session, ASK_WITHDRAWN_MESSAGE_TYPE)
+    assert withdraw_msgs, "withdrawal receipt row must be persisted"
+    assert all(_profile_input_class(m) == "benign" for m in withdraw_msgs)
+    session._profile_episode_untrusted = None
+    assert session._reconstruct_profile_trust() is False
+    assert session._profile_episode_tainted() is False
+    assert session.profile_lineage()[1] is False
+    assert session._run_owner_consent is False
+
+    await handle.dispose()
+    await session.dispose()
+    session._transcript.close()
+
+    session2, t2 = await _reopen_session(root, sdir, stores)
+    try:
+        # Non-vacuous: the withdrawal row IS in the reopened transcript.
+        assert _custom_messages(
+            session2, ASK_WITHDRAWN_MESSAGE_TYPE
+        ), "reopened transcript must contain ask_withdrawn row"
+        assert session2._profile_episode_tainted() is False
+        assert session2._reconstruct_profile_trust() is False
+        assert session2.profile_lineage()[1] is False
+        assert session2._run_owner_consent is False
+        for m in _custom_messages(session2, ASK_WITHDRAWN_MESSAGE_TYPE):
+            session2._note_run_input(m)
+        assert session2._run_owner_consent is False
+        assert session2._run_untrusted_input is False
+        assert session2._profile_episode_tainted() is False
+    finally:
+        await session2.dispose()
+        t2.close()
+
+
+async def test_major2_reconcile_withdrawal_never_clears_prior_untrusted_taint(stores, monkeypatch):
+    from local_operator.harness.message_types import ASK_WITHDRAWN_MESSAGE_TYPE
+    from local_operator.session.input_classifiers import _profile_input_class
+
+    root, session, handle, _stream = await _rig(stores, monkeypatch)
+    sdir = Path(root) / "sessions" / "reconcile-session"
+    # Prior untrusted external/peer content persisted in transcript and noted live.
+    await session._transcript.append_message(PEER)
+    _taint(session)
+    assert session._reconstruct_profile_trust() is True
+
+    rec = _file_untrusted(root, "m2-tainted", "Tainted body.")
+    queue = session.ask_queue()
+    assert queue is not None
+    enq = queue.enqueue([_ask_question("q1", f"Apply proposal {rec['id']}?", rec["id"])], 3600)
+    assert enq.get("ok"), enq
+    handle._cancel_proposal_reconcile_task()
+    P.reject(root, rec["id"], actor="desktop")
+    out = await handle.reconcile_profile_proposals()
+    assert out["asks"] == 1, out
+
+    await _wait_for(
+        lambda: bool(_custom_messages(session, ASK_WITHDRAWN_MESSAGE_TYPE)),
+        timeout=8.0,
+    )
+    withdraw_msgs = _custom_messages(session, ASK_WITHDRAWN_MESSAGE_TYPE)
+    assert withdraw_msgs and all(_profile_input_class(m) == "benign" for m in withdraw_msgs)
+    session._profile_episode_untrusted = None
+    assert session._reconstruct_profile_trust() is True
+    assert session._profile_episode_tainted() is True
+    assert session._run_owner_consent is False
+    for m in withdraw_msgs:
+        session._note_run_input(m)
+    assert session._profile_episode_tainted() is True
+    assert session._run_owner_consent is False
+
+    await handle.dispose()
+    await session.dispose()
+    session._transcript.close()
+
+    session2, t2 = await _reopen_session(root, sdir, stores)
+    try:
+        assert _custom_messages(session2, ASK_WITHDRAWN_MESSAGE_TYPE)
+        assert session2._profile_episode_tainted() is True
+        assert session2._reconstruct_profile_trust() is True
+        assert session2._run_owner_consent is False
+    finally:
+        await session2.dispose()
+        t2.close()
+
+
+async def test_major3_mixed_proposal_and_dns_question_keeps_ask_open(stores, monkeypatch):
+    root, session, handle, _stream = await _rig(stores, monkeypatch)
+    try:
+        rec = _file_untrusted(root, "m3-mixed", "Mixed body.")
+        queue = session.ask_queue()
+        assert queue is not None
+        enq = queue.enqueue(
+            [
+                _ask_question("q1", f"Apply proposal {rec['id']}?", rec["id"]),
+                _ask_question(
+                    "q2",
+                    "Should I delete the production DNS zone?",
+                    "dns-zone",
+                ),
+            ],
+            3600,
+        )
+        assert enq.get("ok"), enq
+        ask_id = enq["details"]["ask_id"]
+
+        P.apply(root, rec["id"], actor="desktop")
+        out = await handle.reconcile_profile_proposals()
+        assert out["asks"] == 0, out
+        assert len(queue.open_records()) == 1
+        assert queue.find(ask_id)["status"] == "open"
+        await asyncio.sleep(0.15)
+        assert _custom_messages(session, "profile_proposal_result") == []
+    finally:
+        await handle.dispose()
+        await session.dispose()
+
+
+async def test_major3_two_proposal_questions_close_only_when_all_decided(stores, monkeypatch):
+    root, session, handle, _stream = await _rig(stores, monkeypatch)
+    try:
+        r1 = _file_untrusted(root, "m3-one", "One body.")
+        r2 = _file_untrusted(root, "m3-two", "Two body.")
+        queue = session.ask_queue()
+        assert queue is not None
+        enq = queue.enqueue(
+            [
+                _ask_question("q1", f"Apply proposal {r1['id']}?", r1["id"]),
+                _ask_question("q2", f"Apply proposal {r2['id']}?", r2["id"]),
+            ],
+            3600,
+        )
+        assert enq.get("ok"), enq
+        ask_id = enq["details"]["ask_id"]
+
+        P.apply(root, r1["id"], actor="desktop")
+        out1 = await handle.reconcile_profile_proposals()
+        assert out1["asks"] == 0, out1
+        assert queue.find(ask_id)["status"] == "open"
+
+        P.reject(root, r2["id"], actor="desktop")
+        out2 = await handle.reconcile_profile_proposals()
+        assert out2["asks"] == 1, out2
+        assert queue.open_records() == []
+        assert queue.find(ask_id)["status"] == "withdrawn"
+    finally:
+        await handle.dispose()
+        await session.dispose()
+
+
+async def test_major4_idle_origin_no_gate_no_ask_one_notice_and_self_stops(stores, monkeypatch):
+    from local_operator.session.input_classifiers import _profile_input_class
+
+    root, session, handle, stream = await _rig(stores, monkeypatch)
+    sid = session._session_id
+    try:
+        acc = [_file_for_session(root, f"m4-acc-{i}", f"Accept body {i}.", sid) for i in range(3)]
+        rej = [_file_for_session(root, f"m4-rej-{i}", f"Reject body {i}.", sid) for i in range(2)]
+        assert handle._bound_proposal_gates() == []
+        queue = session.ask_queue()
+        assert queue is not None and queue.open_records() == []
+
+        handle._request_profile_reconcile_schedule(immediate=False)
+        await _wait_for(lambda: handle._proposal_reconcile_task is not None)
+        # One full poll interval with nothing decided: no premature notice/wake.
+        await asyncio.sleep(1.35)
+        assert _custom_messages(session, "profile_proposal_result") == []
+        assert stream.requests == []
+
+        P.mutate_many(
+            root,
+            [{"proposal_id": r["id"], "action": "accept"} for r in acc]
+            + [{"proposal_id": r["id"], "action": "reject"} for r in rej],
+            actor="desktop",
+        )
+
+        await _wait_for(lambda: len(stream.requests) >= 1, timeout=15)
+        await _wait_for(
+            lambda: bool(_custom_messages(session, "profile_proposal_result")),
+            timeout=15,
+        )
+        # Self-terminates once every origin proposal is decided and noticed.
+        await _wait_for(
+            lambda: any(
+                (m := _entry_to_message(e)) is not None
+                and getattr(m, "role", None) == "assistant"
+                and "Acknowledged." in (getattr(m, "text", "") or "")
+                for e in session._transcript.entries()
+            ),
+            timeout=15,
+        )
+        await _wait_for(lambda: handle._proposal_reconcile_task is None, timeout=12)
+        notices = _custom_messages(session, "profile_proposal_result")
+        assert len(notices) == 1, notices
+        notice = notices[0]
+        text = str((notice.details or {}).get("text") or "")
+        assert _profile_input_class(notice) == "benign"
+        assert set(notice.details["proposal_ids"]) == {r["id"] for r in acc + rej}
+        approved_part, rejected_part = text.split("rejected/denied:", 1)
+        for r in acc:
+            assert r["id"] in approved_part
+        for r in rej:
+            assert r["id"] in rejected_part and r["id"] not in approved_part
+        assert session._run_owner_consent is False
+        assert session._run_untrusted_input is False
+        owner_joined = " ".join(session._run_owner_texts)
+        for r in acc + rej:
+            assert r["id"] not in owner_joined
+    finally:
+        await handle.dispose()
+        await session.dispose()
+
+
+async def test_major4_non_origin_not_woken_and_own_tool_actor_not_renotified(stores, monkeypatch):
+    root, session, handle, stream = await _rig(stores, monkeypatch)
+    try:
+        other = _file_for_session(root, "m4-other", "Other body.", "some-other-session")
+        P.mutate_many(
+            root,
+            [{"proposal_id": other["id"], "action": "accept"}],
+            actor="desktop",
+        )
+        out = await handle.reconcile_profile_proposals()
+        assert out == {"gates": 0, "asks": 0}, out
+        assert _custom_messages(session, "profile_proposal_result") == []
+        assert stream.requests == []
+
+        # Own tool apply already produces a tool result -> no duplicate notice.
+        own = _file_for_session(root, "m4-own", "Own body.", session._session_id)
+        P.apply(
+            root,
+            own["id"],
+            actor=f"conversation:{session._session_id}",
+        )
+        handle._gate_answered_proposal_ids.clear()
+        out2 = await handle.reconcile_profile_proposals()
+        assert out2 == {"gates": 0, "asks": 0}, out2
+        assert _custom_messages(session, "profile_proposal_result") == []
+    finally:
+        await handle.dispose()
+        await session.dispose()
+
+
+async def test_major4_mixed_gate_and_origin_notice_has_no_duplicate_ack(stores, monkeypatch):
+    root, session, handle, _stream = await _rig(stores, monkeypatch)
+    sid = session._session_id
+    try:
+        p1 = _file_for_session(root, "m4-mix-1", "Mix body one.", sid)
+        p2 = _file_for_session(root, "m4-mix-2", "Mix body two.", sid)
+        ctx = ToolContext(
+            cwd=".",
+            agent_registry=stores["agents"],
+            team_registry=stores["teams"],
+            session_id=sid,
+            decide_profile_proposal=session.decide_profile_proposal,
+            decide_profile_proposals=session.decide_profile_proposals,
+        )
+        task = asyncio.create_task(
+            execute_profile_proposal("m4-gate", {"op": "apply", "id": p1["id"]}, None, None, ctx)
+        )
+        await _wait_for(lambda: len(handle._pending_futures) == 1 and not task.done())
+        (req,) = handle._fold.pending_requests()
+        assert req.profile_proposal_ids == [p1["id"]]
+
+        handle._cancel_proposal_reconcile_task()
+        P.mutate_many(
+            root,
+            [
+                {"proposal_id": p1["id"], "action": "accept"},
+                {"proposal_id": p2["id"], "action": "accept"},
+            ],
+            actor="desktop",
+        )
+        out = await handle.reconcile_profile_proposals()
+        assert out["gates"] == 1, out
+        result = await asyncio.wait_for(task, timeout=15)
+        rtext = "".join(b.text for b in result.content if hasattr(b, "text"))
+        assert not result.is_error and p1["id"] in rtext, rtext
+
+        await _wait_for(lambda: len(_custom_messages(session, "profile_proposal_result")) >= 1)
+        notices = _custom_messages(session, "profile_proposal_result")
+        assert len(notices) == 1, notices
+        ntext = str(notices[0].details.get("text") or "")
+        assert p2["id"] in ntext and p1["id"] not in ntext, ntext
+
+        # Repeated reconcile never re-delivers an already-acked decision.
+        handle._cancel_proposal_reconcile_task()
+        await handle.reconcile_profile_proposals()
+        await asyncio.sleep(0.15)
+        assert len(_custom_messages(session, "profile_proposal_result")) == 1
+        assert len(_custom_messages(session, "profile_proposal_result")) == 1
+    finally:
+        await handle.dispose()
+        await session.dispose()
+
+
+async def test_minor1_unknown_ids_skipped_for_apply_and_withdraw(stores, monkeypatch):
+    root, session, handle, _stream = await _rig(stores, monkeypatch)
+    try:
+        p0 = _file_untrusted(root, "m1-zero", "Zero body.")
+        p1 = _file_untrusted(root, "m1-one", "One body.")
+        missing = "pp_" + "0" * 16
+        assert missing not in {p0["id"], p1["id"]}
+        ctx = ToolContext(
+            cwd=".",
+            agent_registry=stores["agents"],
+            team_registry=stores["teams"],
+            session_id=session._session_id,
+            decide_profile_proposal=session.decide_profile_proposal,
+            decide_profile_proposals=session.decide_profile_proposals,
+        )
+
+        task = asyncio.create_task(
+            execute_profile_proposal(
+                "m1-apply",
+                {"op": "apply", "ids": [p0["id"], missing, p1["id"]]},
+                None,
+                None,
+                ctx,
+            )
+        )
+        await _wait_for(lambda: len(handle._pending_futures) == 1 and not task.done())
+        (req,) = handle._fold.pending_requests()
+        # ONE card for ONLY the existing ids [p0, p1].
+        assert req.profile_proposal_ids == [p0["id"], p1["id"]]
+        assert await handle.approval_answer(req.request_id, True, False) == "approved"
+        result = await asyncio.wait_for(task, timeout=15)
+        text = "".join(b.text for b in result.content if hasattr(b, "text"))
+        assert not result.is_error, text
+        assert p0["id"] in text and p1["id"] in text
+        assert "Skipped unknown proposal id(s):" in text and missing in text
+        assert _rec(root, p0["id"])["state"] == "accepted"
+        assert _rec(root, p1["id"])["state"] == "accepted"
+        assert P.stored_record(root, missing) is None
+
+        # withdraw: p2 + missing + p3 -> both valid withdrawn, missing named.
+        p2 = _file_untrusted(root, "m1-two", "Two body.")
+        p3 = _file_untrusted(root, "m1-three", "Three body.")
+        missing2 = "pp_" + "1" * 16
+        wres = await execute_profile_proposal(
+            "m1-withdraw",
+            {"op": "withdraw", "ids": [p2["id"], missing2, p3["id"]]},
+            None,
+            None,
+            ctx,
+        )
+        wtext = "".join(b.text for b in wres.content if hasattr(b, "text"))
+        assert not wres.is_error, wtext
+        assert f"Withdrew {p2['id']}" in wtext and f"Withdrew {p3['id']}" in wtext
+        assert missing2 in wtext
+        assert _rec(root, p2["id"])["state"] == "rejected"
+        assert _rec(root, p3["id"])["state"] == "rejected"
+        assert _prompt(root, p2["_agent_id"]) == "Before m1-two."
+        assert P.stored_record(root, missing2) is None
+
+        # All-missing -> clear not-found result naming missing ids, no card.
+        miss_a, miss_b = "pp_" + "a" * 16, "pp_" + "b" * 16
+        nres = await execute_profile_proposal(
+            "m1-none",
+            {"op": "apply", "ids": [miss_a, miss_b]},
+            None,
+            None,
+            ctx,
+        )
+        ntext = "".join(b.text for b in nres.content if hasattr(b, "text"))
+        assert nres.is_error and "Proposal not found" in ntext
+        assert miss_a in ntext and miss_b in ntext
+        assert handle._pending_futures == {}
+
+        # Session ladder itself also filters missing ids rather than refusing all.
+        p4 = _file_untrusted(root, "m1-four", "Four body.")
+        token = await session.decide_profile_proposals([p4["id"], missing], "reject")
+        assert token in {"granted", "autonomous"}, token
+    finally:
+        await handle.dispose()
+        await session.dispose()

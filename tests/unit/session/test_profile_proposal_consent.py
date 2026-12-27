@@ -1103,7 +1103,9 @@ async def test_batch_ids_apply_one_bound_card_and_already_approved_is_idempotent
         pids: list[str] = []
         for i in range(3):
             name = f"batch-role-{i}"
-            agent = registry.create_agent(_edit_fields(name=name, tags=["role"], categories=["role"]))
+            agent = registry.create_agent(
+                _edit_fields(name=name, tags=["role"], categories=["role"])
+            )
             registry.set_agent_system_prompt(agent.id, "Before.")
             before = snapshot(root, "agent", agent.id)
             assert before is not None

@@ -54,9 +54,7 @@ def _applied_line(record: dict[str, Any], result: dict[str, Any]) -> str:
     text = f"Applied {record['id']} to {record['kind']} {record['name']!r} ({fields})."
     backup = result.get("backup_id")
     if backup:
-        text += (
-            f" Backup {backup}; revert with {record['kind']} op=revert backup_id={backup}."
-        )
+        text += f" Backup {backup}; revert with {record['kind']} op=revert backup_id={backup}."
     elif record["kind"] == "skill":
         # Skills have no op=revert: the skill storage keeps the previous
         # bytes in hub/backups, as a direct ``skill`` tool edit does.
@@ -104,10 +102,16 @@ async def execute_profile_proposal(tool_call_id, args, signal=None, on_update=No
             )
         ids = [params.id] if params.id is not None and params.id else list(params.ids or [])
         initial = {pid: P.stored_record(root, pid) for pid in ids}
-        if single and initial[ids[0]] is None:
-            return _error(tool_call_id, "profile_proposal", "Proposal not found.")
-        if not single and not any(rec is not None for rec in initial.values()):
-            return _error(tool_call_id, "profile_proposal", "Proposal not found.")
+        missing_ids = [pid for pid in ids if initial[pid] is None]
+        missing_note = (
+            f" Skipped unknown proposal id(s): {', '.join(missing_ids)}." if missing_ids else ""
+        )
+        if missing_ids and not any(rec is not None for rec in initial.values()):
+            return _error(
+                tool_call_id,
+                "profile_proposal",
+                f"Proposal not found: {', '.join(missing_ids)}.",
+            )
         if single:
             first = initial[ids[0]] or {}
             target_name = str(first.get("name") or target_name)
@@ -172,9 +176,7 @@ async def execute_profile_proposal(tool_call_id, args, signal=None, on_update=No
                 if context.decide_profile_proposal:
                     await context.decide_profile_proposal(pid, "show")
                 rows = P.detail(root, rec)["changes"]
-                summary = "\n".join(
-                    P.summary_line(item) for item in P.summarize_changes(rows)
-                )
+                summary = "\n".join(P.summary_line(item) for item in P.summarize_changes(rows))
                 blocks.append(f"{pid}: {rec['state']}. Agents → {rec['name']}\n{summary}")
                 found_summaries.append(P.summary(rec))
             return _text(
@@ -183,6 +185,11 @@ async def execute_profile_proposal(tool_call_id, args, signal=None, on_update=No
                 "\n\n".join(blocks) + f"\n{PROPOSAL_ASK_GUIDANCE.format(pid=', '.join(ids))}",
                 details={"proposals": found_summaries},
             )
+
+        if missing_ids:
+            # MINOR-1: unknown ids never abort valid siblings; the card and
+            # mutation target only existing ids and skipped ones are named.
+            ids = [pid for pid in ids if initial.get(pid) is not None]
 
         decide_one = context.decide_profile_proposal
         decide_many = context.decide_profile_proposals
@@ -223,15 +230,13 @@ async def execute_profile_proposal(tool_call_id, args, signal=None, on_update=No
             if dismissing:
                 verb = "withdrawn" if params.op == "withdraw" else "rejected"
                 where = (
-                    f"Agents → {target_name}"
-                    if single
-                    else "Agents → Waiting for your approval"
+                    f"Agents → {target_name}" if single else "Agents → Waiting for your approval"
                 )
                 return _error(
                     tool_call_id,
                     "profile_proposal",
                     f"Not {verb}: the host declined to dismiss this proposal. "
-                    f"The user can still review it in {where}.",
+                    f"The user can still review it in {where}." + missing_note,
                 )
             if decision == "denied":
                 # EXPLICIT human card Deny ONLY: reject still-pending proposals
@@ -284,6 +289,7 @@ async def execute_profile_proposal(tool_call_id, args, signal=None, on_update=No
                     text = "Not applied: no pending proposals were denied; profiles unchanged."
                 if notes:
                     text += " " + " ".join(notes)
+                text += missing_note
                 return _text(
                     tool_call_id,
                     "profile_proposal",
@@ -315,7 +321,7 @@ async def execute_profile_proposal(tool_call_id, args, signal=None, on_update=No
                 return _text(
                     tool_call_id,
                     "profile_proposal",
-                    "\n".join(lines),
+                    "\n".join(lines) + missing_note,
                     details={"proposals": _summaries_for(ids)},
                 )
             target_desc = (
@@ -326,7 +332,8 @@ async def execute_profile_proposal(tool_call_id, args, signal=None, on_update=No
             return _error(
                 tool_call_id,
                 "profile_proposal",
-                f"Not applied: owner confirmation is required. The user can review it in {target_desc}.",
+                "Not applied: owner confirmation is required. "
+                f"The user can review it in {target_desc}." + missing_note,
             )
 
         # Audit actor says who decided: ``agent:`` when an agent applied a
@@ -366,8 +373,13 @@ async def execute_profile_proposal(tool_call_id, args, signal=None, on_update=No
                     lines.append(f"Not {params.op} {item['proposal_id']}: {msg}.")
             details = {"proposals": _summaries_for(ids)}
             if ok_count == 0:
-                return _error(tool_call_id, "profile_proposal", "\n".join(lines))
-            return _text(tool_call_id, "profile_proposal", "\n".join(lines), details=details)
+                return _error(tool_call_id, "profile_proposal", "\n".join(lines) + missing_note)
+            return _text(
+                tool_call_id,
+                "profile_proposal",
+                "\n".join(lines) + missing_note,
+                details=details,
+            )
 
         # apply: converge idempotently against CURRENT stored state BEFORE writing.
         current = {pid: P.stored_record(root, pid) for pid in ids}
@@ -450,9 +462,7 @@ async def execute_profile_proposal(tool_call_id, args, signal=None, on_update=No
                 lines.append(_already_applied_line(current[pid] or already[pid]))
                 applied_count += 1
                 continue
-            match = next(
-                (item for item in applied_results if item["proposal_id"] == pid), None
-            )
+            match = next((item for item in applied_results if item["proposal_id"] == pid), None)
             if match is not None and match["ok"]:
                 lines.append(_applied_line(match["proposal"], match))
                 applied_count += 1
@@ -465,20 +475,28 @@ async def execute_profile_proposal(tool_call_id, args, signal=None, on_update=No
                     err = match.get("error") or {}
                     msg = str(err.get("message") or "refused").rstrip(". ")
                     code = err.get("code", "")
-                    lead = f"Not applied {pid} (stale)" if code == "profile_proposal_stale" else f"Not applied {pid}"
+                    lead = (
+                        f"Not applied {pid} (stale)"
+                        if code == "profile_proposal_stale"
+                        else f"Not applied {pid}"
+                    )
                     lines.append(f"{lead}: {msg}.")
             else:
-                lines.append(
-                    f"Not applied {pid}: already {skipped.get(pid, 'not_found')}; profile unchanged."
-                )
+                state_name = skipped.get(pid, "not_found")
+                lines.append(f"Not applied {pid}: already {state_name}; profile unchanged.")
         details = {
             "proposals": _summaries_for(ids),
             "applied_count": applied_count,
             "requested_count": len(ids),
         }
         if applied_count == 0:
-            return _error(tool_call_id, "profile_proposal", "\n".join(lines))
-        return _text(tool_call_id, "profile_proposal", "\n".join(lines), details=details)
+            return _error(tool_call_id, "profile_proposal", "\n".join(lines) + missing_note)
+        return _text(
+            tool_call_id,
+            "profile_proposal",
+            "\n".join(lines) + missing_note,
+            details=details,
+        )
     except P.ProposalError as exc:
         lead = {"withdraw": "Not withdrawn", "reject": "Not rejected"}.get(params.op, "Not applied")
         return _error(

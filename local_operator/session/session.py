@@ -25792,6 +25792,14 @@ class Session:
             # ``_note_run_input``, which binds each owner text to the
             # proposal displayed before it arrived).
             self._last_displayed_profile_proposal = record["id"]
+            # Arm the host reconcile watcher so decisions made externally on
+            # these proposals reach this origin session even with no gate/ask.
+            hook = self._profile_proposal_reconcile_hook
+            if callable(hook):
+                try:
+                    hook()
+                except Exception:  # noqa: BLE001
+                    pass
         return ProposedProfileWrite(
             state=str(record["state"]),
             review_only=review_only,
@@ -26685,9 +26693,7 @@ class Session:
         ids = list(dict.fromkeys(str(i) for i in proposal_ids if isinstance(i, str) and i))
         return await self._decide_profile_proposals(ids, action)
 
-    async def _decide_profile_proposals(
-        self, proposal_ids: list[str], action: str
-    ) -> str:
+    async def _decide_profile_proposals(self, proposal_ids: list[str], action: str) -> str:
         """Host-only decision ladder shared by single and batched proposal calls.
 
         For ``apply`` (which writes profiles), first match on the still-pending
@@ -26746,8 +26752,11 @@ class Session:
         # Cheap raw store reads (clock expiry folded; NO per-id live profile
         # snapshot): decisions and staleness checks belong after consent.
         records = [P.stored_record(root, pid) for pid in ids]
-        if any(record is None for record in records):
+        known = [(pid, rec) for pid, rec in zip(ids, records, strict=True) if rec is not None]
+        if not known:
             return "refused"
+        ids = [pid for pid, _ in known]
+        known_records = [rec for _, rec in known]
 
         def _explicit_dismiss(pid: str) -> bool:
             return any(
@@ -26778,8 +26787,8 @@ class Session:
         # stored state and never re-applies. Only still-pending ids need consent.
         pending_pairs = [
             (pid, record)
-            for pid, record in zip(ids, records, strict=True)
-            if record is not None and record.get("state") == P.STATE_PENDING
+            for pid, record in zip(ids, known_records, strict=True)
+            if record.get("state") == P.STATE_PENDING
         ]
         if not pending_pairs:
             return "granted"
@@ -26794,9 +26803,7 @@ class Session:
                 )
                 or (
                     pid in text
-                    and re.match(
-                        r"^\s*(?:please\s+)?(?:apply|accept|approve|reject)\b", text, re.I
-                    )
+                    and re.match(r"^\s*(?:please\s+)?(?:apply|accept|approve|reject)\b", text, re.I)
                 )
                 for text, binding in zip(
                     self._run_owner_texts, self._run_owner_text_bindings, strict=False
@@ -26805,9 +26812,7 @@ class Session:
 
         # FAIL CLOSED on ask answers: ``_run_owner_consent`` (a person answered an
         # ask) is not bound to any proposal, so it never grants one here.
-        if self._profile_owner_consent() and all(
-            _explicit_apply(pid) for pid in pending_ids
-        ):
+        if self._profile_owner_consent() and all(_explicit_apply(pid) for pid in pending_ids):
             return "granted"
 
         lineage_tainted = bool(self.profile_lineage()[1])
@@ -26823,16 +26828,13 @@ class Session:
             )
             if not trusted_origin:
                 return False
-            if (
-                not lineage_tainted
-                and (clean_lineage or self._prefiled_plan_is_safe(proposal))
-            ):
+            if not lineage_tainted and (clean_lineage or self._prefiled_plan_is_safe(proposal)):
                 return True
-            own_child = clean_lineage and (lineage or {}).get("parent_session_id") == self._session_id
+            own_child = (
+                clean_lineage and (lineage or {}).get("parent_session_id") == self._session_id
+            )
             return bool(
-                is_root
-                and (own_session or own_child)
-                and self._prefiled_plan_is_safe(proposal)
+                is_root and (own_session or own_child) and self._prefiled_plan_is_safe(proposal)
             )
 
         if all(_autonomous_ok(record) for _, record in pending_pairs):
@@ -26843,9 +26845,7 @@ class Session:
             return "refused"
         if len(pending_ids) == 1:
             only_record = pending_pairs[0][1]
-            card = P.approval_card_text(
-                only_record, P.detail(root, only_record)["changes"]
-            )
+            card = P.approval_card_text(only_record, P.detail(root, only_record)["changes"])
         else:
             card = P.batch_approval_card_text([record for _, record in pending_pairs])
         try:

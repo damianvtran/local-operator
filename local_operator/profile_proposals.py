@@ -53,6 +53,7 @@ import re
 import stat
 import threading
 import time
+from contextlib import contextmanager as _contextmanager
 from itertools import chain
 from pathlib import Path
 from typing import Any, Iterable, Literal, Mapping
@@ -1519,7 +1520,6 @@ def _apply_locked(
     }
 
 
-
 def reject(root: Path, proposal_id: str, *, actor: str, note: str | None = None) -> dict[str, Any]:
     """Reject a pending proposal; the profile is untouched (the safe direction)."""
     import_legacy(root)
@@ -1676,7 +1676,9 @@ def mutate_many(
                             }
                         )
                     else:
-                        raise ProposalError("profile_proposal_invalid", f"unknown action {action!r}")
+                        raise ProposalError(
+                            "profile_proposal_invalid", f"unknown action {action!r}"
+                        )
                 except ProposalError as exc:
                     current = stored_record(root, pid)
                     state = str(current["state"]) if current is not None else STATE_PENDING
@@ -1695,9 +1697,6 @@ def mutate_many(
                         }
                     )
     return results
-
-
-from contextlib import contextmanager as _contextmanager
 
 
 @_contextmanager
@@ -1838,5 +1837,7 @@ def batch_approval_card_text(records: Iterable[Mapping[str, Any]]) -> str:
         summary_text = changes_line(summarize_changes(change_rows))
         line = f"- {record['id']} {record['kind']} {record['name']!r}: {summary_text}"
         lines.append(_clip(line, 240))
-    lines.append("Review in Agents → Waiting for your approval (Approve all / Deny all syncs here).")
+    lines.append(
+        "Review in Agents → Waiting for your approval (Approve all / Deny all syncs here)."
+    )
     return "\n".join(lines)

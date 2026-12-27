@@ -12,8 +12,8 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
 from local_operator.config import ConfigManager
-from local_operator.session.errors import ApprovalDetailReviewRequired
 from local_operator.server.routes import desktop_sessions
+from local_operator.session.errors import ApprovalDetailReviewRequired
 
 pytestmark = pytest.mark.asyncio
 
@@ -92,7 +92,9 @@ async def test_batch_answers_resolves_n_gates_with_partial_unknown(tmp_path, mon
         # Exact approval arguments only: never ask value/question_index.
         for _rid, kwargs in calls:
             assert kwargs.get("approved") is True
-            assert "value" not in kwargs and "question_index" not in kwargs and "ask_id" not in kwargs
+            assert (
+                "value" not in kwargs and "question_index" not in kwargs and "ask_id" not in kwargs
+            )
     finally:
         await client.__aexit__(None, None, None)
 
@@ -106,9 +108,7 @@ async def test_batch_answers_deny_and_review_refusal_still_pending(tmp_path, mon
             raise ApprovalDetailReviewRequired()
         return "denied"
 
-    remote = SimpleNamespace(
-        frontend_state=SimpleNamespace(epoch="ep-9"), answer_gate=answer_gate
-    )
+    remote = SimpleNamespace(frontend_state=SimpleNamespace(epoch="ep-9"), answer_gate=answer_gate)
     _app, client = await _make_client(tmp_path, monkeypatch, remote)
     try:
         resp = await client.post(
@@ -163,9 +163,7 @@ async def test_batch_answers_unauthorized_and_unknown_session(tmp_path, monkeypa
     async def answer_gate(*_args: Any, **_kwargs: Any) -> str:
         raise AssertionError("must not answer without auth")
 
-    remote = SimpleNamespace(
-        frontend_state=SimpleNamespace(epoch="ep"), answer_gate=answer_gate
-    )
+    remote = SimpleNamespace(frontend_state=SimpleNamespace(epoch="ep"), answer_gate=answer_gate)
     _app, client = await _make_client(tmp_path, monkeypatch, remote)
     try:
         # No bearer token -> refused by real require_desktop dependency.

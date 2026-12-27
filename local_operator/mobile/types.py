@@ -1444,9 +1444,7 @@ def approval_pending_request(
         plain_text_detail=spec.plain_text_detail,
         detail_review_required=spec.detail_review,
         bridge_notice=notice,
-        profile_proposal_ids=(
-            list(profile_proposal_ids) if profile_proposal_ids else None
-        ),
+        profile_proposal_ids=(list(profile_proposal_ids) if profile_proposal_ids else None),
     )
 
 

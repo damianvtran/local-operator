@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import re
 import time
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -21,6 +22,13 @@ from local_operator.teams import TeamRegistry
 from tests.unit.network.test_approvals_store import _make_key
 from tests.unit.network.test_approvals_store import root as approvals_root
 from tests.unit.tools.test_agent_tool import _edit_fields
+
+
+def _rec(root: Path, pid: str) -> dict[str, Any]:
+    rec = PP.stored_record(root, pid)
+    assert rec is not None, f"missing stored proposal {pid}"
+    return rec
+
 
 root = approvals_root
 
@@ -509,7 +517,7 @@ def test_reject_stale_proposal_allowed_and_leaves_profile(root):
     rejected = PP.reject(root, rec["id"], actor="desktop", note="clear stale")
     assert rejected["state"] == "rejected"
     assert _prompt(root, row.id) == "Moved by user."
-    assert PP.stored_record(root, rec["id"])["decided_by"] == "desktop"
+    assert _rec(root, rec["id"])["decided_by"] == "desktop"
 
 
 def test_list_proposals_skips_live_snapshot_for_decided_and_expired(root, monkeypatch):
@@ -525,6 +533,7 @@ def test_list_proposals_skips_live_snapshot_for_decided_and_expired(root, monkey
     PP.reject(root, c2["id"], actor="desktop")
     # Expire c4 on disk (raw stored state still pending, clock-expired).
     raw4 = PP._read(PP._path(root, c4["id"]))
+    assert raw4 is not None
     raw4["expires_at"] = time.time() - 10
     PP._durable_json(PP._path(root, c4["id"]), raw4)
 
@@ -553,9 +562,13 @@ def test_list_proposals_skips_live_snapshot_for_decided_and_expired(root, monkey
 def test_stored_record_and_states_are_raw_and_never_snapshot(root, monkeypatch):
     row, before = _agent(root)
     rec = _file(root, before, instructions="Raw.")
-    monkeypatch.setattr(PP, "_snapshot", lambda *a, **k: (_ for _ in ()).throw(AssertionError("snapshot")))
-    monkeypatch.setattr(PP, "import_legacy", lambda *a, **k: (_ for _ in ()).throw(AssertionError("legacy")))
-    assert PP.stored_record(root, rec["id"])["state"] == "pending"
+    monkeypatch.setattr(
+        PP, "_snapshot", lambda *a, **k: (_ for _ in ()).throw(AssertionError("snapshot"))
+    )
+    monkeypatch.setattr(
+        PP, "import_legacy", lambda *a, **k: (_ for _ in ()).throw(AssertionError("legacy"))
+    )
+    assert _rec(root, rec["id"])["state"] == "pending"
     states = PP.stored_states(root, [rec["id"], "pp_" + "0" * 16])
     assert states == {rec["id"]: "pending", "pp_" + "0" * 16: None}
     assert PP.stored_record(root, "garbage") is None
@@ -572,9 +585,11 @@ def test_mutate_many_partial_stale_and_single_import(root, monkeypatch):
 
     calls = {"legacy": 0}
     real_legacy = PP.import_legacy
+
     def counting_legacy(r):
         calls["legacy"] += 1
         return real_legacy(r)
+
     monkeypatch.setattr(PP, "import_legacy", counting_legacy)
 
     results = PP.mutate_many(
@@ -591,7 +606,7 @@ def test_mutate_many_partial_stale_and_single_import(root, monkeypatch):
     assert results[1]["error"]["status"] == 409
     assert results[1]["error"]["code"] == "profile_proposal_stale"
     assert results[1]["state"] == "pending"
-    assert PP.stored_record(root, p1["id"])["decided_by"] == "desktop"
-    assert PP.stored_record(root, p3["id"])["decided_by"] == "desktop"
+    assert _rec(root, p1["id"])["decided_by"] == "desktop"
+    assert _rec(root, p3["id"])["decided_by"] == "desktop"
     assert _prompt(root, r1.id) == "M1."
     assert _prompt(root, r2.id) == "Moved."
