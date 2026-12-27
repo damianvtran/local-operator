@@ -120,6 +120,12 @@ _ALLOWED: dict[str, str] = {
     "local_operator/session/tail_anchor.py::_validated_selection_anchor": (
         "an archived session has no plain inode to describe; None falls back to the resolver"
     ),
+    # The watermark memo is keyed on the same plain inode/stamps, and its
+    # appended-region read starts from that stat: an archive has no plain
+    # journal, the stat fails, and the caller pays today's exact scan.
+    "local_operator/session/tail_anchor.py::read_settled_selection_payloads": (
+        "an archived session has no plain inode to describe; None falls back to the resolver"
+    ),
     # Runs immediately below _write_entries' fsync of this session's OWN plain
     # journal, under the writer lock. Transcript's construction restores an
     # archive before any write (compression.restore_for_write) and the

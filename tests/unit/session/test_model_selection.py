@@ -191,6 +191,33 @@ def test_the_settle_scan_answers_exactly_what_the_fold_answered(tmp_path, name):
     assert read_model_selection(directory) == _forward_fold(directory)
 
 
+@pytest.mark.parametrize("name", sorted(CASES))
+def test_the_watermark_memo_answers_exactly_what_the_fold_answered(tmp_path, monkeypatch, name):
+    """Same matrix, answered from the sidecar memo instead of a journal walk.
+
+    The record is written the way the durable writer writes one
+    (``update_selection_after_commit``), then the exact-generation ledger is
+    disabled so the memo is what has to answer. Whatever the memo cannot settle
+    — no version-2 row, a row this build's registry refuses — must still come
+    back as the fold's own answer, through the unchanged fallback.
+    """
+    from local_operator.session import tail_anchor
+
+    directory = _journal(
+        tmp_path / "sessions" / "case",
+        CASES[name],
+        newline=name != "no trailing newline",
+    )
+    tail_anchor.update_selection_after_commit(directory)
+    monkeypatch.setattr(tail_anchor, "read_selection_payloads", lambda *_: None)
+    assert read_model_selection(directory) == _forward_fold(directory)
+
+    # A grown journal (one more row nobody re-recorded) must answer the same.
+    with (directory / "transcript.jsonl").open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(_selection_row(PROVIDER_B), separators=(",", ":")) + "\n")
+    assert read_model_selection(directory) == _forward_fold(directory)
+
+
 def test_a_missing_or_empty_journal_answers_none(tmp_path):
     absent = tmp_path / "sessions" / "absent"
     assert read_model_selection(absent) is None
