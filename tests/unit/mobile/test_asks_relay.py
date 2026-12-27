@@ -136,6 +136,7 @@ def test_the_aggregate_flags_a_corrupt_entry_without_dropping_readable_rows() ->
     assert [row["ask_id"] for row in body["asks"]] == ["ask-open-1"]
     assert "durable" in body["asks"][0]
     assert body["asks"][0]["runtime_live"] is False
+    assert "ask_proof" in body["asks"][0]
 
 
 def test_the_aggregate_flags_an_unreadable_entry_file() -> None:
@@ -641,6 +642,229 @@ def test_the_aggregate_says_whether_answering_will_have_to_engage() -> None:
     assert rows["ask-open-1"]["durable"] is True
     assert rows["ask-open-b"]["durable"] is False
     assert rows["ask-open-c"]["durable"] is False
+
+
+def _patch_load_anchor(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    presence: bool = True,
+    missing: bool = False,
+    raise_oserror: bool = False,
+) -> list[int]:
+    """Stub ``trust.load_anchor`` (the seam ``_ask_proof_here`` imports per call)
+    so no cell ever reads or touches the machine's real operator anchor.
+    Returns a list that records one entry per ``load_anchor`` call."""
+    from local_operator.operator import trust
+
+    calls: list[int] = []
+
+    def load_anchor(uid: object = None) -> trust.AnchorLoad:
+        calls.append(1)
+        if raise_oserror:
+            raise IsADirectoryError("synthetic non-file anchor path")
+        key = (
+            None
+            if missing
+            else trust.OperatorAnchor(
+                key_id="k",
+                spki=b"\x04" + b"\x01" * 64,
+                backend="x",
+                presence=presence,
+            )
+        )
+        return trust.AnchorLoad(
+            anchor=key,
+            path=tmp_path,
+            root_owned=True,
+            reason="synthetic",
+            exists=key is not None,
+        )
+
+    monkeypatch.setattr(trust, "load_anchor", load_anchor)
+    return calls
+
+
+def _seed_live_and_stopped_asks(daemon: MobileDaemon) -> dict[str, str]:
+    """Three indexed asks: A live+durable, B stopped+durable, C stopped+not durable."""
+    session_c = "ccc777888999"
+    for session in (SESSION_A, SESSION_B, session_c):
+        _session_dir(session)
+    for session, ask_id, cwd in (
+        (SESSION_A, "ask-live", "/tmp/aaa"),
+        (SESSION_B, "ask-stopped-durable", "/tmp/bbb"),
+        (session_c, "ask-stopped-gone", "/tmp/ccc"),
+    ):
+        ask_store.write_entry(config_dir(), session, cwd=cwd, asks=[_pending({"ask_id": ask_id})])
+    _write_transcript(SESSION_A)
+    _write_transcript(SESSION_B)
+    live = SessionEntry(_record(SESSION_A, 101))
+    live.writer = object()  # type: ignore[assignment]
+    daemon.table.entries[101] = live
+    return {"live": SESSION_A, "stopped_durable": SESSION_B, "stopped_gone": session_c}
+
+
+def test_the_aggregate_publishes_ask_proof_per_row_on_live_and_stopped_rows(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Cross-session ask sheets read ``/api/asks``, not session projections, so every
+    row carries ``ask_proof`` from this computer's anchor — computed ONCE per request,
+    on live and stopped rows alike, with its own dict per row and no other key moved."""
+    from local_operator.mobile import daemon as daemon_module
+
+    anchor_calls = _patch_load_anchor(monkeypatch, tmp_path, presence=True)
+    daemon = MobileDaemon(port=0, password="pw123")
+    sessions = _seed_live_and_stopped_asks(daemon)
+
+    real_forecast = daemon_module._ask_proof_here
+    forecast_calls: list[dict[str, object]] = []
+
+    def counting_forecast() -> dict[str, object]:
+        result = real_forecast()
+        forecast_calls.append(result)
+        return result
+
+    monkeypatch.setattr(daemon_module, "_ask_proof_here", counting_forecast)
+
+    captured: list[dict[str, object]] = []
+    real_etag_json = daemon_module._etag_json_response
+
+    def capturing_etag_json(request: object, payload: object, **kwargs: object) -> object:
+        if isinstance(payload, dict) and "asks" in payload:
+            captured.append(payload)
+        return real_etag_json(request, payload, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(daemon_module, "_etag_json_response", capturing_etag_json)
+
+    client = TestClient(build_app(daemon), follow_redirects=False)
+    assert client.post("/login", data={"password": "pw123"}).status_code in (200, 303)
+    anchor_calls.clear()
+    forecast_calls.clear()
+    captured.clear()
+
+    resp = client.get("/api/asks")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["asks_truncated"] is False
+    assert type(body["asks_truncated"]) is bool
+    assert len(body["asks"]) == 3
+    # Computed once per request, not per row, from one anchor read.
+    assert len(forecast_calls) == 1
+    assert len(anchor_calls) == 1
+
+    expected = {"counts": True, "reason": "ok"}
+    by_id = {row["ask_id"]: row for row in body["asks"]}
+    assert set(by_id) == {"ask-live", "ask-stopped-durable", "ask-stopped-gone"}
+    live_row = by_id["ask-live"]
+    assert live_row["session_id"] == sessions["live"]
+    assert live_row["runtime_live"] is True and live_row["durable"] is True
+    assert by_id["ask-stopped-durable"]["runtime_live"] is False
+    assert by_id["ask-stopped-durable"]["durable"] is True
+    assert by_id["ask-stopped-gone"]["runtime_live"] is False
+    assert by_id["ask-stopped-gone"]["durable"] is False
+    assert expected == real_forecast()
+    for row in body["asks"]:
+        assert row["ask_proof"] == expected
+
+    # Pre-serialization rows must not share one mutable ``ask_proof`` dict.
+    assert len(captured) == 1
+    raw_rows = cast(list[dict[str, object]], captured[0]["asks"])
+    raw_blocks = [cast(dict[str, object], row["ask_proof"]) for row in raw_rows]
+    assert all(block is not raw_blocks[0] for block in raw_blocks[1:])
+    raw_blocks[0]["counts"] = False
+    raw_blocks[0]["reason"] = "mutated"
+    assert raw_blocks[1] == {"counts": True, "reason": "ok"}
+    assert raw_blocks[2] == {"counts": True, "reason": "ok"}
+
+
+@pytest.mark.parametrize(
+    ("anchor_kind", "expected"),
+    [
+        ("presence", {"counts": True, "reason": "ok"}),
+        ("file_only", {"counts": False, "reason": "operator_key_file_only"}),
+        ("missing", {"counts": False, "reason": "no_operator_key"}),
+        ("oserror", {"counts": False, "reason": "no_operator_key"}),
+    ],
+)
+def test_the_aggregate_ask_proof_follows_this_computers_anchor(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    anchor_kind: str,
+    expected: dict[str, object],
+) -> None:
+    """Every row's forecast comes from THIS computer's current anchor, not from
+    whether its own session happens to be running right now."""
+    _patch_load_anchor(
+        monkeypatch,
+        tmp_path,
+        presence=False if anchor_kind == "file_only" else True,
+        missing=anchor_kind == "missing",
+        raise_oserror=anchor_kind == "oserror",
+    )
+    daemon = MobileDaemon(port=0, password="pw123")
+    _seed_live_and_stopped_asks(daemon)
+    client = TestClient(build_app(daemon), follow_redirects=False)
+    assert client.post("/login", data={"password": "pw123"}).status_code in (200, 303)
+
+    resp = client.get("/api/asks")
+    assert resp.status_code == 200
+    rows = {row["ask_id"]: row for row in resp.json()["asks"]}
+    assert len(rows) == 3
+    for row in rows.values():
+        assert row["ask_proof"] == expected
+    # Liveness/durability flags keep their own meaning under a non-counting anchor.
+    assert rows["ask-live"]["runtime_live"] is True and rows["ask-live"]["durable"] is True
+    assert rows["ask-stopped-durable"]["runtime_live"] is False
+    assert rows["ask-stopped-durable"]["durable"] is True
+
+
+def test_the_aggregate_ask_proof_mints_no_challenge_and_wakes_or_dials_nothing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """``ask_proof`` is a pure anchor read: computing it on ``/api/asks`` must not
+    mint ``operator_challenge`` frames, wake stopped sessions, dial entries, or
+    engage runtimes — even when every row has an answerable open ask."""
+    from local_operator.mobile import attach_client
+    from local_operator.mobile import daemon as daemon_module
+
+    _patch_load_anchor(monkeypatch, tmp_path, presence=True)
+    daemon = MobileDaemon(port=0, password="pw123")
+    _seed_live_and_stopped_asks(daemon)
+    assert daemon.dial_registrants is True
+
+    forbidden: list[tuple[str, tuple[object, ...], dict[str, object]]] = []
+
+    async def forbidden_async(name: str, *args: object, **kwargs: object) -> object:
+        forbidden.append((name, args, kwargs))
+        raise AssertionError(f"/api/asks must not call {name} to compute ask_proof")
+
+    monkeypatch.setattr(
+        daemon, "request", lambda *a, **k: forbidden_async("daemon.request", *a, **k)
+    )
+    monkeypatch.setattr(
+        daemon,
+        "wake_for_ask_answer",
+        lambda *a, **k: forbidden_async("wake_for_ask_answer", *a, **k),
+    )
+    monkeypatch.setattr(daemon_module, "_dial", lambda *a, **k: forbidden_async("_dial", *a, **k))
+    monkeypatch.setattr(
+        attach_client,
+        "engage_session_client",
+        lambda *a, **k: forbidden_async("engage_session_client", *a, **k),
+    )
+
+    client = TestClient(build_app(daemon), follow_redirects=False)
+    assert client.post("/login", data={"password": "pw123"}).status_code in (200, 303)
+    entries_before = dict(daemon.table.entries)
+    forbidden.clear()
+
+    resp = client.get("/api/asks")
+    assert resp.status_code == 200
+    assert forbidden == []
+    assert daemon._answer_wakes == {}
+    assert daemon.table.entries == entries_before
+    for row in resp.json()["asks"]:
+        assert row["ask_proof"] == {"counts": True, "reason": "ok"}
 
 
 def _write_transcript(session_id: str) -> None:
