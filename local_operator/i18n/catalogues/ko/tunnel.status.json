@@ -14,6 +14,8 @@
   "tunnel.status.last_exit.plain": "마지막 커넥터 종료: {label}",
   "tunnel.status.login.deferred_retried": "로그인: 갱신이 보류됨 — 자동으로 다시 시도했어요.",
   "tunnel.status.login.unchecked": "로그인: 확인할 수 없었어요(Radient에 연결하지 못해 갱신하지 못했어요).",
+  "tunnel.status.quote.complimentary": "Radient: 무료",
+  "tunnel.status.quote.metered": "Radient: 종량제 — 매월 결제",
   "tunnel.status.requests.heading": "요청(최근 {window}개): {tally}",
   "tunnel.status.requests.no_response": "응답 없음",
   "tunnel.status.server_unavailable.label": "Radient 서버 오류",

@@ -14,6 +14,8 @@
   "tunnel.status.last_exit.plain": "کنیکٹر آخری بار بند ہوا: {label}",
   "tunnel.status.login.deferred_retried": "لاگ اِن: ریفریش مؤخر — خودکار طور پر دوبارہ کوشش ہوگی۔",
   "tunnel.status.login.unchecked": "لاگ اِن: جانچ نہیں ہو سکی (ریفریش Radient تک نہیں پہنچ سکا)۔",
+  "tunnel.status.quote.complimentary": "Radient: مفت",
+  "tunnel.status.quote.metered": "Radient: استعمال کے حساب سے — ماہانہ بل",
   "tunnel.status.requests.heading": "درخواستیں (آخری {window}): {tally}",
   "tunnel.status.requests.no_response": "کوئی جواب نہیں",
   "tunnel.status.server_unavailable.label": "Radient سرور کی خرابی",

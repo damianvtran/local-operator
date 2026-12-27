@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "zh-CN",
   "namespace": "providers.radient",
-  "history_sha256": "a7150b7eeb800c053faa7821f25211151d1e4371bc00f0e1d11e8d4c41bf4beb",
+  "history_sha256": "95570f8797ca7c86350b0a6a935a855e990183a3ffbcb2651e5e133e9f9c242a",
   "entries": [
     {
       "locale": "zh-CN",
@@ -32,6 +32,36 @@
         "providers.radient.usage.spend_periods",
         "providers.radient.usage.user_spend"
       ]
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "providers.radient",
+      "source_sha256": "ceeb1d97f4558ff1aa5b2f55c8febc2a3dfe8ca03f41bad500c782d1571258f7",
+      "target_sha256": "c520dfb7f12e6796308e547408d5e5d8874641b09b70890d475a820e47582052",
+      "context_sha256": "acac110d3043bc6452a99fe032e27879bd4d4133b9f9288edf7315f6b68074fa",
+      "translator": {
+        "agent": "i18n translator pass — independent LLM translator, `task` subagent on the radientdev team, job bba655729562 (session 4e564e23e113); superseded the coder's LLM draft; did not audit its own translation",
+        "model": "radient/auto",
+        "date": "2026-12-27"
+      },
+      "auditor": {
+        "agent": "independent translation auditor — `task` subagent on the radientdev team, Wave-1 job e20622025d28 (session a7c301dc6d55) and Wave-2 delta re-audit job 1279ea435187; did not translate or edit any value it judged",
+        "model": "radient/auto",
+        "date": "2026-12-27",
+        "result": "passed",
+        "findings": 1,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "2026-12-27 billing-mode delta (4 new keys). Independent LLM translator pass then independent audit: Wave-1 APPROVED — TERMINAL (0 BLOCKER, 0 MAJOR); Wave-2 delta re-audit APPROVED — TERMINAL after the batched fixes (FR-1 MINOR, ZH-1/KO-1 width NITs) — findings=1, unresolved blocker/major=0. One non-blocking fr width NIT deferred.",
+      "keys_audited": 4,
+      "keys_reviewed": [
+        "providers.radient.usage.metered_label",
+        "providers.radient.usage.complimentary_label",
+        "providers.radient.recovery.metered",
+        "providers.radient.recovery.complimentary"
+      ],
+      "round": "a1"
     }
   ]
 }

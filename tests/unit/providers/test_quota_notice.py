@@ -675,3 +675,89 @@ def test_free_model_on_unverified_radient_is_not_applicable() -> None:
     )
     assert verdict.state == "not_applicable"
     assert verdict.model_free is True
+
+
+# --- Unlimited billing modes (postpaid / comp) ------------------------------
+
+
+@pytest.mark.parametrize("mode", ["postpaid", "comp"])
+def test_unlimited_billing_mode_suppresses_the_radient_no_credit_notice(mode: str) -> None:
+    """A postpaid/comp tenant funds usage outside the prepaid balance: an empty
+    cached balance report is never turned into "No credit left on Radient"."""
+    facts = RecoveryFacts(
+        signed_in=True,
+        verification=VerificationFacts(signup_grant="claimed"),
+        billing_mode=mode,
+    )
+    verdict = _radient_verdict(facts)
+    assert verdict.state == "ok"
+    assert verdict.title == "" and verdict.body == ""
+    assert verdict.actions == ()
+
+
+@pytest.mark.parametrize("mode", ["", "prepaid", "POSTPAID", "Comp", "enterprise", " comp "])
+def test_unknown_billing_mode_keeps_the_prepaid_no_credit_notice(mode: str) -> None:
+    """Fail-safe: only the exact unlimited modes suppress the notice."""
+    facts = RecoveryFacts(
+        signed_in=True,
+        verification=VerificationFacts(signup_grant="claimed"),
+        billing_mode=mode,
+    )
+    verdict = _radient_verdict(facts)
+    assert verdict.state == "depleted"
+    assert verdict.title == "No credit left on Radient"
+    assert verdict.actions[0].id == "open_url"
+
+
+@pytest.mark.parametrize(
+    ("mode", "sentence"),
+    [
+        ("postpaid", "Metered usage — billed monthly to your Radient card on file"),
+        ("comp", "Complimentary usage"),
+    ],
+)
+def test_radient_compose_has_no_no_credit_wording_or_top_up_button_for_unlimited(
+    mode: str, sentence: str
+) -> None:
+    from local_operator.providers.quota_notice import _compose
+
+    facts = RecoveryFacts(signed_in=True, billing_mode=mode)
+    title, body, actions = _compose(
+        state="depleted",
+        kind="radient",
+        provider="radient",
+        link_url=BILLING_LINKS["radient"].url,
+        dashboard="Payment & billing",
+        binding_labels=(),
+        resets_at_ms=None,
+        now_ms=NOW_MS,
+        radient_facts=facts,
+        resend_available=True,
+    )
+    assert title == sentence
+    assert body == ""
+    assert actions == ()
+
+
+def test_unlimited_usage_row_reads_healthy_and_the_notice_stays_silent() -> None:
+    """The exact row shape the balance fetcher emits for postpaid/comp."""
+    row = UsageLimit(
+        id="radient:unlimited",
+        label="Radient — metered (billed monthly)",
+        amount=UsageAmount(),
+        window="lifetime",
+        paid_fallback=True,
+        available=True,
+        unlimited=True,
+        shared=True,
+    )
+    verdict = evaluate_quota_notice(
+        provider="radient",
+        model="radient/some-model",
+        reports=[_report("radient", row)],
+        radient_facts=RecoveryFacts(signed_in=True, billing_mode="postpaid"),
+        resend_available=True,
+        now_ms=NOW_MS,
+    )
+    assert verdict.state == "ok"
+    assert verdict.title == "" and verdict.body == "" and verdict.actions == ()
