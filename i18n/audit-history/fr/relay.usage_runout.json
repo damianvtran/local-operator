@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "fr",
   "namespace": "relay.usage_runout",
-  "history_sha256": "336947ffb84dca2d7d74fdc8776841acc5acfa41ec03174ddfca35793b6fe845",
+  "history_sha256": "675956af6e2f997006898bba125f8ca12d301d0424a2d26cbe1e4dad36451018",
   "entries": [
     {
       "locale": "fr",
@@ -120,6 +120,31 @@
       },
       "status": "translated",
       "note": "Translator copy-remediation receipt for runout_eta anchor word (PR #5995 D3/D4)"
+    },
+    {
+      "locale": "fr",
+      "namespace": "relay.usage_runout",
+      "source_sha256": "fd2b985b912557abe4c4561fe13239e641bb81a96ebaf12e558f93970ec42619",
+      "context_sha256": "e5f4c8a5a3c58885951c1fb7ca0d5b61965d5daa04ea9acfe51cdb87148217e8",
+      "target_sha256": "9d49d604391f6e4e8821ff6589106be9ef35a9dec33d7a1563de24d169f30be3",
+      "translator": {
+        "agent": "i18n-translator",
+        "session": "tr-fruk-r3-fr",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "fallback": "none observed",
+        "date": "2026-12-27"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "session": "aud-fruk-r3-fr",
+        "date": "2026-12-27",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "Independent auditor pass for run-out anchor head fin dans / до нуля after D3 copy fix (PR #5995)"
     }
   ]
 }
