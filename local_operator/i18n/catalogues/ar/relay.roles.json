@@ -1,0 +1,15 @@
+{
+  "relay.roles.aida": "آيدا",
+  "relay.roles.architect": "معماري البرمجيات",
+  "relay.roles.coder": "المبرمج",
+  "relay.roles.copy_reviewer": "مراجع النصوص",
+  "relay.roles.designer": "المصمم",
+  "relay.roles.librarian": "أمين المكتبة",
+  "relay.roles.manager": "المدير",
+  "relay.roles.qa_tester": "مُختبِر QA",
+  "relay.roles.reviewer": "مراجع الشيفرة",
+  "relay.roles.scout": "الباحث",
+  "relay.roles.task": "المهمة",
+  "relay.roles.tui_designer": "مصمم TUI",
+  "relay.roles.ux_reviewer": "مراجع UX"
+}

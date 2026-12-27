@@ -697,7 +697,16 @@ MEASURED_TOKENS: dict[str, int] = {
     # the 8,192-char soft cap): trimmed redundant enum repetition in mode and
     # duplicate prose in build_computer_tool back under 8,192 chars; 2161 -> 2166
     # deferred tokens; no other tool moved.
-    "computer": 2166,
+    # RE-MEASURED 2026-12-26 via this ledger (op='command' natural-language batch
+    # loop: new op row + note + widened `command` description): trimmed redundant
+    # mode/cursor_scope/settle/return_* prose and per-op field hints back to 8,150
+    # chars; 2166 -> 2165 deferred tokens; no other tool moved.
+    # RE-MEASURED 2026-12-26 via this ledger (on-screen fast loop: `command` is the
+    # default for a multi-step goal — no prior observe, longer default budget): the
+    # command op blurb and its notes line were rewritten; the doc sits at 8,187
+    # chars (5 under the 8,192-char soft cap); 2165 -> 2174 deferred tokens; no
+    # other tool moved.
+    "computer": 2174,
     "console": 1228,
     # The ordered-hunks and anchor-line descriptions were shortened without
     # changing their contract; this is the measured tool://edit cost (347 -> 326).
@@ -720,7 +729,9 @@ MEASURED_TOKENS: dict[str, int] = {
     # 766 -> 663 (-103, Gen 24 PR #5776): built-in wire schema diet.
     # 663 -> 662 (-1, Gen 26): neutralized "Prefer over bash" -> "Use for Python"
     # and updated show_image auto-tile threshold >=3 -> >=5 in eval wire description.
-    "eval": 674,
+    # 674 -> 673 (-1, Gen 33 P3.1): tightened eval wire description (-58 wire chars,
+    # -21 billed start tokens) to encourage terse stateful cells while keeping all pins.
+    "eval": 673,
     #: Media wave-2 edit lane (2026-10-10): the source paragraph now names
     #: the by-reference input (``source_attachment``) and the edit rungs;
     #: +63 tokens over the 730 the slimming wave measured — re-measured
@@ -881,7 +892,10 @@ MEASURED_TOKENS: dict[str, int] = {
     # 822 -> 859 (inline-image ergonomics): the peek image-path note distinguishes
     # `read` (tool trace) from embedding `![caption](/abs/path.png)` inline on
     # desktop (+37 on-demand doc tokens; wire schema unchanged). Re-measured.
-    "hub": 859,
+    # 859 -> 880 (image_grid discovery): +21 tokens for advertising lop-ui
+    # image_grid for 2+ related frames on hub reads (on-demand doc tokens only;
+    # wire schema unchanged). Re-measured.
+    "hub": 880,
     # 501 -> 532 (PR #4716): the ``scopes`` description documents read-only
     # ``chat:history`` and the default scope. Canonical render: only this entry moved.
     # 532 -> 558 (integrations hook control): adds ``get_app``, ``enable_hook``

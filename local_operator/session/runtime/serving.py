@@ -2141,6 +2141,10 @@ class ServingSessionHandle(SessionHandle):
                 await self._record_gate_timeout(tool_name, description, waited_s=timeout_s or 0.0)
                 return False
             finally:
+                # A steer can withdraw the visible card during the inbox raise,
+                # before wait_for can propagate cancellation to its future.
+                # cancel() leaves an answer that already landed untouched.
+                future.cancel()
                 self._pending_futures.pop(request_id, None)
                 # An Auto switch may already have withdrawn this card. Its
                 # delayed cleanup must not erase a surviving sibling's claim.
@@ -4690,6 +4694,7 @@ class ServingSessionHandle(SessionHandle):
         display_window: bool = False,
         inline_ui_sidecars: bool = False,
         inline_ui_provider_login: bool = False,
+        inline_ui_image_grid: bool = False,
     ) -> Any:
         """Snapshot and subscribe atomically, on the loop that publishes.
 
@@ -4704,6 +4709,8 @@ class ServingSessionHandle(SessionHandle):
             options["inline_ui_sidecars"] = True
         if inline_ui_provider_login and _accepts_keyword(capture, "inline_ui_provider_login"):
             options["inline_ui_provider_login"] = True
+        if inline_ui_image_grid and _accepts_keyword(capture, "inline_ui_image_grid"):
+            options["inline_ui_image_grid"] = True
         return capture(on_update, **options)
 
     def subscribe_frontend_nowait(self, on_update: Callable[[Any], None]) -> Any:
@@ -4769,6 +4776,7 @@ class ServingSessionHandle(SessionHandle):
         bound_oversized: bool = False,
         inline_ui_sidecars: bool = False,
         inline_ui_provider_login: bool = False,
+        inline_ui_image_grid: bool = False,
     ) -> dict[str, Any]:
         # Only a non-local viewer asks for the bounded form; a session class
         # that predates the keyword is called exactly as before.
@@ -4778,6 +4786,8 @@ class ServingSessionHandle(SessionHandle):
             options["inline_ui_sidecars"] = True
         if inline_ui_provider_login and _accepts_keyword(fetch, "inline_ui_provider_login"):
             options["inline_ui_provider_login"] = True
+        if inline_ui_image_grid and _accepts_keyword(fetch, "inline_ui_image_grid"):
+            options["inline_ui_image_grid"] = True
         return fetch(before, anchor, **options)
 
     @property
@@ -4808,6 +4818,7 @@ class ServingSessionHandle(SessionHandle):
         *,
         inline_ui_sidecars: bool = False,
         inline_ui_provider_login: bool = False,
+        inline_ui_image_grid: bool = False,
         has_viewers: Callable[[], bool] | None = None,
     ) -> Callable[[], None]:
         """Feed serialized AgentEvents to the runtime's v4 relay.
@@ -4824,7 +4835,10 @@ class ServingSessionHandle(SessionHandle):
 
         # Only the socket owner requests sidecars; it filters per connection.
         provider_login = inline_ui_sidecars and inline_ui_provider_login
-        inline_ui = InlineUiEvents(sidecars=inline_ui_sidecars, provider_login=provider_login)
+        image_grid = inline_ui_sidecars and inline_ui_image_grid
+        inline_ui = InlineUiEvents(
+            sidecars=inline_ui_sidecars, provider_login=provider_login, image_grid=image_grid
+        )
 
         def handler(event: AgentEvent) -> None:
             try:
@@ -4839,6 +4853,7 @@ class ServingSessionHandle(SessionHandle):
                     _notice_text_for_viewer(inline_ui.dump(event)),
                     session_id=getattr(self._session, "session_id", None),
                     provider_login=provider_login,
+                    image_grid=image_grid,
                 )
                 on_event(payload)
             except Exception:  # noqa: BLE001 — the relay is additive, never a gate

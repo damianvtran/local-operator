@@ -168,6 +168,7 @@ from local_operator.session.frontend_state import (
     ACTIVITY_PHASE_THINKING,
 )
 from local_operator.session.inline_ui_text import (
+    INLINE_UI_IMAGE_GRID_V1,
     INLINE_UI_V1,
     InlineUiEnvelope,
     project_inline_ui,
@@ -489,7 +490,11 @@ class LiveInlineUiEnvelope(InlineUiEnvelope):
 
 
 def base_inline_ui_envelope(envelope: Any) -> dict[str, Any]:
-    """Remove only provider cards while retaining base prose and valid siblings."""
+    """Remove provider cards; keep base prose, widgets and image_grid candidates.
+
+    The daemon's cache is shared by every HTTP subscriber, so per-phone
+    ``image_grid`` opt-in is applied at the SSE/history emission edge, never here.
+    """
     from local_operator.session.runtime.inline_ui_egress import filter_provider_carrier
 
     filtered = filter_provider_carrier({"inline_ui": envelope}, capable=False)
@@ -545,7 +550,16 @@ def read_live_inline_ui(data: object) -> dict[str, LiveInlineUiEnvelope | None]:
                 or not isinstance(widget.get("payload"), dict)
             ):
                 break
-            previous = offset
+            # Optional `span` (image_grid fallback replacement): keep it intact on
+            # the cached envelope, and only reject spans that leave the basis text
+            # or split a code point.
+            span = widget.get("span", 0)
+            if type(span) is not int or span < 0:
+                break
+            end_offset = offset + span
+            if end_offset not in boundaries:
+                break
+            previous = max(offset, end_offset)
         else:
             decoded[message_id] = cast(LiveInlineUiEnvelope, envelope)
     return decoded
@@ -574,10 +588,17 @@ def project_live_inline_ui(
     }
 
 
-def durable_inline_ui(rows: Iterable[TranscriptEntry]) -> dict[str, Any]:
-    """Build bounded overlays for visible durable rows, using their marked source."""
+def durable_inline_ui(
+    rows: Iterable[TranscriptEntry], *, image_grid: bool = False
+) -> dict[str, Any]:
+    """Build bounded overlays for visible durable rows, using their marked source.
+
+    ``image_grid`` opts this response into grid placements; when False, grid
+    placements are filtered out while ``text`` (and row ``text``) keeps ``F``.
+    """
     from local_operator.session.runtime.inline_ui_egress import (
         _attach,
+        filter_image_grid,
         filter_provider_carrier,
     )
 
@@ -589,16 +610,19 @@ def durable_inline_ui(rows: Iterable[TranscriptEntry]) -> dict[str, Any]:
             row._inline_ui_source,
             streaming=False,
             source_version=1,
-            capabilities=frozenset({INLINE_UI_V1}),
+            capabilities=frozenset({INLINE_UI_V1, INLINE_UI_IMAGE_GRID_V1}),
         )
-        _attach(frame, row.id, projection, include_text=True)
+        _attach(frame, row.id, projection, include_text=True, image_grid=True)
     # ``frame`` is a CARRIER ({"inline_ui": envelope}) -- callers read
     # ``["inline_ui"]`` from it or merge it into a history body -- so it is
     # filtered as one. Wrapping it with ``base_inline_ui_envelope`` (which takes
     # an envelope) nested it one level too deep and silently dropped every
-    # durable overlay. The base projection above never carries a provider
-    # placement; this is defense in depth that must not reshape base overlays.
-    return filter_provider_carrier(frame, capable=False)
+    # durable overlay. ``filter_image_grid`` never rewrites ``text``: a row whose
+    # only placement was image_grid becomes a ``None`` entry (ignored by
+    # readers, which fall back to the row's own ``F`` prose), and a row with
+    # surviving base widgets keeps them at their unchanged offsets.
+    clean = filter_provider_carrier(frame, capable=False)
+    return filter_image_grid(clean, capable=image_grid)
 
 
 def _provider_recovery_details(
@@ -3316,7 +3340,10 @@ def fold_messages_to_entries(
                 message.text
                 if source is None
                 else project_inline_ui(
-                    source, streaming=False, source_version=1, capabilities=frozenset()
+                    source,
+                    streaming=False,
+                    source_version=1,
+                    capabilities=frozenset({INLINE_UI_V1, INLINE_UI_IMAGE_GRID_V1}),
                 )["text"]
             )
             assistant_text = assistant_row_text(text)
@@ -4470,7 +4497,10 @@ class ProjectionFold:
                     and event.message._inline_ui_source_version == 1
                 ):
                     text = project_inline_ui(
-                        text, streaming=False, source_version=1, capabilities=frozenset()
+                        text,
+                        streaming=False,
+                        source_version=1,
+                        capabilities=frozenset({INLINE_UI_V1, INLINE_UI_IMAGE_GRID_V1}),
                     )["text"]
                 row.text = text
                 row.final = True

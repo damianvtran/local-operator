@@ -568,6 +568,23 @@ export const BUNDLED_LOCALE: Readonly<Record<string, Readonly<Record<string,
       "relay.pairing.withdrawn": "\u914d\u5bf9\u5df2\u53d6\u6d88\u3002",
     },
   },
+  "relay.roles": {
+    "zh-CN": {
+      "relay.roles.aida": "Aida",
+      "relay.roles.architect": "\u67b6\u6784\u5e08",
+      "relay.roles.coder": "\u7a0b\u5e8f\u5458",
+      "relay.roles.copy_reviewer": "\u6587\u6848\u5ba1\u67e5\u5458",
+      "relay.roles.designer": "\u8bbe\u8ba1\u5e08",
+      "relay.roles.librarian": "Librarian",
+      "relay.roles.manager": "\u7ba1\u7406\u8005",
+      "relay.roles.qa_tester": "QA\u6d4b\u8bd5\u5458",
+      "relay.roles.reviewer": "\u4ee3\u7801\u5ba1\u67e5\u5458",
+      "relay.roles.scout": "\u63a2\u7d22\u8005",
+      "relay.roles.task": "\u4efb\u52a1",
+      "relay.roles.tui_designer": "TUI\u8bbe\u8ba1\u5e08",
+      "relay.roles.ux_reviewer": "UX\u5ba1\u67e5\u5458",
+    },
+  },
   "relay.session": {
     "zh-CN": {
       "relay.session.back_to_chats": "\u8fd4\u56de\u4f1a\u8bdd\u5217\u8868",

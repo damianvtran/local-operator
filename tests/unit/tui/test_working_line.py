@@ -863,6 +863,75 @@ async def test_a_prose_turn_reports_prose_then_the_next_model_call() -> None:
 
 
 @pytest.mark.asyncio
+async def test_working_activity_tracks_segment_prose_transitions_without_per_delta_refresh(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    """Segmented reconcile refreshes the working band only on block transitions."""
+    from PIL import Image as PILImage
+
+    from local_operator.tui.widgets.assistant import AssistantBlock
+    from local_operator.tui.widgets.image_grid_block import ImageGridBlock
+
+    from .test_image_grid_remediation import _grid
+
+    app = OperatorApp(lambda: _factory(FakeSession()))
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        app.post_message(TurnStarted())
+        app.post_message(AssistantMessageStart())
+        await pilot.pause()
+        assert _activity(app) == "thinking"
+
+        original_refresh = app._refresh_working_activity
+        refresh_calls = 0
+
+        def counting_refresh() -> None:
+            nonlocal refresh_calls
+            refresh_calls += 1
+            original_refresh()
+
+        monkeypatch.setattr(app, "_refresh_working_activity", counting_refresh)
+
+        app.post_message(AssistantDelta("one"))
+        await pilot.pause()
+        assert _activity(app) == "responding"
+        assert refresh_calls >= 1
+
+        refresh_calls = 0
+        block_before = app._streaming_block
+        assert block_before is not None
+        app.post_message(AssistantDelta("one two"))
+        await pilot.pause()
+        app.post_message(AssistantDelta("one two three"))
+        await pilot.pause()
+        assert _activity(app) == "responding"
+        assert app._streaming_block is block_before
+        assert refresh_calls == 0
+
+        png_path = tmp_path / "x.png"
+        PILImage.new("RGB", (2, 2), (210, 50, 60)).save(png_path)
+        grid_payload = _grid("G", [{"src": str(png_path), "label": "x"}], columns=1)
+        app.post_message(
+            AssistantDelta(
+                "",
+                grids=(grid_payload,),
+                segments=(("grid", grid_payload),),
+            )
+        )
+        await pilot.pause()
+        assert any(
+            isinstance(b, ImageGridBlock) for b in app.query_one(TranscriptView).blocks()
+        ), "pure grid delta did not mount an ImageGridBlock"
+
+        app.post_message(AssistantDelta("", segments=(("prose", "after grid"),)))
+        await pilot.pause()
+        assert isinstance(app._streaming_block, AssistantBlock)
+        assert app._streaming_block is not block_before
+        assert app._streaming_block.text() == "after grid"
+        assert _activity(app) == "responding"
+
+
+@pytest.mark.asyncio
 async def test_a_new_model_call_takes_the_line_back_from_the_last_tool() -> None:
     """The gap the line exists for: a batch settles, then the model is quiet."""
     app = OperatorApp(lambda: _factory(FakeSession()))

@@ -112,6 +112,32 @@ def test_rejects_foreign_stale_and_example_changes(directory):
     assert (directory / "checklist.json").read_text() == "broken"
 
 
+def test_conflict_reasons_identify_index_source_and_revision(directory):
+    final_source = next(m.source for m in checklist.markers(TEXT).values() if m.index == 0)
+    with pytest.raises(checklist.Conflict) as unknown_index:
+        checklist.update(directory, _change(index=99))
+    assert unknown_index.value.reason == "index"
+    assert unknown_index.value.source is None
+
+    with pytest.raises(checklist.Conflict) as stale_source:
+        checklist.update(directory, _change(source="ffffffff", expected_revision=0))
+    assert stale_source.value.reason == "source"
+    assert stale_source.value.source == final_source
+    assert stale_source.value.revision == 0
+
+    # Source recovery with the returned stamp and unchanged revision succeeds.
+    healed = checklist.update(
+        directory,
+        _change(source=stale_source.value.source, expected_revision=0),
+    )
+    assert healed.items["answer"]["0"].checked is True
+
+    with pytest.raises(checklist.Conflict) as stale_revision:
+        checklist.update(directory, _change(checked=False, expected_revision=0))
+    assert stale_revision.value.reason == "revision"
+    assert stale_revision.value.revision == healed.items["answer"]["0"].revision
+
+
 def test_archive_is_read_only_even_when_ticking_a_saved_answer(directory):
     outcome = compression.compress_session(directory)
     assert outcome.status == "compressed", outcome

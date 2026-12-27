@@ -28,18 +28,23 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import http.client
 import json
+import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
+import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, unquote, urlencode, urljoin, urlparse, urlunparse
 
+from local_operator.atomic_files import is_link
 from local_operator.harness.types import ImageContent
 from local_operator.redaction_shapes import scrub_secrets
 
@@ -68,8 +73,10 @@ MAX_CSS_SELECTOR_CHARS = 256
 MAX_CSS_SELECTOR_MATCHES = 40
 #: Maximum length of a read-only ``same_origin_get`` URL/path argument.
 MAX_SAME_ORIGIN_GET_URL_CHARS = 512
-#: Maximum characters retained from a read-only ``same_origin_get`` response body.
+#: Maximum characters retained inline from a read-only ``same_origin_get`` response body.
 MAX_SAME_ORIGIN_GET_BODY_CHARS = 3_000
+#: Maximum characters captured from CDP before scrubbing and optional spill to RO_SCRATCH_DIR.
+MAX_SAME_ORIGIN_GET_CAPTURE_CHARS = 131_072
 #: Maximum characters retained from a read-only ``peek_url`` background-tab snapshot.
 MAX_PEEK_URL_TEXT_CHARS = 4_096
 #: Denylist of state-mutating action tokens strictly forbidden in ``same_origin_get``
@@ -731,12 +738,13 @@ _READ_ONLY_TAB_HEADER_JS = (
 
 #: Fixed, non-caller-editable read-only same-origin GET script.
 #: Enforces GET-only, same-origin-only, ``redirect: "manual"``, 3s timeout,
-#: path-segment denylist, JSON compaction, and 3,000-char body cap inside the
-#: page in addition to host-side validation.
+#: path-segment denylist, JSON compaction, and 128 KiB capture cap inside the
+#: page (inline output remains bounded to 3,000 chars on the host, with
+#: post-scrubbed overflow optionally spilled to ``RO_SCRATCH_DIR``).
 _READ_ONLY_SAME_ORIGIN_GET_JS_TEMPLATE = r"""
 (async (rawTarget) => {
-  const MAX_BODY = 3000;
-  const MAX_COMPACT_INPUT = 12000;
+  const MAX_BODY = 131072;
+  const MAX_COMPACT_INPUT = 131072;
   const MUTATING_TOKENS = new Set([
     "logout", "signout", "delete", "remove", "destroy", "cancel", "revoke",
     "submit", "pay", "checkout", "confirm", "approve", "reset", "clear",
@@ -1071,34 +1079,87 @@ def _redact_inline_auth_match(match: re.Match[str]) -> str:
     return f"{prefix}[REDACTED]"
 
 
-def _scrub_and_compact_same_origin_body(
+def _scrub_compact_same_origin_full(
     text: str, *, secrets: Sequence[str] = ()
-) -> tuple[str, bool]:
-    """Scrub secrets/inline auth, compact JSON, and bound to MAX_SAME_ORIGIN_GET_BODY_CHARS."""
-    # Scrub a bounded raw window (4x cap) BEFORE compacting JSON so indented
-    # payloads up to ~12 KiB shrink cleanly into <=3,000 chars while secrets
-    # are always stripped prior to serialization and slicing.
-    max_raw = MAX_SAME_ORIGIN_GET_BODY_CHARS * 4
-    exceeded_raw_window = len(text) > max_raw
-    capped = text[:max_raw]
+) -> tuple[str, str, bool, bool]:
+    """Scrub secrets/inline auth across up to 128 KiB, compact JSON, and slice inline cap.
+
+    Returns ``(inline_body, full_scrubbed, truncated, is_json)`` where
+    ``full_scrubbed`` is strictly post-scrubbed before any optional spill.
+    """
+    exceeded_capture = len(text) > MAX_SAME_ORIGIN_GET_CAPTURE_CHARS
+    capped = text[:MAX_SAME_ORIGIN_GET_CAPTURE_CHARS]
     scrubbed = scrub_secrets(capped, secrets)
     scrubbed = _INLINE_AUTH_TOKEN_RE.sub(_redact_inline_auth_match, scrubbed)
     scrubbed = _INLINE_BEARER_RE.sub(r"\1[REDACTED]", scrubbed)
     stripped = scrubbed.strip()
+    is_json = False
     if stripped.startswith(("{", "[")):
         try:
             parsed = json.loads(stripped)
         except ValueError:
             parsed = None
         if isinstance(parsed, (dict, list)):
+            is_json = True
             compacted = json.dumps(parsed, ensure_ascii=False, separators=(",", ":"))
             # Re-scrub after JSON re-serialization as defense-in-depth.
             compacted = scrub_secrets(compacted, secrets)
             compacted = _INLINE_AUTH_TOKEN_RE.sub(_redact_inline_auth_match, compacted)
             compacted = _INLINE_BEARER_RE.sub(r"\1[REDACTED]", compacted)
             scrubbed = compacted
-    truncated = exceeded_raw_window or len(scrubbed) > MAX_SAME_ORIGIN_GET_BODY_CHARS
-    return scrubbed[:MAX_SAME_ORIGIN_GET_BODY_CHARS], truncated
+    truncated = exceeded_capture or len(scrubbed) > MAX_SAME_ORIGIN_GET_BODY_CHARS
+    return scrubbed[:MAX_SAME_ORIGIN_GET_BODY_CHARS], scrubbed, truncated, is_json
+
+
+def _scrub_and_compact_same_origin_body(
+    text: str, *, secrets: Sequence[str] = ()
+) -> tuple[str, bool]:
+    """Scrub secrets/inline auth, compact JSON, and bound to MAX_SAME_ORIGIN_GET_BODY_CHARS."""
+    inline_body, _full_scrubbed, truncated, _is_json = _scrub_compact_same_origin_full(
+        text, secrets=secrets
+    )
+    return inline_body, truncated
+
+
+def _write_same_origin_spill(
+    spill_dir: Path | None,
+    full_scrubbed: str,
+    *,
+    is_json: bool,
+) -> Path | None:
+    """Atomically spill post-scrubbed full body to ``spill_dir`` with ``0o600`` mode."""
+    if spill_dir is None or not full_scrubbed:
+        return None
+    try:
+        target_dir = Path(spill_dir)
+        if is_link(target_dir) or not target_dir.is_dir():
+            return None
+        ext = "json" if is_json else "txt"
+        fname = f"same_origin_get_{uuid.uuid4().hex[:8]}.{ext}"
+        dest = target_dir / fname
+        tmp_path: str | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=str(target_dir),
+                prefix=".same_origin_get_",
+                suffix=".tmp",
+                delete=False,
+            ) as fh:
+                tmp_path = fh.name
+                fh.write(full_scrubbed)
+            with contextlib.suppress(OSError):
+                os.chmod(tmp_path, 0o600)
+            os.replace(tmp_path, dest)
+            tmp_path = None
+        finally:
+            if tmp_path is not None:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_path)
+        return dest
+    except OSError:
+        return None
 
 
 def _scrub_same_origin_body(text: str, *, secrets: Sequence[str] = ()) -> str:
@@ -1184,6 +1245,7 @@ def _format_same_origin_get_result(
     raw_result: Mapping[str, Any],
     *,
     secrets: Sequence[str] = (),
+    spill_dir: Path | None = None,
 ) -> tuple[str, dict[str, Any]]:
     safe_url = scrub_url(url, secrets)
     if raw_result.get("error"):
@@ -1209,21 +1271,48 @@ def _format_same_origin_get_result(
             },
         )
     raw_body = str(raw_result.get("body") or "")
-    safe_body, body_truncated = _scrub_and_compact_same_origin_body(raw_body, secrets=secrets)
+    safe_body, full_scrubbed, body_truncated, is_json = _scrub_compact_same_origin_full(
+        raw_body, secrets=secrets
+    )
     truncated = bool(raw_result.get("truncated")) or body_truncated
+    spill_path: Path | None = None
+    spill_note = ""
+    if truncated and spill_dir is not None:
+        spill_path = _write_same_origin_spill(spill_dir, full_scrubbed, is_json=is_json)
+        if spill_path is not None:
+            spill_note = (
+                f"\n[Full scrubbed body ({len(full_scrubbed)} chars) saved to "
+                f"RO_SCRATCH_DIR / '{spill_path.name}' — parse with eval]"
+            )
     trunc_note = f" [truncated to {MAX_SAME_ORIGIN_GET_BODY_CHARS} chars]" if truncated else ""
     header = f"Same-origin GET ({safe_url}) -> HTTP {status} ({ctype or 'unknown'}){trunc_note}:"
-    return (
-        f"{header}\n{safe_body}" if safe_body else f"{header} (empty body)",
-        {
-            "url": safe_url,
-            "status": status,
-            "content_type": ctype,
-            "redirected": False,
-            "truncated": truncated,
-            "body": safe_body,
-        },
+    inline_text_body = safe_body
+    if spill_note:
+        # Place the spill pointer immediately after the header AND reserve
+        # header + spill_note + tab-header headroom against _inspect_tab_via_cdp's
+        # 3,500-char targeted_cap so the pointer always survives truncation even
+        # on long API URLs.
+        tab_header_headroom = 384
+        targeted_get_cap = 3_500
+        available = targeted_get_cap - tab_header_headroom - len(header) - len(spill_note) - 4
+        max_inline_for_note = max(256, min(MAX_SAME_ORIGIN_GET_BODY_CHARS, available))
+        inline_text_body = safe_body[:max_inline_for_note]
+    formatted = (
+        f"{header}{spill_note}\n{inline_text_body}"
+        if inline_text_body
+        else f"{header} (empty body){spill_note}"
     )
+    payload: dict[str, Any] = {
+        "url": safe_url,
+        "status": status,
+        "content_type": ctype,
+        "redirected": False,
+        "truncated": truncated,
+        "body": safe_body,
+    }
+    if spill_path is not None:
+        payload["spill_path"] = str(spill_path)
+    return formatted, payload
 
 
 @dataclass(frozen=True)
@@ -1842,6 +1931,7 @@ async def _inspect_tab_via_cdp(
     css_selector: str | None = None,
     same_origin_get: str | None = None,
     targeted_only: bool = False,
+    spill_dir: Path | None = None,
 ) -> BrowserInspectResult:
     """Connect to a loopback CDP WebSocket and capture read-only DOM + screenshot.
 
@@ -2108,7 +2198,7 @@ async def _inspect_tab_via_cdp(
         tab_payload["css_selector_result"] = css_payload
     if same_origin_get and same_origin_raw is not None:
         get_text, get_payload = _format_same_origin_get_result(
-            same_origin_get, same_origin_raw, secrets=secrets
+            same_origin_get, same_origin_raw, secrets=secrets, spill_dir=spill_dir
         )
         summary = f"{summary}\n\n{get_text}"
         tab_payload["same_origin_get_result"] = get_payload
@@ -2526,6 +2616,7 @@ async def inspect_local_browser(
     same_origin_get: str | None = None,
     peek_url: str | None = None,
     capture_screenshot: bool | None = None,
+    spill_dir: Path | None = None,
 ) -> BrowserInspectResult:
     """Strictly read-only loopback CDP browser inspection.
 
@@ -2746,6 +2837,7 @@ async def inspect_local_browser(
         css_selector=clean_selector,
         same_origin_get=clean_get_url,
         targeted_only=is_targeted_query,
+        spill_dir=spill_dir,
     )
 
 

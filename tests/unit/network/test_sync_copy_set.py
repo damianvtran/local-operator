@@ -327,6 +327,13 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "maintenance sweeps; neither is a session directory entry and neither travels with "
         "session sync/move.",
     ),
+    "local_operator/session/list_signal.py": (
+        1,
+        "``SESSION_LIST_EPOCH_NAME`` ('session_list_epoch') names the host-local cross-process "
+        "list doorbell stamp under <config_dir>/run/, outside session directories. It is "
+        "per-host runtime state, never an entry of a session directory, and must never be "
+        "copied or synced with a session.",
+    ),
     "local_operator/team_bridge/rename_audit.py": (
         2,
         "``RENAME_AUDIT_FILENAME`` ('conversation_renames.jsonl') and "
@@ -2028,10 +2035,12 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
     ),
     "local_operator/wakes/patience.py": (1, "``patience-`` prefixes a wake id"),
     "local_operator/harness/artifact_ledger.py": (
-        1,
-        "``.pre_mutation_backups`` is an ephemeral per-turn subdirectory inside "
-        "``scratchpad/`` (cleaned on turn end, ``ledger.clear()``, and session close), "
-        "never a top-level entry of a session directory",
+        2,
+        "``.pre_mutation_backups`` and ``.pre_mutation_markup_backups`` are ephemeral "
+        "per-turn subdirectories inside ``scratchpad/`` (kept separate so lightweight "
+        "markup backups never evict Office backups from the 4-file cap, and both cleaned "
+        "on turn end, ``ledger.clear()``, and session close), never top-level entries of "
+        "a session directory",
     ),
     "local_operator/secrets/audit.py": (
         1,

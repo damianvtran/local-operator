@@ -24,7 +24,7 @@ from typing import Any
 from local_operator.i18n.duration_message import format_duration as _format_duration
 from local_operator.i18n.messages import Msg
 from local_operator.json_tolerant import JSON_UNREADABLE
-from local_operator.resume import UNTITLED_CONVERSATION, SessionRow
+from local_operator.resume import TITLE_SIDECAR_NAME, UNTITLED_CONVERSATION, SessionRow
 from local_operator.session import side_conversations, temporary
 from local_operator.session.archived import archived_ids
 from local_operator.session.creation import (
@@ -1729,7 +1729,7 @@ def decorate_rows(
         schedules = scheduled_rows(schedules)
         age: float | None = None
         if record_state is not None:
-            age = registry.classify(record_state[0], check_zombie=False).heartbeat_age_s
+            age = registry.heartbeat_age_s(record_state[0])
         updated.append(
             row._replace(
                 live_state=live_state,
@@ -1803,15 +1803,24 @@ CATALOG_SCAN_LIMIT = 200
 #: "## Lead check — round 1".
 SUBAGENT_LAYER_CAP = 40
 
-#: `session_id -> ((activity_mtime, transcript_size), SessionRow)`. A row's
-#: name and fork mark change only when its transcript does, and the scan
-#: already stats that file to rank the session, so the key is free. Only the
-#: DURABLE fields are cached: `live_state`, `pending`, `wakes` and `unseen` are
-#: layered on afterwards by `decorate_rows`/attention on every poll, because
-#: caching a live fact would freeze the list.
+#: ``(transcript (mtime, size), title.json (st_ino, st_mtime_ns, st_size) | None)`` — see
+#: :func:`_row_cache_key` for why ``title.json``'s stat is part of the key.
+_RowCacheKey = tuple[tuple[float, int], tuple[int, int, int] | None]
+
+#: ``session_dir -> (key, SessionRow)`` where ``key`` is ``_RowCacheKey``.
+#: A row's name comes from ``title.json`` when present (else its transcript
+#: opener) and its fork mark from the sidecar's mtime; ``title.json`` is
+#: rewritten by ``os.replace`` while ``write_session_title`` PRESERVES the
+#: directory mtime and never appends to the transcript, so ``title.json``'s
+#: ``(st_ino, st_mtime_ns, st_size)`` is part of the key alongside the
+#: transcript's ``(mtime, size)`` (cost: one extra ``stat`` per candidate row
+#: passed in — ``st_ino`` is read off that same ``stat`` result).
+#: Only the DURABLE fields are cached: `live_state`, `pending`, `wakes` and
+#: `unseen` are layered on afterwards by `decorate_rows`/attention on every
+#: poll, because caching a live fact would freeze the list.
 _ROW_CACHE_MAXSIZE = 4096
 _ROW_CACHE_LOCK = threading.Lock()
-_ROW_CACHE: OrderedDict[Path, tuple[tuple[float, int], SessionRow]] = OrderedDict()
+_ROW_CACHE: OrderedDict[Path, tuple[_RowCacheKey, SessionRow]] = OrderedDict()
 
 _MEMO_LOCK = threading.Lock()
 _MEMO_PER_ROOT_MAXSIZE = 16384
@@ -2016,10 +2025,12 @@ def _row_stat_key(session_dir: Path) -> tuple[float, int] | None:
     """``(activity_mtime, size)`` for the transcript, or ``None`` if unreadable.
 
     Deliberately the same file :func:`session.retention.session_activity`
-    ranks by, so a row whose key is unchanged is a row whose transcript has not
-    been appended to — which is exactly the condition under which its name and
-    fork mark cannot have changed. Size is carried alongside mtime because a
-    coarse filesystem timestamp can hide an append inside the same second.
+    ranks by: a row whose transcript key is unchanged has not been appended
+    to. That alone does NOT pin its name — ``title.json`` is a separate
+    sidecar rewritten on a rename — so :func:`_row_cache_key` pairs this
+    with ``title.json``'s stat for ``_ROW_CACHE``. Size is carried alongside
+    mtime because a coarse filesystem timestamp can hide an append inside
+    the same second.
 
     THE PHYSICAL SOURCE, not the plain name: for a compressed session the file
     on disk is the archive (whose mtime is stamped from the journal's, so the
@@ -2034,6 +2045,36 @@ def _row_stat_key(session_dir: Path) -> tuple[float, int] | None:
     except OSError:
         return None
     return (stat.st_mtime, stat.st_size)
+
+
+def _row_cache_key(session_dir: Path) -> _RowCacheKey | None:
+    """``_ROW_CACHE`` key: transcript ``(mtime, size)`` plus ``title.json`` stat.
+
+    ``write_session_title`` writes ``title.json`` by atomic ``os.replace`` and
+    restores ``session_dir``'s mtime without appending to the transcript, so a
+    rename on an idle chat leaves ``_row_stat_key`` unchanged. Including
+    ``title.json``'s ``(st_ino, st_mtime_ns, st_size)`` (``None`` when absent or
+    unreadable) invalidates the cached name on every real title write. ``st_ino``
+    is part of the key (matching ``_BIRTH_MEMO``/``_BINDING_MEMO``) because on a
+    coarse-mtime filesystem (Linux jiffies, network mounts) a same-byte-length
+    replacement inside one mtime tick keeps ``(st_mtime_ns, st_size)`` unchanged,
+    whereas ``atomic_write_text`` publishes a fresh temp inode so ``st_ino``
+    always differs. Read from the SAME single ``stat()`` result — ZERO extra
+    syscalls: still at most ONE extra ``stat`` per candidate row passed to
+    ``cached_session_rows`` (bounded by the page/candidate list, never an extra
+    store-wide walk). ``None`` when the transcript itself is unreadable,
+    matching ``_row_stat_key``'s do-not-cache rule.
+    """
+    transcript_key = _row_stat_key(session_dir)
+    if transcript_key is None:
+        return None
+    try:
+        info = (session_dir / TITLE_SIDECAR_NAME).stat()
+    except OSError:
+        title_key = None
+    else:
+        title_key = (info.st_ino, info.st_mtime_ns, info.st_size)
+    return (transcript_key, title_key)
 
 
 def session_activity_mtime(session_dir: Path) -> float | None:
@@ -2088,9 +2129,9 @@ def _hydrated_row(
         # probe above. The `_replace` on the cache-hit path carries the
         # field through untouched, which is the right answer rather
         # than a lucky one: the marker is written once, at creation,
-        # and the cache key is the transcript's stat — the same
-        # immutability argument `_ROW_CACHE` and the marker both rest
-        # on.
+        # and the cache key includes the transcript and title sidecar
+        # stats — the same immutability argument `_ROW_CACHE` and the
+        # marker both rest on.
         opened_by=(
             workstream_opened_by(session_dir) if origin == ORIGIN_AGENT_WORKSTREAM else None
         ),
@@ -2106,13 +2147,15 @@ def cached_session_rows(
     include_archived: bool = False,
     include_temporary: bool = False,
 ) -> list[SessionRow]:
-    """:func:`recent_session_rows` for the poll, memoized on transcript stat.
+    """:func:`recent_session_rows` for the poll, memoized on transcript + title stat.
 
     The ``O(directories)`` scan underneath is NOT what this avoids — it still
     runs, and bounding it is what ``limit`` does. What this avoids is the
     per-row work above the scan: the bounded head read that builds the name,
-    and the fork-title probe, on rows whose transcript has not been appended to
-    since the last poll two seconds ago.
+    and the fork-title probe, on rows whose transcript AND ``title.json``
+    sidecar have not moved since the last poll two seconds ago. ``title.json``
+    must be part of the key because renaming an idle chat rewrites only that
+    sidecar while preserving directory mtime.
 
     Deliberately reimplements ``recent_session_rows``'s loop instead of calling
     it, because the saving is inside that loop; the scan it calls is the shared
@@ -2123,7 +2166,7 @@ def cached_session_rows(
     from local_operator.resume import _recent_sessions_with_origin
 
     rows: list[SessionRow] = []
-    fresh: dict[Path, tuple[tuple[float, int], SessionRow]] = {}
+    fresh: dict[Path, tuple[_RowCacheKey, SessionRow]] = {}
     selected = (
         candidates
         if candidates is not None
@@ -2150,7 +2193,7 @@ def cached_session_rows(
     root = (directory / "sessions").resolve()
     for session_id, mtime, origin, archived, is_temporary in selected:
         session_dir = directory / "sessions" / session_id
-        key = _row_stat_key(session_dir)
+        key = _row_cache_key(session_dir)
         cache_key = root / session_id
         with _ROW_CACHE_LOCK:
             cached = _ROW_CACHE.get(cache_key)
@@ -2159,18 +2202,18 @@ def cached_session_rows(
             else:
                 cached = None
         if cached is not None:
-            # Same transcript bytes as last poll: the name and the fork mark
-            # cannot have changed, so neither read is repeated. `mtime` is
-            # taken fresh from the scan regardless — it also tracks the inbox
-            # spool. It updates displayed age, never immutable creation order.
+            # Same transcript bytes AND same ``title.json`` stamp as last poll:
+            # the name and the fork mark cannot have changed, so neither read
+            # is repeated. `mtime` is taken fresh from the scan regardless —
+            # it also tracks the inbox spool. It updates displayed age, never
+            # immutable creation order.
             #
             # ``archived`` is re-stamped from THIS scan's row for the same
-            # reason ``mtime`` is: the cache key is the transcript's stat, and
-            # archiving a conversation writes nothing to the transcript — so a
-            # row built before the archive would otherwise serve
-            # ``archived=False`` for as long as the conversation is not
-            # appended to, which for the picker's reveal toggle is precisely
-            # the row it exists to reveal.
+            # reason ``mtime`` is: archiving writes ``desktop.json``/archive
+            # state rather than ``title.json`` or the transcript, so a row
+            # built before the archive would otherwise serve
+            # ``archived=False`` until either watched file moves, which for
+            # the picker's reveal toggle is precisely the row it exists to reveal.
             # ``temporary`` likewise: the mark changes without the transcript.
             row = cached[1]._replace(mtime=mtime, archived=archived, temporary=is_temporary)
         else:
@@ -2257,6 +2300,7 @@ def _ranked_candidates(
     include_archived: bool = False,
     include_temporary: bool = False,
     pinned_hidden_ids: Sequence[str] = (),
+    activity_order: bool = False,
 ) -> _Ranked:
     """:func:`_rank_candidates`, run once for all the callers waiting on the same ask.
 
@@ -2272,6 +2316,9 @@ def _ranked_candidates(
         "include_archived": include_archived,
         "include_temporary": include_temporary,
         "pinned_hidden_ids": tuple(pinned_hidden_ids),
+        # Activity candidates defer birth reads. Never hand those rows to a
+        # concurrent rank reader that needs birth to determine membership.
+        "activity_order": activity_order,
     }
     ranked, source, hidden, attention = _RANKINGS.run(
         (os.fspath(directory), *options.values()),
@@ -2294,6 +2341,7 @@ def _rank_candidates(
     include_archived: bool = False,
     include_temporary: bool = False,
     pinned_hidden_ids: Sequence[str] = (),
+    activity_order: bool = False,
 ) -> _Ranked:
     """Scan, decorate and rank: the catalogue's MIDDLE, and its only implementation.
 
@@ -2418,11 +2466,10 @@ def _rank_candidates(
                     label=label,
                 )
             )
-    # Creation time is the immutable ordering key (#800), so every construction
-    # site must stamp it. Rows left at the 0.0 default all tie and fall through
-    # to the session-id tie-break, which silently reverses newest-first order.
-    # EVERY candidate, before ranking: see `_BIRTH_MEMO` for why no cheaper
-    # bound is sound, and why a warm call pays one stat here instead of a read.
+    # Rank needs EVERY birth before the cut (#800, see _BIRTH_MEMO). Activity
+    # and the census use no birth at all: defer those sidecars to the actual
+    # page and extras. Still scan and decorate every candidate, since even an
+    # old row can be running, pinned, urgent or relevant to a badge.
     sessions_root = directory / "sessions"
     _prune_memo(_BIRTH_MEMO, sessions_root, {candidate[0] for candidate in candidates})
     rows = [
@@ -2430,7 +2477,7 @@ def _rank_candidates(
             session_id,
             mtime,
             "",
-            created_at=_memoized_birth(sessions_root, session_id),
+            created_at=0.0 if activity_order else _memoized_birth(sessions_root, session_id),
             # Stamped from the scan's own read so a row that never reaches
             # ``cached_session_rows`` below (nothing here guarantees every
             # candidate is hydrated) still states its archive state honestly.
@@ -2551,16 +2598,13 @@ def _rank_candidates(
     attention_by_id = {
         row.id: attention[identities[row.id]] for row in rows if identities[row.id] in attention
     }
-    ranked = list(
-        rank_entries(
-            [entry_for(row, attention.get(identities[row.id])) for row in rows]
-            # The ONE join point. Sub entries are concatenated here rather than
-            # being members of `rows`, so they never pass through the
-            # decoration and attention work above -- and this stays a single
-            # `rank_entries` call over a single list.
-            + subagent_entries
-        )
-    )
+    # Join subagents only after decoration and attention, then order once.
+    ranked = [entry_for(row, attention.get(identities[row.id])) for row in rows]
+    ranked.extend(subagent_entries)
+    if activity_order:
+        ranked.sort(key=lambda entry: entry.activity_key)
+    else:
+        ranked = list(rank_entries(ranked))
     return ranked, source, hidden, attention_by_id
 
 
@@ -2670,9 +2714,9 @@ def _hydrate(
     """Give the chosen page its real name, fork mark, archive flag and opener.
 
     The LAST step and the only per-row cost that scales with the page rather than
-    with the store: ``cached_session_rows`` is stat-validated by the transcript,
-    and a row it declines to hydrate (no readable transcript) keeps the scan's own
-    name rather than disappearing.
+    with the store: ``cached_session_rows`` is stat-validated by the transcript
+    and ``title.json``, and a row it declines to hydrate (no readable transcript)
+    keeps the scan's own name rather than disappearing.
     """
     from dataclasses import replace
 
@@ -2839,8 +2883,10 @@ def catalogue_page(
     ``next_cursor`` is non-null exactly when ``truncated`` is true, which is the
     invariant the route's model documents and its tests pin.
     """
+    activity_order = sort == CATALOGUE_SORT_ACTIVITY
     ranked, source, _hidden, attention_all = _ranked_candidates(
         directory,
+        activity_order=activity_order,
         include_archived=include_archived,
         include_temporary=include_temporary,
         pinned_hidden_ids=pinned_hidden_ids,
@@ -2883,17 +2929,13 @@ def catalogue_page(
     # resume and the mint below -- a resume predicate that disagreed with the
     # sort would skip or repeat rows at every page edge, which is why the key
     # function is ONE local rather than an expression restated per use.
-    order = CURSOR_ORDER_ACTIVITY if sort == CATALOGUE_SORT_ACTIVITY else CURSOR_ORDER_RANK
+    order = CURSOR_ORDER_ACTIVITY if activity_order else CURSOR_ORDER_RANK
 
     def key_of(
         entry: CatalogEntry,
     ) -> tuple[int, int, float, str] | tuple[int, float, str]:
         return entry.activity_key if order == CURSOR_ORDER_ACTIVITY else entry.rank
 
-    if order == CURSOR_ORDER_ACTIVITY:
-        # AFTER the scope filter, BEFORE the window: membership is
-        # order-independent, and slicing the requested order is the point.
-        ranked = sorted(ranked, key=key_of)
     position = decode_cursor(cursor) if cursor else None
     # A FOREIGN cursor is refused the same way an unreadable one is: the scope is
     # part of the token, so a page resumed with another scope's position would
@@ -2979,6 +3021,22 @@ def catalogue_page(
             entry
             for entry in ranked[limit:]
             if entry.id in wanted or entry.running or (entry.unseen and entry.human_kind == "error")
+        ]
+    if activity_order:
+        # The name cache is keyed by transcript and title, not birth. Refresh
+        # independently even on a name-cache hit or failed name hydration.
+        # Live-only, marker-only and subagent rows already have their birth.
+        sessions_root = directory / "sessions"
+        entries = [
+            (
+                replace(
+                    entry,
+                    row=entry.row._replace(created_at=_memoized_birth(sessions_root, entry.id)),
+                )
+                if entry.id in source and not entry.subagent
+                else entry
+            )
+            for entry in entries
         ]
     hydrated = _hydrate(directory, source, entries)
     page_attention = {

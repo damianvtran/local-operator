@@ -463,6 +463,15 @@ STALE_FLUSH_HIGH_CONTEXT_MIN_FREED_TOKENS = 45_000
 STALE_FLUSH_HIGH_CONTEXT_MAX_REWRITE_TOKENS = 50_000
 STALE_FLUSH_HIGH_CONTEXT_MAX_BREAKEVEN_TURNS = 12.0
 
+#: High-image economic sub-tier on verified high-discount large-window routes
+#: (Gen 33 Pillar 3.3). Closes the sub-100k conversation-context gap where
+#: non-GUI visual loops (e.g. 30-45 ``read``/``eval`` images sitting at ~94k-97k
+#: conversation context = ~126k-129k total context) fall just below both the
+#: 50-frame standard floor and the 100k measured-conversation-context floor.
+STALE_FLUSH_HIGH_IMAGE_MIN_CONV_TOKENS = 60_000
+STALE_FLUSH_HIGH_IMAGE_MIN_STALE_IMAGES = 24
+STALE_FLUSH_HIGH_IMAGE_MIN_FREED_TOKENS = 35_000
+
 #: Piggyback stale-text elision thresholds applied ONLY during an already-
 #: triggered ``flush=True`` sweep (zero mutation while warm, zero extra cache
 #: breaks). Preserves the newest 10 assistant turns verbatim and elides older
@@ -1645,7 +1654,11 @@ def _excess_tool_read_image_positions(
         if estimate_tokens(message) < MIN_PRUNE_TOKENS:
             continue
         eligible.append(coords)
-    if len(eligible) < STALE_TOOL_READ_IMAGES_TRIGGER:
+    total_eligible_images = sum(len(coords) for coords in eligible)
+    if len(eligible) < STALE_TOOL_READ_IMAGES_TRIGGER and not (
+        total_eligible_images >= STALE_TOOL_READ_IMAGES_TRIGGER
+        and len(eligible) > STALE_TOOL_READ_IMAGES_KEEP
+    ):
         return frozenset()
     reclaim_messages = (
         eligible[:-STALE_TOOL_READ_IMAGES_KEEP] if STALE_TOOL_READ_IMAGES_KEEP > 0 else eligible
@@ -1836,10 +1849,12 @@ def _stale_flush_diagnosis(
     read_indices = set(stale.reads)
     reclaimable = stale.reclaimable_frames
     stale_images = 0
+    non_gui_stale_images = 0
     stale_image_counts: dict[int, int] = {}
     for index in victim_indices:
         message = messages[index]
         msg_stale_images = 0
+        is_non_gui_msg = message.role == "tool" and message.tool_name in ("read", "eval")
         for position, block in enumerate(message.content):
             if not isinstance(block, ImageContent):
                 continue
@@ -1847,6 +1862,8 @@ def _stale_flush_diagnosis(
                 msg_stale_images += 1
         if msg_stale_images:
             stale_images += msg_stale_images
+            if is_non_gui_msg:
+                non_gui_stale_images += msg_stale_images
             stale_image_counts[index] = msg_stale_images
     if stale_images >= max_frames:
         return "stale_frames", {
@@ -1891,7 +1908,11 @@ def _stale_flush_diagnosis(
             )
             or not has_measured_ctx
         )
-        if stale_images >= econ_min_frames or can_enter_high_ctx:
+        can_enter_high_image = (
+            is_large_high_discount
+            and non_gui_stale_images >= STALE_FLUSH_HIGH_IMAGE_MIN_STALE_IMAGES
+        )
+        if stale_images >= econ_min_frames or can_enter_high_ctx or can_enter_high_image:
             # A batch flush lifts the sent-prefix guard for BOTH superseded
             # reads and stale frames. Because providers without a frozen cache
             # breakpoint immediately before ``earliest_victim`` re-write the
@@ -1924,7 +1945,14 @@ def _stale_flush_diagnosis(
                         surv_tok += blk_tok
                 if surv_tok:
                     surviving_img_tokens_by_idx[idx] = surv_tok
-            if freed_image_tokens >= STALE_FLUSH_ECONOMIC_MIN_FREED_TOKENS or can_enter_high_ctx:
+            if (
+                freed_image_tokens >= STALE_FLUSH_ECONOMIC_MIN_FREED_TOKENS
+                or can_enter_high_ctx
+                or (
+                    can_enter_high_image
+                    and freed_image_tokens >= STALE_FLUSH_HIGH_IMAGE_MIN_FREED_TOKENS
+                )
+            ):
                 raw_surviving_tokens = 0
                 freed_read_text_tokens = 0
                 for idx in range(len(messages)):
@@ -1996,7 +2024,15 @@ def _stale_flush_diagnosis(
                     and effective_ctx_tokens >= STALE_FLUSH_HIGH_CONTEXT_MIN_TOKENS
                     and total_freed_tokens >= STALE_FLUSH_HIGH_CONTEXT_MIN_FREED_TOKENS
                 )
-                if (is_standard_tier or is_high_context_tier) and total_freed_tokens > 0:
+                is_high_image_tier = (
+                    is_large_high_discount
+                    and non_gui_stale_images >= STALE_FLUSH_HIGH_IMAGE_MIN_STALE_IMAGES
+                    and freed_image_tokens >= STALE_FLUSH_HIGH_IMAGE_MIN_FREED_TOKENS
+                    and effective_ctx_tokens >= STALE_FLUSH_HIGH_IMAGE_MIN_CONV_TOKENS
+                )
+                if (
+                    is_standard_tier or is_high_context_tier or is_high_image_tier
+                ) and total_freed_tokens > 0:
                     write_to_read = 1.0 / cache_read_to_write_ratio
                     breakeven_turns = (
                         surviving_rewrite_tokens * write_to_read
@@ -2012,7 +2048,7 @@ def _stale_flush_diagnosis(
                             econ_max_breakeven,
                             STALE_FLUSH_ECONOMIC_HIGH_FREED_MAX_BREAKEVEN_TURNS,
                         )
-                    if is_high_context_tier:
+                    if is_high_context_tier or is_high_image_tier:
                         effective_max_rewrite = max(
                             effective_max_rewrite,
                             STALE_FLUSH_HIGH_CONTEXT_MAX_REWRITE_TOKENS,

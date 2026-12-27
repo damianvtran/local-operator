@@ -134,7 +134,8 @@ def test_every_listable_class_offers_a_receipt_discard(api, code) -> None:  # no
     assert item["can_discard"] is True and item["actionable"] is True
     assert isinstance(item["discard_receipt"], str) and len(item["discard_receipt"]) == 64
     # The fixture conflict's current pass bounced it (personal info), so it is
-    # Discard-only like S-13's code (#4546 S-2).
+    # Deliver-refused rows: a conflict whose current pass rejected (#4546 S-2).
+    # S-13's ``screening_failed`` is no longer Discard-only.
     discard_only = code in hr.DISCARD_ONLY_HOLD_CODES or code == hr.WRITE_ONCE_CONFLICT_HOLD
     assert item["can_deliver"] is (not discard_only)
     assert "thread_root_id" in item and item["thread_root_id"] is None

@@ -144,21 +144,31 @@ Agents must never run `tccutil reset`, trigger prompts or operate consent UI.
    `base_observation_id` with `mode="ax_diff"` on follow-up steps. Prefer
    semantic `ax_action` using refs `e1`, `e2`, ... (no `@` prefix).
    `focus`, `show_menu` and `raise` require foreground control.
-2. **Batch safe sequential steps (`op="batch"`):** Combine deterministic step
+2. **Multi-step goals (`op="command"`) — the default for more than one action:**
+   When the goal takes more than one action in the same app (open → search →
+   pick → confirm), send the WHOLE goal in one
+   `computer(op="command", command="<goal>", app_id=..., max_steps=...)` call.
+   The fast vision tier screenshots the target window each step, plans the next
+   1-6 actions (normalized 0..1 coordinates) and runs them through the same
+   policy/lease batch pipeline — no prior `observe` needed, and several steps
+   land per model round trip. Read the returned receipt (`stop_reason`,
+   `steps`); `stop_reason="max_steps"` or `"time_budget"` means send a
+   follow-up `command` for what is left. One-step asks stay `apps`/`act`.
+3. **Batch safe sequential steps (`op="batch"`):** Combine deterministic step
    sequences targeting the same app and observation into one `batch` call to
    save turns and tokens. Every action in `batch` is individually validated
    against policy (hard security deny-list and optional user block list) and
    Guardrails before dispatch; execution stops at the first failure with a
    truthful partial receipt.
-3. **1-turn-per-step visual loop (`return_screenshot=True`):** On visual or
+4. **1-turn-per-step visual loop (`return_screenshot=True`):** On visual or
    sparse-AX apps (such as CapCut, timelines, canvases, or custom Electron UI),
    pass `return_screenshot=True` on `op="act"` or `op="batch"` to receive the
    fresh post-action screenshot inline without a separate `observe` round-trip.
    Unchanged frames are deduplicated automatically (`screenshot_unchanged=True`
    with the reusable `frame_id`) to avoid paying redundant vision tokens.
-4. **Event-driven waits (`wait_until`):** Prefer `wait_until`
+5. **Event-driven waits (`wait_until`):** Prefer `wait_until`
    (`ax_change`, `window_title`, `element_present`) over blind `wait` sleeps.
-5. **Tier 1 — On-device Vision OCR (`mode="ocr"` / `include_ocr=True`), single-shot window screenshot (`mode="window_screenshot"`), & visual grounding (`op="ground"`):**
+6. **Tier 1 — On-device Vision OCR (`mode="ocr"` / `include_ocr=True`), single-shot window screenshot (`mode="window_screenshot"`), & visual grounding (`op="ground"`):**
    - Use `mode="ocr"` when you need visible text and clickable bounding boxes
      with zero base64 screenshot payload (returns `frame_id` + `ocr_blocks` ready
      for `ClickAction`), or pass `include_ocr=True` with `mode="window_screenshot"`
@@ -172,7 +182,7 @@ Agents must never run `tccutil reset`, trigger prompts or operate consent UI.
    - Never starts a persistent screen recording stream. Screenshots return as
      bounded inline images (`ImageContent`), never raw base64 text. Secure Input
      fails closed for both screenshots and OCR text.
-6. **Tier 2 — Opt-in bounded stream (`lease_mode="stream"`):** Explicit TTL
+7. **Tier 2 — Opt-in bounded stream (`lease_mode="stream"`):** Explicit TTL
    (default 60 s, max 300 s), auto-released on turn end, cancel, pause, or
    human input.
 

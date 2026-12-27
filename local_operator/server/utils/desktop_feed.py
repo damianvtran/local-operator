@@ -57,7 +57,7 @@ index plus one ``os.stat`` per session WITH rows — usually
 zero, since most sessions never touch a pull request, and one small file read per
 CHANGED index), and the inbox's asks-index one (one ``readdir`` of ``asks/`` plus one
 ``os.stat`` per session with asks, the same shape). The catalogue probe is a readdir and
-two stats. The authoring probe cannot be, because the rows it watches are FILES whose
+three stats. The authoring probe cannot be, because the rows it watches are FILES whose
 CONTENT is what changes: its price is one ``readdir`` of each registry plus one
 ``os.stat`` per row (a few dozen stats on a machine with a few dozen profiles), and a
 row's file is READ only when that stat moved — an unchanged row costs a stat and no read
@@ -161,6 +161,7 @@ from local_operator.server.utils.desktop_sessions import (
 from local_operator.server.utils.executors import run_background, run_interactive
 from local_operator.session import catalog
 from local_operator.session.attention import AttentionStore
+from local_operator.session.list_signal import session_list_epoch_path
 from local_operator.session.model_selection import session_uses_test_hosting
 from local_operator.session.runtime import registry
 from local_operator.session.runtime.presence import DesktopPresence, desktop_presence
@@ -954,6 +955,10 @@ class DesktopFeed:
         #: the status clock keeps the read O(live records) rather than walking
         #: thousands of cold session directories every second.
         self._title_stamps: dict[str, tuple[int, int] | None] = {}
+        #: False until ``_probe_status`` has baselined ``_title_stamps`` once: the
+        #: first pass must only baseline (no connect/restart stampede), whereas
+        #: later passes treat a newly appearing already-titled id as a change.
+        self._title_stamps_primed: bool = False
         #: When the unattributed-move FALLBACK last probed, on its own clock
         #: rather than the probe's (review NIT 1). See
         #: ``_maybe_probe_unattributed``: the fallback is what carries a
@@ -2442,6 +2447,16 @@ class DesktopFeed:
             # fingerprint and always publishes exactly one frame.
             + "|"
             + repr(_fingerprint(self.pins_path))
+            # THE CROSS-PROCESS LIST DOORBELL: ``write_session_title``,
+            # ``write_session_attachment`` (team/agent) and first ``created_at``
+            # publish all restore session dir mtimes and leave ``sessions/``
+            # name set and mtime alone, so they touch
+            # ``<root>/run/session_list_epoch`` atomically. Living outside
+            # ``sessions/`` it cannot perturb the name/mtime terms above; one
+            # extra ``os.stat`` per 1 s probe catches cold and live list changes
+            # from other processes without walking the store.
+            + "|"
+            + repr(_fingerprint(session_list_epoch_path(Path(self.sessions_dir).parent)))
         )
         return zlib.crc32(key.encode()) & 0x7FFFFFFF, names_tuple
 
@@ -3242,11 +3257,9 @@ class DesktopFeed:
             jobs_running = getattr(record, "jobs_running", None)
             subagents_running = getattr(record, "subagents_running", None)
             subagents_queued = getattr(record, "subagents_queued", None)
-            # The age from the same owner the list asks, and without the zombie
-            # probe for the same reason ``decorate_rows`` gives: the verdict has
-            # already been reached, so a ``ps`` fork here would buy nothing. It
-            # is one ``kill(pid, 0)``-class check per candidate.
-            age = registry.classify(record, check_zombie=False).heartbeat_age_s
+            # The worker already classified this record. Do not repeat even
+            # kill(pid, 0) here: this status loop runs on the event loop.
+            age = registry.heartbeat_age_s(record)
         entry = self._wake_index.get(session_id) or {}
         schedules = entry.get("schedules") or () if isinstance(entry, dict) else ()
         # The monitors PAIR, read from this feed's own index cache — the
@@ -3471,16 +3484,28 @@ class DesktopFeed:
         ]
         if candidates:
             await self._publish_status_changes(candidates)
-        # COMMIT LAST, stamps and flag together: a vanished id is pruned so a
-        # recreated session is never compared against a dead runtime's title,
-        # and a first sighting only baselines (no connect/restart stampede).
-        # ``_tick`` calls ``_maybe_emit_catalogue`` right after this probe, so
-        # the invalidation rides THIS tick (or the next, if already emitted).
+        # COMMIT LAST, stamps and flag together. Only the very FIRST pass is a
+        # pure baseline (no connect/restart stampede). Once primed, a title
+        # stamp change on a known id — OR a newly appearing live id that
+        # already carries a title (e.g. an external rename + record publish
+        # between probes) — invalidates. A new id with ``stamp is None`` only
+        # records "no title yet" and stays silent until a title lands; vanished
+        # ids are pruned from ``_title_stamps`` so a later recreate is compared
+        # as a fresh sighting. ``_tick`` calls ``_maybe_emit_catalogue`` right
+        # after this probe, so the invalidation rides THIS tick (or the next,
+        # if already emitted).
         titles_moved = False
-        for session_id, stamp in title_stamps.items():
-            if session_id in self._title_stamps and self._title_stamps[session_id] != stamp:
-                titles_moved = True
+        if self._title_stamps_primed:
+            for session_id, stamp in title_stamps.items():
+                if session_id in self._title_stamps:
+                    if self._title_stamps[session_id] != stamp:
+                        titles_moved = True
+                        break
+                elif stamp is not None:
+                    titles_moved = True
+                    break
         self._title_stamps = title_stamps
+        self._title_stamps_primed = True
         if titles_moved:
             self._catalogue_invalidated = True
 

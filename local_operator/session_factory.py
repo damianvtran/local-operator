@@ -8470,7 +8470,7 @@ def _normalize_config_completion_verification_mode(
 
 def _config_completion_verification_strategy(
     config_values: Any,
-) -> Literal["verified", "deterministic", "finisher", "critic"] | None:
+) -> Literal["verified", "deterministic", "cold_critic", "finisher", "critic"] | None:
     """Resolve optional ``completion_verification_strategy`` from ``config.yml``."""
     if not isinstance(config_values, Mapping):
         return None
@@ -8481,6 +8481,8 @@ def _config_completion_verification_strategy(
             return "verified"
         if norm == "deterministic":
             return "deterministic"
+        if norm == "cold_critic":
+            return "cold_critic"
         if norm == "finisher":
             return "finisher"
         if norm == "critic":

@@ -83,6 +83,11 @@ class TurnEvent:
         raw = self.payload.get("plan_hint")
         return raw if isinstance(raw, str) else ""
 
+    def goal(self) -> str:
+        """Compact multi-step goal of a GOAL directive (``""`` when absent)."""
+        raw = self.payload.get("goal")
+        return raw if isinstance(raw, str) else ""
+
 
 # ---------------------------------------------------------------------------
 # Action ledger
@@ -494,19 +499,25 @@ class TurnBus:
         plan_hint: str = "",
         *,
         action: Mapping[str, Any] | None = None,
+        goal: str | None = None,
         generation: int | None = None,
     ) -> TurnEvent | None:
         """Publish the brain's next concrete on-screen step for the reflex loop.
 
         ``action`` optionally carries a concrete structured step (reflex
         decision fields: ``action_kind`` + its coordinates/text/keys); without
-        it the directive is prompt context only.
+        it the directive is prompt context only. ``goal`` turns the directive
+        into a GOAL directive: one compact multi-step goal the fast loop runs
+        through the System-1 ``command`` planner (several steps per call) while
+        the background loop keeps thinking.
         """
         body: dict[str, Any] = {"text": str(text or "")}
         if plan_hint:
             body["plan_hint"] = str(plan_hint)
         if action:
             body["action"] = dict(action)
+        if goal:
+            body["goal"] = str(goal)
         return self.publish_nowait("directive", body, generation=generation)
 
     # -- waiting ------------------------------------------------------------
@@ -737,19 +748,22 @@ def publish_directive(
     plan_hint: str = "",
     *,
     action: Mapping[str, Any] | None = None,
+    goal: str | None = None,
     generation: int | None = None,
 ) -> TurnEvent | None:
     """Publish the background brain's next concrete on-screen step.
 
     For :class:`ComputerSession` and the ``hud``/``worker`` tool paths when
-    they have a concrete next step for the reflex loop. Returns the published
-    ``directive`` event, or ``None`` when no live bus exists for ``session_id``
-    (nothing is listening — publishing never creates a bus).
+    they have a concrete next step for the reflex loop. ``goal`` publishes a
+    GOAL directive the fast loop runs through the System-1 ``command`` planner.
+    Returns the published ``directive`` event, or ``None`` when no live bus
+    exists for ``session_id`` (nothing is listening — publishing never creates
+    a bus).
     """
     bus = peek(session_id)
     if bus is None:
         return None
-    return bus.publish_directive(text, plan_hint, action=action, generation=generation)
+    return bus.publish_directive(text, plan_hint, action=action, goal=goal, generation=generation)
 
 
 _RENDER_KEYS: dict[str, tuple[str, ...]] = {

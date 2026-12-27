@@ -1,0 +1,15 @@
+{
+  "tui.roles.aida": "Aida",
+  "tui.roles.architect": "架构师",
+  "tui.roles.coder": "程序员",
+  "tui.roles.copy_reviewer": "文案审查员",
+  "tui.roles.designer": "设计师",
+  "tui.roles.librarian": "Librarian",
+  "tui.roles.manager": "管理者",
+  "tui.roles.qa_tester": "QA测试员",
+  "tui.roles.reviewer": "代码审查员",
+  "tui.roles.scout": "探索者",
+  "tui.roles.task": "任务",
+  "tui.roles.tui_designer": "TUI设计师",
+  "tui.roles.ux_reviewer": "UX审查员"
+}

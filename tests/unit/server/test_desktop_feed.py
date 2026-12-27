@@ -2605,6 +2605,33 @@ def test_a_preexisting_status_is_not_replayed_to_a_new_connection(tmp_path):
     asyncio.run(feed.close())
 
 
+def test_list_and_feed_age_use_the_scan_verdict_without_reprobing(tmp_path, monkeypatch):
+    sid = "e7" * 6
+    _listable_session(tmp_path, sid)
+    _record_publish(tmp_path, sid, busy=True)
+    probes = []
+    real = registry.pid_alive
+
+    def counted(pid, **kwargs):
+        probes.append(pid)
+        return real(pid, **kwargs)
+
+    monkeypatch.setattr(registry, "pid_alive", counted)
+    row = load_catalog(tmp_path)[0].row
+    assert row.live_state == "busy" and row.heartbeat_age_s is not None
+    assert probes == [os.getpid()]  # the real scan, no second age probe
+
+    feed = _feed(tmp_path)
+    record = _record(sid, busy=True)
+    record.heartbeat_at = time.time() + 3600  # future stamps still clamp to zero
+    feed._records[sid] = (record, "live")
+    probes.clear()
+    projected = feed._row_for(sid)
+    assert projected is not None and projected.live_state == "busy"
+    assert projected.heartbeat_age_s == 0 and not probes
+    asyncio.run(feed.close())
+
+
 def test_a_stale_heartbeat_publishes_wedged_with_no_write(tmp_path):
     """The transition NO doorbell can see: an age crossing.
 
@@ -3094,10 +3121,14 @@ def test_the_status_probe_reads_only_the_records_and_never_walks_the_store(tmp_p
 
 
 def test_a_live_session_title_sidecar_write_emits_a_catalogue_invalidation(tmp_path):
-    """A ``title.json`` write moves none of ``_catalogue_probe``'s terms, yet the
-    sidebar must refetch promptly — and ONLY for live record sessions."""
-    from local_operator.resume import write_session_title
+    """A direct ``title.json`` write (no epoch doorbell touch) moves none of
+    ``_catalogue_probe``'s terms, yet ``_probe_status``'s live-record stamp loop
+    still emits a catalogue invalidation — and ONLY for live record sessions.
 
+    Cross-process ``write_session_title`` ALSO touches ``run/session_list_epoch``
+    and is covered end to end by
+    ``test_cross_process_list_doorbell_publishes_catalogue_and_fresh_name``.
+    """
     root = tmp_path
     sid = "a1" * 6
     cold_sid = "b2" * 6
@@ -3121,16 +3152,18 @@ def test_a_live_session_title_sidecar_write_emits_a_catalogue_invalidation(tmp_p
     assert feed._title_stamps == {sid: None}
     assert cold_sid not in feed._title_stamps
 
+    def write_sidecar_directly(directory: Path, text: str) -> None:
+        # Direct sidecar write WITHOUT write_session_title's epoch touch, so this
+        # test isolates _probe_status's title-stamp detector from the doorbell.
+        (directory / "title.json").write_text(
+            json.dumps({"text": text, "user_set": False, "names": [text]}), encoding="utf-8"
+        )
+
     token_before = feed._catalogue_probe()[0]
-    write_session_title(
-        root / "sessions" / sid,
-        "First generated billing title",
-        user_set=False,
-        past_names=[],
-    )
+    write_sidecar_directly(root / "sessions" / sid, "First generated billing title")
     assert (
         feed._catalogue_probe()[0] == token_before
-    ), "fixture must reproduce the blind spot: membership token unchanged"
+    ), "a bare title.json write moves no membership/probe token term"
     frames = tick_status()
     assert len(frames) == 1, frames
     first_rev = frames[0]["payload"]["revision"]
@@ -3139,20 +3172,14 @@ def test_a_live_session_title_sidecar_write_emits_a_catalogue_invalidation(tmp_p
     assert tick_status() == []
 
     # A second rename with a different length moves size/mtime again.
-    write_session_title(
-        root / "sessions" / sid,
-        "A revised billing reconciliation title",
-        user_set=False,
-        past_names=[],
-    )
+    write_sidecar_directly(root / "sessions" / sid, "A revised billing reconciliation title")
     frames2 = tick_status()
     assert len(frames2) == 1
     assert frames2[0]["payload"]["revision"] > first_rev
 
-    # Cold session with NO runtime record is never scanned by the 1 Hz stamp probe.
-    write_session_title(
-        root / "sessions" / cold_sid, "Cold session rename", user_set=True, past_names=[]
-    )
+    # Cold session with NO runtime record is never scanned by the 1 Hz stamp probe
+    # (and a bare sidecar write without the doorbell does not move _catalogue_probe).
+    write_sidecar_directly(root / "sessions" / cold_sid, "Cold session rename")
     assert tick_status() == []
     assert cold_sid not in feed._title_stamps
 
@@ -3161,22 +3188,137 @@ def test_a_live_session_title_sidecar_write_emits_a_catalogue_invalidation(tmp_p
     _tick(feed)
     assert len([f for f in _queued(subscription) if f["type"] == "catalogue"]) == 1
 
-    # Vanished record prunes its stamp; a reappearing record baselines fresh.
+    # Vanished record prunes its stamp; once primed, its reappearance WITH a title
+    # invalidates (not a first-sighting stampede) and is drained before the next write.
     rec_path.unlink()
     tick_status()  # losing a live record may itself emit a status catalogue
     assert feed._title_stamps == {}
     _queued(subscription)
     _record_publish(root, sid)
-    tick_status()  # a reappearing live record may itself emit a status catalogue
+    tick_status()  # a reappearing titled record invalidates once primed
     _queued(subscription)
     assert sid in feed._title_stamps
-    write_session_title(
-        root / "sessions" / sid,
-        "Title after runtime recreate",
-        user_set=False,
-        past_names=[],
-    )
+    write_sidecar_directly(root / "sessions" / sid, "Title after runtime recreate")
     assert len(tick_status()) >= 1
+    asyncio.run(feed.close())
+
+
+def test_cross_process_list_doorbell_publishes_catalogue_and_fresh_name(tmp_path):
+    """External ``write_session_title`` on a COLD (record-less) session still
+    bumps ``catalogue`` revision via ``run/session_list_epoch``, and the refetch
+    it triggers reads the fresh title (not a stale ``_ROW_CACHE`` name)."""
+    import subprocess
+    import sys
+
+    from local_operator.resume import write_session_title
+    from local_operator.session import catalog as catalog_mod
+
+    root = tmp_path
+    # Real stores always have <config>/run/; doorbell touches never create it.
+    (root / "run").mkdir(parents=True, exist_ok=True)
+    cold_sid = "c4" * 6
+    sdir = _listable_session(root, cold_sid)
+    catalog_mod._ROW_CACHE.clear()
+    try:
+        write_session_title(sdir, "Old Cold Title", user_set=True, past_names=[])
+        before = {e.id: e for e in catalog_mod.load_catalog(root)}
+        assert before[cold_sid].row.name == "Old Cold Title"
+
+        feed = _feed(root)
+        subscription = feed.subscribe()
+
+        def emit_probe_tick() -> None:
+            # _maybe_emit_catalogue coalesces to at most one frame per _tick_index;
+            # advance the tick counter exactly as _tick does on each driven tick.
+            feed._tick_index += 1
+            feed._catalogue_probed_at = 0.0
+            asyncio.run(feed._maybe_emit_catalogue())
+
+        asyncio.run(feed._probe_status())
+        emit_probe_tick()
+        _queued(subscription)
+        rev0 = feed._catalogue_revision
+
+        # Quiet unchanged store emits nothing even when both probes run.
+        asyncio.run(feed._probe_status())
+        emit_probe_tick()
+        assert [f for f in _queued(subscription) if f["type"] == "catalogue"] == []
+        assert feed._catalogue_revision == rev0
+
+        # Cross-process rename on a session with NO runtime record.
+        code = (
+            "import sys; from pathlib import Path; "
+            "from local_operator.resume import write_session_title; "
+            "write_session_title(Path(sys.argv[1]), sys.argv[2], user_set=True, past_names=[])"
+        )
+        subprocess.run(
+            [sys.executable, "-c", code, str(sdir), "New Cross-Process Title"],
+            cwd=str(Path(__file__).resolve().parents[3]),
+            check=True,
+            timeout=60,
+        )
+        emit_probe_tick()
+        frames = [f for f in _queued(subscription) if f["type"] == "catalogue"]
+        assert len(frames) == 1, frames
+        assert frames[0]["payload"]["revision"] == rev0 + 1
+        assert feed._catalogue_invalidated is False
+
+        # The list refetch that frame triggers serves the NEW name.
+        after = {e.id: e for e in catalog_mod.load_catalog(root)}
+        assert after[cold_sid].row.name == "New Cross-Process Title"
+
+        # Quiet follow-up probe emits nothing further.
+        emit_probe_tick()
+        assert [f for f in _queued(subscription) if f["type"] == "catalogue"] == []
+        asyncio.run(feed.close())
+    finally:
+        catalog_mod._ROW_CACHE.clear()
+
+
+def test_primed_title_stamps_catch_newly_appearing_titled_ids(tmp_path, monkeypatch):
+    """Initial prime baselines silently; AFTER priming, a new live id that first
+    appears already titled invalidates, while a new untitled id (stamp None) does
+    not."""
+    root = tmp_path
+    sid = "d5" * 6
+    untitled = "e6" * 6
+    _listable_session(root, sid)
+    _listable_session(root, untitled)
+
+    feed = _feed(root)
+
+    # Isolate the title-stamp loop from _publish_status_changes' own invalidations.
+    async def _noop_status(*args: Any, **kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(feed, "_publish_status_changes", _noop_status)
+
+    # Pass 1 (initial prime): ids already present must ONLY baseline.
+    monkeypatch.setattr(feed, "_scan_registry_off_loop", lambda: ({}, {}, {}, {sid: (111, 10)}))
+    asyncio.run(feed._probe_status())
+    assert feed._catalogue_invalidated is False
+    assert feed._title_stamps == {sid: (111, 10)}
+
+    # Pass 2: new untitled id (stamp None) is ignored by the invalidation check.
+    monkeypatch.setattr(
+        feed, "_scan_registry_off_loop", lambda: ({}, {}, {}, {sid: (111, 10), untitled: None})
+    )
+    asyncio.run(feed._probe_status())
+    assert feed._catalogue_invalidated is False
+
+    # Pass 3: a new id appearing already titled invalidates.
+    monkeypatch.setattr(
+        feed,
+        "_scan_registry_off_loop",
+        lambda: ({}, {}, {}, {sid: (111, 10), untitled: None, "f7" * 6: (222, 20)}),
+    )
+    asyncio.run(feed._probe_status())
+    assert feed._catalogue_invalidated is True
+
+    feed._catalogue_invalidated = False
+    # Pass 4: an unchanged follow-up pass is quiet.
+    asyncio.run(feed._probe_status())
+    assert feed._catalogue_invalidated is False
     asyncio.run(feed.close())
 
 

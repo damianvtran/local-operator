@@ -93,8 +93,9 @@ from local_operator.session.channel_spend import (
 from local_operator.session.history_window import DisplayHistoryWindow
 from local_operator.session.runtime.inline_ui_egress import (
     InlineUiEvents,
+    filter_image_grid_carrier,
     filter_provider_carrier,
-    fit_provider_carrier,
+    fit_optional_carrier,
     strip_null_inline_ui_rows,
 )
 from local_operator.session.runtime.types import RUNNING_SUBAGENT_STATUSES
@@ -4261,10 +4262,12 @@ def _resume_live_text(live: list[dict[str, Any]], message_id: str) -> _LiveText 
 
 
 def _base_live_inline_ui(sidecar: dict[str, Any] | None) -> dict[str, Any] | None:
-    """Keep local ``_live_inline_ui`` free of provider-login placements and null-only rows."""
+    """Keep local ``_live_inline_ui`` free of optional placements and null-only rows."""
     if sidecar is None:
         return None
-    filtered = filter_provider_carrier({"inline_ui": sidecar}, capable=False)
+    filtered = filter_image_grid_carrier(
+        filter_provider_carrier({"inline_ui": sidecar}, capable=False), capable=False
+    )
     return strip_null_inline_ui_rows(filtered.get("inline_ui"))
 
 
@@ -5265,6 +5268,7 @@ def sync_wire_payload(
     *,
     inline_ui_capable: bool = False,
     inline_ui_provider_login: bool = False,
+    inline_ui_image_grid: bool = False,
     desktop: bool = False,
 ) -> dict[str, Any]:
     """Serialize one attach snapshot with job trajectories left OUT.
@@ -5481,9 +5485,10 @@ def sync_wire_payload(
                             break
                     return base
 
-                payload = fit_provider_carrier(
+                payload = fit_optional_carrier(
                     candidate,
-                    capable=inline_ui_capable and inline_ui_provider_login,
+                    provider_login=inline_ui_capable and inline_ui_provider_login,
+                    image_grid=inline_ui_capable and inline_ui_image_grid,
                     fit_base=fit_base,
                     fits=lambda frame: (_frame_line_bytes(frame) <= _MODEL_CATALOGUE_LINE_LIMIT),
                 )
@@ -8027,7 +8032,7 @@ class FrontendStateStore:
         # of a large session, where this copy-and-freeze of a 2,000-job roster
         # was ~0.5 s held on the serving loop (PR #4012, QA round 1, Q1).
         self._state = frozen if frozen is not None else freeze_new_store_state(state)
-        self._inline_ui_seed = InlineUiEvents(sidecars=True, provider_login=True)
+        self._inline_ui_seed = InlineUiEvents(sidecars=True, provider_login=True, image_grid=True)
         self._peer_display_fold: Any = None
         self._peer_display_pending: list[dict[str, Any]] = []
         self._subscribers: list[Callable[[FrontendUpdate], None]] = []

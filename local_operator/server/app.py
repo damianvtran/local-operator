@@ -305,6 +305,16 @@ async def _boot_warmup_coordinator(
         # startup sidebar and `/events` opens get an uncontested GIL.
         if w1_delay > 0:
             await asyncio.sleep(w1_delay)
+        # A managed desktop must first probe health and authenticate before
+        # requesting its sidebar. That handshake can outlast the initial yield.
+        # Defer only speculative work, for at most the existing paint budget
+        # when no window attaches or a request fails.
+        sidebar = getattr(app.state, "boot_sidebar_ready", None)
+        if sidebar is not None and not sidebar.is_set():
+            try:
+                await asyncio.wait_for(sidebar.wait(), timeout=paint_cap)
+            except asyncio.TimeoutError:
+                pass
         await _wait_for_paint_clear(paint_cap)
         if cancelled.is_set():
             return
@@ -932,6 +942,9 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     # ``yield`` to keep lifespan/read-isolation test contracts green while the
     # remaining warmers still run through the coordinator.
     stagger_all = announced is not None
+    app.state.boot_sidebar_ready = (
+        asyncio.Event() if stagger_all and desktop_posture().enabled else None
+    )
     app.state.library_indexer = None
     if not stagger_all:
         try:
@@ -978,6 +991,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             desktop_idle_update.run(app, settings_intents_resume), name="desktop-idle-update"
         )
     yield
+    app.state.boot_sidebar_ready = None
     warmup_cancelled.set()
     if idle_update_task is not None:
         idle_update_task.cancel()
@@ -1806,6 +1820,11 @@ async def desktop_validation_error(request: Request, error: RequestValidationErr
     return await request_validation_exception_handler(request, error)
 
 
+# FastAPI materializes included routers lazily in match order. Probing a
+# fresh daemon must not compile every unrelated desktop route on the loop.
+# Keep the original routers (including all auth dependencies) and middleware.
+app.include_router(health.router)
+app.include_router(desktop_preferences.router)
 app.include_router(capabilities.router)
 # The i18n catalogue surface, beside the capability that advertises it. Public
 # like the capability route it is negotiated through; nothing calls it until a
@@ -1963,15 +1982,6 @@ app.include_router(desktop_library.router)
 # `/seen`) are declared BEFORE the `/{item_id}` template inside the module, so
 # a literal can never be read as an item id.
 app.include_router(desktop_notifications.router)
-# The desktop's own PREFERENCES: `/v1/desktop/sidebar-layout`, the sidebar's
-# persisted destination order (capability `features.sidebar_layout`). It is a
-# single-segment literal path (`/v1/desktop/sidebar-layout`) with no child
-# routes, so the only shadowing risk is a template declared ABOVE it matching
-# it first — and no block above declares a single-segment `/v1/desktop/{...}`
-# path, exactly as the wake and monitor blocks note. Registered last in the
-# desktop family rather than beside `desktop_profiles` because the preference
-# is renderer state, not a session or catalogue surface.
-app.include_router(desktop_preferences.router)
 # The RADIENT REMOTE COMPUTE surface (``features.remote_compute``): the device
 # dropdown's Radient group, the runs panel and the three writes. Registered last in
 # the desktop family for the reason every block above gives — FastAPI matches in
@@ -2389,9 +2399,6 @@ app.add_middleware(early_paint_hold.EarlyPaintHoldMiddleware)
 
 
 # Include routers from the routes modules
-
-# /health
-app.include_router(health.router)
 
 # /v1/chat
 app.include_router(

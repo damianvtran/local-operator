@@ -59,9 +59,16 @@ export type ComputerSetupCard = {
 	suggestedShortcut?: string;
 	ctaLabel?: string;
 };
+export type ImageGrid = {
+	type: "image_grid";
+	title: string;
+	columns: number;
+	images: Array<{ src: string; label?: string }>;
+};
 export type InlineUi =
 	| ReplyCard
 	| ComputerSetupCard
+	| ImageGrid
 	| CategoryChart
 	| Scatter
 	| Table
@@ -180,6 +187,65 @@ function plainReply(value: unknown): boolean {
 	return !value || typeof value !== "object" || Object.values(value).every(plainReply);
 }
 
+// Mirror session/inline_ui_text.py `_grid_src_text` and the cross-decoder fuzzed
+// parity contract exactly: `\uFEFF` (BOM) must be checked on the RAW string BEFORE
+// `.trim()` because JS trim strips BOM while Python's does not; JS `.length` is
+// already UTF-16 code units. `\p{C}` + `\P{Assigned}` under `/u` matches Python's
+// `unicodedata.category(ch).startswith("C")` per CODE POINT: lone surrogates (`Cs`)
+// and unassigned code points (`Cn`) fail while valid surrogate pairs (emoji, astral
+// CJK, category `So`/`Lo`) pass, and private use (`Co`, BMP or supplementary) fails.
+function gridSrc(value: unknown): string | null {
+	if (typeof value !== "string" || value.includes("\uFEFF")) return null;
+	const s = value.trim();
+	if (!s || s.length > 1024) return null;
+	if (!((s.startsWith("/") && !s.startsWith("//")) || s.startsWith("~/"))) return null;
+	if (s.split("/").includes("..")) return null;
+	if (s.includes("<") || s.includes(">")) return null;
+	if (/[\p{C}\P{Assigned}]/u.test(s)) return null;
+	return s;
+}
+
+function gridLabel(value: unknown): string | null {
+	if (typeof value !== "string") return null;
+	const t = value.trim();
+	if (!t || t.length > 128) return null;
+	if (/[\x00-\x1f\x7f-\x9f]/.test(t)) return null;
+	return t;
+}
+
+function decodeImageGrid(value: Record<string, unknown>): ImageGrid | null {
+	const { title, images } = value;
+	// Core defaults `columns` to 2 only when absent; an explicit null/float/string fails.
+	const columns = value.columns === undefined ? 2 : value.columns;
+	if (
+		!isLabel(title) ||
+		typeof columns !== "number" ||
+		!Number.isInteger(columns) ||
+		columns < 1 ||
+		columns > 4 ||
+		!Array.isArray(images) ||
+		images.length < 1 ||
+		images.length > 16
+	) return null;
+	const cleanImages: Array<{ src: string; label?: string }> = [];
+	for (const raw of images) {
+		const item = record(raw);
+		// Item keys are closed so a typo like `caption` fails closed rather than
+		// silently dropping the model's label.
+		if (!item || !closed(item, ["src", "label"]) || !("src" in item)) return null;
+		const src = gridSrc(item.src);
+		if (src === null) return null;
+		if ("label" in item) {
+			const label = gridLabel(item.label);
+			if (label === null) return null;
+			cleanImages.push({ src, label });
+		} else {
+			cleanImages.push({ src });
+		}
+	}
+	return { type: "image_grid", title, columns, images: cleanImages };
+}
+
 function decodePayload(value: unknown): InlineUi | null {
 	if (!value || typeof value !== "object" || Array.isArray(value)) return null;
 	const record = value as Record<string, unknown>;
@@ -188,6 +254,7 @@ function decodePayload(value: unknown): InlineUi | null {
 		labels, highlightColumns,
 	} = record;
 	if (type === "series") return decodeInlineSeries(record);
+	if (type === "image_grid") return decodeImageGrid(record);
 	if (type === "actions" || type === "preferences") return decodeReply(record);
 	if (type === "computer_setup") return decodeComputerSetup(record);
 	if (!isLabel(title)) return null;
@@ -323,12 +390,28 @@ function readOverlay(value: unknown): AssistantPart[] | undefined {
 	let previousOffset = 0;
 	for (const candidate of widgets) {
 		const widget = record(candidate);
-		const offset = widget?.offset;
+		if (!widget) return;
+		const offset = widget.offset;
 		// Slice the envelope's exact UTF-16 text, not the legacy row. A broken
 		// placement invalidates this row's overlay, never the projection.
 		if (typeof offset !== "number" || !Number.isInteger(offset) ||
-			offset < previousOffset || offset > text.length || splitsSurrogate(text, offset)) return;
+			offset < previousOffset || offset < cursor || offset > text.length || splitsSurrogate(text, offset)) return;
 		previousOffset = offset;
+		// Optional `span` replaces fallback Markdown (`F`) in `[offset, offset+span)`.
+		// Both ends must sit on line boundaries (or string bounds) so removing `F`
+		// can never cut into neighbouring prose on a stale or forged span. Missing
+		// `span` is 0, matching legacy zero-width widget placements.
+		let span = 0;
+		if (widget.span !== undefined) {
+			if (typeof widget.span !== "number" || !Number.isInteger(widget.span) || widget.span < 0) return;
+			span = widget.span;
+		}
+		const end = offset + span;
+		if (end > text.length || (end > 0 && end < text.length && splitsSurrogate(text, end))) return;
+		if (span > 0) {
+			if (offset > 0 && text[offset - 1] !== "\n" && text[offset - 1] !== "\r") return;
+			if (end < text.length && text[end] !== "\n" && text[end] !== "\r") return;
+		}
 		const rawPayload = record(widget?.payload);
 		// Provider login is Desktop-only. Skip just this optional placement;
 		// unrelated valid widgets and the deterministic prose remain usable.
@@ -340,7 +423,7 @@ function readOverlay(value: unknown): AssistantPart[] | undefined {
 		if ((payload.type === "actions" || payload.type === "preferences" || payload.type === "computer_setup") && !plainReply(payload)) continue;
 		if (offset > cursor) parts.push({ kind: "markdown", text: text.slice(cursor, offset) });
 		parts.push({ kind: "ui", value: payload });
-		cursor = offset;
+		cursor = end;
 	}
 	if (!parts.length) return; // No usable widgets: retain the owner's fallback prose.
 	if (cursor < text.length) parts.push({ kind: "markdown", text: text.slice(cursor) });

@@ -65,6 +65,7 @@ from local_operator.i18n.keys import tui_small as _x
 from local_operator.i18n.keys import tui_sound as _sound_keys
 from local_operator.i18n.messages import Msg, _namespace_for
 from local_operator.i18n.resolve import RTL_LOCALES
+from local_operator.i18n.role_labels import relocalized_agent_display
 from local_operator.i18n.text import active_locale, register_refresh, tr, tr_record
 from local_operator.settings_io import Kind, Scope, Section, Setting
 from local_operator.team_bridge import availability as bridge_availability
@@ -1677,8 +1678,9 @@ class SettingsView(Vertical):
         catalogues, which means re-resolving the credential store and model
         catalogue on every language change for rows that do not need it —
         agent facts are rendered at paint time, so they already follow the
-        locale. Cursor, pane and expansion state are untouched; ``_repaint``
-        clamps the selection exactly as it does for any other rebuild.
+        locale (agent display names also localize at paint time). Cursor, pane
+        and expansion state are untouched; ``_repaint`` clamps the selection
+        exactly as it does for any other rebuild.
         """
         self._teams = list(teams)
         self._repaint()
@@ -6161,7 +6163,10 @@ class SettingsView(Vertical):
             used = 1 + len(provider_lines) + 1
             shown, hidden = self._budget_pane_rows(rows, used=used + 1)
             for name, facts, summary in shown:
-                entry: list[_PaneLine] = [[(f"  {truncate_cells(name, room - 2)}", muted)]]
+                # Re-localize built-in display names at paint time from the
+                # retained raw pair; snapshot identity and registry stay untouched.
+                shown_name = relocalized_agent_display(name)
+                entry: list[_PaneLine] = [[(f"  {truncate_cells(shown_name, room - 2)}", muted)]]
                 if self._pane == _PANE_TEAMS and isinstance(facts, str):
                     entry.extend(_paint_team_facts_lines(facts, room - 4, muted=muted, faint=faint))
                 else:

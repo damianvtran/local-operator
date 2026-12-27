@@ -48,6 +48,7 @@ import secrets
 import socket
 import sqlite3
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -140,10 +141,10 @@ from local_operator.mobile.types import (
 )
 from local_operator.network.types import MeshRefusal
 from local_operator.session.creation import session_created_at
-from local_operator.session.inline_ui_text import INLINE_UI_V1
+from local_operator.session.inline_ui_text import INLINE_UI_IMAGE_GRID_V1, INLINE_UI_V1
 from local_operator.session.media import SUPPLEMENT_FILE_TYPES as _SUPPLEMENT_FILE_TYPES
 from local_operator.session.media import SUPPLEMENT_JOB as _SUPPLEMENT_JOB
-from local_operator.session.runtime import registry
+from local_operator.session.runtime import registry, standby
 from local_operator.session.runtime.types import ENGAGED_ENV, reported_subagent_count
 
 try:
@@ -245,6 +246,11 @@ PUSH_TICK_TIMEOUT_S = 45.0
 #: ``None`` ("no file"), which is a real observation the first tick must still
 #: compare against -- see ``MobileDaemon._refresh_pins_if_changed``.
 _PINS_UNREAD = object()
+
+#: The list-doorbell fingerprint before the first scan pass has looked. Distinct
+#: from ``None`` ("no stamp file yet"), which is itself a real baseline: the
+#: first pass must only record it, never drop warm caches on daemon start.
+_LIST_SIGNAL_UNREAD = object()
 
 #: Backoff before re-dialing a refused control socket. A registrant whose
 #: record is fresh but whose socket refuses is mid-restart; hammering it
@@ -1184,7 +1190,12 @@ class SessionEntry:
                 )
                 return {}
             return read_live_inline_ui(
-                durable_inline_ui(row for row in state.render if row.id in needed).get("inline_ui")
+                durable_inline_ui(
+                    (row for row in state.render if row.id in needed),
+                    # The cache is shared across phones: store the grid superset
+                    # and filter per HTTP subscriber at SSE emission.
+                    image_grid=True,
+                ).get("inline_ui")
             )
 
         messages = await asyncio.to_thread(recover)
@@ -4160,6 +4171,12 @@ async def _dial(daemon: "MobileDaemon", entry: SessionEntry) -> None:
         if inline_ui:
             # This is a local viewer declaration, not phone/HTTP negotiation.
             auth["inline_ui"] = True
+            if INLINE_UI_IMAGE_GRID_V1 in record.capabilities:
+                # Ask the local owner for image_grid placements (with `span`) in
+                # `op == "inline_ui"` frames. The runtime independently checks
+                # INLINE_UI_IMAGE_GRID_V1 on the owner's record before honouring
+                # this key, and phone HTTP subscribers are filtered per request.
+                auth["inline_ui_image_grid"] = True
         if entry.operator_nonce:
             # A nonce, never the capability: see ``harness/approval._proof``.
             auth["operator_nonce"] = entry.operator_nonce
@@ -4682,7 +4699,9 @@ _SIGNATURE_FIELDS = ("operator_sig", "operator_key_id", "operator_cert")
 
 
 def _ask_proof_here() -> dict[str, Any]:
-    """The ``ask_proof`` block for a stopped conversation: this computer's own answer.
+    """The ``ask_proof`` block from this computer's anchor (stopped row or ``/api/asks`` row).
+
+    Computed off a runtime, from the anchor a session would load.
 
     The function a runtime publishes from, over the anchor one would load, so the block
     does not change meaning when the conversation wakes. ``load_anchor`` can raise on a
@@ -5407,7 +5426,12 @@ class _UnavailablePage(list[Any]):
 
 
 def _history_response(
-    page: list[Any], has_more: bool, *, inline_ui: bool = False, journal: bool = False
+    page: list[Any],
+    has_more: bool,
+    *,
+    inline_ui: bool = False,
+    inline_ui_image_grid: bool = False,
+    journal: bool = False,
 ) -> dict[str, Any]:
     """The wire body for one history page, with the honest emptiness beside it.
 
@@ -5429,7 +5453,7 @@ def _history_response(
     if inline_ui:
         from local_operator.mobile.projection import durable_inline_ui
 
-        body.update(durable_inline_ui(page))
+        body.update(durable_inline_ui(page, image_grid=inline_ui_image_grid))
     return body
 
 
@@ -5992,9 +6016,14 @@ def _range_window(header: str, size: int) -> tuple[int, int] | Literal["unsatisf
     return (size - length, size - 1)
 
 
-def _inline_ui_frame(frame: dict[str, Any], entry: SessionEntry) -> dict[str, Any]:
+def _inline_ui_frame(
+    frame: dict[str, Any], entry: SessionEntry, *, image_grid: bool = False
+) -> dict[str, Any]:
     from local_operator.mobile.projection import base_inline_ui_envelope
-    from local_operator.session.runtime.inline_ui_egress import _MAX_SIDECAR_BYTES
+    from local_operator.session.runtime.inline_ui_egress import (
+        _MAX_SIDECAR_BYTES,
+        filter_image_grid,
+    )
 
     messages = entry.live_inline_ui()
     if not messages:
@@ -6013,8 +6042,13 @@ def _inline_ui_frame(frame: dict[str, Any], entry: SessionEntry) -> dict[str, An
         if row["text"].strip() != messages[row_id]["text"].strip():
             continue
         filtered = base_inline_ui_envelope({"version": 1, "messages": {row_id: messages[row_id]}})
+        filtered = (
+            filter_image_grid({"inline_ui": filtered}, capable=image_grid).get("inline_ui") or {}
+        )
         row_envelope = filtered.get("messages", {}).get(row_id)
-        if not isinstance(row_envelope, dict):
+        if not isinstance(row_envelope, dict) or not row_envelope.get("widgets"):
+            # A row whose only placement was image_grid on a non-opted phone
+            # renders its ordinary `text` (which already carries `F`).
             continue
         size = len(json.dumps({row_id: row_envelope}, separators=(",", ":"))) - 2
         size += bool(visible)  # comma between entries
@@ -6206,6 +6240,8 @@ def _spawn_watched_runtime(
     loop: asyncio.AbstractEventLoop,
     exited: asyncio.Future[int],
     argv: list[str],
+    *,
+    spare: standby.OnDemandStandby,
     **kwargs: Any,
 ) -> Any:
     """Spawn a phone-started runtime disclaimed, and park ONE thread on its exit.
@@ -6228,8 +6264,14 @@ def _spawn_watched_runtime(
     is still pending, so a finished start's cancelled future, or a closed loop,
     cannot make the reaper raise.
     """
+    from local_operator.paths import config_dir
+
+    # Unlike a prompt continuation, explicit Start/Resume has no operator
+    # handoff and uses detached stdio. Keep both facts identical on adoption.
+    process = spare.try_adopt(config_dir(), sys.executable, kwargs["env"], None, None)
     try:
-        process = spawn_disclaimed(argv, **kwargs)
+        if process is None:
+            process = spawn_disclaimed(argv, **kwargs)
     except DeadBootstrapError as exc:
         # Legacy start/resume can forward the exception text to the phone.
         from local_operator.session.runtime.launch import RuntimeStartupError
@@ -6389,6 +6431,7 @@ class MobileDaemon:
         #: runtime's watch count without a teardown or a redial.
         self._phone_view_graces: dict[str, asyncio.TimerHandle] = {}
         self._session_starts: dict[str, asyncio.Task[int]] = {}
+        self._standby = standby.OnDemandStandby()
         #: In-flight wakes for a signed ask answer (``wake_for_ask_answer``).
         self._answer_wakes: dict[str, asyncio.Task[None]] = {}
         # The daemon's display-settings subscription (see
@@ -7100,6 +7143,7 @@ class MobileDaemon:
         from local_operator.session.attention import AttentionStore
 
         await self._refresh_pins_if_changed()
+        await self._refresh_list_signal_if_changed()
         await self._refresh_notifications_if_changed()
         await self.refresh_tags_if_changed()
         await self.refresh_temporary_if_changed()
@@ -7440,6 +7484,46 @@ class MobileDaemon:
         # frame and ``_notifications_block`` enriches those copies from fresh
         # store reads. Ringing the bell is therefore enough for cross-process
         # ``notifications.db`` writes to reach the next SSE list frame clean.
+        self.table.notify_list_changed()
+
+    async def _refresh_list_signal_if_changed(self) -> None:
+        """Wake the list stream when ANOTHER process changed a list-visible sidecar.
+
+        ``title.json`` rewrites and team/agent ``attachment.json`` rewrites
+        restore session-directory mtimes, and a non-registry birth adds no
+        discovery record, so ``registry.scan`` and live projection pushes do not
+        reliably ring for them. Producers ring the shared stamp
+        ``<config>/run/session_list_epoch`` ONLY on real list-visible changes
+        (never manifest-only or no-op rewrites).
+
+        Rides the existing ``_scan_once`` pass (``SCAN_INTERVAL_S``) with ONE
+        ``stat`` off the loop — no new task, timer or sleep. The FIRST
+        observation only records the baseline so a daemon booting on an existing
+        store does not stampede or drop its warm caches. On a subsequent move,
+        ``invalidate_durable_rows`` drops BOTH the durable rows cache (whose
+        10 s ``DURABLE_ROWS_TTL_S`` ``notify_list_changed`` alone would leave
+        serving stale titles) and the merged summaries cache while keeping
+        ``_durable_rows_last_good`` as fallback, and ``notify_list_changed``
+        runs on the loop where its ``put_nowait`` is safe.
+        """
+        from local_operator.paths import config_dir
+        from local_operator.session.list_signal import session_list_epoch_path
+
+        path = session_list_epoch_path(config_dir())
+
+        def fingerprint() -> tuple[int, int, int] | None:
+            try:
+                stat = path.stat()
+            except OSError:
+                return None
+            return (stat.st_ino, stat.st_size, stat.st_mtime_ns)
+
+        current = await asyncio.to_thread(fingerprint)
+        previous = getattr(self, "_list_signal_fingerprint", _LIST_SIGNAL_UNREAD)
+        self._list_signal_fingerprint = current
+        if previous is _LIST_SIGNAL_UNREAD or previous == current:
+            return
+        self.table.invalidate_durable_rows()
         self.table.notify_list_changed()
 
     async def _refresh_pins_if_changed(self) -> None:
@@ -8221,6 +8305,9 @@ class MobileDaemon:
                 PHONE_HANDOFF_S, self.release_phone_view, session_id
             )
 
+    def can_prewarm(self) -> bool:
+        return self.dial_registrants and not standby.disabled()
+
     async def spawn_session(
         self,
         cwd: str,
@@ -8463,6 +8550,7 @@ class MobileDaemon:
                 # drift from ``session/runtime/launch.py``'s without anything failing.
                 RUNTIME_MODULE,
             ],
+            spare=self._standby,
             executable=executable,
             env=env,
             # Detached stdio: the child speaks through its record and socket;
@@ -9005,13 +9093,16 @@ async def _local_command_cold_paths(
             await uploads.publish(resolved)
 
         async def _deliver_prompt(on_constructing: Callable[[], None]) -> str:
-            client, detail = await continue_command(
-                config_dir(),
-                command,
-                origin="mobile",
-                deadline_s=PROMPT_WAKE_DEADLINE_S,
-                on_constructing=on_constructing,
-            )
+            # ADR 0009: keep the phone's origin; hold standby engage slot (upstream).
+            with daemon._standby.for_engage():
+                client, detail = await continue_command(
+                    config_dir(),
+                    command,
+                    origin="mobile",
+                    # The BOOT deadline, decoupled from the 15 s ack.
+                    deadline_s=PROMPT_WAKE_DEADLINE_S,
+                    on_constructing=on_constructing,
+                )
             client.close()
             return detail
 
@@ -9743,7 +9834,10 @@ def build_app(daemon: MobileDaemon):
                 },
                 # Authenticated build support, not a claim that receipt storage
                 # is writable right now. Typed refusals preserve the same key.
-                "session_start": dict(START_CAPABILITY),
+                "session_start": {
+                    **START_CAPABILITY,
+                    **({"prewarm": True} if daemon.can_prewarm() else {}),
+                },
                 # DELTA RESUME (delta-sync Phase 2, docs/mobile.md "Delta
                 # resume"). RELAY capabilities like ``session_tags``: an older
                 # daemon lacks the keys, and on it ``?after=`` is IGNORED (it
@@ -10135,6 +10229,7 @@ def build_app(daemon: MobileDaemon):
         # cancellation parked on ``http.response.start`` never starts the
         # iterator and so never runs its ``finally``.
         inline_ui = request.query_params.get("inline_ui") == "1"
+        image_grid = inline_ui and request.query_params.get("inline_ui_image_grid") == "1"
         queue = _InlineUiProjectionQueue() if inline_ui else _LatestProjectionQueue()
 
         def release() -> None:
@@ -10255,7 +10350,7 @@ def build_app(daemon: MobileDaemon):
                     frame = _projection_frame(projection)
                     if inline_ui:
                         if live is not None and live.projection is projection:
-                            frame = _inline_ui_frame(frame, live)
+                            frame = _inline_ui_frame(frame, live, image_grid=image_grid)
                         else:
                             from local_operator.mobile.projection import (
                                 durable_inline_ui,
@@ -10264,7 +10359,8 @@ def build_app(daemon: MobileDaemon):
                             visible = {row["id"] for row in frame["transcript"]}
                             frame.update(
                                 durable_inline_ui(
-                                    row for row in projection.transcript if row.id in visible
+                                    (row for row in projection.transcript if row.id in visible),
+                                    image_grid=image_grid,
                                 )
                             )
                     await _refresh_temporary()
@@ -10298,7 +10394,7 @@ def build_app(daemon: MobileDaemon):
                         pid = frame.get("pid")
                         owner = daemon.table.entries.get(pid) if isinstance(pid, int) else None
                         if owner is not None and owner.record.session_id == session_id:
-                            frame = _inline_ui_frame(frame, owner)
+                            frame = _inline_ui_frame(frame, owner, image_grid=image_grid)
                     await _refresh_temporary()
                     prepared_live = local_client_frame(frame)
                     yield _projection_delta_or_live_event(
@@ -11379,8 +11475,16 @@ def build_app(daemon: MobileDaemon):
             return JSONResponse({"error": "invalid_checklist"}, status_code=422)
         except KeyError:
             return JSONResponse({"error": "unknown_message"}, status_code=404)
-        except checklist.Conflict:
-            return JSONResponse({"error": "checklist_conflict"}, status_code=409)
+        except checklist.Conflict as exc:
+            return JSONResponse(
+                {
+                    "error": "checklist_conflict",
+                    "reason": exc.reason,
+                    "source": exc.source,
+                    "revision": exc.revision,
+                },
+                status_code=409,
+            )
         except (OSError, compression.ArchiveError):
             return JSONResponse({"error": "checklist_unavailable"}, status_code=503)
         return JSONResponse(state.model_dump(), headers={"Cache-Control": "no-store"})
@@ -11848,6 +11952,7 @@ def build_app(daemon: MobileDaemon):
                 page,
                 has_more,
                 inline_ui=request.query_params.get("inline_ui") == "1",
+                inline_ui_image_grid=request.query_params.get("inline_ui_image_grid") == "1",
                 journal=journal,
             ),
         )
@@ -12070,6 +12175,83 @@ def build_app(daemon: MobileDaemon):
         return Response(
             content=data,
             media_type=mime_type,
+            headers=headers,
+        )
+
+    async def api_session_inline_image(request: Request) -> Response:
+        """One local `image_grid` `src` raster's bytes, resolved by session policy.
+
+        `image_grid` placements carry local absolute/`~` paths rather than
+        transcript attachment refs. `session/media.resolve_inline_image` owns
+        the whole policy (allowed roots after symlink resolution, suffix
+        allowlist, sensitive-path denylist, 20 MiB cap); this route adds the
+        session gate, local-owner scope and ETag revalidation. Peer-hosted mesh
+        sessions are a non-goal and answer 404 rather than proxying a path.
+        """
+        denied = gate(request)
+        if denied is not None:
+            return denied
+        from local_operator.session.media import (
+            INLINE_IMAGE_MISSING,
+            INLINE_IMAGE_TOO_LARGE,
+            resolve_inline_image,
+        )
+
+        # Starlette already percent-decodes query params once; never unquote again
+        # (a literal `%20` in a filename must survive as `%20`).
+        raw_path = request.query_params.get("path")
+        if raw_path is None or raw_path == "":
+            return JSONResponse({"error": "path required"}, status_code=400)
+        session_id = str(request.path_params["session_id"])
+
+        try:
+            owner_row = await remote_row(session_id)
+        except (RemoteSessionError, MeshRefusal):
+            return JSONResponse({"error": "image not found"}, status_code=404)
+        if owner_row is not None:
+            return JSONResponse({"error": "image not found"}, status_code=404)
+
+        def load() -> Any:
+            entry = _entry_for_session(daemon, session_id)
+            durable_dir = _durable_user_session_dir(session_id, root=relay_root)
+            if durable_dir is not None:
+                directory = durable_dir
+            elif (
+                entry is not None
+                and session_id not in ("", ".", "..")
+                and Path(session_id).name == session_id
+            ):
+                # A live local session whose transcript is not materialised yet
+                # still has a well-known session directory for its scratchpad.
+                directory = relay_root / "sessions" / session_id
+            else:
+                return INLINE_IMAGE_MISSING
+            cwd = str(getattr(entry.record, "cwd", "") or "") if entry is not None else ""
+            if not cwd:
+                cwd = _durable_identity(directory).cwd
+            return resolve_inline_image(directory, raw_path, cwd=cwd)
+
+        resolved = await asyncio.to_thread(load)
+        if isinstance(resolved, str):
+            if resolved == INLINE_IMAGE_TOO_LARGE:
+                return JSONResponse({"error": "image too large"}, status_code=413)
+            return JSONResponse({"error": "image not found"}, status_code=404)
+
+        data = resolved.data or b""
+        etag = f'"{hashlib.sha256(data).hexdigest()}"'
+        # Agents overwrite files like `after.png` in place: never cache for a day.
+        # Revalidate every load with ETag so unchanged bytes still cost only a 304.
+        headers = {
+            "ETag": etag,
+            "Cache-Control": "private, no-cache",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "default-src 'none'; sandbox",
+        }
+        if _weak_etag_matches(request.headers.get("if-none-match", ""), etag):
+            return Response(status_code=304, headers=headers)
+        return Response(
+            content=data,
+            media_type=resolved.mime,
             headers=headers,
         )
 
@@ -13518,6 +13700,14 @@ def build_app(daemon: MobileDaemon):
         partial (directory unlistable or an entry unreadable), so clients that
         reconcile ``ask:`` banners against this list never read a failed or
         partial scan as proof that the missing asks closed.
+
+        Each row also carries ``ask_proof`` (``_ask_proof_here()``), the same
+        forecast a stopped projection publishes, computed ONCE per request from
+        this computer's current operator anchor. Index-backed like the rest of
+        the route: computing it dials or wakes no runtime and mints no
+        ``operator_challenge``. It is still only a forecast — the answer
+        reply's ``answer_proof`` is what happened. Older daemons omit it, which
+        clients read as unknown, never as ``counts: true``.
         """
         denied = gate(request)
         if denied is not None:
@@ -13556,9 +13746,15 @@ def build_app(daemon: MobileDaemon):
         rows, asks_truncated = await asyncio.to_thread(_load_asks)
         # PER-ROW LIVENESS (design round 1, D1/D4 = UX U1/U3/U4). Read on the
         # loop from this process's dial table after the off-loop index/durability pass.
+        # ``ask_proof`` is this computer's own anchor forecast for cross-session
+        # ask sheets (which hold no session projection to read it from). Read it
+        # ONCE per request — never per row, never by dialling/waking a runtime —
+        # and hand each row its own dict so no caller can mutate a sibling's block.
+        proof = _ask_proof_here()
         for row in rows:
             session_id = str(row.get("session_id") or "")
             row["runtime_live"] = _session_is_live(daemon, session_id)
+            row["ask_proof"] = dict(proof)
         return _etag_json_response(request, {"asks": rows, "asks_truncated": asks_truncated})
 
     async def api_notifications(request: Request) -> Response:
@@ -13997,6 +14193,25 @@ def build_app(daemon: MobileDaemon):
             {"error": code, "code": code, "session_id": session_id},
             status_code=_mark_refusal_status(code),
         )
+
+    async def api_warm_session(request: Request) -> Response:
+        """A hint only. No session ID, draft, receipt or wake before Send."""
+        denied = gate(request)
+        if denied is not None:
+            return denied
+        raw = bytearray()
+        async for chunk in request.stream():
+            if len(raw) + len(chunk) > 64:
+                return JSONResponse({"error": "request too large"}, status_code=413)
+            raw.extend(chunk)
+        try:
+            if json.loads(raw) != {}:
+                raise ValueError
+        except ValueError:
+            return JSONResponse({"error": "expected an empty JSON object"}, status_code=400)
+        if daemon.can_prewarm():
+            await asyncio.to_thread(daemon._standby.hint)
+        return JSONResponse({"ok": True})
 
     async def api_start_session(request: Request) -> Response:
         """Start a daemon-owned session in ``cwd`` and register it through
@@ -16870,6 +17085,7 @@ def build_app(daemon: MobileDaemon):
         # the opaque handle, so the cold-tap case -- the conversation is no
         # longer unread -- needs one route to name its session again.
         Route("/api/push/conversation/{handle:str}", api_push_conversation),
+        Route("/api/sessions/warm", api_warm_session, methods=["POST"]),
         Route("/api/sessions/start", api_start_session, methods=["POST"]),
         Route(
             "/api/sessions/{session_id:str}/directory",
@@ -16927,6 +17143,11 @@ def build_app(daemon: MobileDaemon):
             methods=["POST"],
         ),
         Route("/api/sessions/{session_id:str}/image", api_session_image),
+        Route(
+            "/api/sessions/{session_id:str}/inline-image",
+            api_session_inline_image,
+            methods=["GET"],
+        ),
         Route("/api/sessions/{session_id:str}/attachment", api_session_attachment),
         Route(
             "/api/sessions/{session_id:str}/bridge-cards/{entry_id:str}/body",
@@ -17231,6 +17452,7 @@ def build_app(daemon: MobileDaemon):
                 from local_operator.session.cleanup import stop_temporary_sweeper
 
                 stop_temporary_sweeper()
+            await asyncio.to_thread(daemon._standby.close)
             await daemon.close_phone_views()
 
     from starlette.middleware import Middleware

@@ -141,10 +141,28 @@ class ImageBlock(TranscriptBlock):
         label: str = "",
         navigation_visible: bool = True,
         fold_width: int = 0,
+        max_cols: int | None = None,
+        max_rows: int | None = None,
+        indent_cols: int = SPINE_INDENT,
+        fixed_box: bool = False,
+        tile_reason: str | None = None,
+        tile_mode: bool = False,
     ) -> None:
         super().__init__()
         self.add_class("image-block")
         self._navigation_visible = navigation_visible
+        # Tile mode (used by ImageGridBlock) lets the container pin a shared
+        # cell box and left gutter so every tile in a row aligns and captions
+        # sit directly beneath every image, even for receipts or mixed aspects.
+        self._max_cols = max_cols
+        self._max_rows = max_rows
+        self._indent_cols = max(0, indent_cols)
+        self._fixed_box = fixed_box
+        # Grid tile receipts (D3): caption lives in .grid-caption below, so the
+        # receipt must never repeat it and must lead with a short reason that
+        # cannot be ellipsized away. Standalone ImageBlocks keep label-led text.
+        self._tile_mode = tile_mode
+        self._tile_reason = tile_reason
         # Before the first `_build`/`_grid`: the grid is chosen from the width
         # (see `UserBlock.__init__` for why a hint supplied later is a width
         # nothing reads). Zero keeps construction's 80-column guess, which
@@ -200,18 +218,26 @@ class ImageBlock(TranscriptBlock):
         and the no-upscale rule, both properties of the source image.
         """
         width = self.fold_width(80)
-        avail = max(8, width - SPINE_INDENT)
+        avail = max(8, width - self._indent_cols)
+        max_c = min(avail, self._max_cols if self._max_cols is not None else images_mod.MAX_COLS)
+        max_r = self._max_rows if self._max_rows is not None else images_mod.MAX_ROWS
+        if self._fixed_box:
+            # Fixed tile box: the container pins the exact (max_c, max_r) cell
+            # grid shared by every tile in the row, independent of when the
+            # fold_width ladder settles. Never re-derive a narrower fit here
+            # (that would shrink heights and push captions out of alignment).
+            return max(1, self._max_cols or 1), max(1, self._max_rows or 1)
         return images_mod.fit_cells(
             self._px_width,
             self._px_height,
-            min(avail, images_mod.MAX_COLS),
-            images_mod.MAX_ROWS,
+            max_c,
+            max_r,
         )
 
     def _build(self) -> Text:
-        if self._pil is None:
-            return self._build_unavailable()
         cols, rows = self._grid()
+        if self._pil is None:
+            return self._box_receipt(self._build_unavailable(), rows)
         mode = self._resolve_mode()
         if mode == "kitty":
             frame = self._build_kitty(cols, rows)
@@ -224,7 +250,25 @@ class ImageBlock(TranscriptBlock):
         if self._mode == "halfcell":
             self.styles.height = rows
             return self._build_halfcell(cols, rows)
-        return self._build_receipt()
+        return self._box_receipt(self._build_receipt(), rows)
+
+    def _box_receipt(self, receipt: Text, rows: int) -> Text:
+        """Keep a receipt inside the pinned tile box height (non-tile: unchanged)."""
+        if not self._fixed_box:
+            return receipt
+        self.styles.height = rows
+        lines = [line.plain for line in receipt.split("\n")][:rows]
+        # Grid tile receipts stay top-aligned so the reason sits at the top of
+        # the row box rather than floating mid-void above its caption.
+        top_pad = 0 if self._tile_mode else max(0, (rows - len(lines)) // 2)
+        padded = [""] * top_pad + lines
+        padded += [""] * (rows - len(padded))
+        out = Text(no_wrap=True)
+        for i, line in enumerate(padded[:rows]):
+            if i:
+                out.append("\n")
+            out.append(line)
+        return out
 
     def _resolve_mode(self) -> str:
         if self._mode is None:
@@ -243,7 +287,7 @@ class ImageBlock(TranscriptBlock):
         if not self._navigation_visible:
             # Prepared views still need the real grid for layout, but must not
             # transmit/place a terminal image before the source is selected.
-            return Text("\n".join(" " * (SPINE_INDENT + cols) for _ in range(rows)))
+            return Text("\n".join(" " * (self._indent_cols + cols) for _ in range(rows)))
         cell = images_mod.cell_size()
         box_aspect = (cols * cell.width) / max(1, rows * cell.height)
         if self._kitty_id is not None and self._placed != (cols, rows):
@@ -286,7 +330,7 @@ class ImageBlock(TranscriptBlock):
         style = Style(
             color=f"rgb({(image_id >> 16) & 255},{(image_id >> 8) & 255},{image_id & 255})"
         )
-        indent = " " * SPINE_INDENT
+        indent = " " * self._indent_cols
         text = Text(no_wrap=True)
         for index, row in enumerate(grid):
             if index:
@@ -333,7 +377,18 @@ class ImageBlock(TranscriptBlock):
         if (frame.width, frame.height) == box:
             return frame
         canvas = PIL_Image.new("RGBA", box, (0, 0, 0, 0))
-        canvas.paste(frame, ((box[0] - frame.width) // 2, (box[1] - frame.height) // 2))
+        # Match _build_halfcell's placement anchor: grid tiles anchor top-left
+        # at (0, 0) so kitty and halfcell top/left edges agree with captions;
+        # standalone hero images keep centered letterboxing.
+        pos = (
+            (0, 0)
+            if self._fixed_box
+            else (
+                (box[0] - frame.width) // 2,
+                (box[1] - frame.height) // 2,
+            )
+        )
+        canvas.paste(frame, pos)
         return canvas
 
     def _build_halfcell(self, cols: int, rows: int) -> Text:
@@ -371,10 +426,14 @@ class ImageBlock(TranscriptBlock):
         background = theme_mod.semantic_color("bg").lstrip("#")
         bg_rgb = tuple(int(background[i : i + 2], 16) for i in (0, 2, 4))
         canvas = PIL_Image.new("RGBA", (grid_w, grid_h), (*bg_rgb, 255))
-        canvas.alpha_composite(frame, ((grid_w - inner_w) // 2, (grid_h - inner_h) // 2))
+        # Grid tiles anchor top-left inside their shared row box so every
+        # tile's top image edge aligns across columns; standalone hero images
+        # keep their existing centered letterbox.
+        pos = (0, 0) if self._fixed_box else ((grid_w - inner_w) // 2, (grid_h - inner_h) // 2)
+        canvas.alpha_composite(frame, pos)
         pixels = canvas.load()
         assert pixels is not None
-        indent = " " * SPINE_INDENT
+        indent = " " * self._indent_cols
         text = Text(no_wrap=True)
         for row in range(rows):
             if row:
@@ -405,6 +464,8 @@ class ImageBlock(TranscriptBlock):
         """Text mode: one dim row acknowledging the image without pixels."""
         self.styles.height = 1
         detail = f"{self._px_width}x{self._px_height}"
+        if self._tile_mode:
+            return self._receipt_row(detail, glyph=_ATTACHED_GLYPH)
         if self._label:
             detail = f"'{self._label}', {detail}"
         return self._receipt_row(f"image attached ({detail})", glyph=_ATTACHED_GLYPH)
@@ -412,6 +473,8 @@ class ImageBlock(TranscriptBlock):
     def _build_unavailable(self) -> Text:
         """The missing-image receipt: what was here, and why it is not."""
         self.styles.height = 1
+        if self._tile_mode:
+            return self._receipt_row(self._tile_reason or "Decode failed")
         reason = self._unavailable or "unavailable"
         # Quoted: an unquoted filename spliced into the sentence reads as a
         # typo (`image dashboard.png unavailable`) — design round 1, D4.
@@ -434,13 +497,13 @@ class ImageBlock(TranscriptBlock):
 
         style = Style(color=theme_mod.semantic_color("muted"))
         lead = f"{glyph} "
-        room = max(8, self.fold_width(80) - SPINE_INDENT - cell_len(lead))
+        room = max(8, self.fold_width(80) - self._indent_cols - cell_len(lead))
         if cell_len(message) > room:
             from rich.cells import set_cell_size
 
             message = set_cell_size(message, room - 1) + "…"
         text = Text(no_wrap=True)
-        text.append(" " * SPINE_INDENT, style=style)
+        text.append(" " * self._indent_cols, style=style)
         text.append(lead, style=style)
         text.append(message, style=style)
         return text

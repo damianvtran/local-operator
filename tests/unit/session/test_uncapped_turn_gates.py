@@ -59,7 +59,7 @@ class Gate:
     cap: int
     setup: tuple[tuple[str, str], ...]
     draft: str = "Finished."
-    strategy: Literal["deterministic", "critic", "verified"] = "deterministic"
+    strategy: Literal["deterministic", "cold_critic", "critic", "verified"] = "deterministic"
     verdict: Literal["PASS", "FAIL", "INCONCLUSIVE"] = "PASS"
     findings: str = "MET: done"
 
@@ -71,7 +71,8 @@ _UNMET = "UNMET: a.txt must equal 42 -- holds 0\nUNMET: b.txt must equal 99 -- h
 GATES = [
     Gate("artifact-integrity-gate", 12, (("write", "broken.py"),)),
     Gate("visual-inspection-gate", 6, (("write", "chart.png"),)),
-    Gate("contract-verify-repair", 12, (("write", "notes.txt"), *_READS)),
+    Gate("warm-evidence-verify", 10, (("write", "notes.txt"), *_READS)),
+    Gate("contract-verify-repair", 12, (("write", "notes.txt"), *_READS), strategy="cold_critic"),
     Gate(
         "skipped-verification-gate",
         6,

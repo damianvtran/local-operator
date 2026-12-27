@@ -1055,6 +1055,42 @@ def source_projection_fact(entry: Any, seq: int) -> dict[str, Any]:
     return fact
 
 
+#: ``source_projection_fact`` vocabularies, hoisted out of the hydration
+#: validator so a cold index decode builds them once, not once per call.
+_FACT_KEYS = frozenset(
+    (
+        "id",
+        "seq",
+        "source_class",
+        "flags",
+        "call_ids",
+        "result_call_id",
+        "prune_target",
+        "first_kept_entry_id",
+        "preserved_candidate_ids",
+    )
+)
+_FACT_CLASSES = frozenset(
+    (
+        "plain_message",
+        "custom_message",
+        "prune",
+        "compaction",
+        "bookkeeping",
+        "opaque",
+        "invalid",
+    )
+)
+_FACT_FLAGS = frozenset(
+    ("injection", "hidden", "ask", "incomplete", "opaque_causal", "global_unknown")
+)
+_OPAQUE_FLAG_SETS = (frozenset(("opaque_causal",)), frozenset(("global_unknown",)))
+_FACT_CALL_ID_KEYS = ("call_ids", "preserved_candidate_ids")
+_FACT_ID_KEYS = ("result_call_id", "prune_target", "first_kept_entry_id")
+_NO_FACT_FLAGS: frozenset[str] = frozenset()
+_FACT_MISSING = object()
+
+
 def valid_source_projection_facts(
     facts: Any, scan: ScanState, rows: dict[str, Any], *, first_seq: int = 0
 ) -> bool:
@@ -1068,76 +1104,74 @@ def valid_source_projection_facts(
     # suffix-only count, and rejecting them would force a rescan of every such
     # cache. Contiguous fact ordinals plus last-ID origins validate the complete
     # table without mistaking a valid append for corruption.
+    #
+    # ONE TIGHT PASS: this runs over every journal row on cold hydration (296k
+    # rows on the largest live session, seconds under cProfile), so the
+    # vocabularies are module constants, the key-set check is the C-level dict
+    # view comparison, and each fact's flags are validated and folded to a set
+    # ONCE. Every rule and its rejection boundary is unchanged.
     if not isinstance(facts, list) or not 0 <= scan.window_rows <= first_seq + len(facts):
         return False
-    allowed = {
-        "id",
-        "seq",
-        "source_class",
-        "flags",
-        "call_ids",
-        "result_call_id",
-        "prune_target",
-        "first_kept_entry_id",
-        "preserved_candidate_ids",
-    }
-    enums = {
-        "plain_message",
-        "custom_message",
-        "prune",
-        "compaction",
-        "bookkeeping",
-        "opaque",
-        "invalid",
-    }
-    flag_enums = {"injection", "hidden", "ask", "incomplete", "opaque_causal", "global_unknown"}
-    last = {}
-    for seq, fact in enumerate(facts, first_seq):
-        if (
-            not isinstance(fact, dict)
-            or set(fact) - allowed
-            or type(fact.get("seq")) is not int
-            or fact["seq"] != seq
-        ):
+    last: dict[str, int] = {}
+    for offset, fact in enumerate(facts):
+        seq = offset + first_seq
+        if not isinstance(fact, dict) or not fact.keys() <= _FACT_KEYS:
             return False
-        if (
-            not isinstance(fact.get("id"), str)
-            or not isinstance(fact.get("source_class"), str)
-            or fact["source_class"] not in enums
-        ):
+        if type(fact.get("seq")) is not int or fact["seq"] != seq:
+            return False
+        row_id = fact.get("id")
+        if type(row_id) is not str and not isinstance(row_id, str):
+            return False
+        source_class = fact.get("source_class")
+        if type(source_class) is not str:
+            if not isinstance(source_class, str):
+                return False
+        if source_class not in _FACT_CLASSES:
             return False
         flags = fact.get("flags")
-        if not isinstance(flags, list) or any(
-            not isinstance(flag, str) or flag not in flag_enums for flag in flags
-        ):
-            return False
-        for key in ("call_ids", "preserved_candidate_ids"):
-            values = fact.get(key, [])
-            if not isinstance(values, list) or any(
-                not isinstance(value, str) or not 1 <= len(value) <= 128 for value in values
-            ):
+        if type(flags) is not list:
+            if not isinstance(flags, list):
                 return False
-            if len(values) > 512:
+        flags_set: Any
+        if not flags:
+            flags_set = _NO_FACT_FLAGS
+        else:
+            for flag in flags:
+                if type(flag) is not str:
+                    if not isinstance(flag, str):
+                        return False
+                if flag not in _FACT_FLAGS:
+                    return False
+            flags_set = set(flags)
+        for key in _FACT_CALL_ID_KEYS:
+            values = fact.get(key, _FACT_MISSING)
+            if values is _FACT_MISSING:
+                continue
+            if not isinstance(values, list) or len(values) > 512:
                 return False
-        for key in ("result_call_id", "prune_target", "first_kept_entry_id"):
+            for value in values:
+                if not isinstance(value, str) or not 1 <= len(value) <= 128:
+                    return False
+        for key in _FACT_ID_KEYS:
             value = fact.get(key)
             if value is not None and (not isinstance(value, str) or not 1 <= len(value) <= 128):
                 return False
-        cls, flags = fact["source_class"], set(flags)
-        if cls == "invalid" and "global_unknown" not in flags:
-            return False
-        if cls == "opaque" and flags not in ({"opaque_causal"}, {"global_unknown"}):
-            return False
-        if cls == "prune" and not fact.get("prune_target") and "global_unknown" not in flags:
-            return False
-        if (
-            cls == "compaction"
-            and "incomplete" not in flags
-            and ("first_kept_entry_id" not in fact or "preserved_candidate_ids" not in fact)
-        ):
-            return False
-        if fact["id"]:
-            last[fact["id"]] = seq
+        if source_class == "invalid":
+            if "global_unknown" not in flags_set:
+                return False
+        elif source_class == "opaque":
+            if flags_set not in _OPAQUE_FLAG_SETS:
+                return False
+        elif source_class == "prune":
+            if not fact.get("prune_target") and "global_unknown" not in flags_set:
+                return False
+        elif source_class == "compaction":
+            if "incomplete" not in flags_set and (
+                "first_kept_entry_id" not in fact or "preserved_candidate_ids" not in fact
+            ):
+                return False
+        if row_id:
+            last[row_id] = seq
     return last == rows
 
 
@@ -1436,10 +1470,29 @@ def _index_from_raw(raw: dict[str, Any] | None) -> TranscriptIndex | None:
         or raw_ranges.keys() != raw_rows.keys()
     ):
         return None
-    if any(
-        not isinstance(id_, str) or type(seq) is not int or seq < 0 for id_, seq in raw_rows.items()
-    ):
+    size = sig.get("size")
+    if type(size) is not int:
         return None
+    # One pass validates every row id/ordinal and its byte span (the same
+    # rules the two separate comprehensions this replaces applied); the spans
+    # stay in the decoded document and the table builder reads them from there.
+    for row_id, seq in raw_rows.items():
+        if type(row_id) is not str and not isinstance(row_id, str):
+            return None
+        if type(seq) is not int or seq < 0:
+            return None
+        span = raw_ranges[row_id]
+        if (
+            type(span) is not list
+            and type(span) is not tuple
+            and not isinstance(span, (list, tuple))
+        ):
+            return None
+        if len(span) != 2:
+            return None
+        start, end = span
+        if type(start) is not int or type(end) is not int or not 0 <= start < end <= size:
+            return None
     # The isinstance narrows for the TYPE CHECKER the same shape the validator
     # already refuses at runtime (it answers False for a non-list): one
     # condition, so the facts map reaching the constructor is provably the
@@ -1454,16 +1507,6 @@ def _index_from_raw(raw: dict[str, Any] | None) -> TranscriptIndex | None:
     # with no version bump and no forced rescan of every session's index.
     if scan.rows != len(facts):
         scan = replace(scan, rows=len(facts))
-    size = sig.get("size")
-    if type(size) is not int or any(
-        not isinstance(id_, str)
-        or not isinstance(span, (list, tuple))
-        or len(span) != 2
-        or any(type(n) is not int for n in span)
-        or not 0 <= span[0] < span[1] <= size
-        for id_, span in raw_ranges.items()
-    ):
-        return None
     parsed_checkpoints = [c for c in (Checkpoint.from_payload(c) for c in checkpoints) if c]
     parsed_messages = [m for m in (MessageDoc.from_payload(m) for m in messages) if m]
     raw_runs = raw.get("runs")
@@ -1484,28 +1527,14 @@ def _index_from_raw(raw: dict[str, Any] | None) -> TranscriptIndex | None:
     tail_facts = _valid_tail_facts(raw.get("tail_facts"), size)
     if tail_facts is None:
         return None
-    # A scan shares these strings between rows and tables; JSON gives every use its
-    # own copy. Every process that opens the session holds them, so share again.
-    kinds: dict[str, str] = {}
-    for fact in facts:
-        fact["source_class"] = kinds.setdefault(fact["source_class"], fact["source_class"])
-    journal_rows = (
-        {
-            str(key): value
-            for key, value in raw.get("journal_rows", {}).items()
-            if isinstance(key, str) and type(value) is int and value >= 0
-        }
-        if isinstance(raw.get("journal_rows"), dict)
-        else {}
-    )
+    # Every id/ordinal was validated above, so the dict is already the filtered
+    # journal_rows the old comprehension rebuilt (str keys, non-negative ints).
+    journal_rows = dict(raw_rows)
     # The decoded dicts are only the transport format: fold them into the packed
     # table here so the settled index (and every process that holds it) keeps
     # arrays and shared id strings, not one dict and one tuple per row.
-    table = RowTable.from_facts(
-        facts,
-        {id_: (span[0], span[1]) for id_, span in raw_ranges.items()},
-        journal_rows,
-    )
+    table = RowTable.from_validated_facts(facts, raw_ranges, journal_rows)
+    fact_table = FactTable(table)
     return TranscriptIndex(
         checkpoints=parsed_checkpoints,
         messages=parsed_messages,
@@ -1520,9 +1549,13 @@ def _index_from_raw(raw: dict[str, Any] | None) -> TranscriptIndex | None:
         journal_generation=(
             raw["journal_generation"] if isinstance(raw.get("journal_generation"), str) else ""
         ),
-        source_projection_facts=FactTable(table),
+        source_projection_facts=fact_table,
         journal_ranges=JournalRanges(table, journal_rows),
         journal_rows=journal_rows,
+        # The validator just proved each non-empty id's LAST ordinal equals the
+        # journal_rows map, which is exactly origins_complete; skip the
+        # 296k-entry rebuild the default path does to learn the same fact.
+        _origins_complete_hint=(fact_table, journal_rows, True),
     )
 
 
@@ -1636,7 +1669,12 @@ _STAGED_GRACE_S = 3600.0
 #: under ``asyncio.to_thread``), hence the lock around every compound access.
 _ParseMemo = tuple[tuple[int, int, int], Any, "dict[str, Any] | None", dict[str, Any]]
 _PARSED: "OrderedDict[str, _ParseMemo]" = OrderedDict()
-_PARSED_SESSIONS = 4
+#: A COUNT cap, not the retention policy: the byte budget below is. It only
+#: stops a stream of tiny sessions from growing the map without bound, and over
+#: it the CHEAPEST entry (smallest :func:`_estimate_index_bytes`) is evicted
+#: first, so one expensive-to-rebuild parse is never displaced by N cheap ones.
+#: 64 covers the live runtimes a daemon hosts at once (33 measured) plus viewers.
+_PARSED_SESSIONS = 64
 #: What ``_PARSED`` RESTS at, by :func:`_estimate_index_bytes` (always keeps at
 #: least 1 entry so a single large active session still hits memo).
 _PARSED_MAX_BYTES = 128 * 1024 * 1024
@@ -2510,15 +2548,33 @@ def _drop_resident_locked(key: tuple[str, str]) -> None:
     _RESIDENT_BYTES = max(0, _RESIDENT_BYTES - _RESIDENT_SIZES.pop(key, 0))
 
 
-def _trim_parsed_locked() -> None:
-    """Evict oldest first down to the budgets. Call with ``_PARSED_LOCK`` held.
+def _cheapest_parsed_locked() -> str:
+    """The cheapest-to-rebuild memo entry, oldest among equals. Lock held.
 
-    THE CAP BINDS FOR THE LAST ENTRY TOO. Over the resting budget an entry stays
-    only while it is in use and is released after the idle window (the companion
-    answers the next open without a decode); over the ceiling it goes at once,
-    oldest first, even when that is the only entry. A process with one session is
-    no longer exempt: session runtimes stopped keeping indexes of their own, so
-    only the server (and a viewer that asked for the full index) holds them.
+    Cost-aware eviction: an entry's rebuild cost scales with its estimated
+    bytes, so when the count cap or the resting budget forces an eviction the
+    smallest entry goes first. Iterating the recency-ordered map with a strict
+    ``<`` keeps the least-recently-used entry among equal sizes.
+    """
+    best = ""
+    best_size = -1
+    for key in _PARSED:
+        size = _PARSED_SIZES.get(key, 0)
+        if best_size < 0 or size < best_size:
+            best, best_size = key, size
+    return best
+
+
+def _trim_parsed_locked() -> None:
+    """Evict down to the budgets: oldest over the ceiling, cheapest otherwise.
+
+    THE CAP BINDS FOR THE LAST ENTRY TOO. Over the ceiling (``_PARSED_IN_USE_MAX_BYTES``)
+    the oldest goes at once, even while in use, even when it is the only entry.
+    Under the ceiling but over the count cap or the resting budget the CHEAPEST
+    entry goes first: one 80 MB parse that took ~10 s to hydrate is not dropped
+    because a handful of small sessions were refreshed beside it. Over the
+    resting budget an entry stays only while it is in use and is released after
+    the idle window.
 
     Over the resting budget with nothing to release yet, a single timer is armed
     for the earliest idle deadline: nothing may refresh again afterwards, so the
@@ -2528,17 +2584,35 @@ def _trim_parsed_locked() -> None:
     now = time.monotonic()
     waits: list[float] = []
     while _PARSED:
-        oldest = next(iter(_PARSED))
-        idle = now - _PARSED_USED.get(oldest, 0.0)
-        if len(_PARSED) > _PARSED_SESSIONS or _PARSED_BYTES > _PARSED_IN_USE_MAX_BYTES:
-            _drop_parsed_locked(oldest)
+        if _PARSED_BYTES > _PARSED_IN_USE_MAX_BYTES:
+            _drop_parsed_locked(next(iter(_PARSED)))
+            continue
+        if len(_PARSED) > _PARSED_SESSIONS:
+            _drop_parsed_locked(_cheapest_parsed_locked())
             continue
         if _PARSED_BYTES <= _PARSED_MAX_BYTES:
             break
-        if idle >= _PARSED_IDLE_S:
-            _drop_parsed_locked(oldest)
+        # Over the resting budget: release idle entries, cheapest first, so the
+        # expensive parse is kept while cheap idle ones go. While every entry is
+        # still in use, arm for the earliest idle deadline and keep them.
+        victim = ""
+        victim_size = -1
+        earliest: float | None = None
+        for key in _PARSED:
+            idle = now - _PARSED_USED.get(key, 0.0)
+            if idle >= _PARSED_IDLE_S:
+                size = _PARSED_SIZES.get(key, 0)
+                if victim_size < 0 or size < victim_size:
+                    victim, victim_size = key, size
+            else:
+                remaining = _PARSED_IDLE_S - idle
+                if earliest is None or remaining < earliest:
+                    earliest = remaining
+        if victim:
+            _drop_parsed_locked(victim)
             continue
-        waits.append(_PARSED_IDLE_S - idle)
+        if earliest is not None:
+            waits.append(earliest)
         break
     while _RESIDENT:
         key = next(iter(_RESIDENT))
@@ -6704,7 +6778,7 @@ def _remember(key: tuple[str, str], index: TranscriptIndex, cache_mtime: float |
         else:
             _RESIDENT_STAMP[key] = cache_mtime
         _RESIDENT_USED[key] = time.monotonic()
-        # Same policy as the parse memo: count and ceiling trim at once; over the
+        # Same budgets as the parse memo: count and ceiling trim at once; over the
         # resting budget a single entry stays while in use and is released on idle.
         _trim_parsed_locked()
 

@@ -1081,9 +1081,23 @@ class TestPillar2BStep245Refinement:
 class TestPillar2CStep235PostMutationVerify:
     @pytest.fixture(autouse=True)
     def _route_legacy_step235(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Gen 21B replaced live Step 2.35 with ``_contract_verification_continuation``;
-        route Step 2.35 in this legacy test class to the preserved
-        ``_post_mutation_verify_continuation`` helper."""
+        """Gen 21B/33 replaced live Step 2.35 with ``_contract_verification_continuation``
+        and ``_warm_evidence_verify_continuation``; route Step 2.35 in this legacy test
+        class to the preserved ``_post_mutation_verify_continuation`` helper."""
+
+        async def _skip_warm_evidence_verify(_self: Any) -> list[Any]:
+            return []
+
+        monkeypatch.setattr(
+            Session,
+            "_can_run_warm_evidence_verify",
+            lambda _self: False,
+        )
+        monkeypatch.setattr(
+            Session,
+            "_warm_evidence_verify_continuation",
+            _skip_warm_evidence_verify,
+        )
         monkeypatch.setattr(
             Session,
             "_contract_verification_continuation",

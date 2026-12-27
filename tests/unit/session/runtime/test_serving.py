@@ -1917,7 +1917,13 @@ async def test_auto_tag_exceptions_release_latch_and_retry(
     handle._auto_tag_intent = fake_intent  # type: ignore[method-assign]
     monkeypatch.setattr(auto_tag, "live_contract", fake_contract)
     handle._maybe_name_conversation("reconcile the quarterly ledger export")
-    await _pump(200)
+    # Loop turns don't bound the threaded contract read or tag settlement.
+    # Follow the worker/timer chain. wait registers a completion callback
+    # behind the one that arms the retry, even for an already-finished task.
+    async with asyncio.timeout(5):
+        while task := handle._name_task or handle._name_retry_timer:
+            await asyncio.wait({task})
+            task.result()
 
     assert intent_calls >= 3 and contract_calls >= 2
     assert session.conversation_name == "Ledger export recovery"

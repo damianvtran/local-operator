@@ -28,6 +28,7 @@ import { Button } from "./ui/button";
 import { CONTENT_RESIZED_EVENT } from "../lib/content-resized";
 import { MESSAGE_PRESSED_EVENT } from "../lib/message-fold";
 import { followScrollTop, jumpOffered, newCommandIds } from "../lib/scroll-follow";
+import { readSavedScrollOffset, writeSavedScrollOffset } from "../lib/scroll-memory";
 import { getHistory, getSubagentHistory, sessionChecklist, type TranscriptPage } from "../api";
 import { ChecklistContext, createChecklist } from "../checklist";
 import { messageRuntime } from "../store";
@@ -551,7 +552,10 @@ function Entry({ entry, pid, condensed = false, liveText = false, insideGroup = 
 			   report). */
 			return (
 				<div className="min-w-0 text-body leading-normal break-words">
-					<AssistantContent rowId={entry.id} messageId={entry.final && entry.text_complete !== false ? entry.id : undefined} text={entry.text} overlay={overlay} live={liveText} askChips={askChips} sessionChips={sessionChips} />
+					{/* entry.id is durable from the first streamed frame. Withhold messageId only
+					    for frame-cap-truncated prefixes (text_complete === false) whose whole-message
+					    candidate indices are not authoritative yet. */}
+					<AssistantContent rowId={entry.id} messageId={entry.text_complete !== false ? entry.id : undefined} streaming={!entry.final} text={entry.text} overlay={overlay} live={liveText} askChips={askChips} sessionChips={sessionChips} sessionId={pid} />
 					{entry.final && !!entry.images?.length && (
 						<div className="flex flex-wrap gap-1.5 pt-2">
 							{entry.images.map((img) => (
@@ -1136,7 +1140,7 @@ export function Transcript({
 	   never arrives over SSE — it is paged in from the transcript on disk as
 	   the user scrolls up. */
 	const [older, setOlder] = useState<TranscriptEntry[]>([]);
-	const checklist = useMemo(() => jobId ? null : createChecklist(change => sessionChecklist(pid, change)), [pid, jobId]);
+	const checklist = useMemo(() => jobId ? null : createChecklist(change => sessionChecklist(pid, change), undefined, `lop:checklist-live:${pid}`), [pid, jobId]);
 	// A held overlay belongs to the actual row snapshot, not just its id.
 	// A current live row lacking an overlay must not inherit one from a page,
 	// while a settled row scrolling out of the live tail may keep its last view.
@@ -1268,10 +1272,13 @@ export function Transcript({
 		setOlderError(false);
 		setHasMore(true);
 		setWindowSize(PAGE);
-		const saved = Number(sessionStorage.getItem(`lo-mobile-scroll:${scrollKey}`));
+		/* Read synchronously BEFORE rAF: the mount bottom-pin effect and its
+		   `onScroll` write the bottom offset with a fresh timestamp before the
+		   frame callback runs, which would overwrite the saved position here. */
+		const saved = readSavedScrollOffset(sessionStorage, scrollKey);
 		requestAnimationFrame(() => {
 			const el = scrollRef.current;
-			if (el && Number.isFinite(saved) && saved > 0) el.scrollTop = saved;
+			if (el && saved !== null) el.scrollTop = saved;
 		});
 	}, [scrollKey]);
 
@@ -1918,7 +1925,7 @@ export function Transcript({
 			pinnedGrowthRef.current = growthSignal;
 			setJumpChip(false);
 		}
-		sessionStorage.setItem(`lo-mobile-scroll:${scrollKey}`, String(el.scrollTop));
+		writeSavedScrollOffset(sessionStorage, scrollKey, el.scrollTop);
 		/* Near the top: reveal what is already held, then fetch what is not.
 		   ONE mechanism at a time, in that order, and no button.
 
@@ -2080,7 +2087,7 @@ export function Transcript({
 		setJumpChip(false);
 		if (!el) return;
 		el.scrollTop = el.scrollHeight;
-		sessionStorage.setItem(`lo-mobile-scroll:${scrollKey}`, String(el.scrollTop));
+		writeSavedScrollOffset(sessionStorage, scrollKey, el.scrollTop);
 	};
 
 	return (<ChecklistContext.Provider value={checklist}>

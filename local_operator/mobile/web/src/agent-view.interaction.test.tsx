@@ -756,7 +756,59 @@ describe("AgentConversation", () => {
 		expect(screen.queryByText("Agent")).toBeNull();
 		expect(screen.queryByText("Loading activity")).toBeNull();
 		// Effort tier spelled out to match the session footer (D3): "hi" → "high".
-		expect(screen.getByText(/reviewer · high/)).toBeTruthy();
+		expect(screen.getByText((_, el) => el?.tagName === "P" && el.textContent === "Reviewer · high")).toBeTruthy();
+	});
+
+	it("wraps role labels in <bdi> with label-derived dir and unchanged textContent across real store locale chunks (D1)", async () => {
+		const cases = [
+			{ locale: "ar", dir: "rtl", labels: { "qa-tester": "مُختبِر QA", "tui-designer": "مصمم TUI", "ux-reviewer": "مراجع UX" } },
+			{ locale: "ur", dir: "rtl", labels: { "qa-tester": "ٹیسٹر QA", "tui-designer": "ڈیزائنر TUI", "ux-reviewer": "ریویور UX" } },
+			{ locale: "en", dir: "ltr", labels: { "qa-tester": "QA tester", "tui-designer": "TUI Designer", "ux-reviewer": "UX Reviewer" } },
+			{ locale: "fr", dir: "ltr", labels: { "qa-tester": "Testeur QA", "tui-designer": "Concepteur TUI", "ux-reviewer": "Relecteur UX" } },
+			{ locale: "zh-CN", dir: "ltr", labels: { "qa-tester": "QA测试员", "tui-designer": "TUI设计师", "ux-reviewer": "UX审查员" } },
+		] as const;
+		const prevLang = document.documentElement.lang;
+		const prevDir = document.documentElement.dir;
+		try {
+			for (const { locale, dir, labels } of cases) {
+				// Fresh module graph per locale so resolveInitialLocale's one-shot
+				// null-backend bootstrap runs for each locale through the real
+				// chunk loader, publishLocaleSnapshot and useLocaleSnapshot channel.
+				vi.resetModules();
+				vi.stubGlobal("fetch", vi.fn(async () => new Response(
+					`event: config\ndata: ${JSON.stringify({ changed_keys: ["language"], language: locale })}\n\n`,
+					{ status: 200, headers: { "content-type": "text/event-stream" } },
+				)));
+				const freshStore = await import("./store");
+				const { AgentHeader: FreshAgentHeader } = await import("./screens/agent-view");
+				await freshStore.resolveInitialLocale();
+				expect(document.documentElement.lang).toBe(locale);
+				expect(document.documentElement.dir).toBe(dir);
+				for (const role of ["qa-tester", "tui-designer", "ux-reviewer"] as const) {
+					const label = labels[role];
+					const { container, unmount } = render(
+						<FreshAgentHeader
+							detail={null}
+							identity={{ label: "Literal title", agent: role, effort: "hi", status: "running" }}
+							parentPath="/s/s1"
+						/>,
+					);
+					const outer = container.querySelector("p.text-meta");
+					expect(outer).not.toBeNull();
+					expect(outer?.getAttribute("dir")).toBe(dir);
+					expect(outer?.textContent).toBe(`${label} · high`);
+					const bdi = outer?.querySelector("bdi");
+					expect(bdi?.textContent).toBe(label);
+					expect(bdi?.nextSibling?.textContent).toBe(" · high");
+					unmount();
+				}
+				vi.unstubAllGlobals();
+			}
+		} finally {
+			vi.unstubAllGlobals();
+			document.documentElement.lang = prevLang;
+			document.documentElement.dir = prevDir;
+		}
 	});
 
 	it("keeps a running child's dropped poll quiet while its rows are on screen", async () => {

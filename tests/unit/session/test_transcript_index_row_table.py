@@ -8,6 +8,8 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from local_operator.session import transcript_index as ti
 from local_operator.session.row_table import FactTable, JournalRanges, RowTable
 
@@ -181,3 +183,77 @@ def test_prune_target_counts_only_on_a_prune_row(tmp_path: Path) -> None:
     previous = build(facts[:1], {"a": 0})
     extended = previous.source_views.extend_append_only(whole._row_table, origins_complete=True)
     assert extended == whole.source_views
+
+
+def test_validated_and_general_row_table_builders_agree(tmp_path: Path) -> None:
+    """``from_validated_facts`` is the same table as ``from_facts`` on a real document."""
+    _write(tmp_path, _mixed_rows())
+    index = ti.refresh_index(tmp_path, SID)
+    assert index is not None
+    raw = ti._read_raw(tmp_path, SID)
+    assert raw is not None
+    facts = raw["source_projection_facts"]
+    ranges = raw["journal_ranges"]
+    rows = raw["journal_rows"]
+    scan = ti.ScanState.from_payload(raw["scan"])
+    assert scan is not None
+    assert ti.valid_source_projection_facts(facts, scan, rows)
+    general = RowTable.from_facts(facts, ranges, rows)
+    validated = RowTable.from_validated_facts(facts, ranges, rows)
+    assert validated == general
+    assert validated.offsets.tolist() == general.offsets.tolist()
+    assert validated.ends == general.ends
+    assert validated.classes == general.classes
+    assert validated.flags.tolist() == general.flags.tolist()
+    assert validated.ids == general.ids
+    assert validated.call_ids == general.call_ids
+    assert validated.results == general.results
+    assert validated.prunes == general.prunes
+    assert validated.compactions == general.compactions
+    assert validated.extra == general.extra
+    assert [validated.fact(i) for i in range(validated.n)] == [
+        general.fact(i) for i in range(general.n)
+    ]
+    powered = ti._index_from_raw(raw)
+    assert powered is not None
+    assert powered.source_views.origins_complete is True
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        lambda f: [f, "not-a-dict"],
+        lambda f: [{**f, "unknown_key": 1}],
+        lambda f: [{**f, "seq": 7}],
+        lambda f: [{**f, "seq": True}],
+        lambda f: [{**f, "id": 3}],
+        lambda f: [{**f, "source_class": "mystery"}],
+        lambda f: [{**f, "flags": "hidden"}],
+        lambda f: [{**f, "flags": ["not_a_flag"]}],
+        lambda f: [{**f, "flags": [1]}],
+        lambda f: [{**f, "call_ids": "c1"}],
+        lambda f: [{**f, "call_ids": [1]}],
+        lambda f: [{**f, "call_ids": ["x" * 129]}],
+        lambda f: [{**f, "call_ids": ["c"] * 513}],
+        lambda f: [{**f, "result_call_id": ""}],
+        lambda f: [{**f, "result_call_id": 4}],
+        lambda f: [{**f, "source_class": "invalid"}],
+        lambda f: [{**f, "source_class": "opaque", "flags": []}],
+        lambda f: [{**f, "source_class": "prune"}],
+        lambda f: [{**f, "source_class": "compaction"}],
+    ],
+)
+def test_validator_still_rejects_malformed_facts(mutation: Any) -> None:
+    fact = {"id": "a", "seq": 0, "source_class": "plain_message", "flags": []}
+    scan = ti.ScanState(rows=1, offset=1, window_offset=0, window_rows=0)
+    assert ti.valid_source_projection_facts([fact], scan, {"a": 0}) is True
+    assert ti.valid_source_projection_facts(mutation(fact), scan, {"a": 0}) is False
+
+
+def test_validator_still_checks_origins_and_window() -> None:
+    fact = {"id": "a", "seq": 0, "source_class": "plain_message", "flags": []}
+    scan = ti.ScanState(rows=1, offset=1, window_offset=0, window_rows=0)
+    assert ti.valid_source_projection_facts([fact], scan, {"b": 0}) is False
+    assert ti.valid_source_projection_facts([fact], scan, {"a": 1}) is False
+    too_windowed = ti.ScanState(rows=1, offset=1, window_offset=0, window_rows=2)
+    assert ti.valid_source_projection_facts([fact], too_windowed, {"a": 0}) is False

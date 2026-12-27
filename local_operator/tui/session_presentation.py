@@ -23,8 +23,9 @@ from local_operator.harness.types import ImageContent
 from local_operator.i18n.keys import tui_small as copy
 from local_operator.i18n.text import tr
 from local_operator.session.inline_ui_text import (
-    terminal_inline_ui,
-    terminal_inline_ui_overlay,
+    InlineGridSegment,
+    extract_image_grid_segments_overlay,
+    extract_terminal_image_grid_segments,
 )
 from local_operator.team_bridge.card import bridge_card_sender, bridge_card_text
 from local_operator.tui.bridge_card_body import (
@@ -34,6 +35,7 @@ from local_operator.tui.bridge_card_body import (
 )
 from local_operator.tui.session_interaction import SessionDraft
 from local_operator.tui.widgets.image_block import ImageBlock
+from local_operator.tui.widgets.image_grid_block import ImageGridBlock
 from local_operator.tui.widgets.inline_replies import ReplySheet
 from local_operator.tui.widgets.transcript import (
     AskResponseBlock,
@@ -2138,10 +2140,18 @@ def project_settled_rows(
             # leading columns can distinguish example code from a live task.
             replies: list[dict[str, Any]] = []
             version = getattr(message, "_inline_ui_source_version", None)
+            overlay = getattr(message, "_inline_ui_overlay", None)
+            segments: list[InlineGridSegment]
             if type(version) is int and version == 1:
-                text = terminal_inline_ui(text, streaming=False, replies=replies)
-            elif overlay := getattr(message, "_inline_ui_overlay", None):
-                text = terminal_inline_ui_overlay(text, message.id, overlay, replies=replies)
+                segments = extract_terminal_image_grid_segments(
+                    text, streaming=False, replies=replies
+                )
+            elif overlay:
+                segments = extract_image_grid_segments_overlay(
+                    text, message.id, overlay, replies=replies
+                )
+            else:
+                segments = [("prose", text)] if text else []
             # HOISTED above the block gate: the same two fields the live path
             # classifies on have to be in hand BEFORE the block is created,
             # because the decision is whether to create it at all.
@@ -2165,39 +2175,48 @@ def project_settled_rows(
                 has_tool_calls=bool(tool_calls),
             )
             hidden = hide_narration and narration
-            text = assistant_row_text(text)
-            if text and not hidden:
-                block = AssistantBlock()
-                if not narration:
-                    block.replies = tuple(ReplySheet(payload) for payload in replies)
-                block.completion_anchor_id = str(getattr(message, "id", ""))
-                # Before `update_text`: this block authors its rows through the
-                # fold ladder on every update, and a hint set afterwards would
-                # only reach a rebuild that has already happened.
-                block.set_fold_hint(fold_width)
-                # And marked SETTLED before it too, for the same rate reason and
-                # a second one: every row this pass projects belongs to a message
-                # the engine has already committed to the transcript, so it has
-                # stopped arriving and there is no streaming frame to paint. Left
-                # to `finalize_text` alone, the first `update_text` would author
-                # the whole lane with no rail and the commit would then re-fold
-                # the same message two cells narrower — a discarded paint per
-                # row, at a width these rows are never seen at (review round 1, R2).
-                block.mark_settled()
-                # And marked narration before it too, for exactly that reason: the
-                # rail is read at paint rate, so a mark applied after
-                # `update_text` would leave the rows this call authors carrying a
-                # rail the next rebuild drops. Replay is a REPLAY of the live
-                # frame, and the live one is marked in the same order at
-                # `app.py::on_assistant_message_end`.
-                if narration:
-                    block.mark_narration()
-                # ONE render: this message has stopped arriving, so the
-                # streaming pass `update_text` would build is discarded unseen
-                # by the whole-message render the commit does anyway
-                # (`AssistantBlock.commit_text` has the measurement).
-                block.commit_text(text)
-                self._append_block(block)
+            # Mount prose and grids in SOURCE order (markdown -> grid -> markdown)
+            # exactly as a capable viewer renders them, skipping whitespace-only
+            # prose runs so pure-grid messages never emit a blank rail block.
+            ordered_items: list[tuple[str, Any]] = []
+            for kind, value in segments:
+                if kind == "prose" and isinstance(value, str):
+                    ptext = assistant_row_text(value)
+                    if ptext and ptext.strip() and not hidden:
+                        ordered_items.append(("prose", ptext))
+                elif kind == "grid" and isinstance(value, dict):
+                    ordered_items.append(("grid", value))
+            prose_positions = [i for i, (kind, _v) in enumerate(ordered_items) if kind == "prose"]
+            last_prose_index = prose_positions[-1] if prose_positions else -1
+            for index, (kind, value) in enumerate(ordered_items):
+                if kind == "prose":
+                    is_last_prose = index == last_prose_index
+                    block = AssistantBlock()
+                    if not narration and is_last_prose:
+                        block.replies = tuple(ReplySheet(payload) for payload in replies)
+                    if is_last_prose:
+                        block.completion_anchor_id = str(getattr(message, "id", ""))
+                    # Before `commit_text`: every replayed row is settled before
+                    # its first paint so rail geometry folds at the settled
+                    # width in one render (see mark_settled docstring).
+                    block.set_fold_hint(fold_width)
+                    block.mark_settled()
+                    if narration:
+                        block.mark_narration()
+                    block.commit_text(value)
+                    self._append_block(block)
+                    appended = True
+                    continue
+                try:
+                    grid_block = ImageGridBlock(value, fold_width=fold_width)
+                except Exception:
+                    import logging
+
+                    logging.getLogger(__name__).debug(
+                        "replay image grid construction failed", exc_info=True
+                    )
+                    continue
+                self._append_block(grid_block)
                 appended = True
             for call in tool_calls:
                 # A HIDDEN tool's row never paints (UX round 1, U2): the

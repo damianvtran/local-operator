@@ -568,6 +568,23 @@ export const BUNDLED_LOCALE: Readonly<Record<string, Readonly<Record<string,
       "relay.pairing.withdrawn": "Pareamento cancelado.",
     },
   },
+  "relay.roles": {
+    "pt": {
+      "relay.roles.aida": "Aida",
+      "relay.roles.architect": "Arquiteto",
+      "relay.roles.coder": "Programador",
+      "relay.roles.copy_reviewer": "Revisor de textos",
+      "relay.roles.designer": "Designer de produto",
+      "relay.roles.librarian": "Bibliotec\u00e1ria",
+      "relay.roles.manager": "Gerente",
+      "relay.roles.qa_tester": "Testador QA",
+      "relay.roles.reviewer": "Revisor de c\u00f3digo",
+      "relay.roles.scout": "Pesquisador",
+      "relay.roles.task": "Tarefa",
+      "relay.roles.tui_designer": "Designer TUI",
+      "relay.roles.ux_reviewer": "Revisor UX",
+    },
+  },
   "relay.session": {
     "pt": {
       "relay.session.back_to_chats": "Voltar \u00e0s sess\u00f5es",

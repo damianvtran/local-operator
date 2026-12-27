@@ -4156,6 +4156,11 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
     ),
     ("local_operator/tui/app.py::OperatorApp._unmount_prompt", "<path>.remove", "widget.remove()"),
     (
+        "local_operator/tui/widgets/image_grid_block.py::ImageGridBlock.refit_width",
+        "<path>.remove",
+        "widget.remove() on old Textual child widgets during reflow, never filesystem",
+    ),
+    (
         "local_operator/tui/widgets/subagent_panel.py::SubagentPanel._sync_rows",
         "<path>.remove",
         "widget.remove()",
@@ -5906,9 +5911,26 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
     (
         "local_operator/harness/artifact_ledger.py::cleanup_pre_mutation_backups",
         "shutil.rmtree",
-        "Removes only the dedicated per-turn .pre_mutation_backups subdirectory under "
-        "scratchpad after asserting target.name == PRE_MUTATION_BACKUP_DIRNAME; never "
-        "removes scratchpad itself or any session directory.",
+        "Removes only the dedicated non-symlink per-turn .pre_mutation_backups and "
+        "sibling .pre_mutation_markup_backups subdirectories under scratchpad after "
+        "asserting target.name in (PRE_MUTATION_BACKUP_DIRNAME, "
+        "PRE_MUTATION_MARKUP_BACKUP_DIRNAME); never removes scratchpad itself or any "
+        "session directory.",
+    ),
+    (
+        "local_operator/harness/verifier_browser.py::_write_same_origin_spill",
+        "os.replace",
+        "Atomically publishes only this call's NamedTemporaryFile regular FILE onto "
+        "a freshly minted same_origin_get_<hex>.{json,txt} inside the non-symlink "
+        "verifier spill_dir; os.replace rejects directory targets and never touches "
+        "sessions/.",
+    ),
+    (
+        "local_operator/harness/verifier_browser.py::_write_same_origin_spill",
+        "os.unlink",
+        "Cleans up only this call's own .same_origin_get_*.tmp regular FILE on write "
+        "or replace failure inside verifier spill_dir; unlink refuses directories "
+        "and never touches sessions/.",
     ),
     (
         "local_operator/harness/contract_verifier.py::cleanup_contract_dir",

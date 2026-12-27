@@ -1,9 +1,10 @@
-import { useId, useMemo, useState } from "react";
-import { checklistMarkers, type ChecklistMarker } from "../checklist";
+import { useContext, useEffect, useId, useMemo, useState } from "react";
+import { ChecklistContext, checklistMarkers, type ChecklistMarker } from "../checklist";
 import type { AssistantPart, ComputerSetupCard, InlineUi } from "../inline-ui-parts";
 import { messageRuntime } from "../store";
 import { CategoryPlot, HeatmapPlot, ScatterPlot, SeriesPlot } from "./inline-ui-charts";
 import { Markdown } from "./markdown";
+import { InlineImageGrid } from "./inline-image-grid";
 import { ReplyPanel, replyKey } from "./inline-replies";
 
 type Cell = string | number | null;
@@ -267,9 +268,11 @@ function ComputerSetupNotice({ value }: { value: ComputerSetupCard }) {
 	);
 }
 
-function InlineUiPreview({ value, rowId, slot }: { value: InlineUi; rowId: string; slot: number }) {
+function InlineUiPreview({ value, rowId, slot, sessionId }: { value: InlineUi; rowId: string; slot: number; sessionId?: string }) {
 	const { title } = value;
 	switch (value.type) {
+		case "image_grid":
+			return <InlineImageGrid value={value} sessionId={sessionId ?? ""} />;
 		case "actions":
 		case "preferences": {
 			const source = replyKey(rowId, slot, value);
@@ -297,36 +300,50 @@ function InlineUiPreview({ value, rowId, slot }: { value: InlineUi; rowId: strin
 	}
 }
 
-export function AssistantContent({ text, messageId, rowId = messageId, overlay, live = false, askChips = false, sessionChips = false }: {
+export function AssistantContent({ text, messageId, rowId = messageId, overlay, live = false, streaming = false, askChips = false, sessionChips = false, sessionId }: {
 	messageId?: string;
-	/** Identity for streamed sidecars; task markers still require a finalized message. */
+	/** Identity for streamed sidecars; checklist toggles flush once settled. */
 	rowId?: string;
 	text: string;
 	overlay?: readonly AssistantPart[];
 	live?: boolean;
+	/** True while the assistant message is still streaming; live task taps persist at settle. */
+	streaming?: boolean;
 	/** Chip ask ids in prose (`Markdown askChips`). Passed to EVERY prose
 	 *  segment, so a reply that carries widgets chips its ask ids exactly like
 	 *  a prose-only reply; widgets themselves never chip. */
 	askChips?: boolean;
 	/** Render `[Name](session://<id>)` mentions as interactive pills in prose. */
 	sessionChips?: boolean;
+	/** Session id for session-scoped lazy media routes (`image_grid` tiles). */
+	sessionId?: string;
 }) {
 	// Widgets split the render, not the identity. Use the envelope's own prose
 	// rather than the legacy fallback and retain one offset space across parts.
-	const tasks = useMemo(() => {
+	const built = useMemo(() => {
 		if (!messageId) return;
 		const source = overlay?.length ? overlay.map(p => p.kind === "markdown" ? p.text : "").join("") : text;
-		const markers = checklistMarkers(messageId, source);
+		const markers = checklistMarkers(messageId, source, streaming);
 		if (!markers.size) return;
 		const positions = new Map<number, ChecklistMarker>();
+		const list: ChecklistMarker[] = [];
 		let start = 0;
 		for (const [i, line] of source.split("\n").entries()) {
 			const marker = markers.get(i);
-			if (marker) positions.set(start + line.indexOf("["), marker);
+			if (marker) {
+				positions.set(start + line.indexOf("["), marker);
+				list.push(marker);
+			}
 			start += line.length + 1;
 		}
-		return positions;
-	}, [text, messageId, overlay]);
+		return { positions, list };
+	}, [text, messageId, overlay, streaming]);
+	const tasks = built?.positions;
+	const checklistStore = useContext(ChecklistContext);
+	useEffect(() => {
+		if (!messageId || !checklistStore || !built) return;
+		checklistStore.setMarkers(messageId, built.list, streaming);
+	}, [checklistStore, messageId, built, streaming]);
 	// Only the authenticated renderer contract can create widgets. In its
 	// absence the row is prose, including literal fences in older journals.
 	if (!overlay?.length) return <Markdown tasks={tasks} text={text} live={live} askChips={askChips} sessionChips={sessionChips} />;
@@ -345,7 +362,7 @@ export function AssistantContent({ text, messageId, rowId = messageId, overlay, 
 				/* Only the last prose segment is still growing; pacing an earlier one
 				   would reveal it in parallel with the segment being written. */
 				? <Markdown key={`prose-${i}`} tasks={tasks} start={starts[i]} text={part.text} live={live && i === lastProse} askChips={askChips} sessionChips={sessionChips} />
-				: <InlineUiPreview key={`preview-${i}`} rowId={rowId ?? ""} slot={slot++} value={part.value} />)}
+				: <InlineUiPreview key={`preview-${i}`} rowId={rowId ?? ""} slot={slot++} value={part.value} sessionId={sessionId} />)}
 		</div>
 	);
 }

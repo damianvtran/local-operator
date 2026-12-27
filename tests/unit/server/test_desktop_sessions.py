@@ -7401,6 +7401,7 @@ async def test_the_events_route_negotiates_the_replacement_flag(move_api, monkey
     # The inline-UI declarations ride the same seam but are recorded apart, so
     # the five-flag tuples asserted below keep meaning exactly what they did.
     inline_ui_flags: list[tuple[bool, bool, bool | None]] = []
+    inline_grid_flags: list[tuple[bool, bool | None]] = []
     real_subscribe = module.DesktopSessionBridge.subscribe
 
     def spy(
@@ -7414,6 +7415,8 @@ async def test_the_events_route_negotiates_the_replacement_flag(move_api, monkey
         inline_ui: bool = False,
         inline_ui_provider_login: bool = False,
         inline_ui_provider_login_requested: bool | None = None,
+        inline_ui_image_grid: bool = False,
+        inline_ui_image_grid_requested: bool | None = None,
     ):  # noqa: ANN001
         # THE SPY MIRRORS THE COLLABORATOR'S SIGNATURE, which gained the
         # complete declaration's flag with the peer-source contract: a spy
@@ -7429,6 +7432,7 @@ async def test_the_events_route_negotiates_the_replacement_flag(move_api, monkey
         inline_ui_flags.append(
             (inline_ui, inline_ui_provider_login, inline_ui_provider_login_requested)
         )
+        inline_grid_flags.append((inline_ui_image_grid, inline_ui_image_grid_requested))
         return real_subscribe(
             self,
             frontend_replace=frontend_replace,
@@ -7439,6 +7443,8 @@ async def test_the_events_route_negotiates_the_replacement_flag(move_api, monkey
             inline_ui=inline_ui,
             inline_ui_provider_login=inline_ui_provider_login,
             inline_ui_provider_login_requested=inline_ui_provider_login_requested,
+            inline_ui_image_grid=inline_ui_image_grid,
+            inline_ui_image_grid_requested=inline_ui_image_grid_requested,
         )
 
     async def no_frames(*args, **kwargs):  # noqa: ANN002, ANN003
@@ -7527,6 +7533,46 @@ async def test_the_events_route_negotiates_the_replacement_flag(move_api, monkey
             inline = await client.get(url, params=params)
             assert inline.status_code == 200, inline.text
             assert inline_ui_flags[-1] == expected, params
+        # The image-grid hand-off mirrors provider_login on the same seam and is
+        # recorded as ``(inline_ui_image_grid, inline_ui_image_grid_requested)``:
+        # slot 0 is the EFFECTIVE flag the subscription acts on (base
+        # ``inline_ui`` AND grid opt-in AND the authenticated owner's
+        # advertisement, via ``_image_grid_read_capable``), and slot 1 is the RAW
+        # request kept so a cold/attach acquisition can revalidate it once an
+        # owner advertisement lands. This bridge has no owner advertisement, so
+        # only the raw half of a grid opt-in is True here.
+        for params, expected_grid in (
+            ({"inline_ui": 1, "inline_ui_image_grid": 1}, (False, True)),
+            # A grid opt-in without the base opt-in records the raw request but
+            # never enables the effective flag.
+            ({"inline_ui_image_grid": 1}, (False, True)),
+            ({}, (False, False)),
+        ):
+            grid_resp = await client.get(url, params=params)
+            assert grid_resp.status_code == 200, grid_resp.text
+            assert inline_grid_flags[-1] == expected_grid, params
+
+        # Pin owner-capability gating explicitly: without a capable-owner case,
+        # a route that hardcoded the effective flag to False would pass above.
+        # Patch the class-level read-only property inside its own patch context
+        # so it cannot leak into the provider_login assertions above (or undo
+        # this test's outer ``subscribe``/``events`` patches on exit).
+        with monkeypatch.context() as grid_patch:
+            grid_patch.setattr(
+                type(bridge),
+                "inline_ui_image_grid_capable",
+                property(lambda self: True),
+            )
+            for params, expected_grid in (
+                ({"inline_ui": 1, "inline_ui_image_grid": 1}, (True, True)),
+                # Base ``inline_ui`` still gates the effective flag even with
+                # both the grid opt-in and the owner advertisement present.
+                ({"inline_ui_image_grid": 1}, (False, True)),
+                ({}, (False, False)),
+            ):
+                grid_resp = await client.get(url, params=params)
+                assert grid_resp.status_code == 200, grid_resp.text
+                assert inline_grid_flags[-1] == expected_grid, params
 
 
 @pytest.mark.asyncio
@@ -12106,6 +12152,187 @@ async def test_inline_widget_history_and_stream_negotiate_on_desktop_http(move_a
     ]
     assert frames[0]["payload"] == live
     assert frames[1] == replace
+
+
+@pytest.mark.asyncio
+async def test_image_grid_history_sse_and_capabilities_negotiate(move_api, monkeypatch):
+    """image_grid placements need inline_ui=1 AND inline_ui_image_grid=1; text keeps F."""
+    import json as _json
+
+    from local_operator.harness.types import Message
+    from local_operator.session.inline_ui_text import _utf16_length
+
+    client, app, root = move_api
+    monkeypatch.setattr(
+        DesktopSessionBridge,
+        "inline_ui_image_grid_capable",
+        property(lambda self: True),
+    )
+    work = root / "grid-work"
+    work.mkdir()
+    pool = app.state.desktop_sessions
+    sid = await pool.create(str(work))
+    journal = Transcript(root / "sessions" / sid)
+    await journal.append_message(Message.user("Compare screenshots."))
+    grid = {
+        "type": "image_grid",
+        "title": "Shots 😀",
+        "columns": 2,
+        "images": [
+            {"src": "/tmp/b.png", "label": "Before"},
+            {"src": "/tmp/a.png", "label": "After"},
+        ],
+    }
+    bar = {"type": "bar", "title": "Counts", "data": [["A", 2]]}
+    source = (
+        "Lead\n\n```lop-ui\n"
+        + _json.dumps(grid, ensure_ascii=False)
+        + "\n```\n\nMid\n\n```lop-ui\n"
+        + _json.dumps(bar)
+        + "\n```\n\nTail"
+    )
+    answer = Message.assistant(source)
+    answer._inline_ui_source_version = 1
+    await journal.append_message(answer)
+
+    url = f"/v1/desktop/sessions/{sid}"
+    caps = await client.get("/v1/capabilities")
+    assert caps.status_code == 200
+    features = caps.json()["result"]["features"]
+    assert features["inline_ui"] == 1
+    assert features["inline_ui_image_grid"] == 1
+
+    old = await client.get(f"{url}/history")
+    base_only = await client.get(f"{url}/history", params={"inline_ui": 1})
+    grid_only = await client.get(f"{url}/history", params={"inline_ui_image_grid": 1})
+    rich = await client.get(f"{url}/history", params={"inline_ui": 1, "inline_ui_image_grid": 1})
+    assert all(r.status_code == 200 for r in (old, base_only, grid_only, rich))
+    # Grid opt-in alone never enables inline UI.
+    assert grid_only.content == old.content and "inline_ui" not in old.json()["result"]
+
+    base_row = base_only.json()["result"]["inline_ui"]["messages"][answer.id]
+    rich_row = rich.json()["result"]["inline_ui"]["messages"][answer.id]
+    base_types = [w["payload"]["type"] for w in base_row["widgets"]]
+    rich_types = [w["payload"]["type"] for w in rich_row["widgets"]]
+    assert base_types == ["bar"], base_types
+    assert rich_types == ["image_grid", "bar"], rich_types
+    # Text (basis with F fallback and bar placement offsets) is identical.
+    assert base_row["text"] == rich_row["text"]
+    assert "![Before](/tmp/b.png)" in base_row["text"]
+    bar_base = [w for w in base_row["widgets"] if w["payload"]["type"] == "bar"][0]
+    bar_rich = [w for w in rich_row["widgets"] if w["payload"]["type"] == "bar"][0]
+    assert bar_base == bar_rich
+
+    place = rich_row["widgets"][0]
+    span = place["span"]
+    assert type(span) is int and span > 0
+    seg = (
+        base_row["text"]
+        .encode("utf-16-le")[place["offset"] * 2 : (place["offset"] + span) * 2]
+        .decode("utf-16-le")
+    )
+    assert seg.strip().startswith("**Shots 😀**") and "![Before]" in seg and "![After]" in seg
+    assert seg.startswith("\n\n") and seg.endswith("\n\n")
+    assert _utf16_length(seg) == span
+
+    # Snapshot and history/span carry placements with matching query params.
+    snap = await client.get(
+        url, params={"open_frame": 1, "inline_ui": 1, "inline_ui_image_grid": 1}
+    )
+    assert snap.status_code == 200
+    assert (
+        snap.json()["result"]["payload"]["history"]["inline_ui"]["messages"][answer.id]["widgets"][
+            0
+        ]["payload"]["type"]
+        == "image_grid"
+    )
+    span_resp = await client.get(
+        f"{url}/history/span",
+        params={
+            "from_id": answer.id,
+            "to_id": answer.id,
+            "inline_ui": 1,
+            "inline_ui_image_grid": 1,
+        },
+    )
+    assert span_resp.status_code == 200
+    assert "inline_ui" in span_resp.json()["result"]
+
+    for path, params in (
+        (url, {"inline_ui_image_grid": 2}),
+        (f"{url}/history", {"inline_ui_image_grid": 2}),
+        (
+            f"{url}/history/span",
+            {"from_id": answer.id, "to_id": answer.id, "inline_ui_image_grid": 2},
+        ),
+        (f"{url}/events", {"inline_ui_image_grid": 2}),
+    ):
+        bad = await client.get(path, params=params)
+        assert bad.status_code == 422, (path, bad.status_code)
+
+    # SSE serialization with PreEncodedFrame variants cached per capability pair.
+    overlay_row = rich_row
+    base_overlay_row = base_row
+    live_rich = {
+        "type": "message_update",
+        "delta": "",
+        "data": {"inline_ui": {"version": 1, "messages": {answer.id: overlay_row}}},
+    }
+    # Pre-encode the shared upstream carrier so both subscribers exercise the
+    # cached PreEncodedFrame.for_inline_ui path in the SSE loop.
+    from local_operator.server.utils.desktop_sessions import (
+        PreEncodedFrame as _PreEncodedFrame,
+    )
+
+    hist_carrier = {
+        "version": 1,
+        "messages": {answer.id: {**base_overlay_row, "widgets": rich_row["widgets"]}},
+    }
+    pre = _PreEncodedFrame(
+        {
+            "type": "frontend.replace",
+            "payload": {
+                "history": {"entries": [], "inline_ui": hist_carrier},
+                "display_history": {"entries": [], "inline_ui": hist_carrier},
+                "frontend": {"snapshot": {"live_events": [live_rich]}},
+            },
+        }
+    )
+
+    async def finite_frames(self, sub, **options):
+        yield pre
+
+    monkeypatch.setattr(DesktopSessionBridge, "events", finite_frames)
+    plain_sse = await client.get(f"{url}/events", params={"inline_ui": 1})
+    rich_sse = await client.get(f"{url}/events", params={"inline_ui": 1, "inline_ui_image_grid": 1})
+    assert plain_sse.status_code == rich_sse.status_code == 200
+
+    def extract_grid_count(sse_text: str) -> int:
+        frames_out = [
+            _json.loads(line.removeprefix("data: "))
+            for line in sse_text.splitlines()
+            if line.startswith("data: ")
+        ]
+        found = []
+
+        def walk(node):
+            if isinstance(node, dict):
+                if node.get("type") == "image_grid" and "images" in node:
+                    found.append(node)
+                for v in node.values():
+                    walk(v)
+            elif isinstance(node, list):
+                for v in node:
+                    walk(v)
+
+        walk(frames_out)
+        return len(found)
+
+    assert extract_grid_count(plain_sse.text) == 0
+    assert extract_grid_count(rich_sse.text) >= 2
+    assert 'type":"bar"' in plain_sse.text.replace(" ", "")
+    # F fallback prose (and text) still present in non-grid subscriber's frames.
+    assert "Before" in plain_sse.text
 
 
 @pytest.mark.asyncio

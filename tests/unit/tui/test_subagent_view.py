@@ -4045,8 +4045,58 @@ async def test_the_default_task_role_is_not_printed_as_noise() -> None:
     async with app.run_test(size=(120, 40)) as pilot:
         view = await _open(pilot, app, job)
         wide = view._title_row(120, "⣾", tools=0).plain
-        assert "task" not in wide
+        assert "Task" not in wide and "task" not in wide
         assert "med" in wide
+
+
+@pytest.mark.asyncio
+async def test_default_task_role_and_mounted_title_follow_live_language_moves() -> None:
+    """``_agent_role_display("task")`` must stay ``"task"`` so the title suppressor
+    still fires in en/fr, and a mounted non-default role title refreshes inside
+    ``_apply_language`` without waiting for the 1 Hz job poll."""
+    from local_operator.i18n import text as i18n_text
+
+    task_job = _Job("sub-task-live", "IngestAuditor", status="running")
+    task_job.agent_role = "task"
+    task_job.effort = "med"
+    coder_job = _Job("sub-coder-live", "SliceBuilder", status="running")
+    coder_job.agent_role = "coder"
+    coder_job.effort = "hi"
+    session = FakeSession()
+    session.jobs = _fake_jobs(task_job, coder_job)
+    app = OperatorApp(_async_factory(session))
+    previous = i18n_text.active_locale()
+    try:
+        async with app.run_test(size=(120, 40)) as pilot:
+            view = await _open(pilot, app, task_job)
+            assert app._subagent_view is view
+            for loc in ("en", "fr"):
+                app._apply_language(loc)
+                await pilot.pause()
+                plain = view._title_row(120, "⣾", tools=0).plain
+                assert "IngestAuditor" in plain
+                assert "task" not in plain.casefold(), (loc, plain)
+                assert "tâche" not in plain.casefold(), (loc, plain)
+                painted = view._title_text.plain
+                assert "task" not in painted.casefold(), (loc, painted)
+                assert "tâche" not in painted.casefold(), (loc, painted)
+
+            # Retarget the SAME mounted view to a built-in role, then flip locale.
+            retargeted = await _open(pilot, app, coder_job)
+            assert retargeted is view and app._subagent_view is view
+            app._apply_language("fr")
+            # Synchronous read (no pilot.pause / poll tick): _apply_language itself
+            # must have repainted the mounted title from Coder -> Codeur.
+            fr_plain = view._title_row(120, "⣾", tools=0).plain
+            assert "Codeur" in fr_plain and "Coder" not in fr_plain, fr_plain
+            assert "Codeur" in view._title_text.plain
+            app._apply_language("en")
+            en_plain = view._title_row(120, "⣾", tools=0).plain
+            assert "Coder" in en_plain and "Codeur" not in en_plain, en_plain
+            assert "Coder" in view._title_text.plain
+            await pilot.pause()
+    finally:
+        i18n_text.set_active_locale(previous)
 
 
 @pytest.mark.asyncio

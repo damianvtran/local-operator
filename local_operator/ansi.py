@@ -138,6 +138,12 @@ def sanitize_prompt_line(text: str, limit: int = 500, *, keep_isolates: bool = F
     # rest of the line) or stray PDI is still escaped, and so is every override
     # (RLO/LRO), embedding, mark and joiner -- the Trojan-source characters.
     paired = _balanced_isolates(stripped) if keep_isolates else set()
+    if not keep_isolates and stripped.isascii():
+        # Every Cf (format) code point is above U+007F, so an ASCII string has
+        # none to escape and the per-character walk below would copy it
+        # verbatim. Tool intents are almost always ASCII and this ran 60k times
+        # per long-session index hydration, so take the C-level split.
+        return " ".join(stripped.split())[:limit]
     visible = "".join(
         (
             ch

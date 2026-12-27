@@ -466,6 +466,21 @@ export function listStreamHealth(): { lastFrameAt: number | null; connected: boo
 	return { lastFrameAt: listFrameAt, connected: sessionsConnected };
 }
 
+/** Check the current authenticated frame at dispatch, not the one from the
+ * first edit. Even idle/provisional owners have a nonempty live_state. */
+export function canPrewarmSession(sessionId: string | undefined): boolean {
+	const start = capabilities?.session_start;
+	if (!sessionsConnected || start?.version !== 1 || start.prewarm !== true) return false;
+	if (!sessionId) return true; // Library question with no linked conversation yet.
+	const row = sessionsById.get(sessionId);
+	return !!row && row.locality !== "remote" && !row.running && !row.streaming && !row.degraded &&
+		(row.live_state === "" || (row.live_state === undefined && row.ended === true));
+}
+
+export function useCanPrewarmSession(enabled: boolean, sessionId: string | undefined): boolean {
+	return useSyncExternalStore(subscribe, () => enabled && canPrewarmSession(sessionId));
+}
+
 /** A conversation's display name off the list, for the arrival banner. */
 export function sessionNameOf(sessionId: string): string | undefined {
 	const name = sessionsById.get(sessionId)?.conversation_name;
@@ -1207,7 +1222,7 @@ export function retainProjectionStream(sessionId: string): () => void {
 		touchCachedProjection(sessionId, cached ? { ...cached, connected: false } : { projection: null, connected: false });
 		let awaitingSnapshot = true;
 		let revealEpoch = {};
-		const baseUrl = `/api/sessions/${encodeURIComponent(sessionId)}/events?steer_journal_order=1&inline_ui=1`;
+		const baseUrl = `/api/sessions/${encodeURIComponent(sessionId)}/events?steer_journal_order=1&inline_ui=1&inline_ui_image_grid=1`;
 		const close = openEventStream(
 			/* STEER JOURNAL ORDER (`capabilities.steer_journal_order`, docs/mobile.md):
 			   always pass `&have=` (empty on first open to opt in to daemon digest

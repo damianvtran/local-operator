@@ -151,6 +151,7 @@ from local_operator.session.frontend_state import (
     sync_wire_payload,
 )
 from local_operator.session.inline_ui import (
+    inline_ui_image_grid_opt_in,
     inline_ui_opt_in,
     inline_ui_provider_login_opt_in,
 )
@@ -207,11 +208,12 @@ from local_operator.session.runtime.inline_ui_egress import (
 from local_operator.session.runtime.inline_ui_egress import (
     InlineUiEvents,
     attach_journal_inline_ui,
+    filter_desktop_image_grid,
     filter_desktop_provider_login,
-    filter_provider_carrier,
-    fit_provider_carrier,
+    fit_optional_carrier,
     journal_inline_ui,
-    restore_provider_carrier,
+    partition_optional_carrier,
+    restore_optional_carrier,
     strip_durable_inline_ui_nulls,
     without_desktop_inline_ui,
 )
@@ -2020,6 +2022,7 @@ class PreEncodedFrame(dict[str, Any]):
         "_without_inline_ui",
         "_without_provider_login",
         "_with_provider_login",
+        "_inline_ui_variants",
     )
 
     def __init__(self, frame: Mapping[str, Any]) -> None:
@@ -2033,6 +2036,7 @@ class PreEncodedFrame(dict[str, Any]):
         self._without_inline_ui: PreEncodedFrame | None = None
         self._without_provider_login: PreEncodedFrame | None = None
         self._with_provider_login: PreEncodedFrame | None = None
+        self._inline_ui_variants: dict[tuple[bool, bool], PreEncodedFrame] = {}
 
     @property
     def encoded_json(self) -> str:
@@ -2061,6 +2065,24 @@ class PreEncodedFrame(dict[str, Any]):
             self._with_provider_login = variant
         else:
             self._without_provider_login = variant
+        return variant
+
+    def for_inline_ui(self, *, provider_login: bool, image_grid: bool) -> PreEncodedFrame:
+        """Return the cached combined variant for one viewer's opt-ins.
+
+        Filters only remove optional placements, so applying both filters is
+        idempotent and each (provider, grid) pair serializes at most once per
+        published frame.
+        """
+        key = (bool(provider_login), bool(image_grid))
+        cached = self._inline_ui_variants.get(key)
+        if cached is not None:
+            return cached
+        filtered = filter_desktop_image_grid(
+            filter_desktop_provider_login(self, capable=key[0]), capable=key[1]
+        )
+        variant = self if filtered is self else PreEncodedFrame(filtered)
+        self._inline_ui_variants[key] = variant
         return variant
 
     def __copy__(self) -> dict[str, Any]:
@@ -2107,9 +2129,11 @@ class DesktopSubscription:
     #: before queue admission, so each subscriber pays only for its own wire form.
     inline_ui: bool = False
     inline_ui_provider_login: bool = False
+    inline_ui_image_grid: bool = False
     #: Raw viewer request, retained so a cold attach can be revalidated before
     #: the first replay/snapshot admission. None preserves reduced test callers.
     inline_ui_provider_login_requested: bool | None = None
+    inline_ui_image_grid_requested: bool | None = None
     expires: float = 0.0
     overflow: bool = False
     #: False until ``events`` has finished the OPEN handshake -- i.e. until the
@@ -2154,14 +2178,16 @@ def _inline_ui_frame_for_subscription(
     sub: DesktopSubscription,
     *,
     provider_login_capable: bool | None = None,
+    image_grid_capable: bool | None = None,
 ) -> PreEncodedFrame:
     encoded = frame if isinstance(frame, PreEncodedFrame) else PreEncodedFrame(frame)
     if not sub.inline_ui:
         return encoded.without_inline_ui()
-    capable = (
+    pl_cap = (
         sub.inline_ui_provider_login if provider_login_capable is None else provider_login_capable
     )
-    return encoded.with_provider_login(capable)
+    ig_cap = sub.inline_ui_image_grid if image_grid_capable is None else image_grid_capable
+    return encoded.for_inline_ui(provider_login=pl_cap, image_grid=bool(ig_cap))
 
 
 def _json_copy(value: Any) -> Any:
@@ -3802,6 +3828,26 @@ class DesktopSessionBridge:
         return bool(sub.inline_ui and sub.inline_ui_provider_login)
 
     @property
+    def inline_ui_image_grid_capable(self) -> bool:
+        """Whether the authenticated owner accepted base AND image-grid reads."""
+        remote = self.remote
+        return bool(remote and getattr(remote, "inline_ui_image_grid_capable", False))
+
+    def _sub_image_grid_capable(self, sub: DesktopSubscription) -> bool:
+        """Resolve a subscriber's effective image-grid capability live.
+
+        Mirrors ``_sub_provider_login_capable``: cold attach revalidates the raw
+        request against the owner once warm; direct unit callers keep ``sub``.
+        """
+        if sub.inline_ui_image_grid_requested is not None:
+            return bool(
+                sub.inline_ui
+                and sub.inline_ui_image_grid_requested
+                and self.inline_ui_image_grid_capable
+            )
+        return bool(sub.inline_ui and sub.inline_ui_image_grid)
+
+    @property
     def dwelling(self) -> bool:
         """Whether any subscription is holding this bridge across a lost transport.
 
@@ -4092,6 +4138,7 @@ class DesktopSessionBridge:
                 wire_frame,
                 sub,
                 provider_login_capable=self._sub_provider_login_capable(sub),
+                image_grid_capable=self._sub_image_grid_capable(sub),
             )
             wire_size = wire_frame.byte_len
             if wire_size > REPLAY_BYTES:
@@ -4229,6 +4276,7 @@ class DesktopSessionBridge:
             frame,
             sub,
             provider_login_capable=self._sub_provider_login_capable(sub),
+            image_grid_capable=self._sub_image_grid_capable(sub),
         )
         size = frame.byte_len
         if sub.queue.full() or sub.queued_bytes + size > REPLAY_BYTES:
@@ -4292,7 +4340,9 @@ class DesktopSessionBridge:
             # Gate provider-login projection on the authenticated owner here;
             # ``publish`` still filters per subscriber before queue admission.
             payload = InlineUiEvents(
-                sidecars=True, provider_login=self.inline_ui_provider_login_capable
+                sidecars=True,
+                provider_login=self.inline_ui_provider_login_capable,
+                image_grid=True,
             ).dump(event)
             raw_msgs = payload.get("messages")
             if isinstance(raw_msgs, list):
@@ -5434,6 +5484,7 @@ class DesktopSessionBridge:
         on_capture: Callable[[int], None] | None = None,
         inline_ui: bool = False,
         inline_ui_provider_login: bool = False,
+        inline_ui_image_grid: bool = False,
         trace_open_id: str | None = None,
     ) -> dict[str, Any]:
         """The authoritative snapshot frame.
@@ -5525,6 +5576,7 @@ class DesktopSessionBridge:
                 _opening_cut=opening_cut,
                 **inline_ui_opt_in(inline_ui),
                 **inline_ui_provider_login_opt_in(inline_ui_provider_login),
+                **inline_ui_image_grid_opt_in(inline_ui_image_grid),
             )
             # A stream that came up since the start is what this page was read off,
             # and it can end again before the reads beside this one have finished.
@@ -5629,6 +5681,7 @@ class DesktopSessionBridge:
                         diff_bindings=diff_bindings,
                         inline_ui=inline_ui,
                         inline_ui_provider_login=inline_ui_provider_login,
+                        inline_ui_image_grid=inline_ui_image_grid,
                     )
                     if spliced is None:
                         opening_cut.appended_size = None
@@ -5732,7 +5785,10 @@ class DesktopSessionBridge:
         }
         if not inline_ui:
             return without_desktop_inline_ui(frame)
-        return filter_desktop_provider_login(frame, capable=inline_ui_provider_login)
+        return filter_desktop_image_grid(
+            filter_desktop_provider_login(frame, capable=inline_ui_provider_login),
+            capable=inline_ui_image_grid,
+        )
 
     async def _stored_title_fallback(self) -> str:
         """The persisted title, for a frame whose state carries none; else ``""``.
@@ -5801,6 +5857,7 @@ class DesktopSessionBridge:
         diff_bindings: bool,
         inline_ui: bool,
         inline_ui_provider_login: bool,
+        inline_ui_image_grid: bool = False,
     ) -> dict[str, Any] | None:
         """Project and append same-inode tail entries, or return ``None`` to fail closed."""
         if not new_entries:
@@ -5932,7 +5989,10 @@ class DesktopSessionBridge:
                 if isinstance(row.get("id"), str) and not row.get("truncated")
             }
             new_sidecar = journal_inline_ui(
-                new_entries, fresh_ids, provider_login=inline_ui_provider_login
+                new_entries,
+                fresh_ids,
+                provider_login=inline_ui_provider_login,
+                image_grid=inline_ui_image_grid,
             )
             if new_sidecar:
                 prev_sidecar = history.get("inline_ui")
@@ -5957,9 +6017,7 @@ class DesktopSessionBridge:
             # Fit the merged base sidecar first. A reread is required only when
             # the base itself is too large, never just because a provider is big.
             # Strip synthetic null rows so durable history never emits tombstones.
-            base_updated = strip_durable_inline_ui_nulls(
-                filter_provider_carrier(updated, capable=False)
-            )
+            base_updated = strip_durable_inline_ui_nulls(partition_optional_carrier(updated)[0])
             base_sidecar = base_updated.get("inline_ui")
             if (
                 base_sidecar is not None
@@ -5968,10 +6026,11 @@ class DesktopSessionBridge:
             ):
                 return None
             return strip_durable_inline_ui_nulls(
-                restore_provider_carrier(
+                restore_optional_carrier(
                     base_updated,
                     updated,
-                    capable=inline_ui_provider_login,
+                    provider_login=inline_ui_provider_login,
+                    image_grid=inline_ui_image_grid,
                     fits=lambda candidate: (
                         candidate.get("inline_ui") is None
                         or len(json.dumps(candidate.get("inline_ui"), separators=(",", ":")))
@@ -6049,6 +6108,7 @@ class DesktopSessionBridge:
         diff_bindings: bool,
         inline_ui: bool,
         inline_ui_provider_login: bool = False,
+        inline_ui_image_grid: bool = False,
         snapshot_budget: bool,
         opening_cut: _OpeningHistoryCut | None,
     ) -> dict[str, Any]:
@@ -6094,6 +6154,7 @@ class DesktopSessionBridge:
             diff_bindings=diff_bindings,
             inline_ui=inline_ui,
             inline_ui_provider_login=inline_ui_provider_login,
+            inline_ui_image_grid=inline_ui_image_grid,
             snapshot_budget=snapshot_budget,
             max_wire_bytes=budget,
         )
@@ -6190,6 +6251,7 @@ class DesktopSessionBridge:
         diff_bindings: bool = False,
         inline_ui: bool = False,
         inline_ui_provider_login: bool = False,
+        inline_ui_image_grid: bool = False,
     ) -> dict[str, Any]:
         """Bounded forward slice of raw rows in ``[from_id..to_id]`` for lazy bar expand."""
         if self.remote_row is not None:
@@ -6208,6 +6270,7 @@ class DesktopSessionBridge:
             diff_bindings=diff_bindings,
             inline_ui=inline_ui,
             inline_ui_provider_login=inline_ui_provider_login,
+            inline_ui_image_grid=inline_ui_image_grid,
         )
         answer: dict[str, Any] = {
             "entries": result.entries,
@@ -6248,6 +6311,7 @@ class DesktopSessionBridge:
         deadline: float | None = None,
         inline_ui: bool = False,
         inline_ui_provider_login: bool = False,
+        inline_ui_image_grid: bool = False,
         _opening_cut: _OpeningHistoryCut | None = None,
     ) -> dict[str, Any]:
         """One page of the durable journal.
@@ -6375,6 +6439,7 @@ class DesktopSessionBridge:
                     deadline=deadline,
                     inline_ui=inline_ui,
                     inline_ui_provider_login=inline_ui_provider_login,
+                    inline_ui_image_grid=inline_ui_image_grid,
                 )
                 return {**fallback_page, "condensed": False, "condensed_state": "unsupported"}
             return await self._condensed_history(
@@ -6390,6 +6455,7 @@ class DesktopSessionBridge:
                 diff_bindings=diff_bindings,
                 inline_ui=inline_ui,
                 inline_ui_provider_login=inline_ui_provider_login,
+                inline_ui_image_grid=inline_ui_image_grid,
                 snapshot_budget=snapshot_budget,
                 opening_cut=_opening_cut,
             )
@@ -6449,6 +6515,7 @@ class DesktopSessionBridge:
                     **({"journal_order": True, "order_ids": order_ids} if journal_order else {}),
                     **inline_ui_opt_in(inline_ui),
                     **inline_ui_provider_login_opt_in(inline_ui_provider_login),
+                    **inline_ui_image_grid_opt_in(inline_ui_image_grid),
                 )
                 return {**page, "runs": [], "runs_state": "unsupported", "head_cut": False}
             frame = await self._open_frame_history(
@@ -6468,6 +6535,7 @@ class DesktopSessionBridge:
                 diff_bindings=diff_bindings,
                 inline_ui=inline_ui,
                 inline_ui_provider_login=inline_ui_provider_login,
+                inline_ui_image_grid=inline_ui_image_grid,
                 opening_cut=_opening_cut,
                 # ONLY A CALLER-SUPPLIED DEADLINE bounds the display-only proof
                 # join: that is the snapshot's first frame. A standalone
@@ -6562,7 +6630,12 @@ class DesktopSessionBridge:
             "has_newer": True if capped_newer else page.has_newer,
         }
         if inline_ui:
-            attach_journal_inline_ui(answer, page.entries, provider_login=inline_ui_provider_login)
+            attach_journal_inline_ui(
+                answer,
+                page.entries,
+                provider_login=inline_ui_provider_login,
+                image_grid=inline_ui_image_grid,
+            )
         answer = await self._with_peer_cycle_records(answer, [page])
         return (
             await self._journal_order_page(answer, [page], order_ids or [])
@@ -6626,6 +6699,7 @@ class DesktopSessionBridge:
         paint_deadline: float | None = None,
         inline_ui: bool = False,
         inline_ui_provider_login: bool = False,
+        inline_ui_image_grid: bool = False,
         opening_cut: _OpeningHistoryCut | None = None,
     ) -> dict[str, Any]:
         """The paint-only, run-aligned page of ``docs/DESKTOP_API.md`` §"The open frame".
@@ -6733,12 +6807,16 @@ class DesktopSessionBridge:
             answer = self._frame_answer(result)
             if inline_ui:
                 attach_journal_inline_ui(
-                    answer, page.entries, provider_login=inline_ui_provider_login
+                    answer,
+                    page.entries,
+                    provider_login=inline_ui_provider_login,
+                    image_grid=inline_ui_image_grid,
                 )
                 answer = strip_durable_inline_ui_nulls(
-                    fit_provider_carrier(
+                    fit_optional_carrier(
                         answer,
-                        capable=inline_ui_provider_login,
+                        provider_login=inline_ui_provider_login,
+                        image_grid=inline_ui_image_grid,
                         fit_base=strip_durable_inline_ui_nulls,
                         fits=lambda candidate: len(json.dumps(candidate, separators=(",", ":")))
                         <= OPEN_FRAME_MAX_BYTES,
@@ -6998,11 +7076,13 @@ class DesktopSessionBridge:
                 answer,
                 (entry for page in order_pages for entry in page.entries),
                 provider_login=inline_ui_provider_login,
+                image_grid=inline_ui_image_grid,
             )
             answer = strip_durable_inline_ui_nulls(
-                fit_provider_carrier(
+                fit_optional_carrier(
                     answer,
-                    capable=inline_ui_provider_login,
+                    provider_login=inline_ui_provider_login,
+                    image_grid=inline_ui_image_grid,
                     fit_base=strip_durable_inline_ui_nulls,
                     fits=lambda candidate: len(json.dumps(candidate, separators=(",", ":")))
                     <= OPEN_FRAME_MAX_BYTES,
@@ -9423,7 +9503,9 @@ class DesktopSessionBridge:
         peer_journal_source: bool = False,
         inline_ui: bool = False,
         inline_ui_provider_login: bool = False,
+        inline_ui_image_grid: bool = False,
         inline_ui_provider_login_requested: bool | None = None,
+        inline_ui_image_grid_requested: bool | None = None,
     ) -> DesktopSubscription:
         """Register one event subscriber.
 
@@ -9457,7 +9539,9 @@ class DesktopSessionBridge:
             peer_journal_source=peer_journal_source,
             inline_ui=inline_ui,
             inline_ui_provider_login=inline_ui_provider_login,
+            inline_ui_image_grid=inline_ui_image_grid,
             inline_ui_provider_login_requested=inline_ui_provider_login_requested,
+            inline_ui_image_grid_requested=inline_ui_image_grid_requested,
         )
         self.subscribers[sub.id] = sub
         return sub
@@ -9520,6 +9604,7 @@ class DesktopSessionBridge:
                         candidate,
                         sub,
                         provider_login_capable=self._sub_provider_login_capable(sub),
+                        image_grid_capable=self._sub_image_grid_capable(sub),
                     )
                     if variant.byte_len > REPLAY_BYTES:
                         # Only this subscriber resyncs. The base-form replay
@@ -9602,6 +9687,7 @@ class DesktopSessionBridge:
                     **supplement_read_options(sub.supplements),
                     **inline_ui_opt_in(inline_ui),
                     **inline_ui_provider_login_opt_in(self._sub_provider_login_capable(sub)),
+                    **inline_ui_image_grid_opt_in(self._sub_image_grid_capable(sub)),
                     **cast(
                         "DiffBindingReadOptions",
                         {"diff_bindings": True} if sub.diff_bindings else {},
@@ -9738,6 +9824,7 @@ class DesktopSessionBridge:
                             frame,
                             sub,
                             provider_login_capable=self._sub_provider_login_capable(sub),
+                            image_grid_capable=self._sub_image_grid_capable(sub),
                         )
                         continue
                     # IN-BAND RESYNC (see ``RESYNC_MARKER``): a frame no queue

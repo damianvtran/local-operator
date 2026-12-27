@@ -12,6 +12,7 @@ import { contentDir } from "../lib/content-direction";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent as ReactKeyboardEvent } from "react";
 import { useFootFit } from "../lib/use-foot-fit";
+import { useSessionPrewarm } from "../lib/session-prewarm";
 import {
 	busyDeliverySupported,
 	deliveryForSend,
@@ -1363,6 +1364,11 @@ export function Composer({
 
 	/* ---- voice dictation (mobile STT) ------------------------------------ */
 
+	const prewarm = useSessionPrewarm(
+		ended && !reply && !sending && !retryPending && !wakingCommand.current && sendRecording === "idle",
+		pid, textareaRef,
+	);
+
 	/* The mic exists iff the daemon knows a path that can RUN and this browser
 	   can record one: a secure context, getUserMedia and MediaRecorder. The old
 	   plain-HTTP case is deliberately excluded — a mic that appears and fails is
@@ -2055,11 +2061,12 @@ export function Composer({
 		}
 	}, [pid, projection.transcript, retryEnvelope, failedSend]);
 
-	const addFiles = async (files: Iterable<File>) => {
+	const addFiles = async (files: File[]) => {
 		/* Nothing silent: a file that cannot be attached (not an image, or one
 		   the browser cannot decode — e.g. a HEIC this browser lacks a decoder
 		   for) is named in the composer's alert instead of vanishing. */
 		const failed: string[] = [];
+		if (files.some(f => f.type.startsWith("image/"))) prewarm.nonText();
 		for (const f of files) {
 			const img = await fileToImage(f);
 			if (img) setImages((cur) => [...cur, img]);
@@ -2200,6 +2207,7 @@ export function Composer({
 	    safe while the permission prompt is still up (the epoch refuses the
 	    stream when it resolves). */
 	const cancelDictation = () => {
+		prewarm.cancel();
 		dictationActiveRef.current = false;
 		dictationEpochRef.current++;
 		clearDictationTimers();
@@ -3083,6 +3091,7 @@ export function Composer({
 	   composes a candidate. */
 	useEffect(() => {
 		if (dictation !== "recording") return undefined;
+		prewarm.nonText();
 		const onKey = (event: KeyboardEvent) => {
 			if (event.key !== "Enter" || event.shiftKey || event.isComposing) return;
 			const target = event.target;
@@ -3740,6 +3749,7 @@ export function Composer({
 			return;
 		}
 		setText(value);
+		prewarm.edit();
 		/* Every keystroke re-decides the tray, composing or not: `selectionStart`
 		   is the caret the user sees, which is the caret the parse needs (M1). */
 		setCaret(caretAt);
@@ -4367,7 +4377,7 @@ export function Composer({
 				onDrop={(e) => {
 					e.preventDefault();
 					setDragOver(false);
-					if (!disabled && !reply) void addFiles(e.dataTransfer.files);
+					if (!disabled && !reply) void addFiles(Array.from(e.dataTransfer.files));
 				}}
 			>
 				<input

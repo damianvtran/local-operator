@@ -84,8 +84,8 @@ from local_operator.session.open_frame import (
 from local_operator.session.row_clip import HISTORY_MAX_BYTES, wire_size
 from local_operator.session.runtime.inline_ui_egress import (
     attach_journal_inline_ui,
-    fit_provider_carrier,
-    restore_provider_carrier,
+    fit_optional_carrier,
+    restore_optional_carrier,
     strip_durable_inline_ui_nulls,
     strip_null_inline_ui_rows,
 )
@@ -519,6 +519,7 @@ def _bound_condensed_page(
     missing_ids: Sequence[str] | None,
     inline_ui: bool,
     inline_ui_provider_login: bool = False,
+    inline_ui_image_grid: bool = False,
 ) -> _BoundedCondensedPage:
     """Bound a condensed page's total SSE wire bytes (compact ASCII JSON).
 
@@ -716,21 +717,27 @@ def _bound_condensed_page(
             capped_newer = True
         kept_entries, kept_segments, inline_ui_sidecar = _slice_entries_and_ui(lo, hi)
 
-    if inline_ui_provider_login and inline_ui and kept_entries:
+    if (inline_ui_provider_login or inline_ui_image_grid) and inline_ui and kept_entries:
         kept_raw = [
             item.raw_entry
             for item in items[lo : hi + 1]
             if item.kind == "entry" and item.raw_entry is not None
         ]
         original: dict[str, Any] = {"entries": copy.deepcopy(kept_entries)}
-        attach_journal_inline_ui(original, kept_raw, provider_login=True)
+        attach_journal_inline_ui(
+            original,
+            kept_raw,
+            provider_login=inline_ui_provider_login,
+            image_grid=inline_ui_image_grid,
+        )
         base_answer: dict[str, Any] = {"entries": kept_entries}
         if inline_ui_sidecar is not None:
             base_answer["inline_ui"] = inline_ui_sidecar
-        restored = restore_provider_carrier(
+        restored = restore_optional_carrier(
             base_answer,
             original,
-            capable=True,
+            provider_login=inline_ui_provider_login,
+            image_grid=inline_ui_image_grid,
             fits=lambda candidate: total + wire_size({"inline_ui": candidate.get("inline_ui")}) - 1
             <= max_wire_bytes,
         )
@@ -1935,6 +1942,7 @@ def _assemble_indexed_page(
     inline_ui: bool,
     max_wire_bytes: int,
     inline_ui_provider_login: bool = False,
+    inline_ui_image_grid: bool = False,
 ) -> CondensedPageResult:
     """Materialize a witnessed condensed window (exact or append-prefix hybrid)."""
     live_inode, live_size, _live_mtime = live_source
@@ -2680,6 +2688,7 @@ def _assemble_indexed_page(
         missing_ids=missing_ids,
         inline_ui=inline_ui,
         inline_ui_provider_login=inline_ui_provider_login,
+        inline_ui_image_grid=inline_ui_image_grid,
     )
 
     capped_older_any = batched_capped_older or bounded.capped_older
@@ -2869,6 +2878,7 @@ def read_condensed_tail_streaming(
     diff_bindings: bool = False,
     inline_ui: bool = False,
     inline_ui_provider_login: bool = False,
+    inline_ui_image_grid: bool = False,
     max_bytes: int = CONDENSED_SNAPSHOT_BUDGET_BYTES,
     max_seconds: float = CONDENSED_SNAPSHOT_BUDGET_S,
     max_wire_bytes: int | None = None,
@@ -3317,6 +3327,7 @@ def read_condensed_tail_streaming(
         missing_ids=None,
         inline_ui=inline_ui,
         inline_ui_provider_login=inline_ui_provider_login,
+        inline_ui_image_grid=inline_ui_image_grid,
     )
     if pre_capped_older and not bounded.capped_older:
         # Hidden/stripped rows (e.g. SESSION_BINDING_NOTICE_MESSAGE_TYPE)
@@ -3348,6 +3359,7 @@ def read_condensed_tail_streaming(
             missing_ids=None,
             inline_ui=inline_ui,
             inline_ui_provider_login=inline_ui_provider_login,
+            inline_ui_image_grid=inline_ui_image_grid,
         )
 
     has_more = has_more or bounded.capped_older or pre_capped_older
@@ -3402,6 +3414,7 @@ def read_condensed_page(
     diff_bindings: bool = False,
     inline_ui: bool = False,
     inline_ui_provider_login: bool = False,
+    inline_ui_image_grid: bool = False,
     snapshot_budget: bool = False,
     max_wire_bytes: int | None = None,
 ) -> CondensedPageResult:
@@ -3457,6 +3470,7 @@ def read_condensed_page(
                 diff_bindings=diff_bindings,
                 inline_ui=inline_ui,
                 inline_ui_provider_login=inline_ui_provider_login,
+                inline_ui_image_grid=inline_ui_image_grid,
                 max_wire_bytes=wire_budget,
             )
 
@@ -3538,6 +3552,7 @@ def read_condensed_page(
         diff_bindings=diff_bindings,
         inline_ui=inline_ui,
         inline_ui_provider_login=inline_ui_provider_login,
+        inline_ui_image_grid=inline_ui_image_grid,
         max_bytes=(
             CONDENSED_SNAPSHOT_BUDGET_BYTES if snapshot_budget else CONDENSED_HISTORY_BUDGET_BYTES
         ),
@@ -3655,6 +3670,7 @@ def read_history_span(
     diff_bindings: bool = False,
     inline_ui: bool = False,
     inline_ui_provider_login: bool = False,
+    inline_ui_image_grid: bool = False,
 ) -> HistorySpanResult:
     """Read a bounded forward slice of raw rows in ``[from_id..to_id]`` inclusive.
 
@@ -4033,11 +4049,15 @@ def read_history_span(
             ),
         }
         attach_journal_inline_ui(
-            candidate, emitted_raw_entries, provider_login=inline_ui_provider_login
-        )
-        fitted = fit_provider_carrier(
             candidate,
-            capable=inline_ui_provider_login,
+            emitted_raw_entries,
+            provider_login=inline_ui_provider_login,
+            image_grid=inline_ui_image_grid,
+        )
+        fitted = fit_optional_carrier(
+            candidate,
+            provider_login=inline_ui_provider_login,
+            image_grid=inline_ui_image_grid,
             fit_base=strip_durable_inline_ui_nulls,
             fits=lambda value: wire_size(value) <= max_bytes_clamped,
         )

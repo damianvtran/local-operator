@@ -367,6 +367,14 @@ _OPERATION_MARKERS = (
     "BISECT_LOG",
 )
 
+#: Gitignored DIRECTORY names the worktree reclaim lane sheds instead of
+#: keeping the tree as ``ignored-content``: operator-approved policy (2026-12-26),
+#: EXACTLY these four names and nothing wider. Do not widen this set without an
+#: explicit operator decision. ``node_modules`` may also be a symlink (pnpm and
+#: workspace layouts); every other name must be a real directory, so a regular
+#: file carrying one of these names still keeps the tree.
+REGENERABLE_IGNORED_NAMES = frozenset({".venv", "__pycache__", "node_modules", "dist"})
+
 #: Keep codes -> the owner's next step. The CLI groups kept rows by code so the
 #: owner can act on a whole class at once.
 KEEP_HINTS: dict[str, str] = {
@@ -926,8 +934,11 @@ def assess_worktree(ctx: RepoContext, reg: Registration) -> Item:
     6. idle >= the window, from the newest of {gitdir HEAD, index, logs/HEAD} and
        a bounded walk of the working tree (``.git`` skipped); an unreached bound
        or unreadable entry => keep
-    7. clean: ``status --porcelain --untracked-files=all --ignored`` empty;
-       ignored content, nested git entries and in-progress operations KEEP it
+    7. clean: ``status --porcelain -z --untracked-files=all --ignored`` empty,
+       except that a worktree whose ONLY ignored entries are regenerable
+       build/runtime directories (:data:`REGENERABLE_IGNORED_NAMES`) proceeds
+       like a clean one; other ignored content, nested git entries and
+       in-progress operations KEEP it
     8. HEAD is contained in a remote-tracking ref ("pushed") — reported as
        "merged" when that ref is the remote trunk. A checked-out branch must
        still sit at HEAD. Refs are as last fetched; no network is used.
@@ -947,6 +958,50 @@ def assess_worktree(ctx: RepoContext, reg: Registration) -> Item:
         return _keep(
             ctx, path, "uninspectable", f"unexpected {type(exc).__name__} while inspecting: {exc}"
         )
+
+
+def _ignored_entry_regenerable(root: str, entry: str) -> bool:
+    """Is ONE ``git status --ignored`` path inside (or itself) an approved dir?
+
+    ``entry`` is the repo-relative path as ``git status -z`` reported it (verbatim,
+    no quoting), ending in ``/`` when git named a directory itself (a collapsed
+    ignored directory or a nested-repository boundary). It passes when:
+
+    * it lies INSIDE a real directory named in :data:`REGENERABLE_IGNORED_NAMES`
+      at any depth (``.venv/lib/...``, ``pkg/__pycache__/mod.pyc``);
+    * it IS a real directory of one of those names (a trailing ``/`` entry); or
+    * it is a symlink named ``node_modules`` — Git unlinks only the link, never
+      its target.
+
+    Everything else fails closed: a regular file named ``.venv``, a symlink of
+    any other name, an ignored name outside the set, a path that cannot be
+    lstat-ed (including an impossible component).
+    """
+    rel = entry.rstrip("/")
+    if not rel:
+        return False
+    parts = rel.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        return False
+    named_directory = entry.endswith("/")
+    for depth in range(1, len(parts) + 1):
+        prefix = parts[:depth]
+        try:
+            st = os.lstat(os.path.join(root, *prefix))
+        except OSError:
+            return False
+        if stat.S_ISLNK(st.st_mode):
+            return depth == len(parts) and not named_directory and parts[-1] == "node_modules"
+        if not stat.S_ISDIR(st.st_mode):
+            return False
+        if prefix[-1] in REGENERABLE_IGNORED_NAMES:
+            return True
+    return False
+
+
+def _ignored_entries_regenerable(root: str, entries: list[str]) -> bool:
+    """True only when EVERY ignored entry is regenerable (all-of, fail closed)."""
+    return bool(entries) and all(_ignored_entry_regenerable(root, entry) for entry in entries)
 
 
 def _assess(ctx: RepoContext, reg: Registration, path: str) -> Item:
@@ -1060,21 +1115,36 @@ def _assess(ctx: RepoContext, reg: Registration, path: str) -> Item:
     # (branch refs and objects stay in the shared repository) — so the ignored
     # files are exactly the part of the tree this command could lose for good: a
     # `.env`, a local config, a nested repository with unpushed commits under an
-    # ignored `tmp/`. Ignored content therefore KEEPS the worktree. There is no
-    # build-cache vocabulary carve-out on purpose: a carve-out is a second
-    # classification to keep correct, and the operator can delete a cache dir
-    # deliberately in seconds; losing a secret cannot be undone.
+    # ignored `tmp/`. Ignored content therefore KEEPS the worktree.
+    #
+    # OPERATOR-APPROVED EXCEPTION (2026-12-26): a worktree whose ONLY ignored
+    # entries are known-regenerable build/runtime directories
+    # (:data:`REGENERABLE_IGNORED_NAMES` — `.venv`, `__pycache__`, `node_modules`,
+    # `dist`) is treated as if it had no ignored entries and continues through
+    # the remaining predicates below. The set is exactly the operator's approval
+    # and nothing wider: any other ignored name, a regular file carrying one of
+    # these names, a symlink other than `node_modules`, or a mixed set still
+    # KEEPs as `ignored-content`. Nested Git repositories are still caught by
+    # `nested_git` below, including one sitting inside an approved directory.
+    #
+    # `-z`: NUL-separated records carry the paths VERBATIM (no C-style quoting
+    # of non-ASCII or special characters), so the classifier below sees the
+    # real on-disk names. Rename/copy records (`X` != space) emit two NUL fields;
+    # the extra old-path field never starts with `!! ` (or, if it somehow does,
+    # the rename record beside it already counts as a change) and the tree is
+    # kept as `dirty` before ignored entries are judged.
     status = _run_git(
         path,
         "status",
         "--porcelain",
+        "-z",
         "--untracked-files=all",
         "--ignored",
         timeout=HEAVY_TIMEOUT_S,
     )
     if status.returncode != 0:
         return _keep(ctx, path, "uninspectable", "git status failed")
-    lines = [line for line in status.stdout.splitlines() if line.strip()]
+    lines = [line for line in status.stdout.split("\0") if line.strip()]
     changed = [line for line in lines if not line.startswith("!! ")]
     ignored = [line[3:] for line in lines if line.startswith("!! ")]
     if changed:
@@ -1085,7 +1155,7 @@ def _assess(ctx: RepoContext, reg: Registration, path: str) -> Item:
             f"{len(changed)} uncommitted/untracked change(s)",
             dirty_paths=len(changed),
         )
-    if ignored:
+    if ignored and not _ignored_entries_regenerable(path, ignored):
         shown = ", ".join(ignored[:5]) + (" …" if len(ignored) > 5 else "")
         return _keep(
             ctx,

@@ -557,6 +557,18 @@ export interface PendingAsk {
 	    ABSENT is not `false` here either: an older daemon omits it, and a reader
 	    must not withdraw an answer affordance it cannot vouch against. */
 	durable?: boolean;
+	/** Whether a paired phone's signed answer would count on THIS computer right
+	    now (`asks/answer_proof.mode_for`), from this computer's current operator
+	    anchor. Aggregate `GET /api/asks` rows only: a per-session projection
+	    carries the same forecast once at `SessionProjection.ask_proof` instead.
+	    Computed without waking or dialling the conversation, so a stopped row
+	    with a presence-backed anchor still says `counts: true`.
+
+	    ABSENT on an older daemon: read as UNKNOWN (`runtime_unsupported` when no
+	    matching session projection `ask_proof` block is available either),
+	    NEVER as `counts: true`. Still only a forecast — the reply's
+	    `answer_proof` is what happened. */
+	ask_proof?: AskProofBlock | null;
 	created_at: number;
 	expires_at: number;
 	timeout_s: number;
@@ -1193,7 +1205,7 @@ export interface Capabilities {
 	skill_invocation?: { available: boolean };
 	/** Creation keys are safe to replay only when this versioned contract is
 	    advertised. Older relays silently ignore unknown start-body fields. */
-	session_start?: { version: number; durable_idempotency: boolean; receipt_capacity: number; accept_starting?: boolean };
+	session_start?: { version: number; durable_idempotency: boolean; receipt_capacity: number; accept_starting?: boolean; prewarm?: boolean };
 }
 
 export type CommandOp =

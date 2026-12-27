@@ -1,0 +1,15 @@
+{
+  "relay.roles.aida": "Aida",
+  "relay.roles.architect": "架构师",
+  "relay.roles.coder": "程序员",
+  "relay.roles.copy_reviewer": "文案审查员",
+  "relay.roles.designer": "设计师",
+  "relay.roles.librarian": "Librarian",
+  "relay.roles.manager": "管理者",
+  "relay.roles.qa_tester": "QA测试员",
+  "relay.roles.reviewer": "代码审查员",
+  "relay.roles.scout": "探索者",
+  "relay.roles.task": "任务",
+  "relay.roles.tui_designer": "TUI设计师",
+  "relay.roles.ux_reviewer": "UX审查员"
+}

@@ -27,7 +27,9 @@ import { useRef } from "react";
 import { cn } from "../lib/cn";
 import { PANEL_FRACTION, columnCap } from "../lib/column";
 import { formatElapsed } from "../lib/format";
+import { roleLabel } from "../lib/role-label";
 import { navigate } from "../router";
+import { messageRuntime, useLocaleSnapshot } from "../store";
 import type { SubagentRow } from "../types";
 import { Disclosure, HELD_DIM } from "./ui/disclosure";
 
@@ -64,6 +66,9 @@ export function AgentRow({
 	onNavigate?: () => void;
 	showMetadata?: boolean;
 }) {
+	// Subscribe to locale moves so role labels repaint on a live language flip.
+	useLocaleSnapshot();
+	const label = roleLabel(messageRuntime.t, agent.agent);
 	return (
 		<button
 			type="button"
@@ -102,8 +107,8 @@ export function AgentRow({
 					<span className="break-words text-meta text-warning">{agent.model_label}</span>
 				) : null}
 				{showMetadata ? (
-					<span dir={contentDir(`${agent.agent}${agent.effort ? ` · ${agent.effort}` : ""}`)} className="truncate text-meta text-ink-dim">
-						{agent.agent}{agent.effort ? ` · ${agent.effort}` : ""}
+					<span dir={contentDir(label)} className="truncate text-meta text-ink-dim">
+						<bdi>{label}</bdi>{agent.effort ? ` · ${agent.effort}` : ""}
 					</span>
 				) : null}
 			</span>

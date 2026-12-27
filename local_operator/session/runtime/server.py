@@ -119,18 +119,22 @@ from local_operator.session.attachments import AttachmentStore
 # subscriber fold; it lives in a zero-import leaf so neither side re-spells it.
 from local_operator.session.delta_merge import mergeable_frame_key
 from local_operator.session.frontend_state import FRONTEND_CAPABILITY
-from local_operator.session.inline_ui import inline_ui_provider_login_opt_in
+from local_operator.session.inline_ui import (
+    inline_ui_image_grid_opt_in,
+    inline_ui_provider_login_opt_in,
+)
 from local_operator.session.inline_ui_text import (
+    INLINE_UI_IMAGE_GRID_V1,
     INLINE_UI_PROVIDER_LOGIN_V1,
     INLINE_UI_V1,
 )
 from local_operator.session.runtime import stall_watchdog
 from local_operator.session.runtime.inline_ui_egress import (
     LiveEventPayload,
-    filter_provider_carrier,
-    fit_provider_carrier,
+    fit_optional_carrier,
     inline_ui_retractions,
-    partition_provider_carrier,
+    partition_optional_carrier,
+    restore_optional_carrier,
     restore_provider_carrier,
     strip_durable_inline_ui_nulls,
     strip_null_inline_ui_rows,
@@ -877,11 +881,17 @@ def _provider_login_capable(conn: Any) -> bool:
     )
 
 
+def _image_grid_capable(conn: Any) -> bool:
+    """Base inline_ui capability AND authenticated image_grid negotiation."""
+    return bool(getattr(conn, "inline_ui", False) and getattr(conn, "inline_ui_image_grid", False))
+
+
 def _fit_daemon_inline_ui_messages(conn: Any, messages: dict[str, Any]) -> dict[str, Any]:
     carrier = {"inline_ui": {"version": 1, "messages": messages}}
-    fitted = fit_provider_carrier(
+    fitted = fit_optional_carrier(
         carrier,
-        capable=_provider_login_capable(conn),
+        provider_login=_provider_login_capable(conn),
+        image_grid=_image_grid_capable(conn),
         fit_base=lambda base: base,
         fits=lambda candidate: _frame_line_bytes(
             {"op": "inline_ui", "data": candidate["inline_ui"]}
@@ -3276,6 +3286,7 @@ class _ClientConn:
     inline_ui: bool = False
     #: Viewer AND owner AND base negotiation for provider-login placements only.
     inline_ui_provider_login: bool = False
+    inline_ui_image_grid: bool = False
     # Optional daemon sidecars are latest-by-row, not append-only events. Keep
     # tombstones here too: filling the base FIFO cannot strand a stale card.
     pending_inline_ui: dict[str, Any] = field(default_factory=dict)
@@ -3608,6 +3619,7 @@ def _fit_sync_history_inline_ui(
     *,
     original_frame: dict[str, Any] | None = None,
     provider_login: bool = False,
+    image_grid: bool = False,
 ) -> dict[str, Any] | None:
     sidecar = getattr(window, "_sync_inline_ui", None)
     if not sidecar:
@@ -3619,14 +3631,14 @@ def _fit_sync_history_inline_ui(
     # and optional provider placements must never cause loss of base siblings
     # that fit under ``_MAX_LINE_BYTES``. Partition and fit the base sidecar
     # first, omitting null-only rows left by filtering provider-only messages.
-    base_carrier = filter_provider_carrier({"inline_ui": sidecar}, capable=False)
+    base_carrier = partition_optional_carrier({"inline_ui": sidecar})[0]
     base_sidecar = strip_null_inline_ui_rows(base_carrier.get("inline_ui"))
     if base_sidecar is not None:
         page["inline_ui"] = base_sidecar
         if _frame_line_bytes(frame) > _MAX_LINE_BYTES:
             del page["inline_ui"]
             return original_frame
-    if not provider_login:
+    if not provider_login and not image_grid:
         return original_frame
     if original_frame is not None:
         original_data = original_frame.get("data")
@@ -3645,12 +3657,23 @@ def _fit_sync_history_inline_ui(
         **frame,
         "data": {**frame["data"], "display_history": {**page, "inline_ui": sidecar}},
     }
-    restored = restore_provider_carrier(
-        frame,
-        standalone_original,
-        capable=True,
-        fits=lambda candidate: _frame_line_bytes(candidate) <= _MAX_LINE_BYTES,
-    )
+    # Provider-only standalone sync keeps the exact legacy provider restorer;
+    # mixed optional restore runs only once image_grid joins the carrier.
+    if provider_login and not image_grid:
+        restored = restore_provider_carrier(
+            frame,
+            standalone_original,
+            capable=provider_login,
+            fits=lambda candidate: _frame_line_bytes(candidate) <= _MAX_LINE_BYTES,
+        )
+    else:
+        restored = restore_optional_carrier(
+            frame,
+            standalone_original,
+            provider_login=provider_login,
+            image_grid=image_grid,
+            fits=lambda candidate: _frame_line_bytes(candidate) <= _MAX_LINE_BYTES,
+        )
     restored_page = restored.get("data", {}).get("display_history")
     if isinstance(restored_page, dict):
         cleaned = strip_null_inline_ui_rows(restored_page.get("inline_ui"))
@@ -3934,6 +3957,7 @@ class RuntimeServer:
                 # Advertise only after every read path can refilter per viewer;
                 # direct mobile/TUI projections still declare no provider capability.
                 + [INLINE_UI_PROVIDER_LOGIN_V1]
+                + [INLINE_UI_IMAGE_GRID_V1]
                 + ([FRONTEND_CAPABILITY] if hasattr(handle, "subscribe_frontend") else [])
                 + (["completion-ack-v1"] if hasattr(handle, "acknowledge_attention") else [])
                 + (["display-history-window-v1"] if hasattr(handle, "history_page") else [])
@@ -5309,6 +5333,11 @@ class RuntimeServer:
                                     and _accepts_kw(subscribe, "inline_ui_provider_login")
                                 ):
                                     subscribe_kwargs["inline_ui_provider_login"] = True
+                                if (
+                                    INLINE_UI_IMAGE_GRID_V1 in self._record.capabilities
+                                    and _accepts_kw(subscribe, "inline_ui_image_grid")
+                                ):
+                                    subscribe_kwargs["inline_ui_image_grid"] = True
                             if _accepts_kw(subscribe, "has_viewers"):
                                 subscribe_kwargs["has_viewers"] = self._has_order_viewers
                             self._unsubscribe_events = await _maybe_await(
@@ -6000,6 +6029,10 @@ class RuntimeServer:
                         subscribe_frontend, "inline_ui_provider_login"
                     ):
                         options.update(inline_ui_provider_login_opt_in(True))
+                    if _image_grid_capable(conn) and _accepts_keyword(
+                        subscribe_frontend, "inline_ui_image_grid"
+                    ):
+                        options.update(inline_ui_image_grid_opt_in(True))
                 outcome = subscribe_frontend(on_update, **options)
                 if inspect.isawaitable(outcome):
                     outcome = await outcome
@@ -6108,10 +6141,11 @@ class RuntimeServer:
                 inline_ui_capable=conn.inline_ui,
                 desktop=conn.surface == "desktop",
                 **inline_ui_provider_login_opt_in(_provider_login_capable(conn)),
+                **inline_ui_image_grid_opt_in(_image_grid_capable(conn)),
             )
             if not conn.inline_ui:
                 sync_payload = _without_sync_inline_ui(sync_payload)
-            sync_payload, original_sync_payload = partition_provider_carrier(sync_payload)
+            sync_payload, original_sync_payload = partition_optional_carrier(sync_payload)
             served_window = _serve_peer_bounded_history(sync_payload, sync, conn.locality)
             # The sync frame carries the FIRST display page, so it is one of
             # the THREE places the audit fields reach the wire (the others are
@@ -6204,6 +6238,7 @@ class RuntimeServer:
                         served_window,
                         original_frame=original_sync_frame,
                         provider_login=_provider_login_capable(conn),
+                        image_grid=_image_grid_capable(conn),
                     )
                     or original_sync_frame
                 )
@@ -6217,10 +6252,11 @@ class RuntimeServer:
                     for pending in conn.frontend_pending
                     if (suffix := pending.after(conn.live_cut)) is not None
                 ]
-            sync_frame = restore_provider_carrier(
+            sync_frame = restore_optional_carrier(
                 sync_frame,
                 original_sync_frame,
-                capable=_provider_login_capable(conn),
+                provider_login=_provider_login_capable(conn),
+                image_grid=_image_grid_capable(conn),
                 fits=lambda candidate: oversized_frame_report(candidate, _MAX_LINE_BYTES) is None,
             )
             await self._send_to(conn, sync_frame)
@@ -6611,6 +6647,11 @@ class RuntimeServer:
             and frame.get("inline_ui_provider_login") is True
             and INLINE_UI_PROVIDER_LOGIN_V1 in self._record.capabilities
         )
+        inline_ui_image_grid = (
+            inline_ui
+            and frame.get("inline_ui_image_grid") is True
+            and INLINE_UI_IMAGE_GRID_V1 in self._record.capabilities
+        )
         conn = _ClientConn(
             writer=writer,
             kind=kind,
@@ -6629,6 +6670,7 @@ class RuntimeServer:
             # Do not inherit a request or relay's truthy substitute for the viewer's opt-in.
             inline_ui=inline_ui,
             inline_ui_provider_login=inline_ui_provider_login,
+            inline_ui_image_grid=inline_ui_image_grid,
             cwd_adoption=cwd_adoption,
             watch_gated_projections=watch_gated_projections,
             suppress_projections=suppress_projections,
@@ -9342,6 +9384,7 @@ class RuntimeServer:
                     input_capable=conn.input_metadata,
                     inline_ui_capable=conn.inline_ui,
                     inline_ui_provider_login_capable=_provider_login_capable(conn),
+                    inline_ui_image_grid_capable=_image_grid_capable(conn),
                     desktop=conn.surface == "desktop",
                     capabilities=conn.capabilities,
                     # Whether THIS connection PROVED it may loosen the gate,
@@ -11888,6 +11931,7 @@ class RuntimeServer:
         input_capable: bool = False,
         inline_ui_capable: bool = False,
         inline_ui_provider_login_capable: bool = False,
+        inline_ui_image_grid_capable: bool = False,
         desktop: bool = False,
         capabilities: frozenset[str] = frozenset(),
         may_loosen: bool | None = None,
@@ -12202,6 +12246,8 @@ class RuntimeServer:
                 capture, "inline_ui_provider_login"
             ):
                 options.update(inline_ui_provider_login_opt_in(True))
+            if inline_ui_image_grid_capable and _accepts_keyword(capture, "inline_ui_image_grid"):
+                options.update(inline_ui_image_grid_opt_in(True))
             outcome = capture(lambda _update: None, **options)
             subscription = cast(
                 FrontendSubscription, await outcome if inspect.isawaitable(outcome) else outcome
@@ -12212,10 +12258,11 @@ class RuntimeServer:
                     inline_ui_capable=inline_ui_capable,
                     desktop=desktop,
                     **inline_ui_provider_login_opt_in(inline_ui_provider_login_capable),
+                    **inline_ui_image_grid_opt_in(inline_ui_image_grid_capable),
                 )
                 if not inline_ui_capable:
                     payload = _without_sync_inline_ui(payload)
-                payload, original_payload = partition_provider_carrier(payload)
+                payload, original_payload = partition_optional_carrier(payload)
                 served_window = _serve_peer_bounded_history(payload, subscription.sync, locality)
                 # The THIRD wire route, and the one an old viewer uses most:
                 # ``AttachedSession._refresh_display_history`` calls this op on
@@ -12289,13 +12336,15 @@ class RuntimeServer:
                             served_window,
                             original_frame=original_response,
                             provider_login=inline_ui_provider_login_capable,
+                            image_grid=inline_ui_image_grid_capable,
                         )
                         or original_response
                     )
-                restored = restore_provider_carrier(
+                restored = restore_optional_carrier(
                     response,
                     original_response,
-                    capable=inline_ui_provider_login_capable,
+                    provider_login=inline_ui_provider_login_capable,
+                    image_grid=inline_ui_image_grid_capable,
                     fits=lambda candidate: (
                         oversized_frame_report(candidate, _MAX_LINE_BYTES) is None
                     ),
@@ -12324,13 +12373,15 @@ class RuntimeServer:
                 fetch, "inline_ui_provider_login"
             ):
                 options.update(inline_ui_provider_login_opt_in(True))
+            if inline_ui_image_grid_capable and _accepts_keyword(fetch, "inline_ui_image_grid"):
+                options.update(inline_ui_image_grid_opt_in(True))
             result = fetch(before, anchor, **options)
             payload = await result if inspect.isawaitable(result) else result
             # Same contract as the sync frame: a viewer that did not negotiate
             # the audit capability must not be handed fields its page model
             # forbids.
             if isinstance(payload, dict):
-                payload, original_payload = partition_provider_carrier(payload)
+                payload, original_payload = partition_optional_carrier(payload)
                 payload = strip_durable_inline_ui_nulls(payload)
                 from local_operator.session.history_window import (
                     strip_audit_fields,
@@ -12346,10 +12397,11 @@ class RuntimeServer:
                 strip_peer_cycle_fields(payload, peer_cycle_capable=peer_cycle_capable)
                 strip_input_metadata(payload, input_capable=input_capable)
                 payload = strip_durable_inline_ui_nulls(
-                    restore_provider_carrier(
+                    restore_optional_carrier(
                         payload,
                         original_payload,
-                        capable=inline_ui_provider_login_capable,
+                        provider_login=inline_ui_provider_login_capable,
+                        image_grid=inline_ui_image_grid_capable,
                         fits=lambda candidate: (
                             _frame_line_bytes(
                                 {"op": "result", "req": frame.get("req"), "data": candidate}
@@ -12487,9 +12539,10 @@ class RuntimeServer:
                         frame = {**frame, "data": {**data, "changes": clean_changes}}
         # The base fit runs before any optional provider is reconsidered. The
         # complete-candidate check spends only room left after that base fit.
-        frame = fit_provider_carrier(
+        frame = fit_optional_carrier(
             frame,
-            capable=_provider_login_capable(conn),
+            provider_login=_provider_login_capable(conn),
+            image_grid=_image_grid_capable(conn),
             fit_base=lambda base: fit_frame_for_wire(base, _MAX_LINE_BYTES),
             fits=lambda candidate: _frame_line_bytes(candidate) <= _MAX_LINE_BYTES,
         )

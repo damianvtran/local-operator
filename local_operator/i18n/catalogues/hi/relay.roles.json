@@ -1,0 +1,15 @@
+{
+  "relay.roles.aida": "Aida",
+  "relay.roles.architect": "आर्किटेक्ट",
+  "relay.roles.coder": "कोडर",
+  "relay.roles.copy_reviewer": "सामग्री समीक्षक",
+  "relay.roles.designer": "डिज़ाइनर",
+  "relay.roles.librarian": "लाइब्रेरियन",
+  "relay.roles.manager": "मैनेजर",
+  "relay.roles.qa_tester": "QA टेस्टर",
+  "relay.roles.reviewer": "कोड समीक्षक",
+  "relay.roles.scout": "अन्वेषक",
+  "relay.roles.task": "कार्य",
+  "relay.roles.tui_designer": "TUI डिज़ाइनर",
+  "relay.roles.ux_reviewer": "UX समीक्षक"
+}

@@ -1047,7 +1047,7 @@ async def test_session_h2_visual_only_step230_skip_zero_target_skip_and_uncapped
         cwd=str(ws),
         system_blocks_provider=lambda: ["stable", "env"],
     )
-    sess_zero.set_completion_verification("auto", strategy="deterministic")
+    sess_zero.set_completion_verification("auto", strategy="cold_critic")
     try:
         await sess_zero.prompt("Perform GUI check.")
     finally:
@@ -1074,7 +1074,7 @@ async def test_session_h2_visual_only_step230_skip_zero_target_skip_and_uncapped
         cwd=str(empty_ws),
         system_blocks_provider=lambda: ["stable", "env"],
     )
-    sess_empty.set_completion_verification("auto", strategy="deterministic")
+    sess_empty.set_completion_verification("auto", strategy="cold_critic")
     try:
         await sess_empty.prompt("Inspect empty sandbox.")
     finally:
@@ -1120,7 +1120,7 @@ async def test_session_h2_visual_only_step230_skip_zero_target_skip_and_uncapped
         cwd=str(ws),
         system_blocks_provider=lambda: ["stable", "env"],
     )
-    sess_nv.set_completion_verification("auto", strategy="deterministic")
+    sess_nv.set_completion_verification("auto", strategy="cold_critic")
     try:
         await sess_nv.prompt("Write notes.txt.")
     finally:
@@ -1169,7 +1169,7 @@ async def test_session_h2_visual_only_step230_skip_zero_target_skip_and_uncapped
         cwd=str(ws),
         system_blocks_provider=lambda: ["stable", "env"],
     )
-    sess_230.set_completion_verification("auto", strategy="deterministic")
+    sess_230.set_completion_verification("auto", strategy="cold_critic")
     try:
         await sess_230.prompt("Create plot.png.")
     finally:
@@ -1400,7 +1400,7 @@ async def test_guest_worker_serializes_gen22_verifier_observability_fields(
         config_dir=str(tmp_path / "cfg_gw22_inner"),
         cwd=str(ws),
         completion_verification="auto",
-        completion_verification_strategy="deterministic",
+        completion_verification_strategy="cold_critic",
         verifier_rounds=0,
         warm_audit_rounds=0,
     )
@@ -1416,7 +1416,7 @@ async def test_guest_worker_serializes_gen22_verifier_observability_fields(
             cwd=str(ws),
             system_blocks_provider=lambda: ["stable", "env"],
         )
-        sess.set_completion_verification("auto", strategy="deterministic")
+        sess.set_completion_verification("auto", strategy="cold_critic")
         try:
             yield sess
         finally:
