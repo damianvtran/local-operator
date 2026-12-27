@@ -5125,9 +5125,10 @@ class RuntimeServer:
             )
             port = self._server.sockets[0].getsockname()[1]
             self._record.control_port = port
-            # Best-effort background courier key push once we are listening;
-            # never awaited here so boot never blocks on `lop mobile` running.
-            self._schedule_courier_key_push(immediate=True)
+            # Courier key push is LAZY, never scheduled at listen/boot: plain
+            # local/TUI runtimes have no `lop mobile` daemon and must not touch
+            # UDS sockets at boot. Daemon attach (`kind == "daemon"`) and later
+            # triggers schedule it once a daemon is actually present.
             # F2: the app's signature-attestation listener, bound BEFORE the
             # record is published so a client that finds the record can dial
             # it. Additive and never a boot gate: without it desktop answers
@@ -8163,12 +8164,12 @@ class RuntimeServer:
     ) -> None:
         """Coalesced single-flight push of the courier key to the local daemon."""
         # Coalesced single-flight push of the courier key to the local daemon.
-        # Never blocks the event loop or ``_serve`` startup on the daemon being up:
-        # all socket/``lsof``/``/proc`` work runs in ``asyncio.to_thread``. Each new
-        # daemon connection's writer pushes immediately once (self-heal on redial);
-        # repeated projection/prompt churn after a success is rate-limited to one
-        # push per 3 s, while failed pushes (daemon not up yet) retry on a bounded
-        # sub-second backoff and wake immediately on ``immediate=True``.
+        # Never blocks the event loop on the daemon being up: socket/``lsof``/
+        # ``/proc`` work runs in ``asyncio.to_thread`` after a UDS existence stat.
+        # Each new daemon connection's writer pushes immediately once (self-heal
+        # on redial); repeated churn after a success is rate-limited to 3 s, and
+        # failed pushes retry sub-second ONLY while the UDS socket file exists
+        # (daemon running). Missing UDS exits cleanly with zero socket calls.
         try:
             if self._closed.is_set():
                 return
@@ -8199,6 +8200,24 @@ class RuntimeServer:
         with contextlib.suppress(asyncio.TimeoutError):
             await asyncio.wait_for(self._loc_courier_wake.wait(), timeout=max(0.01, delay))
 
+    def _courier_uds_present(self) -> bool:
+        """Whether the local daemon's courier bootstrap endpoint exists."""
+        # Stat-only POSIX gate: never `connect` a UDS path that is absent (ENOENT
+        # churn tripped UI isolation tripwires and wasted retries on idle
+        # runtimes with no daemon). Windows named pipes have no filesystem inode;
+        # daemon-attach and writer-gated `_push_soon` keep those pushes lazy.
+        if os.name == "nt":
+            return True
+        try:
+            cfg_root = getattr(self, "_config_root", None)
+            if cfg_root is None:
+                from local_operator.paths import config_dir as _cd
+
+                cfg_root = _cd()
+            return os.path.exists(courier_auth.posix_socket_path(cfg_root))
+        except Exception:  # noqa: BLE001 — stat failure means do not connect
+            return False
+
     async def _courier_push_loop(self) -> None:
         try:
             while not self._closed.is_set():
@@ -8220,9 +8239,14 @@ class RuntimeServer:
                     if not self._loc_courier_pending:
                         return
                 else:
+                    if not self._courier_uds_present():
+                        # No daemon UDS bound: stop with zero background work.
+                        # Daemon attach (`kind == "daemon"`) or next immediate
+                        # trigger starts a fresh loop once the daemon is up.
+                        return
                     self._loc_courier_failures += 1
-                    # Daemon UDS not bound yet or transient lookup timeout: short
-                    # bounded backoff (0.15 s .. 1.0 s) until daemon appears.
+                    # Daemon UDS bound but transient push/lookup failure: short
+                    # bounded backoff (0.15 s .. 1.0 s) until push lands.
                     delay = min(1.0, 0.15 * (2 ** min(self._loc_courier_failures - 1, 3)))
                     await self._courier_wait_or_wake(delay)
         except asyncio.CancelledError:
@@ -8232,6 +8256,8 @@ class RuntimeServer:
 
     async def _courier_push_once(self) -> bool:
         try:
+            if not self._courier_uds_present():
+                return False
             cfg_root = getattr(self, "_config_root", None)
             if cfg_root is None:
                 from local_operator.paths import config_dir as _cd
@@ -13211,9 +13237,11 @@ class RuntimeServer:
         # event. Recheck here so shutdown cannot create new work behind itself.
         if self._closed.is_set():
             return
-        # Location prompt publish (and other state changes) reach us through the
-        # handle subscription; coalesced inside so prompt churn costs no traffic.
-        self._schedule_courier_key_push()
+        # Only wake courier push once a daemon writer has attached (or a push is
+        # already pending): plain local/TUI projection churn with no daemon must
+        # never spawn push tasks or touch sockets.
+        if self._loc_courier_last_writer is not None or self._loc_courier_pending:
+            self._schedule_courier_key_push()
         if self._push_scheduled:
             # Coalesced, never dropped: the in-flight push owes one more.
             self._push_dirty = True

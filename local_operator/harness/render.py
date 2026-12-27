@@ -76,6 +76,7 @@ from local_operator.harness.message_types import (
     TEAM_BRIDGE_MESSAGE_TYPE,
     TEAM_BRIDGE_TRANSFER_NOTICE_MESSAGE_TYPE,
     TODO_REMINDER_MESSAGE_TYPE,
+    location_response_text,
 )
 from local_operator.harness.rows import gate_timeout_subject, gate_waited_text
 from local_operator.harness.types import (
@@ -463,22 +464,7 @@ def _default_convert_to_llm(
             # a person answer to a gate, so never attach OPERATOR_ANSWER_KEY.
             # Text is broker-authored and coordinate-free (handle + ids only).
             details = message.details if isinstance(message.details, dict) else {}
-            text = details.get("text")
-            if not isinstance(text, str) or not text.strip():
-                status = str(details.get("status") or "closed")
-                req_id = str(details.get("request_id") or "")
-                handle = str(details.get("handle") or "")
-                if status == "ready" and handle:
-                    text = (
-                        f"[location-response] status=ready request_id={req_id} handle={handle}. "
-                        f'Call places with near="handle:{handle}" '
-                        "to finish the earlier request now."
-                    )
-                else:
-                    text = (
-                        f"[location-response] status={status} request_id={req_id}; "
-                        "no coordinates delivered."
-                    )
+            text = location_response_text(details)
             rendered = _injected_user_message(text, message.id)
             if getattr(message, "_ephemeral", False):
                 rendered._ephemeral = True

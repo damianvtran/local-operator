@@ -230,7 +230,13 @@ def test_wire_bytes_are_unchanged_for_the_same_projection() -> None:
 #: reads the missing keys as "not streaming, nothing queued, not accepting
 #: input" — the row's own defaults, which a runtime that predates the composer
 #: also emits — so this is a re-pin, not a format break.
-_EXPECTED_DEGRADED_FRAME_DIGEST = "572cf18562b54d571612134c43470c0b961ff8f1202908dc60031806c3e9eed2"
+#: Re-pinned again for PR #5964's ``location_prompt`` key on ``SessionProjection``
+#: (location prompt card mirrored into phone projection frames): the frame gained
+#: exactly one defaulted top-level key ``location_prompt`` (``None`` when unset).
+#: Verified the same way: dropping ``location_prompt`` from the new frame
+#: reproduces ``572cf185...`` byte for byte, so no other key, value, tier order,
+#: or truncation bound moved — additive by design, not a format break.
+_EXPECTED_DEGRADED_FRAME_DIGEST = "322509d5bfeab262528333bee505b44f28564d1584a81b8a3d31a41e1d400c14"
 
 
 # ---------------------------------------------------------------------------

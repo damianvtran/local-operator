@@ -7819,7 +7819,12 @@ class MobileDaemon:
         finally:
             self._pending_reqs.pop((pid, req), None)
         if reply.get("op") == "error":
-            if str(reply.get("error_code") or "") == "operator_authority_required":
+            if (
+                op in ("location_provide", "location_cancel")
+                and str(reply.get("error_code") or "") == "operator_authority_required"
+            ):
+                # Only courier location ops map to CourierRemoteError's 403 hint;
+                # non-location ops keep admission_error's OperatorAuthorityRequired.
                 raise courier_auth.CourierRemoteError("operator_authority_required", 403)
             # A TYPED refusal when the frame names one, so the phone's HTTP layer
             # can carry the copy verbatim (its ``ValueError`` arm answers 422) and
@@ -9423,24 +9428,37 @@ def _rebuilt_json_request(request: Any, payload: dict[str, Any]) -> Any:
 
 async def _local_command_cold_paths(
     *,
-    accept_waking: Any = None,
-    answer: Any = None,
-    body: Any = None,
-    detail: Any = None,
-    dropped_proof: Any = None,
-    entry: Any = None,
-    op: Any = None,
-    outcome: Any = None,
-    resolved: Any = None,
-    session_id: Any = None,
-    receipt: Any = None,
-    daemon: Any = None,
-    uploads: Any = None,
-    relay_root: Any = None,
-    _answer_cold: Any = None,
-    config_dir: Any = None,
+    accept_waking: Any,
+    answer: Any,
+    body: Any,
+    detail: Any,
+    dropped_proof: Any,
+    entry: Any,
+    op: Any,
+    outcome: Any,
+    resolved: Any,
+    session_id: Any,
+    receipt: Any,
+    daemon: Any,
+    uploads: Any,
+    relay_root: Any,
+    _answer_cold: Any,
+    config_dir: Any,
 ) -> Any:
     """Cold-start prompt and cold ask-answer branches."""
+    # Every dependency is keyword-only REQUIRED (no `= None` defaults): when they
+    # defaulted to None, a call site omitting 5 closure values type-checked under
+    # `Any` and crashed at runtime (`daemon=None`, `config_dir=None()`). Required
+    # keywords make omission an immediate TypeError and a pyright error.
+    # `config_dir` is a zero-arg callable (`_forward_config_dir`), matching the
+    # former inline `config_dir()` calls from `local_operator.paths`.
+    # Both names below were LOCAL imports of the enclosing scope before extraction
+    # (module top has `ContinuationCommand` only under TYPE_CHECKING, and
+    # `JSONResponse` only inside `build_app`), so import them here at call time.
+    from starlette.responses import JSONResponse
+
+    from local_operator.mobile.types import ContinuationCommand
+
     if op == "prompt" and (starting := daemon.start_receipts().starting.get(session_id)):
         from local_operator.mobile.attach_client import fit_request_frame
         from local_operator.wakes.spooled import await_spool_write
@@ -13682,6 +13700,11 @@ def build_app(daemon: MobileDaemon):
                 resolved=resolved,
                 session_id=session_id,
                 receipt=receipt,
+                daemon=daemon,
+                uploads=uploads,
+                relay_root=relay_root,
+                _answer_cold=_answer_cold,
+                config_dir=_forward_config_dir,
             )
             if _cold_r is not None:
                 return _cold_r

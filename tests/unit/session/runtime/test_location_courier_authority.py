@@ -860,3 +860,95 @@ def test_daemon_loopback_port_reads_values_mapping_and_rejects_invalid(
 
     (tmp_path / "config.yml").write_text(yaml.safe_dump(doc), encoding="utf-8")
     assert courier_auth.daemon_loopback_port(tmp_path) == expected
+
+
+@pytest.mark.asyncio
+async def test_no_daemon_boot_and_churn_never_touch_courier_uds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Lazy push: plain local runtime with no daemon UDS does zero socket connects.
+
+    Guards the TUI startup isolation failure (`test_retirement_float_row_real_app`
+    tripping `socket.socket.connect` via `courier_auth.push_key_to_daemon`).
+    """
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    (tmp_path / "home").mkdir(exist_ok=True)
+    assert not os.path.exists(courier_auth.posix_socket_path(tmp_path))
+
+    push_calls: list[dict[str, Any]] = []
+    uds_connects: list[Any] = []
+    real_connect = socket.socket.connect
+
+    def spy_push_key_to_daemon(**kw: Any) -> bool:
+        push_calls.append(kw)
+        return False
+
+    def guard_connect(self: socket.socket, address: Any) -> Any:
+        if self.family == socket.AF_UNIX:
+            uds_connects.append(address)
+            raise AssertionError(f"unsolicited UDS connect: {address}")
+        return real_connect(self, address)
+
+    monkeypatch.setattr(courier_auth, "push_key_to_daemon", spy_push_key_to_daemon)
+    monkeypatch.setattr(socket.socket, "connect", guard_connect)
+
+    live = await _serve(tmp_path, operator_cap=None, operator_anchor=None)
+    try:
+        runtime = live.runtime
+        assert runtime._loc_courier_inflight is None
+        for _ in range(3):
+            runtime._push_soon()
+        await asyncio.sleep(0.2)
+        assert runtime._loc_courier_inflight is None
+        assert await runtime._courier_push_once() is False
+        assert push_calls == []
+        assert uds_connects == []
+    finally:
+        await live.close(tmp_path)
+
+
+@pytest.mark.asyncio
+async def test_courier_push_loop_exits_without_socket_and_pushes_when_present(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Push loop exits cleanly when UDS absent; daemon UDS present pushes key."""
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    (tmp_path / "home").mkdir(exist_ok=True)
+
+    push_calls: list[dict[str, Any]] = []
+
+    def spy_push_key_to_daemon(**kw: Any) -> bool:
+        push_calls.append(kw)
+        return True
+
+    monkeypatch.setattr(courier_auth, "push_key_to_daemon", spy_push_key_to_daemon)
+
+    live = await _serve(tmp_path, operator_cap=None, operator_anchor=None)
+    dm = None
+    try:
+        runtime = live.runtime
+        # No UDS socket file on disk: immediate schedule exits loop without pushing.
+        runtime._schedule_courier_key_push(immediate=True)
+        task = runtime._loc_courier_inflight
+        assert task is not None
+        await asyncio.wait_for(asyncio.shield(task), timeout=2.0)
+        assert push_calls == []
+
+        # Bind real daemon UDS bootstrap listener -> push runs and sends RAM key.
+        from local_operator.mobile.daemon import MobileDaemon
+
+        dm = MobileDaemon(port=0, password="pw")
+        assert await dm.start_location_courier_bootstrap()
+        assert runtime._courier_uds_present() is True
+        assert await runtime._courier_push_once() is True
+        assert len(push_calls) == 1
+        assert push_calls[0]["key"] == runtime._location_courier_key
+        assert len(push_calls[0]["key"]) == 32
+        assert push_calls[0]["session_id"] == str(live.record.session_id)
+        assert Path(push_calls[0]["config_dir"]) == Path(runtime._config_root)
+    finally:
+        if dm is not None:
+            await dm.close_location_courier_bootstrap()
+        await live.close(tmp_path)
