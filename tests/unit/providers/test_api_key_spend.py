@@ -1287,5 +1287,6 @@ async def test_oauth_subscription_rows_and_native_key_spend_untouched(
             client, "openrouter", api_key="sk-or-key", account_ref="acctref_key_A"
         )
     assert got is native_or
+    assert got is not None
     assert got.spend_run_rate is not None and got.spend_run_rate.basis == "openrouter_counter"
     assert [lim.id for lim in got.limits] == ["openrouter:spend"]

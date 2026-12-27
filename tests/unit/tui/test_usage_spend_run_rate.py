@@ -683,7 +683,9 @@ class _CssDockApp(App[None]):
 
     def __init__(self, dock_height: int = 1) -> None:
         super().__init__()
-        self.CSS = f"""
+        # Assign on the class because Textual declares ``App.CSS`` as a ClassVar;
+        # instance-level assignment raises pyright's reportAttributeAccessIssue.
+        type(self).CSS = f"""
         #usage-host {{ height: auto; max-height: 100%; }}
         #fake-dock {{
             dock: bottom;
