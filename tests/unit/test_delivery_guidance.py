@@ -67,10 +67,15 @@ def _fields(**overrides):
 # (routing full checklists to `guide://design`, `skill://frontend-design`, and
 # `skill://design-qa`). Measured 6924 chars (well below the 8000 desktop cap),
 # so 5650 -> 7000; `ux-reviewer` compressed to stay within its 4650 budget (4590).
+# Review economy, round 2 (2026-12-27): the manager seed gained the orient-verify
+# boundary (replacing "use your tools freely for reading") and the one-lane-job
+# rule (+452 measured with `len(body.split('---', 2)[2])`: 4042 -> 4494), so
+# 4050 -> 4600. The reviewer gained the round-2 delta-check naming (+204:
+# 2781 -> 2985) and keeps a buffer: 3000 -> 3100. Coder measured 2308 of 2400.
 BUDGETS = {
     "coder": 2400,
-    "reviewer": 3000,
-    "manager": 4050,
+    "reviewer": 3100,
+    "manager": 4600,
     "designer": 5700,
     "ux-reviewer": 4650,
     "aida": 8000,
@@ -179,7 +184,15 @@ def test_delivery_authority_keeps_cost_and_safety_controls_together():
     # read as a heavy job in another lane's resource check, blocking that lane.
     # Ratcheted down 13100 -> 10700 after trimming redundant prose and war stories
     # while adding Judgment, simplicity & efficiency (measured 10408 chars).
-    assert len(policy) < 10700
+    #
+    # Raised to 12700 for the review-economy rewrite (+1928 measured with
+    # `len(read_text())`, 10502 -> 12430): "2 waves max" was stated in six places
+    # but nothing named what a post-wave-2 check IS (a delta check, a later pass
+    # of round 2), that the lane resumes its own jobs instead of respawning a
+    # fresh coder per round, the convergence checkpoint, gate parity, or the
+    # manager's orient-verify boundary. PR #5964 spent 8 numbered rounds and 27
+    # subagents on one PR without them. Trim prose, not these definitions.
+    assert len(policy) < 12700
     flat = " ".join(policy.split())
     assert "review/QA/design/UX are `task` subagents, on mesh nodes too" in flat
     assert "`guide://sessions`" in flat

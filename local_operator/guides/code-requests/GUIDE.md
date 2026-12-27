@@ -36,6 +36,14 @@ guessed at**. A verdict that cannot be classified is reported as unstated, not
 invented. Comment author is never used to judge independence (the account is
 shared — the `Reviewer:` text is, and is reported verbatim).
 
+A review lane shows its newest round, how many rounds it has used and how many
+review passes it has: the round number is the wave count (guide://delivery), so
+a later pass at the same round number — `### Agent review — round 2 (delta
+check)` — is a delta check of that wave recorded as a later pass, not a new
+wave. Remediation comments are not review passes. More than two rounds is
+labelled `over the 2-wave budget`; a lane with one round and one pass prints
+neither count.
+
 ## Supported hosts
 
 | Host | Fetch |
