@@ -3562,6 +3562,11 @@ _NATIVE_SPEND_FETCHER_KINDS = frozenset(
     }
 )
 
+#: Native API-key fetcher kinds that return wallet balance only, not spend.
+#: Local per-key ``billed`` ledger spend complements them without duplicating
+#: native vendor spend rows (unlike OpenRouter's ``Key spend`` or Radient spend).
+_NATIVE_BALANCE_ONLY_API_KINDS = frozenset({"deepseek-balance", "moonshot-balance"})
+
 
 def _metered_spend_row(storage_id: str, ledger: Any) -> UsageLimit:
     """Non-quota spend row mirroring Radient's ``Key spend`` row shape.
@@ -3895,8 +3900,24 @@ async def fetch_usage(
                 account_ref=account_ref,
                 allow_plan_label_for_priced=None,
             )
-        # Native API-key routes (OpenRouter, Radient spend, DeepSeek/Moonshot
-        # balance, Z.AI quota) keep their native report and failure semantics.
+        if api_kind in _NATIVE_BALANCE_ONLY_API_KINDS:
+            report = await _run_fetcher(client, api_kind, api_key, account_id)
+            if report is None:
+                # Preserve native failure semantics: never overwrite
+                # ``UsageCacheStore`` last-good with a ledger-only substitute.
+                return None
+            # ``account_id`` stays None here: ``account_ref`` (when the controller
+            # resolved one for this non-OAuth row) or ``secret`` identifies this
+            # exact stored API key in ``resolve_metered_key_scope``.
+            return await _augment_oauth_report_with_api_key_spend(
+                report,
+                storage_id,
+                t_ref_ms=report.fetched_at,
+                account_ref=account_ref,
+                secret=api_key,
+            )
+        # Native spend API-key routes (OpenRouter, Radient spend) keep their
+        # native report and failure semantics without local ledger duplication.
         return await _run_fetcher(client, api_kind, api_key, account_id)
 
     # Generic final fallback for metered providers without a native quota route

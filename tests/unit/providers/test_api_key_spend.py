@@ -1719,3 +1719,384 @@ async def test_fetch_one_real_fetch_usage_isolates_multi_key_ledger_spend(
     assert rep_b_default_route is not None and rep_b_default_route.spend_run_rate is not None
     assert rep_b_default_route.spend_run_rate.scope == "key"
     assert math.isclose(rep_b_default_route.spend_run_rate.daily_usd, 960.0, rel_tol=0.05)
+
+
+# ---------------------------------------------------------------------------
+# Native balance-only API-key routes (DeepSeek, Moonshot/Kimi) + ledger run rate
+# ---------------------------------------------------------------------------
+
+
+def _seed_balance_api_key_store(
+    provider: str,
+    secret: str,
+    ledger_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[Any, str]:
+    """Real ``AuthStore`` holding ONLY one ``api_key`` row, shared for scope lookup."""
+    import local_operator.providers.auth_store as auth_mod
+    from local_operator.providers.auth_store import AuthStore
+
+    cfg_dir = Path(os.environ["LOCAL_OPERATOR_CONFIG_DIR"])
+    store = AuthStore(db_path=ledger_env.parent / f"auth-{provider}.db", config_dir=cfg_dir)
+    row = store.upsert_credential(provider, {"type": "api_key", "key": secret})
+    ref = store._account_ref_for_row(row)
+    assert isinstance(ref, str) and ref
+    monkeypatch.setattr(auth_mod, "shared_auth_store", lambda *a, **k: store)
+    return store, ref
+
+
+def _patch_controller_transport(monkeypatch: pytest.MonkeyPatch, handler: Any) -> None:
+    """Give ``ProviderController.fetch_usage``'s own ``AsyncClient`` a mock transport."""
+    from types import SimpleNamespace
+
+    transport = httpx.MockTransport(handler)
+    monkeypatch.setattr(
+        "local_operator.providers.controller.httpx",
+        SimpleNamespace(AsyncClient=lambda: httpx.AsyncClient(transport=transport)),
+    )
+
+
+def _assert_target_key_spend(
+    rep: UsageReport | None,
+    storage_id: str,
+    expected_30d_usd: float,
+    expected_daily_usd: float,
+    ledger_env: Path,
+    ref: str,
+) -> None:
+    assert rep is not None
+    row_id = f"{storage_id}:key-spend"
+    ids = [lim.id for lim in rep.limits]
+    assert ids.count(row_id) == 1
+    spend_row = next(lim for lim in rep.limits if lim.id == row_id)
+    assert spend_row.label == "API key spend"
+    assert spend_row.amount.used == pytest.approx(expected_30d_usd, abs=1e-6)
+    rate = rep.spend_run_rate
+    assert rate is not None
+    assert rate.scope == "key" and rate.basis == "api_ledger"
+    assert math.isclose(rate.daily_usd, expected_daily_usd, rel_tol=0.1)
+    expected = read_metered_ledger_spend(
+        (storage_id,), rep.fetched_at, db_path=ledger_env, account_ref=(ref,), scope="key"
+    )
+    assert expected is not None and expected.run_rate is not None
+    assert math.isclose(rate.daily_usd, expected.run_rate.daily_usd, rel_tol=1e-9)
+    assert math.isclose(rate.monthly_usd, expected.run_rate.monthly_usd, rel_tol=1e-9)
+
+
+@pytest.mark.asyncio
+async def test_fetch_usage_deepseek_balance_route_attaches_per_key_spend(
+    ledger_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_operator.providers import controller as controller_mod
+    from local_operator.providers.usage_cache import UsageCacheStore
+
+    now_ms = int(time.time() * 1000)
+    secret = os.environ.get("LOP_TEST_FIXTURE_KEY", "fixture-deepseek-balance-key")
+    store, ref = _seed_balance_api_key_store("deepseek", secret, ledger_env, monkeypatch)
+    _write_calls(
+        ledger_env,
+        _steady_billed_rows("deepseek", now_ms, hours=96, hourly_usd=2.5, account_ref=ref)
+        + _steady_billed_rows(
+            "deepseek", now_ms, hours=96, hourly_usd=40.0, account_ref="other-key"
+        )
+        + _steady_billed_rows("deepseek", now_ms, hours=96, hourly_usd=100.0, account_ref=None)
+        + _steady_billed_rows(
+            "deepseek",
+            now_ms,
+            hours=96,
+            hourly_usd=70.0,
+            billing_basis=BASIS_SUBSCRIPTION,
+            account_ref=ref,
+        ),
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url == httpx.URL(usage_mod.DEEPSEEK_BALANCE_URL)
+        return httpx.Response(
+            200,
+            json={
+                "is_available": True,
+                "balance_infos": [
+                    {
+                        "currency": "USD",
+                        "total_balance": "250.50",
+                        "granted_balance": "0.50",
+                        "topped_up_balance": "250.00",
+                    }
+                ],
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    _patch_controller_transport(monkeypatch, handler)
+    cache = UsageCacheStore(tmp_path / "usage_cache_deepseek.db")
+    try:
+        async with httpx.AsyncClient(transport=transport) as client:
+            rep = await usage_mod.fetch_usage(client, "deepseek", api_key=secret)
+        assert rep is not None and rep.provider == "deepseek"
+        ids = [lim.id for lim in rep.limits]
+        assert "deepseek:balance:usd" in ids
+        bal = next(lim for lim in rep.limits if lim.id == "deepseek:balance:usd")
+        assert bal.label == "Balance (USD)" and bal.amount.remaining == 250.5
+        _assert_target_key_spend(rep, "deepseek", 240.0, 60.0, ledger_env, ref)
+
+        # Exact TUI /usage and desktop path: real ProviderController on real AuthStore
+        # holding ONLY that api_key row (no OAuth identity).
+        ctrl = controller_mod.ProviderController(
+            cast(Any, store), login_callbacks=None, usage_cache=cache
+        )
+        reports = await ctrl.fetch_usage(["deepseek"], force_refresh=True)
+        assert len(reports) == 1 and reports[0].provider == "deepseek"
+        cids = [lim.id for lim in reports[0].limits]
+        assert "deepseek:balance:usd" in cids
+        _assert_target_key_spend(reports[0], "deepseek", 240.0, 60.0, ledger_env, ref)
+    finally:
+        cache.close()
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_fetch_usage_kimi_balance_route_attaches_per_key_spend(
+    ledger_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_operator.providers import controller as controller_mod
+    from local_operator.providers.usage_cache import UsageCacheStore
+
+    # Production analytics stamps calls.provider = credential_provider_id("kimi") == "kimi",
+    # which equals canonical_storage_provider("kimi") and report.provider on moonshot-balance.
+    assert canonical_storage_provider("kimi") == "kimi"
+    assert usage_mod._FETCHERS["kimi"][1] == "moonshot-balance"
+
+    now_ms = int(time.time() * 1000)
+    secret = os.environ.get("LOP_TEST_FIXTURE_KEY", "fixture-kimi-balance-key")
+    store, ref = _seed_balance_api_key_store("kimi", secret, ledger_env, monkeypatch)
+    _write_calls(
+        ledger_env,
+        _steady_billed_rows("kimi", now_ms, hours=96, hourly_usd=1.5, account_ref=ref)
+        + _steady_billed_rows(
+            "kimi", now_ms, hours=96, hourly_usd=50.0, account_ref="other-kimi-key"
+        )
+        + _steady_billed_rows("kimi", now_ms, hours=96, hourly_usd=80.0, account_ref=None),
+    )
+
+    seen_hosts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_hosts.append(request.url.host)
+        assert request.url.path.endswith("/users/me/balance")
+        return httpx.Response(
+            200,
+            json={
+                "data": {"available_balance": 88.0, "voucher_balance": 8.0, "cash_balance": 80.0}
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    _patch_controller_transport(monkeypatch, handler)
+    cache = UsageCacheStore(tmp_path / "usage_cache_kimi.db")
+    try:
+        async with httpx.AsyncClient(transport=transport) as client:
+            rep = await usage_mod.fetch_usage(client, "kimi", api_key=secret)
+        assert rep is not None and rep.provider == "kimi"
+        ids = [lim.id for lim in rep.limits]
+        assert "kimi:balance" in ids
+        bal = next(lim for lim in rep.limits if lim.id == "kimi:balance")
+        assert bal.amount.remaining == 88.0
+        _assert_target_key_spend(rep, "kimi", 144.0, 36.0, ledger_env, ref)
+
+        ctrl = controller_mod.ProviderController(
+            cast(Any, store), login_callbacks=None, usage_cache=cache
+        )
+        reports = await ctrl.fetch_usage(["kimi"], force_refresh=True)
+        assert len(reports) == 1 and reports[0].provider == "kimi"
+        assert "kimi:balance" in [lim.id for lim in reports[0].limits]
+        _assert_target_key_spend(reports[0], "kimi", 144.0, 36.0, ledger_env, ref)
+        assert seen_hosts and all(host == "api.moonshot.cn" for host in seen_hosts)
+    finally:
+        cache.close()
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_fetch_usage_deepseek_balance_without_per_key_spend_unchanged(
+    ledger_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now_ms = int(time.time() * 1000)
+    secret = os.environ.get("LOP_TEST_FIXTURE_KEY", "fixture-deepseek-empty-ledger-key")
+    store, ref = _seed_balance_api_key_store("deepseek", secret, ledger_env, monkeypatch)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "is_available": True,
+                "balance_infos": [{"currency": "USD", "total_balance": "42.00"}],
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    try:
+        async with httpx.AsyncClient(transport=transport) as client:
+            # 1. No ledger DB / zero rows at all -> native balance only.
+            rep_empty = await usage_mod.fetch_usage(client, "deepseek", api_key=secret)
+
+            # 2. Subscription-only rows for this key plus decoy billed rows for other/NULL ref.
+            _write_calls(
+                ledger_env,
+                _steady_billed_rows(
+                    "deepseek",
+                    now_ms,
+                    hours=48,
+                    hourly_usd=9.0,
+                    billing_basis=BASIS_SUBSCRIPTION,
+                    account_ref=ref,
+                )
+                + _steady_billed_rows(
+                    "deepseek", now_ms, hours=48, hourly_usd=40.0, account_ref="other-key"
+                )
+                + _steady_billed_rows(
+                    "deepseek", now_ms, hours=48, hourly_usd=100.0, account_ref=None
+                ),
+            )
+            rep_other_and_null = await usage_mod.fetch_usage(client, "deepseek", api_key=secret)
+            rep_explicit_ref = await usage_mod.fetch_usage(
+                client, "deepseek", api_key=secret, account_ref=ref
+            )
+
+            # 3. Unstored (env) key with only other-key/NULL billed rows: never sum pool as key.
+            rep_unstored = await usage_mod.fetch_usage(
+                client, "deepseek", api_key="fixture-unstored-env-key"
+            )
+
+        for rep in (rep_empty, rep_other_and_null, rep_explicit_ref, rep_unstored):
+            assert rep is not None and rep.provider == "deepseek"
+            assert [lim.id for lim in rep.limits] == ["deepseek:balance:usd"]
+            assert rep.limits[0].label == "Balance (USD)"
+            assert rep.spend_run_rate is None
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["deepseek", "kimi"])
+@pytest.mark.parametrize("status", [401, 500])
+async def test_fetch_usage_balance_only_native_failure_returns_none_anti_poison(
+    provider: str,
+    status: int,
+    ledger_env: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from local_operator.providers import controller as controller_mod
+    from local_operator.providers.usage_cache import UsageCacheStore
+
+    now_ms = int(time.time() * 1000)
+    secret = os.environ.get("LOP_TEST_FIXTURE_KEY", "fixture-native-fail-key")
+    store, ref = _seed_balance_api_key_store(provider, secret, ledger_env, monkeypatch)
+    _write_calls(
+        ledger_env,
+        _steady_billed_rows(provider, now_ms, hours=96, hourly_usd=5.0, account_ref=ref),
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(status, json={"error": "native endpoint failure"})
+
+    _patch_controller_transport(monkeypatch, handler)
+    try:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            assert await usage_mod.fetch_usage(client, provider, api_key=secret) is None
+
+        # End-to-end anti-poisoning: ledger has real spend for this key, but native
+        # failure must never write a ledger-only report into UsageCacheStore.
+        cache = UsageCacheStore(tmp_path / f"usage_cache_fail_{provider}_{status}.db")
+        try:
+            ctrl = controller_mod.ProviderController(
+                cast(Any, store), login_callbacks=None, usage_cache=cache
+            )
+            assert await ctrl.fetch_usage([provider], force_refresh=True) == []
+        finally:
+            cache.close()
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_balance_only_augment_keeps_native_rate_and_openrouter_untouched(
+    ledger_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now_ms = int(time.time() * 1000)
+    secret = os.environ.get("LOP_TEST_FIXTURE_KEY", "fixture-native-rate-key")
+    store, ref = _seed_balance_api_key_store("deepseek", secret, ledger_env, monkeypatch)
+    _write_calls(
+        ledger_env,
+        _steady_billed_rows("deepseek", now_ms, hours=48, hourly_usd=3.0, account_ref=ref)
+        + _steady_billed_rows("openrouter", now_ms, hours=48, hourly_usd=9.0, account_ref=ref),
+    )
+    try:
+        native_rate = SpendRunRate(1.25, 37.5, "key", "balance_drawdown", 5.0, now_ms)
+        report = UsageReport(
+            provider="deepseek",
+            fetched_at=now_ms,
+            limits=[
+                UsageLimit(
+                    id="deepseek:balance:usd",
+                    label="Balance (USD)",
+                    amount=UsageAmount(remaining=50.0, unit="usd"),
+                )
+            ],
+            spend_run_rate=native_rate,
+        )
+        # Unrelated account_id never overrides explicit account_ref (or secret).
+        out = await usage_mod._augment_oauth_report_with_api_key_spend(
+            report,
+            "deepseek",
+            t_ref_ms=now_ms,
+            account_ref=ref,
+            account_id="unrelated-account-id",
+            secret=secret,
+        )
+        assert out.spend_run_rate is native_rate
+        assert [lim.id for lim in out.limits].count("deepseek:key-spend") == 1
+        # Second augmentation is idempotent and still leaves native rate intact.
+        again = await usage_mod._augment_oauth_report_with_api_key_spend(
+            out, "deepseek", t_ref_ms=now_ms, secret=secret
+        )
+        assert again.spend_run_rate is native_rate
+        assert [lim.id for lim in again.limits].count("deepseek:key-spend") == 1
+
+        from local_operator.providers.api_key_spend import resolve_metered_key_scope
+
+        refs, scope = resolve_metered_key_scope(
+            "deepseek", secret=secret, account_id="unrelated-account-id"
+        )
+        assert refs == (ref,) and scope == "key"
+
+        # OpenRouter API-key route keeps native spend & counter run rate without
+        # appending a duplicate local-ledger API key spend row.
+        native_or = UsageReport(
+            provider="openrouter",
+            fetched_at=now_ms,
+            limits=[
+                UsageLimit(
+                    id="openrouter:spend",
+                    label="Key spend",
+                    amount=UsageAmount(used=9187.0, unit="usd"),
+                )
+            ],
+            spend_run_rate=SpendRunRate(412.18, 12365.4, "key", "openrouter_counter", 5.0, now_ms),
+        )
+
+        async def fake_or(client: httpx.AsyncClient, key: str) -> UsageReport:
+            return native_or
+
+        monkeypatch.setattr(usage_mod, "fetch_openrouter", fake_or)
+        async with httpx.AsyncClient() as client:
+            or_rep = await usage_mod.fetch_usage(
+                client, "openrouter", api_key=secret, account_ref=ref
+            )
+        assert or_rep is not None and or_rep is native_or
+        assert [lim.id for lim in or_rep.limits] == ["openrouter:spend"]
+        assert or_rep.spend_run_rate is not None
+        assert or_rep.spend_run_rate.basis == "openrouter_counter"
+    finally:
+        store.close()
