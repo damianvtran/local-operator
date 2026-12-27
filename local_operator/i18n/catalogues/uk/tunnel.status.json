@@ -14,6 +14,8 @@
   "tunnel.status.last_exit.plain": "Останній вихід конектора: {label}",
   "tunnel.status.login.deferred_retried": "Вхід: оновлення відкладено — повторюється автоматично.",
   "tunnel.status.login.unchecked": "Вхід: не вдалося перевірити (оновлення не змогло зв’язатися з Radient).",
+  "tunnel.status.quote.complimentary": "Radient: безкоштовно",
+  "tunnel.status.quote.metered": "Radient: оплата за використання — щомісячний рахунок",
   "tunnel.status.requests.heading": "Запити (останні {window}): {tally}",
   "tunnel.status.requests.no_response": "немає відповіді",
   "tunnel.status.server_unavailable.label": "помилка сервера Radient",

@@ -69,6 +69,14 @@ def login_unchecked() -> Msg:
     return Msg("tunnel.status.login.unchecked", {})
 
 
+def quote_complimentary() -> Msg:
+    return Msg("tunnel.status.quote.complimentary", {})
+
+
+def quote_metered() -> Msg:
+    return Msg("tunnel.status.quote.metered", {})
+
+
 def requests_heading(*, window: str, tally: str) -> Msg:
     return Msg("tunnel.status.requests.heading", {"window": window, "tally": tally})
 

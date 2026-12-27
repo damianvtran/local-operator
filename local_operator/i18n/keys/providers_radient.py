@@ -9,12 +9,28 @@ from __future__ import annotations
 from ..messages import Msg
 
 
+def recovery_complimentary() -> Msg:
+    return Msg("providers.radient.recovery.complimentary", {})
+
+
+def recovery_metered() -> Msg:
+    return Msg("providers.radient.recovery.metered", {})
+
+
+def usage_complimentary_label() -> Msg:
+    return Msg("providers.radient.usage.complimentary_label", {})
+
+
 def usage_credit_balance() -> Msg:
     return Msg("providers.radient.usage.credit_balance", {})
 
 
 def usage_key_spend() -> Msg:
     return Msg("providers.radient.usage.key_spend", {})
+
+
+def usage_metered_label() -> Msg:
+    return Msg("providers.radient.usage.metered_label", {})
 
 
 def usage_spend_periods(*, daily: str, weekly: str, monthly: str) -> Msg:

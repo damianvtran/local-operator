@@ -14,6 +14,8 @@
   "tunnel.status.last_exit.plain": "Lần dừng gần nhất của trình kết nối: {label}",
   "tunnel.status.login.deferred_retried": "Đăng nhập: làm mới bị hoãn — sẽ tự động thử lại.",
   "tunnel.status.login.unchecked": "Đăng nhập: không thể kiểm tra (yêu cầu làm mới không kết nối được tới Radient).",
+  "tunnel.status.quote.complimentary": "Radient: miễn phí",
+  "tunnel.status.quote.metered": "Radient: tính theo mức sử dụng — thanh toán hằng tháng",
   "tunnel.status.requests.heading": "Yêu cầu ({window} gần nhất): {tally}",
   "tunnel.status.requests.no_response": "không có phản hồi",
   "tunnel.status.server_unavailable.label": "Lỗi máy chủ Radient",
