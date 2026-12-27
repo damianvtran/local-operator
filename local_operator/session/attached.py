@@ -1936,6 +1936,9 @@ class AttachedSession:
         # Buffer that suffix until its epoch, rather than the cold disk epoch,
         # is authoritative. None means the canonical boundary is installed.
         self._pending_frontend_updates: list[FrontendUpdate] | None = None
+        # The dial whose first subscriber frame is still owed. Unlike the
+        # pre-install buffer, this spans replay AND the history await.
+        self._deferred_rollover: asyncio.Future[FrontendSync] | None = None
         self._takeover_target: Any | None = None
         self._streaming = False
         self._generation = 0
@@ -6291,22 +6294,9 @@ class AttachedSession:
             # like a read that outlived its first frame. Publish its one rollover
             # AFTER _finish_sync: at install the bridge still sees cold, and a
             # quiet owner may send nothing else until the next attention tick.
-            defer_rollover = retain_unsynced or self._surface == "desktop"
-            self._install_frontend(frontend.snapshot, publish=not defer_rollover)
-            await self._load_frontend_history(frontend)
-            if self._disposed:
-                raise ConnectionError("viewer disposed while synchronizing")
-            self._finish_sync()
-            self._deliberate_stop = False
-            self._stopped_announced = False
-            self._runtime_ready.set()
-            if defer_rollover:
-                store = self._frontend_store
-                assert store is not None, "_install_frontend just installed the store"
-                # The CURRENT state, never ``frontend.snapshot`` again: see
-                # ``_publish_read_rollover`` for the rewind that killed live
-                # connections to busy owners (Aida, 2026-11-09).
-                self._publish_read_rollover(store)
+            await self._complete_bind(
+                frontend, pending_sync, defer_rollover=retain_unsynced or self._surface == "desktop"
+            )
         except BaseException:
             # A failed/cancelled sync is not an attached viewer. Retrying must
             # not leak the half-open socket or inherit its queued epoch suffix.
@@ -6314,6 +6304,40 @@ class AttachedSession:
             if not self._recovering:
                 self._runtime_ready.set()
             raise
+
+    async def _complete_bind(
+        self,
+        frontend: FrontendSync,
+        pending_sync: asyncio.Future[FrontendSync],
+        *,
+        defer_rollover: bool,
+        late: bool = False,
+    ) -> None:
+        # A sparse delta published before the rollover would spend its sequence:
+        # the renderer rejects the full snapshot at that same sequence as stale.
+        # Fold deltas immediately, but let the snapshot introduce this epoch.
+        if defer_rollover:
+            self._deferred_rollover = pending_sync
+        try:
+            self._install_frontend(frontend.snapshot, publish=not defer_rollover)
+            await self._load_frontend_history(frontend)
+            if late and (self._disposed or self._frontend_future is not pending_sync):
+                return
+            if self._disposed:
+                raise ConnectionError("viewer disposed while synchronizing")
+            self._finish_sync()
+            self._deliberate_stop = False
+            self._stopped_announced = False
+            self._runtime_ready.set()
+            if late:
+                self._read_cold_reason = None
+        finally:
+            if self._deferred_rollover is pending_sync:
+                self._deferred_rollover = None
+        if defer_rollover:
+            store = self._frontend_store
+            assert store is not None, "_install_frontend just installed the store"
+            self._publish_read_rollover(store)
 
     def _retain_unsynced_dial(self, pending_sync: asyncio.Future[FrontendSync]) -> None:
         """Keep an authenticated-but-unsynced dial alive for a late sync.
@@ -6410,23 +6434,7 @@ class AttachedSession:
         self._socketed_unsynced = False
         self._sync_landing_task = None
         try:
-            self._install_frontend(frontend.snapshot, publish=False)
-            await self._load_frontend_history(frontend)
-            if self._disposed:
-                return
-            self._finish_sync()
-            self._deliberate_stop = False
-            self._stopped_announced = False
-            self._runtime_ready.set()
-            self._read_cold_reason = None
-            # PUBLISHED LAST, AND THAT ORDER IS THE CONTRACT. This frame IS the
-            # renderer's signal that the viewer is live, so it must not go out
-            # while the facade would still report itself cold: ``_finish_sync``
-            # is what clears ``is_cold``, and publishing from ``_install_frontend``
-            # would announce a rollover to a live state that does not exist yet.
-            store = self._frontend_store
-            assert store is not None, "_install_frontend just installed the store"
-            self._publish_read_rollover(store)
+            await self._complete_bind(frontend, pending_sync, defer_rollover=True, late=True)
         except BaseException:  # noqa: BLE001 — a refused late sync is a cold read
             logger.debug("late frontend sync for %s was refused", self._session_id, exc_info=True)
             if not self._disposed and self._frontend_future is pending_sync:
@@ -8890,6 +8898,12 @@ class AttachedSession:
         if future is not None and not future.done():
             future.set_result(FrontendSync.model_validate(data))
 
+    def _rollover_pending(self) -> bool:
+        # A superseding dial must never inherit the previous dial's suppression.
+        return (
+            self._deferred_rollover is not None and self._deferred_rollover is self._frontend_future
+        )
+
     def _on_frontend_update(self, data: dict[str, Any]) -> None:
         # The same resolution, for the same reason, on the other frame grade: a
         # canonical delta carries payload-bearing shapes too (``live_events`` and
@@ -8917,7 +8931,7 @@ class AttachedSession:
         # dozen fields (``jobs`` only when the roster moved). Cloning all of it
         # measured 13.6 ms p50 / 42.4 ms p95 CPU per delta on a live 346-job
         # orchestrator, against a 0.7 ms reducer; see ``PublicStateView``.
-        state = self._frontend_store.apply_update_view(update)
+        state = self._frontend_store.apply_update_view(update, publish=not self._rollover_pending())
         # A per-ROW roster delta moves the roster just as surely as a full
         # replacement does, and the facades are keyed by FIELD name: without
         # this, ``apply_update`` merged the rows into canonical state and the
@@ -8972,7 +8986,8 @@ class AttachedSession:
             self._keep_gate_reply = False
         if self._frontend_store is None:
             self._frontend_store = FrontendStateStore(state, frozen=frozen)
-        elif publish:
+        elif publish and not self._rollover_pending():
+            # A history/degrade refresh can itself land during the first bind.
             self._frontend_store.replace_and_notify(state)
         else:
             self._frontend_store.replace(state)
