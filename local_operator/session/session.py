@@ -8985,6 +8985,9 @@ class Session:
         # bounded warm-repair state (reset in _run_turn_pipeline).
         self._turn_start_ns: int = 0
         self._turn_start_monotonic: float = 0.0
+        # Armed by ``_run_turn_pipeline``, captured by ``_run_turn`` right
+        # after the admitted user row is durable (never ahead of the append).
+        self._turn_baseline_armed: bool = False
         self._turn_git_start_head: str | None = None
         self._turn_subdir_git_start_heads: dict[Path, str | None] = {}
         self._turn_git_write_probe_dirs: list[Path] = []
@@ -32978,77 +32981,12 @@ class Session:
         self._turn_artifact_paths.clear()
         self._turn_secondary_artifact_paths.clear()
         self._reset_completion_verification_turn_state()
-        if (
-            self._completion_verification_mode != "off"
-            and not self._parent_session_id
-            and not self._side_conversation
-            and self.has_workspace_tools()
-            and self._cwd
-        ):
-            # Capture turn-start timestamp, optional git HEAD, and bounded
-            # workspace baseline + initial structural fingerprints off the
-            # event loop ONLY when completion verification is active on a
-            # workspace session; ``mode == "off"`` and no-workspace runs do
-            # zero I/O.
-            self._turn_start_ns = time.time_ns()
-            self._turn_start_monotonic = time.monotonic()
-            try:
-                from local_operator.harness.artifact_ledger import (
-                    extract_prompt_mentioned_paths,
-                )
-
-                raw_prompt_parts = [
-                    str(getattr(msg, "text", "") or "").strip()
-                    for msg in initial
-                    if isinstance(msg, Message) and msg.role == "user"
-                ]
-                clean_prompt = _strip_runtime_kickoff_preamble(
-                    "\n".join(part for part in raw_prompt_parts if part)
-                )
-                self._turn_prompt_paths = (
-                    extract_prompt_mentioned_paths(
-                        clean_prompt,
-                        cwd=Path(self._cwd).expanduser(),
-                    )
-                    if clean_prompt
-                    else ()
-                )
-            except Exception:  # noqa: BLE001 — prompt path extraction is best-effort
-                self._turn_prompt_paths = ()
-            initial_markup_backups: dict[str, Path] = {}
-            (
-                self._turn_git_start_head,
-                self._turn_baseline_stats,
-                self._turn_initial_fingerprints,
-                self._turn_initial_backups,
-                self._turn_backup_dir,
-                self._turn_baseline_complete,
-            ) = await asyncio.to_thread(
-                self._capture_turn_start_workspace_snapshot_sync,
-                self._cwd,
-                self._scratchpad_dir(),
-                markup_backups_out=initial_markup_backups,
-            )
-            self._turn_initial_markup_backups = initial_markup_backups
-            if self._turn_artifact_ledger is not None:
-                self._turn_artifact_ledger.set_workspace_baseline(
-                    self._turn_baseline_stats,
-                    self._turn_initial_fingerprints,
-                    git_start_head=self._turn_git_start_head,
-                    initial_backups=self._turn_initial_backups,
-                    initial_markup_backups=self._turn_initial_markup_backups,
-                )
-            # Check passive-discovery exclusivity at turn start: if any peer is
-            # already live at t=0, latch False for the entire turn so a peer
-            # that writes and exits before yield cannot leak into discovery.
-            try:
-                turn_start_exclusive = bool(
-                    await asyncio.to_thread(self._allow_passive_workspace_discovery_sync)
-                )
-            except Exception:  # noqa: BLE001 — exclusivity errors fail closed
-                turn_start_exclusive = False
-            if not turn_start_exclusive:
-                self._turn_passive_discovery_allowed = False
+        # Arm (not capture) the turn-start verification baseline: the walk and
+        # the thread hops that capture it run AFTER the admitted user row is
+        # durable, inside ``_run_turn`` (see
+        # ``_capture_turn_start_verification_baseline``). Nothing ahead of the
+        # append reads these fields.
+        self._arm_turn_start_verification_baseline()
         begin_message = getattr(self._stream_fn, "begin_message", None)
         if callable(begin_message):
             begin_message()
@@ -34478,6 +34416,13 @@ class Session:
                     # The append completed under Transcript's fsync boundary;
                     # only now may a producer discard its retained command.
                     admitted.set_result(None)
+
+            # Completion-verification turn-start baseline (git HEAD, bounded
+            # workspace stat walk + fingerprints, passive-discovery
+            # exclusivity): armed in ``_run_turn_pipeline`` and awaited HERE,
+            # after the admitted row is durable, so a 150 ms-bounded home scan
+            # and two thread hops are no longer on the owner-ACK path.
+            await self._capture_turn_start_verification_baseline(initial)
 
             # Belt-and-braces for peer delivery: consume any inbox rows spooled
             # for this session, ONCE, at the first real turn. The primary inbox
@@ -43131,6 +43076,122 @@ class Session:
             except Exception:  # noqa: BLE001 — cleanup must never raise
                 logger.debug("pre-mutation backup cleanup failed", exc_info=True)
 
+    def _arm_turn_start_verification_baseline(self) -> None:
+        """Arm the turn-start completion-verification baseline for this pipeline.
+
+        WHY ARM HERE AND CAPTURE AFTER THE APPEND (measured 2026-12-27 12:07):
+        the capture below is two ``asyncio.to_thread`` hops — a bounded
+        workspace stat walk (``DEFAULT_BASELINE_MAX_WALL_MS`` 150 ms; measured
+        190.7 ms against the home cwd on a loaded host) and the
+        passive-discovery exclusivity scan (19.6 ms over ~3,200 session dirs)
+        plus the optional git HEAD probe. Awaiting them in
+        ``_run_turn_pipeline`` put them AHEAD of the durable user-row append,
+        which is what resolves the caller's ``admitted`` future (the owner-ACK
+        a live voice admission waits 0.5 s for before it answers ``queued``).
+        Only the completion-verification ledger reads the captured fields, and
+        only long after the first provider request, so they are captured in
+        ``_run_turn`` right after the append instead.
+        """
+        self._turn_baseline_armed = False
+        # Capture turn-start timestamp, optional git HEAD, and bounded
+        # workspace baseline + initial structural fingerprints off the
+        # event loop ONLY when completion verification is active on a
+        # workspace session; ``mode == "off"`` and no-workspace runs do
+        # zero I/O.
+        self._turn_baseline_armed = bool(
+            self._completion_verification_mode != "off"
+            and not self._parent_session_id
+            and not self._side_conversation
+            and self.has_workspace_tools()
+            and self._cwd
+        )
+        if self._turn_baseline_armed:
+            # The timestamp stays at the real turn-open instant: completion
+            # verification compares newly written deliverables against it.
+            self._turn_start_ns = time.time_ns()
+            self._turn_start_monotonic = time.monotonic()
+
+    async def _capture_turn_start_verification_baseline(
+        self, initial: Sequence[AgentMessage]
+    ) -> None:
+        """Capture the armed turn-start baseline off-loop, AFTER the append.
+
+        Consumes the arm, so the continuation ``_run_turn`` calls inside the
+        same pipeline (compaction) do not rescan. Fail-closed exactly as the
+        in-pipeline capture was: an error anywhere leaves
+        ``_turn_passive_discovery_allowed`` at its reset value and the gate
+        closes for the turn.
+        """
+        if not self._turn_baseline_armed:
+            return
+        self._turn_baseline_armed = False
+        try:
+            from local_operator.harness.artifact_ledger import (
+                extract_prompt_mentioned_paths,
+            )
+
+            raw_prompt_parts = [
+                str(getattr(msg, "text", "") or "").strip()
+                for msg in initial
+                if isinstance(msg, Message) and msg.role == "user"
+            ]
+            clean_prompt = _strip_runtime_kickoff_preamble(
+                "\n".join(part for part in raw_prompt_parts if part)
+            )
+            self._turn_prompt_paths = (
+                extract_prompt_mentioned_paths(
+                    clean_prompt,
+                    cwd=Path(self._cwd).expanduser(),
+                )
+                if clean_prompt
+                else ()
+            )
+        except Exception:  # noqa: BLE001 — prompt path extraction is best-effort
+            self._turn_prompt_paths = ()
+        initial_markup_backups: dict[str, Path] = {}
+        try:
+            (
+                self._turn_git_start_head,
+                self._turn_baseline_stats,
+                self._turn_initial_fingerprints,
+                self._turn_initial_backups,
+                self._turn_backup_dir,
+                self._turn_baseline_complete,
+            ) = await asyncio.to_thread(
+                self._capture_turn_start_workspace_snapshot_sync,
+                self._cwd,
+                self._scratchpad_dir(),
+                markup_backups_out=initial_markup_backups,
+            )
+        except Exception:  # noqa: BLE001 — baseline capture errors fail closed
+            logger.debug("turn-start verification baseline capture failed", exc_info=True)
+            self._turn_baseline_complete = False
+            # Fail closed for the whole turn: without a baseline the ledger
+            # cannot tell a new file from a pre-existing one, so it must not
+            # claim peers' writes either.
+            self._turn_passive_discovery_allowed = False
+            return
+        self._turn_initial_markup_backups = initial_markup_backups
+        if self._turn_artifact_ledger is not None:
+            self._turn_artifact_ledger.set_workspace_baseline(
+                self._turn_baseline_stats,
+                self._turn_initial_fingerprints,
+                git_start_head=self._turn_git_start_head,
+                initial_backups=self._turn_initial_backups,
+                initial_markup_backups=self._turn_initial_markup_backups,
+            )
+        # Check passive-discovery exclusivity at turn start: if any peer is
+        # already live at t=0, latch False for the entire turn so a peer
+        # that writes and exits before yield cannot leak into discovery.
+        try:
+            turn_start_exclusive = bool(
+                await asyncio.to_thread(self._allow_passive_workspace_discovery_sync)
+            )
+        except Exception:  # noqa: BLE001 — exclusivity errors fail closed
+            turn_start_exclusive = False
+        if not turn_start_exclusive:
+            self._turn_passive_discovery_allowed = False
+
     async def _cleanup_turn_pre_mutation_backups_async(self) -> None:
         """Off-loop cleanup wrapper called at turn end and during session disposal."""
         try:
@@ -43144,6 +43205,7 @@ class Session:
         self._cleanup_turn_pre_mutation_backups(clear_ledger=True)
         self._turn_start_ns = 0
         self._turn_start_monotonic = 0.0
+        self._turn_baseline_armed = False
         self._turn_git_start_head = None
         self._turn_subdir_git_start_heads = {}
         self._turn_git_write_probe_dirs = []

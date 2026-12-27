@@ -1675,14 +1675,14 @@ _LIVE_INSUFFICIENT_AUDIO_MIN_BYTES = (
 _LIVE_INSUFFICIENT_AUDIO_TIMEOUT_S = 8.0
 #: Outer safety cap for one live voice turn admission. Backstop only: live
 #: voice now asks the owner for its acknowledgement inside
-#: ``_LIVE_OWNER_ACK_TIMEOUT_S`` (2 s), so a busy owner's ``OwnerAckTimeout``
+#: ``_LIVE_OWNER_ACK_TIMEOUT_S`` (0.5 s), so a busy owner's ``OwnerAckTimeout``
 #: reaches ``desktop_sessions.prompt``'s durable inbox spooling
 #: (``_queue_or_refuse``) long before this cap. It still strictly exceeds
 #: ``attach_client.ACK_TIMEOUT_S`` (15 s) for any path that keeps the generic
 #: envelope, plus bind/spool headroom.
 _LIVE_ADMIT_TIMEOUT_S = _OWNER_ACK_TIMEOUT_S + 5.0
 #: Owner-ACK budget for ONE live voice admission (the envelope: the STT turn
-#: deadline is 8 s, then this 2 s ack budget, then the EXISTING spool fallback
+#: deadline is 8 s, then this ack budget, then the EXISTING spool fallback
 #: carries the words — the owner is alive but busy, ``OwnerAckTimeout`` ->
 #: ``_queue_or_refuse`` -> ``queued`` receipt, and the owner's live inbox drain
 #: runs them when the turn frees; the command-id dedupe keeps it at-most-once).
@@ -1690,7 +1690,25 @@ _LIVE_ADMIT_TIMEOUT_S = _OWNER_ACK_TIMEOUT_S + 5.0
 #: acknowledgement stall the HUD for 15.1 s before the spool even answered
 #: (2026-12-25, "Open Slack."). The 20 s ``_LIVE_ADMIT_TIMEOUT_S`` stays as
 #: the outer backstop for everything else on the admission path.
-_LIVE_OWNER_ACK_TIMEOUT_S = 2.0
+#:
+#: WHY 0.5 s AND NOT 2 s (measured 2026-12-27 12:07, host load 41-78 on 14
+#: cores). This budget is the ONLY gate on the HUD's visible reaction: the
+#: desktop receives ``transcript.admitted`` (voice_flow ``admitted`` ->
+#: ``dispatch`` -> ``working_applied`` -> ``first_hud``) only when ``_admit``
+#: returns, so a budget longer than the owner's real ACK stretches the first
+#: visible reaction by the whole budget. Measured live: speech end 22.613 ->
+#: ack budget expired 24.761 ("voice live: admission 2.04s ... status=queued")
+#: -> ``working_applied`` 24.766 / ``first_hud`` 24.831 — 2.2 s to the first
+#: visible reaction, while the owner's own durable append landed at 27.458
+#: (its reply at 27.558 was discarded as "reply for unknown request 96").
+#: The ack is an ACK, not a delivery guarantee: on expiry the words are
+#: already durable in the owner's inbox (``SPOOL_RECEIPT_LIVE``) and the
+#: socket copy is deduplicated by ``command_id`` (measured in the same
+#: incident: "spooled prompt already in the transcript; not steering it twice",
+#: 27.559). A budget inside the measured healthy owner ACK keeps the fast path
+#: for an idle owner and bounds the receipt for a loaded one at 0.5 s, which
+#: puts the visible reaction inside the 1-2 s target after speech end.
+_LIVE_OWNER_ACK_TIMEOUT_S = 0.5
 #: A live admission slower than this — or one answered ``queued`` — is logged
 #: at WARNING: the desktop backend logs WARNING and above, so an INFO line for
 #: a stalled spoken command would never be seen.
@@ -3250,7 +3268,7 @@ async def _admit_live(
                 check_card=True,
                 capture=stream.capture,
                 # Short owner-ACK budget: a busy owner's OwnerAckTimeout reaches
-                # the inbox spool (``queued``) in ~2 s instead of 15 s, so the
+                # the inbox spool (``queued``) in ~0.5 s instead of 15 s, so the
                 # spoken words are answered promptly and run when the turn frees.
                 owner_ack_timeout_s=_LIVE_OWNER_ACK_TIMEOUT_S,
             ),
