@@ -536,7 +536,6 @@ def _measure_columns(reports, width: int, now_ms: float) -> _Columns:  # noqa: A
         cell_len(format_amount(_display_amount(limit)) or "not reported") for limit in limits
     ]
     reset_cells = [cell_len(format_countdown(limit.resets_in_ms(now_ms))) for limit in limits]
-    longest_runout = max((cell_len(_runout_hint(lim, now_ms)) for lim in limits), default=0)
     # The label truncates rather than pushing the numbers off the row: it is the
     # one column whose content the user can still identify from a prefix.
     capped = min(max(label_cells, default=0), max(12, width // 3))
@@ -546,12 +545,12 @@ def _measure_columns(reports, width: int, now_ms: float) -> _Columns:  # noqa: A
     def composed(label: int, prefix: str) -> tuple[int, int]:
         """``(countdown cell, total row width)`` for this label and prefix."""
         reset = (len(prefix) + longest_reset) if longest_reset else 0
-        hint = (2 + longest_runout) if longest_runout else 0
-        fixed = 2 + label + 2 + numbers + (2 + reset if reset else 0) + hint
+        fixed = 2 + label + 2 + numbers + (2 + reset if reset else 0)
         return reset, fixed
 
-    # Buy the words around the countdown last: the longest prefix that leaves
-    # room for the label wins, and a row wider than its body is never emitted.
+    # Pre-PR baseline layout first: run-out is last to appear and first to yield,
+    # never entering the narrow degrade ladder that buys countdown prefixes or
+    # label width (hints must never strip 'resets in' or crush '5 hour' to '…').
     label, reset_prefix, reset = capped, _RESET_PREFIX, 0
     for prefix in _RESET_PREFIXES:
         candidate_reset, fixed = composed(capped, prefix)
@@ -565,27 +564,28 @@ def _measure_columns(reports, width: int, now_ms: float) -> _Columns:  # noqa: A
         reset_prefix = _RESET_PREFIXES[-1]
         reset, fixed = composed(0, reset_prefix)
         label = max(1, min(capped, width - fixed))
-        if fixed + label > width and longest_runout:
-            # Ultra-narrow terminal: yield the hint before the countdown or numbers.
-            longest_runout = 0
-            reset, fixed = composed(0, reset_prefix)
         if fixed + label > width:
             reset_prefix, reset = "", 0
-            hint = (2 + longest_runout) if longest_runout else 0
-            label = max(1, min(capped, width - (2 + 2 + numbers + hint)))
+            label = max(1, min(capped, width - (2 + 2 + numbers)))
 
     fixed = 2 + label + 2 + numbers + (2 + reset if reset else 0)
-    if longest_runout:
-        fixed += 2 + longest_runout
     bar = max(0, min(BAR_MAX_CELLS, width - fixed - 2))
-    return _Columns(
+    base = _Columns(
         label=label,
         numbers=numbers,
         reset=reset,
         bar=bar,
         reset_prefix=reset_prefix,
-        runout=longest_runout,
     )
+    longest_runout = max((cell_len(_runout_hint(lim, now_ms)) for lim in limits), default=0)
+    cost = (2 + longest_runout) if longest_runout else 0
+    spare = max(0, base.bar - BAR_MIN_CELLS)
+    # Reserve the hint uniformly out of surplus bar width above BAR_MIN_CELLS only.
+    # Because bar loses exactly (2 + runout) cells and the hint cell adds (2 + runout)
+    # cells, every meter row keeps base's exact right edge and bar widths stay flush.
+    if cost > 0 and cost <= spare:
+        return replace(base, bar=base.bar - cost, runout=longest_runout)
+    return base
 
 
 def _runout_hint(limit, now_ms: float) -> str:  # noqa: ANN001

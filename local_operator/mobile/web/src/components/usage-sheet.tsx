@@ -191,12 +191,16 @@ function LimitRow({ row, dim, now, locale, runRate }: { row: UsageRow; dim: bool
 	// Backend owns the risk verdict; only formatting of runout_at_ms - now runs here.
 	// When null, JSX below renders the exact pre-feature tone span with no title/child.
 	const runoutMs = quotaRunoutRemainingMs(row.limit, now, dim);
-	const runoutText = runoutMs !== null ? t("relay.usage_runout.runout_eta", { value: durationValue(runoutMs) }) : null;
+	// Isolate {value} with FSI/PDI (never dir=auto): a localized RTL duration falling back
+	// into a Latin prefix must keep '~', digits and their units adjacent (review D6).
+	const runoutText = runoutMs !== null ? t("relay.usage_runout.runout_eta", { value: "\u2068" + durationValue(runoutMs) + "\u2069" }) : null;
 	const detail = typeof row.limit.detail === "string" && row.limit.detail.trim() !== "" ? row.limit.detail : null;
 	const detailHint = typeof row.limit.detail_hint === "string" && row.limit.detail_hint.trim() !== "" ? row.limit.detail_hint : null;
-	const a11y = tone
+	const a11yBase = tone
 		? resetText !== null ? t("relay.shell.usage.row_a11y_reset", { label, value, tone, reset: resetText }) : t("relay.shell.usage.row_a11y", { label, value, tone })
 		: resetText !== null ? t("relay.shell.usage.row_a11y_bare_reset", { label, value, reset: resetText }) : t("relay.shell.usage.row_a11y_bare", { label, value });
+	// Spoken value keeps tone and reset even though visual hint rows drop the tone prefix.
+	const a11y = runoutText !== null ? `${a11yBase}, ${runoutText}` : a11yBase;
 	return <div className={cn("flex min-w-0 flex-col gap-1", row.kind === "family" && "ps-3")}>
 		<div className="flex min-w-0 items-baseline justify-between gap-3">
 			<span className={cn("min-w-0 truncate text-body-sm", row.kind === "family" ? "text-ink-dim" : "text-ink-muted")}>{label}</span>
@@ -222,9 +226,10 @@ function LimitRow({ row, dim, now, locale, runRate }: { row: UsageRow; dim: bool
 			<p className="min-w-0 break-words text-meta text-ink-muted" data-testid="detail-hint">{detailHint}</p>
 		)}
 		{(tone || reset !== null || runoutText !== null) && <div className="flex min-w-0 items-center justify-between gap-3 text-meta">
-			<span className={cn("min-w-0 truncate", row.tone === "exhausted" && !dim ? "text-danger" : "text-ink-dim")} title={runoutText !== null ? t("relay.usage_runout.runout_hint_title") : undefined}>
-				{tone}
-				{runoutText !== null ? <span className="text-warning" data-runout-hint="">{tone ? " · " : ""}{runoutText}</span> : null}
+			<span className={cn("min-w-0 truncate", row.tone === "exhausted" && !dim ? "text-danger" : "text-ink-dim")}>
+				{runoutText !== null
+					? <span className="text-warning" data-runout-hint="" title={t("relay.usage_runout.runout_hint_title")}>{runoutText}</span>
+					: tone}
 			</span>
 			{reset !== null && <ResetToggle at={reset} now={now} locale={locale} />}
 		</div>}

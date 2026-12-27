@@ -125,15 +125,18 @@ CREATE TABLE IF NOT EXISTS quota_samples (
   resets_ms INTEGER NOT NULL,
   observed_at_ms INTEGER NOT NULL,
   used_ratio REAL NOT NULL,
-  PRIMARY KEY (window_key, resets_ms, observed_at_ms)
+  PRIMARY KEY (window_key, observed_at_ms)
 );
 """
 
 #: ``quota_samples`` (Stage 2 subscription burn) shares this history DB so operators
-#: keep one store and one ``PRAGMA user_version`` gate. Its composite PRIMARY KEY IS
-#: the covering btree for ``(window_key, resets_ms, observed_at_ms)`` lookups/deletes.
+#: keep one store and one ``PRAGMA user_version`` gate. Its PRIMARY KEY IS the
+#: covering btree for ``(window_key, observed_at_ms)`` range reads in chronological
+#: order — ``resets_ms`` is a stored attribute, never a filter band, because rolling
+#: vendors report a relative ``now + reset_in`` epoch that slides every poll.
 #: Every table created by ``SCHEMA_SQL`` (keep in sync when adding tables there).
 _SCHEMA_TABLES: tuple[str, ...] = ("anchors", "balances", "quota_samples")
+_QUOTA_SAMPLES_PK_COLS = ("window_key", "observed_at_ms")
 
 
 def _has_history_schema(conn: sqlite3.Connection) -> bool:
@@ -152,6 +155,18 @@ def _has_history_schema(conn: sqlite3.Connection) -> bool:
         # Unreadable/empty schema header: fall back to idempotent DDL.
         return False
     return found == set(_SCHEMA_TABLES)
+
+
+def _quota_samples_pk_ok(conn: sqlite3.Connection) -> bool:
+    """True when ``quota_samples`` is absent or has the ``(window_key, observed_at_ms)`` PK."""
+    try:
+        rows = conn.execute("PRAGMA table_info(quota_samples)").fetchall()
+    except sqlite3.OperationalError:
+        return False
+    if not rows:
+        return True
+    pk_cols = tuple(str(r[1]) for r in sorted((r for r in rows if r[5]), key=lambda r: r[5]))
+    return pk_cols == _QUOTA_SAMPLES_PK_COLS
 
 
 def valid_spend_run_rate(raw: Any) -> SpendRunRate | None:
@@ -579,6 +594,13 @@ def _open_history_db(path: Path | None, timeout_s: float) -> sqlite3.Connection:
             ident = (st.st_dev, st.st_ino) if st is not None else None
             cached = ident is not None and _INITIALIZED_DBS.get(resolved) == ident
             if not (cached and _has_history_schema(conn)):
+                # Pre-release branch builds briefly created ``quota_samples`` with
+                # ``resets_ms`` inside the PK. ``CREATE IF NOT EXISTS`` cannot alter
+                # a PK in place, so recreate ONLY that disposable sample cache when
+                # its PK shape is wrong; ``anchors``/``balances`` are never touched.
+                if not _quota_samples_pk_ok(conn):
+                    with conn:
+                        conn.execute("DROP TABLE IF EXISTS quota_samples")
                 # SCHEMA_SQL uses CREATE TABLE IF NOT EXISTS, so re-running it is safe.
                 conn.executescript(SCHEMA_SQL)
                 st_after = os.stat(resolved)

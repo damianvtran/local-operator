@@ -13,13 +13,15 @@ summary (``-s`` not required).
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 import random
 import sqlite3
 import statistics
+import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -100,37 +102,32 @@ class _ThrottleSimStore:
 
     def write(self, key: str, t_ms: int, y: float, resets_at_ms: float | None) -> bool:
         self.attempted += 1
-        rb = int(resets_at_ms) if (resets_at_ms is not None and resets_at_ms > t_ms) else 0
+        rb = int(round(resets_at_ms)) if (resets_at_ms is not None and resets_at_ms > 0) else 0
         rows = self.tables.setdefault(key, [])
-        for lt, ly, lrb in reversed(rows):
-            if lrb != rb and rb != 0 and abs(lrb - rb) <= qr.RESET_TOLERANCE_MS:
-                continue
-            if lrb != rb and rb == 0 and lrb != 0:
-                continue
-            # Found last row in this reset bucket
+        # Per-series throttle on latest stored row (PK (window_key, observed_at_ms));
+        # sliding resets_ms must never bypass or fragment the interval gate.
+        if rows:
+            lt, ly, _lrb = rows[-1]
             if t_ms <= lt:
                 return False
-            if (t_ms - lt) >= self.min_interval_ms or abs(y - ly) >= self.jump_ratio:
-                rows.append((t_ms, y, rb))
-                return True
-            return False
+            if (t_ms - lt) < self.min_interval_ms and abs(y - ly) < self.jump_ratio:
+                return False
         rows.append((t_ms, y, rb))
         return True
 
     def read(
         self, key: str, now_ms: int, resets_at_ms: float | None, duration_ms: float | None
     ) -> list[tuple[float, float]]:
-        rb = int(resets_at_ms) if (resets_at_ms is not None and resets_at_ms > now_ms) else 0
+        lookback = duration_ms if (duration_ms is not None and duration_ms > 0) else 7 * DAY_MS
+        t_lo = max(
+            now_ms - qr.QUOTA_RETENTION_MS, now_ms - min(lookback * 1.5, qr.QUOTA_RETENTION_MS)
+        )
+        t_hi = now_ms
         out: list[tuple[float, float]] = []
-        for t, y, r in self.tables.get(key, ()):
-            if r != rb and not (rb != 0 and r != 0 and abs(r - rb) <= qr.RESET_TOLERANCE_MS):
-                continue
-            if t < now_ms - qr.QUOTA_RETENTION_MS or t > now_ms:
-                continue
-            if rb != 0 and r != 0 and rb > 0 and duration_ms is not None:
-                if t < rb - duration_ms - qr.RESET_TOLERANCE_MS:
-                    continue
-            out.append((float(t), y))
+        for t, y, _r in self.tables.get(key, ()):
+            if t_lo <= t <= t_hi:
+                out.append((float(t), y))
+        out.sort(key=lambda pt: pt[0])
         return out
 
     def row_count(self, prefix: str = "") -> int:
@@ -602,14 +599,15 @@ def test_sample_write_throttling_and_jump_bypass(tmp_path: Path) -> None:
         "SELECT COUNT(*) FROM quota_samples WHERE window_key = ?", (store_key,)
     ).fetchone()[0]
     plan = conn.execute(
-        "EXPLAIN QUERY PLAN SELECT observed_at_ms, used_ratio FROM quota_samples "
-        "WHERE window_key = ? AND resets_ms BETWEEN ? AND ? AND observed_at_ms BETWEEN ? AND ?",
-        (store_key, r_at - qr.RESET_TOLERANCE_MS, r_at + qr.RESET_TOLERANCE_MS, T0, T0 + HOUR_MS),
+        "EXPLAIN QUERY PLAN SELECT observed_at_ms, used_ratio, resets_ms FROM quota_samples "
+        "WHERE window_key = ? AND observed_at_ms BETWEEN ? AND ? ORDER BY observed_at_ms ASC",
+        (store_key, T0, T0 + HOUR_MS),
     ).fetchall()
     conn.close()
     assert n == 3
     plan_text = " ".join(str(r) for r in plan)
     assert "SEARCH" in plan_text and "SCAN quota_samples" not in plan_text, plan
+    assert "USE TEMP B-TREE" not in plan_text, plan
 
 
 def test_retention_and_expired_instance_pruning(tmp_path: Path) -> None:
@@ -1763,3 +1761,648 @@ async def test_controller_refresh_provider_usage_and_preflight_hooks(tmp_path, m
     finally:
         cache.close()
         store.close()
+
+
+# --- Wave 1 review remediation regressions ------------------------------------
+
+
+def _pk_cols(db: Path) -> tuple[str, ...]:
+    conn = sqlite3.connect(str(db))
+    try:
+        rows = conn.execute("PRAGMA table_info(quota_samples)").fetchall()
+        return tuple(str(r[1]) for r in sorted((r for r in rows if r[5]), key=lambda r: r[5]))
+    finally:
+        conn.close()
+
+
+def test_quota_samples_new_pk_migration_and_old_shape_recreate(tmp_path: Path) -> None:
+    from local_operator.providers import spend_run_rate as srr
+
+    # 1. Pre-existing origin/main DB with ONLY anchors + balances and real rows.
+    db = tmp_path / "legacy_only.db"
+    raw = sqlite3.connect(str(db))
+    with raw:
+        raw.executescript(
+            "CREATE TABLE anchors (series_key TEXT NOT NULL, anchor_t_ms INTEGER NOT NULL, "
+            "cum_usd REAL NOT NULL, kind TEXT NOT NULL, PRIMARY KEY (series_key, anchor_t_ms));"
+            "CREATE TABLE balances (series_key TEXT NOT NULL, t_ms INTEGER NOT NULL, "
+            "bal_usd REAL NOT NULL, PRIMARY KEY (series_key, t_ms));"
+        )
+        raw.execute("INSERT INTO anchors VALUES ('s1', ?, 12.5, 'settle')", (T0 - HOUR_MS,))
+        raw.execute("INSERT INTO balances VALUES ('s1', ?, 99.25)", (T0 - HOUR_MS,))
+    raw.close()
+    srr._INITIALIZED_DBS.clear()
+
+    now0 = T0
+    out: list[UsageReport] = []
+    for k in range(40):
+        t = now0 + k * 5 * MIN_MS
+        lim = _limit("anthropic:5h", resets_ms=now0 + 5 * HOUR_MS, used=0.10 + k * 0.015)
+        rep = UsageReport(
+            provider="anthropic", limits=[lim], fetched_at=t, credential_ref="cred-mig"
+        )
+        out = attach_quota_runout([rep], now_ms=t, db_path=db)
+    assert out[0].limits[0].quota_runout is not None
+    assert _pk_cols(db) == ("window_key", "observed_at_ms")
+
+    # 2. Dev DB carrying the unshipped branch's OLD PK shape must recreate ONLY quota_samples.
+    db_old = tmp_path / "old_branch_shape.db"
+    raw = sqlite3.connect(str(db_old))
+    with raw:
+        raw.executescript(
+            "CREATE TABLE anchors (series_key TEXT NOT NULL, anchor_t_ms INTEGER NOT NULL, "
+            "cum_usd REAL NOT NULL, kind TEXT NOT NULL, PRIMARY KEY (series_key, anchor_t_ms));"
+            "CREATE TABLE balances (series_key TEXT NOT NULL, t_ms INTEGER NOT NULL, "
+            "bal_usd REAL NOT NULL, PRIMARY KEY (series_key, t_ms));"
+            "CREATE TABLE quota_samples (window_key TEXT NOT NULL, resets_ms INTEGER NOT NULL, "
+            "observed_at_ms INTEGER NOT NULL, used_ratio REAL NOT NULL, "
+            "PRIMARY KEY (window_key, resets_ms, observed_at_ms));"
+        )
+        raw.execute("INSERT INTO anchors VALUES ('s1', ?, 7.5, 'settle')", (T0,))
+        raw.execute("INSERT INTO balances VALUES ('s1', ?, 42.0)", (T0,))
+        raw.execute("INSERT INTO quota_samples VALUES ('old|5h', ?, ?, 0.5)", (T0 + HOUR_MS, T0))
+    raw.close()
+    assert _pk_cols(db_old) == ("window_key", "resets_ms", "observed_at_ms")
+    srr._INITIALIZED_DBS.clear()
+
+    lim = _limit("anthropic:5h", resets_ms=T0 + 5 * HOUR_MS, used=0.2)
+    rep = UsageReport(provider="anthropic", limits=[lim], fetched_at=T0, credential_ref="cred-mig2")
+    attach_quota_runout([rep], now_ms=T0, db_path=db_old)
+
+    assert _pk_cols(db_old) == ("window_key", "observed_at_ms")
+    conn = sqlite3.connect(str(db_old))
+    try:
+        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert (
+            conn.execute("SELECT cum_usd FROM anchors WHERE series_key='s1'").fetchone()[0] == 7.5
+        )
+        assert (
+            conn.execute("SELECT bal_usd FROM balances WHERE series_key='s1'").fetchone()[0] == 42.0
+        )
+        # Stale pre-migration cache rows cleared; only the new poll's series present.
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM quota_samples WHERE window_key = 'old|5h'"
+            ).fetchone()[0]
+            == 0
+        )
+        assert conn.execute("SELECT COUNT(*) FROM quota_samples").fetchone()[0] >= 1
+    finally:
+        conn.close()
+
+
+def test_all_quota_sql_statements_use_pk_index_without_temp_btree(tmp_path: Path) -> None:
+    db = tmp_path / "plan.db"
+    _persist = qr._persist_samples
+    assert _persist([("wk|5h", T0 + 5 * HOUR_MS, T0, 0.1)], now_ms=T0, db_path=db) == 1
+    store_key = "wk|5h"
+    stmts: list[tuple[str, tuple[Any, ...]]] = [
+        (
+            "SELECT observed_at_ms, used_ratio FROM quota_samples WHERE window_key = ? "
+            "ORDER BY observed_at_ms DESC LIMIT 1",
+            (store_key,),
+        ),
+        (
+            "SELECT observed_at_ms, used_ratio, resets_ms FROM quota_samples "
+            "WHERE window_key = ? AND observed_at_ms BETWEEN ? AND ? ORDER BY observed_at_ms ASC",
+            (store_key, T0 - HOUR_MS, T0 + HOUR_MS),
+        ),
+        (
+            "DELETE FROM quota_samples WHERE window_key = ? AND "
+            "(observed_at_ms < ? OR (resets_ms > 0 AND resets_ms < ?))",
+            (store_key, T0 - qr.QUOTA_RETENTION_MS, T0 - qr.STALE_INSTANCE_GRACE_MS),
+        ),
+        (
+            "DELETE FROM quota_samples WHERE window_key = ? "
+            "AND observed_at_ms < COALESCE(("
+            "SELECT observed_at_ms FROM quota_samples WHERE window_key = ? "
+            "ORDER BY observed_at_ms DESC LIMIT 1 OFFSET ?"
+            "), 0)",
+            (store_key, store_key, qr.MAX_ROWS_PER_WINDOW),
+        ),
+    ]
+    conn = sqlite3.connect(str(db))
+    try:
+        for sql, params in stmts:
+            plan = conn.execute(f"EXPLAIN QUERY PLAN {sql}", params).fetchall()
+            plan_text = " ".join(str(r) for r in plan)
+            assert "SEARCH" in plan_text, (sql, plan)
+            assert "SCAN" not in plan_text, (sql, plan)
+            assert "TEMP B-TREE" not in plan_text, (sql, plan)
+    finally:
+        conn.close()
+
+
+def test_attach_opens_one_sqlite_connection_per_batch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = tmp_path / "single_conn.db"
+    real_open = qr._open_quota_db
+    opens: list[int] = []
+
+    def counting_open(db_path: Path | None = None) -> sqlite3.Connection:
+        opens.append(1)
+        return real_open(db_path if db_path is not None else db)
+
+    monkeypatch.setattr(qr, "_open_quota_db", counting_open)
+    reports = [
+        UsageReport(
+            provider="anthropic",
+            limits=[
+                _limit("anthropic:5h", window="5 hour", label="5 hour", resets_ms=T0 + 5 * HOUR_MS),
+                _limit("anthropic:7d", window="7 day", label="7 day", resets_ms=T0 + 7 * DAY_MS),
+            ],
+            fetched_at=T0,
+            credential_ref=f"cred-{i}",
+        )
+        for i in range(3)
+    ]
+    out = attach_quota_runout(reports, now_ms=T0, record_samples=True, db_path=db)
+    assert len(out) == 3
+    assert len(opens) == 1, f"expected 1 shared SQLite connection, got {len(opens)}"
+
+
+def test_attach_real_sqlite_sliding_and_drifting_resets_match_fixed(tmp_path: Path) -> None:
+    """MAJOR 2: k=1 ('now + 5h') and k=1/3 drift get non-None estimates near parity with fixed."""
+
+    def run_case(mode: str) -> tuple[int, int]:
+        db = tmp_path / f"sliding_{mode}.db"
+        n_est = 0
+        n_surf = 0
+        prev_reports: list[UsageReport] | None = None
+        for k in range(181):  # 3h @ 1-minute polls
+            now = T0 + k * MIN_MS
+            u = min(0.98, 0.0045 * k)  # 0.45pp/min strong burn
+            if mode == "fixed":
+                r_ms: float | None = T0 + 5 * HOUR_MS
+            elif mode == "sliding_k1":
+                r_ms = now + 5 * HOUR_MS  # r(t) = C + 1*t
+            else:
+                r_ms = (T0 + 5 * HOUR_MS) + (1.0 / 3.0) * (now - T0)  # k = 1/3 drift
+            lim = _limit(
+                "anthropic:5h", window="5 hour", label="5 hour", used=u, resets_ms=int(r_ms)
+            )
+            assert lim.quota_runout is None
+            rep = UsageReport(
+                provider="anthropic", limits=[lim], fetched_at=now, credential_ref="cred-slide"
+            )
+            out = attach_quota_runout(
+                [rep], now_ms=now, record_samples=True, db_path=db, previous_reports=prev_reports
+            )
+            prev_reports = out
+            est = out[0].limits[0].quota_runout
+            if est is not None:
+                n_est += 1
+                if est.surface:
+                    n_surf += 1
+        conn = sqlite3.connect(str(db))
+        try:
+            n_keys = conn.execute(
+                "SELECT COUNT(DISTINCT window_key) FROM quota_samples"
+            ).fetchone()[0]
+            n_rows = conn.execute("SELECT COUNT(*) FROM quota_samples").fetchone()[0]
+        finally:
+            conn.close()
+        assert n_keys == 1  # one stable group_key series; samples never fragmented
+        assert n_rows >= 175
+        return n_est, n_surf
+
+    n_fixed, surf_fixed = run_case("fixed")
+    n_k1, surf_k1 = run_case("sliding_k1")
+    n_k13, surf_k13 = run_case("drift_k13")
+    assert n_fixed > 130, f"fixed case too few estimates: {n_fixed}"
+    assert n_k1 >= max(100, int(0.85 * n_fixed)), (n_k1, n_fixed)
+    assert n_k13 >= max(100, int(0.85 * n_fixed)), (n_k13, n_fixed)
+    # Strong burn before reset must also produce surfacing estimates on rolling windows.
+    assert surf_k1 > 60 and surf_k13 > 60, (surf_fixed, surf_k1, surf_k13)
+
+
+def test_segment_quota_samples_splits_reset_epoch_jump_not_sliding_gap() -> None:
+    # Sliding r(t) = t + 5h with a 2h offline gap: stays ONE segment and is marked sliding.
+    rows: list[tuple[float, float, float]] = []
+    for m in range(0, 60):
+        t = T0 + m * MIN_MS
+        rows.append((t, 0.1 + m * 0.004, t + 5 * HOUR_MS))
+    for m in range(180, 240):  # after a 2h observation gap
+        t = T0 + m * MIN_MS
+        rows.append((t, 0.3 + (m - 180) * 0.004, t + 5 * HOUR_MS))
+    seg, anchor = qr.segment_quota_samples(rows, T0 + 240 * MIN_MS)
+    assert not anchor  # sliding reset clock -> do not anchor instance to resets_at_ms - dur
+    assert len(seg) == len(rows)
+
+    # Fixed target epoch jumps by a full 5h period at real reset: old instance dropped.
+    fixed_rows: list[tuple[float, float, float]] = []
+    for m in range(0, 120, 5):
+        fixed_rows.append((T0 + m * MIN_MS, 0.1 + m * 0.005, T0 + 5 * HOUR_MS))
+    for m in range(120, 240, 5):
+        fixed_rows.append((T0 + m * MIN_MS, 0.05 + (m - 120) * 0.005, T0 + 10 * HOUR_MS))
+    seg2, anchor2 = qr.segment_quota_samples(fixed_rows, T0 + 240 * MIN_MS)
+    assert anchor2 and len(seg2) == len(fixed_rows) // 2
+    assert seg2[0][0] >= T0 + 120 * MIN_MS and seg2[0][1] < 0.1
+    assert anchor2  # fixed epoch target anchors instance
+    assert seg2 and min(t for t, _ in seg2) >= T0 + 120 * MIN_MS
+
+
+def test_group_key_and_window_key_invariant_to_used_ratio(tmp_path: Path) -> None:
+    db = tmp_path / "kimi_u_sweep.db"
+    groups: set[str] = set()
+    kinds: set[str] = set()
+    durs: set[float | None] = set()
+    est_keys: set[str] = set()
+    prev: list[UsageReport] | None = None
+    for i, u in enumerate([0.0, 0.01, 0.03, 0.05, 0.051, 0.06, 0.1, 0.2, 0.35, 0.5]):
+        now = T0 + i * 5 * MIN_MS
+        lim = _limit(
+            "kimi:total",
+            window="plan",
+            label="Total quota",
+            used=u,
+            resets_ms=int(now + 4.8 * HOUR_MS),
+        )
+        info = classify_limit_window(lim, now_ms=now)
+        assert info is not None
+        groups.add(info.group_key)
+        kinds.add(info.kind)
+        durs.add(info.duration_ms)
+        rep = UsageReport(provider="kimi", limits=[lim], fetched_at=now, credential_ref="kimi-cred")
+        out = attach_quota_runout([rep], now_ms=now, db_path=db, previous_reports=prev)
+        prev = out
+        est = out[0].limits[0].quota_runout
+        if est is not None:
+            est_keys.add(est.window_key)
+    assert len(groups) == 1 and groups == {"limit:kimi:total"}
+    assert len(kinds) == 1 and len(durs) == 1 and durs == {None}
+    assert len(est_keys) <= 1
+    conn = sqlite3.connect(str(db))
+    try:
+        assert (
+            conn.execute("SELECT COUNT(DISTINCT window_key) FROM quota_samples").fetchone()[0] == 1
+        )
+        assert conn.execute("SELECT COUNT(*) FROM quota_samples").fetchone()[0] == 10
+    finally:
+        conn.close()
+
+
+@pytest.mark.asyncio
+async def test_live_controller_schmitt_latch_holds_knife_edge_without_manual_prev_kwarg(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MAJOR 3: real ProviderController._refresh_provider_usage with fresh quota_runout=None.
+
+    Proves prior estimates are threaded from cache into attach (spy sees
+    previously_flagged=True on live polls) and Schmitt hysteresis holds with <=1
+    latch transition (0 off-flips once entered) on monotonic +/-30% modulated burn.
+    """
+    import httpx
+
+    from local_operator.providers.auth_store import AuthStore
+    from local_operator.providers.controller import ProviderController
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    store = AuthStore(tmp_path / "auth.db")
+    cache = UsageCacheStore(tmp_path / "usage_cache.db")
+    ctrl = ProviderController(store, login_callbacks=None, usage_cache=cache)
+
+    clock = [T0]
+    monkeypatch.setattr(time, "time", lambda: clock[0] / 1000.0)
+    u_box = [0.44]
+    seen_prev_flags: list[bool] = []
+    real_est = qr.estimate_quota_runout
+
+    def spy_est(samples: Any, **kwargs: Any) -> Any:
+        seen_prev_flags.append(bool(kwargs.get("previously_flagged", False)))
+        return real_est(samples, **kwargs)
+
+    monkeypatch.setattr(qr, "estimate_quota_runout", spy_est)
+
+    async def fake_fetch(_client: Any, _provider: str, **_kwargs: Any) -> list[UsageReport]:
+        lim = UsageLimit(
+            id="anthropic:5h",
+            label="5 hour",
+            amount=UsageAmount(used_fraction=min(0.999, u_box[0]), unit="percent"),
+            window="5 hour",
+            resets_at_ms=T0 + 5 * HOUR_MS,
+            shared=True,
+        )
+        assert lim.quota_runout is None  # fresh fetcher shape, never pre-attached
+        return [
+            UsageReport(
+                provider="anthropic",
+                limits=[lim],
+                fetched_at=clock[0],
+                credential_ref="cred-knife",
+            )
+        ]
+
+    monkeypatch.setattr(ctrl, "_fetch_provider", fake_fetch)
+    surfaces: list[bool] = []
+    try:
+        async with httpx.AsyncClient() as client:
+            for k in range(181):
+                hours = k / 60.0
+                period_h = 35.0 / 60.0
+                rate_h = 0.168
+                u_val = (
+                    0.44
+                    + rate_h * hours
+                    + rate_h
+                    * 0.3
+                    * (period_h / (2 * math.pi))
+                    * (1 - math.cos(2 * math.pi * k / 35.0))
+                )
+                u_box[0] = min(0.999, u_val)
+                clock[0] = T0 + k * MIN_MS
+                out = await ctrl._refresh_provider_usage(
+                    client, "anthropic", "test:key:knife", cache, True
+                )
+                est = out[0].limits[0].quota_runout
+                surfaces.append(bool(est and est.surface))
+    finally:
+        cache.close()
+
+    flips = sum(1 for a, b in zip(surfaces, surfaces[1:]) if a != b)
+    off_flips = sum(1 for a, b in zip(surfaces, surfaces[1:]) if a and not b)
+    assert (
+        seen_prev_flags.count(True) > 100
+    ), f"latch never inherited on live polls: {seen_prev_flags.count(True)}"
+    assert flips <= 1 and off_flips == 0, (flips, off_flips, sum(surfaces))
+    assert sum(surfaces) >= 140
+
+
+def test_latch_inheritance_requires_same_reset_epoch_and_no_util_drop() -> None:
+    now = T0 + 60 * MIN_MS
+    base_est = estimate_quota_runout(
+        [(now - i * 5 * MIN_MS, 0.6 - i * 0.01) for i in range(1, 15)][::-1],
+        now_ms=now - MIN_MS,
+        used_ratio=0.65,
+        resets_at_ms=T0 + 3 * HOUR_MS,
+        window_duration_ms=5 * HOUR_MS,
+        kind="5h",
+    )
+    assert base_est is not None
+    prev_flagged = replace(
+        base_est,
+        will_exhaust_before_reset=True,
+        surface=True,
+        as_of_ms=now - MIN_MS,
+        time_until_reset_seconds=(T0 + 3 * HOUR_MS - (now - MIN_MS)) / 1000.0,
+    )
+    # Same window reset epoch (small wobble) -> inherits.
+    lim_same = _limit("anthropic:5h", used=0.66, resets_ms=int(T0 + 3 * HOUR_MS + 20_000))
+    assert qr._inherited_latch(prev_flagged, lim_same, now, 0.66, 5 * HOUR_MS)
+
+    # Real window reset: reset epoch jumped ~one period despite tiny (<5pp) u change -> no inherit.
+    lim_new_win = _limit("anthropic:5h", used=0.64, resets_ms=int(now + 5 * HOUR_MS - 10 * MIN_MS))
+    assert not qr._inherited_latch(prev_flagged, lim_new_win, now, 0.64, 5 * HOUR_MS)
+
+    # Unknown-reset (both None): persistent segment only -> refuses >=5pp utilization drop.
+    prev_unk = replace(prev_flagged, time_until_reset_seconds=None)
+    lim_unk = _limit("anthropic:5h", used=0.62, resets_ms=None)
+    assert qr._inherited_latch(prev_unk, lim_unk, now, 0.62, None)
+    lim_unk_dropped = _limit("anthropic:5h", used=0.58, resets_ms=None)
+    assert not qr._inherited_latch(prev_unk, lim_unk_dropped, now, 0.58, None)
+
+
+def _seeded_linear_attach(
+    tmp_path: Path,
+    *,
+    tag: str,
+    lid: str,
+    window: str,
+    label: str,
+    kind: str,
+    dur_ms: float,
+    u_now: float,
+    t_ex_target_h: float,
+    resets_at_ms: int | None,
+    span_h: float,
+) -> tuple[list[UsageReport], int, float]:
+    db = tmp_path / f"seed_{tag}.db"
+    now = T0 + 200 * HOUR_MS
+    slope_per_ms = ((1.0 - u_now) / t_ex_target_h) / HOUR_MS
+    lim = UsageLimit(
+        id=lid,
+        label=label,
+        amount=UsageAmount(used_fraction=u_now, unit="percent"),
+        window=window,
+        resets_at_ms=resets_at_ms,
+        shared=True,
+    )
+    info = classify_limit_window(lim, now_ms=now)
+    assert info is not None
+    store_key = qr._store_window_key("cred-seed", info.group_key)
+    items: list[tuple[str, float, int, float]] = []
+    n = int(span_h * 6)
+    for i in range(n + 1):
+        t = now - int(span_h * HOUR_MS) + int(i * 10 * MIN_MS)
+        if t > now:
+            break
+        u = u_now - slope_per_ms * (now - t)
+        r = float(resets_at_ms) if resets_at_ms is not None else 0.0
+        items.append((store_key, r, t, u))
+    qr._LAST_MAINTENANCE.clear()
+    assert qr._persist_samples(items, now_ms=now, db_path=db) == len(items)
+    rep = UsageReport(
+        provider="anthropic", limits=[lim], fetched_at=now, credential_ref="cred-seed"
+    )
+    out = attach_quota_runout([rep], now_ms=now, db_path=db)
+    est = out[0].limits[0].quota_runout
+    assert est is not None and est.kind == kind
+    return out, now, slope_per_ms
+
+
+def test_refresh_cached_estimates_pure_reprojection_never_clobbers_surface(tmp_path: Path) -> None:
+    """MAJOR 4: exact 3 reviewer mismatch scenarios + generic non-True->True invariant."""
+    # Case 1: weekly 6h morning sprint t_ex~60h, t_reset=162h -> attach surface=False, will_ex=True.
+    c1, now1, _ = _seeded_linear_attach(
+        tmp_path,
+        tag="other_c1",
+        lid="anthropic:7d",
+        window="7 day",
+        label="7 day",
+        kind="weekly",
+        dur_ms=7 * DAY_MS,
+        u_now=0.40,
+        t_ex_target_h=60.0,
+        resets_at_ms=T0 + 200 * HOUR_MS + 162 * HOUR_MS,
+        span_h=6.0,
+    )
+    e1 = c1[0].limits[0].quota_runout
+    assert e1 is not None and not e1.surface and e1.will_exhaust_before_reset
+    r1 = refresh_cached_estimates(c1, now_ms=now1)[0].limits[0].quota_runout
+    assert r1 is not None and not r1.surface and r1.will_exhaust_before_reset
+
+    # Case 2: unknown-reset weekly dur=7d t_ex~11.18d -> attach surface=False (7d cap).
+    c2, now2, _ = _seeded_linear_attach(
+        tmp_path,
+        tag="weekly",
+        lid="anthropic:7d",
+        window="7 day",
+        label="7 day",
+        kind="weekly",
+        dur_ms=7 * DAY_MS,
+        u_now=0.50,
+        t_ex_target_h=11.18 * 24,
+        resets_at_ms=None,
+        span_h=26.0,
+    )
+    e2 = c2[0].limits[0].quota_runout
+    assert e2 is not None and e2.eta_seconds is not None and not e2.surface
+    assert 8 * 86_400 < e2.eta_seconds < 14 * 86_400
+    r2 = refresh_cached_estimates(c2, now_ms=now2)[0].limits[0].quota_runout
+    assert r2 is not None and not r2.surface
+
+    # Case 3: unknown-reset kind='other' dur=30d t_ex~11.18d -> surface=True (14d cap, dur>=24h).
+    now3 = T0 + 300 * HOUR_MS
+    slope3 = (1.0 - 0.30) / (11.18 * 24.0)  # fraction per hour
+    s3 = [
+        (now3 - int((52 - i * 0.25) * HOUR_MS), 0.30 - slope3 * (52 - i * 0.25))
+        for i in range(int(52 * 4) + 1)
+    ]
+    e3_est = estimate_quota_runout(
+        s3,
+        now_ms=now3,
+        used_ratio=0.30,
+        window_key=str("other"),
+        kind="other",
+        resets_at_ms=None,
+        window_duration_ms=30 * DAY_MS,
+    )
+    assert e3_est is not None and e3_est.surface and e3_est.kind == "other"
+    assert e3_est.eta_seconds is not None and 10 * 86_400 < e3_est.eta_seconds < 12 * 86_400
+    lim3 = _limit("vendor:custom-pool", window="rolling", label="custom pool", resets_ms=None)
+    lim3.quota_runout = e3_est
+    c3 = [
+        UsageReport(
+            provider="anthropic", limits=[lim3], fetched_at=now3, credential_ref="cred-seed"
+        )
+    ]
+    r3 = refresh_cached_estimates(c3, now_ms=now3)[0].limits[0].quota_runout
+    assert r3 is not None and r3.surface and r3.kind == "other"
+
+    # Generic invariant over stored estimates of every surface/kind/cap shape:
+    for src in (c1, c2, c3):
+        for dt_ms in (0, 5 * MIN_MS, MAX_ESTIMATE_AGE_MS + 1):
+            refreshed = refresh_cached_estimates(src, now_ms=now1 + dt_ms)
+            got = refreshed[0].limits[0].quota_runout
+            orig = src[0].limits[0].quota_runout
+            assert got is not None and orig is not None
+            assert int(got.surface) <= int(orig.surface)
+
+
+def test_refresh_cached_estimates_kind_other_unknown_cap_and_invariant() -> None:
+    """Long custom kind='other' window (22d, dur>=24h) unknown-reset cap stays 14d on refresh."""
+    # 22d duration classifies as kind='other' via 'dur:...m' (outside 25..35d monthly band).
+    now = T0 + 100 * HOUR_MS
+    lim = UsageLimit(
+        id="vendor:22d-pool",
+        label="custom pool",
+        amount=UsageAmount(used_fraction=0.30, unit="percent"),
+        window="rolling",
+        resets_at_ms=None,
+        shared=True,
+    )
+    # Give it a structured 22d duration via window token:
+    lim.window = "22 day"
+    info = classify_limit_window(lim, now_ms=now)
+    assert info is not None and info.kind == "other" and info.duration_ms == 22 * DAY_MS
+
+    # Stored surface=True estimate (t_ex 11.18d < min(14d, 22d)=14d cap) survives refresh.
+    t_ex_s = 11.18 * 86400.0
+    base = QuotaRunoutEstimate(
+        window_key=info.group_key,
+        kind=info.kind,
+        used_ratio=0.30,
+        burn_per_hour=(0.70 / t_ex_s) * 3600.0,
+        eta_seconds=t_ex_s,
+        runout_at_ms=int(now + t_ex_s * 1000),
+        time_until_reset_seconds=None,
+        will_exhaust_before_reset=False,
+        depleted=False,
+        surface=True,
+        as_of_ms=now,
+        samples_used=50,
+    )
+    lim.quota_runout = base
+    rep = UsageReport(provider="x", limits=[lim], fetched_at=now)
+    r_same = refresh_cached_estimates([rep], now_ms=now)[0].limits[0].quota_runout
+    assert (
+        r_same is not None and r_same.surface is True and r_same.will_exhaust_before_reset is False
+    )
+    r_later = refresh_cached_estimates([rep], now_ms=now + 10 * MIN_MS)[0].limits[0].quota_runout
+    assert r_later is not None and r_later.surface is True
+
+    # Generic invariant: refreshed surface never exceeds stored surface.
+    for surf_val in (True, False):
+        stored = replace(base, surface=surf_val, will_exhaust_before_reset=False)
+        lim.quota_runout = stored
+        for dt in (0, 60_000, MAX_ESTIMATE_AGE_MS - 60_000, MAX_ESTIMATE_AGE_MS + 1):
+            got = refresh_cached_estimates([rep], now_ms=now + dt)[0].limits[0].quota_runout
+            assert got is not None and int(got.surface) <= int(surf_val)
+
+
+@pytest.mark.asyncio
+async def test_leased_account_usage_attach_fail_open_all_branches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MINOR 1: attach raising never escapes leased_account_usage (preflight_usage has no Try)."""
+    from local_operator.providers import usage_cache as uc
+
+    def boom(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("simulated quota attach failure")
+
+    monkeypatch.setattr(uc, "attach_quota_runout", boom)
+
+    def fresh_report() -> UsageReport:
+        return UsageReport(
+            provider="anthropic",
+            limits=[_limit("anthropic:5h", resets_ms=T0 + HOUR_MS, used=0.4)],
+            fetched_at=int(time.time() * 1000),
+        )
+
+    async def fetch() -> UsageReport:
+        return fresh_report()
+
+    # Branch 1: store is None
+    r1 = await leased_account_usage(None, "k1", "anthropic", fetch, credential_ref="c1")
+    assert r1 is not None and r1.credential_ref == "c1"
+
+    # Branch 2: contended lease with no stale row -> fetches and attaches
+    store = UsageCacheStore(tmp_path / "uc_fail.db")
+    try:
+        monkeypatch.setattr(store, "try_lease", lambda _k: False)
+        r2 = await leased_account_usage(store, "k2", "anthropic", fetch, credential_ref="c2")
+        assert r2 is not None and r2.credential_ref == "c2"
+    finally:
+        store.close()
+
+    # Branch 3: free lease (normal path) -> caches report and returns it without raising
+    store3 = UsageCacheStore(tmp_path / "uc_fail3.db")
+    try:
+        r3 = await leased_account_usage(store3, "k3", "anthropic", fetch, credential_ref="c3")
+        assert r3 is not None and r3.credential_ref == "c3"
+        assert store3.get("k3", include_expired=True) is not None
+    finally:
+        store3.close()
+
+    # Also verify prior cached reports are threaded on live leased_account_usage polls
+    # when attach works (free-lease branch reads cache BEFORE overwriting it).
+    captured_prev: list[Any] = []
+    real_attach = uc.attach_quota_runout
+
+    def spy_attach(reports: Any, **kwargs: Any) -> Any:
+        captured_prev.append(kwargs.get("previous_reports"))
+        return real_attach(reports, **kwargs)
+
+    monkeypatch.setattr(uc, "attach_quota_runout", spy_attach)
+    store4 = UsageCacheStore(tmp_path / "uc_prev.db")
+    try:
+        await leased_account_usage(store4, "k4", "anthropic", fetch, credential_ref="c4")
+        await leased_account_usage(store4, "k4", "anthropic", fetch, credential_ref="c4")
+    finally:
+        store4.close()
+    assert len(captured_prev) == 2
+    assert captured_prev[1] and captured_prev[1][0].limits[0] is not None
+    # asyncio imported at module top for pytest-asyncio event loop sanity
+    assert asyncio is not None

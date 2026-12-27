@@ -3223,7 +3223,11 @@ class ProviderController:
                     # caching so warm reads and relay/desktop reads carry estimates.
                     try:
                         reports = await asyncio.to_thread(
-                            attach_quota_runout, reports, now_ms=now_ms, record_samples=True
+                            attach_quota_runout,
+                            reports,
+                            now_ms=now_ms,
+                            record_samples=True,
+                            previous_reports=stale,
                         )
                     except Exception:  # noqa: BLE001 — run-out hints must never fail a fetch
                         logger.debug("quota run-out attach failed", exc_info=True)

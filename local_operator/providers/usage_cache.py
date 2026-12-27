@@ -1265,8 +1265,13 @@ async def leased_account_usage(
         if report is not None and not report.credential_ref and credential_ref:
             report.credential_ref = credential_ref
         if report is not None:
-            attached = await asyncio.to_thread(attach_quota_runout, [report], record_samples=True)
-            report = attached[0] if attached else report
+            try:
+                attached = await asyncio.to_thread(
+                    attach_quota_runout, [report], record_samples=True
+                )
+                report = attached[0] if attached else report
+            except Exception:  # noqa: BLE001 — run-out hints must never fail routing
+                logger.debug("quota run-out attach failed", exc_info=True)
         return report
 
     # The lease is contended only when a peer is mid-fetch. A free lease (the common
@@ -1290,8 +1295,13 @@ async def leased_account_usage(
         if report is not None:
             if not report.credential_ref and credential_ref:
                 report.credential_ref = credential_ref
-            attached = await asyncio.to_thread(attach_quota_runout, [report], record_samples=True)
-            report = attached[0] if attached else report
+            try:
+                attached = await asyncio.to_thread(
+                    attach_quota_runout, [report], record_samples=True
+                )
+                report = attached[0] if attached else report
+            except Exception:  # noqa: BLE001 — run-out hints must never fail routing
+                logger.debug("quota run-out attach failed", exc_info=True)
         return report
 
     try:
@@ -1303,8 +1313,20 @@ async def leased_account_usage(
                 report.credential_ref = credential_ref
             # Off-thread SQLite sample write (throttled per 45s per window) + O(ms)
             # pure estimate before caching so cached and live reads both carry it.
-            attached = await asyncio.to_thread(attach_quota_runout, [report], record_samples=True)
-            report = attached[0] if attached else report
+            # Read the prior cached row BEFORE store.set overwrites it so Schmitt
+            # hysteresis sees the previous estimate on live polls. Fail-open locally:
+            # preflight callers have no Try frame around this routing probe.
+            prior_reports = store.get(key, include_expired=True)
+            try:
+                attached = await asyncio.to_thread(
+                    attach_quota_runout,
+                    [report],
+                    record_samples=True,
+                    previous_reports=prior_reports,
+                )
+                report = attached[0] if attached else report
+            except Exception:  # noqa: BLE001 — run-out hints must never fail routing
+                logger.debug("quota run-out attach failed", exc_info=True)
             store.set(
                 key,
                 provider,

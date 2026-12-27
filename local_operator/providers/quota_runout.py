@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import sqlite3
 import statistics
 import time
 from collections.abc import Iterable, Mapping, Sequence
@@ -48,16 +49,16 @@ SAMPLE_JUMP_RATIO = 0.02
 # Two weeks of raw rows covers a full prior 7d weekly window plus margin; long windows only
 # fit on <=72h trailing slices so older rows never influence an estimate.
 QUOTA_RETENTION_MS = 14 * DAY_MS
-# Known-reset instances whose reset passed >24h ago cannot be current again; drop them
-# via the same (window_key, resets_ms) prefix index so 5h instances never accumulate.
+# Rows whose reported reset epoch passed >24h ago belong to an expired known-reset
+# instance and can be pruned during periodic maintenance (never on the read filter).
 STALE_INSTANCE_GRACE_MS = DAY_MS
 # Hard ceiling per account+window series as a belt-and-suspenders bound on top of time
 # retention (checked at most hourly per series).
 MAX_ROWS_PER_WINDOW = 6_000
-# ``resets_ms`` from relative-reset providers (Anthropic/Codex ``now + remaining``) wobbles
-# by the poll interval each refresh; a +/-5min bucket tolerance groups one fixed-reset or
-# near-fixed-reset instance without merging distinct 5h windows (which are 5h apart).
-RESET_TOLERANCE_MS = 5 * MIN_MS
+# Latch inheritance across polls: prior expected reset epoch must match the current
+# reset epoch within this floor (plus a bounded allowance for time since prior poll),
+# never carry across an observed utilization reset drop (>=5pp).
+LATCH_RESET_MATCH_MIN_MS = 15 * MIN_MS
 # Cached estimates older than this stop surfacing on-screen risk copy even if ``now``
 # hasn't passed reset (usage numbers themselves are already marked stale by then).
 MAX_ESTIMATE_AGE_MS = 30 * MIN_MS
@@ -309,7 +310,7 @@ def _duration_from_text(text: str) -> float | None:
     return None
 
 
-def _limit_duration_ms(limit: Any, now_ms: int) -> float | None:
+def _limit_duration_ms(limit: Any) -> float | None:
     # 1. Structured ``window`` first (vendors publish "5h", "5 hour", "7 day", "rolling").
     for candidate in (getattr(limit, "window", "") or "", getattr(limit, "id", "") or ""):
         d = _duration_from_text(str(candidate))
@@ -320,15 +321,10 @@ def _limit_duration_ms(limit: Any, now_ms: int) -> float | None:
     d = _duration_from_text(str(getattr(limit, "label", "") or ""))
     if d is not None and 15 * MIN_MS <= d <= 120 * DAY_MS:
         return d
-    # 3. Weak prior only when reset is near and almost nothing is used yet: a window
-    #    within 15% of 5h / 1d / 7d / 30d that is <5% consumed is likely that duration.
-    resets = getattr(limit, "resets_at_ms", None)
-    u = _limit_used_ratio(limit)
-    if _is_num(resets) and resets > now_ms and u is not None and u <= 0.05:
-        rem = float(resets) - now_ms
-        for nominal in (5 * HOUR_MS, DAY_MS, 7 * DAY_MS, 30 * DAY_MS):
-            if 0.85 * nominal <= rem <= 1.15 * nominal:
-                return float(nominal)
+    # Deliberately NO weak ``resets_ms``-proximity guess here: window duration drives
+    # both ``group_key`` (the persisted sample series identity) and ``d_eff`` priors.
+    # Guessing from remaining time or utilization (``u``) flips both mid-window on
+    # unlabeled limits like Kimi ``kimi:total`` (``window='plan'``), orphaning samples.
     return None
 
 
@@ -377,8 +373,7 @@ def classify_limit_window(limit: Any, *, now_ms: int | None = None) -> WindowInf
         return None
     if _limit_used_ratio(limit) is None:
         return None
-    now = int(time.time() * 1000) if now_ms is None else int(now_ms)
-    duration = _limit_duration_ms(limit, now)
+    duration = _limit_duration_ms(limit)
     if duration is not None:
         # Tight 4–6h band for the canonical "5-hour" session window class: wider bands
         # (e.g. 3–8h) would swallow 7h rolling windows and merge distinct periods.
@@ -490,16 +485,20 @@ def estimate_quota_runout(
     resets_at_ms: float | None = None,
     window_duration_ms: float | None = None,
     previously_flagged: bool = False,
+    anchor_instance_to_reset: bool = True,
     p_over: Mapping[str, float] | None = None,
 ) -> QuotaRunoutEstimate | None:
     """Pure deterministic run-out estimate over ``(observed_at_ms, used_ratio)`` samples.
 
-    Segments strictly to the current window instance: known ``resets_ms`` buckets are
-    pre-filtered by the store query, and BOTH known and unknown ``resets_ms`` paths also
-    segment on persistent downward drops (``>=5pp`` from running peak without rebound)
-    so a 5h reset nested inside a 7d window, a missing ``resets_ms`` sawtooth, or a
-    stale cross-reset history row can never produce negative slopes or pre-reset slope
-    carry-over. Returns ``None`` on insufficient signal; returns an explicit
+    Segments strictly to the current window instance: callers pre-segment on
+    ``resets_ms`` discontinuities (:func:`segment_quota_samples`) and BOTH known and
+    unknown ``resets_ms`` paths segment on persistent downward drops (``>=5pp`` from
+    running peak without rebound) so a 5h reset nested inside a 7d window, a missing
+    ``resets_ms`` sawtooth, or a stale cross-reset history row can never produce
+    negative slopes or pre-reset slope carry-over. ``anchor_instance_to_reset=False``
+    is used when stored ``resets_ms`` slides with wall time (rolling ``now + reset_in``
+    payloads), because ``resets_at_ms - duration`` is then the poll clock, not window
+    open. Returns ``None`` on insufficient signal; returns an explicit
     ``depleted=True`` result when ``used_ratio >= 99.5%``.
     """
     p: dict[str, float] = {
@@ -580,7 +579,12 @@ def estimate_quota_runout(
     lb_time = now_ms - (max(med_lb, short_lb) + 2 * HOUR_MS)
     if dur is not None:
         lb_time = now_ms - max(max(med_lb, short_lb) + 2 * HOUR_MS, dur)
-    if resets_at_ms is not None and resets_at_ms > now_ms and dur is not None:
+    if (
+        anchor_instance_to_reset
+        and resets_at_ms is not None
+        and resets_at_ms > now_ms
+        and dur is not None
+    ):
         inst_floor = resets_at_ms - dur - max(30 * MIN_MS, 0.10 * dur)
         if inst_floor <= now_ms - min_obs_span:
             lb_time = max(lb_time, inst_floor)
@@ -629,7 +633,12 @@ def estimate_quota_runout(
     # Elapsed within the known current instance from ``resets_ms - D`` (so leading idle
     # hours after window open count in warmup); for unknown resets use segment start.
     seg_start = seg[0][0]
-    if resets_at_ms is not None and resets_at_ms > now_ms and dur is not None:
+    if (
+        anchor_instance_to_reset
+        and resets_at_ms is not None
+        and resets_at_ms > now_ms
+        and dur is not None
+    ):
         nominal_start = resets_at_ms - dur
         if nominal_start <= now_ms:
             seg_start = min(seg_start, max(nominal_start, now_ms - 3 * DAY_MS))
@@ -838,7 +847,12 @@ def _open_quota_db(db_path: Path | None = None):
 
 
 def _reset_bucket(resets_at_ms: float | None, now_ms: int) -> int:
-    if resets_at_ms is not None and _is_num(resets_at_ms) and resets_at_ms > now_ms:
+    """Stored ``resets_ms`` value: reported positive reset epoch, else ``0`` (unknown).
+
+    Never a SQL filter key — rolling relative-reset payloads report ``now + D`` so
+    this value slides forward on every poll. ``now_ms`` kept in signature for callers.
+    """
+    if resets_at_ms is not None and _is_num(resets_at_ms) and resets_at_ms > 0:
         return int(round(resets_at_ms))
     return 0
 
@@ -848,12 +862,14 @@ def _persist_samples(
     *,
     now_ms: int,
     db_path: Path | None = None,
+    conn: sqlite3.Connection | None = None,
 ) -> int:
     """Write throttled/deduplicated ``(store_window_key, resets_at_ms, t_ms, ratio)`` rows.
 
-    Runs one connection and one transaction per batch. All queries are PK-prefix
-    bounded on ``window_key`` plus the ``resets_ms`` bucket range — zero full-table
-    scans. Never raises on locked/corrupt DB (caller handles fail-open).
+    Runs one transaction per batch (reusing caller ``conn`` when supplied so a whole
+    ``attach_quota_runout`` batch shares ONE connection). All queries are PK-prefix
+    bounded on ``(window_key, observed_at_ms)`` — zero full-table scans and no temp
+    b-trees. Never raises on locked/corrupt DB when caller wraps fail-open.
     """
     if not items:
         return 0
@@ -865,19 +881,21 @@ def _persist_samples(
     if should_maintain:
         _LAST_MAINTENANCE["t"] = now_s
 
-    conn = _open_quota_db(db_path)
+    own_conn = conn is None
+    if conn is None:
+        conn = _open_quota_db(db_path)
     try:
         with conn:
             for store_key, resets_at_ms, obs_ms, ratio in items:
                 rb = _reset_bucket(resets_at_ms, now_ms)
-                lo_r, hi_r = (
-                    (0, 0) if rb == 0 else (rb - RESET_TOLERANCE_MS, rb + RESET_TOLERANCE_MS)
-                )
+                # Latest row for this series on the (window_key, observed_at_ms) PK:
+                # throttling is per series (not per reset bucket) so a sliding
+                # ``now + 5h`` reset cannot starve the 45s interval gate.
                 last = conn.execute(
                     "SELECT observed_at_ms, used_ratio FROM quota_samples "
-                    "WHERE window_key = ? AND resets_ms BETWEEN ? AND ? "
+                    "WHERE window_key = ? "
                     "ORDER BY observed_at_ms DESC LIMIT 1",
-                    (store_key, lo_r, hi_r),
+                    (store_key,),
                 ).fetchone()
                 if last is not None:
                     last_t, last_y = int(last[0]), float(last[1])
@@ -914,7 +932,8 @@ def _persist_samples(
                         (store_key, store_key, MAX_ROWS_PER_WINDOW),
                     )
     finally:
-        conn.close()
+        if own_conn:
+            conn.close()
     return written
 
 
@@ -923,42 +942,105 @@ _LAST_MAINTENANCE: dict[str, float] = {}
 
 def _load_samples(
     store_key: str,
-    resets_at_ms: float | None,
     now_ms: int,
     duration_ms: float | None,
+    *,
+    conn: sqlite3.Connection | None = None,
     db_path: Path | None = None,
-) -> list[tuple[float, float]]:
-    conn = _open_quota_db(db_path)
+) -> list[tuple[float, float, float]]:
+    """Load ``(observed_at_ms, used_ratio, resets_ms)`` over the retention window by PK.
+
+    Pure ``(window_key, observed_at_ms)`` prefix range scan in native index order.
+    Instance boundaries are detected afterwards in Python from ``resets_ms`` jumps
+    (:func:`segment_quota_samples`) plus persistent utilization drops.
+    """
+    lookback = duration_ms if (duration_ms is not None and duration_ms > 0) else 7 * DAY_MS
+    t_lo = int(max(now_ms - QUOTA_RETENTION_MS, now_ms - min(lookback * 1.5, QUOTA_RETENTION_MS)))
+    t_hi = int(now_ms)
+    own_conn = conn is None
+    if conn is None:
+        conn = _open_quota_db(db_path)
     try:
-        rb = _reset_bucket(resets_at_ms, now_ms)
-        lookback = duration_ms if (duration_ms is not None and duration_ms > 0) else 7 * DAY_MS
-        t_lo = int(
-            max(now_ms - QUOTA_RETENTION_MS, now_ms - min(lookback * 1.5, QUOTA_RETENTION_MS))
-        )
-        t_hi = int(now_ms)
-        if rb == 0:
-            rows = conn.execute(
-                "SELECT observed_at_ms, used_ratio FROM quota_samples "
-                "WHERE window_key = ? AND resets_ms = 0 AND observed_at_ms BETWEEN ? AND ? "
-                "ORDER BY observed_at_ms ASC",
-                (store_key, t_lo, t_hi),
-            ).fetchall()
-        else:
-            r_lo, r_hi = rb - RESET_TOLERANCE_MS, rb + RESET_TOLERANCE_MS
-            # Narrow time bound to current instance start when duration known so even
-            # same-reset-bucket noise never pulls prior-window points into the fit.
-            if duration_ms is not None and duration_ms > 0:
-                t_lo = max(t_lo, int(round(rb - duration_ms - RESET_TOLERANCE_MS)))
-            rows = conn.execute(
-                "SELECT observed_at_ms, used_ratio FROM quota_samples "
-                "WHERE window_key = ? AND resets_ms BETWEEN ? AND ? "
-                "AND observed_at_ms BETWEEN ? AND ? "
-                "ORDER BY observed_at_ms ASC",
-                (store_key, r_lo, r_hi, t_lo, t_hi),
-            ).fetchall()
-        return [(float(r[0]), float(r[1])) for r in rows]
+        rows = conn.execute(
+            "SELECT observed_at_ms, used_ratio, resets_ms FROM quota_samples "
+            "WHERE window_key = ? AND observed_at_ms BETWEEN ? AND ? "
+            "ORDER BY observed_at_ms ASC",
+            (store_key, t_lo, t_hi),
+        ).fetchall()
+        return [(float(r[0]), float(r[1]), float(r[2])) for r in rows]
     finally:
-        conn.close()
+        if own_conn:
+            conn.close()
+
+
+def _reset_step_is_discontinuity(r_prev: float, r_cur: float, dt_ms: float) -> bool:
+    """True when ``resets_ms`` jumps unlike smooth countdown or sliding reset clocks.
+
+    Smooth fixed targets change by ~0 between polls; smooth rolling targets
+    (``now + D`` or partial drift ``C + k*t`` for moderate ``k``) change by ``~k*dt``.
+    A new window instance jumps the reset epoch by ~one full period (or jumps the
+    epoch backward well beyond wobble). Rows with ``resets_ms == 0`` (unknown) do not
+    trigger epoch splits — persistent utilization drops segment those.
+    """
+    if r_prev <= 0 or r_cur <= 0 or dt_ms < 0:
+        return False
+    step = r_cur - r_prev
+    if step < -max(10 * MIN_MS, 0.25 * dt_ms):
+        return True
+    return step > max(15 * MIN_MS, 1.5 * dt_ms)
+
+
+def segment_quota_samples(
+    rows: Sequence[tuple[float, float, float]],
+    now_ms: int,
+) -> tuple[list[tuple[float, float]], bool]:
+    """Return ``(samples, anchor_instance_to_reset)`` for the current window instance.
+
+    ``rows`` are ``(observed_at_ms, used_ratio, resets_ms)`` triples from storage.
+    Splits instance history on ``resets_ms`` discontinuities, keeping the trailing
+    segment (utilization-drop segmentation inside ``estimate_quota_runout`` remains
+    orthogonal and also active on the current poll). The boolean tells the estimator
+    whether ``resets_at_ms - duration`` is a real window-open anchor (fixed reset
+    target) or merely tracks wall time (sliding ``resets_ms``, median epoch slope).
+    """
+    cleaned: list[tuple[float, float, float]] = []
+    for item in rows:
+        if len(item) < 3:
+            continue
+        t, y, r = float(item[0]), float(item[1]), float(item[2])
+        if not (math.isfinite(t) and math.isfinite(y) and math.isfinite(r)):
+            continue
+        if t > now_ms + P_CLOCK_SKEW_TOLERANCE_MS:
+            continue
+        cleaned.append((_clamp(t, now_ms - QUOTA_RETENTION_MS, now_ms), _clamp(y, 0.0, 1.0), r))
+    cleaned.sort(key=lambda pt: pt[0])
+
+    dedup: list[tuple[float, float, float]] = []
+    for pt in cleaned:
+        if dedup and pt[0] - dedup[-1][0] < DEDUP_TS_MS:
+            dedup[-1] = pt
+        else:
+            dedup.append(pt)
+    if not dedup:
+        return [], True
+
+    seg: list[tuple[float, float, float]] = [dedup[0]]
+    for pt in dedup[1:]:
+        prev = seg[-1]
+        if _reset_step_is_discontinuity(prev[2], pt[2], pt[0] - prev[0]):
+            seg = [pt]
+        else:
+            seg.append(pt)
+
+    # Median consecutive reset-epoch slope: ~0 for a fixed target epoch (even with
+    # vendor wobble), ~1 for 'now + D' sliding, intermediate for partial drift.
+    slopes: list[float] = []
+    for a, b in zip(seg, seg[1:]):
+        dt = b[0] - a[0]
+        if dt >= MIN_MS and a[2] > 0 and b[2] > 0:
+            slopes.append((b[2] - a[2]) / dt)
+    anchor = not (slopes and statistics.median(slopes) > 0.15)
+    return [(t, y) for (t, y, _) in seg], anchor
 
 
 def _report_scope(report: Any, account_ref: str | None = None) -> str:
@@ -975,30 +1057,76 @@ def _report_scope(report: Any, account_ref: str | None = None) -> str:
     return f"{getattr(report, 'provider', 'unknown')}:default"
 
 
+def _surface_freshness_ok(
+    est: QuotaRunoutEstimate,
+    now_ms: int,
+    max_age_ms: int,
+    unavailable: bool,
+) -> bool:
+    """Shared age / clock-skew / availability gate used by attach AND cached refresh."""
+    age = now_ms - est.as_of_ms
+    return not unavailable and 0 <= age <= max_age_ms
+
+
+def _inherited_latch(
+    prev: QuotaRunoutEstimate | None,
+    limit: Any,
+    now_ms: int,
+    u: float | None,
+    duration_ms: float | None,
+) -> bool:
+    """Carry ``previously_flagged`` only when prior verdict describes THIS window instance.
+
+    Fresh fetchers leave ``limit.quota_runout`` at ``None``; callers pass the cached
+    prior estimate via ``previous_reports`` (looked up per limit). Inheritance is
+    refused across an observed >=5pp utilization drop and unless the prior implied
+    reset epoch (``prev.as_of_ms + prev.time_until_reset_seconds*1000``) matches the
+    current reset epoch within tolerance (bounded by 25% of window duration so an
+    offline gap spanning a real reset can never carry the old window's latch).
+    """
+    if prev is None or not prev.will_exhaust_before_reset:
+        return False
+    if u is not None and prev.used_ratio - u >= P_RESET_DROP_RATIO:
+        return False
+    cur_resets = getattr(limit, "resets_at_ms", None)
+    cur_resets_f = float(cur_resets) if _is_num(cur_resets) else None
+    cur_known = cur_resets_f is not None and cur_resets_f > now_ms
+    prev_tr = prev.time_until_reset_seconds
+    if prev_tr is not None and cur_resets_f is not None and cur_known and prev.as_of_ms > 0:
+        prev_epoch_ms = prev.as_of_ms + prev_tr * 1000.0
+        span_since_ms = max(0, now_ms - prev.as_of_ms) + 2 * MIN_MS
+        if duration_ms is not None and duration_ms > 0:
+            tol_ms = max(LATCH_RESET_MATCH_MIN_MS, min(0.25 * duration_ms, span_since_ms))
+        else:
+            tol_ms = max(LATCH_RESET_MATCH_MIN_MS, min(span_since_ms, 2 * HOUR_MS))
+        return abs(prev_epoch_ms - cur_resets_f) <= tol_ms
+    # Unknown-reset windows (both omit a future reset): persistent segment identity
+    # only — the >=5pp utilization drop guard above already ruled out a reset drop.
+    return prev_tr is None and not cur_known
+
+
 def _selected_estimates(
     report: Any,
     selected: Sequence[tuple[Any, WindowInfo]],
     samples_map: Mapping[str, Sequence[tuple[float, float]]],
     now_ms: int,
+    *,
+    prior_by_lid: Mapping[str, QuotaRunoutEstimate] | None = None,
+    anchor_by_lid: Mapping[str, bool] | None = None,
 ) -> list[tuple[Any, WindowInfo, QuotaRunoutEstimate | None]]:
     out: list[tuple[Any, WindowInfo, QuotaRunoutEstimate | None]] = []
     unavailable = bool(
         getattr(report, "usage_unavailable", False) or getattr(report, "credential_invalid", False)
     )
+    priors = prior_by_lid or {}
+    anchors = anchor_by_lid or {}
     for limit, info in selected:
         lid = str(getattr(limit, "id", ""))
-        prev = valid_quota_runout(getattr(limit, "quota_runout", None))
-        prev_flag = False
-        if prev is not None:
-            prev_resets = prev.time_until_reset_seconds
-            # Only inherit hysteresis when the limit still points at the same future reset
-            # (or both omit reset) — never carry pre-reset latch across a window reset.
-            cur_resets = getattr(limit, "resets_at_ms", None)
-            if prev_resets is not None and _is_num(cur_resets) and cur_resets > now_ms:
-                prev_flag = prev.will_exhaust_before_reset
-            elif prev_resets is None and not (_is_num(cur_resets) and cur_resets > now_ms):
-                prev_flag = prev.will_exhaust_before_reset
+        prev = priors.get(lid)
+        if prev is None:
+            prev = valid_quota_runout(getattr(limit, "quota_runout", None))
         u = _limit_used_ratio(limit)
+        prev_flag = _inherited_latch(prev, limit, now_ms, u, info.duration_ms)
         est: QuotaRunoutEstimate | None = None
         if u is not None:
             est = estimate_quota_runout(
@@ -1010,8 +1138,11 @@ def _selected_estimates(
                 resets_at_ms=getattr(limit, "resets_at_ms", None),
                 window_duration_ms=info.duration_ms,
                 previously_flagged=prev_flag,
+                anchor_instance_to_reset=anchors.get(lid, True),
             )
-        if est is not None and unavailable:
+        if est is not None and not _surface_freshness_ok(
+            est, now_ms, MAX_ESTIMATE_AGE_MS, unavailable
+        ):
             est = replace(est, surface=False, will_exhaust_before_reset=False, primary=False)
         out.append((limit, info, est))
     return out
@@ -1064,13 +1195,16 @@ def attach_quota_runout(
     record_samples: bool = True,
     db_path: Path | None = None,
     account_ref: str | None = None,
+    previous_reports: Sequence[UsageReport] | None = None,
 ) -> list[UsageReport]:
     """Persist live quota observations (throttled) and attach per-window estimates.
 
-    Cheap and fail-open: opens one SQLite connection per batch, writes at most one row
-    per window per >=45s (or >=2pp jump), and performs only indexed PK-prefix reads.
-    Any DB error falls back to a clean in-memory estimate (insufficient samples ->
-    ``quota_runout=None``), never failing or delaying ``fetch_usage``.
+    Cheap and fail-open: opens at most ONE SQLite connection for the whole batch
+    (shared by the throttled write and every window's PK read), writes at most one
+    row per window per >=45s (or >=2pp jump), and performs only indexed PK-prefix
+    reads. ``previous_reports`` supplies the cached prior reports (fresh fetchers
+    have ``quota_runout=None``) for account+``limit.id`` hysteresis latch inheritance.
+    Any DB error falls back cleanly without failing or delaying ``fetch_usage``.
     """
     now = int(time.time() * 1000) if now_ms is None else int(now_ms)
     to_write: list[tuple[str, float, int, float]] = []
@@ -1078,6 +1212,7 @@ def attach_quota_runout(
         tuple[
             int,
             Any,
+            str,
             list[tuple[Any, WindowInfo]],
             list[tuple[str, float | None, int | None, float | None]],
         ]
@@ -1085,6 +1220,7 @@ def attach_quota_runout(
     for idx, report in enumerate(reports):
         selected = select_representative_limits(report, now_ms=now)
         scope = _report_scope(report, account_ref)
+        provider = str(getattr(report, "provider", "unknown"))
         fetched = getattr(report, "fetched_at", 0)
         obs_ms = (
             int(fetched)
@@ -1103,27 +1239,70 @@ def attach_quota_runout(
             )
             if record_samples and u is not None:
                 to_write.append((store_key, resets_f if resets_f is not None else 0.0, obs_ms, u))
-        plans.append((idx, report, selected, meta))
+        plans.append((idx, report, f"{provider}\u0000{scope}", selected, meta))
 
-    if record_samples and to_write:
+    need_db = (record_samples and bool(to_write)) or any(p[3] for p in plans)
+    conn: sqlite3.Connection | None = None
+    if need_db:
         try:
-            _persist_samples(to_write, now_ms=now, db_path=db_path)
+            conn = _open_quota_db(db_path)
         except Exception:  # noqa: BLE001
-            pass
+            conn = None
 
-    out = list(reports)
-    for idx, report, selected, meta in plans:
-        samples_map: dict[str, Sequence[tuple[float, float]]] = {}
-        if selected:
+    try:
+        if conn is not None and record_samples and to_write:
             try:
-                for (lim, info), (store_key, resets_f, dur_i, _u) in zip(selected, meta):
-                    lid = str(getattr(lim, "id", ""))
-                    samples_map[lid] = _load_samples(store_key, resets_f, now, dur_i, db_path)
+                _persist_samples(to_write, now_ms=now, conn=conn)
             except Exception:  # noqa: BLE001
-                samples_map = {}
-        estimated = _selected_estimates(report, selected, samples_map, now)
-        out[idx] = _apply_estimates_to_report(report, selected, estimated)
-    return out
+                pass
+
+        # Index prior cached estimates by (provider, account scope, limit.id) so an
+        # account never inherits another account's Schmitt latch.
+        priors_by_plan_scope: dict[str, dict[str, QuotaRunoutEstimate]] = {}
+        if previous_reports:
+            for prev_report in previous_reports:
+                p_scope = (
+                    f"{getattr(prev_report, 'provider', 'unknown')}\u0000"
+                    f"{_report_scope(prev_report, account_ref)}"
+                )
+                bucket = priors_by_plan_scope.setdefault(p_scope, {})
+                for pl in getattr(prev_report, "limits", None) or ():
+                    pe = valid_quota_runout(getattr(pl, "quota_runout", None))
+                    if pe is not None:
+                        bucket[str(getattr(pl, "id", ""))] = pe
+
+        out = list(reports)
+        for idx, report, p_scope, selected, meta in plans:
+            samples_map: dict[str, Sequence[tuple[float, float]]] = {}
+            anchor_map: dict[str, bool] = {}
+            if selected and conn is not None:
+                for (lim, _info), (store_key, _resets_f, dur_i, _u_val) in zip(selected, meta):
+                    lid = str(getattr(lim, "id", ""))
+                    try:
+                        raw_rows = _load_samples(store_key, now, dur_i, conn=conn)
+                        seg_samples, anchor = segment_quota_samples(raw_rows, now)
+                        samples_map[lid] = seg_samples
+                        anchor_map[lid] = anchor
+                    except Exception:  # noqa: BLE001
+                        samples_map.pop(lid, None)
+                        anchor_map.pop(lid, None)
+            prior_by_lid = priors_by_plan_scope.get(p_scope, {})
+            estimated = _selected_estimates(
+                report,
+                selected,
+                samples_map,
+                now,
+                prior_by_lid=prior_by_lid,
+                anchor_by_lid=anchor_map,
+            )
+            out[idx] = _apply_estimates_to_report(report, selected, estimated)
+        return out
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def refresh_cached_estimates(
@@ -1147,6 +1326,10 @@ def refresh_cached_estimates(
         limits = list(getattr(report, "limits", None) or ())
         changed = False
         new_limits: list[Any] = []
+        unavailable = bool(
+            getattr(report, "usage_unavailable", False)
+            or getattr(report, "credential_invalid", False)
+        )
         for lim in limits:
             est = valid_quota_runout(getattr(lim, "quota_runout", None))
             if est is None:
@@ -1156,37 +1339,21 @@ def refresh_cached_estimates(
                 else:
                     new_limits.append(lim)
                 continue
-            age_ok = 0 <= (now - est.as_of_ms) <= max_age_ms
-            unavailable = bool(
-                getattr(report, "usage_unavailable", False)
-                or getattr(report, "credential_invalid", False)
-            )
             resets = getattr(lim, "resets_at_ms", None)
             resets_f = float(resets) if _is_num(resets) else None
+            past_reset = resets_f is not None and resets_f <= now
             t_reset_s = (
-                (resets_f - now) / 1000.0 if (resets_f is not None and resets_f > now) else None
+                (resets_f - now) / 1000.0 if (resets_f is not None and not past_reset) else None
             )
 
-            if est.depleted:
+            # Pure re-projection of an ALREADY-decided verdict: update countdowns and
+            # apply only monotonic expiry/freshness suppression. NEVER turn a stored
+            # ``surface=False`` into ``True`` and NEVER apply different horizon caps
+            # or early-sprint rules than ``estimate_quota_runout`` (which decided it).
+            if est.depleted or est.runout_at_ms is None:
                 refreshed = replace(
                     est,
-                    time_until_reset_seconds=t_reset_s,
-                    surface=False,
-                    will_exhaust_before_reset=False,
-                    primary=False,
-                )
-            elif est.runout_at_ms is None:
-                refreshed = replace(
-                    est,
-                    eta_seconds=None,
-                    time_until_reset_seconds=t_reset_s,
-                    surface=False,
-                    will_exhaust_before_reset=False,
-                    primary=False,
-                )
-            elif not age_ok or unavailable:
-                refreshed = replace(
-                    est,
+                    eta_seconds=None if est.depleted else est.eta_seconds,
                     time_until_reset_seconds=t_reset_s,
                     surface=False,
                     will_exhaust_before_reset=False,
@@ -1194,32 +1361,18 @@ def refresh_cached_estimates(
                 )
             else:
                 rem_ms = est.runout_at_ms - now
-                if rem_ms <= 0 and t_reset_s is not None:
-                    # Projected run-out time has already passed while quota is not
-                    # reported depleted: keep structured ETA at 0 but do not paint risk copy.
-                    eta_s = 0.0
-                    will_ex = False
-                    surface = False
-                else:
-                    eta_s = max(0.0, rem_ms / 1000.0)
-                    will_ex = _decide_pre_reset(
-                        eta_s, t_reset_s, previously_flagged=est.will_exhaust_before_reset
-                    )
-                    if t_reset_s is not None:
-                        surface = will_ex
-                    else:
-                        d_ok = est.kind in ("weekly", "monthly")
-                        cap_s = float(MAX_UNKNOWN_RESET_ETA_S)
-                        surface = bool(d_ok and eta_s <= cap_s)
-                    if unavailable:
-                        will_ex = False
-                        surface = False
+                eta_s = max(0.0, rem_ms / 1000.0)
+                expired = (
+                    rem_ms <= 0
+                    or past_reset
+                    or not _surface_freshness_ok(est, now, max_age_ms, unavailable)
+                )
                 refreshed = replace(
                     est,
                     eta_seconds=eta_s,
                     time_until_reset_seconds=t_reset_s,
-                    will_exhaust_before_reset=will_ex,
-                    surface=surface,
+                    will_exhaust_before_reset=(False if expired else est.will_exhaust_before_reset),
+                    surface=(False if expired else est.surface),
                 )
             if refreshed != est:
                 new_limits.append(replace(lim, quota_runout=refreshed))
