@@ -731,7 +731,9 @@ MEASURED_TOKENS: dict[str, int] = {
     # and updated show_image auto-tile threshold >=3 -> >=5 in eval wire description.
     # 674 -> 673 (-1, Gen 33 P3.1): tightened eval wire description (-58 wire chars,
     # -21 billed start tokens) to encourage terse stateful cells while keeping all pins.
-    "eval": 673,
+    # 673 -> 676 (+3, Gen 34 P1.2): added <=30-line scratchpad write/edit guidance
+    # (500 -> 503 chars, <= 505 cap) while keeping all Gen 33 pins intact.
+    "eval": 676,
     #: Media wave-2 edit lane (2026-10-10): the source paragraph now names
     #: the by-reference input (``source_attachment``) and the edit rungs;
     #: +63 tokens over the 730 the slimming wave measured — re-measured

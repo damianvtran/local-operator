@@ -1133,6 +1133,31 @@ WALL_BASELINE_FINAL_ADVISORY_S = 300.0
 #: fires even when a deliverable already exists, warning against in-place `rm`
 #: or truncation (strictly behind ``remaining_wall_s_provider`` + ``autonomous_checkpoints``).
 WALL_ATOMIC_REPLACE_ADVISORY_S = 180.0
+#: Hard cap on wall-time checkpoint/wrap-up notices delivered during a single
+#: wall-capped autonomous run (Slot 1 = convergence/80%, Slot 2 = final wrap-up).
+WALL_NOTICE_MAX_PER_RUN = 2
+#: Minimum remaining-wall-time delta (seconds) between two wall notices so
+#: adjacent 80% / ~6m / <=5m / ~3m triggers consolidate cleanly.
+WALL_NOTICE_MIN_SPACING_S = 150.0
+_HARNESS_WALL_NOTICE_PREFIXES: tuple[str, ...] = (
+    "[Wall-time ",
+    "Time check (~",
+    "Approaching time limit (~",
+)
+
+
+def _is_harness_wall_notice_message(msg: AgentMessage) -> bool:
+    """Return True ONLY for harness-injected (never human-typed) wall-time notices."""
+    if not isinstance(msg, Message) or msg.role != "user":
+        return False
+    from local_operator.compaction.cutpoint import RENDERED_INJECTION_KEY
+
+    if not bool((msg.provider_payload or {}).get(RENDERED_INJECTION_KEY)):
+        return False
+    text = (msg.text or "").lstrip()
+    return text.startswith(_HARNESS_WALL_NOTICE_PREFIXES)
+
+
 _FILE_MUTATION_TOOL_NAMES = frozenset({"write", "write_file", "edit", "edit_file"})
 _COMPUTE_LOOP_TOOL_NAMES = frozenset({"bash", "shell", "eval"})
 #: Cumulative fruitless passive wait duration thresholds (seconds) for the
@@ -5351,6 +5376,89 @@ class AgentLoop:
         checkpoint_steps_fired: set[int] = set()
         wall_checkpoints_fired: set[int] = set()
         final_300s_advisory_fired = False
+        wall_notices_emitted = 0
+        last_wall_notice_rem_s: float | None = None
+
+        def _probe_remaining_wall_s() -> float | None:
+            if not (config.autonomous_checkpoints and config.remaining_wall_s_provider is not None):
+                return None
+            try:
+                val = config.remaining_wall_s_provider()
+            except Exception:  # noqa: BLE001 — never fail a turn on wall probe
+                return None
+            if (
+                isinstance(val, (int, float))
+                and not isinstance(val, bool)
+                and math.isfinite(val)
+                and val >= 0.0
+            ):
+                return float(val)
+            return None
+
+        def _can_emit_wall_notice(rem_wall: float, *, is_final_window: bool) -> bool:
+            if wall_notices_emitted >= WALL_NOTICE_MAX_PER_RUN:
+                return False
+            if wall_notices_emitted == 0:
+                return True
+            return is_final_window and (
+                last_wall_notice_rem_s is None
+                or (last_wall_notice_rem_s - rem_wall) >= WALL_NOTICE_MIN_SPACING_S
+            )
+
+        def _filter_harness_wall_steers(msgs: list[AgentMessage]) -> list[AgentMessage]:
+            nonlocal wall_notices_emitted, last_wall_notice_rem_s
+            if not msgs or not (
+                config.autonomous_checkpoints and config.remaining_wall_s_provider is not None
+            ):
+                return msgs
+            kept: list[AgentMessage] = []
+            for m in msgs:
+                if not _is_harness_wall_notice_message(m):
+                    kept.append(m)
+                    continue
+                rem_f = _probe_remaining_wall_s()
+                if rem_f is None:
+                    kept.append(m)
+                    continue
+                text_l = (m.text or "").lstrip() if isinstance(m, Message) else ""
+                is_final = text_l.startswith("Approaching time limit (~") or (
+                    rem_f <= WALL_ATOMIC_REPLACE_ADVISORY_S
+                )
+                if not _can_emit_wall_notice(rem_f, is_final_window=is_final):
+                    continue
+                wall_notices_emitted += 1
+                last_wall_notice_rem_s = rem_f
+                kept.append(m)
+            return kept
+
+        def _filter_tagged_harness_wall_steers(
+            tagged: list[tuple[str, AgentMessage]],
+        ) -> list[tuple[str, AgentMessage]]:
+            nonlocal wall_notices_emitted, last_wall_notice_rem_s
+            if not tagged or not (
+                config.autonomous_checkpoints and config.remaining_wall_s_provider is not None
+            ):
+                return tagged
+            kept: list[tuple[str, AgentMessage]] = []
+            for tag, m in tagged:
+                if not _is_harness_wall_notice_message(m):
+                    kept.append((tag, m))
+                    continue
+                rem_f = _probe_remaining_wall_s()
+                if rem_f is None:
+                    kept.append((tag, m))
+                    continue
+                text_l = (m.text or "").lstrip() if isinstance(m, Message) else ""
+                is_final = text_l.startswith("Approaching time limit (~") or (
+                    rem_f <= WALL_ATOMIC_REPLACE_ADVISORY_S
+                )
+                if not _can_emit_wall_notice(rem_f, is_final_window=is_final):
+                    continue
+                wall_notices_emitted += 1
+                last_wall_notice_rem_s = rem_f
+                kept.append((tag, m))
+            return kept
+
         last_deliverable_mutation_monotonic: float | None = None
         compute_steps_since_mutation = 0
         had_persisted_deliverable = False
@@ -5388,7 +5496,9 @@ class AgentLoop:
                     # own follow-up model call.
                     if not first_inner:
                         if config.get_steering_messages is not None:
-                            pending.extend(await config.get_steering_messages())
+                            pending.extend(
+                                _filter_harness_wall_steers(await config.get_steering_messages())
+                            )
                     first_inner = False
                     if pending:
                         last_error_batch = None
@@ -5558,7 +5668,9 @@ class AgentLoop:
                             tool_results=[],
                         )
                         if config.get_steering_messages is not None:
-                            pending = await config.get_steering_messages()
+                            pending = _filter_harness_wall_steers(
+                                await config.get_steering_messages()
+                            )
                         has_more_tool_calls = True
                         continue
 
@@ -7302,17 +7414,8 @@ class AgentLoop:
                         and config.autonomous_checkpoints
                         and config.remaining_wall_s_provider is not None
                     ):
-                        rem_wall_val: float | None = None
-                        try:
-                            rem_wall_val = config.remaining_wall_s_provider()
-                        except Exception:  # noqa: BLE001 — never fail a turn on wall probe
-                            rem_wall_val = None
-                        if (
-                            isinstance(rem_wall_val, (int, float))
-                            and not isinstance(rem_wall_val, bool)
-                            and math.isfinite(rem_wall_val)
-                            and rem_wall_val >= 0.0
-                        ):
+                        rem_f = _probe_remaining_wall_s()
+                        if rem_f is not None:
                             has_deliverable = had_persisted_deliverable
                             if config.has_persisted_deliverable is not None:
                                 try:
@@ -7321,20 +7424,26 @@ class AgentLoop:
                                     has_deliverable = had_persisted_deliverable
                             wall_emitted_this_step = False
                             if config.wall_budget_s is not None and config.wall_budget_s > 0:
-                                elapsed_frac = 1.0 - (
-                                    float(rem_wall_val) / float(config.wall_budget_s)
-                                )
+                                elapsed_frac = 1.0 - (rem_f / float(config.wall_budget_s))
                                 if (
                                     elapsed_frac >= 0.80
                                     and 80 not in wall_checkpoints_fired
                                     and not has_deliverable
+                                    and _can_emit_wall_notice(
+                                        rem_f,
+                                        is_final_window=(rem_f <= WALL_ATOMIC_REPLACE_ADVISORY_S),
+                                    )
                                 ):
                                     from local_operator.compaction.cutpoint import (
                                         RENDERED_INJECTION_KEY,
                                     )
 
                                     wall_checkpoints_fired.add(80)
-                                    rem_min = max(1, int(round(float(rem_wall_val) / 60.0)))
+                                    wall_notices_emitted += 1
+                                    last_wall_notice_rem_s = rem_f
+                                    if rem_f <= WALL_BASELINE_FINAL_ADVISORY_S:
+                                        final_300s_advisory_fired = True
+                                    rem_min = max(1, int(round(rem_f / 60.0)))
                                     wall_text = (  # i18n: ignore model-facing prompt
                                         f"[Wall-time checkpoint (80% elapsed, ~{rem_min}m "
                                         "left): prioritize exporting/saving the complete "
@@ -7361,11 +7470,15 @@ class AgentLoop:
                             if (
                                 not wall_emitted_this_step
                                 and not final_300s_advisory_fired
-                                and 0.0 < float(rem_wall_val) <= WALL_BASELINE_FINAL_ADVISORY_S
+                                and 0.0 < rem_f <= WALL_BASELINE_FINAL_ADVISORY_S
                                 and (
                                     not has_deliverable
                                     or stale_compute_loop
-                                    or float(rem_wall_val) <= WALL_ATOMIC_REPLACE_ADVISORY_S
+                                    or rem_f <= WALL_ATOMIC_REPLACE_ADVISORY_S
+                                )
+                                and _can_emit_wall_notice(
+                                    rem_f,
+                                    is_final_window=(rem_f <= WALL_ATOMIC_REPLACE_ADVISORY_S),
                                 )
                             ):
                                 from local_operator.compaction.cutpoint import (
@@ -7373,6 +7486,8 @@ class AgentLoop:
                                 )
 
                                 final_300s_advisory_fired = True
+                                wall_notices_emitted += 1
+                                last_wall_notice_rem_s = rem_f
                                 advisory_300s_text = (  # i18n: ignore model-facing prompt
                                     "[Wall-time advisory (<=5m left): persist and verify a "
                                     "complete baseline deliverable at the target output path "
@@ -7454,7 +7569,9 @@ class AgentLoop:
                                 m for m in new_messages if getattr(m, "id", None) in survivors
                             ]
 
-                    pending = await self._collect_inflight_injections(config)
+                    pending = _filter_harness_wall_steers(
+                        await self._collect_inflight_injections(config)
+                    )
 
                 # ---- outer loop tail: yield boundary ----------------------
                 before_yield = config.on_before_yield
@@ -7469,7 +7586,9 @@ class AgentLoop:
                         )
                         return
 
-                late = await self._collect_yield_injections(config)
+                late = _filter_tagged_harness_wall_steers(
+                    await self._collect_yield_injections(config)
+                )
                 if late:
                     # PER-PRODUCER BUDGETS, and the tag is what makes them
                     # possible: the collector hands back (source, message) pairs,

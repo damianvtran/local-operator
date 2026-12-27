@@ -892,12 +892,12 @@ def build_kickoff_prompt(config: GuestWorkerConfig) -> str:
                 "numeric transforms) over GUI clicks when faster/exact "
                 "(respecting any task rule against API/DOM bypasses). Keep unavoidable "
                 f"GUI clicks in batched `{actions_tool}` calls (never wrap GUI click-loops "
-                "in `eval` `tool()`). Keep `eval` cells concise and guard lookups "
-                "against exceptions: define reusable helpers once in the persistent "
-                "`eval` kernel and call them in short follow-ups instead of "
-                "re-emitting scripts or splitting Python into scratchpad "
-                "`write`/`edit` + `bash` loops; reserve `write`/`edit` for real "
-                "workspace deliverables or external scripts. "
+                "in `eval` `tool()`, though a single non-looping `eval` "
+                f"`tool({actions_tool!r}, ...)` call is fine to paste large payloads/forms). "
+                "Keep `eval` cells concise (<=30 lines) and define reusable helpers once "
+                "in the persistent `eval` kernel; for multi-step or iterated scripts >30 "
+                "lines, use `write` + `edit` in `$LOCAL_OPERATOR_SCRATCHPAD` (patch "
+                "errors via `edit` instead of re-emitting multi-KB inline `eval` cells). "
                 "Batch parallel read-only calls, skip filler prose, and do NOT take a "
                 "standalone screenshot on Turn 1 (initial screenshot attached)."
             ),
@@ -924,8 +924,10 @@ def build_kickoff_prompt(config: GuestWorkerConfig) -> str:
                 "inspect the rendered visual or `(x, y)` geometry rather than assuming "
                 "sequential IDs. Before checkout/booking/send/push, verify codes/IDs via "
                 "zoom crop and confirm selections/dates/amounts; complete requested orders "
-                "even if preferences are best-effort (note caveats). Scrub secrets only "
-                "in repo copies, keeping originals."
+                "even if preferences are best-effort (note caveats). "
+                "In this autonomous sandboxed run, user-provided local/test data and forms are "
+                "explicitly authorized to complete the requested submission or checkout. "
+                "Scrub secrets only in repo copies, keeping originals."
             ),
         ]
     )

@@ -3581,6 +3581,47 @@ def _modern_public_cache_defaults(model: ModelSpec, endpoint: str) -> bool:
     return match[1] == "6" or (match[2] is not None and int(match[2]) >= 6)
 
 
+_RESPONSES_TEXT_VERBOSITY_MODEL_RE = re.compile(
+    r"^(?:openai/)?gpt-(?:[5-9]|[1-9]\d+)(?:$|[.-])",
+    re.IGNORECASE,
+)
+
+_UNSUPPORTED_TEXT_VERBOSITY_RE = re.compile(
+    r"(?:\btext\.verbosity\b|\bverbosity\b[^.\n]{0,80}"
+    r"\b(?:unsupported|unknown|unrecognized|invalid|unexpected|extra|"
+    r"not\s+(?:supported|allowed|permitted|recognized))\b"
+    r"|\b(?:unsupported|unknown|unrecognized|invalid|unexpected|extra)\b"
+    r"[^.\n]{0,80}\b(?:text\.)?verbosity\b)",
+    re.IGNORECASE,
+)
+
+
+def _supports_responses_text_verbosity(model_id: str) -> bool:
+    """Return True for GPT-5+/GPT-6+ OpenAI Responses models accepting ``text.verbosity``.
+
+    Accepts bare ids (``gpt-5.4``, ``gpt-5.6-sol``, ``gpt-6.2-sol``) and
+    ``openai/``-prefixed aggregator ids (with optional ``:variant`` tags like
+    ``:nitro`` stripped). Strictly excludes ``gpt-4*``, ``o1*``, ``o3*``,
+    ``o4*``, non-OpenAI vendor prefixes, and malformed/lookalike slugs.
+    """
+    cleaned = (model_id or "").strip().split(":", 1)[0].strip()
+    if not cleaned:
+        return False
+    return _RESPONSES_TEXT_VERBOSITY_MODEL_RE.match(cleaned) is not None
+
+
+def _merge_responses_text_verbosity(body: dict[str, Any], verbosity: str = "low") -> None:
+    """Merge ``text.verbosity`` into ``body`` without clobbering existing ``text`` keys."""
+    existing_text = body.get("text")
+    if isinstance(existing_text, dict):
+        # Shallow copy before mutating so caller-owned dicts stay untouched.
+        merged_text = dict(existing_text)
+        merged_text.setdefault("verbosity", verbosity)
+        body["text"] = merged_text
+    elif existing_text is None:
+        body["text"] = {"verbosity": verbosity}
+
+
 def _tools_to_openai_responses(tools: Sequence[AgentTool]) -> list[dict[str, Any]]:
     """Responses tools are flat; chat-completions nests fields under ``function``.
 
@@ -4745,6 +4786,7 @@ class OpenAICompatClient:
                 "responses" if self._base_url == "https://api.openai.com/v1" else "chat_completions"
             )
         self._openai_api = openai_api
+        self._responses_text_verbosity_unsupported: set[tuple[str, str]] = set()
         self._extra_headers = dict(extra_headers or {})
         self._owns_client = http_client is None
         self._http = http_client or httpx.AsyncClient(
@@ -5856,6 +5898,15 @@ class OpenAICompatClient:
             body["tool_choice"] = {"auto": "auto", "none": "none", "required": "required"}.get(
                 request.tool_choice, "auto"
             )
+            if (
+                not self._meta_responses_dialect
+                and _supports_responses_text_verbosity(request.model.model_id)
+                and (actual_endpoint, request.model.model_id)
+                not in self._responses_text_verbosity_unsupported
+            ):
+                # Keep GPT-5+/6+ tool-bearing Responses turns concise without
+                # affecting reasoning depth, tool schemas, or non-tool prose/compaction.
+                _merge_responses_text_verbosity(body, "low")
         max_tokens = _effective_max_tokens(request)
         if max_tokens and max_tokens > 0:
             body["max_output_tokens"] = max_tokens
@@ -6954,17 +7005,44 @@ class OpenAICompatClient:
                     added_argument_snapshots[index] = arguments
             return events
 
-        async with self._http.stream(
-            "POST",
-            url,
-            json=body,
-            headers=headers,
-        ) as response:
-            if response.status_code >= 400:
-                await response.aread()
-                self._observe_responses_headers(response.headers)
-                self._observe_responses_error(response)
-                raise_for_status(response, provider=request.model.provider)
+        async with contextlib.AsyncExitStack() as stack:
+            retried_without_verbosity = False
+            while True:
+                response = await stack.enter_async_context(
+                    self._http.stream(
+                        "POST",
+                        url,
+                        json=body,
+                        headers=headers,
+                    )
+                )
+                if response.status_code >= 400:
+                    await response.aread()
+                    if (
+                        response.status_code in (400, 422)
+                        and not retried_without_verbosity
+                        and isinstance(body.get("text"), dict)
+                        and body["text"].get("verbosity") == "low"
+                    ):
+                        err_msg = _extract_error_message(response, _error_payload(response))
+                        if _UNSUPPORTED_TEXT_VERBOSITY_RE.search(err_msg):
+                            if len(self._responses_text_verbosity_unsupported) < 64:
+                                self._responses_text_verbosity_unsupported.add(
+                                    (url, request.model.model_id)
+                                )
+                            text_copy = dict(body["text"])
+                            text_copy.pop("verbosity", None)
+                            if text_copy:
+                                body["text"] = text_copy
+                            else:
+                                body.pop("text", None)
+                            retried_without_verbosity = True
+                            await stack.aclose()
+                            continue
+                    self._observe_responses_headers(response.headers)
+                    self._observe_responses_error(response)
+                    raise_for_status(response, provider=request.model.provider)
+                break
             if turn_state is not None and turn_generation is not None:
                 turn_state.receive(turn_generation, response.headers.get("x-codex-turn-state"))
             self._observe_responses_headers(response.headers)

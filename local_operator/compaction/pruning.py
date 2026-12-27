@@ -359,6 +359,18 @@ GEMINI_4_STALE_FLUSH_MAX_TEXT_BYTES = 512_000
 #: Gemini 4.x (0.05), and DeepSeek V4.x (0.02-0.10).
 STALE_FLUSH_HIGH_DISCOUNT_RATIO = 0.10
 
+#: Ultra-high-discount cache ratio threshold (>=20:1 write-to-read ratio,
+#: e.g. 0.04 on 25:1 Bedrock/OpenAI routes and 0.05 on 20:1 Gemini routes)
+#: where optional late-run economic flushes need more wall headroom to pay back.
+STALE_FLUSH_ULTRA_HIGH_DISCOUNT_RATIO = 0.05
+
+#: Default remaining wall-clock floor (seconds) below which optional economic
+#: stale flushes are suppressed on capped runs.
+STALE_FLUSH_LATE_SUPPRESS_WALL_S = 240.0
+
+#: Extended remaining wall-clock floor (seconds) on verified >=20:1 caches.
+STALE_FLUSH_ULTRA_HIGH_DISCOUNT_LATE_SUPPRESS_WALL_S = 360.0
+
 # Tight IEEE-754 double-precision tolerance at the exact 0.10 boundary so
 # exact-10x float divisions (e.g. 0.10000000000000002) qualify while any real
 # >10% ratio (e.g. 0.1001) stays strictly rejected.
