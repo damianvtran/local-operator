@@ -2140,3 +2140,71 @@ def test_main_touch_id_reason_renders_en_and_survives_catalogue_failure(
 
     monkeypatch.setattr(msg_mod, "render_resolved", boom)
     assert keychain._main_touch_id_reason() is None
+
+
+# ---------------------------------------------------------------------------
+# 10. sign_windowed_message (shared window for pre-framed domain bytes)
+# ---------------------------------------------------------------------------
+
+
+def test_sign_windowed_message_cold_then_warm_and_main_key_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = _SeWindowRig(
+        tmp_path, monkeypatch, config_values={"operator": {"presence_window_s": 900}}
+    )
+    payload = b"lop-bridge-release-batch-v1\x00custom-domain-payload"
+
+    cold = sign.sign_windowed_message(message=payload, config_root=tmp_path, purpose="decide")
+    assert cold.window_cert and cold.key_id == rig.window.key_id
+    assert len(rig.main_calls) == 1 and len(rig.window_calls) == 1
+    # Main key signed ONLY the WindowGrant, while window key signed our exact bytes.
+    assert rig.main_calls[0]["message"] != payload
+    assert rig.window_calls[0]["message"] == payload
+    parsed = read_window_grant(cold.window_cert)
+    assert parsed is not None
+    assert rig.main_calls[0]["message"] == parsed[0].payload()
+
+    warm = sign.sign_windowed_message(message=payload + b"2", config_root=tmp_path)
+    assert warm.window_cert == cold.window_cert and warm.key_id == rig.window.key_id
+    assert len(rig.main_calls) == 1  # 0 new Touch ID
+    assert rig.window_calls[-1]["message"] == payload + b"2"
+
+    # window_s=0 explicitly: bypass cached warm grant and sign on main key directly.
+    direct = sign.sign_windowed_message(
+        message=payload, config_root=tmp_path, purpose="decide", window_s=0
+    )
+    assert direct.window_cert == "" and direct.key_id == rig.main.key_id
+    assert rig.main_calls[-1]["message"] == payload  # exact raw bytes, no challenge frame
+
+
+def _site_decide_request_id() -> str:
+    from local_operator.browser_bridge.site_approval import SITE_QUESTION_PREFIX
+
+    return f"card1#{SITE_QUESTION_PREFIX}abc"
+
+
+@pytest.mark.parametrize(
+    ("purpose", "request_id", "message"),
+    [
+        ("site", "", b"m"),
+        ("unknown", "", b"m"),
+        ("decide", _site_decide_request_id(), b"m"),
+        ("answer", "ask#q#w", b"m"),
+        ("decide", "", b""),
+    ],
+)
+def test_sign_windowed_message_refuses_non_window_targets_without_signing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, purpose: str, request_id: str, message: bytes
+) -> None:
+    rig = _SeWindowRig(
+        tmp_path, monkeypatch, config_values={"operator": {"presence_window_s": 900}}
+    )
+    with pytest.raises(keychain.KeyBackendError):
+        sign.sign_windowed_message(
+            message=message,
+            config_root=tmp_path,
+            purpose=purpose,
+            request_id=request_id,
+        )
+    assert rig.main_calls == [] and rig.window_calls == []

@@ -24,9 +24,12 @@ Touch ID sheet) and then signs each request's `(action, session_id, request_id,
 challenge)` message with a dedicated NON-presence Secure Enclave window key
 (`WINDOW_APPLICATION_TAG`). The window is FIXED per grant — use never slides it —
 and a config change to `0` disables warm acceptance on the next check. Phone
-pairing (`issue_device_cert`), credential/refresh/release signing (`load_signer`
-+ `sign_message` callers), phone ask-answer proofs and site-card `decide` proofs
-never touch this path; they stay on the main presence-gated key every time.
+pairing (`issue_device_cert`), credential/refresh signing, single-item hold
+release (`load_signer` + `sign_message` callers), phone ask-answer proofs and
+site-card `decide` proofs never touch this path; they stay on the main
+presence-gated key every time. Bulk held-message release opts in explicitly via
+`sign_windowed_message(purpose="decide")`, which also carries the `WindowGrant`
+so connectors verify deferred consumption inside the grant's lifetime.
 
 IN-PROCESS USE IS ALLOWED, AND IS NOT A HOLE. The TUI and the desktop backend
 call this directly instead of shelling out to the CLI. That is safe for exactly
@@ -497,6 +500,67 @@ def sign_challenge(
         challenge=challenge,
     )
     if effective_window_s > 0 and window_action_allowed(purpose, request_id):
+        info = _window_se_anchor(config_root=config_root, backend_name=backend_name)
+        if info is not None:
+            anchor, resolved_backend = info
+            return _window_challenge_signature(
+                message=message,
+                config_root=config_root,
+                anchor=anchor,
+                resolved_backend=resolved_backend,
+                effective_window_s=effective_window_s,
+                timeout=timeout,
+            )
+    signer = load_signer(
+        config_root=config_root,
+        backend_name=backend_name or resolve_backend_name(config_root),
+    )
+    if signer is None:
+        raise KeyBackendError(_NO_KEY_MESSAGE)
+    try:
+        return sign_message(signer, message, timeout=timeout)
+    finally:
+        signer.close()
+
+
+def sign_windowed_message(
+    *,
+    message: bytes,
+    config_root: Path,
+    purpose: str = "decide",
+    request_id: str = "",
+    backend_name: str | None = None,
+    timeout: float | None = None,
+    window_s: int | None = None,
+) -> Signature:
+    """Sign arbitrary pre-framed ``message`` bytes inside the shared presence window.
+
+    Unlike ``sign_challenge`` (which builds a runtime ``(action, session, request,
+    challenge)`` frame), this signs caller-built domain-separated bytes — such as
+    a Team Bridge batch release manifest — with the SAME non-presence window key
+    and ``presence-window.json`` grant cache as session approvals, so one Touch ID
+    gesture covers approvals and bulk hold decisions for up to 15 minutes.
+
+    Only window-eligible purposes may ride the window: ``purpose`` must be in
+    ``ACTIONS`` and pass ``window_action_allowed(purpose, request_id)`` (so site
+    targets and unknown purposes are refused outright rather than silently
+    falling back or smuggling a window signature). Outside a window (window_s=0,
+    non-SE anchor, non-darwin, or ``file-only``), falls back to the exact main-key
+    ``load_signer`` + ``sign_message`` path returning ``window_cert == ""``.
+
+    ``Signature.window_cert`` non-empty tells the caller the returned ``sig`` is
+    under ``key_id`` (the window key's id), delegated by the main anchor key via
+    ``window_cert`` — a verifier MUST check the grant chain, not ``anchor.spki``
+    directly, against ``key_id``.
+    """
+    if not message or purpose not in ACTIONS or not window_action_allowed(purpose, request_id):
+        raise KeyBackendError("message or purpose is not eligible for windowed signing")
+    effective_window_s = (
+        effective_config_window_s(config_root)
+        if window_s is None
+        else _clamp_explicit_window_s(window_s)
+    )
+    if effective_window_s > 0:
         info = _window_se_anchor(config_root=config_root, backend_name=backend_name)
         if info is not None:
             anchor, resolved_backend = info

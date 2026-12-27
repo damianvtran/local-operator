@@ -5210,6 +5210,96 @@ async def _decide_hold(
     return reply(payload)
 
 
+class TeamBridgeHoldBatchItem(_Strict):
+    """One frozen member of a batch hold decision.
+
+    Regex grammar, exactly-one-proof and ``hold_receipt``-on-Discard-only rules
+    live in ``desktop_team_bridge_holds`` so semantic refusals go through
+    ``_raise_hold("invalid_request")`` with a machine ``code`` on ``detail``.
+    """
+
+    message_id: str = Field(min_length=1, max_length=128)
+    conversation_id: str = Field(min_length=1, max_length=128)
+    decision_token: str = Field(min_length=1, max_length=128)
+    body_sha256: str | None = Field(default=None, min_length=64, max_length=64)
+    hold_receipt: str | None = Field(default=None, min_length=64, max_length=64)
+
+
+class TeamBridgeHoldBatchDecision(_Strict):
+    """Batch Deliver/Discard body: frozen explicit selection of 1..BATCH_MAX items."""
+
+    expected_account_id: str = Field(min_length=1, max_length=128)
+    word: str = Field(min_length=1, max_length=32)
+    items: list[TeamBridgeHoldBatchItem]
+
+
+@router.post("/v1/desktop/team-bridge/holds/batch", response_model=CRUDResponse[Any])
+async def decide_hold_batch(
+    request: Request,
+    response: Response,
+    payload: Any = Body(...),
+    config_manager: ConfigManager = Depends(get_config_manager),
+) -> CRUDResponse[Any]:
+    """Sign ONE exact frozen selection once and commit all member releases, or none."""
+
+    from pydantic import ValidationError
+
+    from local_operator.server.utils import desktop_team_bridge_holds as holds
+    from local_operator.team_bridge.store import StoreRefused
+
+    response.headers["Cache-Control"] = OWNER_AUDIT_CACHE_CONTROL
+    _refuse_write_scope(request)
+    if request.query_params:
+        _raise_hold("invalid_request")
+    try:
+        body = TeamBridgeHoldBatchDecision.model_validate(payload)
+    except (ValidationError, ValueError, TypeError, RecursionError):
+        # Uniform closed 422 (detail.code == "invalid_request"), never a raw
+        # pydantic error list, for extra keys (`all`), missing decision_token,
+        # wrong types or over-cap arrays alike.
+        _raise_hold("invalid_request")
+
+    expected_account_id = body.expected_account_id
+    items = [item.model_dump() for item in body.items]
+    root = config_manager.config_dir
+
+    async def live_owner() -> Any:
+        return await _hold_owner(config_manager, expected_account_id)
+
+    try:
+        # Off the loop: prepare reads the store, sign may block on Touch ID, and
+        # the OAuth owner is re-checked AFTER signing and BEFORE any write lock.
+        owner = await live_owner()
+        prepared = await asyncio.to_thread(
+            holds.prepare_batch,
+            root,
+            owner,
+            word=body.word,
+            account_id=expected_account_id,
+            items=items,
+        )
+        if isinstance(prepared, dict):
+            # Exact committed retry: still re-verify the captured account did
+            # not change underneath the read before returning receipts.
+            if await live_owner() != owner:
+                _raise_hold("snapshot_stale")
+            return reply(prepared)
+        signature, key_id, window_cert = await asyncio.to_thread(
+            holds.sign_prepared_batch, root, owner, prepared
+        )
+        if await live_owner() != owner:
+            _raise_hold("snapshot_stale")
+        return reply(
+            await asyncio.to_thread(
+                holds.commit_batch, root, owner, prepared, signature, key_id, window_cert
+            )
+        )
+    except holds.HoldRefused as refusal:
+        _raise_hold(refusal.code)
+    except StoreRefused:
+        _raise_hold("state_unavailable")
+
+
 @router.post("/v1/desktop/team-bridge/holds/{message_id}/deliver", response_model=CRUDResponse[Any])
 async def deliver_hold(
     request: Request,

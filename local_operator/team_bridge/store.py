@@ -13181,6 +13181,7 @@ class Store:
         "CREATE TABLE IF NOT EXISTS owner_release_batches ("
         "owner_key TEXT NOT NULL, creator_generation INTEGER NOT NULL, batch_id TEXT NOT NULL, "
         "batch_manifest TEXT NOT NULL, batch_signature TEXT NOT NULL, "
+        "batch_window_cert TEXT NOT NULL DEFAULT '', "
         "PRIMARY KEY (owner_key, creator_generation, batch_id))",
         # The audit receipt of a LOCAL-ONLY terminal Discard
         # (:meth:`record_owner_release_local_terminal`), the ``credential_heals``
@@ -13254,6 +13255,10 @@ class Store:
         ("owner_releases", "screener_verdict", "TEXT NOT NULL DEFAULT ''"),
         ("owner_releases", "screener_hop", "INTEGER NOT NULL DEFAULT -1"),
         ("owner_releases", "screener_preferred", "INTEGER NOT NULL DEFAULT 0"),
+        # Anchor-signed `WindowGrant` delegating a batch signature to the
+        # non-presence presence-window key; '' means the main anchor key signed
+        # `batch_signature` directly (legacy fixtures, window_s=0, file-only).
+        ("owner_release_batches", "batch_window_cert", "TEXT NOT NULL DEFAULT ''"),
     )
 
     @classmethod
@@ -13945,13 +13950,40 @@ class Store:
     ) -> dict[str, Any] | None:
         try:
             proof = conn.execute(
-                "SELECT batch_manifest, batch_signature FROM owner_release_batches "
+                "SELECT batch_manifest, batch_signature, batch_window_cert "
+                "FROM owner_release_batches "
                 "WHERE owner_key = ? AND creator_generation = ? AND batch_id = ?",
                 (key, generation, batch_id),
             ).fetchone()
         except sqlite3.OperationalError:
-            return None  # older stores have no table; marked rows still fail verification
+            try:
+                # A read-only connection against a store not yet migrated by a
+                # writer still reads main-key proofs via the column default.
+                proof = conn.execute(
+                    "SELECT batch_manifest, batch_signature FROM owner_release_batches "
+                    "WHERE owner_key = ? AND creator_generation = ? AND batch_id = ?",
+                    (key, generation, batch_id),
+                ).fetchone()
+            except sqlite3.OperationalError:
+                return None  # older stores have no table; marked rows still fail verification
+            if proof is None:
+                return None
+            row = dict(proof)
+            row["batch_window_cert"] = ""
+            return row
         return dict(proof) if proof is not None else None
+
+    def has_owner_release_batch(self, owner: OwnerSnapshot, batch_id: str) -> bool:
+        """Whether an exact batch proof row is stored for this live generation."""
+
+        with self._connect_readonly() as conn:
+            return (
+                conn is not None
+                and self._read_release_batch(
+                    conn, _owner_key(owner), owner.enrollment_generation, batch_id
+                )
+                is not None
+            )
 
     @classmethod
     def _attach_release_proof(cls, conn: sqlite3.Connection, row: dict[str, Any]) -> None:
@@ -14279,6 +14311,217 @@ class Store:
                 return existing
             self._require_release_matches_decision(conn, owner, row)
             return self._insert_owner_release(conn, owner, row, outcome="pending", outcome_at=None)
+
+    def record_owner_release_batch(
+        self,
+        owner: OwnerSnapshot,
+        *,
+        batch_id: str,
+        manifest: str,
+        signature: str,
+        batch_window_cert: str,
+        selected: Sequence[tuple[dict[str, Any], dict[str, Any], str, float, str | None]],
+        policy_epoch: int,
+    ) -> list[dict[str, Any]]:
+        """Atomically seal ONE batch proof, every member release, and local audits.
+
+        ``selected`` entries are ``(row, snapshot, stored_key, held_at, local_reason)``
+        where ``row`` carries the signed ``decided_at``, ``key_id`` and the
+        ``batch-v1:<batch_id>`` marker in ``signature``, and ``snapshot`` is the
+        pre-sign ``work_scope_decisions`` dict. Every fence (live owner,
+        screening epoch, exact decision snapshot, live hold row, review head,
+        enabled settings, Deliver deadline, local audit uniqueness, and a full
+        cryptographic ``hr.verify_row`` of the proof) is re-checked under ONE
+        ``BEGIN IMMEDIATE`` write lock before anything is inserted. Any
+        ``StoreRefused`` or SQLite error rolls back the ENTIRE transaction —
+        zero partial batches, zero proofs without members. No signer, hub, or
+        process probe runs inside this lock.
+
+        Returns the committed ``owner_releases`` rows in ascending ``message_id``
+        order. Exact committed retry is handled by the service BEFORE signing;
+        any overlap reaching this fresh-commit writer is ``already_decided``.
+        """
+
+        from local_operator.team_bridge import hold_release as hr
+
+        ordered = sorted(selected, key=lambda item: str(item[0]["message_id"]))
+        try:
+            entries = json.loads(manifest)
+        except (ValueError, TypeError):
+            raise StoreRefused("state_unavailable", "malformed batch manifest") from None
+        if not isinstance(entries, list) or len(entries) != len(ordered) or not ordered:
+            raise StoreRefused("state_unavailable", "batch manifest does not match member count")
+        bindings: dict[str, str] = {}
+        for entry in entries:
+            if (
+                not isinstance(entry, list)
+                or len(entry) != 6
+                or not isinstance(entry[0], str)
+                or entry[0] in bindings
+                or not isinstance(entry[2], str)
+                or entry[2] not in ("body_sha256", "hold_receipt")
+            ):
+                raise StoreRefused("state_unavailable", "malformed batch manifest entry")
+            bindings[entry[0]] = entry[2]
+        if set(bindings) != {str(item[0]["message_id"]) for item in ordered}:
+            raise StoreRefused("state_unavailable", "batch rows differ from signed selection")
+        if not isinstance(batch_window_cert, str):
+            raise StoreRefused("state_unavailable", "malformed batch window delegation")
+        marker = hr.BATCH_REF_PREFIX + batch_id
+        spki, _key_id = hr.anchor_spki(self.config_dir)
+        if spki is None:
+            raise StoreRefused("state_unavailable", "no operator anchor for batch release")
+        key = _owner_key(owner)
+
+        try:
+            with self._connect() as conn:
+                self._init(conn)
+                self._begin_write(conn)
+                self._require_live(conn, owner)
+                self._ensure_work_scope_tables(conn)
+                if (
+                    self._read_release_batch(conn, key, owner.enrollment_generation, batch_id)
+                    is not None
+                ):
+                    raise StoreRefused("already_decided", "the exact batch was already committed")
+                policy = conn.execute(
+                    "SELECT epoch FROM screening_policy WHERE owner_key = ?", (key,)
+                ).fetchone()
+                if policy is not None and int(policy["epoch"]) != int(policy_epoch):
+                    raise StoreRefused("snapshot_stale", "screening policy changed while signing")
+                now = time.time()
+                for row, snapshot, stored_key, held_at, local_reason in ordered:
+                    if row.get("signature") != marker or not isinstance(row.get("key_id"), str):
+                        raise StoreRefused("state_unavailable", "member release lacks batch marker")
+                    if self._existing_owner_release(conn, owner, row) is not None:
+                        raise StoreRefused(
+                            "already_decided", "the batch overlaps a committed release"
+                        )
+                    current = conn.execute(
+                        "SELECT * FROM work_scope_decisions WHERE owner_key = ? AND message_id = ? "
+                        "AND creator_generation = ?",
+                        (key, row["message_id"], owner.enrollment_generation),
+                    ).fetchone()
+                    if current is None or dict(current) != snapshot:
+                        raise StoreRefused(
+                            "snapshot_stale", "a selected decision changed while signing"
+                        )
+                    if (
+                        conn.execute(
+                            "SELECT 1 FROM edit_supersessions WHERE owner_key = ? AND message_id = ?",
+                            (key, row["message_id"]),
+                        ).fetchone()
+                        is not None
+                    ):
+                        raise StoreRefused(
+                            "hold_superseded", "a selected hold was superseded by an edit"
+                        )
+                    hold = _screening_hold_row(conn, key, stored_key, str(row["message_id"]))
+                    if (
+                        hold is None
+                        or hold["hold_code"] != row["hold_code"]
+                        or float(hold["created_at"]) != held_at
+                    ):
+                        raise StoreRefused(
+                            "snapshot_stale", "a selected hold changed while signing"
+                        )
+                    proof_row = {
+                        **row,
+                        "batch_manifest": manifest,
+                        "batch_signature": signature,
+                        "batch_window_cert": batch_window_cert,
+                    }
+                    if not hr.release_matches_decision(proof_row, snapshot):
+                        raise StoreRefused("snapshot_stale", "a selected release left its decision")
+                    if not hr.enabled_for(self.config_dir, str(row["hold_code"])):
+                        raise StoreRefused("hold_release_off", "a selected hold class was disabled")
+                    deliver_until = float(snapshot["created_at"]) + hr.DELIVER_WINDOW_S
+                    if row["word"] == "deliver":
+                        if now > deliver_until:
+                            raise StoreRefused(
+                                "deliver_expired", "a selected hold expired while signing"
+                            )
+                        if hr.deliver_refused(snapshot):
+                            raise StoreRefused(
+                                "hold_not_releasable", "deliver refused for decision"
+                            )
+                    if (
+                        bindings[str(row["message_id"])] == "hold_receipt"
+                        and now > deliver_until
+                        and not local_reason
+                    ):
+                        raise StoreRefused(
+                            "snapshot_stale", "a selected receipt expired while signing"
+                        )
+                    if str(row["hold_code"]) == hr.WRITE_ONCE_CONFLICT_HOLD:
+                        committed = conn.execute(
+                            "SELECT * FROM screening_receipts WHERE owner_key = ? AND message_id = ?",
+                            (key, row["message_id"]),
+                        ).fetchone()
+                        if committed is None or not self._owner_deliver_could_supersede(
+                            conn, owner, key, committed, body_sha256=str(row["body_sha256"])
+                        ):
+                            raise StoreRefused(
+                                "snapshot_stale", "the review head changed while signing"
+                            )
+                    if (
+                        local_reason
+                        and conn.execute(
+                            "SELECT 1 FROM owner_release_local_terminals "
+                            "WHERE owner_key = ? AND message_id = ?",
+                            (key, row["message_id"]),
+                        ).fetchone()
+                        is not None
+                    ):
+                        raise StoreRefused(
+                            "state_unavailable", "local terminal audit already exists"
+                        )
+                    if not hr.verify_row(proof_row, spki):
+                        raise StoreRefused("state_unavailable", "batch signature did not verify")
+
+                conn.execute(
+                    "INSERT INTO owner_release_batches (owner_key, creator_generation, batch_id, "
+                    "batch_manifest, batch_signature, batch_window_cert) VALUES (?,?,?,?,?,?)",
+                    (
+                        key,
+                        owner.enrollment_generation,
+                        batch_id,
+                        manifest,
+                        signature,
+                        batch_window_cert,
+                    ),
+                )
+                written: list[dict[str, Any]] = []
+                for row, snapshot, _stored_key, _held_at, local_reason in ordered:
+                    outcome = OWNER_RELEASE_LOCAL_TERMINAL if local_reason else "pending"
+                    written.append(
+                        self._insert_owner_release(
+                            conn,
+                            owner,
+                            row,
+                            outcome=outcome,
+                            outcome_at=float(row["decided_at"]) if local_reason else None,
+                        )
+                    )
+                    if local_reason is not None:
+                        self._insert_local_terminal_audit(
+                            conn,
+                            owner,
+                            row,
+                            outcome=outcome,
+                            reason=local_reason,
+                            deliver_until=float(snapshot["created_at"]) + hr.DELIVER_WINDOW_S,
+                            now=float(row["decided_at"]),
+                        )
+                        self._park_holds_for_message_in_tx(conn, key, str(row["message_id"]))
+                    elif row["word"] == "deliver":
+                        self._rearm_write_once_conflict(conn, key, str(row["message_id"]))
+                return written
+        except sqlite3.IntegrityError as error:
+            # The `with self._connect()` block has already rolled back the whole
+            # transaction on this exception; surface a typed store refusal, never
+            # a raw IntegrityError (which would become a 500 after partial-looking writes).
+            raise StoreRefused("state_unavailable", "batch write constraint failed") from error
 
     @staticmethod
     def _require_release_matches_decision(
