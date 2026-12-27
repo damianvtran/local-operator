@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "pt",
   "namespace": "tui.transcript_fold",
-  "history_sha256": "f4e852a5a7848f1ab4e64b9b4f4fec3a50b5cddb6c3c1b49353dc396f2c4e496",
+  "history_sha256": "5fa9e9a48df30224ddd994aa9a74c4702cf9e23906bd23d4f04333e35cb166aa",
   "entries": [
     {
       "locale": "pt",
@@ -22,6 +22,44 @@
       },
       "status": "passed",
       "note": "Idiomatic native audit pass for ar/ko/pt/uk expansion (session d500b4018780): translated by openrouter/anthropic/claude-sonnet-5.5; primary independent native audit by openrouter/openai/gpt-6.1-sol, all BLOCKER/MAJOR findings remediated and verified 0 verifier errors. Key parity 17 keys vs en; target sha256 0f260d0cc14a4d1a."
+    },
+    {
+      "locale": "pt",
+      "namespace": "tui.transcript_fold",
+      "source_sha256": "33c85cfd48f2aac7ddcbcfb95c5ef7edeefb16eb186f233970794c4a21438ad6",
+      "context_sha256": "47630ce1a6ce3b887d8813b695b7a2d24f222b1d79d7861420ca0790aaeae5ce",
+      "target_sha256": "3a96c970e639b6f4aebba3eac91bf79c7e9b8066a68984bda0f35802e02db242",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "radient/auto",
+        "date": "2026-12-27",
+        "model_kind": "actual served model as reported; no provider fallback observed"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "radient/auto",
+        "date": "2026-12-27",
+        "result": "passed",
+        "unresolved_blocker_major": 0,
+        "severity_counts": {
+          "blocker": 0,
+          "major": 0,
+          "minor": 0,
+          "nit": 0
+        },
+        "independent_from_translator": true,
+        "model_kind": "actual served model as reported; no provider fallback observed"
+      },
+      "status": "passed",
+      "head": "d0a24ce8e37e35db12a9faaffa3ed48c854a1131",
+      "keys_reviewed": [
+        "tui.transcript_fold.verify_by_you",
+        "tui.transcript_fold.verify_done",
+        "tui.transcript_fold.verify_edits",
+        "tui.transcript_fold.verify_live",
+        "tui.transcript_fold.verify_stopped"
+      ],
+      "note": "Independent delta audit (i18n-auditor) at d0a24ce8e37e of the 5 verify-bar keys vs en 33c85cfd: 0 BLOCKER/MAJOR; ICU plural arms, placeholders, maxCells, glossary and RTL verified; no findings."
     }
   ]
 }

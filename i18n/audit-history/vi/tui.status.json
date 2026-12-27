@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "vi",
   "namespace": "tui.status",
-  "history_sha256": "19abcef0335d2e6c51b6e9c095e48c9ab8b4fb3b8f01c1b7aa6ffe1be2767a6d",
+  "history_sha256": "ff74b4ac1004ae81c5e59d330047cc4b8c7bb42affdce3d44b67055d2646ecc3",
   "entries": [
     {
       "locale": "vi",
@@ -53,6 +53,40 @@
       },
       "status": "passed",
       "note": "Round 3 evidence binding 2026-11-12, reviewer 5c6cf4252f37 (anthropic/claude-opus-5-5, no fallback): same audit and verdict as the preceding row, re-appended so the cg1 byte pin moves to a committed record. Source 558066df2f217e27720b6f7b77392867a035543c0d1704070f4fabde8a12a378 and target 2865fa51bc14bce0f62b3bb55a805ab4630ca039c26f341a003fafac309eb762 recomputed from the shipped files at 4f6f57986. Evidence: i18n/audits/evidence/vi/tui.status/temporary-r3-5c6cf4252f37/record.json"
+    },
+    {
+      "locale": "vi",
+      "namespace": "tui.status",
+      "source_sha256": "d5aeefdf9f1a09c2859e3463b55534267bee562eab889ac117f4decff7fa07aa",
+      "context_sha256": "5fb010cc32f2d29b15a9b0f7234821711f38bbbce968a866877fd309f938f821",
+      "target_sha256": "581c9a123cdda5628b8a47928756acf3428f3c1b75871c93d455266b0495c2fe",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "radient/auto",
+        "date": "2026-12-27",
+        "model_kind": "actual served model as reported; no provider fallback observed"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "radient/auto",
+        "date": "2026-12-27",
+        "result": "passed",
+        "unresolved_blocker_major": 0,
+        "severity_counts": {
+          "blocker": 0,
+          "major": 0,
+          "minor": 0,
+          "nit": 0
+        },
+        "independent_from_translator": true,
+        "model_kind": "actual served model as reported; no provider fallback observed"
+      },
+      "status": "passed",
+      "head": "d0a24ce8e37e35db12a9faaffa3ed48c854a1131",
+      "keys_reviewed": [
+        "tui.status.band_verifying"
+      ],
+      "note": "Independent delta audit (i18n-auditor) at d0a24ce8e37e of the new band_verifying caption vs en d5aeefdf: 0 BLOCKER/MAJOR; matches each locale's band caption register, width and RTL clean; no findings."
     }
   ]
 }
