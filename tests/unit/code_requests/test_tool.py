@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from local_operator.code_requests import cache, ledger
+from local_operator.code_requests import rounds as code_requests_rounds
 from local_operator.code_requests import tool as code_requests_tool
 from local_operator.code_requests.adapters import github
 from local_operator.code_requests.refs import Ref, parse_any
@@ -441,3 +442,96 @@ async def test_show_of_a_row_whose_first_read_is_owed_says_loading(tmp_path: Pat
     assert "link-only: fetching current state — retry in a moment" in result.text
     assert "hint:" not in result.text
     assert "sign in" not in result.text
+
+
+# ---------------------------------------------------------------------------
+# Wave-budget visibility (guide://delivery review economy): a review lane shows
+# its newest round, how many rounds it has used and how many review passes it
+# took, and flags a lane past the 2-wave budget. The round number is the wave
+# count, so a later pass at the same round is a delta check, not a new wave.
+# ---------------------------------------------------------------------------
+
+
+def _seed_budget_entry(tmp_path: Path, comments: list[tuple[str, str]]) -> None:
+    """A cached entry whose lane payload is derived by the REAL parser."""
+    stamps = [f"{1759366800.0 + i:.1f}" for i in range(len(comments))]
+    parsed = code_requests_rounds.parse(
+        [
+            code_requests_rounds.Comment(id=key, body=body, created_at=stamp)
+            for (key, body), stamp in zip(comments, stamps)
+        ],
+        head_sha=HEAD,
+    )
+    entry = {
+        "pieces": {
+            "summary": {"head_sha": HEAD, "title": "feat: a change", "raw_state": "open"},
+            "comments": [
+                {"id": key, "body": body, "created_at": float(stamp)}
+                for (key, body), stamp in zip(comments, stamps)
+            ],
+            "reviews": [],
+            "ci": {"fetched": True, "runs": [], "total": 0, "url": None},
+        },
+        "validators": {},
+        "summary": {"state": "open", "head_sha": HEAD, "title": "feat: a change"},
+        "state": "open",
+        "ci": {
+            "status": "success",
+            "passed": 3,
+            "failed": 0,
+            "pending": 0,
+            "total": 3,
+            "url": None,
+        },
+        "lanes": [lane.to_payload() for lane in parsed.states(head_sha=HEAD)],
+        "comments_total": len(comments),
+        "checked_at": time.time() - 10,
+        "fetched_at": time.time() - 10,
+        "stale": False,
+        "refresh_error": None,
+    }
+    assert cache.write_entry(tmp_path, entry, ref=REF)
+
+
+HEAD = "a3ffd2b38a1c4f9d0e2b"
+
+_MULTI_ROUND = [
+    ("r1", "### Agent review — round 1\n\n**Verdict: NOT clean — one MAJOR.**\n"),
+    ("m1", "### Agent review remediation — round 1\n\n**F1 — fixed (`abc1234`).**\n"),
+    ("r1d", "### Agent review — round 1 (delta check)\n\n**Verdict: clean.**\n"),
+    ("r2", "### Agent review — round 2\n\n**Verdict: NOT clean — one MAJOR.**\n"),
+    ("r3", "### Agent review — round 3\n\n**Verdict: APPROVED — TERMINAL.**\n"),
+]
+
+
+@pytest.mark.asyncio
+async def test_show_names_round_counts_and_flags_the_two_wave_budget(tmp_path: Path) -> None:
+    _seed_budget_entry(tmp_path, _MULTI_ROUND)
+    result = await code_requests_tool.execute_code_requests(
+        "c30", {"op": "show", "ref": REF.url}, None, None, _context(tmp_path)
+    )
+    assert not result.is_error
+    line = next(ln for ln in result.text.splitlines() if ln.startswith("- agent"))
+    # 3 distinct rounds over 4 review comments: the round-1 delta check is a
+    # later pass of round 1; the remediation comment is not a review pass.
+    assert "round 3" in line
+    assert "3 rounds" in line
+    assert "4 review passes" in line
+    assert "over the 2-wave budget" in line
+
+
+@pytest.mark.asyncio
+async def test_show_keeps_a_single_clean_round_plain(tmp_path: Path) -> None:
+    _seed_budget_entry(
+        tmp_path,
+        [("r1", "### Agent review — round 1\n\n**Verdict: clean.**\n")],
+    )
+    result = await code_requests_tool.execute_code_requests(
+        "c31", {"op": "show", "ref": REF.url}, None, None, _context(tmp_path)
+    )
+    assert not result.is_error
+    line = next(ln for ln in result.text.splitlines() if ln.startswith("- agent"))
+    assert "round 1" in line and "clean" in line
+    assert "1 rounds" not in line
+    assert "review passes" not in line
+    assert "2-wave" not in line

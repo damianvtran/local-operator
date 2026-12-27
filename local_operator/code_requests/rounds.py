@@ -427,6 +427,13 @@ class LaneState:
     verdict: str = ""
     verdict_class: str = STATE_UNSTATED
     remediation: tuple[Remediation, ...] = ()
+    # Derived from the lane's passes so a reader can see the review budget
+    # being spent: the round number is the WAVE count (a later pass at the
+    # same round is a delta check of that wave, guide://delivery), so the
+    # number of distinct rounds and the number of review passes are what say
+    # whether a lane has left the 2-wave budget.
+    rounds_used: int = 0
+    passes: int = 0
 
     @property
     def copy(self) -> str:
@@ -455,6 +462,12 @@ class LaneState:
                 payload[name] = value
         if self.remediation:
             payload["remediation"] = [item.to_payload() for item in self.remediation]
+        # Omitted at zero so a single clean round keeps the payload (and the
+        # rendered line) as short as it was before these fields existed.
+        if self.rounds_used:
+            payload["rounds_used"] = self.rounds_used
+        if self.passes:
+            payload["passes"] = self.passes
         return payload
 
 
@@ -544,6 +557,8 @@ class RoundReport:
             verdict=newest.verdict,
             verdict_class=newest.verdict_class,
             remediation=newest.remediation,
+            rounds_used=len({item.round for item in items if item.round is not None}),
+            passes=sum(1 for item in items if item.kind == "review"),
         )
 
     def to_payload(self, head_sha: str | None = None, *, is_open: bool = True) -> dict[str, Any]:
