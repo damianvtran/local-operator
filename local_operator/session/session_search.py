@@ -359,6 +359,7 @@ def search_store(
     strict: bool = False,
     include_archived: bool = False,
     skipped: list[str] | None = None,
+    cancel: threading.Event | None = None,
 ) -> list[SessionMatch]:
     """One-shot store search: scan the rows, build the index, answer ``query``.
 
@@ -402,11 +403,22 @@ def search_store(
     is for a surface that has already revealed them (the picker's toggle) and
     leaves the same body search available over that population.
 
-    ``skipped`` forwards to :func:`~local_operator.resume.recent_session_rows`:
-    given a list, a session whose own per-row reads raise is left out of the
-    search and its id appended there for the caller to NAME (the ``sessions``
-    tool's ``list query=``), instead of one bad row failing the whole search.
-    Omitted, every existing caller keeps its contract unchanged.
+    ``skipped`` forwards to per-row failure handling: a session whose own
+    per-row reads raise is left out of the search and its id appended there.
+
+    ``cancel`` is an optional cooperative cancellation token (``threading.Event``):
+    checked at phase boundaries and every ~16 verified candidates; a cancelled
+    search returns the partial verified matches gathered so far (or ``[]``) and
+    never raises a noisy error for a client that went away.
+
+    Non-empty queries with ``rows=None`` use the SQLite FTS5 engine in
+    :mod:`local_operator.session.search_store_index` (sidecar title/meta/digest
+    indexes + read-only reuse of ``deep_search``'s full-journal ``terms``), with
+    bounded candidate verification instead of a per-keystroke full-store walk
+    or ``session_search_index.json`` load/rewrite. If SQLite/FTS5 is unavailable
+    or the cache cannot be used after best-effort rebuild, it falls back to the
+    historical ``recent_session_rows`` + ``build_index`` + ``search_rows`` path.
+    Empty queries and caller-supplied ``rows`` preserve ``search_rows`` exactly.
     """
     from local_operator.resume import SearchScan
     from local_operator.session.deep_search import (
@@ -414,9 +426,42 @@ def search_store(
         deep_matches,
         foreground,
     )
+    import logging
+    import sqlite3
 
-    # Give interactive work priority over background indexing, including
-    # during the initial directory walk, not just during the SQLite lookup.
+    from local_operator.session.errors import SessionStoreUnavailable
+    from local_operator.session.search_store_index import SearchIndexUnavailable
+
+    if rows is None and query.strip() and not (cancel is not None and cancel.is_set()):
+        from local_operator.session import search_store_index as _store_index
+
+        try:
+            return _store_index.search(
+                config_dir,
+                query,
+                limit=limit,
+                strict=strict,
+                include_archived=include_archived,
+                skipped=skipped,
+                cancel=cancel,
+            )
+        except SessionStoreUnavailable:
+            # ``strict=True`` membership contract: an unreadable existing store
+            # must surface, never be laundered into a fallback or ``[]``.
+            raise
+        except (SearchIndexUnavailable, sqlite3.Error, OSError, ImportError):
+            # Only genuine SQLite/FTS/cache unavailability may use the legacy
+            # scan fallback; a query that matched 0 or 21 rows never falls back,
+            # and programming errors surface loudly in tests rather than hiding
+            # behind a multi-second full-store scan.
+            logging.getLogger(__name__).debug(
+                "FTS store search unavailable; using legacy scan fallback", exc_info=True
+            )
+
+    if cancel is not None and cancel.is_set():
+        return []
+
+    # Legacy fallback (also serves ``rows``-supplied and empty-query callers).
     with foreground():
         scan: SearchScan = {}
         if rows is None:
@@ -429,7 +474,7 @@ def search_store(
                 scan=scan,
                 skipped=skipped,
             )
-        if not query.strip():
+        if not query.strip() or (cancel is not None and cancel.is_set()):
             return search_rows(rows, query, limit=limit)
 
         # Carry the physical generations through the same scan: late-turn matches
@@ -437,4 +482,6 @@ def search_store(
         sources: SearchSources = {}
         digests = build_index(config_dir, [row.id for row in rows], scan=scan, sources=sources)
         deep = deep_matches(config_dir, sources, query)
+        if cancel is not None and cancel.is_set():
+            return search_rows(rows, query, limit=0)
         return search_rows(rows, query, digests=digests, soft=soft, limit=limit, deep=deep)

@@ -121,6 +121,11 @@ def word_forms(term: str) -> set[str]:
 
 # Deliberately narrow equivalences, not bag-of-words OR. E.g. a search for
 # 'k8s settings' still requires both the platform and the configuration topic.
+# Every alias must be ONE token under ``topic_words`` (``[^\W_]+``): hyphenated
+# spellings like 'multi-factor' split into two required words ('multi', 'factor')
+# and would narrow rather than broaden recall. Store-search concept recall uses
+# these groups only as a SECONDARY tier strictly below literal/inflection hits,
+# so an exact 'mfa' match always outranks a 'totp'-only chat.
 _RELATED = {
     key: group
     for group in (
@@ -131,8 +136,10 @@ _RELATED = {
         ("deploy", "deployment", "deploying"),
         ("doc", "documentation"),
         ("hotkey", "shortcut"),
+        ("i18n", "l10n", "localization", "internationalization"),
         ("k8s", "kubernetes"),
         ("latency", "performance", "slow", "speed"),
+        ("mfa", "2fa", "totp"),
         ("repo", "repository"),
         ("ui", "interface"),
     )
