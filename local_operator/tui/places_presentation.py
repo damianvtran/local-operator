@@ -177,12 +177,47 @@ def _fmt_distance(meters: Any) -> str:
     return f"{int(round(m))} m"
 
 
+_PRICE_ENUM_LABELS = {
+    "PRICE_LEVEL_FREE": "$0",
+    "PRICE_LEVEL_INEXPENSIVE": "$",
+    "PRICE_LEVEL_MODERATE": "$$",
+    "PRICE_LEVEL_EXPENSIVE": "$$$",
+    "PRICE_LEVEL_VERY_EXPENSIVE": "$$$$",
+}
+
+
 def _price_label(level: Any) -> str:
     if isinstance(level, int) and not isinstance(level, bool) and 1 <= level <= 4:
         return "$" * level
-    if isinstance(level, str) and level.startswith("$") and len(level) <= 4:
-        return level
+    if isinstance(level, str):
+        text = level.strip()
+        if text in _PRICE_ENUM_LABELS:
+            return _PRICE_ENUM_LABELS[text]
+        if text.startswith("$") and len(text) <= 4:
+            return text
     return ""
+
+
+def _is_network_approx_origin(value: Any) -> bool:
+    return str(value or "") in ("network_approx", "approximate_network")
+
+
+def _travel_label(row: Mapping[str, Any]) -> str:
+    travel = row.get("travel")
+    if not isinstance(travel, Mapping):
+        # Legacy callers may pass flat duration fields; still suppress straight-line.
+        if row.get("travel_duration") is not None or row.get("duration") is not None:
+            return "present"  # i18n: ignore internal sentinel (never rendered)
+        return ""
+    dur_raw = travel.get("duration_human")
+    dur = dur_raw.strip() if isinstance(dur_raw, str) else ""
+    if not dur:
+        ds = travel.get("duration_seconds")
+        if isinstance(ds, (int, float)) and not isinstance(ds, bool) and ds >= 0:
+            dur = f"{max(1, round(float(ds) / 60.0))} min"  # i18n: ignore unit suffix
+    dist = _fmt_distance(travel.get("distance_meters"))
+    sep = " · "  # i18n: ignore punctuation separator
+    return sep.join(p for p in (dur, dist) if p) or "present"  # i18n: ignore sentinel
 
 
 def _first_maps_url(details: Mapping[str, Any]) -> str | None:
@@ -213,7 +248,9 @@ def places_card_rows(details: Mapping[str, Any]) -> list[tuple[str, str]]:
         or details.get("state") == "stub"
         or status in ("stub", "stubbed")
     )
-    net_approx = str(details.get("location_origin") or "") == "approximate_network"
+    net_approx = _is_network_approx_origin(
+        details.get("location_origin")
+    ) or _is_network_approx_origin(details.get("origin_kind"))
 
     msg = places_status_message(status)
     if msg:
@@ -254,19 +291,25 @@ def places_card_rows(details: Mapping[str, Any]) -> list[tuple[str, str]]:
             price = _price_label(row.get("price_level"))
             if price:
                 parts.append(price)
-            # Distance labels only when not approximate-network and the value is
-            # a straight-line distance_meters — NEVER a travel duration.
-            if (
-                not net_approx
-                and row.get("travel_duration") is None
-                and row.get("duration") is None
-            ):
-                dist = _fmt_distance(row.get("distance_meters"))
+            travel_lbl = _travel_label(row)
+            if travel_lbl and travel_lbl != "present":  # i18n: ignore sentinel
+                parts.append(travel_lbl)
+            # Distance labels only when not approximate-network and no travel ETA
+            # is shown — straight-line distance is NEVER labelled as travel.
+            if not net_approx and not travel_lbl:
+                dist_raw = row.get("straight_line_distance_meters")
+                if dist_raw is None:
+                    dist_raw = row.get("distance_meters")
+                dist = _fmt_distance(dist_raw)
                 if dist:
                     parts.append(f"{dist} ({_t(_pl.card_straight_line_distance())})")
             sep = " · "  # i18n: ignore punctuation separator
             suffix = sep.join(parts)
-            line = f"{count}. {name}" + (f"{sep}{suffix}" if suffix else "")
+            short_addr = str(row.get("short_address") or "").strip()
+            head = f"{count}. {name}"
+            if short_addr and short_addr != name:
+                head = f"{head} — {short_addr}"  # i18n: ignore punctuation dash
+            line = head + (f"{sep}{suffix}" if suffix else "")
             out.append(("item", line))
 
     if net_approx:
@@ -276,7 +319,8 @@ def places_card_rows(details: Mapping[str, Any]) -> list[tuple[str, str]]:
     if url:
         out.append(("meta", f"{_t(_pl.card_show_in_maps())}: {url}"))
 
-    if details.get("map_image"):
-        out.append(("meta", _t(_pl.card_refresh_map())))
-
+    # `card_refresh_map` belongs ONLY to stub rows above: appending it to a fresh
+    # non-stub card with `results=[]` and `map_image` set makes `places_output`
+    # non-empty with just "Refresh map", replacing the card's summary/attribution
+    # body in `ToolCard._compose_output`.
     return out

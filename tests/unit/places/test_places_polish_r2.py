@@ -60,8 +60,8 @@ def test_tool_notes_and_consent_strings_use_real_paths_and_slugs() -> None:
     from local_operator.tools.tool_docs import TOOL_NOTES
 
     notes = repr(TOOL_NOTES.get("places"))
-    assert "Settings > Privacy > Location privacy" in notes
-    assert "Settings > Privacy > Location access" not in notes
+    assert "Settings > Location privacy" in notes
+    assert "Settings > Privacy >" not in notes
 
     instr = consent_mod._empty_entry()["revocation_instructions"]
     assert "lop permissions location revoke" in instr

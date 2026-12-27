@@ -126,16 +126,15 @@ _OPERATOR_ONLY_REASONS = {
     ),
     "privacy.location_access": (
         "it controls consent to read your physical location, which only you can grant in "
-        "Settings > Privacy > Location privacy"
+        "Settings > Location privacy"
     ),
     "privacy.location_precision": (
         "it controls the precision of your shared physical location, which only you can set in "
-        "Settings > Privacy > Location privacy"
+        "Settings > Location privacy"
     ),
     "privacy.location_ip_fallback": (
         "it controls approximate network-area location from your IP address, "
-        "which only you can enable in "
-        "Settings > Privacy > Location privacy"
+        "which only you can enable in Settings > Location privacy"
     ),
 }
 

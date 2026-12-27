@@ -71,6 +71,7 @@ from local_operator.profile_actions import (
     ProfileActionReply,
     ProfileActionStatusCapability,
 )
+from local_operator.session.runtime import courier_auth
 from local_operator.session.runtime.types import (
     JOURNAL_ORDER_CAPABILITY,
     JOURNAL_ORDER_EVENT,
@@ -3229,6 +3230,10 @@ class _ClientConn:
     #: request proof. Never derived from ``client`` or ``conn.kind`` (a
     #: ``control_key``-only socket can self-select ``kind == 'daemon'``).
     daemon_location_authority: bool = False
+    #: Fresh per-connection server challenge for phone courier HMAC proofs.
+    #: Never latched into ``daemon_location_authority`` and never persisted:
+    #: a proof captured on one connection cannot be replayed on another.
+    location_courier_nonce: str = field(default_factory=lambda: secrets.token_hex(16))
     #: G6 relay proof material (mesh-origin-stamp §3.1). The owner's relay offers
     #: ``relay_nonce`` in its auth frame; this runtime mints ``relay_salt`` per
     #: connection and returns it in the welcome, and the relay then proves itself
@@ -3715,6 +3720,7 @@ class RuntimeServer:
         projection_sink: ProjectionSink | None = None,
         operator_cap: bytes | None = None,
         operator_anchor: OperatorAnchor | None = None,
+        location_courier_key: bytes | None = None,
     ) -> None:
         #: The capability this runtime demands for an authority-INCREASING
         #: control request, or ``None`` when nothing handed one over (issue
@@ -3730,6 +3736,28 @@ class RuntimeServer:
         #: console at all, keeps serving every ordinary operation and refuses
         #: every loosening (see ``_authority_admitted``).
         self._operator_cap = operator_cap
+        # Per-runtime phone courier HMAC key, minted in RAM and independent of
+        # ``operator_cap`` (a runtime spawned without ``--operator-fd`` still serves
+        # verified phone location fixes relayed by ``lop mobile``). Pushed to the
+        # daemon ONLY over the kernel-PID-verified UDS/named-pipe bootstrap; never
+        # persisted to run records, logs or projections.
+        self._location_courier_key: bytes = (
+            location_courier_key if location_courier_key is not None else secrets.token_bytes(32)
+        )
+        self._loc_courier_last_push: float = 0.0
+        self._loc_courier_last_ok: float = 0.0
+        self._loc_courier_failures: int = 0
+        self._loc_courier_inflight: asyncio.Task[None] | None = None
+        self._loc_courier_timer: asyncio.Task[None] | None = None
+        self._loc_courier_pending: bool = False
+        self._loc_courier_pending_immediate: bool = False
+        self._loc_courier_wake: asyncio.Event | None = None
+        self._loc_courier_last_writer: Any = None
+        #: Optional explicit loopback TCP port override for daemon HTTP listener
+        #: (default ``None`` resolves LOP mobile config / ``DEFAULT_PORT``). Never
+        #: sourced from any caller frame; used by embedders and test rigs binding
+        #: the daemon HTTP server on an ephemeral port.
+        self._location_courier_daemon_port: int | None = None
         #: The operator ANCHOR, read once and pinned in memory (revision 2).
         #: ``AnchorCache`` caches the FAILED load as well as the successful one,
         #: which is the point: re-reading per frame would let a same-uid subject
@@ -5167,6 +5195,9 @@ class RuntimeServer:
             )
             port = self._server.sockets[0].getsockname()[1]
             self._record.control_port = port
+            # Best-effort background courier key push once we are listening;
+            # never awaited here so boot never blocks on `lop mobile` running.
+            self._schedule_courier_key_push(immediate=True)
             # F2: the app's signature-attestation listener, bound BEFORE the
             # record is published so a client that finds the record can dial
             # it. Additive and never a boot gate: without it desktop answers
@@ -5553,6 +5584,7 @@ class RuntimeServer:
         if self._attention_task is not None:
             await asyncio.gather(self._attention_task, return_exceptions=True)
             self._attention_task = None
+        self._cancel_location_courier_tasks()
         if self._server is not None:
             await self._server.wait_closed()
             self._server = None
@@ -6704,6 +6736,10 @@ class RuntimeServer:
             # when a lazily-built fold earns its keep.
             self._ensure_projection_sink()
         await self._push_to(conn)  # the welcome: a full projection, unprompted
+        if kind == "daemon":
+            # Daemon re-attached (e.g. after daemon restart losing RAM keys):
+            # push this runtime's courier key immediately in the background.
+            self._schedule_courier_key_push(immediate=True, conn_writer=conn.writer)
         if conn.wants_frontend:
             subscribe_frontend = getattr(self._handle, "subscribe_frontend", None)
             if not callable(subscribe_frontend):
@@ -8211,7 +8247,140 @@ class RuntimeServer:
                     )
                 )
                 return True
+        if self._location_courier_ok(frame, conn, str(frame.get("op") or "")):
+            return True
         return False
+
+    def _location_courier_ok(self, frame: dict[str, Any], conn: _ClientConn, op: str) -> bool:
+        """Per-frame HMAC proof from the local ``lop mobile`` daemon courier.
+
+        True ONLY for ``location_provide`` / ``location_cancel`` with a 32-byte
+        RAM key, this connection's fresh ``location_courier_nonce`` and a matching
+        ``hmac.compare_digest`` over the canonical NUL-joined fields. Never sets
+        ``conn.daemon_location_authority`` and never grants ``loc_local_operator``.
+        """
+        if op not in ("location_provide", "location_cancel"):
+            return False
+        key = getattr(self, "_location_courier_key", None)
+        if not isinstance(key, bytes) or len(key) != 32:
+            return False
+        nonce_conn = getattr(conn, "location_courier_nonce", "")
+        if not nonce_conn:
+            return False
+        return courier_auth.verify_proof(
+            key,
+            conn_nonce=str(nonce_conn),
+            pid=str(self._record.pid),
+            op=op,
+            frame=frame,
+            proof=frame.get("courier_proof"),
+        )
+
+    def _schedule_courier_key_push(
+        self, *, immediate: bool = False, conn_writer: Any = None
+    ) -> None:
+        """Coalesced single-flight push of the courier key to the local daemon.
+
+        Never blocks the event loop or ``_serve`` startup on the daemon being up:
+        all socket/``lsof``/``/proc`` work runs in ``asyncio.to_thread``. Each new
+        daemon connection's writer pushes immediately once (self-heal on redial);
+        repeated projection/prompt churn after a success is rate-limited to one
+        push per 3 s, while failed pushes (daemon not up yet) retry on a bounded
+        sub-second backoff and wake immediately on ``immediate=True``.
+        """
+        try:
+            if self._closed.is_set():
+                return
+        except Exception:  # noqa: BLE001
+            return
+        is_new_conn = conn_writer is not None and conn_writer is not self._loc_courier_last_writer
+        if conn_writer is not None:
+            self._loc_courier_last_writer = conn_writer
+        self._loc_courier_pending = True
+        if immediate or is_new_conn:
+            self._loc_courier_pending_immediate = True
+        if self._loc_courier_wake is None:
+            self._loc_courier_wake = asyncio.Event()
+        inflight = self._loc_courier_inflight
+        if inflight is None or inflight.done():
+            self._loc_courier_inflight = asyncio.create_task(self._courier_push_loop())
+        else:
+            self._loc_courier_wake.set()
+
+    async def _courier_wait_or_wake(self, delay: float) -> None:
+        if self._loc_courier_wake is None:
+            self._loc_courier_wake = asyncio.Event()
+        if self._loc_courier_pending_immediate:
+            return
+        self._loc_courier_wake.clear()
+        if self._loc_courier_pending_immediate:
+            return
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(self._loc_courier_wake.wait(), timeout=max(0.01, delay))
+
+    async def _courier_push_loop(self) -> None:
+        try:
+            while not self._closed.is_set():
+                now = time.monotonic()
+                if not self._loc_courier_pending_immediate and self._loc_courier_last_ok > 0.0:
+                    next_due = self._loc_courier_last_ok + 3.0
+                    if now < next_due:
+                        await self._courier_wait_or_wake(next_due - now)
+                        continue
+                self._loc_courier_pending = False
+                self._loc_courier_pending_immediate = False
+                self._loc_courier_last_push = time.monotonic()
+                ok = await self._courier_push_once()
+                if self._closed.is_set():
+                    return
+                if ok:
+                    self._loc_courier_last_ok = time.monotonic()
+                    self._loc_courier_failures = 0
+                    if not self._loc_courier_pending:
+                        return
+                else:
+                    self._loc_courier_failures += 1
+                    # Daemon UDS not bound yet or transient lookup timeout: short
+                    # bounded backoff (0.15 s .. 1.0 s) until daemon appears.
+                    delay = min(1.0, 0.15 * (2 ** min(self._loc_courier_failures - 1, 3)))
+                    await self._courier_wait_or_wake(delay)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("location courier push loop ended (%s)", type(exc).__name__)
+
+    async def _courier_push_once(self) -> bool:
+        try:
+            cfg_root = getattr(self, "_config_root", None)
+            if cfg_root is None:
+                from local_operator.paths import config_dir as _cd
+
+                cfg_root = _cd()
+            daemon_port = self._location_courier_daemon_port
+            if not isinstance(daemon_port, int) or isinstance(daemon_port, bool):
+                daemon_port = None
+            return bool(
+                await asyncio.to_thread(
+                    courier_auth.push_key_to_daemon,
+                    key=self._location_courier_key,
+                    session_id=str(self._record.session_id),
+                    config_dir=str(cfg_root),
+                    daemon_port=daemon_port,
+                )
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — daemon may simply not be running
+            logger.debug("location courier push skipped (%s)", type(exc).__name__)
+            return False
+
+    def _cancel_location_courier_tasks(self) -> None:
+        for task in (
+            getattr(self, "_loc_courier_inflight", None),
+            getattr(self, "_loc_courier_timer", None),
+        ):
+            if task is not None and not task.done():
+                task.cancel()
 
     def _authority_admitted(self, frame: dict[str, Any], conn: _ClientConn) -> bool:
         """Whether this frame may reach an authority-INCREASING sink.
@@ -10839,7 +11008,14 @@ class RuntimeServer:
         )
         if _cap_ok:
             conn.daemon_location_authority = True
-        _loc_transport_ok = bool(_cap_ok or getattr(conn, "daemon_location_authority", False))
+        _courier_ok = (
+            False
+            if (_cap_ok or getattr(conn, "daemon_location_authority", False))
+            else self._location_courier_ok(frame, conn, op)
+        )
+        _loc_transport_ok = bool(
+            _cap_ok or getattr(conn, "daemon_location_authority", False) or _courier_ok
+        )
         _untrusted_loc_keys = (
             "local_device_id",
             "local_authority",
@@ -10853,8 +11029,11 @@ class RuntimeServer:
         )
         if not _loc_transport_ok:
             _untrusted_loc_keys = _untrusted_loc_keys + ("relay_auth_device_id",)
-        if any(k in frame for k in _untrusted_loc_keys):
-            frame = {k: v for k, v in frame.items() if k not in _untrusted_loc_keys}
+        # ``courier_proof`` is consumed here and NEVER reaches ``_dispatch``,
+        # broker, logs or any model-facing projection.
+        _strip = set(_untrusted_loc_keys) | {"courier_proof"}
+        if any(k in frame for k in _strip):
+            frame = {k: v for k, v in frame.items() if k not in _strip}
         if _accepts_kw(self._dispatch, "loc_transport_verified"):
             kwargs["loc_transport_verified"] = _loc_transport_ok
         if _accepts_kw(self._dispatch, "loc_local_operator"):
@@ -11457,8 +11636,21 @@ class RuntimeServer:
             )
         if op in ("location_cancel", "location_cancel_local"):
             cancel = getattr(h, "cancel_location_request", None)
+            rid_str = str(frame.get("request_id") or "")
             if not callable(cancel):
-                return AckDetail("cancelled", {}, {"ok": True, "status": "cancelled"})
+                # Never fake a cancel receipt when the host cannot cancel.
+                return AckDetail(
+                    "cancel_refused",
+                    {},
+                    {
+                        "ok": False,
+                        "status": "cancel_refused",
+                        "error": "cancel_refused",
+                        "code": "cancel_refused",
+                        "http_status": 503,
+                        "request_id": rid_str,
+                    },
+                )
             ckw: dict[str, Any] = {}
             if _accepts_kw(cancel, "reason"):
                 ckw["reason"] = str(
@@ -11472,10 +11664,53 @@ class RuntimeServer:
                 ckw["by_transport_verified"] = bool(loc_transport_verified and _has_cd_dev)
             if _accepts_kw(cancel, "by_local_operator"):
                 ckw["by_local_operator"] = bool(loc_local_operator and not _has_cd_dev)
-            out = await cast(Any, cancel)(str(frame.get("request_id") or ""), **ckw)
-            out_d = dict(out) if isinstance(out, dict) else {"ok": True, "status": "cancelled"}
+            out = await cast(Any, cancel)(rid_str, **ckw)
+            out_d = dict(out) if isinstance(out, dict) else {}
             out_d.pop("attention", None)
-            return AckDetail("cancelled", {}, {k: v for k, v in out_d.items() if k != "detail"})
+            st = str(out_d.get("status") or "")
+            if out_d.get("ok") is not False and st == "cancelled":
+                fields = {k: v for k, v in out_d.items() if k != "detail"}
+                fields["ok"] = True
+                fields["status"] = "cancelled"
+                return AckDetail("cancelled", {}, fields)
+            # Non-destructive already-closed statuses only; never ``unverified_caller``
+            # or target mismatch (broker emits ``status="ignored"`` with ``reason``).
+            if st in ("already_settled", "unknown_or_closed_request") or (
+                st in ("ignored", "closed") and out_d.get("reason") is None
+            ):
+                return AckDetail(
+                    "ignored_stale",
+                    {},
+                    {"ok": True, "status": "ignored_stale", "request_id": rid_str},
+                )
+            code = str(out_d.get("reason") or st or "cancel_refused")
+            if code == "unverified_caller":
+                http_st = 403
+            elif code in ("unknown_or_closed_request", "not_found"):
+                http_st = 404
+            elif code == "not_target_device":
+                http_st = 409
+            else:
+                raw_http = out_d.get("http_status")
+                http_st = (
+                    int(raw_http)
+                    if isinstance(raw_http, int)
+                    and not isinstance(raw_http, bool)
+                    and 400 <= raw_http <= 599
+                    else (409 if st == "ignored" else 422)
+                )
+            return AckDetail(
+                code,
+                {},
+                {
+                    "ok": False,
+                    "status": code,
+                    "error": code,
+                    "code": code,
+                    "http_status": http_st,
+                    "request_id": rid_str,
+                },
+            )
         if op == "recall_steer":
             # v4: follower Esc-recall parity. Optional capability — an owner
             # host that predates it answers with the unknown-op error, which
@@ -13167,6 +13402,9 @@ class RuntimeServer:
         # event. Recheck here so shutdown cannot create new work behind itself.
         if self._closed.is_set():
             return
+        # Location prompt publish (and other state changes) reach us through the
+        # handle subscription; coalesced inside so prompt churn costs no traffic.
+        self._schedule_courier_key_push()
         if self._push_scheduled:
             # Coalesced, never dropped: the in-flight push owes one more.
             self._push_dirty = True
@@ -13461,6 +13699,9 @@ class RuntimeServer:
         conn.sending_welcome = True
         try:
             frame = dict(self._welcome_frame(conn))
+            # Per-connection challenge nonce for phone courier HMAC proofs. Always
+            # present on welcome (fresh per ``_ClientConn``, never persisted).
+            frame["location_courier_nonce"] = conn.location_courier_nonce
             # Advertise the dedicated ask lane on the welcome handshake so
             # attached clients can verify HOL-safe reuse directly from welcome.
             raw_caps = frame.get("capabilities")

@@ -144,7 +144,7 @@ from local_operator.session.creation import session_created_at
 from local_operator.session.inline_ui_text import INLINE_UI_IMAGE_GRID_V1, INLINE_UI_V1
 from local_operator.session.media import SUPPLEMENT_FILE_TYPES as _SUPPLEMENT_FILE_TYPES
 from local_operator.session.media import SUPPLEMENT_JOB as _SUPPLEMENT_JOB
-from local_operator.session.runtime import registry, standby
+from local_operator.session.runtime import courier_auth, registry, standby
 from local_operator.session.runtime.types import ENGAGED_ENV, reported_subagent_count
 
 try:
@@ -1096,6 +1096,10 @@ class SessionEntry:
         self.operator_cap: bytes | None = None
         self.operator_nonce = ""
         self.operator_salt = ""
+        # Non-secret per-connection challenge echoed by runtime welcome. Bound to
+        # the exact writer in ``daemon._location_courier_nonces`` before use.
+        # NEVER stores a courier key (keys live only in daemon RAM map).
+        self.location_courier_nonce: str = ""
         self.authority_bearing = False
         self.ready = asyncio.Event()
         self.next_dial_at: float = 0.0
@@ -4127,6 +4131,8 @@ async def _dial(daemon: "MobileDaemon", entry: SessionEntry) -> None:
     entry.ready.clear()
     entry.writer = writer
     entry.degraded = False
+    entry.location_courier_nonce = ""
+    daemon._location_courier_nonces.pop(record.pid, None)
     try:
         # ``locality: remote`` is the truthful description of this connection.
         # The daemon dials over loopback, but it is a RELAY: the human driving
@@ -4231,6 +4237,12 @@ async def _dial(daemon: "MobileDaemon", entry: SessionEntry) -> None:
             op = frame.get("op")
             if op in ("projection", "welcome"):
                 _adopt_operator_handshake(entry, frame)
+                _loc_nonce = str(frame.get("location_courier_nonce") or "")
+                entry.location_courier_nonce = _loc_nonce
+                if _loc_nonce and entry.writer is writer:
+                    daemon._location_courier_nonces[record.pid] = (writer, _loc_nonce)
+                else:
+                    daemon._location_courier_nonces.pop(record.pid, None)
                 try:
                     data = frame.get("data") or {}
                     incoming = await asyncio.to_thread(_projection_from_json, data, record)
@@ -4312,6 +4324,8 @@ async def _dial(daemon: "MobileDaemon", entry: SessionEntry) -> None:
         if entry.writer is writer:
             entry.writer = None
             entry.ready.clear()
+            entry.location_courier_nonce = ""
+            daemon._location_courier_nonces.pop(record.pid, None)
             entry._live_inline_ui.clear()
             entry._inline_ui_seeded = False
         entry.next_dial_at = time.monotonic() + REDIAL_BACKOFF_S
@@ -6301,6 +6315,18 @@ def _spawn_watched_runtime(
 # ---------------------------------------------------------------------------
 
 
+class _LocationCourierUnavailable(ConnectionError):
+    """Courier key or per-connection nonce missing; caller may redial and retry once.
+
+    Subclasses ``ConnectionError`` so generic transport handlers fail closed with
+    503 rather than reporting a location fix or cancel that never happened.
+    """
+
+
+#: Re-exported for daemon callers/tests; canonical class lives in ``courier_auth``.
+CourierRemoteError = courier_auth.CourierRemoteError
+
+
 class MobileDaemon:
     def __init__(
         self,
@@ -6315,6 +6341,20 @@ class MobileDaemon:
     ) -> None:
         self.port = port
         self.password = password
+        # Phone location courier key custody: RAM ONLY, keyed by (pid, start_time)
+        # so a recycled pid never inherits an older generation's key. Bounded by
+        # ``courier_auth.MAX_COURIER_KEYS``. Never serialized, logged or on disk.
+        self._location_courier_keys: dict[tuple[int, int], bytes] = {}
+        #: Maps pid -> (exact StreamWriter, welcome nonce) so a nonce from an old
+        #: dial can never be paired with a new writer after reconnect.
+        self._location_courier_nonces: dict[int, tuple[asyncio.StreamWriter, str]] = {}
+        self._location_courier_server: asyncio.AbstractServer | None = None
+        self._location_courier_pipe_server: Any = None
+        self._location_courier_lock_fd: int | None = None
+        self._location_courier_sock_path: str | None = None
+        self._location_courier_sock_inode: int | None = None
+        self._location_courier_start_lock: asyncio.Lock | None = None
+        self._location_courier_loop: asyncio.AbstractEventLoop | None = None
         # Injectable because the push lane is built BEFORE the daemon (service
         # ``amain``) and needs this table's ``listing_unread_count`` at
         # construction: the service makes the table, hands its reader to the
@@ -7895,6 +7935,10 @@ class MobileDaemon:
         handshake = _operator_handshake(entry, op)
         if handshake is not None:
             frame["operator_handshake"] = handshake
+        if op in ("location_provide", "location_cancel"):
+            # Attach BEFORE ``fit_request_frame`` so size fitting measures the
+            # real wire frame and ``courier_proof`` survives into it.
+            await self._attach_location_courier_proof(entry, op, frame)
         frame = await fit_request_frame(frame)
         if op in ("prompt", "steer"):
             _check_photo_owner(self, entry, frame)
@@ -7907,6 +7951,8 @@ class MobileDaemon:
         finally:
             self._pending_reqs.pop((pid, req), None)
         if reply.get("op") == "error":
+            if str(reply.get("error_code") or "") == "operator_authority_required":
+                raise courier_auth.CourierRemoteError("operator_authority_required", 403)
             # A TYPED refusal when the frame names one, so the phone's HTTP layer
             # can carry the copy verbatim (its ``ValueError`` arm answers 422) and
             # a client can key on the category rather than on the sentence; any
@@ -7949,7 +7995,148 @@ class MobileDaemon:
             if known is not None:
                 raise known
             raise RuntimeError(str(reply.get("message", "request failed")))
+        if op in ("location_provide", "location_cancel"):
+            merged = _unwrap_location_reply(reply)
+            if merged.get("ok") is False:
+                code = str(
+                    merged.get("code")
+                    or merged.get("error")
+                    or merged.get("status")
+                    or "location_refused"
+                )
+                if code != "ignored_stale":
+                    raise courier_auth.CourierRemoteError(
+                        code, _location_http_status_for(code, merged.get("http_status"))
+                    )
+            return merged
         return reply
+
+    async def _attach_location_courier_proof(
+        self, entry: SessionEntry, op: str, frame: dict[str, Any]
+    ) -> None:
+        """Attach per-frame courier HMAC before any byte is written.
+
+        Raises ``_LocationCourierUnavailable`` when key/nonce/writer generation is
+        missing so an unproven location frame never touches the control socket.
+        """
+        if self._location_courier_server is None and self._location_courier_pipe_server is None:
+            try:
+                await self.start_location_courier_bootstrap()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(
+                    "location courier bootstrap lazy start failed (%s)", type(exc).__name__
+                )
+        writer = entry.writer
+        if writer is None or entry.writer is not writer:
+            raise _LocationCourierUnavailable("location_courier_unavailable")
+        from local_operator.secrets.peer import process_info
+
+        info = await asyncio.to_thread(process_info, int(entry.record.pid))
+        if info is None:
+            raise _LocationCourierUnavailable("location_courier_unavailable")
+        live_start = int(info.start_time)
+        pid = int(entry.record.pid)
+        key = courier_auth.lookup_courier_key(self, pid, live_start)
+        nonce = str(getattr(entry, "location_courier_nonce", "") or "")
+        pair = self._location_courier_nonces.get(pid)
+        if not key or not nonce or pair is None or pair[0] is not writer or pair[1] != nonce:
+            raise _LocationCourierUnavailable("location_courier_unavailable")
+        # Normalize to exact strings on the wire frame BEFORE HMAC so daemon and
+        # runtime canonicalize the byte-identical values.
+        frame["relay_auth_device_id"] = str(frame.get("relay_auth_device_id") or "")
+        if op == "location_provide":
+            frame["nonce"] = str(frame.get("nonce") or "")
+            frame.pop("reason", None)
+        else:
+            frame["reason"] = str(frame.get("reason") or "cancelled")
+        proof = courier_auth.hmac_proof(
+            key,
+            conn_nonce=nonce,
+            pid=str(pid),
+            op=op,
+            frame=frame,
+        )
+        if proof is None or entry.writer is not writer:
+            raise _LocationCourierUnavailable("location_courier_unavailable")
+        frame["courier_proof"] = proof
+
+    async def start_location_courier_bootstrap(self) -> bool:
+        """Start the local bootstrap listener (idempotent per running loop)."""
+        lock = self._location_courier_start_lock
+        if lock is None:
+            lock = asyncio.Lock()
+            self._location_courier_start_lock = lock
+        async with lock:
+            loop = asyncio.get_running_loop()
+            if os.name != "nt":
+                if self._location_courier_server is not None:
+                    if self._location_courier_loop is loop:
+                        return True
+                    await self.close_location_courier_bootstrap()
+            elif self._location_courier_pipe_server is not None:
+                return True
+            from local_operator.paths import config_dir as _cd
+
+            if os.name == "nt":
+                pipe_srv = courier_auth.WindowsCourierPipeServer(
+                    self, courier_auth.windows_pipe_path(_cd())
+                )
+                ok = await asyncio.to_thread(pipe_srv.start)
+                if ok:
+                    self._location_courier_pipe_server = pipe_srv
+                    self._location_courier_loop = loop
+                return bool(ok)
+            bound = await asyncio.to_thread(courier_auth.bind_posix_bootstrap, _cd())
+            if bound is None:
+                return False
+            sock, lock_fd, sock_path, inode = bound
+            try:
+                srv = await asyncio.start_unix_server(self._on_location_courier_conn, sock=sock)
+            except Exception:
+                with contextlib.suppress(OSError):
+                    sock.close()
+                courier_auth.cleanup_posix_bootstrap_files(sock_path, lock_fd, inode)
+                raise
+            self._location_courier_lock_fd = lock_fd
+            self._location_courier_sock_path = sock_path
+            self._location_courier_sock_inode = inode
+            self._location_courier_loop = loop
+            self._location_courier_server = srv
+            return True
+
+    async def close_location_courier_bootstrap(self) -> None:
+        """Close bootstrap listener, release ``flock`` fd and unlink own socket."""
+        pipe_srv = self._location_courier_pipe_server
+        self._location_courier_pipe_server = None
+        if pipe_srv is not None:
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(pipe_srv.stop)
+        srv = self._location_courier_server
+        self._location_courier_server = None
+        if srv is not None:
+            srv.close()
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(srv.wait_closed(), timeout=2.0)
+        lock_fd = self._location_courier_lock_fd
+        sock_path = self._location_courier_sock_path
+        inode = self._location_courier_sock_inode
+        self._location_courier_lock_fd = None
+        self._location_courier_sock_path = None
+        self._location_courier_sock_inode = None
+        self._location_courier_loop = None
+        if lock_fd is not None and sock_path is not None and inode is not None:
+            await asyncio.to_thread(
+                courier_auth.cleanup_posix_bootstrap_files, sock_path, lock_fd, inode
+            )
+        elif lock_fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(lock_fd)
+        self._location_courier_nonces.clear()
+
+    async def _on_location_courier_conn(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        await courier_auth.handle_bootstrap_stream(self, reader, writer)
 
     # -- owned sessions ---------------------------------------------------------
 
@@ -8947,6 +9134,164 @@ def _verify_location_key_sync(headers: Any) -> str:
     return install_id if ok else ""
 
 
+def _starlette_json(payload: dict[str, Any], status_code: int = 200) -> Response:
+    """Lazy ``JSONResponse`` constructor safe at module level (starlette extra).
+
+    Uses function-local import rather than binding module-global ``JSONResponse``
+    so ``lop`` without the server extra still imports ``daemon.py`` and
+    ``build_app``'s local ``JSONResponse`` import never collides in pyright.
+    """
+    from starlette.responses import JSONResponse as _JR
+
+    return _JR(payload, status_code=status_code)
+
+
+def _unwrap_location_reply(reply: Any) -> dict[str, Any]:
+    """Unwrap flat and nested (``detail``/``data``) courier reply dicts into one."""
+    base: dict[str, Any] = dict(reply) if isinstance(reply, dict) else {}
+    for nk in ("detail", "data"):
+        sub = base.get(nk)
+        if isinstance(sub, dict):
+            for k, v in sub.items():
+                if v is not None:
+                    base[k] = v
+    if not base.get("status") and isinstance(base.get("detail"), str) and base["detail"]:
+        base["status"] = base["detail"]
+    return base
+
+
+def _location_http_status_for(code: Any, hint: Any = None) -> int:
+    """Bounded non-2xx HTTP status for a location refusal code (never 200)."""
+    c = str(code or "")
+    if c == "unverified_caller":
+        return 403
+    if isinstance(hint, int) and not isinstance(hint, bool) and 400 <= hint <= 599:
+        return hint
+    table = {
+        "device_identity_unverified": 403,
+        "operator_authority_required": 403,
+        "operator_authority_unconfigured": 403,
+        "target_mismatch": 403,
+        "consent_revoked": 403,
+        "nonce_mismatch": 403,
+        "session_mismatch": 400,
+        "unknown_or_closed_request": 404,
+        "stale_fix": 409,
+        "already_settled": 409,
+        "not_target_device": 409,
+        "location_timeout": 504,
+        "location_unavailable": 503,
+        "session_not_connected": 503,
+    }
+    return table.get(c, 422)
+
+
+def _location_cancel_response_dict(reply: Any) -> tuple[dict[str, Any], int]:
+    """Truthful cancel reply body + HTTP status; NEVER fake ``200 cancelled``."""
+    d = _unwrap_location_reply(reply)
+    st = str(d.get("status") or "")
+    rid = str(d.get("request_id") or "")
+    if d.get("ok") is not False and st == "cancelled":
+        body: dict[str, Any] = {"ok": True, "status": "cancelled", "request_id": rid}
+        if isinstance(d.get("reason"), str) and d["reason"]:
+            body["reason"] = d["reason"]
+        return body, 200
+    if d.get("ok") is not False and (
+        st in ("ignored_stale", "already_settled")
+        or (st in ("ignored", "closed") and d.get("reason") is None)
+    ):
+        return {"ok": True, "status": "ignored_stale", "request_id": rid}, 200
+    code = str(d.get("reason") or d.get("code") or d.get("error") or st or "cancel_refused")
+    if code == "cancelled":
+        code = "cancel_refused"
+    status_code = _location_http_status_for(code, d.get("http_status"))
+    out: dict[str, Any] = {
+        "ok": False,
+        "status": code,
+        "error": code,
+        "code": code,
+    }
+    if rid:
+        out["request_id"] = rid
+    return out, status_code
+
+
+async def _redial_for_courier(daemon: Any, entry: Any) -> None:
+    """Close stale writer and trigger one fresh ``_dial`` handshake for ``entry``."""
+    pid = int(entry.record.pid)
+    w = entry.writer
+    if w is not None:
+        with contextlib.suppress(Exception):
+            w.close()
+    tasks_map = getattr(daemon, "_dial_tasks", None)
+    old_task = tasks_map.get(pid) if isinstance(tasks_map, dict) else None
+    cur = asyncio.current_task()
+    if old_task is not None and old_task is not cur and not old_task.done():
+        await asyncio.wait({old_task}, timeout=0.3)
+        if not old_task.done():
+            # Cancel rather than leave a second _dial competing for the runtime's
+            # single daemon connection slot (which would evict our fresh dial).
+            old_task.cancel()
+            await asyncio.wait({old_task}, timeout=0.5)
+    entry.ready.clear()
+    entry.next_dial_at = 0.0
+    if not entry.ended and isinstance(daemon, MobileDaemon):
+        t = asyncio.create_task(_dial(daemon, entry))
+        if isinstance(tasks_map, dict):
+            tasks_map[pid] = t
+
+
+async def _wait_for_courier_material(daemon: Any, entry: Any, timeout_s: float) -> bool:
+    from local_operator.secrets.peer import process_info
+
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        w = entry.writer
+        nonce = str(getattr(entry, "location_courier_nonce", "") or "")
+        if w is not None and nonce:
+            pair = daemon._location_courier_nonces.get(int(entry.record.pid))
+            info = process_info(int(entry.record.pid))
+            if (
+                info is not None
+                and pair is not None
+                and pair[0] is w
+                and pair[1] == nonce
+                and courier_auth.lookup_courier_key(
+                    daemon, int(entry.record.pid), int(info.start_time)
+                )
+                is not None
+            ):
+                return True
+        await asyncio.sleep(0.05)
+    return False
+
+
+async def _request_location_with_retry(
+    daemon: Any, entry: Any, op: str, **fields: Any
+) -> dict[str, Any]:
+    """Relay a courier location op with ONE bounded redial self-heal retry.
+
+    Covers daemon RAM loss/restart (key missing) without ever looping: first
+    ``_LocationCourierUnavailable`` forces one reconnect, waits up to ~3 s for
+    key + nonce from the fresh welcome/attach, and retries ONCE. Every other
+    error (``TimeoutError``, ``CourierRemoteError``, ``KeyError``) propagates to
+    the HTTP layer's truthful non-200 mapping.
+    """
+    pid = int(entry.record.pid)
+    try:
+        return await daemon.request(pid, op, **fields)
+    except _LocationCourierUnavailable:
+        pass
+    await _redial_for_courier(daemon, entry)
+    got = await _wait_for_courier_material(daemon, entry, timeout_s=3.0)
+    if not got:
+        raise _LocationCourierUnavailable("location_courier_unavailable")
+    try:
+        return await daemon.request(pid, op, **fields)
+    except _LocationCourierUnavailable:
+        raise _LocationCourierUnavailable("location_courier_unavailable") from None
+
+
 async def _forward_location_command(
     *,
     daemon: Any,
@@ -8956,93 +9301,187 @@ async def _forward_location_command(
 ) -> Response:
     """Forward a verified phone ``location_provide``/``location_cancel`` to its runtime.
 
-    Isolated from ``_local_command`` so custody checks stay in one place and
-    ``_local_command`` stays under pyright's complexity budget. Identity comes
-    ONLY from ``_verify_location_key_sync``; caller body identity keys are
-    stripped and ``relay_auth_device_id`` is stamped only by daemon.
+    Uses the same custody verification, body validation, courier retry and
+    response mappers as ``api_location_provide_http`` / ``api_location_cancel_http``
+    so ``/command`` callers get identical truthful statuses and NEVER a fake
+    ``200 cancelled`` on refusal or transport failure. Never raises ``NameError``.
     """
-    from local_operator.paths import config_dir as _loc_cfg_dir
-    from local_operator.places.broker import record_phone_sensor as _rp_sensor
-    from local_operator.places.http_api import app_caps_from_headers
+    from local_operator.places.http_api import (
+        app_caps_from_headers,
+        fix_result_response,
+        record_caller_sensor,
+        validate_cancel_body,
+        validate_fix_submission_body,
+    )
 
     op = str(body.get("op") or "")
+    if op not in ("location_provide", "location_cancel"):
+        return _starlette_json({"error": "invalid_op", "code": "invalid_op"}, 422)
     caller_dev = await asyncio.to_thread(
         _verify_location_key_sync, headers if headers is not None else {}
     )
     if not caller_dev:
-        return JSONResponse({"error": "device_identity_unverified"}, status_code=403)
-    caps = app_caps_from_headers(headers) if headers is not None else []
+        return _starlette_json({"error": "device_identity_unverified"}, 403)
+    entry_sid = str(getattr(getattr(entry, "record", None), "session_id", "") or "")
+    raw_sid = str(body.get("session_id") or entry_sid or "")
+    if entry is not None and entry_sid and raw_sid and raw_sid != entry_sid:
+        return _starlette_json({"error": "session_mismatch", "code": "session_mismatch"}, 400)
+
+    # Strip only `/command` envelope keys; leave any forged caller flags in body
+    # so the canonical validators refuse them with 422 `invalid_fields`.
+    clean_body = {k: v for k, v in body.items() if k not in ("op", "req")}
     if op == "location_provide":
-        await asyncio.to_thread(
-            _rp_sensor,
-            _loc_cfg_dir(),
-            caller_dev,
-            app_capabilities=caps,
-            connected=True,
+        clean, verr = validate_fix_submission_body(
+            {**clean_body, "session_id": raw_sid},
+            path_session_id=None,
+            default_source="ios_corelocation",
         )
-    forward = {
-        k: v
-        for k, v in body.items()
-        if k
-        not in (
-            "device_id",
-            "auth_device_id",
-            "relay_auth_device_id",
-            "local_device_id",
-            "transport_device_id",
-            "local_authority",
-            "cert_device_id",
-            "location_device_id",
-            "session_id",
-            "req",
-            "op",
-        )
-    }
-    forward["relay_auth_device_id"] = caller_dev
-    if entry is None or entry.writer is None:
-        return JSONResponse(
-            {"error": "session not connected", "code": "session_not_connected"},
-            status_code=409,
+        if verr is not None:
+            return verr
+        assert clean is not None
+        caps = app_caps_from_headers(headers) if headers is not None else []
+        if headers is not None and hasattr(headers, "get"):
+            await record_caller_sensor(
+                _forward_config_dir(), headers, verified_device_id=caller_dev
+            )
+        else:
+            from local_operator.places.broker import record_phone_sensor as _rp_sensor
+
+            await asyncio.to_thread(
+                _rp_sensor,
+                _forward_config_dir(),
+                caller_dev,
+                app_capabilities=caps,
+                connected=True,
+            )
+        target_entry = entry
+        if target_entry is None and raw_sid:
+            target_entry = _entry_for_session(daemon, raw_sid)
+        if target_entry is None or getattr(target_entry, "writer", None) is None:
+            return _starlette_json(
+                {"error": "unknown_or_closed_request", "code": "unknown_or_closed_request"},
+                404,
+            )
+        try:
+            reply = await _request_location_with_retry(
+                daemon, target_entry, "location_provide", **clean, relay_auth_device_id=caller_dev
+            )
+        except KeyError:
+            return _starlette_json(
+                {
+                    "ok": False,
+                    "error": "unknown_or_closed_request",
+                    "code": "unknown_or_closed_request",
+                },
+                404,
+            )
+        except TimeoutError:
+            return _starlette_json(
+                {"ok": False, "error": "location_timeout", "code": "location_timeout"}, 504
+            )
+        except _LocationCourierUnavailable:
+            return _starlette_json(
+                {"ok": False, "error": "location_unavailable", "code": "location_unavailable"}, 503
+            )
+        except ValueError as exc:
+            code = str(getattr(exc, "code", "") or "invalid_fix")
+            return _starlette_json(
+                {"ok": False, "error": code, "code": code},
+                _location_http_status_for(code, getattr(exc, "http_status", None)),
+            )
+        except (ConnectionError, OSError):
+            return _starlette_json(
+                {"ok": False, "error": "session_not_connected", "code": "session_not_connected"},
+                503,
+            )
+        except RuntimeError:
+            return _starlette_json(
+                {"ok": False, "error": "location_unavailable", "code": "location_unavailable"}, 503
+            )
+        return fix_result_response(reply)
+
+    parsed, cerr = validate_cancel_body({**clean_body, "session_id": raw_sid}, path_session_id=None)
+    if cerr is not None:
+        return cerr
+    assert parsed is not None
+    rid = str(parsed["request_id"])
+    reason = str(parsed["reason"])
+    target_entry = entry or (_entry_for_session(daemon, raw_sid) if raw_sid else None)
+    if target_entry is None or getattr(target_entry, "writer", None) is None:
+        return _starlette_json(
+            {
+                "ok": False,
+                "status": "unknown_or_closed_request",
+                "code": "unknown_or_closed_request",
+            },
+            404,
         )
     try:
-        reply = await daemon.request(entry.record.pid, op, **forward)
+        reply = await _request_location_with_retry(
+            daemon,
+            target_entry,
+            "location_cancel",
+            request_id=rid,
+            reason=reason,
+            relay_auth_device_id=caller_dev,
+        )
     except KeyError:
-        return JSONResponse(
-            {"error": "session not connected", "code": "session_not_connected"},
-            status_code=409,
+        return _starlette_json(
+            {
+                "ok": False,
+                "status": "unknown_or_closed_request",
+                "code": "unknown_or_closed_request",
+            },
+            404,
         )
     except TimeoutError:
-        return JSONResponse({"error": "location_timeout"}, status_code=504)
+        return _starlette_json(
+            {"ok": False, "status": "location_timeout", "error": "location_timeout"}, 504
+        )
+    except _LocationCourierUnavailable:
+        return _starlette_json(
+            {"ok": False, "status": "location_unavailable", "error": "location_unavailable"}, 503
+        )
     except ValueError as exc:
-        code = getattr(exc, "code", "") or "invalid_fix"
-        return JSONResponse({"error": str(code), "code": str(code)}, status_code=422)
+        code = str(getattr(exc, "code", "") or "cancel_refused")
+        return _starlette_json(
+            {"ok": False, "status": code, "error": code, "code": code},
+            _location_http_status_for(code, getattr(exc, "http_status", None)),
+        )
     except (ConnectionError, OSError):
-        return JSONResponse({"error": "session_not_connected"}, status_code=503)
-    if op == "location_cancel":
-        return JSONResponse(
-            {
-                "ok": True,
-                "status": reply.get("status") or "cancelled",
-            }
+        return _starlette_json(
+            {"ok": False, "status": "session_not_connected", "error": "session_not_connected"}, 503
         )
-    if reply.get("ok") is True:
-        return JSONResponse(
-            {
-                "ok": True,
-                "status": reply.get("status") or "accepted",
-                "request_id": reply.get("request_id") or str(forward.get("request_id") or ""),
-            }
+    except Exception as exc:  # noqa: BLE001 — never fake cancel success on any error
+        logger.debug("forward location cancel failed (%s)", type(exc).__name__)
+        return _starlette_json(
+            {"ok": False, "status": "location_unavailable", "error": "location_unavailable"}, 503
         )
-    code = str(reply.get("error") or reply.get("code") or "location_error")
-    http_status = reply.get("http_status")
-    status_code = (
-        int(http_status)
-        if isinstance(http_status, int)
-        and not isinstance(http_status, bool)
-        and 400 <= http_status <= 599
-        else 422
-    )
-    return JSONResponse({"error": code, "code": code}, status_code=status_code)
+    body_out, status_code = _location_cancel_response_dict(reply)
+    return _starlette_json(body_out, status_code)
+
+
+def _forward_config_dir() -> Path:
+    from local_operator.paths import config_dir as _cd
+
+    return Path(_cd())
+
+
+def _rebuilt_json_request(request: Any, payload: dict[str, Any]) -> Any:
+    """Re-wrap an already-read ``Request`` body so canonical handlers can parse it."""
+    from starlette.requests import Request as _Req
+
+    raw = json.dumps(payload).encode("utf-8")
+    sent = False
+
+    async def _receive() -> dict[str, Any]:
+        nonlocal sent
+        if not sent:
+            sent = True
+            return {"type": "http.request", "body": raw, "more_body": False}
+        return {"type": "http.disconnect"}
+
+    return _Req(request.scope, _receive)
 
 
 async def _local_command_cold_paths(
@@ -10623,23 +11062,44 @@ def build_app(daemon: MobileDaemon):
         if entry is None:
             return JSONResponse({"error": "unknown_or_closed_request"}, status_code=404)
         try:
-            reply = await daemon.request(
-                entry.record.pid,
-                "location_provide",
-                **clean,
-                relay_auth_device_id=dev,
+            reply = await _request_location_with_retry(
+                daemon, entry, "location_provide", **clean, relay_auth_device_id=dev
             )
         except KeyError:
-            return JSONResponse({"error": "unknown_or_closed_request"}, status_code=404)
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "error": "unknown_or_closed_request",
+                    "code": "unknown_or_closed_request",
+                },
+                status_code=404,
+            )
         except TimeoutError:
-            return JSONResponse({"error": "location_timeout"}, status_code=504)
-        except (ConnectionError, OSError):
-            return JSONResponse({"error": "session_not_connected"}, status_code=503)
+            return JSONResponse(
+                {"ok": False, "error": "location_timeout", "code": "location_timeout"},
+                status_code=504,
+            )
+        except _LocationCourierUnavailable:
+            return JSONResponse(
+                {"ok": False, "error": "location_unavailable", "code": "location_unavailable"},
+                status_code=503,
+            )
         except ValueError as exc:
-            code = getattr(exc, "code", "") or "invalid_fix"
-            return JSONResponse({"error": str(code), "code": str(code)}, status_code=422)
-        except RuntimeError as exc:
-            return JSONResponse({"error": str(exc)[:80] or "location_unavailable"}, status_code=503)
+            code = str(getattr(exc, "code", "") or "invalid_fix")
+            return JSONResponse(
+                {"ok": False, "error": code, "code": code},
+                status_code=_location_http_status_for(code, getattr(exc, "http_status", None)),
+            )
+        except (ConnectionError, OSError):
+            return JSONResponse(
+                {"ok": False, "error": "session_not_connected", "code": "session_not_connected"},
+                status_code=503,
+            )
+        except RuntimeError:
+            return JSONResponse(
+                {"ok": False, "error": "location_unavailable", "code": "location_unavailable"},
+                status_code=503,
+            )
         return fix_result_response(reply)
 
     async def api_location_cancel_http(request: Request) -> Response:
@@ -10670,29 +11130,70 @@ def build_app(daemon: MobileDaemon):
             out = await sess.cancel_location_request(
                 rid, reason=reason, by_device_id=dev, by_transport_verified=True
             )
-            if isinstance(out, dict):
-                out.setdefault("ok", True)
-                return JSONResponse(out)
-            return JSONResponse({"ok": True, "status": "cancelled"})
+            body_out, status_code = _location_cancel_response_dict(out)
+            return JSONResponse(body_out, status_code=status_code)
         entry = _entry_for_session(daemon, sid)
         if entry is None:
-            return JSONResponse({"ok": True, "status": "cancelled"})
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "status": "unknown_or_closed_request",
+                    "code": "unknown_or_closed_request",
+                },
+                status_code=404,
+            )
         try:
-            reply = await daemon.request(
-                entry.record.pid,
+            reply = await _request_location_with_retry(
+                daemon,
+                entry,
                 "location_cancel",
                 request_id=rid,
                 reason=reason,
                 relay_auth_device_id=dev,
             )
-        except Exception:  # noqa: BLE001 — idempotent cancel
-            reply = None
-        if isinstance(reply, dict) and isinstance(reply.get("status"), str):
-            out_d: dict[str, Any] = {"ok": True, "status": reply["status"]}
-            if isinstance(reply.get("reason"), str):
-                out_d["reason"] = reply["reason"]
-            return JSONResponse(out_d)
-        return JSONResponse({"ok": True, "status": "cancelled"})
+        except KeyError:
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "status": "unknown_or_closed_request",
+                    "code": "unknown_or_closed_request",
+                },
+                status_code=404,
+            )
+        except TimeoutError:
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "status": "location_timeout",
+                    "error": "location_timeout",
+                    "code": "location_timeout",
+                },
+                status_code=504,
+            )
+        except _LocationCourierUnavailable:
+            return JSONResponse(
+                {"ok": False, "status": "location_unavailable", "error": "location_unavailable"},
+                status_code=503,
+            )
+        except ValueError as exc:
+            code = str(getattr(exc, "code", "") or "cancel_refused")
+            return JSONResponse(
+                {"ok": False, "status": code, "error": code, "code": code},
+                status_code=_location_http_status_for(code, getattr(exc, "http_status", None)),
+            )
+        except (ConnectionError, OSError):
+            return JSONResponse(
+                {"ok": False, "status": "session_not_connected", "error": "session_not_connected"},
+                status_code=503,
+            )
+        except Exception as exc:  # noqa: BLE001 — NEVER fake 200 cancelled on failure
+            logger.debug("location cancel relay failed (%s)", type(exc).__name__)
+            return JSONResponse(
+                {"ok": False, "status": "location_unavailable", "error": "location_unavailable"},
+                status_code=503,
+            )
+        body_out, status_code = _location_cancel_response_dict(reply)
+        return JSONResponse(body_out, status_code=status_code)
 
     async def api_account_routing(request: Request) -> Response:
         """The authenticated phone may edit ONE non-security routing setting.
@@ -12888,6 +13389,20 @@ def build_app(daemon: MobileDaemon):
                 return JSONResponse(answer)
         except (RemoteSessionError, MeshRefusal) as exc:
             return remote_failure(exc, command=True)
+        cmd_op = str(body.get("op") or "")
+        if cmd_op in ("location_provide", "location_cancel") and not binary:
+            # Route through the canonical location HTTP handlers so status codes
+            # and body validation match `/api/location-provide` & `/api/location-cancel`.
+            sub_req = _rebuilt_json_request(
+                request,
+                {
+                    **{k: v for k, v in body.items() if k not in ("op", "req")},
+                    "session_id": str(body.get("session_id") or session_id),
+                },
+            )
+            if cmd_op == "location_provide":
+                return await api_location_provide_http(sub_req)
+            return await api_location_cancel_http(sub_req)
         _hdr_tok = _COMMAND_HTTP_HEADERS.set(request.headers)
         try:
             return await _local_command(session_id, body, request if binary else None)
@@ -17452,9 +17967,15 @@ def build_app(daemon: MobileDaemon):
         except Exception:  # noqa: BLE001 — housekeeping never fails the daemon
             logger.debug("temporary sweeper could not start", exc_info=True)
         try:
+            await daemon.start_location_courier_bootstrap()
+        except Exception as exc:  # noqa: BLE001 — courier listener never blocks app boot
+            logger.debug("location courier listener start failed (%s)", type(exc).__name__)
+        try:
             with contextlib.closing(RadientSttTransport()) as transport:
                 yield {"radient_stt": transport}
         finally:
+            with contextlib.suppress(Exception):
+                await daemon.close_location_courier_bootstrap()
             if sweeper:
                 from local_operator.session.cleanup import stop_temporary_sweeper
 

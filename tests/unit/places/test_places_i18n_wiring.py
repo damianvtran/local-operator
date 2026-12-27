@@ -13,6 +13,7 @@ from textual.app import App, ComposeResult
 
 from local_operator.i18n import text as i18n_text
 from local_operator.i18n.keys import places as _pl
+from local_operator.places.present import build_place_item, build_places_details
 from local_operator.tui.places_presentation import (
     is_places_details,
     localize_places_progress_line,
@@ -139,22 +140,25 @@ class _CardApp(App[None]):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("size", [(80, 24), (60, 20)])
 async def test_tool_card_places_rows_and_pending_render_within_width(size: tuple[int, int]) -> None:
-    details: dict[str, Any] = {
-        "kind": "places_card",
-        "state": "ok",
-        "status": "ok",
-        "location_origin": "approximate_network",
-        "results": [
-            {
-                "name": "Café Aroma",
-                "rating": 4.7,
-                "price_level": 2,
-                "distance_meters": 450,
-                "maps_uri": "https://www.google.com/maps/search/?api=1&query_place_id=abc",
-            }
-        ],
-        "map_image": {"digest": "a" * 32},
-    }
+    built_item = build_place_item(
+        {
+            "place_id": "p-cafe-aroma",
+            "name": "Café Aroma",
+            "rating": 4.7,
+            "price_level": "PRICE_LEVEL_MODERATE",
+            "distance_meters": 450,
+            "maps_uri": "https://www.google.com/maps/search/?api=1&query_place_id=abc",
+        },
+        network_approx=True,
+    )
+    assert built_item is not None
+    details = build_places_details(
+        action="nearby",
+        results=[built_item],
+        location_origin="network_approx",
+        origin_kind="network_approx",
+        map_image={"digest": "a" * 32},
+    )
     original = i18n_text.active_locale()
     try:
         for loc in ("en", "fr", "ar"):
@@ -174,7 +178,7 @@ async def test_tool_card_places_rows_and_pending_render_within_width(size: tuple
                 assert is_places_details(details)
                 assert norm(cat["places.card.approximate_network_note"]) in rendered
                 assert norm(cat["places.card.show_in_maps"]) in rendered
-                assert norm(cat["places.card.refresh_map"]) in rendered
+                assert norm(cat["places.card.refresh_map"]) not in rendered
                 # Every composed line fits inside the narrow detail budget.
                 for line in card._output:
                     assert cell_len(line) <= max(24, min(72, card.size.width - 10)), line
@@ -215,6 +219,7 @@ async def test_tool_card_places_rows_and_pending_render_within_width(size: tuple
                 stub_out = " ".join("\n".join(card._output).split())
                 assert norm(cat["places.card.stub_refresh_hint"]) in stub_out
                 assert norm(cat["places.card.refresh_details"]) in stub_out
+                assert norm(cat["places.card.refresh_map"]) in stub_out
     finally:
         i18n_text.set_active_locale(original)
 
