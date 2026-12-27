@@ -1624,6 +1624,15 @@ async def test_run_reflex_lane_executes_send_click_and_whatsapp_worker_and_block
         cwd=str(tmp_path),
     )
     cs._computer_worker = _FakeController()  # type: ignore[assignment]
+    # Production only ever runs this lane inside ``prompt()``, which marks the
+    # parallel lane-2 turn live BEFORE it spawns Lane 1 (session.py:2635). A
+    # worker_start handoff therefore rides that live turn and never queues a
+    # background steer. Drive the lane under the same precondition: with no live
+    # background turn the handoff schedules ``_deliver_background_utterance`` ->
+    # ``steer()``, whose generation bump (0 -> 1) lands on the next event-loop
+    # yield inside the following lane, so that lane returns at the generation
+    # fence (session.py:2116) before recording ``reflex_outcome``.
+    cs._background_turn_live = True
     tiers = ResolvedModelTiers(
         large=TierTarget("anthropic", "claude-opus-5-5", source="session_default"),
         mid=TierTarget("anthropic", "claude-sonnet-5-5", source="same_provider"),
@@ -1693,6 +1702,10 @@ async def test_run_reflex_lane_executes_send_click_and_whatsapp_worker_and_block
             r.action_kind == "worker_start" and r.status == "succeeded" and r.worker_id == "cw-wa-1"
             for r in ledger_wa.receipts
         )
+        # The handoff rode the live lane-2 turn: no background wake was queued, so
+        # no queued steer can advance the generation fence under the next lane.
+        assert not cs._bg_tasks
+        assert cs.turn_generation == 0
 
         # 3. The companion's own controls are still refused with zero dispatched actions.
         ledger_self = TurnActionLedger(

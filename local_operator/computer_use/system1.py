@@ -781,6 +781,9 @@ class System1VisualAdapter:
         self._stream_fn: Any = None
         self._model_spec_cache: Any = None
         self._model_spec_resolved = False
+        # Serialises the one cold ``_vision_model_spec`` worker hop (see
+        # ``_vision_model_spec_async``); created lazily on the running loop.
+        self._vision_spec_lock: asyncio.Lock | None = None
 
     async def aclose(self) -> None:
         """Close the stream/auth handles this adapter created (best effort)."""
@@ -844,6 +847,26 @@ class System1VisualAdapter:
             logger.debug("system1 vision tier resolution failed", exc_info=True)
             self._model_spec_cache = None
         return self._model_spec_cache
+
+    async def _vision_model_spec_async(self) -> Any | None:
+        """``_vision_model_spec`` resolved in a worker thread, for async callers.
+
+        The first resolution is NOT the zero-I/O path its docstring promises:
+        ``resolver.resolve`` / ``target.to_model_spec`` reach
+        ``resolve_model_info``, which fetches the provider listing and the price
+        catalogues synchronously when the registry row cannot answer (measured
+        0.85 s warm-cache, 2.6 s cold on this host). Running that inline in the
+        async grounding / planner / vet paths froze the event loop — including a
+        concurrent turn's admission — for the whole fetch, so every async caller
+        goes through this hop instead. The lock serialises the one cold
+        resolution: ``_vision_model_spec`` marks itself resolved on entry, so a
+        second concurrent caller without it would see ``None`` mid-flight.
+        """
+        lock = self._vision_spec_lock
+        if lock is None:
+            lock = self._vision_spec_lock = asyncio.Lock()
+        async with lock:
+            return await asyncio.to_thread(self._vision_model_spec)
 
     def _get_stream_fn(self) -> Any:
         """The normal session stream function (credentials + failover) for this adapter."""
@@ -933,7 +956,7 @@ class System1VisualAdapter:
             StreamTextDelta,
         )
 
-        spec = self._vision_model_spec()
+        spec = await self._vision_model_spec_async()
         if spec is None:
             return (
                 None,
@@ -1030,7 +1053,7 @@ class System1VisualAdapter:
                 error=str(exc),
             )
         sniffed_size = _sniff_image_size(norm_bytes)
-        spec = self._vision_model_spec()
+        spec = await self._vision_model_spec_async()
         vendor = spec.provider if spec is not None else None
         model = spec.model_id if spec is not None else None
         user_prompt = (
@@ -1209,7 +1232,7 @@ class System1VisualAdapter:
             f"Step {reply_index} of {total}. Previous steps: {history_text or 'none'}.\n"
             'Respond ONLY with JSON: {"done": <bool>, "actions": [...], "note": "..."}'
         )
-        spec = self._vision_model_spec()
+        spec = await self._vision_model_spec_async()
         vendor = spec.provider if spec is not None else None
         model = spec.model_id if spec is not None else None
         raw_json, trace, cost_usd, error = await self._run_vision_json(
@@ -1349,7 +1372,7 @@ class System1VisualAdapter:
             + 'Respond ONLY with JSON: {"safe": 0..1, '
             '"kind": "read|click|type|navigate|destructive"}'
         )
-        spec = self._vision_model_spec()
+        spec = await self._vision_model_spec_async()
         vendor = spec.provider if spec is not None else None
         model = spec.model_id if spec is not None else None
         raw_json, trace, cost_usd, error = await self._run_vision_json(
