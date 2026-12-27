@@ -5284,14 +5284,14 @@ async def decide_hold_batch(
             if await live_owner() != owner:
                 _raise_hold("snapshot_stale")
             return reply(prepared)
-        signature, key_id, window_cert = await asyncio.to_thread(
+        rebound, signature, key_id, window_cert = await asyncio.to_thread(
             holds.sign_prepared_batch, root, owner, prepared
         )
         if await live_owner() != owner:
             _raise_hold("snapshot_stale")
         return reply(
             await asyncio.to_thread(
-                holds.commit_batch, root, owner, prepared, signature, key_id, window_cert
+                holds.commit_batch, root, owner, rebound, signature, key_id, window_cert
             )
         )
     except holds.HoldRefused as refusal:

@@ -81,7 +81,10 @@ import re
 import struct
 import time
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Mapping, Sequence
+
+if TYPE_CHECKING:
+    from local_operator.operator.verify import WindowGrant
 
 from local_operator.team_bridge.model_boundary import SCREENING_EVALUATED_MODELS
 from local_operator.team_bridge.types import (
@@ -1055,7 +1058,9 @@ def verify_row(row: Mapping[str, Any] | None, spki: bytes | None) -> bool:
     connector consumes asynchronously, possibly after the 15-minute window
     closed — and instead binds ``decided_at`` (covered by the member's payload
     digest inside the signed manifest) to the grant's ``[issued_at, not_after]``
-    lifetime. v1 rows and main-key-signed batches verify identically to before.
+    lifetime with ZERO slack on either end. The writer guarantees this by
+    resolving/minting the grant BEFORE reading ``decided_at``. v1 rows and
+    main-key-signed batches verify identically to before.
     """
 
     if not row or spki is None:
@@ -1100,15 +1105,14 @@ def verify_row(row: Mapping[str, Any] | None, spki: bytes | None) -> bool:
         decided_at = float(row["decided_at"])
         if not math.isfinite(decided_at):
             return False
-        # ``decided_at`` is a float ``time.time()`` captured just BEFORE signing
-        # while ``grant.issued_at`` is ``int(time.time())`` truncated DOWN at mint
-        # after ``decided_at`` was read. A whole-second rollover between those
-        # two reads makes ``issued_at`` exceed ``decided_at`` by up to ~1s on a
-        # genuine cold batch, so allow at most 1s of truncation slack below
-        # ``issued_at`` — and never any slack past ``not_after``. Neither bound
-        # can be widened by a forger because ``decided_at`` enters
-        # ``payload_for_row`` -> member digest -> signed manifest.
-        if not (grant.issued_at - 1 <= decided_at <= grant.not_after):
+        # Zero slack on BOTH ends: the writer resolves the window grant BEFORE
+        # reading ``decided_at = time.time()`` (float clock read after
+        # ``issued_at``'s ``int(time.time())`` floor, and >=5s before ``not_after``
+        # or the grant is re-resolved), so every genuine row satisfies this
+        # strict interval without any truncation tolerance. ``decided_at`` is
+        # cryptographically bound because it enters ``payload_for_row`` ->
+        # member digest -> signed manifest.
+        if not (grant.issued_at <= decided_at <= grant.not_after):
             return False
         return verify_signature(spki=grant.spki, message=payload, signature=signature)
     except (KeyError, ValueError, TypeError, OverflowError, RecursionError):
@@ -1178,22 +1182,35 @@ def sign_release(config_dir: Path | str, message: bytes) -> tuple[str, str]:
     return signed.sig, signed.key_id
 
 
-def sign_batch_release(config_dir: Path | str, message: bytes) -> tuple[str, str, str]:
+def sign_batch_release(
+    config_dir: Path | str,
+    message: bytes,
+    *,
+    window: tuple[str, WindowGrant] | None = None,
+) -> tuple[str, str, str]:
     """Sign one batch manifest once: ``(signature_hex, signer_key_id, window_cert)``.
 
-    Uses the shared 15-minute Secure Enclave presence window via
-    ``operator.sign.sign_windowed_message(purpose="decide")``: a warm window
-    signs without Touch ID, a cold window pays ONE main-key Touch ID to mint the
-    shared ``WindowGrant`` into ``operator/presence-window.json``. Hosts with
-    ``presence_window_s == 0``, ``file-only`` keys or non-SE anchors take the
-    main-key fallback with ``window_cert == ""``.
+    When ``window=(token, grant)`` (already resolved by ``ensure_window_grant``
+    BEFORE ``decided_at`` was read and the manifest built), signs with the
+    non-presence window key directly via ``sign_window_grant_message`` — NEVER
+    touching the main key again. If that window key cannot sign (purged/wedged
+    helper), falls back to ``sign_windowed_message`` which re-mints under lock
+    and returns the fresh ``window_cert``.
+
+    When ``window is None``, signs via ``sign_windowed_message`` (main-key path
+    when the caller resolved no window — ``window_s=0`` / non-SE / ``file-only``
+    — returning ``window_cert == ""``; direct callers without a pre-resolved
+    grant also get normal warm/cold window behavior).
 
     Raises :class:`ReleaseSigningUnavailable` with a closed reason only; raw
     backend errors (which can carry paths) never escape to callers.
     """
 
     from local_operator.operator.keychain import KeyBackendError
-    from local_operator.operator.sign import sign_windowed_message
+    from local_operator.operator.sign import (
+        sign_window_grant_message,
+        sign_windowed_message,
+    )
     from local_operator.operator.verify import key_id_for
 
     root = Path(config_dir)
@@ -1203,7 +1220,16 @@ def sign_batch_release(config_dir: Path | str, message: bytes) -> tuple[str, str
     if spki is None:
         raise ReleaseSigningUnavailable("no_anchor")
     try:
-        signed = sign_windowed_message(message=message, config_root=root, purpose="decide")
+        if window is not None:
+            token, grant = window
+            try:
+                signed = sign_window_grant_message(message=message, token=token, grant=grant)
+            except KeyBackendError:
+                # Non-presence window key lost/wedged: re-mint under lock via
+                # the shared window path rather than losing the click.
+                signed = sign_windowed_message(message=message, config_root=root, purpose="decide")
+        else:
+            signed = sign_windowed_message(message=message, config_root=root, purpose="decide")
     except KeyBackendError as exc:
         raise ReleaseSigningUnavailable("backend_unavailable") from exc
     # Defense in depth against a mid-sign anchor swap: the anchor that must
@@ -1218,7 +1244,9 @@ def sign_batch_release(config_dir: Path | str, message: bytes) -> tuple[str, str
 
 #: Reader floor for batch proofs: ``batch-v1:`` reader shipped in v0.118.26.
 _READER_MIN_VERSION = (0, 118, 26)
-_BATCH_VERSION_RE = re.compile(r"^\s*(\d+)\.(\d+)\.(\d+)(?:\D|$)")
+# Strict three-part release version only: pre-releases like ``0.118.26rc1`` sort
+# BEFORE ``0.118.26`` and must not pass a ``>= 0.118.26`` floor on a live receiver.
+_BATCH_VERSION_RE = re.compile(r"^\s*(\d+)\.(\d+)\.(\d+)\s*$")
 
 
 def batch_writer_ready(config_dir: Path | str | None = None) -> bool:
@@ -1230,14 +1258,17 @@ def batch_writer_ready(config_dir: Path | str | None = None) -> bool:
 
     * When a connector runtime record names a PROVEN LIVE receiver for this
       config dir (``_receiver_alive`` is ``True``), require its recorded version
-      to parse as ``X.Y.Z`` >= ``0.118.26``. Unparseable or older → ``False``.
-    * When no proven live receiver holds the store (no record, dead pid, or
-      liveness unproven), a new connector started by THIS install is
+      to parse as clean three-part ``X.Y.Z`` >= ``0.118.26`` (pre-releases such
+      as ``0.118.26rc1`` are refused). Unparseable or older → ``False``.
+    * When no proven live receiver holds the store (record readable with dead
+      pid or unproven liveness), a new connector started by THIS install is
       reader-capable → ``True``.
+    * When NO record file exists → ``True``; when a record file EXISTS but is
+      corrupt/unreadable/unparseable, return ``False`` (a live receiver may be
+      running and its build could not be proven).
 
     Never raises. On an internal error, returns ``False`` when a runtime record
-    file exists (a receiver may be running and we could not prove its build)
-    and ``True`` when none exists.
+    file exists and ``True`` when none exists.
     """
 
     from local_operator.paths import config_dir as default_config_dir
@@ -1246,9 +1277,10 @@ def batch_writer_ready(config_dir: Path | str | None = None) -> bool:
     try:
         from local_operator.team_bridge.connector import runtime_record
 
-        record = runtime_record._read(runtime_record.record_path(root))
+        record_file = runtime_record.record_path(root)
+        record = runtime_record._read(record_file)
         if record is None:
-            return True
+            return not record_file.exists()
         pid = record.get("pid")
         if not isinstance(pid, int) or isinstance(pid, bool):
             return False

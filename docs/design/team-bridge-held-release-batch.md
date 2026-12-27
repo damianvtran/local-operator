@@ -25,14 +25,18 @@ through the unchanged `screening._consume_owner_release` spine.
   **no manual config switch**:
   - If `team_bridge/connector_runtime.json` names a **proven live** receiver for
     this store (`runtime_record._receiver_alive(pid, root) is True`), its recorded
-    `version` must parse as `X.Y.Z` `>= 0.118.26` (the release that shipped the
-    `batch-v1:` reader). Missing, garbled or older versions on a live receiver →
-    `False`.
-  - If no proven live receiver holds the record (no record, dead pid, or liveness
-    unproven), returns `True`: no legacy binary is running against this store and a
-    connector started by this install is reader-capable.
-  - I/O or probe errors never raise: on error it returns `False` when a record file
-    exists and `True` when none exists.
+    `version` must parse as strict three-part `X.Y.Z` `>= 0.118.26` (the release
+    that shipped the `batch-v1:` reader; pre-releases like `0.118.26rc1` sort before
+    `0.118.26` and are refused). Missing, garbled, pre-release or older versions on a
+    live receiver → `False`.
+    - If a readable record names a receiver with no proven live pid (dead pid, or
+    liveness unproven), returns `True`: no legacy binary is running against this
+    store and a connector started by this install is reader-capable. If **no** record
+    file exists, returns `True`.
+    - If a record file **exists** but is corrupt/unreadable/unparseable (or `pid` is
+    missing/not an int), returns `False` — a receiver may be live and its build
+    could not be proven. I/O or probe errors never raise and fail the same way (`False`
+    when a record file exists, `True` when none exists).
 - A client that sees neither `team_bridge_hold_batch_release >= 1` nor
   `team_bridge_hold_release >= 2` falls back to the v1 single-item routes. When the
   batch route is offered but readiness turns `False`, it refuses with the existing
@@ -142,11 +146,11 @@ For non-batch rows `verify_row` is byte-for-byte unchanged. For `is_batch_releas
      15-minute window has ended.
    - Instead, `decided_at` is bound cryptographically (it is hashed into
      `payload_for_row(row)` whose digest is an entry of the signed manifest) and must
-     satisfy `grant.issued_at - 1 <= float(decided_at) <= grant.not_after` and be
-     finite. The 1-second lower slack exists solely because `decided_at` is a float
-     `time.time()` read just before signing while `grant.issued_at` is
-     `int(time.time())` truncated down at mint (a second rollover between the two
-     reads must not reject a genuine cold batch); `not_after` has **zero** slack.
+     satisfy **`grant.issued_at <= float(decided_at) <= grant.not_after` with ZERO
+     slack on either end** and be finite. There is no clock-truncation slack because
+     the writer resolves the window grant **before** reading `decided_at` (see below).
+     Both bounds are enforced at commit time via `hr.verify_row` inside the write
+     transaction.
    - `row["key_id"] == key_id_for(grant.spki)` and the batch signature verifies under
      `grant.spki` over `payload`.
    - Non-string `batch_window_cert` (other than absent/`None`), wrong anchor, forged
@@ -167,12 +171,32 @@ For non-batch rows `verify_row` is byte-for-byte unchanged. For `is_batch_releas
     outside an exact committed retry → `already_decided`), `edit_supersession`,
     shared `_prepare_release` predicates, exact `decision_token` match
     (`snapshot_stale` on mismatch), and a pre-sign `release_matches_decision`
-    self-check on each candidate member.
+    self-check on each candidate member and a pre-prompt `anchor_spki` presence check.
   - **Exact committed retry**: if `has_owner_release_batch(owner, batch_id)` and
     every member row exists with the `batch-v1:<batch_id>` marker and passes
     `hr.verify_row`, return its receipts **without signing or prompting**. If the
     batch proof row exists but member rows are missing or fail verification,
     refuse `state_unavailable` (409).
+    - **`sign_prepared_batch` resolves the window BEFORE reading `decided_at`**:
+    after all pre-sign refusals pass (and the committed-retry fast path has not
+    matched), it calls `operator.sign.ensure_window_grant(purpose="decide")` —
+    sharing ONE warm/lock-protected single-flight mint implementation
+    (`_resolve_window_token`) with `sign_windowed_message` and `sign_challenge`.
+    A warm shared window (from any approval or earlier batch) returns instantly
+    with 0 main-key gestures; a cold window pays ONE Touch ID to mint into
+    `operator/presence-window.json`. Only AFTER the grant exists does it read one
+    shared `now = time.time()` (re-resolving once via `ensure_window_grant` if
+    outside `[issued_at, not_after - 5s]`), rebinds every member's `decided_at`
+    (and `local_reason`, which depends on `now` vs `deliver_until`) and manifest
+    entry digests, and signs the manifest ONCE with the already-warm non-presence
+    window key (`sign_window_grant_message` — never re-prompting the main key;
+    falling back through `sign_windowed_message` under lock if the window key is
+    purged/unusable, returning the fresh `window_cert`). Hosts where
+    `ensure_window_grant` returns `None` (`window_s=0` / non-SE / `file-only`)
+    sign once on the main key with `window_cert == ""`.
+    Because `decided_at` is read AFTER the grant exists, scheduling/lock delays
+    before mint and concurrent approvals warming the shared cache can never leave
+    `decided_at < issued_at`.
   - The route resolves the captured account via `_hold_owner` before preparation,
     and re-resolves it after `sign_prepared_batch` (and on the retry path) before
     `commit_batch` — an account switch during a Touch ID prompt refuses
@@ -195,8 +219,11 @@ For non-batch rows `verify_row` is byte-for-byte unchanged. For `is_batch_releas
   or (`hold_receipt` binding past `deliver_until`)), with the same closed `reason`
   strings) and `_rearm_write_once_conflict` for Deliver.
 - Any refusal or SQLite error rolls back the entire transaction — proof, members and
-  audits together. `sqlite3.IntegrityError` is converted to `StoreRefused` after
-  rollback so a constraint collision is a clean 409, never a partial write or a 500.
+  audits together. All `sqlite3.Error` subclasses (`IntegrityError` as well as
+  `OperationalError` lock/busy or mid-write I/O failures) are converted to
+  `StoreRefused("state_unavailable", ...)` after rollback (mapped to existing closed
+  code `state_unavailable`, HTTP 409) so the caller never sees a raw 500 or a
+  partial batch.
   After commit, non-local-terminal items are made due via
   `store.make_message_hold_due` best-effort outside the write lock, and closed-code
   `log_release` lines are emitted (no body, id or hash).

@@ -33,9 +33,12 @@ import json
 import logging
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Mapping, NoReturn, Sequence
+from typing import TYPE_CHECKING, Any, Mapping, NoReturn, Sequence
+
+if TYPE_CHECKING:
+    from local_operator.operator.verify import WindowGrant
 
 from local_operator.team_bridge import hold_release as hr
 from local_operator.team_bridge.screening import HOLD_CODES
@@ -693,13 +696,7 @@ def _prepare_release(
     # settle locally with an audit row instead of sitting ``pending`` forever.
     # Deliberately narrow: exact existing Deliver deadline, never inferred from
     # a missing record or a 404, and never for a Deliver.
-    deliver_until = float(decision["created_at"]) + hr.DELIVER_WINDOW_S
-    local_code = word == "discard" and str(decision["hold_code"]) in hr.LOCAL_DISCARD_HOLD_CODES
-    local_reason: str | None = None
-    if local_code:
-        local_reason = "write_once_conflict_committed_allow"
-    elif word == "discard" and hold_receipt is not None and now > deliver_until:
-        local_reason = "hub_unconfirmed_after_deliver_window"
+    local_reason = _local_terminal_reason(word, decision, hold_receipt is not None, now)
     release_row = {
         "message_id": message_id,
         "conversation_id": conversation_id,
@@ -725,20 +722,44 @@ def _prepare_release(
     return release_row, decision, str(held["stored_key"]), float(held["created_at"]), local_reason
 
 
+def _local_terminal_reason(
+    word: str, decision: Mapping[str, Any], has_receipt: bool, now: float
+) -> str | None:
+    """ONE local-terminal audit-reason predicate for single and batch paths."""
+
+    if word != "discard":
+        return None
+    deliver_until = float(decision["created_at"]) + hr.DELIVER_WINDOW_S
+    if str(decision["hold_code"]) in hr.LOCAL_DISCARD_HOLD_CODES:
+        return "write_once_conflict_committed_allow"
+    if has_receipt and now > deliver_until:
+        return "hub_unconfirmed_after_deliver_window"
+    return None
+
+
 # -- exact frozen batch release (one signature per selection, shared window) --
 
 
 @dataclass(frozen=True)
 class PreparedBatch:
-    """A validated frozen selection ready to sign once, then commit atomically."""
+    """A validated frozen selection ready to sign once, then commit atomically.
+
+    ``selection`` holds canonical ``(message_id, conversation_id, kind, binding,
+    decision_token)`` 5-tuples in ascending ``message_id`` order (so ``batch_id``
+    depends ONLY on these fields and is unchanged when ``decided_at`` is stamped
+    post-grant). ``sign_prepared_batch`` returns a rebound copy whose rows and
+    ``manifest`` carry a single ``decided_at`` read AFTER the window grant was
+    resolved/minted, so ``issued_at <= decided_at <= not_after`` holds with 0 slack.
+    """
 
     batch_id: str
     word: str
     account_id: str
     manifest: str
     policy_epoch: int
+    selection: list[tuple[str, str, str, str, str]]
     # ``(release_row, decision_snapshot, stored_key, held_at, local_reason)``
-    # in strictly ascending ``message_id`` order.
+    # in strictly ascending ``message_id`` order, parallel to ``selection``.
     selected: list[tuple[dict[str, Any], dict[str, Any], str, float, str | None]]
 
 
@@ -857,6 +878,10 @@ def prepare_batch(
     for mid in sorted_ids:
         if store.owner_release(owner, mid) is not None:
             raise HoldRefused(409, "already_decided")
+    if spki is None:
+        # No operator anchor: refuse BEFORE any window mint could raise a Touch ID
+        # gesture for a batch nothing could verify on consume.
+        raise HoldRefused(409, "release_signing_unavailable")
 
     policy = store.current_screening_policy(owner)
     policy_epoch: int | None = int(policy["epoch"]) if policy is not None else None
@@ -911,22 +936,96 @@ def prepare_batch(
         account_id=account_id,
         manifest=manifest,
         policy_epoch=policy_epoch if policy_epoch is not None else 0,
+        selection=selection,
         selected=selected,
     )
 
 
-def sign_prepared_batch(config_dir: Path, owner: Any, batch: PreparedBatch) -> tuple[str, str, str]:
-    """Sign ``batch``'s canonical manifest ONCE → ``(sig_hex, key_id, window_cert)``."""
+#: Minimum remaining window lifetime (seconds) for building + signing a batch
+#: after ``ensure_window_grant`` returns; below this, re-resolve once.
+_BATCH_NOT_AFTER_MARGIN_S = 5.0
 
-    payload = hr.batch_payload(
-        _owner_key(owner),
-        int(owner.enrollment_generation),
-        batch.account_id,
-        batch.word,
-        batch.manifest,
-    )
+
+def _ensure_batch_window(config_dir: Path) -> tuple[str, WindowGrant] | None:
+    from local_operator.operator.keychain import KeyBackendError
+    from local_operator.operator.sign import ensure_window_grant
+
     try:
-        return hr.sign_batch_release(config_dir, payload)
+        return ensure_window_grant(config_root=Path(config_dir), purpose="decide")
+    except KeyBackendError:
+        raise hr.ReleaseSigningUnavailable("backend_unavailable") from None
+
+
+def sign_prepared_batch(
+    config_dir: Path, owner: Any, batch: PreparedBatch
+) -> tuple[PreparedBatch, str, str, str]:
+    """Resolve the window FIRST, stamp ``decided_at`` AFTER, then sign manifest ONCE.
+
+    Returns ``(rebound_batch, sig_hex, key_id, window_cert)``. All refusals that
+    can run without signing already ran in ``prepare_batch`` (and the exact
+    committed-retry fast path returned before this function is ever called).
+    Here, on a Secure Enclave window host, ``ensure_window_grant`` reuses a warm
+    shared grant with 0 main-key prompts or mints it cold with ONE main-key Touch
+    ID. ``now`` is read strictly AFTER the grant exists, so ``decided_at`` is
+    inside ``[grant.issued_at, grant.not_after]`` with zero slack — immune to
+    pre-mint scheduling/lock delays and to a concurrent approval minting the
+    shared window first. Non-window hosts (``window_s=0`` / non-SE / ``file-only``)
+    sign on the main key with ``window_cert == ""``.
+    """
+
+    try:
+        window = _ensure_batch_window(config_dir)
+        now = time.time()
+        if window is not None:
+            grant = window[1]
+            if not (
+                float(grant.issued_at) <= now <= float(grant.not_after) - _BATCH_NOT_AFTER_MARGIN_S
+            ):
+                # Re-resolve once (cold re-mint only when the cached grant is
+                # expired / below margin); bounded to one retry, never a loop.
+                window = _ensure_batch_window(config_dir)
+                now = time.time()
+            if window is not None:
+                grant = window[1]
+                if not (float(grant.issued_at) <= now <= float(grant.not_after)):
+                    raise hr.ReleaseSigningUnavailable("backend_unavailable")
+
+        # Rebind `decided_at` and local-terminal reason (which tests `now` against
+        # deliver_until) with the SINGLE post-grant timestamp for the whole batch.
+        entries: list[list[str]] = []
+        rebound_selected: list[tuple[dict[str, Any], dict[str, Any], str, float, str | None]] = []
+        for (message_id, conversation_id, kind, binding, token), (
+            row,
+            decision,
+            stored_key,
+            held_at,
+            _old_reason,
+        ) in zip(batch.selection, batch.selected):
+            reason = _local_terminal_reason(batch.word, decision, kind == "hold_receipt", now)
+            rebound_row = {**row, "decided_at": now}
+            rebound_selected.append((rebound_row, decision, stored_key, held_at, reason))
+            entries.append(
+                [
+                    message_id,
+                    conversation_id,
+                    kind,
+                    binding,
+                    hashlib.sha256(hr.payload_for_row(rebound_row)).hexdigest(),
+                    token,
+                ]
+            )
+        manifest = json.dumps(entries, separators=(",", ":"))
+        rebound = replace(batch, manifest=manifest, selected=rebound_selected)
+
+        payload = hr.batch_payload(
+            _owner_key(owner),
+            int(owner.enrollment_generation),
+            batch.account_id,
+            batch.word,
+            manifest,
+        )
+        sig_hex, key_id, window_cert = hr.sign_batch_release(config_dir, payload, window=window)
+        return rebound, sig_hex, key_id, window_cert
     except hr.ReleaseSigningUnavailable as exc:
         hr.log_release(
             f"signing_unavailable word={batch.word} reason={exc.reason}", level=logging.WARNING
@@ -1008,8 +1107,8 @@ def decide_batch(
     prepared = prepare_batch(config_dir, owner, word=word, account_id=account_id, items=items)
     if isinstance(prepared, dict):
         return prepared
-    signature, key_id, window_cert = sign_prepared_batch(config_dir, owner, prepared)
-    return commit_batch(config_dir, owner, prepared, signature, key_id, window_cert)
+    rebound, signature, key_id, window_cert = sign_prepared_batch(config_dir, owner, prepared)
+    return commit_batch(config_dir, owner, rebound, signature, key_id, window_cert)
 
 
 def _owner_key(owner: Any) -> str:

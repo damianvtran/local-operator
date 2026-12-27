@@ -14408,7 +14408,8 @@ class Store:
                         )
                     if (
                         conn.execute(
-                            "SELECT 1 FROM edit_supersessions WHERE owner_key = ? AND message_id = ?",
+                            "SELECT 1 FROM edit_supersessions WHERE owner_key = ? "
+                            "AND message_id = ?",
                             (key, row["message_id"]),
                         ).fetchone()
                         is not None
@@ -14455,7 +14456,8 @@ class Store:
                         )
                     if str(row["hold_code"]) == hr.WRITE_ONCE_CONFLICT_HOLD:
                         committed = conn.execute(
-                            "SELECT * FROM screening_receipts WHERE owner_key = ? AND message_id = ?",
+                            "SELECT * FROM screening_receipts WHERE owner_key = ? "
+                            "AND message_id = ?",
                             (key, row["message_id"]),
                         ).fetchone()
                         if committed is None or not self._owner_deliver_could_supersede(
@@ -14517,11 +14519,13 @@ class Store:
                     elif row["word"] == "deliver":
                         self._rearm_write_once_conflict(conn, key, str(row["message_id"]))
                 return written
-        except sqlite3.IntegrityError as error:
+        except sqlite3.Error as error:
             # The `with self._connect()` block has already rolled back the whole
-            # transaction on this exception; surface a typed store refusal, never
-            # a raw IntegrityError (which would become a 500 after partial-looking writes).
-            raise StoreRefused("state_unavailable", "batch write constraint failed") from error
+            # transaction on this exception; surface a typed store refusal for
+            # ANY sqlite failure (IntegrityError, OperationalError/IOERR, etc.),
+            # never a raw 500 after partial-looking writes. `StoreRefused` is a
+            # RuntimeError, not sqlite3.Error, so domain refusals pass through.
+            raise StoreRefused("state_unavailable", "batch write database error") from error
 
     @staticmethod
     def _require_release_matches_decision(

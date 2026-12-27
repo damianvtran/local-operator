@@ -26,7 +26,9 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
-from local_operator.operator import keychain, sign as sign_mod, trust
+from local_operator.operator import keychain
+from local_operator.operator import sign as sign_mod
+from local_operator.operator import trust
 from local_operator.operator.verify import (
     PRESENCE_WINDOW_S,
     WINDOW_DOMAIN,
@@ -35,7 +37,11 @@ from local_operator.operator.verify import (
     read_window_grant,
     verify_signature,
 )
-from local_operator.server.features import feature_flags, live_feature_flags, static_feature_flags
+from local_operator.server.features import (
+    feature_flags,
+    live_feature_flags,
+    static_feature_flags,
+)
 from local_operator.server.utils import desktop_team_bridge_holds as holds
 from local_operator.team_bridge import hold_release as hr
 from local_operator.team_bridge.connector import runtime_record as rr
@@ -45,27 +51,42 @@ from local_operator.team_bridge.store import (
     StoreRefused,
     state_db_path,
 )
-
-from tests.unit.team_bridge.test_hold_release import (  # noqa: F401 — fixtures
+from tests.unit.team_bridge import test_hold_release as _thr
+from tests.unit.team_bridge.test_hold_release import (
     BODY,
     CONVERSATION_ID,
     DELIVER,
     MESSAGE_ID,
     NEW_WORK,
     PRYING,
+    Policy,
     Runner,
     _age_decision,
     _count,
     _screen,
     _setting,
-    api,
-    rig,
 )
+from tests.unit.team_bridge.test_holds_triage_release_path import _live
 from tests.unit.team_bridge.test_write_once_conflict_review import _conflict
 
 BATCH_PATH = "/v1/desktop/team-bridge/holds/batch"
 HOLDS_PATH = "/v1/desktop/team-bridge/holds"
 TOKEN_PREFIX = hr._DECISION_TOKEN_PREFIX
+_REAL_TIME = time.time
+
+# Re-export the shared fixtures under explicit pytest names via private function
+# names: test parameters named `api`/`rig` then never trigger flake8 F811
+# (redefinition of an imported module-level fixture symbol).
+
+
+@pytest.fixture(name="rig")
+def _rig_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    return getattr(_thr.rig, "__wrapped__")(tmp_path, monkeypatch)
+
+
+@pytest.fixture(name="api")
+def _api_fixture(rig: Any, monkeypatch: pytest.MonkeyPatch):
+    return getattr(_thr.api, "__wrapped__")(rig, monkeypatch)
 
 
 def _spki(private: Any) -> bytes:
@@ -259,9 +280,6 @@ def _seed_holds(
     reply: str = NEW_WORK,
 ) -> dict[str, str]:
     """Seed ``count`` work-scope holds from distinct senders (per-sender budget safe)."""
-
-    from tests.unit.team_bridge.test_holds_triage_release_path import _live
-    from tests.unit.team_bridge.test_hold_release import Policy
 
     store = Store(root)
     policy = _live(store, owner) if store.current_screening_policy(owner) is not None else Policy()
@@ -517,6 +535,7 @@ def test_window_expiry_prompts_again_and_deferred_consume_after_expiry_verifies(
     ids2 = [f"bcmsg_{i:08x}" for i in range(108, 116)]
     ids3 = [f"bcmsg_{i:08x}" for i in range(116, 124)]
     ids4 = [f"bcmsg_{i:08x}" for i in range(124, 132)]
+    assert len(set(ids1 + ids2 + ids3 + ids4)) == 32
 
     r1 = take_batch(ids1)
     assert len(env.main_messages) == 1
@@ -549,6 +568,10 @@ def test_window_expiry_prompts_again_and_deferred_consume_after_expiry_verifies(
         row = store.owner_release(owner, mid)
         assert row is not None and hr.verify_row(row, env.anchor_spki)
 
+    # Warm within grant3's 15-minute window still rides grant3 (0 new prompts).
+    r4 = take_batch(ids4)
+    assert len(r4["receipts"]) == 8 and len(env.main_messages) == 2
+
     # Real connector consume of an OLD batch signed inside its window still settles
     # at minute 30 — after grant1.not_after.
     env.clock["now"] = float(grant1.not_after + 900)
@@ -559,30 +582,142 @@ def test_window_expiry_prompts_again_and_deferred_consume_after_expiry_verifies(
     assert consumed.receipt.verdict == "reject"
 
 
-def test_cold_mint_second_rollover_truncation_still_verifies(se_api) -> None:
-    """``decided_at`` captured 0.05s before a second tick, ``issued_at`` int on next tick."""
+def test_decided_at_is_post_grant_with_zero_slack_and_exact_boundaries(se_api) -> None:
+    """``decided_at`` is read AFTER the grant is minted, so 0-slack bounds hold exactly."""
 
     root, store, owner, call, env = se_api
     _seed_holds(root, owner, 3)
     listed = _listed_items(call, owner)
-    prepared = holds.prepare_batch(
-        root,
-        owner,
-        word="discard",
-        account_id=owner.account_id,
-        items=_frozen_items(listed, store, owner),
-    )
-    assert isinstance(prepared, holds.PreparedBatch)
-    decided_at = prepared.selected[0][0]["decided_at"]
-    # Cross an exact integer-second boundary between prepare and mint.
-    env.clock["now"] = float(int(decided_at) + 1) + 0.05
-    sig, key_id, wcert = holds.sign_prepared_batch(root, owner, prepared)
-    out = holds.commit_batch(root, owner, prepared, sig, key_id, wcert)
-    assert len(out["receipts"]) == 3
-    row = store.owner_release(owner, sorted(i["message_id"] for i in listed)[0])
-    assert row is not None
-    assert float(row["decided_at"]) < int(env.grant_for(wcert).issued_at)  # crossed rollover
-    assert hr.verify_row(row, env.anchor_spki) is True
+    resp = call("POST", BATCH_PATH, json=_batch_body(owner, _frozen_items(listed, store, owner)))
+    assert resp.status_code == 200, resp.text
+    for item in listed:
+        row = store.owner_release(owner, item["message_id"])
+        assert row is not None
+        grant = env.grant_for(row["batch_window_cert"])
+        decided_at = float(row["decided_at"])
+        assert float(grant.issued_at) <= decided_at <= float(grant.not_after)
+        assert hr.verify_row(row, env.anchor_spki) is True
+
+    # Exact inclusive boundaries pass with 0 slack on verify_row itself.
+    member = store.owner_release(owner, listed[0]["message_id"])
+    assert member is not None
+    grant = env.grant_for(member["batch_window_cert"])
+    for edge in (float(grant.issued_at), float(grant.not_after)):
+        assert (
+            hr.verify_row(_resign_member_for_test(env, member, decided_at=edge), env.anchor_spki)
+            is True
+        )
+
+
+def test_real_sleep_2_3s_between_prepare_and_sign_still_commits_200(se_api, monkeypatch) -> None:
+    """Reviewer repro (a): real 2.3s wall sleep after ``prepare_batch`` before signing."""
+
+    root, store, owner, call, env = se_api
+    _seed_holds(root, owner, 3)
+    listed = _listed_items(call, owner)
+    frozen = _frozen_items(listed, store, owner)
+    # Use the real wall clock for grant issuance and ``decided_at`` (real sleep).
+    monkeypatch.setattr(time, "time", _REAL_TIME)
+
+    orig_prepare = holds.prepare_batch
+
+    def prepare_then_sleep(*args: Any, **kwargs: Any) -> Any:
+        prepared = orig_prepare(*args, **kwargs)
+        assert isinstance(prepared, holds.PreparedBatch)
+        pre_sleep_t = time.time()
+        time.sleep(2.3)
+        assert time.time() - pre_sleep_t >= 2.2
+        return prepared
+
+    monkeypatch.setattr(holds, "prepare_batch", prepare_then_sleep)
+    resp = call("POST", BATCH_PATH, json=_batch_body(owner, frozen))
+    assert resp.status_code == 200, resp.text
+    assert len(resp.json()["result"]["receipts"]) == 3
+    assert len(env.main_messages) == 1  # ONE main-key Touch ID for WindowGrant
+    assert len(env.window_messages) == 1  # ONE window-key signature for manifest
+    for item in frozen:
+        row = store.owner_release(owner, item["message_id"])
+        assert row is not None
+        grant = env.grant_for(row["batch_window_cert"])
+        assert float(grant.issued_at) <= float(row["decided_at"]) <= float(grant.not_after)
+        assert hr.verify_row(row, env.anchor_spki) is True
+
+
+def test_pre_mint_lock_delay_over_1s_crossing_second_boundary_still_verifies(
+    se_api, monkeypatch
+) -> None:
+    """Delay >1s before mint's ``now = int(time.time())`` cannot push ``decided_at`` behind."""
+
+    root, store, owner, call, env = se_api
+    _seed_holds(root, owner, 3)
+    listed = _listed_items(call, owner)
+    frozen = _frozen_items(listed, store, owner)
+    orig_ensure_key = sign_mod._ensure_window_key
+    calls = 0
+
+    def slow_ensure_window_key():
+        nonlocal calls
+        calls += 1
+        # Advance 2.35s BEFORE ``_resolve_window_token`` reads ``issued_at``.
+        env.clock["now"] = float(int(env.clock["now"])) + 2.35
+        return orig_ensure_key()
+
+    monkeypatch.setattr(sign_mod, "_ensure_window_key", slow_ensure_window_key)
+    resp = call("POST", BATCH_PATH, json=_batch_body(owner, frozen))
+    assert calls == 1 and resp.status_code == 200, resp.text
+    for item in frozen:
+        row = store.owner_release(owner, item["message_id"])
+        assert row is not None
+        grant = env.grant_for(row["batch_window_cert"])
+        assert float(row["decided_at"]) >= float(grant.issued_at)
+        assert hr.verify_row(row, env.anchor_spki) is True
+
+
+@pytest.mark.parametrize("advance_s", [5.0, 15.0])
+def test_concurrent_approval_warms_shared_window_after_prepare_rides_it(
+    se_api, monkeypatch, advance_s
+):
+    """Reviewer repro (b): concurrent ``sign_challenge(purpose='approve')`` warms window
+    5s/15s after batch validation — batch rides THAT grant with 0 extra main signs."""
+
+    root, store, owner, call, env = se_api
+    _seed_holds(root, owner, 5)
+    frozen = _frozen_items(_listed_items(call, owner), store, owner)
+    t0 = env.clock["now"]
+    orig_ensure = sign_mod.ensure_window_grant
+    warmed = False
+
+    approval_token: list[str] = []
+
+    def concurrent_warm_then_ensure(**kwargs: Any):
+        nonlocal warmed
+        if not warmed:
+            warmed = True
+            # Concurrent session approval warms shared presence-window.json at t0+advance_s.
+            env.clock["now"] = t0 + advance_s
+            approved = sign_mod.sign_challenge(
+                challenge="c" * 32,
+                purpose="approve",
+                request_id="card-1",
+                config_root=root,
+            )
+            assert approved.window_cert and len(env.main_messages) == 1
+            approval_token.append(approved.window_cert)
+        return orig_ensure(**kwargs)
+
+    monkeypatch.setattr(sign_mod, "ensure_window_grant", concurrent_warm_then_ensure)
+    resp = call("POST", BATCH_PATH, json=_batch_body(owner, frozen))
+    assert warmed and resp.status_code == 200, resp.text
+    assert len(env.main_messages) == 1  # ONLY the approval's Touch ID — 0 extra for batch
+    # 2 window-key signs total: 1 for approval's challenge + 1 for batch manifest.
+    assert len(env.window_messages) == 2
+    assert env.window_messages[-1].startswith(hr.BATCH_RELEASE_DOMAIN)
+    for item in frozen:
+        row = store.owner_release(owner, item["message_id"])
+        assert row is not None
+        assert row["batch_window_cert"] == approval_token[0]  # rode the approval's grant
+        assert float(row["decided_at"]) >= t0 + advance_s
+        assert hr.verify_row(row, env.anchor_spki) is True
 
 
 # ---------------------------------------------------------------------------
@@ -688,7 +823,15 @@ def test_verify_row_rejects_forgery_tamper_and_bad_grants(se_api) -> None:
 
     # 4. decided_at outside [issued_at, not_after] — even with matching manifest digest
     #    and valid window signature — is refused by the window bound itself.
-    for bad_time in (float(grant.issued_at - 30), float(grant.not_after + 10)):
+    # 0-slack: even issued_at - 0.5s or issued_at - 0.001s (signed by the REAL window
+    # key with a matching manifest digest) must fail.
+    for bad_time in (
+        float(grant.issued_at - 30),
+        float(grant.issued_at - 0.5),
+        float(grant.issued_at - 0.001),
+        float(grant.not_after + 0.001),
+        float(grant.not_after + 10),
+    ):
         forged_row = _resign_member_for_test(env, member, decided_at=bad_time)
         assert hr.verify_row(forged_row, spki) is False
 
@@ -992,7 +1135,17 @@ def test_readiness_gate_live_connector_version_and_feature_flag(se_api, monkeypa
     cfg_path.write_text(json.dumps(cfg_doc))
 
     monkeypatch.setattr(rr, "_receiver_alive", lambda pid, path: True)
-    for bad_version in ("0.118.0", "0.118.25", "", "garbage", None):
+    # Pre-releases like 0.118.26rc1 sort BEFORE 0.118.26 and must be refused.
+    for bad_version in (
+        "0.118.0",
+        "0.118.25",
+        "0.118.26rc1",
+        "0.118.26.dev1",
+        "0.118.26a1",
+        "",
+        "garbage",
+        None,
+    ):
         write_record(bad_version)
         assert hr.batch_writer_ready(root) is False
         assert "team_bridge_hold_batch_release" not in live_feature_flags()
@@ -1006,8 +1159,8 @@ def test_readiness_gate_live_connector_version_and_feature_flag(se_api, monkeypa
     assert env.main_messages == [] and env.window_messages == []
     assert _count(root, "owner_releases") == 0 and _count(root, "owner_release_batches") == 0
 
-    # 3. Reader-floor and newer versions on a live receiver → ready.
-    for good_version in ("0.118.26", "0.134.7", "0.118.26rc1"):
+    # 3. Reader-floor and newer clean releases on a live receiver → ready.
+    for good_version in ("0.118.26", "0.118.27", "0.134.7"):
         write_record(good_version)
         assert hr.batch_writer_ready(root) is True
         assert live_feature_flags().get("team_bridge_hold_batch_release") == 1
@@ -1018,6 +1171,14 @@ def test_readiness_gate_live_connector_version_and_feature_flag(se_api, monkeypa
     assert hr.batch_writer_ready(root) is True
     monkeypatch.setattr(rr, "_receiver_alive", lambda pid, path: None)
     assert hr.batch_writer_ready(root) is True
+
+    # 4b. EXISTING-but-corrupt record file → False (matches docstring); deleting it → True.
+    rec_path = rr.record_path(root)
+    for raw in ("{broken json", "[1, 2, 3]", "{}", '{"pid": "not-an-int"}'):
+        rec_path.write_text(raw, encoding="utf-8")
+        assert hr.batch_writer_ready(root) is False, raw
+    rec_path.unlink()
+    assert not rec_path.exists() and hr.batch_writer_ready(root) is True
 
     # 5. batch_writer_ready itself raising is swallowed by live_feature_flags.
     monkeypatch.setattr(
@@ -1144,8 +1305,6 @@ def test_concurrent_mutation_during_touch_id_aborts_commit_zero_rows(se_api, cha
             # A connector re-drive replaces the decision row while Touch ID sheet is open.
             with store._connect() as conn:
                 conn.execute("DELETE FROM work_scope_decisions WHERE message_id = ?", (target_mid,))
-            old = store.work_scope_decision(owner, target_mid)
-            del old  # row deleted; re-write fresh decision with changed timestamp below
             store.record_work_scope_decision(
                 owner,
                 target_mid,
@@ -1324,7 +1483,9 @@ def test_window_s_zero_disables_warm_window_and_signs_with_main_key_directly(se_
         )
 
 
-def test_non_se_file_only_backend_uses_direct_main_key_signature_without_prompt(api) -> None:
+def test_non_se_file_only_backend_uses_direct_main_key_signature_without_prompt(
+    api, monkeypatch
+) -> None:
     """Real file-only operator key from `rig` (staged anchor; `_window_se_anchor` None)."""
 
     root, store, owner, call = api
@@ -1338,17 +1499,13 @@ def test_non_se_file_only_backend_uses_direct_main_key_signature_without_prompt(
     window_calls = []
     orig_sign = hr.sign_batch_release
 
-    def spy_sign(config_dir, message):
-        out = orig_sign(config_dir, message)
+    def spy_sign(config_dir, message, **kwargs: Any):
+        out = orig_sign(config_dir, message, **kwargs)
         window_calls.append(out[2])
         return out
 
-    import pytest as _pytest  # local alias unused; explicit monkeypatch below
-
-    from unittest.mock import patch
-
-    with patch.object(hr, "sign_batch_release", side_effect=spy_sign):
-        response = call("POST", BATCH_PATH, json=_batch_body(owner, frozen))
+    monkeypatch.setattr(hr, "sign_batch_release", spy_sign)
+    response = call("POST", BATCH_PATH, json=_batch_body(owner, frozen))
     assert response.status_code == 200, response.text
     assert window_calls == [""]
 
@@ -1464,3 +1621,85 @@ def test_model_hold_review_discard_batch_and_verified_release_reader(se_api) -> 
             internal = store._verified_release(conn, key, mid)
             assert internal is not None and internal["verified"] is True
             assert internal["batch_window_cert"] == row["batch_window_cert"]
+
+
+# ---------------------------------------------------------------------------
+# 11. Wave-1 m2 remediation: mid-write SQLite OperationalError -> typed 409, 0 rows
+# ---------------------------------------------------------------------------
+
+
+def test_sqlite_operational_error_rolls_back_and_returns_409_state_unavailable(
+    se_api, monkeypatch
+) -> None:
+    """Reviewer m2: ``OperationalError`` (e.g. lock/SQLITE_IOERR mid-write) must never 500."""
+
+    root, store, owner, call, env = se_api
+    _seed_holds(root, owner, 6)
+    frozen = _frozen_items(_listed_items(call, owner), store, owner)
+
+    real_insert = store.__class__._insert_owner_release
+    seen = 0
+
+    def failing_insert(self: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal seen
+        seen += 1
+        if seen == 4:
+            raise sqlite3.OperationalError("database is locked (simulated SQLITE_BUSY)")
+        return real_insert(self, *args, **kwargs)
+
+    monkeypatch.setattr(store.__class__, "_insert_owner_release", failing_insert)
+    resp = call("POST", BATCH_PATH, json=_batch_body(owner, frozen))
+    assert seen == 4
+    assert resp.status_code == 409, resp.text
+    assert resp.json()["detail"]["code"] == "state_unavailable"
+
+    # Whole transaction rolled back: zero member rows, zero batch proof rows, zero audits.
+    assert _count(root, "owner_releases") == 0
+    assert _count(root, "owner_release_batches") == 0
+    assert _count(root, "owner_release_local_terminals") == 0
+    for item in frozen:
+        assert store.owner_release(owner, item["message_id"]) is None
+
+    # And the very next click after the transient SQLite error succeeds cleanly.
+    resp2 = call("POST", BATCH_PATH, json=_batch_body(owner, frozen))
+    assert resp2.status_code == 200, resp2.text
+    assert len(resp2.json()["result"]["receipts"]) == 6
+
+
+def test_purged_window_key_on_sign_re_mints_cold_and_commits_verified_batch(
+    se_api, monkeypatch
+) -> None:
+    """Window key unusable AFTER ``ensure_window_grant`` resolves token: re-mint under lock."""
+
+    root, store, owner, call, env = se_api
+    _seed_holds(root, owner, 3)
+    frozen = _frozen_items(_listed_items(call, owner), store, owner)
+
+    # Simulate a REAL purge: window key fails on every sign until re-ensured cold.
+    orig_sign_with_window = sign_mod._sign_with_window_key
+    orig_ensure_key = sign_mod._ensure_window_key
+    purged = {"flag": True}
+
+    def sign_if_not_purged(wspki: bytes, message: bytes, token: str) -> Any:
+        if purged["flag"]:
+            raise keychain.KeyBackendError("simulated purged window key")
+        return orig_sign_with_window(wspki, message, token)
+
+    def re_ensure_key() -> Any:
+        purged["flag"] = False
+        return orig_ensure_key()
+
+    # Pre-seed warm grant cache (no window signing), then purge the window key.
+    first_grant = sign_mod.ensure_window_grant(config_root=root, purpose="decide")
+    assert first_grant is not None
+    monkeypatch.setattr(sign_mod, "_sign_with_window_key", sign_if_not_purged)
+    monkeypatch.setattr(sign_mod, "_ensure_window_key", re_ensure_key)
+
+    resp = call("POST", BATCH_PATH, json=_batch_body(owner, frozen))
+    assert resp.status_code == 200, resp.text
+    # Initial grant mint (1) + cold re-mint after window-key purge (1) = 2 main signs.
+    assert len(env.main_messages) == 2
+    for item in frozen:
+        row = store.owner_release(owner, item["message_id"])
+        assert row is not None and hr.verify_row(row, env.anchor_spki) is True
+        assert row["batch_window_cert"] != first_grant[0]  # fresh window_cert from re-mint
