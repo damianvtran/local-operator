@@ -30,6 +30,10 @@ cwd, warm imports):
   the append (the two ``to_thread`` hops the pipeline used to pay).
 
 The delta is the work this slice took off the owner-ACK path on this host.
+It also measures the next leg the same way: ``handle.prompt`` -> admitted ACK
+-> the turn's first provider request (``purpose="turn"``), before and after
+round 5, which runs the armed completion-verification baseline capture as a
+task beside that request instead of awaiting it in front of it.
 The script also prints the two bounds that decide the visible reaction:
 ``desktop_voice._LIVE_OWNER_ACK_TIMEOUT_S`` and
 ``process.LIVE_INBOX_POLL_S``.
@@ -106,7 +110,7 @@ async def _measure_ack_latency(
             await asyncio.to_thread(session._allow_passive_workspace_discovery_sync)
             return await pipeline(*args, **kwargs)
 
-        async def noop_capture(initial: Any) -> None:
+        async def noop_capture(initial: Any, *, generation: int | None = None) -> None:
             return None
 
         session._run_turn_pipeline = before_pipeline  # type: ignore[method-assign]
@@ -128,6 +132,88 @@ async def _measure_ack_latency(
     finally:
         await handle.dispose()
     return latencies
+
+
+class _FirstRequestStream:
+    """ScriptedStream wrapper recording when the turn's first provider request goes out.
+
+    Only the ``purpose="turn"`` request counts: a session's own errands
+    (``naming``, classification) ride the same ``stream_fn`` and are not the
+    first command's request.
+    """
+
+    def __init__(self, inner: Any, clock: Any) -> None:
+        self.inner = inner
+        self.clock = clock
+        self.first_request_at: float | None = None
+
+    def __call__(self, request: Any, signal: Any = None) -> Any:
+        if getattr(request, "purpose", "") == "turn" and self.first_request_at is None:
+            self.first_request_at = self.clock()
+        return self.inner(request, signal)
+
+
+async def _measure_first_request_latency(
+    config_dir: Path, cwd: Path, probes: int, *, before: bool
+) -> dict[str, Any]:
+    """``ServingSessionHandle.prompt`` -> admitted ACK -> first provider request.
+
+    ``before`` emulates the pre-round-5 ordering: ``_run_turn`` awaited the
+    completion-verification baseline capture (two ``to_thread`` hops: the
+    bounded workspace stat walk + the passive-discovery exclusivity scan)
+    before the turn's first provider request. The delta on the
+    ``after_admission_ms`` column is what this slice took off the path from
+    the owner's durable ACK to the first request.
+    """
+    from local_operator.session.runtime.serving import ServingSessionHandle
+    from tests.e2e.harness import ScriptedStream, build_session, text_turn
+
+    clock = time.perf_counter
+    stream = _FirstRequestStream(
+        ScriptedStream([text_turn(f"reply {i}") for i in range(probes * 4)]), clock
+    )
+    session = build_session(
+        config_dir / ("first-before" if before else "first-after") / "sess",
+        stream,
+        tools=[_workspace_tool()],
+        cwd=cwd,
+    )
+    session.set_completion_verification("on")
+    if before:
+        # Emulate the pre-round-5 ordering: join the capture at the first
+        # await after it is started (``_hydrate_deferred_images`` is the first
+        # statement after the start site in ``_run_turn``) — i.e. ahead of the
+        # rest of the turn and its first provider request.
+        original_hydrate = session._hydrate_deferred_images
+
+        async def hydrate_with_join(initial: Any, strict: bool = True) -> Any:
+            await session._join_turn_start_verification_baseline()
+            return await original_hydrate(initial, strict=strict)
+
+        session._hydrate_deferred_images = hydrate_with_join
+    handle = ServingSessionHandle(session, asyncio.get_running_loop(), cwd=str(config_dir))
+    admitted: list[float] = []
+    after_admission: list[float] = []
+    try:
+        for i in range(probes):
+            stream.first_request_at = None
+            t0 = clock()
+            await asyncio.wait_for(
+                handle.prompt(f"probe {i}", command_id=f"first-{before}-{i}"), 120
+            )
+            admitted_at = clock()
+            admitted.append((admitted_at - t0) * 1000.0)
+            deadline = clock() + 120.0
+            while (handle.is_busy() or session.is_streaming) and clock() < deadline:
+                await asyncio.sleep(0.005)
+            assert stream.first_request_at is not None, "the turn issued no provider request"
+            after_admission.append((stream.first_request_at - admitted_at) * 1000.0)
+    finally:
+        await handle.dispose()
+    return {
+        "admission_ms": _summary(admitted),
+        "first_request_after_admission_ms": _summary(after_admission),
+    }
 
 
 def _summary(values: list[float]) -> dict[str, Any]:
@@ -167,6 +253,26 @@ async def _amain(args: argparse.Namespace) -> int:
             report["owner_ack_before_shipped_order"] = _summary(
                 await _measure_ack_latency(config_dir, cwd, args.probes, before=True)
             )
+        if args.mode in ("after", "both"):
+            report["first_request_after_shipped_order"] = await _measure_first_request_latency(
+                config_dir, cwd, args.probes, before=False
+            )
+        if args.mode in ("before", "both"):
+            report["first_request_before_shipped_order"] = await _measure_first_request_latency(
+                config_dir, cwd, args.probes, before=True
+            )
+    if "first_request_after_shipped_order" in report and (
+        "first_request_before_shipped_order" in report
+    ):
+        report["removed_from_first_request_path_ms"] = round(
+            report["first_request_before_shipped_order"]["first_request_after_admission_ms"][
+                "median_ms"
+            ]
+            - report["first_request_after_shipped_order"]["first_request_after_admission_ms"][
+                "median_ms"
+            ],
+            1,
+        )
     if "owner_ack_after_shipped_order" in report and "owner_ack_before_shipped_order" in report:
         report["removed_from_ack_path_ms"] = round(
             report["owner_ack_before_shipped_order"]["median_ms"]

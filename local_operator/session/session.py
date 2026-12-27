@@ -8986,8 +8986,12 @@ class Session:
         self._turn_start_ns: int = 0
         self._turn_start_monotonic: float = 0.0
         # Armed by ``_run_turn_pipeline``, captured by ``_run_turn`` right
-        # after the admitted user row is durable (never ahead of the append).
+        # after the admitted user row is durable (never ahead of the append)
+        # as a TASK beside the turn's first provider request — see
+        # ``_start_turn_start_verification_baseline``.
         self._turn_baseline_armed: bool = False
+        self._turn_baseline_capture_task: asyncio.Task[None] | None = None
+        self._turn_baseline_generation: int = 0
         self._turn_git_start_head: str | None = None
         self._turn_subdir_git_start_heads: dict[Path, str | None] = {}
         self._turn_git_write_probe_dirs: list[Path] = []
@@ -34419,10 +34423,12 @@ class Session:
 
             # Completion-verification turn-start baseline (git HEAD, bounded
             # workspace stat walk + fingerprints, passive-discovery
-            # exclusivity): armed in ``_run_turn_pipeline`` and awaited HERE,
-            # after the admitted row is durable, so a 150 ms-bounded home scan
-            # and two thread hops are no longer on the owner-ACK path.
-            await self._capture_turn_start_verification_baseline(initial)
+            # exclusivity): armed in ``_run_turn_pipeline`` and STARTED HERE as
+            # a task, after the admitted row is durable, so neither the
+            # owner-ACK path nor the turn's first provider request waits on
+            # the walk. Every reader joins through
+            # ``_join_turn_start_verification_baseline``.
+            self._start_turn_start_verification_baseline(initial)
 
             # Belt-and-braces for peer delivery: consume any inbox rows spooled
             # for this session, ONCE, at the first real turn. The primary inbox
@@ -35888,6 +35894,11 @@ class Session:
             # misattributed to a message that delivered nothing (round 4, MINOR-2, for
             # the claim that all three cases are one).
             self._discard_queued_notices()
+            # Join the deferred baseline capture before the turn folds its
+            # ledger: a turn that ended (abort / reflex short-circuit / fast
+            # answer) with the walk still in flight must not fold a ledger
+            # the walk is about to write into.
+            await _teardown_step(self._join_turn_start_verification_baseline())
             self._finalize_completion_verification_turn()
             # Remove per-turn pre-mutation OOXML backups as soon as the turn
             # ends (Step 2.25 only runs inside the turn above) so untouched
@@ -43093,6 +43104,14 @@ class Session:
         ``_run_turn`` right after the append instead.
         """
         self._turn_baseline_armed = False
+        # Any capture still in flight belongs to a turn that is over: bump the
+        # generation so its (thread-hop) result can never land in this turn's
+        # fields, and cancel it so it does not linger.
+        self._turn_baseline_generation += 1
+        stale_capture = self._turn_baseline_capture_task
+        self._turn_baseline_capture_task = None
+        if stale_capture is not None and not stale_capture.done():
+            stale_capture.cancel()
         # Capture turn-start timestamp, optional git HEAD, and bounded
         # workspace baseline + initial structural fingerprints off the
         # event loop ONLY when completion verification is active on a
@@ -43111,8 +43130,63 @@ class Session:
             self._turn_start_ns = time.time_ns()
             self._turn_start_monotonic = time.monotonic()
 
+    def _start_turn_start_verification_baseline(self, initial: Sequence[AgentMessage]) -> None:
+        """Run the armed baseline capture as a task beside the first provider request.
+
+        WHY (round 5, measured on this host 2026-12-27): PR #5997 moved the
+        capture off the owner-ACK path, but ``_run_turn`` still AWAITED it
+        before the turn issued its first provider request. That await is
+        two ``asyncio.to_thread`` hops — the bounded workspace stat walk
+        (measured 174-1119 ms against a home cwd on a loaded host) plus the
+        passive-discovery exclusivity scan — and nothing between the append
+        and the first response reads a single field it fills: the ledger
+        reads them only at a tool call or the completion gate (every reader
+        joins through :meth:`_join_turn_start_verification_baseline`).
+        Scheduling the capture as a task lets the walk run while the provider
+        is answering instead of in front of it.
+
+        Fail-closed is unchanged: the capture body itself catches its errors
+        and latches ``_turn_passive_discovery_allowed`` False; until it lands,
+        ``_turn_baseline_complete`` is False, which the ledger already treats
+        as "do not claim passive discovery".
+        """
+        if not self._turn_baseline_armed or self._turn_baseline_capture_task is not None:
+            return
+        generation = self._turn_baseline_generation
+        task = asyncio.create_task(
+            self._capture_turn_start_verification_baseline(initial, generation=generation)
+        )
+        # A failing capture must not surface as an unretrieved task exception;
+        # the body already latches the fail-closed state, so retrieving is all
+        # this does.
+        task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+        self._turn_baseline_capture_task = task
+
+    async def _join_turn_start_verification_baseline(self) -> None:
+        """Await the in-flight turn-start baseline capture; never raises into the turn.
+
+        Every reader of the captured fields (the pre-tool provenance hook,
+        ``_ensure_turn_artifact_ledger``'s callers, the workspace-delta scan
+        and the completion gates) awaits this first, so the values are the
+        same ones the pre-round-5 inline await would have produced. A capture
+        cancelled by a later turn's arm/reset (``task.cancelled()``) is left
+        to fail closed; a turn-level cancellation propagates.
+        """
+        task = self._turn_baseline_capture_task
+        if task is None:
+            return
+        if not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                if not task.cancelled():
+                    raise
+            except Exception:  # noqa: BLE001 — the capture body fails closed itself
+                logger.debug("turn-start baseline capture join failed", exc_info=True)
+        self._turn_baseline_capture_task = None
+
     async def _capture_turn_start_verification_baseline(
-        self, initial: Sequence[AgentMessage]
+        self, initial: Sequence[AgentMessage], *, generation: int | None = None
     ) -> None:
         """Capture the armed turn-start baseline off-loop, AFTER the append.
 
@@ -43120,11 +43194,16 @@ class Session:
         same pipeline (compaction) do not rescan. Fail-closed exactly as the
         in-pipeline capture was: an error anywhere leaves
         ``_turn_passive_discovery_allowed`` at its reset value and the gate
-        closes for the turn.
+        closes for the turn. ``generation`` fences this capture out of a
+        later turn's fields: a reset (``_reset_completion_verification_turn_state``)
+        or a new arm bumps it while a thread hop is still in flight, and the
+        resumed coroutine then drops its result instead of writing it.
         """
         if not self._turn_baseline_armed:
             return
         self._turn_baseline_armed = False
+        if generation is None:
+            generation = self._turn_baseline_generation
         try:
             from local_operator.harness.artifact_ledger import (
                 extract_prompt_mentioned_paths,
@@ -43150,14 +43229,7 @@ class Session:
             self._turn_prompt_paths = ()
         initial_markup_backups: dict[str, Path] = {}
         try:
-            (
-                self._turn_git_start_head,
-                self._turn_baseline_stats,
-                self._turn_initial_fingerprints,
-                self._turn_initial_backups,
-                self._turn_backup_dir,
-                self._turn_baseline_complete,
-            ) = await asyncio.to_thread(
+            captured = await asyncio.to_thread(
                 self._capture_turn_start_workspace_snapshot_sync,
                 self._cwd,
                 self._scratchpad_dir(),
@@ -43165,12 +43237,26 @@ class Session:
             )
         except Exception:  # noqa: BLE001 — baseline capture errors fail closed
             logger.debug("turn-start verification baseline capture failed", exc_info=True)
+            if generation != self._turn_baseline_generation:
+                return
             self._turn_baseline_complete = False
             # Fail closed for the whole turn: without a baseline the ledger
             # cannot tell a new file from a pre-existing one, so it must not
             # claim peers' writes either.
             self._turn_passive_discovery_allowed = False
             return
+        if generation != self._turn_baseline_generation:
+            # Superseded while the walk was in flight: the backup directory it
+            # may have made belongs to a turn that no longer exists.
+            return
+        (
+            self._turn_git_start_head,
+            self._turn_baseline_stats,
+            self._turn_initial_fingerprints,
+            self._turn_initial_backups,
+            self._turn_backup_dir,
+            self._turn_baseline_complete,
+        ) = captured
         self._turn_initial_markup_backups = initial_markup_backups
         if self._turn_artifact_ledger is not None:
             self._turn_artifact_ledger.set_workspace_baseline(
@@ -43189,11 +43275,23 @@ class Session:
             )
         except Exception:  # noqa: BLE001 — exclusivity errors fail closed
             turn_start_exclusive = False
+        if generation != self._turn_baseline_generation:
+            return
         if not turn_start_exclusive:
             self._turn_passive_discovery_allowed = False
 
     async def _cleanup_turn_pre_mutation_backups_async(self) -> None:
         """Off-loop cleanup wrapper called at turn end and during session disposal."""
+        stale_capture = self._turn_baseline_capture_task
+        if stale_capture is not None and not stale_capture.done():
+            # A capture still in flight at teardown (dispose mid-turn, or a turn
+            # that ended before its walk landed) has no reader left: cancel it
+            # (the fail-closed state is already the default) and let it settle
+            # so the session leaves no task behind.
+            stale_capture.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await stale_capture
+        self._turn_baseline_capture_task = None
         try:
             await asyncio.to_thread(self._cleanup_turn_pre_mutation_backups, clear_ledger=False)
         except Exception:  # noqa: BLE001 — teardown must always proceed
@@ -43206,6 +43304,13 @@ class Session:
         self._turn_start_ns = 0
         self._turn_start_monotonic = 0.0
         self._turn_baseline_armed = False
+        # Fence any still-running capture (a fast turn — reflex short-circuit,
+        # abort — can end before its walk lands) out of the next turn's fields.
+        self._turn_baseline_generation += 1
+        stale_capture = self._turn_baseline_capture_task
+        self._turn_baseline_capture_task = None
+        if stale_capture is not None and not stale_capture.done():
+            stale_capture.cancel()
         self._turn_git_start_head = None
         self._turn_subdir_git_start_heads = {}
         self._turn_git_write_probe_dirs = []
@@ -43401,6 +43506,9 @@ class Session:
         tool_args: Mapping[str, Any],
     ) -> None:
         """Lazily capture a pre-mutation structural fingerprint BEFORE ``write``/``edit`` runs."""
+        # The turn-start baseline lands as a task beside the first request; no
+        # tool may run before it does (it feeds the ledger this hook creates).
+        await self._join_turn_start_verification_baseline()
         raw_target = tool_args.get("path") or tool_args.get("file_path")
         if not isinstance(raw_target, str) or not raw_target.strip():
             return
@@ -43493,6 +43601,9 @@ class Session:
         Keyed by ``tool_call_id`` and popped by ``_record_completion_ledger_tool_end``
         on tool end (and cleared on turn reset).
         """
+        # A tool call is the first point the model can ACT on: the deferred
+        # turn-start baseline must be captured before anything executes.
+        await self._join_turn_start_verification_baseline()
         try:
             norm_tool = (tool_name or "").strip().lower()
             is_exec_tool = norm_tool in ("bash", "shell", "eval")
@@ -44894,6 +45005,9 @@ class Session:
         secrets: Sequence[str],
     ) -> Any | None:
         """Bounded per-yield workspace-delta scan memoized across Steps 2.25/2.30/2.35."""
+        # Reads ``_turn_baseline_stats`` / ``_turn_passive_discovery_allowed`` /
+        # ``_turn_git_start_head``: join the deferred capture first.
+        await self._join_turn_start_verification_baseline()
         # Triggers only when indirect mutations occurred (``bash``/``eval``,
         # background services, or GUI/desktop/browser actions) and ``self._cwd``
         # is set so indirectly written deliverables are discovered without
@@ -44956,6 +45070,7 @@ class Session:
 
     async def _artifact_integrity_continuation(self) -> list[AgentMessage]:
         """Step 2.25 of ``_guardrail_continuations``: zero-cost deterministic integrity gate."""
+        await self._join_turn_start_verification_baseline()
         # Validates mutated workspace deliverables off-loop via
         # :func:`local_operator.harness.artifact_integrity.check_artifacts_batch`
         # (strictly filtering to ``blocking=True`` findings for zero false
@@ -46445,6 +46560,7 @@ class Session:
 
     async def _handle_active_contract_verify_yield(self) -> list[AgentMessage]:
         """Handle turn yield after Step 2.35 warm repair or Round-2 recheck follow-up."""
+        await self._join_turn_start_verification_baseline()
         # * After ``contract-verify-repair``: uninstalls the repair budget, records
         # edit/request telemetry, and runs ``verify_contract.py`` at ``$0.000``
         # inside an ephemeral ``ro-eval`` sandbox if H1 wrote one and reported
@@ -46905,6 +47021,7 @@ class Session:
 
     async def _contract_verification_continuation(self) -> list[AgentMessage]:
         """Step 2.35 of ``_guardrail_continuations``: Blind proof-carrying contract verifier."""
+        await self._join_turn_start_verification_baseline()
         # Launches H1 (blind spec-first contract verifier via ``ro-eval``, strictly
         # withholding the author's closing summary) and, conditionally in parallel,
         # H2 (1280px visual/spatial micro-inspector). On merged ``PASS`` or any
@@ -48357,6 +48474,7 @@ class Session:
 
     async def _completion_verification_continuation(self) -> list[AgentMessage]:
         """Step 3 of ``_guardrail_continuations``: fresh-context Critic v5 check."""
+        await self._join_turn_start_verification_baseline()
         # Runs ONLY after ``_todo_continuation``, ``_project_continuation``, and
         # Step 2.5 ``_self_confession_continuation`` return ``[]``, with at most
         # TWO rounds per turn (hard-latched):
