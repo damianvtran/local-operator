@@ -7,6 +7,7 @@ import os
 import sqlite3
 import time
 from datetime import datetime, timezone
+from typing import Any
 
 import httpx
 import pytest
@@ -149,7 +150,7 @@ def test_pruning_keeps_rows_bounded_and_preserves_recent_and_window_anchors() ->
 # ---------------------------------------------------------------------------
 
 
-def _or_client(key_data: dict) -> httpx.AsyncClient:
+def _or_client(key_data: dict[str, Any]) -> httpx.AsyncClient:
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/api/v1/key":
             return httpx.Response(200, json={"data": key_data})

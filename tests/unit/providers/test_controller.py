@@ -1101,13 +1101,13 @@ _USAGE_ENV_VARS = (
 
 
 def test_an_api_key_cannot_reach_an_oauth_only_usage_endpoint(controller, monkeypatch) -> None:
-    """`is_usable` answers "is there any credential", which is too coarse here.
+    """API keys reach metered ledger routes, but still not OAuth-only routes.
 
-    Five of the eight usage providers are OAuth-only for USAGE — an API key cannot
-    authenticate against their endpoint at all — so a user holding only
-    `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` / `XAI_API_KEY` holds keys that run the
-    model and cannot read the quota. Advertising them anyway is the `zai` defect
-    one level finer: a provider no available credential can reach.
+    `is_usable` alone is too coarse: an API key cannot authenticate a native OAuth
+    quota endpoint, yet `anthropic`, `openai` and `xai` DO have metered API-key
+    routes (`metered-api-spend`, local ledger spend) that an API-key holder can
+    report. `xai-oauth` keeps `api_kind=None`, so its OAuth-only route stays
+    unreachable by an API key even though `is_usable("xai-oauth")` is True.
     """
     for name in _USAGE_ENV_VARS:
         monkeypatch.delenv(name, raising=False)
@@ -1117,15 +1117,15 @@ def test_an_api_key_cannot_reach_an_oauth_only_usage_endpoint(controller, monkey
 
     for provider in ("anthropic", "openai", "openai-device", "xai"):
         assert controller.is_usable(provider), f"{provider}: the key does run the model"
-        assert not controller.can_report_usage(provider), f"{provider}: but not the quota"
+        assert controller.can_report_usage(provider), f"{provider}: metered ledger route"
     # `xai-oauth` has no env var of its own, but its base's DOES authenticate it
-    # (same wire, same endpoint), so the stream-time cascade runs it and
-    # `is_usable` must agree — the status surfaces used to say "needs login"
-    # for a provider whose very next request succeeds. The finer usage check
-    # still excludes it: an API key cannot read the OAuth-only quota endpoint.
+    # (same wire, same endpoint), so `is_usable` must agree; its usage route is
+    # still OAuth-only (`usage_kinds("xai-oauth")[1]` is False).
     assert controller.is_usable("xai-oauth")
     assert not controller.can_report_usage("xai-oauth")
-    assert controller.usage_reportable_providers() == []
+    reportable = controller.usage_reportable_providers()
+    assert "xai-oauth" not in reportable
+    assert {"anthropic", "openai", "xai"} <= set(reportable)
 
 
 def test_is_usable_agrees_with_the_cascade_on_env_keyed_flavours(controller, monkeypatch) -> None:
@@ -1181,13 +1181,14 @@ async def test_the_default_fetch_target_list_is_the_advertised_list(
 
     seen: list[str] = []
 
-    async def _record(client, provider):
+    async def _record(client, provider, **_kwargs):
         seen.append(provider)
         return None
 
     monkeypatch.setattr(controller, "_fetch_one", _record)
     assert await controller.fetch_usage() == []
-    assert seen == controller.usage_reportable_providers() == []
+    assert "anthropic" in controller.usage_reportable_providers()
+    assert seen == controller.usage_reportable_providers()
 
 
 # -- catalogue ---------------------------------------------------------------

@@ -230,6 +230,7 @@ def test_cold_start_withholding_and_brand_new_burst_protection(tmp_path) -> None
     # Brand-new counter starting at $0 and spending $5/h from birth: None before 24h.
     t_birth = T_SAT_NOON - 30 * HOUR_MS
     segs = []
+    rr: dict[str, float] | None = None
     for h in range(30):
         segs.append((t_birth + h * HOUR_MS, t_birth + (h + 1) * HOUR_MS, 5.0))
         rr = estimate_spend_run_rate(

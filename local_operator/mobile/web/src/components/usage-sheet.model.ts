@@ -161,7 +161,8 @@ export function runRateAnchorId(rows: UsageRow[], rate: SpendRunRateSummary | nu
 	if (rate.scope === "key") {
 		if (ids.has("openrouter:spend")) return "openrouter:spend";
 		if (ids.has("radient:key-spend")) return "radient:key-spend";
-		return null;
+		const firstKeySpend = rows.find((row) => row.limit.id.endsWith(":key-spend"));
+		return firstKeySpend ? firstKeySpend.limit.id : null;
 	}
 	if (ids.has("radient:user-spend")) return "radient:user-spend";
 	const firstDetail = rows.find((row) => typeof row.limit.detail === "string" && row.limit.detail.trim() !== "");

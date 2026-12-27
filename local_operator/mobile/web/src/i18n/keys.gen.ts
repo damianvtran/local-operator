@@ -594,6 +594,8 @@ export type MessageParams = {
   "relay.shell.usage.account": { "index": number };
   "relay.shell.usage.accounts_order": undefined;
   "relay.shell.usage.amount_unknown": undefined;
+  "relay.shell.usage.api_key_spend": undefined;
+  "relay.shell.usage.api_key_spend_hint": undefined;
   "relay.shell.usage.as_of": { "value": Date | number };
   "relay.shell.usage.blocked": undefined;
   "relay.shell.usage.command": undefined;
@@ -604,6 +606,7 @@ export type MessageParams = {
   "relay.shell.usage.countdown_hours": { "hours": number; "minutes": number };
   "relay.shell.usage.countdown_minutes": { "minutes": number };
   "relay.shell.usage.daily_run_rate": undefined;
+  "relay.shell.usage.detail_hint_label": undefined;
   "relay.shell.usage.eligibility_unknown": undefined;
   "relay.shell.usage.empty": undefined;
   "relay.shell.usage.family": undefined;

@@ -42,6 +42,7 @@ import math
 import os
 import sqlite3
 import threading
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -663,7 +664,7 @@ def _prune_balances(
 # ---------------------------------------------------------------------------
 
 
-def _clean_anchor_run(points: list[tuple[float, float]]) -> list[tuple[float, float]]:
+def _clean_anchor_run(points: Sequence[tuple[float, float]]) -> list[tuple[float, float]]:
     """Filter ``(t, cum)`` points to a monotonic run without transient stale-read dips.
 
     Why: OpenRouter `/key` responses are cached upstream, so an isolated poll can
@@ -720,7 +721,7 @@ def _clean_anchor_run(points: list[tuple[float, float]]) -> list[tuple[float, fl
 
 
 def consecutive_anchor_segments(
-    points: list[tuple[float, float]],
+    points: Sequence[tuple[float, float]],
 ) -> tuple[list[tuple[float, float, float]], float]:
     """Build ``(a, b, usd)`` deltas from the last clean monotonic run of ``(t, cum)``.
 

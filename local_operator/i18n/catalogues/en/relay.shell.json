@@ -81,5 +81,8 @@
   "relay.shell.usage.run_rate_per_day_amount": "{amount}/day",
   "relay.shell.usage.run_rate_per_month_amount": "{amount}/mo",
   "relay.shell.usage.run_rate_scope_account": "Estimated from recent account spend.",
-  "relay.shell.usage.run_rate_scope_key": "Estimated from recent spend on this API key."
+  "relay.shell.usage.run_rate_scope_key": "Estimated from recent spend on this API key.",
+  "relay.shell.usage.api_key_spend": "API key spend",
+  "relay.shell.usage.api_key_spend_hint": "Spend on your metered API key made through lop on this computer (provider charges when reported, model token rates otherwise). Spend from other apps or devices isn't included.",
+  "relay.shell.usage.detail_hint_label": "What this means"
 }

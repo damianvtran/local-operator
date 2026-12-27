@@ -2569,10 +2569,18 @@ def test_usage_kinds_distinguishes_no_endpoint_from_no_credential() -> None:
     """Those look identical in an empty table, and only the second is actionable."""
     from local_operator.providers.usage import usage_kinds
 
-    assert usage_kinds("anthropic") == (True, False)  # OAuth only
+    assert usage_kinds("anthropic") == (True, True)  # OAuth quota + local metered API-key spend
+    assert usage_kinds("openai") == (True, True)
+    assert usage_kinds("xai") == (True, True)
     assert usage_kinds("openrouter") == (True, True)  # OAuth-minted key and API key share route
     assert usage_kinds("kimi") == (True, True)  # both routes
-    assert usage_kinds("google") == (False, False)  # no endpoint at all
+    assert usage_kinds("google") == (False, True)  # AI Studio metered ledger spend, no OAuth route
+    assert usage_kinds("google-vertex") == (
+        False,
+        True,
+    )  # metered cloud spend, no OAuth quota route
+    assert usage_kinds("google-ai-ultra") == (True, False)  # passive subscription observation only
+    assert usage_kinds("ollama") == (False, False)  # self-hosted local: never metered
 
 
 def test_the_advertised_set_is_the_dispatch_table() -> None:
@@ -2592,7 +2600,21 @@ def test_the_advertised_set_is_the_dispatch_table() -> None:
     # Muse and Google AI Ultra join the live fetchers with passive observation
     # routes: without dispatch entries, signed-in accounts disappear from
     # usage_kinds and every usage surface.
-    assert usage_mod.USAGE_PROVIDERS is not None and len(usage_mod.USAGE_PROVIDERS) == 15
+    assert {
+        "radient",
+        "openrouter",
+        "deepseek",
+        "kimi",
+        "anthropic",
+        "openai",
+        "xai",
+        "google",
+        "google-vertex",
+        "bedrock",
+        "mistral",
+        "together",
+    } <= usage_mod.USAGE_PROVIDERS
+    assert "ollama" not in usage_mod.USAGE_PROVIDERS
     assert not hasattr(usage_mod, "OAUTH_USAGE_PROVIDERS")
 
 

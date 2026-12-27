@@ -10,6 +10,7 @@ import httpx
 import pytest
 
 from local_operator.clients.radient_attribution import radient_client_headers
+from local_operator.providers.spend_run_rate import SpendRunRate
 from local_operator.providers.usage import (
     UsageAmount,
     UsageLimit,
@@ -266,6 +267,17 @@ def test_spend_run_rate_and_rows_never_change_usage_health_or_binding() -> None:
             )
         ],
     )
+    rt_report = report_from_dict(
+        report_to_dict(
+            UsageReport(
+                provider="radient",
+                spend_run_rate=SpendRunRate(
+                    80.0, 2400.0, "account", "radient_spend_series", 10.0, T0
+                ),
+            )
+        )
+    )
+    assert rt_report is not None
     enriched = UsageReport(
         provider="radient",
         limits=[
@@ -278,16 +290,7 @@ def test_spend_run_rate_and_rows_never_change_usage_health_or_binding() -> None:
                 detail="$5.00 last 24h · $35.00 last 7d",
             ),
         ],
-        spend_run_rate=report_from_dict(
-            report_to_dict(
-                UsageReport(
-                    provider="radient",
-                    spend_run_rate=__import__(
-                        "local_operator.providers.spend_run_rate", fromlist=["SpendRunRate"]
-                    ).SpendRunRate(80.0, 2400.0, "account", "radient_spend_series", 10.0, T0),
-                )
-            )
-        ).spend_run_rate,
+        spend_run_rate=rt_report.spend_run_rate,
     )
     assert usage_health(base, "gpt-5").state == usage_health(enriched, "gpt-5").state
     assert (

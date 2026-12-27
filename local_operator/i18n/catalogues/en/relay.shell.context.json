@@ -413,5 +413,20 @@
     "role": "cached usage sheet display",
     "tone": "Factual, concise; no guarantee beyond explicit eligibility.",
     "note": "Small caption under the run-rate footer clarifying the estimate covers only this API key's spend."
+  },
+  "relay.shell.usage.api_key_spend": {
+    "role": "usage row label",
+    "tone": "Concise noun phrase; sentence case.",
+    "note": "Label for the non-quota meter row showing metered API-key USD spend observed by lop on this computer. Applies to any API-key provider; 'API' stays a technical acronym."
+  },
+  "relay.shell.usage.api_key_spend_hint": {
+    "role": "usage row info tooltip",
+    "tone": "Plain, factual explanation for non-experts.",
+    "note": "Explains relay.shell.usage.api_key_spend: local lop-observed metered API spend on this machine only (provider-reported charges when present, published token rates otherwise), excluding other apps/devices. 'lop' is the product name and stays untranslated."
+  },
+  "relay.shell.usage.detail_hint_label": {
+    "role": "info toggle accessible label",
+    "tone": "Short question; sentence case.",
+    "note": "aria-label for the small info button beside a usage detail line that expands the plain-language explanation (detail_hint) on touch devices."
   }
 }

@@ -27,3 +27,7 @@ def usage_est_local_one(*, count: int | float) -> Msg:
 
 def usage_est_local_range(*, low: int | float, high: int | float) -> Msg:
     return Msg("providers.openai.usage.est_local_range", {"low": low, "high": high})
+
+
+def usage_extra_credits() -> Msg:
+    return Msg("providers.openai.usage.extra_credits", {})

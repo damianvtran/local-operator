@@ -1,0 +1,1015 @@
+"""Tests for generic API-key metered ledger spend and run rates (``api_key_spend``)."""
+
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import math
+import os
+import sqlite3
+import time
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from local_operator.analytics.model import CallSnapshot
+from local_operator.analytics.store import AnalyticsStore
+from local_operator.model.configure import cost_for_usage, resolve_model_info_paint
+from local_operator.providers import usage as usage_mod
+from local_operator.providers.api_key_spend import (
+    canonical_storage_provider,
+    ledger_provider_slugs,
+    read_metered_ledger_spend,
+)
+from local_operator.providers.quota_notice import evaluate_quota_notice
+from local_operator.providers.radient_recovery import RecoveryFacts, VerificationFacts
+from local_operator.providers.spend_run_rate import HOUR_MS, UTC_DAY_MS, SpendRunRate
+from local_operator.providers.usage import (
+    UsageAmount,
+    UsageLimit,
+    UsageReport,
+    fetch_metered_api_key_report,
+    phone_usage_label,
+    usage_health,
+)
+from local_operator.providers.usage_cache import report_from_dict, report_to_dict
+from local_operator.server.routes.desktop_catalogues import UsageReports, _usage_result
+from local_operator.session.channel_spend import BASIS_BILLED, BASIS_SUBSCRIPTION
+from local_operator.tui.widgets.usage_panel import binding_limit, collect_stats
+
+T_REF = (1_790_000_000_000 // HOUR_MS) * HOUR_MS
+
+
+@pytest.fixture()
+def ledger_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Isolated config/HOME and an injectable ``analytics.db`` path for fetchers."""
+    cfg = tmp_path / "cfg"
+    cfg.mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(cfg))
+    db_path = tmp_path / "analytics.db"
+    monkeypatch.setattr("local_operator.analytics.store.default_db_path", lambda: db_path)
+    return db_path
+
+
+def _write_calls(
+    db_path: Path,
+    rows: list[dict[str, Any]],
+    *,
+    unprice_by_tokens: bool = False,
+) -> None:
+    """Insert realistic rows through the real ``AnalyticsStore`` writer schema.
+
+    ``priced=True`` records the exact ``cost_micro``/``cost_known`` we specify;
+    when ``unprice_by_tokens`` is True we then clear ``cost_known`` on those rows
+    to simulate legacy token-only ledger rows priced by model rates at read time.
+    """
+    snaps: list[CallSnapshot] = []
+    for r in rows:
+        snaps.append(
+            CallSnapshot(
+                ts_ms=int(r["ts_ms"]),
+                session_id="test-session",
+                provider=str(r["provider"]),
+                model_id=str(r.get("model_id", "gpt-4o")),
+                input_tokens=int(r.get("input_tokens", 0)),
+                reasoning_tokens=0,
+                context_tokens=int(r.get("input_tokens", 0)),
+                output_tokens=int(r.get("output_tokens", 0)),
+                cache_read_tokens=int(r.get("cache_read_tokens", 0)),
+                cache_write_tokens=int(r.get("cache_write_tokens", 0)),
+                cost_micro=int(r.get("cost_micro", 0)),
+                cost_known=bool(r.get("cost_known", True)),
+                priced=True,
+                billing_basis=str(r.get("billing_basis", BASIS_BILLED)),
+                cost_source="provider_reported",
+            )
+        )
+    store = AnalyticsStore(db_path=db_path)
+    try:
+        assert store.record_batch(snaps) == len(snaps)
+    finally:
+        store.close()
+    if unprice_by_tokens:
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.execute("UPDATE calls SET cost_known = 0, cost_micro = 0")
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def _steady_billed_rows(
+    provider: str,
+    t_ref_ms: int,
+    *,
+    hours: int = 48,
+    hourly_usd: float = 4.0,
+    billing_basis: str = BASIS_BILLED,
+) -> list[dict[str, Any]]:
+    micro = int(round(hourly_usd * 1_000_000))
+    # Offset 1 minute inside each hour bucket so ms-level clock jitter between
+    # building fixtures and calling ``fetch_usage`` never crosses an edge.
+    end_hour = (t_ref_ms // HOUR_MS) * HOUR_MS
+    return [
+        {
+            "ts_ms": end_hour - (hours - h) * HOUR_MS + 60_000,
+            "provider": provider,
+            "model_id": "gpt-4o",
+            "cost_micro": micro,
+            "cost_known": True,
+            "billing_basis": billing_basis,
+        }
+        for h in range(hours)
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Metered ledger kernel & filters
+# ---------------------------------------------------------------------------
+
+
+def test_openai_billed_spend_excludes_subscription_and_matches_exact_windows(
+    tmp_path: Path,
+) -> None:
+    db = tmp_path / "analytics.db"
+    steady_rows = _steady_billed_rows("openai", T_REF, hours=48, hourly_usd=4.0)
+    sub_rows = [
+        {
+            "ts_ms": T_REF - (48 - h) * HOUR_MS + 120_000,
+            "provider": "openai",
+            "cost_micro": 500_000_000,
+            "cost_known": True,
+            "billing_basis": BASIS_SUBSCRIPTION,
+        }
+        for h in range(48)
+    ]
+    # Clean steady-only dataset isolates true vs est run rate from boundary probes.
+    db_steady = tmp_path / "steady.db"
+    _write_calls(db_steady, steady_rows)
+    steady = read_metered_ledger_spend(("openai",), T_REF, db_path=db_steady)
+    assert steady is not None and steady.run_rate is not None
+    true_daily = 96.0  # 48 hourly buckets x $4/h = $4/h = $96/day true steady rate
+    est_daily = steady.run_rate.daily_usd
+    assert math.isclose(
+        est_daily, true_daily, rel_tol=0.05
+    ), f"true daily={true_daily}, est daily={est_daily}"
+    assert math.isclose(steady.run_rate.monthly_usd, true_daily * 30.0, rel_tol=0.05)
+    assert (
+        steady.last_24h_usd == 96.0 and steady.last_7d_usd == 192.0 and steady.last_30d_usd == 192.0
+    )
+
+    # Exact half-open boundary probes (all $1.00 each). Full DB ALSO carries huge
+    # subscription_api_equivalent rows ($500/hr) that must NEVER count as cash.
+    boundary_cases = [
+        T_REF - UTC_DAY_MS - 1,  # just outside 24h, inside 7d/30d
+        T_REF - UTC_DAY_MS,  # exactly 24h boundary -> INCLUDED in 24h
+        T_REF - 7 * UTC_DAY_MS - 1,  # outside 7d, inside 30d
+        T_REF - 7 * UTC_DAY_MS,  # exactly 7d boundary -> INCLUDED in 7d
+        T_REF - 30 * UTC_DAY_MS - 1,  # outside 30d (35d window) -> excluded from 30d
+        T_REF - 1,  # last ms before t_ref -> INCLUDED in 24h
+        T_REF,  # t_ref itself -> EXCLUDED everywhere (half-open)
+    ]
+    rows = steady_rows + sub_rows
+    for ts in boundary_cases:
+        rows.append(
+            {
+                "ts_ms": ts,
+                "provider": "openai",
+                "cost_micro": 1_000_000,
+                "cost_known": True,
+                "billing_basis": BASIS_BILLED,
+            }
+        )
+    _write_calls(db, rows)
+
+    got = read_metered_ledger_spend(("openai",), T_REF, db_path=db)
+    assert got is not None
+
+    def expect_usd(window_ms: int) -> float:
+        micro = sum(
+            r["cost_micro"]
+            for r in rows
+            if r["billing_basis"] == BASIS_BILLED and T_REF - window_ms <= r["ts_ms"] < T_REF
+        )
+        return micro / 1_000_000.0
+
+    assert math.isclose(got.last_24h_usd, expect_usd(UTC_DAY_MS), abs_tol=1e-9)
+    assert math.isclose(got.last_7d_usd, expect_usd(7 * UTC_DAY_MS), abs_tol=1e-9)
+    assert math.isclose(got.last_30d_usd, expect_usd(30 * UTC_DAY_MS), abs_tol=1e-9)
+    assert math.isclose(got.last_24h_usd, 98.0, abs_tol=1e-9)
+    assert got.first_activity_ms == min(
+        r["ts_ms"] for r in rows if r["billing_basis"] == BASIS_BILLED
+    )
+    assert got.segments[0][0] == (got.first_activity_ms // HOUR_MS) * HOUR_MS
+    assert got.segments[-1][1] == float(T_REF)
+    assert all(b > a and u >= 0.0 for a, b, u in got.segments)
+
+
+def test_half_open_boundaries_exact_on_clean_db(tmp_path: Path) -> None:
+    db = tmp_path / "analytics.db"
+    ts_list = [
+        (T_REF - UTC_DAY_MS - 1, 2),  # 7d & 30d only
+        (T_REF - UTC_DAY_MS, 3),  # 24h + 7d + 30d
+        (T_REF - 7 * UTC_DAY_MS - 1, 5),  # 30d only
+        (T_REF - 7 * UTC_DAY_MS, 7),  # 7d + 30d
+        (T_REF - 30 * UTC_DAY_MS, 11),  # 30d only (boundary inclusive)
+        (T_REF - 30 * UTC_DAY_MS - 1, 13),  # 35d window only -> not in any summary window
+        (T_REF - 1, 17),  # all three
+        (T_REF, 19),  # excluded everywhere
+    ]
+    _write_calls(
+        db,
+        [
+            {
+                "ts_ms": ts,
+                "provider": "mistral",
+                "cost_micro": usd * 1_000_000,
+                "billing_basis": BASIS_BILLED,
+            }
+            for ts, usd in ts_list
+        ],
+    )
+    got = read_metered_ledger_spend(("mistral",), T_REF, db_path=db)
+    assert got is not None
+    assert math.isclose(got.last_24h_usd, 20.0, abs_tol=1e-12)
+    assert math.isclose(got.last_7d_usd, 29.0, abs_tol=1e-12)
+    assert math.isclose(got.last_30d_usd, 45.0, abs_tol=1e-12)
+
+
+@pytest.mark.parametrize(
+    ("provider", "oauth_basis_rows", "expect_included"),
+    [
+        ("anthropic", True, True),
+        ("xai", True, True),
+        ("bedrock", False, True),
+        ("together", False, True),
+    ],
+)
+def test_metered_filter_per_provider_billing_pool(
+    tmp_path: Path, provider: str, oauth_basis_rows: bool, expect_included: bool
+) -> None:
+    db = tmp_path / f"{provider}.db"
+    rows = _steady_billed_rows(provider, T_REF, hours=30, hourly_usd=2.0)
+    if oauth_basis_rows:
+        # OAuth calls for the SAME vendor carry the same canonical provider slug
+        # (`xai`, `anthropic`) and are separated ONLY by billing_basis.
+        sub_rows = _steady_billed_rows(
+            provider, T_REF, hours=30, hourly_usd=99.0, billing_basis=BASIS_SUBSCRIPTION
+        )
+        rows.extend(sub_rows)
+    # Also login-flavour rows (`xai-oauth`) must never leak into `xai` key spend.
+    rows.extend(
+        _steady_billed_rows("xai-oauth", T_REF, hours=30, hourly_usd=77.0)
+        if provider == "xai"
+        else []
+    )
+    _write_calls(db, rows)
+    got = read_metered_ledger_spend(ledger_provider_slugs(provider), T_REF, db_path=db)
+    assert got is not None
+    expected_24h = min(24, 30) * 2.0
+    assert math.isclose(got.last_24h_usd, expected_24h, rel_tol=1e-9)
+    assert got.run_rate is not None
+    assert 45.0 <= got.run_rate.daily_usd <= 52.0  # true $48/day, never $99/hr sub rows
+
+
+def test_google_ai_studio_vertex_and_ai_ultra_never_cross_contaminate(tmp_path: Path) -> None:
+    db = tmp_path / "analytics.db"
+    rows = []
+    rows.extend(_steady_billed_rows("google", T_REF, hours=30, hourly_usd=1.0))
+    rows.extend(_steady_billed_rows("google-vertex", T_REF, hours=30, hourly_usd=10.0))
+    rows.extend(_steady_billed_rows("google-ai-ultra", T_REF, hours=30, hourly_usd=100.0))
+    _write_calls(db, rows)
+
+    studio = read_metered_ledger_spend(ledger_provider_slugs("google"), T_REF, db_path=db)
+    vertex = read_metered_ledger_spend(ledger_provider_slugs("google-vertex"), T_REF, db_path=db)
+    assert studio is not None and vertex is not None
+    assert math.isclose(studio.last_24h_usd, 24.0, abs_tol=1e-9)
+    assert math.isclose(vertex.last_24h_usd, 240.0, abs_tol=1e-9)
+    assert canonical_storage_provider("google-vertex-key") == "google-vertex"
+    assert canonical_storage_provider("google-vertex-sa") == "google-vertex"
+    assert "google-vertex" not in ledger_provider_slugs("google")
+    assert "google-ai-ultra" not in ledger_provider_slugs("google")
+    assert "google" not in ledger_provider_slugs("google-vertex")
+
+
+def test_local_billing_providers_never_counted(tmp_path: Path) -> None:
+    db = tmp_path / "analytics.db"
+    _write_calls(
+        db,
+        _steady_billed_rows("ollama", T_REF, hours=30, hourly_usd=5.0)
+        + _steady_billed_rows("vllm", T_REF, hours=30, hourly_usd=5.0),
+    )
+    assert read_metered_ledger_spend(("ollama",), T_REF, db_path=db) is None
+    assert read_metered_ledger_spend(("ollama", "vllm"), T_REF, db_path=db) is None
+    assert read_metered_ledger_spend(("ollama", "openai"), T_REF, db_path=db) is None
+
+
+def test_small_sample_withholds_rate_but_shows_spend_and_empty_gives_none(tmp_path: Path) -> None:
+    db = tmp_path / "analytics.db"
+    # 30 minutes of burst ($500 in 30 minutes): run rate withheld, spend shown.
+    rows = [
+        {
+            "ts_ms": T_REF - 25 * 60_000 + i * 5 * 60_000,
+            "provider": "openai",
+            "cost_micro": 100_000_000,
+            "cost_known": True,
+            "billing_basis": BASIS_BILLED,
+        }
+        for i in range(5)
+    ]
+    _write_calls(db, rows)
+    got = read_metered_ledger_spend(("openai",), T_REF, db_path=db)
+    assert got is not None
+    assert got.run_rate is None
+    assert math.isclose(got.last_24h_usd, 500.0, abs_tol=1e-9)
+    assert math.isclose(got.last_7d_usd, 500.0, abs_tol=1e-9)
+    assert math.isclose(got.last_30d_usd, 500.0, abs_tol=1e-9)
+
+    # Zero calls in 35 days -> None (never a $0.00 card).
+    assert read_metered_ledger_spend(("anthropic",), T_REF, db_path=db) is None
+
+    # Only $0.00 cost_known calls -> no qualifying metered spend -> None.
+    db_zero = tmp_path / "zero.db"
+    _write_calls(
+        db_zero,
+        [
+            {
+                "ts_ms": T_REF - HOUR_MS,
+                "provider": "mistral",
+                "cost_micro": 0,
+                "billing_basis": BASIS_BILLED,
+            }
+        ],
+    )
+    assert read_metered_ledger_spend(("mistral",), T_REF, db_path=db_zero) is None
+
+
+def test_idle_gaps_densified_from_first_activity_only(tmp_path: Path) -> None:
+    db = tmp_path / "analytics.db"
+    # 5 hours of spend, 10 hours idle gap, 30 hours of spend -> span > 24h, gaps are 0.0.
+    rows = []
+    for h in range(45):
+        if 5 <= h < 15:
+            continue  # 10-hour unobserved/idle gap — ledger has NO rows here
+        rows.append(
+            {
+                "ts_ms": T_REF - (45 - h) * HOUR_MS,
+                "provider": "together",
+                "cost_micro": 2_000_000,
+                "billing_basis": BASIS_BILLED,
+            }
+        )
+    _write_calls(db, rows)
+    got = read_metered_ledger_spend(("together",), T_REF, db_path=db)
+    assert got is not None
+    first_hour = (rows[0]["ts_ms"] // HOUR_MS) * HOUR_MS
+    assert got.segments[0][0] == float(first_hour)
+    expected_hours = int((T_REF - first_hour) / HOUR_MS)
+    assert len(got.segments) == expected_hours
+    # Hour right after first active hour (index 5) is a densified $0.0 segment.
+    assert got.segments[5][2] == 0.0
+    # No synthesized segments before first activity hour.
+    assert got.segments[0][2] == 2.0
+    assert got.run_rate is not None and got.run_rate.daily_usd >= 0.0
+
+
+def test_missing_corrupt_and_locked_db_return_none_readonly(tmp_path: Path) -> None:
+    missing = tmp_path / "never-created.db"
+    assert read_metered_ledger_spend(("openai",), T_REF, db_path=missing) is None
+    assert not missing.exists(), "reader must never create analytics.db"
+
+    corrupt = tmp_path / "corrupt.db"
+    corrupt.write_bytes(b"not a sqlite database at all" * 50)
+    assert read_metered_ledger_spend(("openai",), T_REF, db_path=corrupt) is None
+
+    # Real DB bytes unchanged by read-only query, and concurrent write lock does not raise.
+    db = tmp_path / "real.db"
+    _write_calls(db, _steady_billed_rows("openai", T_REF, hours=26, hourly_usd=1.0))
+    before = db.read_bytes()
+    got = read_metered_ledger_spend(("openai",), T_REF, db_path=db)
+    assert got is not None
+    assert db.read_bytes() == before
+
+    writer = sqlite3.connect(db, isolation_level=None, timeout=1)
+    try:
+        writer.execute("BEGIN IMMEDIATE")
+        assert read_metered_ledger_spend(("openai",), T_REF, db_path=db) is not None
+        writer.execute("ROLLBACK")
+    finally:
+        writer.close()
+
+
+def test_zai_plan_labelled_rows_only_priced_with_explicit_payg_opt_in(tmp_path: Path) -> None:
+    db = tmp_path / "zai.db"
+    info, _ = resolve_model_info_paint("zai", "glm-4.6")
+    # 30 hourly token-only calls on glm-4.6 (100k in, 20k out each).
+    rows = []
+    expected_call_usd = cost_for_usage(
+        "zai", info, {"input_tokens": 100_000, "output_tokens": 20_000}
+    )
+    for h in range(30):
+        rows.append(
+            {
+                "ts_ms": T_REF - (30 - h) * HOUR_MS,
+                "provider": "zai",
+                "model_id": "glm-4.6",
+                "input_tokens": 100_000,
+                "output_tokens": 20_000,
+                "cost_micro": int(round(expected_call_usd * 1_000_000)),
+                "cost_known": False,
+                "billing_basis": BASIS_SUBSCRIPTION,
+            }
+        )
+    _write_calls(db, rows, unprice_by_tokens=True)
+
+    # Default: plan-labelled rows are NOT counted as cash burn.
+    assert read_metered_ledger_spend(("zai",), T_REF, db_path=db) is None
+
+    # Opt-in for verified PAYG key prices tokens via published model rates.
+    got = read_metered_ledger_spend(("zai",), T_REF, db_path=db, allow_plan_label_for_priced=True)
+    assert got is not None
+    expected_24h = 24 * round(expected_call_usd * 1_000_000) / 1_000_000.0
+    assert math.isclose(
+        got.last_24h_usd, expected_24h, rel_tol=1e-4
+    ), f"expected {expected_24h}, got {got.last_24h_usd}"
+    assert got.run_rate is not None
+    true_daily = 24 * expected_call_usd
+    assert math.isclose(got.run_rate.daily_usd, true_daily, rel_tol=0.05)
+
+    # Safety: plan opt-in on non-zai slugs never admits subscription rows.
+    db2 = tmp_path / "openai-sub.db"
+    _write_calls(
+        db2,
+        _steady_billed_rows(
+            "openai", T_REF, hours=30, hourly_usd=50.0, billing_basis=BASIS_SUBSCRIPTION
+        ),
+    )
+    assert (
+        read_metered_ledger_spend(("openai",), T_REF, db_path=db2, allow_plan_label_for_priced=True)
+        is None
+    )
+
+
+def test_zai_fetch_report_coding_plan_vs_payg(tmp_path: Path) -> None:
+    db = tmp_path / "zai.db"
+    _write_calls(
+        db,
+        [
+            {
+                "ts_ms": T_REF - (30 - h) * HOUR_MS,
+                "provider": "zai",
+                "model_id": "glm-4.6",
+                "input_tokens": 100_000,
+                "output_tokens": 20_000,
+                "cost_micro": 100_000,
+                "cost_known": False,
+                "billing_basis": BASIS_SUBSCRIPTION,
+            }
+            for h in range(30)
+        ],
+        unprice_by_tokens=True,
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        # Coding-plan key: non-empty coding-plan windows.
+        return httpx.Response(
+            200,
+            json={
+                "success": True,
+                "data": {
+                    "limits": [{"type": "TOKENS_LIMIT", "percentage": 35.0, "unit": 3, "number": 5}]
+                },
+            },
+        )
+
+    async def run_coding_plan() -> UsageReport | None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await fetch_metered_api_key_report(
+                "zai", client=client, secret="test-key", t_ref_ms=T_REF
+            )
+
+    # Patch default_db_path for fetch_metered_api_key_report's internal helper.
+    import local_operator.analytics.store as astore
+
+    orig = astore.default_db_path
+    astore.default_db_path = lambda: db  # type: ignore[assignment]
+    try:
+        plan_rep = asyncio.run(run_coding_plan())
+        assert plan_rep is not None
+        ids = [lim.id for lim in plan_rep.limits]
+        assert "zai:key-spend" not in ids  # subscription allowance is not metered cash spend
+        assert plan_rep.spend_run_rate is None
+
+        # Pay-as-you-go probe (empty limits list -> fetch_zai_quota returns None).
+        def payg_handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json={"success": True, "data": {"limits": []}})
+
+        async def run_payg() -> UsageReport | None:
+            async with httpx.AsyncClient(transport=httpx.MockTransport(payg_handler)) as client:
+                return await fetch_metered_api_key_report(
+                    "zai", client=client, secret="test-key", t_ref_ms=T_REF
+                )
+
+        payg_rep = asyncio.run(run_payg())
+        assert payg_rep is not None
+        assert [lim.id for lim in payg_rep.limits] == ["zai:key-spend"]
+        assert payg_rep.spend_run_rate is not None and payg_rep.spend_run_rate.basis == "api_ledger"
+    finally:
+        astore.default_db_path = orig  # type: ignore[assignment]
+
+
+# ---------------------------------------------------------------------------
+# fetch_usage integration: native primary, OAuth complement, anti-poisoning
+# ---------------------------------------------------------------------------
+
+
+def _oauth_client(status: int = 200, payload: dict[str, Any] | None = None) -> httpx.AsyncClient:
+    body = (
+        payload
+        if payload is not None
+        else {
+            "plan_type": "plus",
+            "credits": {
+                "balance": 25.0,
+                "has_credits": False,
+                "unlimited": False,
+                "overage_limit_reached": False,
+            },
+            "spend_control": {"reached": False},
+        }
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if status != 200:
+            return httpx.Response(status, json={"error": "rate limited"})
+        return httpx.Response(200, json=body)
+
+    return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+
+@pytest.mark.asyncio
+async def test_fetch_usage_openai_pure_api_key_reports_ledger_spend(ledger_env: Path) -> None:
+    now_ms = int(time.time() * 1000)
+    _write_calls(
+        ledger_env,
+        _steady_billed_rows("openai", now_ms, hours=30, hourly_usd=3.0),
+    )
+    async with httpx.AsyncClient() as client:
+        rep = await usage_mod.fetch_usage(
+            client, "openai", api_key=os.environ.get("LOP_TEST_FIXTURE_KEY", "fixture-test-key")
+        )
+    assert rep is not None and rep.provider == "openai"
+    assert [lim.id for lim in rep.limits] == ["openai:key-spend"]
+    row = rep.limits[0]
+    assert row.label == "API key spend"
+    assert (
+        row.amount.used_fraction is None
+        and row.amount.limit is None
+        and row.amount.remaining is None
+    )
+    assert "last 24h" in row.detail and "last 7d" in row.detail and "last 30d" in row.detail
+    assert row.detail_hint
+    assert rep.spend_run_rate is not None
+    assert rep.spend_run_rate.scope == "key" and rep.spend_run_rate.basis == "api_ledger"
+
+
+@pytest.mark.asyncio
+async def test_fetch_usage_openai_oauth_only_never_gets_api_key_spend(ledger_env: Path) -> None:
+    now_ms = int(time.time() * 1000)
+    _write_calls(
+        ledger_env,
+        _steady_billed_rows(
+            "openai", now_ms, hours=48, hourly_usd=500.0, billing_basis=BASIS_SUBSCRIPTION
+        ),
+    )
+    async with _oauth_client() as client:
+        rep = await usage_mod.fetch_usage(
+            client,
+            "openai",
+            access_token=os.environ.get("LOP_TEST_FIXTURE_TOKEN", "fixture-test-token"),
+        )
+    assert rep is not None
+    ids = [lim.id for lim in rep.limits]
+    assert "openai:key-spend" not in ids
+    assert "openai:credits" in ids  # native OAuth limits preserved
+    assert rep.spend_run_rate is None
+
+
+@pytest.mark.asyncio
+async def test_fetch_usage_oauth_plus_api_key_spend_augments_and_dedupes(ledger_env: Path) -> None:
+    now_ms = int(time.time() * 1000)
+    _write_calls(ledger_env, _steady_billed_rows("openai", now_ms, hours=30, hourly_usd=4.0))
+    async with _oauth_client() as client:
+        rep = await usage_mod.fetch_usage(
+            client,
+            "openai",
+            access_token=os.environ.get("LOP_TEST_FIXTURE_TOKEN", "fixture-test-token"),
+        )
+        assert rep is not None
+        ids = [lim.id for lim in rep.limits]
+        assert "openai:credits" in ids and "openai:key-spend" in ids
+        assert rep.spend_run_rate is not None and rep.spend_run_rate.scope == "key"
+        # Idempotent augmentation: never appends a duplicate row or overwrites rate.
+        same = await usage_mod._augment_oauth_report_with_api_key_spend(rep, "openai")
+        assert sum(1 for lim in same.limits if lim.id == "openai:key-spend") == 1
+        # Native non-None spend_run_rate is never overwritten.
+        native_rate = SpendRunRate(1.0, 30.0, "account", "native", 2.0, rep.fetched_at)
+        rep.spend_run_rate = native_rate
+        again = await usage_mod._augment_oauth_report_with_api_key_spend(rep, "openai")
+        assert again.spend_run_rate == native_rate
+
+
+@pytest.mark.asyncio
+async def test_fetch_usage_openrouter_and_deepseek_native_never_overwritten(
+    ledger_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now_ms = int(time.time() * 1000)
+    _write_calls(
+        ledger_env,
+        _steady_billed_rows("openrouter", now_ms, hours=30, hourly_usd=50.0)
+        + _steady_billed_rows("deepseek", now_ms, hours=30, hourly_usd=50.0),
+    )
+
+    native_or = UsageReport(
+        provider="openrouter",
+        limits=[
+            UsageLimit(
+                id="openrouter:spend",
+                label="Key spend",
+                amount=UsageAmount(used=9187.0, unit="usd"),
+            )
+        ],
+        spend_run_rate=SpendRunRate(412.18, 12365.4, "key", "openrouter_counter", 5.0, now_ms),
+    )
+
+    async def fake_or(client: httpx.AsyncClient, secret: str) -> UsageReport:
+        return native_or
+
+    async def fake_ds(client: httpx.AsyncClient, secret: str) -> UsageReport:
+        return UsageReport(
+            provider="deepseek",
+            limits=[
+                UsageLimit(
+                    id="deepseek:balance:usd",
+                    label="Balance (USD)",
+                    amount=UsageAmount(remaining=50.0, unit="usd"),
+                )
+            ],
+        )
+
+    monkeypatch.setattr(usage_mod, "fetch_openrouter", fake_or)
+    monkeypatch.setattr(usage_mod, "fetch_deepseek_balance", fake_ds)
+    async with httpx.AsyncClient() as client:
+        or_rep = await usage_mod.fetch_usage(
+            client, "openrouter", api_key=os.environ.get("LOP_TEST_FIXTURE_KEY", "fixture-test-key")
+        )
+        ds_rep = await usage_mod.fetch_usage(
+            client, "deepseek", api_key=os.environ.get("LOP_TEST_FIXTURE_KEY", "fixture-test-key")
+        )
+    assert (
+        or_rep is not None
+        and or_rep.spend_run_rate is not None
+        and or_rep.spend_run_rate.basis == "openrouter_counter"
+    )
+    assert or_rep is native_or
+    assert "openrouter:key-spend" not in [lim.id for lim in or_rep.limits]
+    assert ds_rep is not None
+    assert "deepseek:key-spend" not in [lim.id for lim in ds_rep.limits]
+    assert ds_rep.spend_run_rate is None
+
+
+@pytest.mark.asyncio
+async def test_fetch_usage_oauth_failure_with_access_token_returns_none_anti_poison(
+    ledger_env: Path,
+) -> None:
+    now_ms = int(time.time() * 1000)
+    _write_calls(ledger_env, _steady_billed_rows("openai", now_ms, hours=30, hourly_usd=8.0))
+    async with _oauth_client(status=429) as client:
+        rep = await usage_mod.fetch_usage(
+            client,
+            "openai",
+            access_token=os.environ.get("LOP_TEST_FIXTURE_TOKEN", "fixture-test-token"),
+        )
+    assert rep is None, "ledger-only report must never overwrite last-good OAuth cache"
+
+
+@pytest.mark.asyncio
+async def test_fetch_usage_generic_metered_providers_and_vertex_access_token(
+    ledger_env: Path,
+) -> None:
+    now_ms = int(time.time() * 1000)
+    rows = []
+    for prov in ("mistral", "together", "bedrock", "groq"):
+        rows.extend(_steady_billed_rows(prov, now_ms, hours=28, hourly_usd=2.0))
+    rows.extend(_steady_billed_rows("google-vertex", now_ms, hours=28, hourly_usd=5.0))
+    _write_calls(ledger_env, rows)
+
+    async with httpx.AsyncClient() as client:
+        for prov in ("mistral", "together", "bedrock", "groq"):
+            rep = await usage_mod.fetch_usage(client, prov, api_key=f"key-for-{prov}")
+            assert rep is not None, prov
+            assert [lim.id for lim in rep.limits] == [f"{prov}:key-spend"]
+            assert rep.spend_run_rate is not None and rep.spend_run_rate.basis == "api_ledger"
+
+        # Vertex OAuth/SA tokens arrive as access_token with oauth_kind=None:
+        # metered cloud billing still works on them.
+        vrep = await usage_mod.fetch_usage(
+            client,
+            "google-vertex",
+            access_token=os.environ.get("LOP_TEST_FIXTURE_TOKEN", "fixture-test-token"),
+        )
+        assert vrep is not None
+        assert [lim.id for lim in vrep.limits] == ["google-vertex:key-spend"]
+
+        # Google AI Studio stays distinct from Vertex.
+        g_rep = await usage_mod.fetch_usage(
+            client, "google", api_key=os.environ.get("LOP_TEST_FIXTURE_KEY", "fixture-test-key")
+        )
+        assert g_rep is None or "google:key-spend" in [lim.id for lim in g_rep.limits]
+        assert g_rep is None  # no `google` rows written -> None, never $0.00 card
+
+        # Local providers never report metered cloud spend.
+        l_rep = await usage_mod.fetch_usage(
+            client, "ollama", api_key=os.environ.get("LOP_TEST_FIXTURE_KEY", "fixture-test-key")
+        )
+        assert l_rep is None
+
+
+def test_key_spend_rows_never_affect_health_binding_or_quota_notice() -> None:
+    now_ms = int(time.time() * 1000)
+    exhausted = UsageReport(
+        provider="openai",
+        fetched_at=now_ms,
+        limits=[
+            UsageLimit(
+                id="openai:5h",
+                label="5 hour",
+                amount=UsageAmount(used=100.0, limit=100.0, remaining=0.0, unit="percent"),
+                window="5h",
+                shared=True,
+            )
+        ],
+    )
+    spend_row = UsageLimit(
+        id="openai:key-spend",
+        label="API key spend",
+        amount=UsageAmount(used=99999.0, unit="usd"),
+        window="30d",
+        detail="$1 last 24h",
+        detail_hint="hint",
+    )
+    augmented = dataclasses.replace(exhausted, limits=[*exhausted.limits, spend_row])
+    assert usage_health(exhausted, "gpt-5", now_ms=now_ms) == usage_health(
+        augmented, "gpt-5", now_ms=now_ms
+    )
+    assert binding_limit(exhausted) == binding_limit(augmented)
+    assert collect_stats([exhausted]).exhausted == collect_stats([augmented]).exhausted
+    assert collect_stats([exhausted]).warning == collect_stats([augmented]).warning
+    assert spend_row.paid_usable() is False
+
+    # Quota notice unaffected by key-spend rows; api_key_present never silences non-plan splits.
+    v_base = evaluate_quota_notice(
+        provider="openai", model="gpt-5", reports=[exhausted], api_key_present=False, now_ms=now_ms
+    )
+    v_aug = evaluate_quota_notice(
+        provider="openai",
+        model="gpt-5",
+        reports=[augmented],
+        expected_identities=["acct1"],
+        api_key_present=True,
+        now_ms=now_ms,
+    )
+    assert v_base.state == v_aug.state
+
+
+@pytest.mark.parametrize("provider", ["radient", "openai", "anthropic"])
+def test_blocker1_dual_credential_oauth_depletion_not_silenced(provider: str) -> None:
+    now_ms = int(time.time() * 1000)
+    rep = UsageReport(
+        provider=provider,
+        fetched_at=now_ms,
+        identity="acct1",
+        limits=[
+            UsageLimit(
+                id=f"{provider}:balance",
+                label="Credit balance",
+                amount=UsageAmount(remaining=0.0, unit="usd"),
+                window="lifetime",
+                status="exhausted",
+            )
+        ],
+    )
+    verdict = evaluate_quota_notice(
+        provider=provider,
+        model=f"{provider}/model",
+        reports=[rep],
+        expected_identities=["acct1"],
+        api_key_present=True,
+        now_ms=now_ms,
+        radient_facts=RecoveryFacts(signed_in=True) if provider == "radient" else None,
+    )
+    assert verdict.state == "depleted", (provider, verdict.state)
+
+
+def test_blocker1_radient_unverified_keeps_resend_with_api_key_present() -> None:
+    now_ms = int(time.time() * 1000)
+    rep = UsageReport(
+        provider="radient",
+        fetched_at=now_ms,
+        identity="acct1",
+        limits=[
+            UsageLimit(
+                id="radient:balance",
+                label="Credit balance (USD)",
+                amount=UsageAmount(remaining=0.0, unit="usd"),
+                window="lifetime",
+                status="exhausted",
+            )
+        ],
+    )
+    verdict = evaluate_quota_notice(
+        provider="radient",
+        model="radient/auto",
+        reports=[rep],
+        expected_identities=["acct1"],
+        api_key_present=True,
+        now_ms=now_ms,
+        radient_facts=RecoveryFacts(
+            signed_in=True,
+            verification=VerificationFacts(email_verified=False, signup_grant="expired"),
+        ),
+        resend_available=True,
+    )
+    assert verdict.state == "unverified"
+    assert "resend_verification" in [a.id for a in verdict.actions]
+
+
+def test_generic_label_allowlists_and_serialization_roundtrips(ledger_env: Path) -> None:
+    from local_operator.i18n.keys import providers_openai as ko
+    from local_operator.i18n.keys import relay_shell as krs
+    from local_operator.i18n.messages import render_resolved
+
+    extra_label = render_resolved(ko.usage_extra_credits())
+    api_label = render_resolved(krs.usage_api_key_spend())
+    assert extra_label == "Extra credits"
+    assert api_label == "API key spend"
+
+    credits = UsageLimit(
+        id="openai:credits",
+        label=extra_label,
+        amount=UsageAmount(remaining=12.0, unit="credits"),
+        detail="~40 local messages",
+        detail_hint="Rough estimate hint",
+    )
+    spend = UsageLimit(
+        id="openai:key-spend",
+        label=api_label,
+        amount=UsageAmount(used=42.5, unit="usd"),
+        window="30d",
+        detail="$1 last 24h · $2 last 7d · $42.50 last 30d",
+        detail_hint=render_resolved(krs.usage_api_key_spend_hint()),
+    )
+    report = UsageReport(
+        provider="openai", limits=[credits, spend], fetched_at=int(time.time() * 1000)
+    )
+
+    # phone_usage_label allowlist: exact local strings pass, untrusted never do.
+    assert phone_usage_label(report, credits) == extra_label
+    assert phone_usage_label(report, spend) == api_label
+    evil_credits = dataclasses.replace(credits, label="Upstream workspace secret")
+    evil_spend = dataclasses.replace(spend, label="Upstream workspace secret")
+    assert phone_usage_label(report, evil_credits) is None
+    assert phone_usage_label(report, evil_spend) is None
+    wrong_id = dataclasses.replace(credits, id="openai:other")
+    assert phone_usage_label(report, wrong_id) is None
+
+    # asdict -> report_from_dict round-trip preserves label, detail and detail_hint.
+    for lim in (credits, spend):
+        restored = report_from_dict(dataclasses.asdict(report))
+        assert restored is not None
+        r_lim = next(x for x in restored.limits if x.id == lim.id)
+        assert (
+            r_lim.label == lim.label
+            and r_lim.detail == lim.detail
+            and r_lim.detail_hint == lim.detail_hint
+        )
+
+    # report_to_dict / report_from_dict + desktop UsageReports model_dump round-trip.
+    via_cache = report_from_dict(report_to_dict(report))
+    assert via_cache is not None
+    assert via_cache.limits[0].detail_hint == credits.detail_hint
+    assert via_cache.limits[1].detail_hint == spend.detail_hint
+
+    wire = UsageReports(**_usage_result([report], live=True)).model_dump()
+    assert wire["reports"][0]["limits"][1]["label"] == api_label
+    assert wire["reports"][0]["limits"][1]["detail_hint"] == spend.detail_hint
+    rebuilt = report_from_dict(wire["reports"][0])
+    assert rebuilt is not None
+    assert phone_usage_label(rebuilt, rebuilt.limits[1]) == api_label
+
+
+def test_fetch_openai_oauth_emits_localized_extra_credits_label() -> None:
+    payload = {
+        "plan_type": "plus",
+        "credits": {
+            "balance": 26.4,
+            "has_credits": True,
+            "unlimited": False,
+            "overage_limit_reached": False,
+            "approx_local_messages": [1240, 3890],
+            "approx_cloud_messages": [310, 970],
+        },
+        "spend_control": {"reached": False},
+    }
+
+    async def run() -> UsageReport | None:
+        async with _oauth_client(payload=payload) as client:
+            return await usage_mod.fetch_openai_oauth(client, "tok")
+
+    rep = asyncio.run(run())
+    assert rep is not None
+    row = next(lim for lim in rep.limits if lim.id == "openai:credits")
+    assert row.label == "Extra credits"
+    assert "~1,240–3,890" in row.detail and row.detail_hint
+    assert phone_usage_label(rep, row) == "Extra credits"
+
+
+@pytest.mark.parametrize(
+    "provider,model",
+    [("radient", "radient/auto"), ("openai", "gpt-5"), ("anthropic", "claude-sonnet-4")],
+)
+def test_dual_route_api_key_present_never_silences_oauth_depleted(
+    provider: str, model: str
+) -> None:
+    from local_operator.providers.quota_notice import evaluate_quota_notice
+    from local_operator.providers.radient_recovery import (
+        RecoveryFacts,
+        VerificationFacts,
+    )
+
+    now_ms = int(time.time() * 1000)
+    exhausted = UsageReport(
+        provider=provider,
+        limits=[
+            UsageLimit(
+                id=f"{provider}:5h",
+                label="5 hour",
+                amount=UsageAmount(used=100.0, limit=100.0, used_fraction=1.0, unit="percent"),
+                window="5h",
+                status="exhausted",
+            )
+        ],
+    )
+    facts = (
+        RecoveryFacts(signed_in=True, verification=VerificationFacts(email_verified=True))
+        if provider == "radient"
+        else None
+    )
+    verdict = evaluate_quota_notice(
+        provider=provider,
+        model=model,
+        reports=[exhausted],
+        now_ms=now_ms,
+        api_key_present=True,
+        radient_facts=facts,
+    )
+    assert verdict.state == "depleted", (provider, verdict.state)
+
+
+def test_radient_api_key_present_unverified_keeps_resend_action() -> None:
+    from local_operator.providers.quota_notice import evaluate_quota_notice
+    from local_operator.providers.radient_recovery import (
+        RecoveryFacts,
+        VerificationFacts,
+    )
+
+    verdict = evaluate_quota_notice(
+        provider="radient",
+        model="radient/auto",
+        reports=[
+            UsageReport(
+                provider="radient",
+                limits=[
+                    UsageLimit(
+                        id="radient:balance",
+                        label="Credit balance (USD)",
+                        amount=UsageAmount(remaining=0.0),
+                        window="lifetime",
+                        shared=True,
+                    )
+                ],
+            )
+        ],
+        now_ms=int(time.time() * 1000),
+        api_key_present=True,
+        radient_facts=RecoveryFacts(
+            signed_in=True,
+            verification=VerificationFacts(signup_grant="pending", email_verified=False),
+        ),
+        resend_available=True,
+    )
+    assert verdict.state == "unverified", verdict.state
+    assert "resend_verification" in [a.id for a in verdict.actions]

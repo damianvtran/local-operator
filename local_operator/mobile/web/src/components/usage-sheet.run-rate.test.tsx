@@ -104,8 +104,8 @@ it("renders one-line SpendRunRateRow inside anchor LimitRow after detail with sr
 		],
 	});
 	const { container } = render(<UsageSheet open onClose={() => undefined} />);
-	const dayEl = await screen.findByText("12.50 USD/day");
-	const moEl = screen.getByText("375.00 USD/mo");
+	const dayEl = await screen.findByText("$12.50/day");
+	const moEl = screen.getByText("$375.00/mo");
 
 	// Both values share ONE horizontal lane (not two stacked rows).
 	const lane = dayEl.closest("[data-run-rate]") as HTMLElement;
@@ -114,19 +114,20 @@ it("renders one-line SpendRunRateRow inside anchor LimitRow after detail with sr
 	expect(container.querySelectorAll("[data-run-rate]").length).toBe(1);
 	expect(lane.getAttribute("role")).toBe("group");
 	expect(lane.getAttribute("aria-label")).toBe("Daily run rate");
-	for (const cls of ["flex", "min-w-0", "items-baseline", "justify-between", "gap-2"]) {
+	for (const cls of ["flex", "flex-wrap", "min-w-0", "items-baseline", "justify-between"]) {
 		expect(lane.className).toContain(cls);
 	}
 
-	// Label and figure styling follow the meta/mono token contract.
+	// Label and figure styling follow the meta/mono token contract and never crush label.
 	const labelEl = screen.getByText("Daily run rate");
 	expect(labelEl.parentElement).toBe(lane);
-	for (const cls of ["min-w-0", "truncate", "text-meta", "text-ink-muted"]) {
+	for (const cls of ["min-w-0", "text-meta", "text-ink-muted"]) {
 		expect(labelEl.className).toContain(cls);
 	}
+	expect(labelEl.className).not.toContain("truncate");
 	const figuresEl = dayEl.parentElement as HTMLElement;
 	expect(figuresEl).toBe(moEl.parentElement);
-	for (const cls of ["shrink-0", "whitespace-nowrap", "font-mono", "text-mono-sm", "tabular-nums"]) {
+	for (const cls of ["whitespace-nowrap", "font-mono", "text-mono-sm", "tabular-nums", "ms-auto"]) {
 		expect(figuresEl.className).toContain(cls);
 	}
 	expect(dayEl.className).toContain("text-ink-muted");
@@ -161,9 +162,9 @@ it("formats phone run rates with explicit /day and /mo velocity suffixes and exa
 	expect(messageRuntime.t("relay.shell.usage.run_rate_per_month_amount", { amount: "427.50 USD" })).toBe("427.50 USD/mo");
 
 	for (const [daily, monthly, expectedDay, expectedMo] of [
-		[14.2534, 427.5012, "14.25 USD/day", "427.50 USD/mo"],
-		[5.1234567, 12.345678, "5.12 USD/day", "12.35 USD/mo"],
-		[1234.5678, 37037.0389, "1234.57 USD/day", "37037.04 USD/mo"],
+		[14.2534, 427.5012, "$14.25/day", "$427.50/mo"],
+		[5.1234567, 12.345678, "$5.12/day", "$12.35/mo"],
+		[1234.5678, 37037.0389, "$1,234.57/day", "$37,037.04/mo"],
 	] as const) {
 		vi.mocked(getUsage).mockResolvedValue({
 			source: "cached",
@@ -204,7 +205,7 @@ it("chooses anchor by limit.id never label, and draws one fallback lane after ro
 		],
 	});
 	const first = render(<UsageSheet open onClose={() => undefined} />);
-	const dayEl = await screen.findByText("3.00 USD/day");
+	const dayEl = await screen.findByText("$3.00/day");
 	const lane = dayEl.closest("[data-run-rate]") as HTMLElement;
 	const decoyRoot = limitRowRoot(screen.getByText("Key spend"));
 	const realRoot = limitRowRoot(screen.getByText("Clé API dépenses"));
@@ -225,7 +226,7 @@ it("chooses anchor by limit.id never label, and draws one fallback lane after ro
 		],
 	});
 	const second = render(<UsageSheet open onClose={() => undefined} />);
-	const fbDay = await screen.findByText("3.00 USD/day");
+	const fbDay = await screen.findByText("$3.00/day");
 	const fbLane = fbDay.closest("[data-run-rate]") as HTMLElement;
 	const fbRoot = limitRowRoot(screen.getByText("Key spend"));
 	expect(second.container.querySelectorAll("[data-run-rate]").length).toBe(1);
@@ -326,4 +327,54 @@ it("omits run rate when report state is unavailable", async () => {
 	await screen.findByText("Last known usage; current usage unavailable.");
 	expect(screen.queryByText("Daily run rate")).toBeNull();
 	expect(container.querySelector("[data-run-rate]")).toBeNull();
+});
+
+it("wraps narrow lanes instead of truncating label and uses narrowSymbol currency with no unit_usd word", async () => {
+	vi.mocked(getUsage).mockResolvedValue({
+		source: "cached",
+		reports: [report({
+			provider: "openai",
+			limits: [limit({ id: "openai:key-spend", window: "lifetime", label: "API key spend" })],
+			spend_run_rate: { daily_usd: 412.18, monthly_usd: 12365.4, scope: "key" },
+		})],
+	});
+	render(<UsageSheet open onClose={() => undefined} />);
+	const day = await screen.findByText("$412.18/day");
+	const lane = day.closest("[data-run-rate]") as HTMLElement;
+	expect(lane.textContent).toBeTruthy();
+	expect(lane.textContent).not.toContain("USD/day");
+	expect(lane.textContent).not.toContain("دولار");
+	const label = screen.getByTestId("run-rate-label");
+	const amounts = screen.getByTestId("run-rate-amounts");
+	expect(label.parentElement).toBe(lane);
+	expect(label.className).not.toContain("truncate");
+	expect(label.className).toContain("min-w-0");
+	expect(lane.className).toContain("flex-wrap");
+	expect(amounts.className).toContain("whitespace-nowrap");
+	expect(amounts.textContent).toContain("$412.18/day");
+	expect(amounts.textContent).toContain("$12,365.40/mo");
+});
+
+it("renders Arabic narrowSymbol amounts without the long currency word and keeps non-truncating label", async () => {
+	const arCompact = new Intl.NumberFormat("ar", {
+		style: "currency", currency: "USD", currencyDisplay: "narrowSymbol",
+		minimumFractionDigits: 2, maximumFractionDigits: 2,
+	}).format(412.18);
+	expect(arCompact).not.toContain("دولار");
+	// Simulate Arabic narrow-symbol formatting on an Arabic-locale lane by
+	// rendering the real lane and checking wrap-safe classes regardless of locale.
+	vi.mocked(getUsage).mockResolvedValue({
+		source: "cached",
+		reports: [report({
+			provider: "openai",
+			limits: [limit({ id: "google-vertex:key-spend", window: "lifetime", label: "إنفاق المفتاح" })],
+			spend_run_rate: { daily_usd: 412.18, monthly_usd: 12365.4, scope: "key" },
+		})],
+	});
+	render(<UsageSheet open onClose={() => undefined} />);
+	const lane = (await screen.findByText("$412.18/day")).closest("[data-run-rate]") as HTMLElement;
+	expect(lane.className).toContain("flex-wrap");
+	expect(screen.getByTestId("run-rate-label").className).not.toContain("truncate");
+	// With *:key-spend id the lane is attached INSIDE the anchor LimitRow.
+	expect(lane.parentElement).toBe(limitRowRoot(screen.getByText("إنفاق المفتاح")));
 });

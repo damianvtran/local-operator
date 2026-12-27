@@ -289,7 +289,9 @@ def test_run_rate_compact_widths_75_55_and_two_row_fallback_35() -> None:
     assert cell_len(day_row.rstrip()) <= 35
     assert cell_len(mo_row.rstrip()) <= 35
     assert di not in narrow.details and mi not in narrow.details
-    assert di + 1 in narrow.cuts and mi + 1 in narrow.cuts
+    # Narrow 2-row lane is atomic with its anchor meter: single closing cut after
+    # both lane rows, never a cut between meter and lane or inside the lane.
+    assert di + 1 not in narrow.cuts and mi + 1 in narrow.cuts
     assert "Estimated from" not in "\n".join(ntexts)
 
 
@@ -419,3 +421,250 @@ async def test_panel_compose_width_75_detail_untruncated_end_to_end() -> None:
         assert any(
             "Daily run rate" in r and "412.18 USD/day" in r and "12365.40 USD/mo" in r for r in rows
         ), rows
+
+
+# ---------------------------------------------------------------------------
+# Designer remediation D1 / D2 / D6 / D7 regressions
+# ---------------------------------------------------------------------------
+
+
+def _d1_d2_reports(fr: bool = False) -> list[UsageReport]:
+    import time
+
+    now_ms = int(time.time() * 1000)
+    rr_key = SpendRunRate(14.25, 427.50, "key", "openrouter_counter", 5.0, now_ms)
+    rr_ledger = SpendRunRate(8.5, 255.0, "key", "api_ledger", 6.0, now_ms)
+    rr_acct = SpendRunRate(20.0, 600.0, "account", "radient_spend_series", 10.0, now_ms)
+    est_detail = (
+        "Environ 120–180 messages locaux · Environ 40–60 messages cloud"
+        if fr
+        else "~120–180 local messages · ~40–60 cloud messages"
+    )
+    key_label = "Clé API spend (clé)" if fr else "API key spend"
+    or_rep = _openrouter_report(rr_key)
+    or_rep.fetched_at = now_ms
+    return [
+        or_rep,
+        UsageReport(
+            provider="radient",
+            fetched_at=now_ms,
+            limits=[
+                UsageLimit(
+                    id="radient:balance",
+                    label="Credit balance (USD)",
+                    amount=UsageAmount(remaining=42.5, unit="usd"),
+                    window="lifetime",
+                    status="ok",
+                ),
+                UsageLimit(
+                    id="radient:key-spend",
+                    label="Key spend",
+                    amount=UsageAmount(used=123.45, unit="usd"),
+                    window="30d",
+                    detail="$4.50 last 24h · $30.10 last 7d · $45.00 last 30d",
+                ),
+            ],
+            spend_run_rate=None,
+        ),
+        UsageReport(
+            provider="radient",
+            fetched_at=now_ms,
+            limits=[
+                UsageLimit(
+                    id="radient:user-spend",
+                    label="Your spend",
+                    amount=UsageAmount(used=1200.0, unit="usd"),
+                    window="lifetime",
+                    detail="$50.00 last 24h · $350.00 last 7d · $1500.00 last 30d",
+                ),
+            ],
+            spend_run_rate=rr_acct,
+        ),
+        UsageReport(
+            provider="openai",
+            fetched_at=now_ms,
+            limits=[
+                UsageLimit(
+                    id="openai:credits",
+                    label="Extra credits",
+                    amount=UsageAmount(remaining=62500.0, unit="credits"),
+                    window="lifetime",
+                    status="unknown",
+                    detail=est_detail,
+                ),
+            ],
+        ),
+        UsageReport(
+            provider="google",
+            fetched_at=now_ms,
+            limits=[
+                UsageLimit(
+                    id="google:key-spend",
+                    label=key_label,
+                    amount=UsageAmount(used=31.0, unit="usd"),
+                    window="lifetime",
+                    status="unknown",
+                    detail="$2.00 last 24h · $14.00 last 7d · $31.00 last 30d",
+                ),
+            ],
+            spend_run_rate=rr_ledger,
+        ),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "size,fr",
+    [
+        ((80, 30), False),
+        ((64, 28), False),
+        ((120, 36), False),
+        ((64, 28), True),
+    ],
+)
+async def test_d1_d2_details_reachable_and_anchor_never_detached(
+    size: tuple[int, int], fr: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pin D1 (details reachable across scroll, never crowded out by blanks)
+    and D2 (run-rate lane never leads a window slice without its anchor meter)."""
+    import local_operator.tui.widgets.usage_panel as up
+
+    if fr:
+        real_t = up._t
+
+        def fake_t(msg: object) -> str:
+            code = getattr(msg, "code", "")
+            if code == "tui.usage.daily_run_rate":
+                return "Rythme quotidien estimé"
+            if code == "tui.usage.monthly_run_rate":
+                return "Rythme mensuel estimé"
+            return real_t(msg)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(up, "_t", fake_t)
+
+    reports = _d1_d2_reports(fr=fr)
+    expected_details = [
+        "$382.94 today · $1097.60 this week · $2176.01 this month",
+        "$4.50 last 24h · $30.10 last 7d · $45.00 last 30d",
+        "$50.00 last 24h · $350.00 last 7d · $1500.00 last 30d",
+        (
+            "Environ 120–180 messages locaux · Environ 40–60 messages cloud"
+            if fr
+            else "~120–180 local messages · ~40–60 cloud messages"
+        ),
+        "$2.00 last 24h · $14.00 last 7d · $31.00 last 30d",
+    ]
+
+    async with _panel_app(size=size) as panel:
+        panel.show_reports(reports)
+        panel._offset = 0
+        panel._repaint()
+        max_off = panel._max_offset()
+
+        # D1: on compact viewports, every detail reachable at some scroll offset.
+        # When budget fits all informative rows it must be visible on FIRST paint.
+        seen_texts: list[str] = []
+        initial_body = panel._body()
+        panel._offset = 0
+        panel._repaint()
+        _init_win, _ = panel._window_rows(initial_body, panel._body_budget())
+        assert any(
+            i in initial_body.details for i in panel._window_content_rows
+        ), f"D1 regression: initial paint at {size} painted 0 details"
+        for off in range(max_off + 1):
+            panel._offset = off
+            panel._repaint()
+            body = panel._body()
+            window, _ = panel._window_rows(body, panel._body_budget())
+            seen_texts.extend(line.plain for line in window)
+            # D2: for every body line index chosen into this window (including any
+            # painted details), a lane row must NEVER be the first informative row
+            # of its block in the window without its preceding anchor meter/detail.
+            chosen_body = panel._window_content_rows
+            chosen_set = set(chosen_body)
+            for idx in chosen_body:
+                if idx in body.lanes:
+                    prev = idx - 1
+                    while prev >= 0 and (
+                        prev in body.lanes
+                        or prev in body.details
+                        or not body.lines[prev].plain.strip()
+                    ):
+                        prev -= 1
+                    prev_txt = body.lines[prev].plain if prev >= 0 else None
+                    assert prev in chosen_set, (
+                        f"lane {idx} detached at off {off}: "
+                        f"{body.lines[idx].plain!r} vs prev {prev_txt!r}"
+                    )
+
+        joined = "\n".join(seen_texts)
+        for detail in expected_details:
+            needle = detail.split(" · ")[0]
+            assert (
+                needle in joined
+            ), f"detail {detail!r} unreachable across offsets (max_off={max_off}):\n{joined}"
+
+
+def test_d2_generic_key_spend_anchor_and_d6_indent() -> None:
+    now_ms = 1_790_000_000_000
+    rr = SpendRunRate(8.5, 255.0, "key", "api_ledger", 6.0, now_ms)
+    detail = "$2.00 last 24h · $14.00 last 7d · $31.00 last 30d"
+    for provider in ("openai", "google", "google-vertex", "mistral"):
+        body = build_usage_body(
+            [
+                UsageReport(
+                    provider=provider,
+                    limits=[
+                        UsageLimit(
+                            id=f"{provider}:key-spend",
+                            label="API key spend",
+                            amount=UsageAmount(used=31.0, unit="usd"),
+                            window="lifetime",
+                            status="unknown",
+                            detail=detail,
+                        )
+                    ],
+                    spend_run_rate=rr,
+                )
+            ],
+            width=64,
+            now_ms=now_ms,
+        )
+        texts = [line.plain for line in body.lines]
+        m = next(i for i, t in enumerate(texts) if "API key spend" in t)
+        d = next(i for i, t in enumerate(texts) if "$2.00 last 24h" in t)
+        lane = next(i for i, t in enumerate(texts) if "8.50 USD/day" in t)
+        assert m < d < lane == d + 1
+        # D6: TIER_INDENT two-space alignment on lane row, aligned with detail above.
+        assert texts[lane].startswith("  ") and not texts[lane].startswith("   ")
+        assert texts[d].startswith("  ") and texts[lane][2:].lstrip().startswith("Daily run rate")
+        # D2: only ONE cut after the lane — never between meter/detail and lane.
+        assert d not in body.cuts and m not in body.cuts and (lane + 1) in body.cuts
+        assert lane in body.lanes
+
+    # D7: 64-col detail trims whole trailing segment at ` · ` boundary when needed.
+    long_detail = (
+        "$382.94 last 24h today · $1097.60 last 7d this week · $2176.01 last 30d this month"
+    )
+    body64 = build_usage_body(
+        [
+            UsageReport(
+                provider="openrouter",
+                limits=[
+                    UsageLimit(
+                        id="openrouter:spend",
+                        label="Key spend",
+                        amount=UsageAmount(used=9187.69, unit="usd"),
+                        detail=long_detail,
+                    )
+                ],
+            )
+        ],
+        width=64,
+        now_ms=now_ms,
+    )
+    drow = next(line.plain for line in body64.lines if "382.94" in line.plain)
+    assert cell_len(drow.rstrip()) <= 64
+    assert drow.rstrip().endswith("…")
+    # Segment boundary respected: never cuts inside "this month".
+    assert "this m…" not in drow and "this we…" not in drow

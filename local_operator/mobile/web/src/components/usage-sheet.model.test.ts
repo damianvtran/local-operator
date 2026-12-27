@@ -268,6 +268,25 @@ describe("runRateAnchorId", () => {
 		expect(runRateAnchorId(radientOnly, keyRate)).toBe("radient:key-spend");
 	});
 
+	it("falls back to the first :key-spend row in row order for generic API-key providers", () => {
+		const openaiOnly = rows([
+			limit({ id: "openai:balance", label: "Extra credits", detail: "12 credits" }),
+			limit({ id: "openai:key-spend", label: "API key spend", detail: "$1 last 24h" }),
+		]);
+		expect(runRateAnchorId(openaiOnly, keyRate)).toBe("openai:key-spend");
+
+		const vertex = rows([
+			limit({ id: "google-vertex:key-spend", label: "Translated vertex spend" }),
+		]);
+		expect(runRateAnchorId(vertex, keyRate)).toBe("google-vertex:key-spend");
+
+		const multi = rows([
+			limit({ id: "mistral:key-spend", label: "First in row order" }),
+			limit({ id: "openai:key-spend", label: "Second" }),
+		]);
+		expect(runRateAnchorId(multi, keyRate)).toBe("mistral:key-spend");
+	});
+
 	it("anchors account scope to radient:user-spend, else first non-blank detail id, else null", () => {
 		const oauth = rows([
 			limit({ id: "radient:balance", label: "Credit balance (USD)", detail: "$100 paid" }),

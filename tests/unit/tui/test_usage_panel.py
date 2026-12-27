@@ -460,7 +460,7 @@ def test_an_annotation_stays_within_body_width_without_meter_ink_cap() -> None:
             assert cell_len(detail.plain.rstrip()) <= width, (width, detail.plain)
             assert detail_idx in body.details
             assert "Balance (" in lines[detail_idx - 1].plain
-            assert detail.style.color == muted_color
+            assert isinstance(detail.style, Style) and detail.style.color == muted_color
             # Full body width fits the complete detail (34-35 indented cells)
             # even where the meter's own ink stops well before it.
             assert detail.plain.rstrip() == f"  {full}", (width, detail.plain)

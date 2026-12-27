@@ -7,6 +7,7 @@ import math
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -30,7 +31,7 @@ assert FIXTURE.stat().st_size < 400_000
 
 
 @pytest.mark.parametrize("vector", VECTORS, ids=lambda v: v["name"])
-def test_golden_vector_parity(vector: dict) -> None:
+def test_golden_vector_parity(vector: dict[str, Any]) -> None:
     got = estimate_spend_run_rate(vector["segments"], vector["t_ref"], **vector["options"])
     expected = vector["expected"]
     if expected is None:

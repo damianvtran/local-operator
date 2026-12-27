@@ -51,6 +51,14 @@ def usage_amount_unknown() -> Msg:
     return Msg("relay.shell.usage.amount_unknown", {})
 
 
+def usage_api_key_spend() -> Msg:
+    return Msg("relay.shell.usage.api_key_spend", {})
+
+
+def usage_api_key_spend_hint() -> Msg:
+    return Msg("relay.shell.usage.api_key_spend_hint", {})
+
+
 def usage_as_of(*, value: datetime) -> Msg:
     return Msg("relay.shell.usage.as_of", {"value": value})
 
@@ -89,6 +97,10 @@ def usage_countdown_minutes(*, minutes: int | float) -> Msg:
 
 def usage_daily_run_rate() -> Msg:
     return Msg("relay.shell.usage.daily_run_rate", {})
+
+
+def usage_detail_hint_label() -> Msg:
+    return Msg("relay.shell.usage.detail_hint_label", {})
 
 
 def usage_eligibility_unknown() -> Msg:

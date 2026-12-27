@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import math
 import sqlite3
+from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -50,7 +51,7 @@ def isolated_config(tmp_path, monkeypatch):
 
 
 def _seed_or_anchors(
-    db: Path, key: str, points: list[tuple[float, float]], kind: str = "poll"
+    db: Path, key: str, points: Sequence[tuple[float, float]], kind: str = "poll"
 ) -> None:
     conn = srr._open_history_db(db, 5.0)
     try:

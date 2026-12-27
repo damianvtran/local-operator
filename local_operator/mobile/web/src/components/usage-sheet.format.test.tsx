@@ -221,23 +221,24 @@ it("falls back to Lifetime window label when daemon omits label (older daemon)",
 	expect(screen.queryByText("Credits balance")).toBeNull();
 });
 
-it("keeps run-rate labels truncating and figures nowrap on one attached row", async () => {
+it("keeps run-rate labels uncrushed and figures nowrap on a wrapping attached row", async () => {
 	select("en", false);
 	load([
 		{ ...base, id: "openrouter:spend", window: "lifetime", label: "Key spend", detail: "$382.94 today · $1097.60 this week · $2176.01 this month", amount: { ...base.amount, used: 9187.69, unit: "usd" } },
 		{ ...base, id: "openrouter:total-spend", window: "lifetime", label: "Total spend", amount: { ...base.amount, used: 42399.18, unit: "usd" } },
 	], undefined, { provider: "openrouter", spend_run_rate: { daily_usd: 412.184, monthly_usd: 12365.409, scope: "key" } });
-	const day = await screen.findByText("412.18 USD/day");
-	const mo = screen.getByText("12365.41 USD/mo");
+	const day = await screen.findByText("$412.18/day");
+	const mo = screen.getByText("$12,365.41/mo");
 	const lane = day.closest("[data-run-rate]") as HTMLElement;
 	expect(lane).toBeTruthy();
 	expect(mo.closest("[data-run-rate]")).toBe(lane);
 	const label = screen.getByText("Daily run rate");
-	expect(label.className).toContain("truncate");
+	expect(label.className).not.toContain("truncate");
 	expect(label.className).toContain("min-w-0");
+	expect(lane.className).toContain("flex-wrap");
 	const figures = day.parentElement as HTMLElement;
 	expect(figures.className).toContain("whitespace-nowrap");
-	expect(figures.className).toContain("shrink-0");
+	expect(figures.className).toContain("ms-auto");
 	expect(figures.className).toContain("tabular-nums");
 	// Attached inside Key spend's LimitRow after its full detail line, before Total spend.
 	const detail = screen.getByText("$382.94 today · $1097.60 this week · $2176.01 this month");

@@ -737,12 +737,12 @@ def test_a_provider_without_a_fetcher_shows_nothing() -> None:
     verdict's ``usage_supported`` gate refuses to look at it. ``openai`` is
     deliberately NOT the example — its OAuth route has a fetcher, so a
     ChatGPT-login user in a spent window DOES earn a notice; the no-route
-    examples are API-key-only providers like ``google``.
+    examples are providers with no usage route at all, like ``groq``.
     """
-    assert usage_module.usage_supported("google") is False
-    controller = QuotaController(reports=[_report("google", _balance_limit(0.0))])
+    assert usage_module.usage_supported("groq") is False
+    controller = QuotaController(reports=[_report("groq", _balance_limit(0.0))])
     assert (
-        quota_notice_line(QuotaSession("google", "gemini-3-pro"), controller, now_ms=NOW_MS) is None
+        quota_notice_line(QuotaSession("groq", "llama-3.3-70b"), controller, now_ms=NOW_MS) is None
     )
 
 

@@ -446,11 +446,19 @@ def test_routed_meta_route_is_never_free() -> None:
 
 
 def test_provider_without_a_fetcher_is_not_applicable() -> None:
-    """API-key google/anthropic/openai/mistral/xai can never warn pre-emptively."""
+    """Providers with no usage route at all can never warn pre-emptively.
+
+    ``groq`` has no registry definition or dispatch entry; ``google`` now reports
+    local metered API-key spend rows (non-meters), so the no-fetcher pin uses a
+    provider that truly has neither a native nor a ledger route.
+    """
+    from local_operator.providers.usage import usage_supported
+
+    assert usage_supported("groq") is False
     verdict = evaluate_quota_notice(
-        provider="google",
-        model="gemini-3-pro",
-        reports=[_report("google", _balance_row(0.0))],
+        provider="groq",
+        model="llama-3.3-70b-versatile",
+        reports=[_report("groq", _balance_row(0.0))],
         now_ms=NOW_MS,
     )
     assert verdict.state == "not_applicable"

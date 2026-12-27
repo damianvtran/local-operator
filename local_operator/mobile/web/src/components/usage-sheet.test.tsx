@@ -60,10 +60,10 @@ it("renders an attached run-rate lane without altering row figures or card bindi
 		spend_run_rate: { daily_usd: 14.25, monthly_usd: 427.5, scope: "key" },
 	})]));
 	render(<UsageSheet open onClose={() => undefined} />);
-	const day = await screen.findByText("14.25 USD/day");
+	const day = await screen.findByText("$14.25/day");
 	const lane = day.closest("[data-run-rate]") as HTMLElement;
 	expect(lane).toBeTruthy();
-	expect(day.parentElement?.textContent).toContain("427.50 USD/mo");
+	expect(day.parentElement?.textContent).toContain("$427.50/mo");
 	const detail = screen.getByText("$10.00 today · $40.00 this week · $120.00 this month");
 	expect(detail.parentElement).toBe(lane.parentElement);
 	expect(lane.parentElement?.lastElementChild).toBe(lane);
@@ -71,7 +71,11 @@ it("renders an attached run-rate lane without altering row figures or card bindi
 	expect(screen.queryByText("Monthly run rate")).toBeNull();
 });
 
-it("exposes detail_hint as the detail line title tooltip without painting extra text", async () => {
+it("makes detail_hint touch-discoverable via toggle with aria-expanded, and omits button without hint", async () => {
+	messageRuntime.registerBundle("relay.shell", "en", {
+		...BUNDLED_OWNED["relay.shell"].en,
+		"relay.shell.usage.detail_hint_label": "What this means",
+	});
 	const hint = "Rough estimate from OpenAI of how many messages your remaining extra credits can buy.";
 	const detailText = "~15,625–81,250 local messages · ~1,200–3,000 cloud tasks";
 	vi.mocked(getUsage).mockResolvedValue(envelope([report({
@@ -84,8 +88,25 @@ it("exposes detail_hint as the detail line title tooltip without painting extra 
 	render(<UsageSheet open onClose={() => undefined} />);
 	const detailEl = await screen.findByText(detailText);
 	expect(detailEl.getAttribute("title")).toBe(hint);
-	expect(screen.queryByText(hint)).toBeNull();
+	expect(screen.queryByTestId("detail-hint")).toBeNull();
 	expect(screen.getByText("plain detail").hasAttribute("title")).toBe(false);
+
+	// Accessible button with translated aria-label and SVG aria-hidden icon.
+	const btn = screen.getByRole("button", { name: "What this means" });
+	expect(btn.getAttribute("type")).toBe("button");
+	expect(btn.getAttribute("aria-expanded")).toBe("false");
+	expect(btn.querySelector("svg")?.getAttribute("aria-hidden")).toBe("true");
+
+	// Tap opens inline hint text and flips aria-expanded; second tap closes it.
+	fireEvent.click(btn);
+	expect(btn.getAttribute("aria-expanded")).toBe("true");
+	expect(screen.getByTestId("detail-hint").textContent).toBe(hint);
+	fireEvent.click(btn);
+	expect(btn.getAttribute("aria-expanded")).toBe("false");
+	expect(screen.queryByTestId("detail-hint")).toBeNull();
+
+	// Row without detail_hint renders no hint toggle button.
+	expect(screen.getAllByTestId("detail-hint-toggle").length).toBe(1);
 });
 
 it("paints the cached GET, then refreshes unforced on open", async () => {
