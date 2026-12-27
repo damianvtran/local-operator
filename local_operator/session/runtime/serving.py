@@ -65,7 +65,7 @@ from local_operator.harness.approval import (
 from local_operator.harness.approval import (
     LOOSENING_REFUSED_NOTICE as _LOOSENING_REFUSED_NOTICE,
 )
-from local_operator.harness.approval import MUSIC_UPLOAD_GATE
+from local_operator.harness.approval import ACCOUNT_PROFILE_GATE, MUSIC_UPLOAD_GATE
 from local_operator.harness.approval import (
     REARM_KEPT_BY_AUTO_NOTICE as _REARM_KEPT_BY_AUTO_NOTICE,
 )
@@ -74,6 +74,10 @@ from local_operator.harness.approval import (
 )
 from local_operator.harness.approval import transition_authority
 from local_operator.harness.jobs import TRAJECTORY_SEQ_KEY
+from local_operator.harness.profile_gate_context import (
+    current_gate_proposal_ids,
+    note_explicit_gate_denial,
+)
 from local_operator.harness.rows import user_row_text
 from local_operator.harness.types import (
     AgentEndEvent,
@@ -812,6 +816,25 @@ def _origin_kwargs(fn: Any, mesh_origin: Mapping[str, Any] | None) -> dict[str, 
     except (TypeError, ValueError):
         return {}
     return {"mesh_origin": dict(mesh_origin)} if accepts else {}
+
+
+_PROFILE_RECONCILE_INTERVAL_S = 1.2
+_PROPOSAL_ID_PATTERN = re.compile(r"pp_[0-9a-f]{16}")
+
+
+def _proposals_dir_mtime_ns(root: Path) -> int | None:
+    try:
+        from local_operator.profile_proposals import proposals_dir
+
+        return proposals_dir(root).stat().st_mtime_ns
+    except OSError:
+        return None
+
+
+def _load_stored_proposal_records(root: Path, ids: list[str]) -> dict[str, dict[str, Any] | None]:
+    from local_operator import profile_proposals as P
+
+    return {pid: P.stored_record(root, pid) for pid in ids}
 
 
 async def _reconcile_asks_for_rpc(session: Any) -> None:
@@ -1778,6 +1801,16 @@ class ServingSessionHandle(SessionHandle):
         # state: the queue stays the single owner of settled state and this map
         # only answers "did MY OWN id already settle, just now".
         self._settled_futures: dict[str, tuple[float, Any]] = {}
+        #: Explicit human Deny (approved=False from approval_answer RPC) only —
+        #: never timeout/abort/stop/auto-switch. Consumed once by the card.
+        self._explicit_gate_denials: dict[str, float] = {}
+        #: Proposal-gate / proposal-ask reconcile state. The poller task exists
+        #: ONLY while >=1 proposal-bound gate or pp_-referencing open ask lives.
+        self._proposal_reconcile_task: asyncio.Task[None] | None = None
+        self._proposal_reconcile_wake: asyncio.Event | None = None
+        self._proposal_reconcile_last_fp: int | None = None
+        self._proposal_reconcile_forced: bool = False
+        self._reconciled_proposal_asks: dict[str, None] = {}
         # request_id -> the AskQuestion.id the harness is waiting on (the
         # answer map's key — see ask_gate).
         self._pending_question_ids: dict[str, str] = {}
@@ -2099,6 +2132,7 @@ class ServingSessionHandle(SessionHandle):
             # by request_id (pop_pending) is what keeps them independent — one
             # answered card must not dismiss the sibling that is still waiting.
             notice = bridge_card_notice(self._session) if latched else ""
+            proposal_ids = current_gate_proposal_ids()
             self._fold.push_pending(
                 approval_pending_request(
                     request_id=request_id,
@@ -2107,6 +2141,7 @@ class ServingSessionHandle(SessionHandle):
                     taint_raised=bool(taint_raised),
                     bridge_latched=latched,
                     bridge_notice=notice,
+                    profile_proposal_ids=(list(proposal_ids) if proposal_ids else None),
                 )
             )
             self._notify()
@@ -2125,6 +2160,8 @@ class ServingSessionHandle(SessionHandle):
             timeout_s: float | None = None
             try:
                 await self._raise_gate_item("approval", tool_name, description, request_id)
+                if proposal_ids or tool_name == ACCOUNT_PROFILE_GATE:
+                    self._request_profile_reconcile_schedule(immediate=True)
                 # Read ONCE, here: `asyncio.wait_for` fixes its deadline when the
                 # wait begins, so this is the wait that applies even if a surface
                 # attaches later and flips the policy (see `_record_gate_timeout`).
@@ -2133,7 +2170,12 @@ class ServingSessionHandle(SessionHandle):
                     evidence := sys.modules.get("local_operator.guard.approval_evidence")
                 ):
                     evidence.gate_result(self._session, automatic=False)
-                return await asyncio.wait_for(future, timeout=timeout_s)
+                approved_answer = await asyncio.wait_for(future, timeout=timeout_s)
+                if not approved_answer:
+                    denials = getattr(self, "_explicit_gate_denials", None)
+                    if denials is not None and denials.pop(request_id, None) is not None:
+                        note_explicit_gate_denial()
+                return approved_answer
             except TimeoutError:
                 await self._record_gate_timeout(tool_name, description, waited_s=timeout_s or 0.0)
                 return False
@@ -2143,6 +2185,9 @@ class ServingSessionHandle(SessionHandle):
                 # cancel() leaves an answer that already landed untouched.
                 future.cancel()
                 self._pending_futures.pop(request_id, None)
+                denials = getattr(self, "_explicit_gate_denials", None)
+                if denials is not None:
+                    denials.pop(request_id, None)
                 # An Auto switch may already have withdrawn this card. Its
                 # delayed cleanup must not erase a surviving sibling's claim.
                 if self._fold.pop_pending(request_id):
@@ -2281,6 +2326,10 @@ class ServingSessionHandle(SessionHandle):
         # A closed owner gate stays closed even to a previously granted purpose.
         setattr(approval_gate, "guard_friction_allowed", lambda: not self._gates_closed_for_exit)
         self._session.set_approval_handler(approval_gate)
+        self._session._profile_proposal_reconcile_hook = (
+            self._request_profile_reconcile_schedule
+        )
+        self._request_profile_reconcile_schedule(immediate=False)
         self._watch_bridge_latch()
         self._install_ask_surface(ask_gate)
 
@@ -2447,6 +2496,8 @@ class ServingSessionHandle(SessionHandle):
             logger.debug("ask: could not install the wire fold", exc_info=True)
         self._sync_queued_ask_pending(outstanding_count)
         self._publish_pending_gate()
+        if rows:
+            self._request_profile_reconcile_schedule(immediate=False)
         if self._on_projection is not None:
             self._on_projection()
 
@@ -2984,6 +3035,7 @@ class ServingSessionHandle(SessionHandle):
         self._unsubscribe_admitted_commands()
         self._command_reservations.clear()
         self._accepted_steers.clear()
+        self._cancel_proposal_reconcile_task()
         self._deny_pending_gates()
         gate_clear = self._gate_clear_task
         if gate_clear is not None and not gate_clear.done():
@@ -4476,7 +4528,12 @@ class ServingSessionHandle(SessionHandle):
             settled.pop(min(settled, key=lambda k: settled[k][0]), None)
 
     async def _resolve_pending(
-        self, request_id: str, value: Any, *, kind: Literal["approval", "ask"]
+        self,
+        request_id: str,
+        value: Any,
+        *,
+        kind: Literal["approval", "ask"],
+        explicit: bool = False,
     ) -> None:
         """Atomically reserve and settle one gate of the named kind on its owning loop."""
         # THE GATE PATH NEEDS THE REFUSAL TOO (review round 2, UX U8). This is the
@@ -4518,6 +4575,14 @@ class ServingSessionHandle(SessionHandle):
                     return
                 receipt.set_exception(ValueError("that prompt is no longer waiting"))
                 return
+            if explicit and kind == "approval" and value is False:
+                # Record BEFORE set_result: the waiter can wake on the very
+                # next loop tick before approval_answer resumes.
+                denials = getattr(self, "_explicit_gate_denials", None)
+                if denials is not None:
+                    denials[request_id] = time.monotonic()
+                    while len(denials) > self._SETTLED_FUTURE_MAX:
+                        denials.pop(next(iter(denials)), None)
             try:
                 future.set_result(value)
             except (InvalidStateError, TypeError):
@@ -4528,6 +4593,318 @@ class ServingSessionHandle(SessionHandle):
 
         self._loop.call_soon_threadsafe(settle)
         await asyncio.wrap_future(receipt)
+
+    # -- profile proposal cross-surface reconcile -------------------------------
+
+    def _proposal_root(self) -> Path | None:
+        cfg = getattr(self._session, "_config_dir", None)
+        if cfg:
+            return Path(cfg)
+        reg = getattr(self._session, "agent_registry", None) or getattr(
+            self._session, "team_registry", None
+        )
+        return Path(reg.config_dir) if reg is not None else None
+
+    def _bound_proposal_gates(self) -> list[tuple[str, tuple[str, ...]]]:
+        """(request_id, bound proposal ids) for live parked approval gates."""
+        projection = getattr(self, "_projection", None)
+        pending_fn = getattr(projection, "pending_requests", None) if projection else None
+        if callable(pending_fn):
+            reqs = tuple(cast(Any, pending_fn()))
+        else:
+            fold = getattr(self, "_fold", None)
+            fold_fn = getattr(fold, "pending_requests", None)
+            if callable(fold_fn):
+                reqs = tuple(cast(Any, fold_fn()))
+            else:
+                front = getattr(projection, "pending", None) if projection else None
+                reqs = (front,) if front is not None else ()
+        futures = getattr(self, "_pending_futures", {})
+        questions = getattr(self, "_pending_question_ids", {})
+        out: list[tuple[str, tuple[str, ...]]] = []
+        for req in reqs:
+            request_id = str(getattr(req, "request_id", "") or "")
+            if (
+                getattr(req, "kind", None) != "approval"
+                or not request_id
+                or request_id not in futures
+                or request_id in questions
+            ):
+                continue
+            ids = tuple(getattr(req, "profile_proposal_ids", None) or ())
+            if not ids and getattr(req, "title", "") == ACCOUNT_PROFILE_GATE:
+                # Fallback for gates lacking the structured field: pure id
+                # extraction from proposal card text AFTER a decision only —
+                # never grants authority and never matches direct-save "Save ..."
+                # cards (whose body could mention an unrelated pp_ id).
+                detail = str(getattr(req, "detail", "") or "")
+                notice = str(getattr(req, "bridge_notice", "") or "")
+                if notice and detail.startswith(notice):
+                    detail = detail[len(notice) :].lstrip("\n")
+                first_line = detail.split("\n", 1)[0]
+                if first_line.startswith("Apply proposal pp_") or (
+                    first_line.startswith("Apply ") and " proposals (" in first_line
+                ):
+                    ids = tuple(dict.fromkeys(_PROPOSAL_ID_PATTERN.findall(detail)))
+            if ids:
+                out.append((request_id, ids))
+        return out
+
+    def _proposal_open_asks(self) -> list[tuple[str, tuple[str, ...]]]:
+        """(ask_id, mentioned proposal ids) for OPEN queued asks mentioning pp_ ids."""
+        factory = getattr(self._session, "ask_queue", None)
+        if not callable(factory):
+            return []
+        try:
+            queue: Any = factory()
+        except Exception:  # noqa: BLE001
+            return []
+        if queue is None or not callable(getattr(queue, "open_records", None)):
+            return []
+        seen_done = getattr(self, "_reconciled_proposal_asks", {})
+        out: list[tuple[str, tuple[str, ...]]] = []
+        try:
+            records = queue.open_records()
+        except Exception:  # noqa: BLE001
+            return []
+        for record in records:
+            ask_id = str(record.get("ask_id") or "")
+            if not ask_id or ask_id in seen_done:
+                continue
+            if record.get("status") != "open":
+                continue
+            try:
+                blob = json.dumps(record.get("questions") or [], ensure_ascii=False)
+            except (TypeError, ValueError):
+                blob = str(record.get("questions") or "")
+            ids = tuple(dict.fromkeys(_PROPOSAL_ID_PATTERN.findall(blob)))
+            if ids:
+                out.append((ask_id, ids))
+        return out
+
+    def _proposal_reconcile_has_targets(self) -> bool:
+        if self._bound_proposal_gates():
+            return True
+        return bool(self._proposal_open_asks())
+
+    def _cancel_proposal_reconcile_task(self) -> None:
+        def _cancel() -> None:
+            task = getattr(self, "_proposal_reconcile_task", None)
+            if task is not None and not task.done():
+                task.cancel()
+            self._proposal_reconcile_task = None
+
+        loop = getattr(self, "_loop", None)
+        if loop is None or loop.is_closed():
+            task = getattr(self, "_proposal_reconcile_task", None)
+            self._proposal_reconcile_task = None
+            return
+        try:
+            if asyncio.get_running_loop() is loop:
+                _cancel()
+            else:
+                loop.call_soon_threadsafe(_cancel)
+        except RuntimeError:
+            task = getattr(self, "_proposal_reconcile_task", None)
+            if task is not None:
+                task.cancel()
+
+    def _request_profile_reconcile_schedule(self, *, immediate: bool = True) -> None:
+        """Thread-safe non-blocking schedule of proposal reconcile on session loop."""
+        if getattr(self, "_disposing", False) or getattr(self._session, "_disposed", False):
+            return
+        loop = getattr(self, "_loop", None)
+        if loop is None or loop.is_closed():
+            return
+
+        def _arm() -> None:
+            self._proposal_reconcile_forced = (
+                bool(getattr(self, "_proposal_reconcile_forced", False)) or immediate
+            )
+            wake = getattr(self, "_proposal_reconcile_wake", None)
+            if wake is None:
+                wake = self._proposal_reconcile_wake = asyncio.Event()
+            if immediate:
+                wake.set()
+            task = getattr(self, "_proposal_reconcile_task", None)
+            if task is None or task.done():
+                # ZERO task exists when nothing proposal-bound is open: never
+                # even spawn a create-then-immediately-exit task on ask changes.
+                if not self._proposal_reconcile_has_targets():
+                    return
+                self._proposal_reconcile_task = loop.create_task(
+                    self._proposal_reconcile_loop(),
+                    name=f"profile-proposal-reconcile-{id(self):x}",
+                )
+            elif immediate:
+                wake.set()
+
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is loop:
+            _arm()
+        else:
+            try:
+                loop.call_soon_threadsafe(_arm)
+            except RuntimeError:
+                pass
+
+    async def _proposal_reconcile_loop(self) -> None:
+        """Run while proposal-bound gates/asks exist; self-terminate at zero targets.
+
+        One ``os.stat`` on ``proposals_dir`` per ~1.2 s tick when active and NO
+        timer, wake handle or background task when nothing proposal-bound is open.
+        """
+        try:
+            while True:
+                if getattr(self, "_disposing", False) or getattr(
+                    self._session, "_disposed", False
+                ):
+                    return
+                if not self._proposal_reconcile_has_targets():
+                    return
+                wake = getattr(self, "_proposal_reconcile_wake", None)
+                if wake is None:
+                    wake = self._proposal_reconcile_wake = asyncio.Event()
+                # Clear BEFORE the pass so a write/park landing DURING reconcile
+                # leaves ``wake`` set and wakes us immediately after it.
+                wake.clear()
+                root = self._proposal_root()
+                fp = (
+                    await asyncio.to_thread(_proposals_dir_mtime_ns, root)
+                    if root is not None
+                    else None
+                )
+                forced = bool(getattr(self, "_proposal_reconcile_forced", False))
+                last_fp = getattr(self, "_proposal_reconcile_last_fp", None)
+                if root is not None and (forced or last_fp is None or fp != last_fp):
+                    self._proposal_reconcile_forced = False
+                    if fp is not None:
+                        self._proposal_reconcile_last_fp = fp
+                    try:
+                        await self.reconcile_profile_proposals()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:  # noqa: BLE001
+                        logger.debug("profile proposal reconcile failed", exc_info=True)
+                if not self._proposal_reconcile_has_targets():
+                    return
+                try:
+                    await asyncio.wait_for(
+                        wake.wait(), timeout=_PROFILE_RECONCILE_INTERVAL_S
+                    )
+                except asyncio.TimeoutError:
+                    pass
+        except asyncio.CancelledError:
+            raise
+        finally:
+            if self._proposal_reconcile_task is asyncio.current_task():
+                self._proposal_reconcile_task = None
+
+    @_on_session_loop
+    async def reconcile_profile_proposals(self) -> dict[str, int]:
+        """Settle proposal-bound gates and close moot proposal asks decided elsewhere.
+
+        Reads ONLY cheap raw stored proposal JSON (never ``_fold``/``_snapshot``):
+        - a parked proposal approval gate settles ONLY when EVERY bound id has a
+          non-pending stored state -> ``True`` iff all ``accepted`` else ``False``
+          (never recorded as an explicit human denial);
+        - an open queued ask referencing pp_ ids closes via ``withdraw`` (status
+          ``withdrawn``, non-consent host provenance -> leaves open lists/badges and
+          publishes ``frontend.asks``) once EVERY referenced id is non-pending, and
+          delivers a non-consent ``profile_proposal_result`` host message that
+          wakes an idle session (or steers a busy one) to acknowledge.
+        """
+        from local_operator import profile_proposals as P
+
+        settled = {"gates": 0, "asks": 0}
+        root = self._proposal_root()
+        if root is None or getattr(self._session, "_disposed", False):
+            return settled
+        gate_entries = self._bound_proposal_gates()
+        ask_entries = self._proposal_open_asks()
+        all_ids = list(
+            dict.fromkeys(
+                [pid for _, ids in gate_entries for pid in ids]
+                + [pid for _, ids in ask_entries for pid in ids]
+            )
+        )
+        if not all_ids:
+            return settled
+        try:
+            records = await asyncio.to_thread(
+                _load_stored_proposal_records, root, all_ids
+            )
+        except Exception:  # noqa: BLE001
+            return settled
+
+        def _all_decided(ids: tuple[str, ...]) -> bool:
+            for pid in ids:
+                record = records.get(pid)
+                if record is None or record.get("state") == P.STATE_PENDING:
+                    return False
+            return True
+
+        for request_id, ids in gate_entries:
+            if not _all_decided(ids):
+                continue
+            value = all(records[pid]["state"] == P.STATE_ACCEPTED for pid in ids)  # type: ignore[index]
+            try:
+                # Ordinary resolution: NEVER marked explicit human denial.
+                await self._resolve_pending(request_id, value, kind="approval")
+                settled["gates"] += 1
+            except (ValueError, RuntimeError):
+                # A human click or timeout won the race (single-winner rule).
+                continue
+
+        for ask_id, ids in ask_entries:
+            if not _all_decided(ids):
+                continue
+            seen = getattr(self, "_reconciled_proposal_asks", None)
+            if seen is None:
+                seen = self._reconciled_proposal_asks = {}
+            seen[ask_id] = None
+            while len(seen) > 512:
+                seen.pop(next(iter(seen)))
+            applied = [pid for pid in ids if records[pid]["state"] == P.STATE_ACCEPTED]  # type: ignore[index]
+            denied = [pid for pid in ids if records[pid]["state"] != P.STATE_ACCEPTED]  # type: ignore[index]
+            withdraw = getattr(self._session, "withdraw_ask", None)
+            closed = False
+            if callable(withdraw):
+                try:
+                    outcome = withdraw(ask_id, reason="moot", by="host")
+                    closed = bool(isinstance(outcome, dict) and outcome.get("ok"))
+                except Exception:  # noqa: BLE001
+                    closed = False
+            if not closed:
+                # A person answered/declined it meanwhile: their answer row
+                # reaches the model through the normal reconcile path.
+                continue
+            decided_recs = [records[pid] for pid in ids]
+            where = (
+                "in Agents"
+                if all(str(r.get("decided_by") or "") == "desktop" for r in decided_recs if r)
+                else "on a review surface"
+            )
+            applied_text = ", ".join(applied) if applied else "none"
+            denied_text = ", ".join(denied) if denied else "none"
+            text = (
+                f"System update: the user reviewed proposals {where} and "
+                f"approved/applied: {applied_text}; rejected/denied: {denied_text}. "
+                "Decisions are already recorded and applied where approved; do not "
+                "call profile_proposal again to apply them. Acknowledge the outcome "
+                "briefly to the user."
+            )
+            deliver: Any = getattr(self._session, "deliver_profile_proposal_notice", None)
+            if deliver is not None:
+                try:
+                    await deliver(text, proposal_ids=ids)
+                except Exception:  # noqa: BLE001
+                    logger.debug("profile proposal notice delivery failed", exc_info=True)
+            settled["asks"] += 1
+        return settled
 
     # -- SessionHandle -----------------------------------------------------------
 
@@ -9138,7 +9515,7 @@ class ServingSessionHandle(SessionHandle):
             )
         if type(approved) is not bool:
             raise ValueError("approval needs a boolean answer")
-        await self._resolve_pending(request_id, approved, kind="approval")
+        await self._resolve_pending(request_id, approved, kind="approval", explicit=True)
         return "approved" if approved else "denied"
 
     def note_answer_surface(self, ask_id: str | None, surface: str) -> Callable[[], None] | None:

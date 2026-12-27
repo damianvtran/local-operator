@@ -7684,6 +7684,116 @@ async def answer(session_id: str, body: Answer, request: Request):
         return reply({"detail": detail})
 
 
+class AnswerBatch(Input):
+    epoch: str
+    request_ids: list[str] = Field(min_length=1, max_length=100)
+    approved: bool
+
+    @model_validator(mode="after")
+    def unique_request_ids(self) -> "AnswerBatch":
+        if len(self.request_ids) != len(set(self.request_ids)):
+            raise ValueError("duplicate request_id in batch")
+        if any(not item for item in self.request_ids):
+            raise ValueError("request_ids must be non-empty strings")
+        return self
+
+
+def _answer_batch_item_error(request_id: str, status: int, detail: Any) -> dict[str, Any]:
+    item: dict[str, Any] = {"request_id": request_id, "ok": False, "status": int(status)}
+    if isinstance(detail, Mapping):
+        code = detail.get("code")
+        if isinstance(code, str) and code:
+            item["code"] = code
+        text = detail.get("text") or detail.get("message") or detail.get("error")
+        item["detail"] = str(text) if text is not None else str(detail)
+    else:
+        item["detail"] = str(detail or "")
+    return item
+
+
+@router.post("/v1/desktop/sessions/{session_id}/answers/batch")
+async def answer_batch(session_id: str, body: AnswerBatch, request: Request):
+    """Approve or deny N parked approval gates in one round trip.
+
+    Each item goes through ``bridge.remote.answer_gate`` individually so the
+    runtime's single-winner ``approval_answer`` rule decides every gate exactly
+    as a single `/answers` approval does; a stale or unknown id refuses only
+    itself, never its siblings. Approval-only (no queued-ask `ask_id` shape).
+    """
+    deadline = time.monotonic() + DESKTOP_ANSWER_BUDGET_S
+    from local_operator.guard.session_scope import is_session_sealed
+
+    if await run_interactive(
+        request.app, is_session_sealed, request.app.state.config_manager.config_dir, session_id
+    ):
+        raise HTTPException(
+            409,
+            {
+                "code": "session_guard_sealed",
+                "text": (
+                    "This Guard work session is finished and read-only. "
+                    "Start a new session to continue."
+                ),
+            },
+        )
+    gate = host(request).session(session_id)
+    async with errors(request), gate as bridge:
+        remote = bridge.remote
+        assert remote is not None
+        if body.epoch != remote.frontend_state.epoch:
+            raise HTTPException(409, _wd.answer_epoch_mismatch().envelope())
+
+        async def answer_one(request_id: str) -> dict[str, Any]:
+            try:
+                await remote.answer_gate(
+                    request_id,
+                    approved=body.approved,
+                    deadline=deadline,
+                )
+                return {"request_id": request_id, "ok": True}
+            except HTTPException as exc:
+                return _answer_batch_item_error(request_id, exc.status_code, exc.detail)
+            except (ApprovalDetailReviewRequired, OperatorAuthorityRequired) as error:
+                envelope = _wd.desktop_refusal(error=str(error)).envelope(code=error.code)
+                return _answer_batch_item_error(request_id, 422, envelope)
+            except RuntimeError as error:
+                envelope = _wd.question_no_longer_pending().envelope()
+                return _answer_batch_item_error(
+                    request_id, 409, {**envelope, "text": str(error) or envelope.get("text")}
+                )
+            except ValueError as error:
+                envelope = _wd.question_no_longer_pending().envelope()
+                return _answer_batch_item_error(
+                    request_id, 409, {**envelope, "text": str(error) or envelope.get("text")}
+                )
+
+        gathered = await asyncio.gather(
+            *(answer_one(request_id) for request_id in body.request_ids),
+            return_exceptions=True,
+        )
+        results: list[dict[str, Any]] = []
+        for request_id, outcome in zip(body.request_ids, gathered, strict=True):
+            if isinstance(outcome, BaseException):
+                results.append(
+                    {
+                        "request_id": request_id,
+                        "ok": False,
+                        "status": 500,
+                        "detail": str(outcome) or "answer failed",
+                    }
+                )
+            else:
+                results.append(outcome)
+        _bump_list_epoch(host(request))
+        return reply(
+            {
+                "epoch": str(remote.frontend_state.epoch),
+                "results": results,
+                "answered": sum(1 for r in results if r["ok"]),
+            }
+        )
+
+
 class AskAggregate(Input):
     """Every open or recently settled queued ask, across the operator's sessions.
 

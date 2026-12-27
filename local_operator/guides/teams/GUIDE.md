@@ -129,8 +129,11 @@ agent may create, update or revert account teams ITSELF — no owner wording or
 card — and the receipt carries the diff plus `op='revert' backup_id=…`. A team
 linked to an org hub is no exception: the write changes your local copy, and
 publishing it is a separate step. Only a run that read untrusted input (a peer,
-Team Bridge, a remote prompt) files a proposal instead; tell the user to review it in
-Agents → <team>, or apply it with `profile_proposal op=apply` once they agree.
+Team Bridge, a remote prompt) files a proposal instead: the user reviews and clicks
+Approve all / Deny all in Agents → Waiting for your approval (syncs here automatically,
+no chat reply needed), or you open ONE review card with `profile_proposal op=apply
+ids=[...]` (`id` for one) — never use `ask` for proposal permission (ask answers do not
+apply proposals). A trusted pending proposal may apply via `profile_proposal op=apply`.
 On a host with no conversation store, omitting `scope` writes the account.
 `team_delete` removes a conversation team; an account team must be
 deleted from a user surface, which asks its own confirmation.

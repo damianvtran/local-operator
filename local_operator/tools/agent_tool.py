@@ -2301,9 +2301,11 @@ class _AccountSave:
 #: pasted a whole proposed team brief into ``ask``; the card then filled the
 #: conversation and hid its own options. The diff is reviewed in Agents.
 PROPOSAL_ASK_GUIDANCE = (
-    "When asking the user, send a 1-3 line summary (what changes, which profile, "
-    "lines added/removed) plus the id {pid}; never paste the full instructions — "
-    "they review the diff in Agents."
+    "Keep any summary to 1-3 lines (what changes, which profile, lines added/removed) "
+    "plus {pid}; never paste the full instructions — review diffs in Agents or the card. "
+    "Never use the ask tool for proposal consent. Point to Agents → Waiting for your "
+    "approval (Approve all / Deny all syncs chat automatically, no chat reply needed) "
+    "or call profile_proposal op=apply ids=[...] once for one review card."
 )
 
 
@@ -2343,7 +2345,11 @@ def _proposed_profile_receipt(
         if getattr(proposed, "review_only", False):
             text += "."
         else:
-            text += f", or ask them and call profile_proposal op=apply id={pid} after they agree."
+            text += (
+                " (Approve all / Deny all there syncs chat automatically, no chat reply needed), "
+                f"or call profile_proposal op=apply ids=[{pid}] once for one batched review card. "
+                "Never use the ask tool to ask permission for profile proposals."
+            )
         # Dismissing a draft never writes a profile, so the filer can always
         # take it back itself (e.g. the user declines in chat) instead of
         # sending the owner to Agents to click Reject.
@@ -2366,9 +2372,9 @@ def _proposed_profile_receipt(
         text += "\n" + profile_diff_summary("\n".join(proposed.diff))
     if note:
         text += "\n" + note.strip()
-    if state == "pending":
-        # Producer-side half of the bounded ask card: the model relays what
-        # it was told, so tell it what a good ask looks like.
+    if state == "pending" and not getattr(proposed, "review_only", False):
+        # Producer-side summary guidance for a card in chat (never on a
+        # review-only draft a workstream cannot apply itself).
         text += f"\n{PROPOSAL_ASK_GUIDANCE.format(pid=pid)}"
     return _text(
         tool_call_id,

@@ -48,8 +48,10 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import stat
+import threading
 import time
 from itertools import chain
 from pathlib import Path
@@ -81,6 +83,14 @@ STATE_REJECTED = "rejected"
 STATE_SUPERSEDED = "superseded"
 STATE_EXPIRED = "expired"
 STATES = frozenset({STATE_PENDING, STATE_ACCEPTED, STATE_REJECTED, STATE_SUPERSEDED, STATE_EXPIRED})
+STORED_TERMINAL_STATES = frozenset({STATE_ACCEPTED, STATE_REJECTED, STATE_SUPERSEDED})
+
+# Process-local memo for `import_legacy`: re-scanning every legacy `ap_*.json` on
+# each list/get/apply is wasted disk I/O when neither directory moved. Keyed by
+# (approvals mtime_ns, approvals file count, proposals mtime_ns); atomic renames
+# into either directory bump its mtime_ns, and local writes clear it explicitly.
+_LEGACY_MEMO_LOCK = threading.Lock()
+_LEGACY_MEMO: dict[str, tuple[int, int, int]] = {}
 
 Trust = Literal["owner", "agent", "untrusted"]
 #: Fields whose value is free text: shown verbatim and editable in Agents.
@@ -338,6 +348,8 @@ def file(
                 _audit(root, other, "superseded", proposal_id)
         _durable_json(path, record)
         _audit(root, record, "filed", f"session:{session_id}")
+        with _LEGACY_MEMO_LOCK:
+            _LEGACY_MEMO.pop(str(Path(root).resolve()), None)
         return record
 
 
@@ -902,9 +914,20 @@ def list_proposals(
     """Folded proposals, newest first; imports legacy mesh records lazily."""
     import_legacy(root)
     moment = time.time() if now is None else now
-    rows = [_fold(root, row, moment) for row in _iter_raw(root)]
-    if state:
-        rows = [row for row in rows if row["state"] == state]
+    rows = []
+    for row in _iter_raw(root):
+        # Filter on stored state + clock expiry BEFORE ``_fold`` (which reads the
+        # live profile under ``config_write_lock`` per pending row): already
+        # decided rows and rows expiring out of the requested window never pay a
+        # live profile snapshot.
+        stored = row.get("state")
+        if stored == STATE_PENDING and moment >= float(row.get("expires_at") or 0):
+            folded_state = STATE_EXPIRED
+        else:
+            folded_state = stored
+        if state and folded_state != state:
+            continue
+        rows.append(_fold(root, row, moment))
     if name:
         rows = [row for row in rows if row.get("name") == name]
     rows.sort(key=lambda row: float(row.get("created_at") or 0), reverse=True)
@@ -917,6 +940,40 @@ def get(root: Path, proposal_id: str, *, now: float | None = None) -> dict[str, 
     if record is None:
         return None
     return _fold(root, record, time.time() if now is None else now)
+
+
+def stored_record(
+    root: Path, proposal_id: str, *, now: float | None = None
+) -> dict[str, Any] | None:
+    """Raw stored record (clock-expiry only, NO ``_snapshot`` or ``import_legacy``).
+
+    Read-only: for tool/reconcile state checks after a decision, where reading
+    the live profile for every id would turn a cheap check into N snapshots.
+    """
+    try:
+        path = _path(root, proposal_id)
+    except ProposalError:
+        return None
+    record = _read(path)
+    if record is None:
+        return None
+    out = dict(record)
+    moment = time.time() if now is None else now
+    if out.get("state") == STATE_PENDING and moment >= float(out.get("expires_at") or 0):
+        out["state"] = STATE_EXPIRED
+    return out
+
+
+def stored_states(
+    root: Path, proposal_ids: Iterable[str], *, now: float | None = None
+) -> dict[str, str | None]:
+    """Map id -> stored state (``None`` when absent) via cheap JSON reads only."""
+    moment = time.time() if now is None else now
+    states: dict[str, str | None] = {}
+    for pid in dict.fromkeys(proposal_ids):
+        record = stored_record(root, pid, now=moment)
+        states[pid] = str(record["state"]) if record is not None else None
+    return states
 
 
 # --- presentation (the §4 Summary / Detail shapes) -------------------------
@@ -1290,14 +1347,23 @@ def _saved_revision(root: Path, kind: str, target_id: str) -> str:
 
 
 def _pending(root: Path, proposal_id: str) -> dict[str, Any]:
+    """Pending raw record under the caller's lock (clock expiry only, no snapshot).
+
+    ``apply`` snapshots the live profile itself for CAS right after this, and
+    ``reject`` never needs one: folding ``stale`` here paid a second snapshot per
+    item on batch applies.
+    """
     record = _read(_path(root, proposal_id))
     if record is None:
         raise ProposalError("profile_proposal_not_found", f"no proposal {proposal_id!r}")
-    folded = _fold(root, record, time.time())
-    if folded["state"] != STATE_PENDING:
+    if record.get("state") == STATE_PENDING and time.time() >= float(record.get("expires_at") or 0):
+        state = STATE_EXPIRED
+    else:
+        state = record["state"]
+    if state != STATE_PENDING:
         raise ProposalError(
             "profile_proposal_not_pending",
-            f"{proposal_id} is {folded['state']}; nothing was applied.",
+            f"{proposal_id} is {state}; nothing was applied.",
         )
     return record
 
@@ -1319,127 +1385,146 @@ def apply(
     """
     import_legacy(root)
     with definition_lock(root):
-        record = _pending(root, proposal_id)
-        kind, target_id = record["kind"], record["target_id"]
-        fields = list(record.get("fields") or [])
-        fingerprint: str | None = None
-        if kind == "skill":
-            # Image AND storage CAS token from one read: see ``_skill_read``.
-            current, fingerprint = _skill_read(root, target_id)
-        else:
-            current = _snapshot(root, kind, target_id)
-        base = record.get("before")
-        after = dict(record["after"])
-        if commitment(current) != record["base_commitment"]:
+        return _apply_locked(root, proposal_id, actor=actor, edited_after=edited_after)
+
+
+def _apply_locked(
+    root: Path,
+    proposal_id: str,
+    *,
+    actor: str,
+    edited_after: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Lock-held body of :func:`apply` (caller holds ``definition_lock``)."""
+    record = _pending(root, proposal_id)
+    kind, target_id = record["kind"], record["target_id"]
+    fields = list(record.get("fields") or [])
+    fingerprint: str | None = None
+    if kind == "skill":
+        # Image AND storage CAS token from one read: see ``_skill_read``.
+        current, fingerprint = _skill_read(root, target_id)
+    else:
+        current = _snapshot(root, kind, target_id)
+    base = record.get("before")
+    after = dict(record["after"])
+    if commitment(current) != record["base_commitment"]:
+        raise ProposalError(
+            "profile_proposal_stale",
+            f"{record['name']} changed since this was proposed; nothing was applied. "
+            "Ask the originating conversation for a fresh proposal.",
+        )
+    if edited_after:
+        extra = sorted(set(edited_after) - set(fields))
+        if extra:
             raise ProposalError(
-                "profile_proposal_stale",
-                f"{record['name']} changed since this was proposed; nothing was applied. "
-                "Ask the originating conversation for a fresh proposal.",
+                "profile_proposal_invalid",
+                f"only proposed fields can be edited (not {', '.join(extra)}).",
             )
-        if edited_after:
-            extra = sorted(set(edited_after) - set(fields))
-            if extra:
-                raise ProposalError(
-                    "profile_proposal_invalid",
-                    f"only proposed fields can be edited (not {', '.join(extra)}).",
-                )
-            if kind == "skill":
-                # An edited value replaces that FILE's text; type errors are the
-                # image model's (strict str) below, so a non-text edit is a 422.
-                after["files"] = {**after["files"], **edited_after}
-            else:
-                for field, value in edited_after.items():
-                    after[field] = value
-        try:
-            after = _validated(kind, after) or {}
-        except Exception as exc:  # noqa: BLE001 — pydantic detail is the reason
-            raise ProposalError("profile_proposal_invalid", f"invalid edit: {exc}") from exc
         if kind == "skill":
-            return _apply_skill(
-                root, record, after, fingerprint, actor=actor, edited=bool(edited_after)
-            )
-        if kind == "agent" and actor.startswith(("agent:", "conversation:")):
-            from local_operator.model.suggestion import ROLE_SUGGESTION_FIELDS
-
-            if any((base or {}).get(key) != after.get(key) for key in ROLE_SUGGESTION_FIELDS):
-                raise ProposalError(
-                    "profile_proposal_invalid", "Only the operator can change a routing suggestion."
-                )
-        if record["operation"] == "create":
-            from local_operator.agents import AgentRegistry
-            from local_operator.teams import TeamRegistry
-
-            existing = (
-                AgentRegistry(root, migrate=False).get_agent_by_name(record["name"])
-                if kind == "agent"
-                else TeamRegistry(root).get_team_by_name(record["name"])
-            )
-            if existing is not None and str(existing.id) != target_id:
-                raise ProposalError(
-                    "profile_proposal_stale", f"the name {record['name']!r} is now in use."
-                )
-        from local_operator.profile_approval import write_image
-
-        backup: dict[str, Any] = {}
-
-        def take_backup(image: Any) -> None:
-            if image is not None:
-                backup["id"], backup["dir"] = _backup(root, record, image, actor)
-
-        transaction_id = _transaction_id(proposal_id, commitment(after))
-        binding = {"proposal_id": proposal_id, "actor": actor}
-        # Prepared and executed under the SAME lock hold: the authority for this
-        # write is the caller's consent decision (desktop bearer or the session
-        # seam), not the journal; the journal only gives crash bookkeeping.
-        prepare(
-            root,
-            transaction_id=transaction_id,
-            before=base,
-            after=after,
-            read=lambda: _snapshot(root, kind, target_id),
-            binding=binding,
+            # An edited value replaces that FILE's text; type errors are the
+            # image model's (strict str) below, so a non-text edit is a 422.
+            after["files"] = {**after["files"], **edited_after}
+        else:
+            for field, value in edited_after.items():
+                after[field] = value
+    try:
+        after = _validated(kind, after) or {}
+    except Exception as exc:  # noqa: BLE001 — pydantic detail is the reason
+        raise ProposalError("profile_proposal_invalid", f"invalid edit: {exc}") from exc
+    if kind == "skill":
+        return _apply_skill(
+            root, record, after, fingerprint, actor=actor, edited=bool(edited_after)
         )
-        transact(
-            root,
-            transaction_id=transaction_id,
-            before=base,
-            after=after,
-            read=lambda: _snapshot(root, kind, target_id),
-            write=lambda image: write_image(root, kind, target_id, image),
-            backup=take_backup,
-            binding=binding,
-        )
-        backup_path = None
-        if backup.get("id"):
-            from local_operator.profile_scope import update_profile_backup
+    if kind == "agent" and actor.startswith(("agent:", "conversation:")):
+        from local_operator.model.suggestion import ROLE_SUGGESTION_FIELDS
 
-            revision = _saved_revision(root, kind, target_id)
-            update_profile_backup(str(backup["dir"]), backup["id"], saved_revision=revision)
-            backup_path = str(Path(backup["dir"]) / "profile-backups" / f"{backup['id']}.json")
+        if any((base or {}).get(key) != after.get(key) for key in ROLE_SUGGESTION_FIELDS):
+            raise ProposalError(
+                "profile_proposal_invalid", "Only the operator can change a routing suggestion."
+            )
+    if record["operation"] == "create":
+        from local_operator.agents import AgentRegistry
+        from local_operator.teams import TeamRegistry
+
+        existing = (
+            AgentRegistry(root, migrate=False).get_agent_by_name(record["name"])
+            if kind == "agent"
+            else TeamRegistry(root).get_team_by_name(record["name"])
+        )
+        if existing is not None and str(existing.id) != target_id:
+            raise ProposalError(
+                "profile_proposal_stale", f"the name {record['name']!r} is now in use."
+            )
+    from local_operator.profile_approval import write_image
+
+    backup: dict[str, Any] = {}
+
+    def take_backup(image: Any) -> None:
+        if image is not None:
+            backup["id"], backup["dir"] = _backup(root, record, image, actor)
+
+    transaction_id = _transaction_id(proposal_id, commitment(after))
+    binding = {"proposal_id": proposal_id, "actor": actor}
+    # Prepared and executed under the SAME lock hold: the authority for this
+    # write is the caller's consent decision (desktop bearer or the session
+    # seam), not the journal; the journal only gives crash bookkeeping.
+    prepare(
+        root,
+        transaction_id=transaction_id,
+        before=base,
+        after=after,
+        read=lambda: _snapshot(root, kind, target_id),
+        binding=binding,
+    )
+    transact(
+        root,
+        transaction_id=transaction_id,
+        before=base,
+        after=after,
+        read=lambda: _snapshot(root, kind, target_id),
+        write=lambda image: write_image(root, kind, target_id, image),
+        backup=take_backup,
+        binding=binding,
+    )
+    backup_path = None
+    if backup.get("id"):
+        from local_operator.profile_scope import update_profile_backup
+
         revision = _saved_revision(root, kind, target_id)
-        now = time.time()
-        record.update(
-            after=after,
-            after_commitment=commitment(after),
-            state=STATE_ACCEPTED,
-            decided_at=now,
-            decided_by=actor,
-            applied={
-                "backup_id": backup.get("id"),
-                "backup_path": backup_path,
-                "after_commitment": commitment(after),
-                "after_revision": revision,
-                "edited": bool(edited_after),
-                "rebased": False,
-            },
-        )
-        _durable_json(_path(root, proposal_id), record)
-        _audit(root, record, "accepted", actor)
-        return {
-            "proposal": _fold(root, record, now),
+        update_profile_backup(str(backup["dir"]), backup["id"], saved_revision=revision)
+        backup_path = str(Path(backup["dir"]) / "profile-backups" / f"{backup['id']}.json")
+    revision = _saved_revision(root, kind, target_id)
+    now = time.time()
+    record.update(
+        after=after,
+        after_commitment=commitment(after),
+        state=STATE_ACCEPTED,
+        decided_at=now,
+        decided_by=actor,
+        applied={
             "backup_id": backup.get("id"),
             "backup_path": backup_path,
-        }
+            "after_commitment": commitment(after),
+            "after_revision": revision,
+            "edited": bool(edited_after),
+            "rebased": False,
+        },
+    )
+    _durable_json(_path(root, proposal_id), record)
+    _audit(root, record, "accepted", actor)
+    return {
+        "proposal": _fold(root, record, now),
+        "backup_id": backup.get("id"),
+        "backup_path": backup_path,
+    }
+
+
+
+def reject(root: Path, proposal_id: str, *, actor: str, note: str | None = None) -> dict[str, Any]:
+    """Reject a pending proposal; the profile is untouched (the safe direction)."""
+    import_legacy(root)
+    with definition_lock(root):
+        return _reject_locked(root, proposal_id, actor=actor, note=note)
 
 
 def _apply_skill(
@@ -1516,23 +1601,130 @@ def _apply_skill(
     }
 
 
-def reject(root: Path, proposal_id: str, *, actor: str, note: str | None = None) -> dict[str, Any]:
-    """Reject a pending proposal; the profile is untouched (the safe direction)."""
-    import_legacy(root)
-    with definition_lock(root):
-        record = _pending(root, proposal_id)
-        record.update(
-            state=STATE_REJECTED,
-            decided_at=time.time(),
-            decided_by=actor,
-            note=(note or None) and str(note)[:2000],
-        )
-        _durable_json(_path(root, proposal_id), record)
-        _audit(root, record, "rejected", actor)
-        return _fold(root, record, time.time())
+def _reject_locked(
+    root: Path, proposal_id: str, *, actor: str, note: str | None = None
+) -> dict[str, Any]:
+    """Lock-held body of :func:`reject` (caller holds ``definition_lock``)."""
+    record = _pending(root, proposal_id)
+    record.update(
+        state=STATE_REJECTED,
+        decided_at=time.time(),
+        decided_by=actor,
+        note=(note or None) and str(note)[:2000],
+    )
+    _durable_json(_path(root, proposal_id), record)
+    _audit(root, record, "rejected", actor)
+    return _fold(root, record, time.time())
+
+
+def proposal_error_status(code: str) -> int:
+    """HTTP status for a ``ProposalError`` code (shared by single and batch routes)."""
+    return (
+        404
+        if code == "profile_proposal_not_found"
+        else 409 if code in {"profile_proposal_stale", "profile_proposal_not_pending"} else 422
+    )
+
+
+def mutate_many(
+    root: Path,
+    decisions: Iterable[Mapping[str, Any]],
+    *,
+    actor: str,
+) -> list[dict[str, Any]]:
+    """Apply/reject a batch under ONE ``import_legacy`` and ONE ``definition_lock`` hold.
+
+    Per-item CAS (``base_commitment``), ``_pending`` and field rules are identical
+    to :func:`apply` / :func:`reject` — never rebases and never skips staleness.
+    Per-item ``ProposalError`` becomes an ``ok: False`` entry so one stale or
+    already-decided item never aborts its siblings.
+    """
+    items = list(decisions)
+    results: list[dict[str, Any]] = []
+    with _legacy_memo_invalidate(root):
+        import_legacy(root)
+        with definition_lock(root):
+            for item in items:
+                pid = str(item["proposal_id"])
+                action = str(item["action"])
+                try:
+                    if action == "accept":
+                        applied = _apply_locked(
+                            root, pid, actor=actor, edited_after=item.get("after")
+                        )
+                        record = applied["proposal"]
+                        results.append(
+                            {
+                                "proposal_id": pid,
+                                "ok": True,
+                                "action": action,
+                                "state": record["state"],
+                                "proposal": record,
+                                "backup_id": applied.get("backup_id"),
+                                "backup_path": applied.get("backup_path"),
+                            }
+                        )
+                    elif action == "reject":
+                        record = _reject_locked(root, pid, actor=actor, note=item.get("note"))
+                        results.append(
+                            {
+                                "proposal_id": pid,
+                                "ok": True,
+                                "action": action,
+                                "state": record["state"],
+                                "proposal": record,
+                            }
+                        )
+                    else:
+                        raise ProposalError("profile_proposal_invalid", f"unknown action {action!r}")
+                except ProposalError as exc:
+                    current = stored_record(root, pid)
+                    state = str(current["state"]) if current is not None else STATE_PENDING
+                    results.append(
+                        {
+                            "proposal_id": pid,
+                            "ok": False,
+                            "action": action,
+                            "state": state,
+                            "error": {
+                                "code": exc.code,
+                                "message": str(exc),
+                                "status": proposal_error_status(exc.code),
+                                "fields": list(exc.fields),
+                            },
+                        }
+                    )
+    return results
+
+
+from contextlib import contextmanager as _contextmanager
+
+
+@_contextmanager
+def _legacy_memo_invalidate(root: Path):
+    yield
+    with _LEGACY_MEMO_LOCK:
+        _LEGACY_MEMO.pop(str(Path(root).resolve()), None)
 
 
 # --- legacy mesh records ---------------------------------------------------
+
+
+def _legacy_fingerprint(root: Path, directory: Path) -> tuple[int, int, int] | None:
+    try:
+        st = directory.stat()
+        count = 0
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if entry.name.startswith("ap_") and entry.name.endswith(".json"):
+                    count += 1
+    except OSError:
+        return None
+    try:
+        p_mtime = proposals_dir(root).stat().st_mtime_ns
+    except OSError:
+        p_mtime = 0
+    return (st.st_mtime_ns, count, p_mtime)
 
 
 def import_legacy(root: Path) -> int:
@@ -1547,12 +1739,27 @@ def import_legacy(root: Path) -> int:
     expired, connected and withdrawn records are explicit outcomes and are NEVER
     revived. The mesh record itself is not touched — the mesh listing hides
     the kind (``network.approvals.NON_MESH_KINDS``) and retention prunes it.
+
+    Skips unchanged directories via a process-local fingerprint memo and checks
+    already-imported legacy ids against ONE precomputed set (never ``_iter_raw``
+    inside the per-candidate loop).
     """
     from local_operator.network import approvals as A
 
     directory = A.approvals_dir(root)
     if not directory.is_dir():
         return 0
+    memo_key = str(Path(root).resolve())
+    fingerprint = _legacy_fingerprint(root, directory)
+    if fingerprint is not None:
+        with _LEGACY_MEMO_LOCK:
+            if _LEGACY_MEMO.get(memo_key) == fingerprint:
+                return 0
+    existing_legacy_ids = {
+        legacy_id
+        for row in _iter_raw(root)
+        if (legacy_id := (row.get("origin") or {}).get("legacy_approval_id"))
+    }
     imported = 0
     for path in sorted(directory.glob("ap_*.json")):
         try:
@@ -1563,6 +1770,9 @@ def import_legacy(root: Path) -> int:
             continue
         if A.presented(raw)["state"] != A.STATE_REQUESTED:
             continue
+        legacy_id = raw.get("approval_id")
+        if legacy_id and legacy_id in existing_legacy_ids:
+            continue
         try:
             what = raw["what"][A.KIND_PROFILE_SAVE]
             from local_operator.profile_approval import ProfileProposal
@@ -1572,11 +1782,6 @@ def import_legacy(root: Path) -> int:
             legacy = ProfileProposal.model_validate(what)
         except Exception:  # noqa: BLE001 — leave an invalid record alone, hidden
             logger.warning("legacy profile approval %s is not a valid proposal", path.stem)
-            continue
-        if any(
-            (row.get("origin") or {}).get("legacy_approval_id") == raw.get("approval_id")
-            for row in _iter_raw(root)
-        ):
             continue
         try:
             file(
@@ -1591,11 +1796,47 @@ def import_legacy(root: Path) -> int:
                 tool_call_id=legacy.tool_call_id,
                 trust="agent",
                 trigger="legacy",
-                legacy_approval_id=str(raw.get("approval_id") or ""),
+                legacy_approval_id=str(legacy_id or ""),
                 created_at=legacy.created_at,
             )
         except ProposalError:
             logger.warning("legacy profile approval %s could not be imported", path.stem)
             continue
+        if legacy_id:
+            existing_legacy_ids.add(legacy_id)
         imported += 1
+    if fingerprint is not None:
+        with _LEGACY_MEMO_LOCK:
+            if len(_LEGACY_MEMO) > 64:
+                _LEGACY_MEMO.clear()
+            after_fp = _legacy_fingerprint(root, directory)
+            if after_fp is not None:
+                _LEGACY_MEMO[memo_key] = after_fp
     return imported
+
+
+def batch_approval_card_text(records: Iterable[Mapping[str, Any]]) -> str:
+    """Multi-proposal ``ACCOUNT_PROFILE_GATE`` card body (one review card for N).
+
+    Line 0 deliberately does NOT match ``approval_card_text``'s single-proposal
+    ``Apply proposal <id> to ...`` header (the desktop parses that as one
+    proposal). Every bound id still appears verbatim on its own summary line and
+    on the gate's ``profile_proposal_ids`` field. Plain text only — model-authored
+    strings never go into the header.
+    """
+    rows = list(records)
+    ids = [str(r["id"]) for r in rows]
+    head = f"Apply {len(rows)} proposals ({', '.join(ids)})?"
+    lines = [head]
+    for record in rows:
+        change_rows = changes(
+            record.get("before"),
+            record["after"],
+            record.get("fields") or [],
+            str(record["kind"]),
+        )
+        summary_text = changes_line(summarize_changes(change_rows))
+        line = f"- {record['id']} {record['kind']} {record['name']!r}: {summary_text}"
+        lines.append(_clip(line, 240))
+    lines.append("Review in Agents → Waiting for your approval (Approve all / Deny all syncs here).")
+    return "\n".join(lines)

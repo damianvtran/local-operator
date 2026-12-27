@@ -328,7 +328,10 @@ MEASURED_TOKENS: dict[str, int] = {
     # RE-MEASURED (lean wire schemas): 1689 -> 1509 (-180), terse parameter
     # descriptions on ``AgentParams`` while ``tool://agent`` ops/notes retain
     # full reference prose.
-    "agent": 1509,
+    # 1509 -> 1542 (bulk profile approvals): Agents Approve all / batch `ids` apply
+    # and no-ask consent guidance in the proposal notes line; measured via this
+    # test's canonical `render_tool_doc` + `count_text_tokens` arm.
+    "agent": 1542,
     # RE-MEASURED (ask/notify dedupe, asks/dedupe.py): 1079 -> 1078. The
     # restraint now says "decide, never for FYI" and "asking notifies: never
     # also `notify` it"; trims elsewhere in the same paragraph pay for it so
@@ -1001,7 +1004,9 @@ MEASURED_TOKENS: dict[str, int] = {
     # RE-MEASURED (consent-free withdraw): 131 -> 152 (+21), the description
     # now states ``reject``/``withdraw`` dismiss a pending proposal without
     # changing the profile or needing owner approval (and ``withdraw`` enum).
-    "profile_proposal": 152,
+    # RE-MEASURED (bulk profile approvals): 152 -> 193 (+41), the optional `ids`
+    # batch selector in schema and one-card batch/cross-surface/no-ask description.
+    "profile_proposal": 193,
     # 345 -> 344 (PR #4566): the ``range`` blurb names the bare ``'start[-]'``
     # form and drops "read". Re-measured via this test's print.
     # 344 -> 369 (Gen 14 PR 1): adds ``ReadParams.visual`` and updates the
@@ -1154,7 +1159,8 @@ MEASURED_TOKENS: dict[str, int] = {
     # two op rows and the SELF-ASSIGN notes paragraph; measured via this test's
     # own ``render_tool_doc`` + ``count_text_tokens`` arm, and the ONLY entry
     # that moved. ``team`` schema is deferred, so start context is unchanged.
-    "team": 1833,
+    # 1833 -> 1866 (bulk profile approvals): same +33 proposal notes delta as `agent`.
+    "team": 1866,
     "team_delete": 86,
     # RE-MEASURED (Gen 9 PR 1): 536 -> 541 (+5), showing the compact
     # ``op='init', items=[...]`` call shape in ``build_todo_tool`` description.
@@ -1253,7 +1259,7 @@ MEASURED_TOKENS: dict[str, int] = {
 #: the same -14 description trim as the canonical arm; ``agent`` stays 1718.
 #: RE-MEASURED (lean wire schemas): ``agent`` 1718 -> 1535 (-183), terse
 #: parameter descriptions on ``AgentParams`` + ``_effort_pin_description``.
-TIER_ARM_TOKENS: dict[str, int] = {"agent": 1535, "task": 750}
+TIER_ARM_TOKENS: dict[str, int] = {"agent": 1568, "task": 750}
 
 
 async def _noop_execute(*_args: Any, **_kwargs: Any) -> ToolResult:
