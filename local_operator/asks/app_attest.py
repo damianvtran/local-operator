@@ -373,6 +373,12 @@ class AppAttestVerifier:
         self._read_fuses = read_fuses
         self._newest_ctime = newest_ctime
         self._lock = threading.Lock()
+        # Single-flight lock for cold static fills ONLY, separate from the
+        # dict-mutex ``_lock``. Lock hierarchy is strictly one-way
+        # (``_static_fill_lock`` -> ``_lock``): ``_lock`` is never held while
+        # acquiring ``_static_fill_lock`` or running any check/walk, so the two
+        # locks can never deadlock. Warm callers never touch ``_static_fill_lock``.
+        self._static_fill_lock = threading.Lock()
         #: (pid, pidversion, bundle) -> (static verdict reason ("" = ok), newest
         #: whole-tree ctime read when that check ran). Sound only because every
         #: call compares the current ctime against that baseline (step 5).
@@ -419,20 +425,42 @@ class AppAttestVerifier:
         with self._lock:
             cached = self._static_cache.get(key)
         if cached is None:
-            # Snapshot the whole tree around the static check: if it changed
-            # while the check ran, the check vouched for a tree that is gone.
-            before = self._newest_ctime(bundle)
-            reason = self._static_reason(backend, bundle)
-            after = self._newest_ctime(bundle)
-            if after != before:
-                return Verdict(False, "modified-after-launch", pid)
-            baseline = after
-            with self._lock:
-                # Bounded by the number of distinct app processes a runtime
-                # ever sees; drop stale entries for this pid on a new version.
-                for old in [k for k in self._static_cache if k[0] == pid]:
-                    del self._static_cache[old]
-                self._static_cache[key] = (reason, baseline)
+            # WHY single-flight (incident a-ff11, session 18edd73642f3, 2026-12-26):
+            # the desktop's warmer (asks.list) and its click prover (dial) called
+            # verify() concurrently against a fresh runtime's empty _static_cache,
+            # and each missed caller ran its own SecStaticCodeCheckValidity nested
+            # check plus whole-tree newest_ctime walks. Under load that stampede
+            # finished ~5 s AFTER the desktop's proof bound had already timed out.
+            # Coalescing ONLY cold fills shares one static check per cache key;
+            # warm callers run the cached branch without _static_fill_lock and
+            # never queue behind an in-flight cold check (even for another key).
+            # Deadlock safety: ``_lock`` only guards short dict get/store/evict
+            # and is released before taking ``_static_fill_lock`` (strict order
+            # ``_static_fill_lock`` -> ``_lock``), and ``with`` releases the fill
+            # lock on every return or exception path.
+            with self._static_fill_lock:
+                with self._lock:
+                    cached = self._static_cache.get(key)
+                if cached is None:
+                    # Snapshot the whole tree around the static check: if it changed
+                    # while the check ran, the check vouched for a tree that is gone.
+                    before = self._newest_ctime(bundle)
+                    reason = self._static_reason(backend, bundle)
+                    after = self._newest_ctime(bundle)
+                    if after != before:
+                        return Verdict(False, "modified-after-launch", pid)
+                    with self._lock:
+                        # Bounded by the number of distinct app processes a runtime
+                        # ever sees; drop stale entries for this pid on a new version.
+                        for old in [k for k in self._static_cache if k[0] == pid]:
+                            del self._static_cache[old]
+                        self._static_cache[key] = (reason, after)
+                else:
+                    # Coalesced onto another caller's fill: still run the cached
+                    # branch's ctime check against the recorded baseline (R1-M1).
+                    reason, baseline = cached
+                    if self._newest_ctime(bundle) != baseline:
+                        return Verdict(False, "modified-after-launch", pid)
         else:
             reason, baseline = cached
             # ON EVERY CALL after the static result, cached or fresh (R1-M1).
@@ -1027,12 +1055,19 @@ class AttestService:
             token = self._token_of(sock)
             self.in_flight += 1
             try:
+                # Measure around the await (not only inside the worker thread) so
+                # event-loop and thread-pool queueing time are included; incident
+                # a-ff11's cold verify overran the desktop's proof bound while the
+                # accept log carried no latency to show it.
+                verify_started = time.perf_counter()
                 verdict = await self._verdict(token)
+                verify_ms = (time.perf_counter() - verify_started) * 1000.0
                 logger.info(
-                    "attest: peer=%s verdict=%s reason=%s",
+                    "attest: peer=%s verdict=%s reason=%s verify_ms=%.0f",
                     verdict.pid,
                     "ok" if verdict.ok else "refused",
                     verdict.reason,
+                    verify_ms,
                 )
                 if not verdict.ok:
                     await self._reply(writer, {"ok": False, "reason": verdict.reason})
