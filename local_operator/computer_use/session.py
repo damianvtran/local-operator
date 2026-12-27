@@ -341,6 +341,12 @@ def _reflex_action_params(decision: ReflexDecision) -> dict[str, Any]:
 TURN_DIRECTIVE_WAIT_S: float = 0.25
 #: Overall lifetime bound for a turn's directive listener (the turn also ends it).
 TURN_DIRECTIVE_LISTEN_MAX_S: float = 600.0
+#: How long a finished background turn is held open for a detached GOAL
+#: directive's System-1 command run (``_hold_turn_for_goals``). The ``command``
+#: planner is itself bounded by ``COMMAND_WALL_TIME_BUDGET_S`` (40 s) plus one
+#: in-flight RPC; this ceiling only guarantees the turn finalizer never waits
+#: unbounded (a goal still running past it is left to die on the retired fence).
+GOAL_DIRECTIVE_TURN_HOLD_MAX_S: float = 45.0
 
 
 @dataclass
@@ -378,6 +384,14 @@ class ComputerSession(Session):
         # so one directive is acted on at most once).
         self._turn_directive_cursor: int = 0
         self._directive_task: asyncio.Task[None] | None = None
+        # Detached GOAL-directive runs (``_spawn_goal_directive``): a compact
+        # multi-step goal the background brain hands the fast loop via
+        # ``computer_hud(goal=...)`` runs the System-1 ``command`` planner for up
+        # to the command wall budget, so it owns a task that outlives the
+        # directive listener AND Lane 1's utterance task. The turn finalizer
+        # holds the turn open for it (``_hold_turn_for_goals``); abort / steer /
+        # a new turn cancel it; dispose reaps it with the other background tasks.
+        self._goal_tasks: set[asyncio.Task[None]] = set()
         # Per-turn facts for the visible-outcome guarantee, read once when the
         # turn finalizes (``_ensure_turn_hud_outcome``). The HUD facts are keyed
         # by generation: a steered continuation can run in this prompt or in
@@ -1618,6 +1632,77 @@ class ComputerSession(Session):
             publish_observation=False,
         )
 
+    def _spawn_goal_directive(
+        self,
+        event: TurnEvent,
+        *,
+        turn_id: str,
+        generation: int,
+        snapshot: FrontmostContextSnapshot,
+        tiers: ResolvedModelTiers,
+        ledger: TurnActionLedger,
+    ) -> asyncio.Task[None] | None:
+        """Run a GOAL directive's System-1 command plan in its OWN task.
+
+        A goal is the background brain handing the fast loop a compact
+        multi-step goal: ``_run_reflex_lane`` resolves it to the ``command_goal``
+        decision (no reflex model call) and runs ``computer(op='command')``,
+        which plans and executes several steps for up to
+        ``COMMAND_WALL_TIME_BUDGET_S``. That lifetime is far longer than one
+        action, so the goal owns a task here instead of running inline in the
+        directive listener (cancelled when ``super().prompt()`` returns) or in
+        Lane 1's utterance task (cancelled by ``_finish_hud``). The turn
+        finalizer holds the turn open for it (``_hold_turn_for_goals``), so the
+        ledger and generation fence it acts under stay live; ``abort`` / ``steer``
+        / a new prompt cancel it, and ``dispose`` reaps it with the other
+        background tasks.
+        """
+        if self._disposed:
+            return None
+        task = asyncio.create_task(
+            self._execute_turn_directive(
+                event,
+                turn_id=turn_id,
+                generation=generation,
+                snapshot=snapshot,
+                tiers=tiers,
+                ledger=ledger,
+            )
+        )
+        self._goal_tasks.add(task)
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._goal_tasks.discard)
+        task.add_done_callback(self._bg_tasks.discard)
+        return task
+
+    def _cancel_goal_directives(self, reason: str = "superseded") -> None:
+        """Cancel every in-flight detached GOAL directive (stop / steer / new turn)."""
+        del reason
+        for task in list(self._goal_tasks):
+            if not task.done():
+                task.cancel()
+
+    async def _hold_turn_for_goals(self) -> None:
+        """Hold the finished background turn open until its GOAL directives land.
+
+        A goal runs under this turn's ledger and generation fence, which
+        ``_finish_hud`` retires. Awaiting the goal tasks BEFORE that finalizer
+        keeps both valid for the whole System-1 command plan — the same lifetime
+        a model-issued ``computer(op='command')`` tool call has. Bounded by
+        ``GOAL_DIRECTIVE_TURN_HOLD_MAX_S`` (the planner itself is capped at
+        ``COMMAND_WALL_TIME_BUDGET_S``): a goal still running past the bound is
+        left to die on the retired fence instead of waiting unbounded.
+        """
+        deadline = time.monotonic() + GOAL_DIRECTIVE_TURN_HOLD_MAX_S
+        while True:
+            pending = [task for task in self._goal_tasks if not task.done()]
+            if not pending:
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            await asyncio.wait(pending, timeout=remaining)
+
     async def _follow_turn_directives(
         self,
         *,
@@ -1632,7 +1717,9 @@ class ComputerSession(Session):
         Runs while the background (lane-2) turn is live. Every wait is bounded
         (``TURN_DIRECTIVE_WAIT_S`` slice, ``TURN_DIRECTIVE_LISTEN_MAX_S`` total)
         and the loop ends with the turn, a generation change, a closed bus or
-        the budget — nothing waits unbounded.
+        the budget — nothing waits unbounded. A single-step directive executes
+        inline; a GOAL directive is handed to its own detached task
+        (``_spawn_goal_directive``) so the turn boundary cannot cancel it.
         """
         bus = self._turn_bus()
         # Scan from the start of the ring: the claim cursor (not the wait cursor)
@@ -1658,6 +1745,19 @@ class ComputerSession(Session):
                 continue  # superseded by a newer generation
             if not self._claim_turn_directive(event):
                 continue  # the lane already acted on this one
+            if event.goal().strip():
+                # A GOAL directive runs the System-1 command planner for up to
+                # the command wall budget; detached, so cancelling this listener
+                # at turn end cannot kill it.
+                self._spawn_goal_directive(
+                    event,
+                    turn_id=turn_id,
+                    generation=generation,
+                    snapshot=snapshot,
+                    tiers=tiers,
+                    ledger=ledger,
+                )
+                continue
             await self._execute_turn_directive(
                 event,
                 turn_id=turn_id,
@@ -1933,12 +2033,24 @@ class ComputerSession(Session):
                 candidate_directive = current_directive(bus, generation)
                 if self._claim_turn_directive(candidate_directive):
                     directive_event = candidate_directive
+                    if candidate_directive.goal().strip():
+                        # A GOAL directive claimed in Lane 1's own utterance pass
+                        # runs in its own detached task (``_spawn_goal_directive``)
+                        # — its System-1 command plan outlives this lane task,
+                        # which ``_finish_hud`` cancels at turn end.
+                        self._spawn_goal_directive(
+                            candidate_directive,
+                            turn_id=turn_id,
+                            generation=generation,
+                            snapshot=snapshot,
+                            tiers=tiers,
+                            ledger=ledger,
+                        )
+                        return
             if directive_event is not None:
                 decision = decision_from_goal_directive(
                     directive_event, current_generation=bus.generation
-                ) or decision_from_directive(
-                    directive_event, current_generation=bus.generation
-                )
+                ) or decision_from_directive(directive_event, current_generation=bus.generation)
             if decision is None:
                 # Fast tier first (metadata-ranked + one-time classified), legacy
                 # mini roster deduped behind it as a backstop. A GOAL directive
@@ -1970,9 +2082,20 @@ class ComputerSession(Session):
                         # brain supersedes the model's own choice, so the lane must
                         # not also run it — one action per directive.
                         return
-                    late_decision = decision_from_goal_directive(
-                        late_directive, current_generation=bus.generation
-                    ) or decision_from_directive(
+                    if late_directive.goal().strip():
+                        # A late GOAL directive supersedes the model's own choice
+                        # and runs in its own detached task (``_spawn_goal_directive``)
+                        # so the turn boundary cannot cancel its System-1 plan.
+                        self._spawn_goal_directive(
+                            late_directive,
+                            turn_id=turn_id,
+                            generation=generation,
+                            snapshot=snapshot,
+                            tiers=tiers,
+                            ledger=ledger,
+                        )
+                        return
+                    late_decision = decision_from_directive(
                         late_directive, current_generation=bus.generation
                     )
                     if late_decision is None:
@@ -2268,7 +2391,7 @@ class ComputerSession(Session):
                     ok
                     and allow_skip_system2
                     and not decision.needs_system2
-                    and decision.action_kind != "worker_start"
+                    and decision.action_kind not in ("worker_start", "command_goal")
                 )
                 if eligible_skip:
                     self._maybe_reflex_short_circuit_locked(
@@ -2295,6 +2418,7 @@ class ComputerSession(Session):
     def abort(self, reason: str = "interrupted") -> None:
         super().abort(reason)
         self._cancel_reflex_lane(reason)
+        self._cancel_goal_directives(reason)
 
     async def stop_computer_workers(self) -> None:
         """Interrupt only this owner's workers, including those outliving a turn."""
@@ -2452,6 +2576,7 @@ class ComputerSession(Session):
         ):
             if not self._turn_lock.locked():
                 self._cancel_reflex_lane("bypass_turn")
+                self._cancel_goal_directives("bypass_turn")
                 self._turn_token = None
                 self._pending_hud_steer = None
                 self._hud_tail = None
@@ -2490,6 +2615,7 @@ class ComputerSession(Session):
 
         # 1. Monotonic fence + fresh TurnActionLedger.
         self._cancel_reflex_lane("new_turn")
+        self._cancel_goal_directives("new_turn")
         self._computer_turn_generation += 1
         generation = self._computer_turn_generation
         self._sync_turn_bus_generation(generation)
@@ -2762,7 +2888,21 @@ class ComputerSession(Session):
                 self._directive_task = None
             if turn_reflex_abort is not None and self._turn_reflex_abort is turn_reflex_abort:
                 self._turn_reflex_abort = None
-            await self._finish_hud(turn_token, ledger, abort_epoch, cancelled, failed)
+            if cancelled or failed:
+                # A stopped or failed background turn is not held open: any GOAL
+                # directive it handed over is cancelled with it.
+                self._cancel_goal_directives("turn_cancelled")
+                await self._finish_hud(turn_token, ledger, abort_epoch, cancelled, failed)
+            else:
+                try:
+                    # A detached GOAL directive (``_spawn_goal_directive``) is
+                    # still running its System-1 command plan under THIS turn's
+                    # ledger and generation fence: hold the turn open until it
+                    # lands, then retire the fences in ``_finish_hud``. The
+                    # finalizer still runs if that wait is cancelled.
+                    await self._hold_turn_for_goals()
+                finally:
+                    await self._finish_hud(turn_token, ledger, abort_epoch, cancelled, failed)
 
     async def _drain_steering(
         self, *, single: bool = False, admission_epoch: int | None = None
@@ -2980,6 +3120,7 @@ class ComputerSession(Session):
             self._turn_s2_end = None
             self._turn_visible_output_started = False
             self._cancel_reflex_lane("voice_steer_superseded")
+            self._cancel_goal_directives("voice_steer_superseded")
             self._system2_computer_active = False
             if self._active_ledger is not None:
                 self._active_ledger = TurnActionLedger(

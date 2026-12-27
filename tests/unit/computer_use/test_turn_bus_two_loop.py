@@ -1321,3 +1321,71 @@ async def test_after_lane_goal_directive_runs_the_command_planner_not_the_reflex
         with suppress(asyncio.CancelledError, Exception):
             await task
         await cs.dispose()
+
+
+@pytest.mark.asyncio()
+async def test_goal_directive_outlives_the_background_turn_it_was_handed_over_in(
+    isolated_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression (review MAJOR-1): a slow GOAL dispatch survives the turn ending.
+
+    A ``command_goal`` runs the System-1 ``computer(op='command')`` planner far
+    longer than a single reflex action. When the background brain hands a goal
+    over and then answers (``super().prompt()`` returns), the turn finalizer used
+    to cancel the directive task — killing the goal mid-dispatch with no result
+    and no receipt. The goal now owns a detached task and the finished turn is
+    held open until it lands.
+    """
+    gate = asyncio.Event()
+    cs, seen = _session(
+        isolated_env,
+        "goal_outlives_turn",
+        reflex_body=_delegate_reflex_body(),
+        s2_gate=gate,
+    )
+    states: list[str] = []
+    decisions: list[Any] = []
+
+    async def _slow_exec(**kwargs: Any) -> tuple[bool, str | None, str | None]:
+        decisions.append(kwargs["decision"])
+        try:
+            await asyncio.sleep(0.3)
+        except asyncio.CancelledError:
+            states.append("cancelled")
+            raise
+        states.append("returned")
+        return True, None, None
+
+    monkeypatch.setattr(computer_session_mod, "execute_safe_reflex_action", _slow_exec)
+    await _install_cache(cs, _ScriptedDesktopCache(_SNAP))
+    bus = get_or_create(cs._session_id)
+    goal = "Search OpenTable for 2 at 7pm and select the first slot"
+    task = asyncio.create_task(cs.prompt("book a table for two at Hwaro"))
+    try:
+        await asyncio.wait_for(seen["s2_started"].wait(), timeout=3.0)
+        ledger = cs._active_ledger
+        assert ledger is not None
+        await _wait_lane_done(cs)
+        cs.publish_turn_directive(
+            goal, "Booking", goal=goal, action={"target_app_id": "com.apple.Notes"}
+        )
+        await _wait_until(lambda: len(decisions) == 1)
+        # The background brain answers now: the turn returns while the goal's
+        # dispatch (0.3 s) is still in flight. Before the fix this cancelled it.
+        gate.set()
+        await asyncio.wait_for(task, timeout=5.0)
+        assert states == ["returned"]
+        assert [str(d.action_kind) for d in decisions] == ["command_goal"]
+        assert cs._goal_tasks == set()
+        results = bus.events("result")
+        assert [r.payload["action_kind"] for r in results] == ["command_goal"]
+        assert [r.payload["status"] for r in results] == ["succeeded"]
+        assert [r.action_kind for r in ledger.receipts] == ["command_goal"]
+        assert [r.status for r in ledger.receipts] == ["succeeded"]
+    finally:
+        gate.set()
+        if not task.done():
+            task.cancel()
+        with suppress(asyncio.CancelledError, Exception):
+            await task
+        await cs.dispose()

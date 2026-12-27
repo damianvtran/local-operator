@@ -506,24 +506,34 @@ async def _command_sequence(env: ScenarioEnv) -> ScenarioOutcome:
     )
 
 
-#: One background-model round trip, in seconds: the measured median of the evidence
-#: session (b78fd6119b59, 22:46:08-22:49:44Z, v0.133.2): 23 ``computer`` tool calls
-#: over 201 s, 170.9 s of it between a tool result and the next assistant response
-#: (median 6.69 s, min 4.08 s, max 21.51 s) and 30.3 s in tool execution (median
-#: 0.61 s). Used only for the projected wall time the scenario reports; the
-#: scenario itself measures tool calls (round trips) and its own tool wall time.
-ON_SCREEN_ROUND_TRIP_MEDIAN_S = 6.69
+#: One background-model round trip, in seconds — the measured median for the
+#: evidence session (b78fd6119b59, 22:46:08-22:49:44Z, v0.133.2): 25 tool-call
+#: rounds over a 201.0 s span (20 ``computer`` calls + 5 ``computer_hud`` calls).
+#: For the 20 ``computer`` calls, the tool-result row → next assistant row gap is
+#: n=20, total 173.7 s, median 8.86 s, min 4.64 s, max 13.62 s (transcript row
+#: timestamps); tool execution is 20 calls, 28.8 s from the assistant
+#: ``usage.at_ms`` to the tool row (median 0.65 s). Used ONLY for the round-trip
+#: portion the scenario reports — the scenario itself measures tool calls
+#: (round trips) and its own tool wall time, and NEVER measures System-1 vision
+#: plan time (a scripted, instant fake here).
+ON_SCREEN_ROUND_TRIP_MEDIAN_S = 8.86
 
 
 async def _multi_step_goal_round_trips(env: ScenarioEnv) -> ScenarioOutcome:
     """A 7-action OpenTable-like flow: one ``command`` hand-off vs observe/act steps.
 
     The on-screen loop pays one background-model round trip per ``computer`` tool
-    call; the measured median round trip is 6.69 s (85% of the wall time). The
-    ``command`` op hands the whole goal to the fast vision planner, which lands
-    several actions inside ONE call. This runs BOTH shapes on the same fake
-    companion, counts the tool calls (round trips) and reports the projected
-    on-screen wall time of each (fast-vision plan time excluded from both).
+    call; the measured median gap is 8.86 s for the 20 ``computer`` calls of the
+    evidence session. The ``command`` op hands the whole goal to the fast vision
+    planner, which lands several actions inside ONE call. This runs BOTH shapes on
+    the same fake companion and counts the tool calls (round trips).
+
+    What it reports honestly: the ROUND-TRIP reduction (14 → 1) and the tool wall
+    time it measured. The projected numbers are ``tool calls × round trip + tool
+    wall`` ONLY: the command path's System-1 vision plan rounds are an instant
+    scripted fake here, so its real wall time is the round trip PLUS that plan
+    time (the dominant cost of the command path) — never read the projection as
+    total wall time.
     """
     flow: tuple[dict[str, Any], ...] = (
         {"kind": "click", "fx": 0.40, "fy": 0.08},
@@ -644,16 +654,18 @@ async def _multi_step_goal_round_trips(env: ScenarioEnv) -> ScenarioOutcome:
         command_calls * 3 <= stepped_calls,
         f"command cut only {stepped_calls}/{command_calls} round trips",
     )
-    projected_stepped_s = round(
+    round_trip_stepped_s = round(
         stepped_calls * ON_SCREEN_ROUND_TRIP_MEDIAN_S + stepped_ms / 1000.0, 2
     )
-    projected_command_s = round(
+    round_trip_command_s = round(
         command_calls * ON_SCREEN_ROUND_TRIP_MEDIAN_S + command_ms / 1000.0, 2
     )
     return ScenarioOutcome(
         notes=(
-            f"{len(expected_kinds)} actions: stepped={stepped_calls} model round trips "
-            f"(~{projected_stepped_s}s) vs command={command_calls} call (~{projected_command_s}s)"
+            f"{len(expected_kinds)} actions: stepped={stepped_calls} round trips vs "
+            f"command={command_calls} call ({round(stepped_calls / command_calls, 1)}x fewer); "
+            f"round-trip time ~{round_trip_stepped_s}s vs ~{round_trip_command_s}s "
+            f"(command excludes {command_plan_rounds} System-1 vision plan rounds)"
         ),
         metrics={
             "actions": len(expected_kinds),
@@ -663,8 +675,8 @@ async def _multi_step_goal_round_trips(env: ScenarioEnv) -> ScenarioOutcome:
             "round_trip_reduction": round(stepped_calls / command_calls, 1),
             "stepped_wall_ms": round(stepped_ms, 1),
             "command_wall_ms": round(command_ms, 1),
-            "projected_on_screen_stepped_s": projected_stepped_s,
-            "projected_on_screen_command_s": projected_command_s,
+            "projected_round_trip_stepped_s": round_trip_stepped_s,
+            "projected_round_trip_command_s": round_trip_command_s,
         },
     )
 
