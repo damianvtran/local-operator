@@ -66,9 +66,15 @@
  * the retained-retry affordance. A second, transient copy of the same fact in
  * storage would need its own TTL, its own eviction bound and its own place in
  * the logout contract for no user-visible gain, so the echo lives in memory for
- * exactly as long as the in-flight request does. It is still PRIVATE content —
- * it holds what the user typed — so `clearPrivateSessionStorage` drops it with
- * every other content-bearing store on an identity change.
+ * exactly as long as the in-flight request does. That includes its attachment
+ * previews (`PendingEchoAttachment`): self-contained `data:` URLs derived from
+ * the envelope's own bytes, so the row shows the photo on its first frame with
+ * no revocable object URL to coordinate with the composer — and the retained
+ * envelope in `localStorage` still holds those same bytes, so a retry after a
+ * reload rebuilds the identical preview. It is still PRIVATE content —
+ * the text the user typed and the pictures they attached — so
+ * `clearPrivateSessionStorage` drops it with every other content-bearing store
+ * on an identity change.
  *
  * ## Everything that ends an echo
  *
@@ -87,16 +93,59 @@ import { useEffect, useMemo, useSyncExternalStore } from "react";
 import type { ContinuationOp } from "./continuation-command";
 import type { TranscriptEntry } from "./types";
 
+/** One attachment the pending row can paint before the server row owns the
+ *  message.
+ *
+ *  A pending-echo attachment is SELF-CONTAINED: `src` is a `data:` URL, so
+ *  the row needs no revocable handle to coordinate with the composer (which
+ *  revokes its own `blob:` thumbnails on acknowledgement) and there is nothing
+ *  to leak when the echo is retired — the string dies with the echo entry.
+ *
+ *  The preview is built from the ENVELOPE's own bytes rather than handed the
+ *  composer's thumbnail: the envelope is the immutable fact the send carried,
+ *  so a retained envelope replayed after a reload (`lo-mobile-command:`
+ *  retention) previews identically even though its composer-side thumbnail is
+ *  gone. That also keeps the pending row's image the exact bytes the session
+ *  will write, not the pre-downscale file the composer showed while drafting. */
+export interface PendingEchoAttachment {
+	/** The wire MIME type the envelope carries (`image/png`, `image/jpeg`, …). */
+	mimeType: string;
+	/** Self-contained `data:<mime>;base64,<bytes>` the row's `<img>` loads. */
+	src: string;
+}
+
+/** The pending row's preview for one envelope image, or `null` when the
+ *  envelope carries no bytes to show (a ref-only image is the server's to
+ *  serve; the row falls back to its count line). One function for every kind:
+ *  the MIME type is carried through verbatim, never matched against a list of
+ *  image types this file would have to keep in step with the composer. */
+export function pendingEchoAttachment(image: {
+	data_b64?: string | null;
+	mime_type?: string;
+}): PendingEchoAttachment | null {
+	const data = image.data_b64 ?? "";
+	if (data === "") return null;
+	const mimeType = image.mime_type || "application/octet-stream";
+	return { mimeType, src: `data:${mimeType};base64,${data}` };
+}
+
 /** One in-flight command, as the row that stands in for it needs it. */
 export interface PendingEcho {
 	/** The envelope's id, and the id the session will write its row under. */
 	commandId: string;
 	/** Exactly the body the envelope carries — never the live draft. */
 	text: string;
-	/** Attachment count. The BYTES are never held here: the composer keeps its
-	    own previews and the receipt path revokes them, so a second copy of an
-	    object URL would be a revoke this module could not see coming. */
+	/** Attachment count for the whole command — what the row states when it has
+	    no previewable bytes. The previews themselves live in `attachments`; the
+	    count is kept separate so an attachment the row cannot render (or an
+	    echo registered without bytes) is still stated, never silently dropped. */
 	imageCount: number;
+	/** Self-contained previews for the attachments the row can render, in the
+	    envelope's own order (see `PendingEchoAttachment`). Built from the
+	    envelope's bytes at registration, so painting the row costs no string
+	    work per SSE frame. Absent/empty means the row falls back to
+	    `imageCount`. */
+	attachments?: readonly PendingEchoAttachment[];
 	/** Which command this was, because the row it settles into depends on it: a
 	    steer settles into the transcript's steer row and a prompt into the user
 	    bubble, and the pending row takes the box of whichever is coming so that
