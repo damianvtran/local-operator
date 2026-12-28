@@ -442,6 +442,20 @@ jobs:
             flake8 .
           fi
 
+      - name: Restore black cache
+        id: black_cache
+        if: >-
+          !cancelled() &&
+          steps.lint_install.outcome == 'success' &&
+          (steps.lint_targets.outputs.mode == 'full' ||
+           (steps.lint_targets.outputs.mode == 'changed' && steps.lint_targets.outputs.black_count != '0'))
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/black
+          key: black-py312-26.1.0-${{ github.sha }}
+          restore-keys: |
+            black-py312-26.1.0-
+
       - name: Run black
         if: >-
           !cancelled() &&
@@ -450,11 +464,55 @@ jobs:
            (steps.lint_targets.outputs.mode == 'changed' && steps.lint_targets.outputs.black_count != '0'))
         env:
           LINT_MODE: ${{ steps.lint_targets.outputs.mode }}
+          BLACK_CACHE_HIT: ${{ steps.black_cache.outputs.cache-hit }}
         run: |
+          set -o pipefail
           if [ "$LINT_MODE" = "changed" ]; then
             xargs -0 black --check --diff -- < "$RUNNER_TEMP/lint_black_files.txt"
           else
-            black --check --diff .
+            # Why no --diff here: black 26.1.0 disables its sha256 content-hash cache and
+            # spawns multiprocessing.Manager() for WriteBack.DIFF, so `black --check --diff .`
+            # re-parses all ~5,942 .py files cold for 12-15m every run and ubuntu-latest
+            # runners repeatedly get shut down mid-run. Plain `black --check` (WriteBack.CHECK)
+            # still verifies EVERY file (sha256 cache hit for unchanged content, real format
+            # check for any changed hash) in seconds; failures print diffs in the next step.
+            if [ "${BLACK_CACHE_HIT:-}" != "true" ]; then
+              mkdir -p "$HOME/.cache/black"
+              git fetch --depth=1 origin ci-cache/black-py312 &&
+                git archive FETCH_HEAD black-cache | tar -x --strip-components=1 -C "$HOME/.cache/black" || true
+            fi
+            black --check . 2>&1 | tee "$RUNNER_TEMP/black_check.log"
+          fi
+
+      - name: Print black diffs on failure
+        if: >-
+          failure() &&
+          steps.lint_install.outcome == 'success' &&
+          steps.lint_targets.outputs.mode == 'full'
+        run: |
+          # Full mode ran without --diff so the content-hash cache applies; replay
+          # --check --diff on just the failing paths from the primary log. Diagnostic
+          # only: the primary check already failed, and `|| true` keeps this re-check
+          # from masking or altering that verdict.
+          log="$RUNNER_TEMP/black_check.log"
+          out="$RUNNER_TEMP/black_failed_files.nul"
+          if [ -f "$log" ]; then
+            python - "$log" "$out" <<'PY'
+          import pathlib, sys
+          lines = [
+              line[len("would reformat "):]
+              for line in pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace").splitlines()
+              if line.startswith("would reformat ")
+          ]
+          pathlib.Path(sys.argv[2]).write_bytes(b"".join(p.encode("utf-8") + b"\0" for p in lines))
+          PY
+          else
+            : > "$out"
+          fi
+          if [ -s "$out" ]; then
+            xargs -0 -r black --check --diff -- < "$out" || true
+          else
+            echo "No reformat lines recorded; see primary check output above."
           fi
 
       - name: Run isort
