@@ -25917,6 +25917,7 @@ class Session:
         scope: str,
         enforce: bool = False,
         inheritable: bool = True,
+        graceful_stop: bool = False,
     ) -> tuple[ScopedRequestBudget, Callable[[], None]]:
         """Install one automatic completion check's request budget on the live turn.
 
@@ -25943,6 +25944,13 @@ class Session:
         so a subagent spawned during the gate would inherit the gate's
         already-spent count and be refused on its first request.
 
+        ``graceful_stop=True`` tells the agent loop that a refusal by this
+        budget is the end of the gate's own bounded check: the run completes
+        normally and commits NO assistant message (the refused request never
+        reached the provider), instead of the aborted terminal persisting an
+        empty ``stop_reason="aborted"`` row that transcript folds paint as an
+        interrupted, user-stopped turn.
+
         Without the cap, each check's once-per-turn latch is what prevents a
         nudge loop, so callers must set that latch before calling this.
         """
@@ -25951,6 +25959,7 @@ class Session:
             scope=scope,
             enforced=enforce or self._run_explicitly_capped(),
             inheritable=inheritable,
+            graceful_stop=graceful_stop,
         )
         return budget, self.install_scoped_request_budget(budget)
 
@@ -29497,6 +29506,12 @@ class Session:
         error. The gate is still finalized by
         ``_finalize_completion_verification_turn`` and telemetry still records
         ``warm_verify_budget_hit``.
+
+        Belt-and-braces since review round 2: the loop's refusal arm now ends a
+        ``graceful`` scoped-budget refusal at the source (stop_reason ``stop``,
+        no assistant message committed), so the aborted shape never reaches
+        here for this gate. This rewrite stays for any path that still frames
+        an exhausted WEV budget's end as ``aborted``.
         """
         if not event.aborted or event.error or event.cut_off_cause:
             return event
@@ -49470,6 +49485,7 @@ class Session:
             scope="warm-evidence-verify",
             enforce=True,
             inheritable=False,
+            graceful_stop=True,
         )
         self._turn_warm_evidence_verify_budget = wev_budget
         self._turn_warm_evidence_verify_uninstall = uninstall

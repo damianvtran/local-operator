@@ -440,10 +440,98 @@ async def test_wev_budget_refusal_ends_the_gate_not_the_turn(tmp_path: Path) -> 
         tel = sess.completion_verification_telemetry
         assert tel["warm_verify_budget_hit"] is True
         attention = sess._transcript.latest_custom("completion_attention")
-        assert attention is None or attention.get("kind") == "complete"
-        assert attention is None or not attention.get("cause")
+        assert attention is not None
+        assert attention.get("kind") == "complete"
+        assert not attention.get("cause")
         assert not any(
             "stopped by the user" in e.to_json() for e in sess._transcript.live_entries()
         )
+
+        # The PERSISTED row must agree with that completion: the refused
+        # request never reached the provider, so no empty
+        # ``stop_reason="aborted"`` assistant message is committed or written.
+        # A surviving one folds through ``assistant_stop_notice`` to
+        # ("interrupted", "error") on the TUI and the phone, painting a red
+        # interrupted row for a turn the attention store calls complete.
+        from local_operator.harness.rows import assistant_stop_notice
+
+        def folded_notices(history: list[Any]) -> list[Any]:
+            return [
+                notice
+                for m in history
+                if getattr(m, "role", None) == "assistant"
+                for notice in (
+                    assistant_stop_notice(
+                        text=getattr(m, "text", "") or "",
+                        has_tool_calls=bool(getattr(m, "tool_calls", None)),
+                        stop_reason=getattr(m, "stop_reason", None),
+                        provider_payload=getattr(m, "provider_payload", None),
+                    ),
+                )
+                if notice is not None
+            ]
+
+        history = sess._transcript.build_llm_history()
+        assert all(getattr(m, "stop_reason", None) != "aborted" for m in history)
+        assert folded_notices(history) == []
+        rows = [
+            json.loads(line)
+            for line in (tmp_path / "t_wev_runaway" / "transcript.jsonl")
+            .read_text(encoding="utf-8")
+            .splitlines()
+            if line.strip()
+        ]
+        assert not any(
+            isinstance(row.get("payload"), dict)
+            and row["payload"].get("role") == "assistant"
+            and row["payload"].get("stop_reason") == "aborted"
+            for row in rows
+        )
+        # And on reload from disk: identical history, still no phantom row.
+        reloaded = Transcript(tmp_path / "t_wev_runaway").build_llm_history()
+        assert [getattr(m, "stop_reason", None) for m in reloaded] == [
+            getattr(m, "stop_reason", None) for m in history
+        ]
+        assert folded_notices(reloaded) == []
+    finally:
+        await sess.dispose()
+
+
+@pytest.mark.asyncio
+async def test_operator_stop_mid_gate_still_ends_interrupted(tmp_path: Path) -> None:
+    """A REAL operator stop during the WEV gate keeps the aborted / interrupted
+    contract: the graceful gate-budget arm must not mask it."""
+    from local_operator.harness.types import AgentEndEvent
+
+    step = 0
+    gate_requests = 0
+    ends: list[Any] = []
+    box: list[Session] = []
+
+    def reply(req: ChatRequest) -> list[Any]:
+        nonlocal step, gate_requests
+        if req.purpose == "completion_audit":
+            return _text_turn(_PASS_JSON)
+        if _has_wev_prompt(req):
+            gate_requests += 1
+            if gate_requests == 2:
+                box[0].abort()
+            return _tool_turn("read", {"path": "out.txt"}, call_id=f"gate-{gate_requests}")
+        step += 1
+        return _setup_reply(step)
+
+    sess = _build_session(tmp_path, reply, name="wev_abort")
+    box.append(sess)
+    sess.subscribe(lambda ev: ends.append(ev) if isinstance(ev, AgentEndEvent) else None)
+    try:
+        await sess.prompt("Sync out.txt with src.txt.")
+        assert len(ends) == 1
+        assert ends[0].aborted is True
+        assert ends[0].error is None
+        assert sess._last_turn_outcome == "aborted"
+        attention = sess._transcript.latest_custom("completion_attention")
+        assert attention is not None
+        assert attention.get("kind") == "interrupted"
+        assert attention.get("cause") == "user-stop"
     finally:
         await sess.dispose()

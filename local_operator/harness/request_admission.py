@@ -27,10 +27,17 @@ class ScopedRequestBudgetExceeded(RequestAdmissionRefused):
     caps without installing a second root admission policy.
     """
 
-    def __init__(self, reason: str, *, scope: str, used: int, limit: int) -> None:
+    def __init__(
+        self, reason: str, *, scope: str, used: int, limit: int, graceful: bool = False
+    ) -> None:
         self.scope = scope
         self.used = used
         self.limit = limit
+        #: The budget that refused declared this refusal the END OF ITS OWN
+        #: BOUNDED CHECK (``ScopedRequestBudget.graceful_stop``), not a failed
+        #: or stopped turn: the loop ends the run as a clean completion with no
+        #: assistant message committed.
+        self.graceful = graceful
         super().__init__(reason)
 
 
@@ -59,6 +66,7 @@ class ScopedRequestBudget:
         scope: str,
         enforced: bool = True,
         inheritable: bool = True,
+        graceful_stop: bool = False,
     ) -> None:
         if isinstance(max_requests, bool) or not isinstance(max_requests, int) or max_requests < 1:
             raise ValueError("max_requests must be a positive integer")
@@ -73,6 +81,14 @@ class ScopedRequestBudget:
         #: subagent spawned during the gate would start with the gate's
         #: already-spent ``used`` and be refused on its first request.
         self.inheritable = inheritable
+        #: Whether a refusal by this budget ends its bounded check GRACEFULLY:
+        #: the agent loop then completes the run normally (``stop``, no
+        #: assistant message committed) instead of its aborted terminal, which
+        #: would persist an empty ``stop_reason="aborted"`` row every transcript
+        #: fold paints as an interrupted, user-stopped turn. The in-session
+        #: WEV gate's enforced round cap sets it; every other budget keeps the
+        #: aborted terminal.
+        self.graceful_stop = graceful_stop
         self.used = 0
         self.in_flight = 0
         self.exhausted = False
@@ -392,6 +408,7 @@ class ScopedRequestBudget:
                 scope=self.scope,
                 used=self.used,
                 limit=self.max_requests,
+                graceful=bool(getattr(self, "graceful_stop", False)),
             )
         self.used += 1
         self.in_flight += 1
