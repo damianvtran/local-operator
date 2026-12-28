@@ -856,12 +856,15 @@ class Gateway:
         connector_ready: Callable[[], bool] | None = None,
         connector_transport: Callable[[], str] | None = None,
         cloudflared_running: Callable[[], bool] | None = None,
-        max_stream_seconds: float = MAX_STREAM_SECONDS,
+        max_stream_seconds: float | None = None,
     ) -> None:
-        # Keyword-only per-stream lifetime cap. Default stays MAX_STREAM_SECONDS
-        # (60 s) so existing device tunnels are byte-identical; Radient Cloud
-        # runners pass 1800 s to outlive the server's 1200 s SSE window (§3.2).
-        self.max_stream_seconds = float(max_stream_seconds)
+        # Keyword-only per-stream lifetime cap. Resolve MAX_STREAM_SECONDS at
+        # construction time rather than import time so tests/operators patching the
+        # module default still take effect; default stays 60 s on device tunnels and
+        # Radient Cloud runners pass 1800 s to outlive the 1200 s SSE window (§3.2).
+        self.max_stream_seconds = float(
+            MAX_STREAM_SECONDS if max_stream_seconds is None else max_stream_seconds
+        )
         self.connection = validate_connection(connection)
         self.client = client
         self.verifier = OriginVerifier(connection["origin_auth"], client)

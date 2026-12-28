@@ -1075,7 +1075,7 @@ def test_gateway_max_stream_seconds_default_and_runner_and_use_sites():
 
     sig = inspect.signature(Gateway.__init__)
     p = sig.parameters["max_stream_seconds"]
-    assert p.default == 60
+    assert p.default is None
     assert p.kind == inspect.Parameter.KEYWORD_ONLY
 
 

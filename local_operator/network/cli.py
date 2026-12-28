@@ -133,6 +133,9 @@ _ACTIONS = (
     # MESH FILE TRANSFER (docs/design/mesh-file-transfer.md): bytes out of a session
     # on another device (`pull`, S1) or into one (`push`, S2), verified end to end.
     "files",
+    # Radient Cloud account sessions run against the Radient account API and do
+    # not require joining or creating a mesh network.
+    "cloud",
 )
 
 
@@ -333,7 +336,9 @@ def add_parser(
         "cloud",
         help="List or start Radient Cloud sessions (no mesh network needed)",
     )
-    cloud_p.add_argument("cloud_args", nargs="*", help="[new] [cheap|fast] [prompt]")
+    # REMAINDER accepts --json before `new`, mid-prompt, or trailing without argparse
+    # rejecting trailing words after an intermixed option on a `*` positional.
+    cloud_p.add_argument("cloud_args", nargs=argparse.REMAINDER, help="[new] [cheap|fast] [prompt]")
     cloud_p.add_argument("--json", action="store_true", help="Print JSON")
 
     ls = actions.add_parser("ls", help="Networks this device is in")
@@ -16863,8 +16868,11 @@ def _cmd_cloud_sessions(args: argparse.Namespace) -> int:
     from local_operator.remote_compute.errors import RemoteComputeError
     from local_operator.tunnels.errors import LoginRequired
 
-    raw_tail = [t for t in (list(getattr(args, "cloud_args", None) or [])) if t != "--json"]
-    json_mode = bool(getattr(args, "json", False))
+    raw_args = list(getattr(args, "cloud_args", None) or [])
+    # With REMAINDER, --json after the first positional lands in cloud_args rather
+    # than args.json; treat either spelling as JSON mode and never leak it into prompt.
+    json_mode = bool(getattr(args, "json", False)) or "--json" in raw_args
+    raw_tail = [t for t in raw_args if t != "--json"]
     mode = "cheap"
     is_create = False
     if raw_tail and raw_tail[0].casefold() == "new":
