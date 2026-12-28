@@ -6760,9 +6760,7 @@ def test_first_paint_snapshot_wire_cap_is_capped_and_paginates_the_rest(tmp_path
     from local_operator.session import open_frame
     from local_operator.session.row_clip import wire_size
 
-    assert (
-        condensed_reader.CONDENSED_SNAPSHOT_MAX_WIRE_BYTES < open_frame.OPEN_FRAME_MAX_BYTES
-    )
+    assert condensed_reader.CONDENSED_SNAPSHOT_MAX_WIRE_BYTES < open_frame.OPEN_FRAME_MAX_BYTES
 
     # 12 settled turns of a 30 KB answer each: ~360 KB of paintable rows, well
     # past the 256 KiB first-paint budget but far below the 4 MiB /history one.
@@ -6839,8 +6837,9 @@ def test_first_paint_snapshot_wire_cap_is_capped_and_paginates_the_rest(tmp_path
     assert len(hist.entries) > len(admitted)
     assert hist_wire > condensed_reader.CONDENSED_SNAPSHOT_MAX_WIRE_BYTES
 
-    # Walking the snapshot's cursor back through /history recovers every row,
-    # once, in order.
+    # Walking the snapshot's cursor back the way the renderer pages — /history
+    # pages with the 4 MiB history budget, not the first-paint snapshot one —
+    # recovers every row, once, in order.
     seen = list(admitted)
     cursor: str | None = snap.next_before_id
     for _ in range(12):
@@ -6853,7 +6852,7 @@ def test_first_paint_snapshot_wire_cap_is_capped_and_paginates_the_rest(tmp_path
             live=True,
             session_id=sid,
             journal_order=True,
-            snapshot_budget=True,
+            snapshot_budget=False,
         )
         ids = [e["id"] for e in page.entries]
         assert ids and ids[-1] != cursor
