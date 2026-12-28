@@ -12,7 +12,7 @@ import base64
 import json
 import os
 import subprocess
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 from fastapi import FastAPI
@@ -47,6 +47,10 @@ from local_operator.server.models.schemas import CRUDResponse
 from local_operator.server.routes import desktop_cloud_sessions as bff
 from local_operator.server.utils import cloud_facade as cf
 from local_operator.tunnels.errors import LoginRequired
+
+if TYPE_CHECKING:
+    from local_operator.remote_compute.cloud_client import CloudComputeClient
+    from local_operator.remote_compute.runner import RunnerControlClient
 
 
 class _FakeUploadClient:
@@ -147,13 +151,13 @@ def test_refusal_run_limit_interpolates_limit_and_never_leaks_braces() -> None:
     exc = InsufficientCredit("server prose", code="run_limit", status=429, limit=4)
     resp = bff._refusal(exc)
     assert resp.status_code == 429
-    err = json.loads(resp.body)["error"]
+    err = json.loads(bytes(resp.body))["error"]
     assert "{limit}" not in err["message"]
     assert "4" in err["message"]
     assert err["limit"] == 4
     # Missing limit: number-free locked form, never `refusal.generic`.
     exc_no = InsufficientCredit("server prose", code="run_limit", status=429)
-    err2 = json.loads(bff._refusal(exc_no).body)["error"]
+    err2 = json.loads(bytes(bff._refusal(exc_no).body))["error"]
     assert "{limit}" not in err2["message"]
     assert err2["message"] != CLOUD_COPY_EN["refusal.generic"]
     assert "active cloud sessions" in err2["message"]
@@ -164,7 +168,7 @@ def test_refusal_silent_mappings_are_non_200_with_safe_shape() -> None:
         exc = RemoteComputeError("internal raw", code=code, status=st)
         resp = bff._refusal(exc)
         assert resp.status_code >= 400 and resp.status_code != 200
-        body = json.loads(resp.body)
+        body = json.loads(bytes(resp.body))
         err = body["error"]
         assert "refusal_key" in err and err["refusal_key"].startswith("ui.chat.cloud_session.")
         assert "internal raw" not in json.dumps(body)
@@ -173,16 +177,16 @@ def test_refusal_silent_mappings_are_non_200_with_safe_shape() -> None:
 
 def test_refusal_login_images_retry_after_and_copy_consistency() -> None:
     r = bff._refusal(LoginRequired("need auth"))
-    err = json.loads(r.body)["error"]
+    err = json.loads(bytes(r.body))["error"]
     assert r.status_code == 401 and err["refusal_key"] == "ui.chat.cloud_session.row.sign_in"
     ri = bff._refusal(InvalidRequest("img", code="cloud_images_unsupported", status=400))
-    ei = json.loads(ri.body)["error"]
+    ei = json.loads(bytes(ri.body))["error"]
     assert ei["refusal_key"] == "ui.chat.cloud_session.images.unsupported"
     assert ei["message"] == CLOUD_COPY_EN["images.unsupported"]
     rr = bff._refusal(
         RemoteComputeError("busy", code="capacity_unavailable", status=503, retry_after=12.0)
     )
-    assert json.loads(rr.body)["error"]["retry_after"] == 12.0
+    assert json.loads(bytes(rr.body))["error"]["retry_after"] == 12.0
     assert rr.headers.get("retry-after") == "12"
     # Every mapping refusal_key has an entry in CLOUD_COPY_EN.
     from local_operator.remote_compute.cloud_tiers import cloud_refusal_mapping
@@ -325,7 +329,7 @@ def test_runner_upload_module_writes_only_under_uploads(tmp_path, monkeypatch) -
 
     resp = asyncio.run(_run(payload))
     assert resp.status_code == 200
-    doc = json.loads(resp.body)
+    doc = json.loads(bytes(resp.body))
     assert doc["path"] == "uploads/sub/a.txt" and doc["size"] == 4 and len(doc["sha256"]) == 64
     assert (tmp_path / "uploads/sub/a.txt").read_bytes() == b"data"
 
@@ -418,7 +422,7 @@ async def test_facade_poll_dedupes_by_stable_id_no_duplicate_assistant_snapshots
                 ]
             }
 
-    fac = cf.CloudSessionFacade("cloud:cs-dedup", client=_C())
+    fac = cf.CloudSessionFacade("cloud:cs-dedup", client=cast("CloudComputeClient", _C()))
     emitted: list[str] = []
     fac._emit_assistant_snapshot = lambda m: emitted.append(m.text)  # type: ignore[method-assign]
     await fac._poll_mirror_once()
@@ -446,7 +450,7 @@ async def test_runner_post_sync_wire_contract_and_mirror_commit_only_on_2xx(tmp_
     sup = runner_mod.CloudRunnerSupervisor(
         workspace_root=tmp_path / "ws",
         config_dir=tmp_path / "cfg",
-        control=ctl,
+        control=cast("RunnerControlClient", ctl),
         start_servers=False,
     )
     sup.state.cloud_session_id = "cs-sync"
