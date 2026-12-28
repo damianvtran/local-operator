@@ -66998,7 +66998,9 @@ class OperatorApp(App[None]):
         prompt's row time to the closing summary's — so a replay shows the
         number the live view watched. Two sources, one answer: an attached
         viewer is served the owner's ``{entry id: ts}`` join, and an in-process
-        session hands over its transcript's own lookup. A host with neither (a
+        session answers through its transcript (`session.transcript`'s
+        ``entry_times_for``, reached via ``session.transcript.session_entry_times``
+        so the concrete type is what pyright checks). A host with neither (a
         reduced embedder, a pilot fake) answers ``{}`` — the clock then reads
         "unstated" rather than a number nobody recorded.
         """
@@ -67019,11 +67021,18 @@ class OperatorApp(App[None]):
                     for key, value in served.items()
                     if isinstance(value, (int, float)) and str(key) in set(wanted)
                 }
-        store = getattr(session, "transcript", None)
-        lookup = getattr(store, "entry_times_for", None)
-        if callable(lookup):
+        # An in-process session answers through its transcript. Asked via the
+        # session package's own helper rather than by probing the session here:
+        # `transcript` is the concrete `Session`'s store, not a viewer member,
+        # and a duck-typed read of it is exactly what the viewer-protocol
+        # guards exist to refuse (`session.transcript.session_entry_times`
+        # carries the why).
+        from local_operator.session.session import Session
+        from local_operator.session.transcript import session_entry_times
+
+        if isinstance(session, Session):
             try:
-                found = lookup(wanted)
+                found = session_entry_times(session, wanted)
             except Exception:  # noqa: BLE001 — the transcript is a side channel here
                 found = None
             if isinstance(found, dict):
