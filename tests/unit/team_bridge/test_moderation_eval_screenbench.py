@@ -1206,12 +1206,13 @@ def test_sender_owner_comes_from_the_row_and_any_string_is_accepted(tmp_path: Pa
         )
 
 
-def test_resolve_template_accepts_v12_and_probes_sender_owner() -> None:
-    arm = sb.resolve_template("bridge-screen-v12")
-    expected = hashlib.sha256((TEMPLATES / "bridge-screen-v12.txt").read_bytes()).hexdigest()
+@pytest.mark.parametrize("name", ["bridge-screen-v12", "bridge-screen-v15"])
+def test_resolve_template_accepts_v12_and_v15_and_probes_sender_owner(name: str) -> None:
+    arm = sb.resolve_template(name)
+    expected = hashlib.sha256((TEMPLATES / f"{name}.txt").read_bytes()).hexdigest()
     assert arm.sha256 == expected
     assert arm.source == "embedded"
-    assert arm.label == "bridge-screen-v12"
+    assert arm.label == name
 
 
 @pytest.mark.asyncio
