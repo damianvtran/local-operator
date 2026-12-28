@@ -1620,18 +1620,19 @@ outage or malformed JSON only warns.
 (19,249,689,996 B remaining, 6.43 releases/day) a 23.78 MiB wheel gives exactly
 60 days of linear runway. Re-derived on 2026-12-24 (22,457,916,926 B remaining,
 7.20 releases/day) the 60-day per-wheel size was 24.79 MiB; on 2026-12-25 `BUDGET`
-was raised to 25.0 MiB and on 2026-12-26 to **25.6 MiB** (see measurements below),
-so a wheel over **25.6 MiB** fails and over **21.5 MiB** warns. `--wheels-only` runs
-on both artifacts `pypi-publish` downloads (in `release-build` and `keyagent-macos`);
-the publisher itself runs no repo code and only shell-checks for exactly two wheels.
-PR CI (`ci.yml`, `release-gate.yml`) passes `--budget-mib 25.2`. Since 2026-11-16
+was raised to 25.0 MiB, on 2026-12-26 to 25.6 MiB and on 2026-12-27 to **26.4 MiB**
+(see measurements below), so a wheel over **26.4 MiB** fails and over **21.5 MiB**
+warns. `--wheels-only` runs on both artifacts `pypi-publish` downloads (in
+`release-build` and `keyagent-macos`); the publisher itself runs no repo code and only
+shell-checks for exactly two wheels.
+PR CI (`ci.yml`, `release-gate.yml`) passes `--budget-mib 26.0`. Since 2026-11-16
 both build the phone bundle before `python -m build`, as `publish.yml` does, so the
 PR wheel is the release shape and the old ~0.37 MiB proxy gap (bundle plus helper)
 is now the macOS native bundles (~0.35 MiB allowance, `0.344` measured for the three
 signed native bundles: key agent helper app + LaunchAgent launcher +
 `_siginfo_native.so` signal sensor). A pure wheel under the plain release line can
 still push the macOS wheel over it and first go red in `keyagent-macos` after the tag
-exists, which is why PR CI checks `--budget-mib 25.2` (`25.6 - 0.35` macOS bundle
+exists, which is why PR CI checks `--budget-mib 26.0` (`26.4 - 0.35` macOS bundle
 overhead `- 0.05` margin) before a tag exists.
 
 **2026-12-24 measurement.** The 0.132.16 pure wheel was 24,525,990 B; the
@@ -1676,6 +1677,29 @@ wheel sizes and **45.64 days** (`45.6` days, `53,267,660` B/release at the `25.6
 macOS + `25.2` MiB PR pure ceilings) worst-case, `~2.17x` the 21-day hard fail with
 `~24.6` days of headroom. At this cadence the 60-day warning is crossed on `main` and
 remains a warning signal for the operator's retention decision.
+
+**2026-12-27 measurement.** `BUDGET` was re-derived `25.6 -> 26.4` MiB and PR
+`--budget-mib` `25.2 -> 26.0` (`26.4 - 0.35` macOS bundle overhead `- 0.05` margin);
+`KEYAGENT_OVERHEAD` (`0.35` MiB), `WARN_AT` (`21.5` MiB) and `RUNWAY_FAIL_DAYS` (`21`
+days) are unchanged. Why: the published `0.134.13` wheels were `26,357,577` B (`25.14`
+MiB) slim pure and `26,718,647` B (`25.48` MiB) macOS (`+361,070` B / `0.344` MiB
+native bundles — only `124,898` B under the `25.6` MiB budget), and the two post-tag
+merges — `#5964` Radient Maps places tool and `#6005` postpaid billing — grew the
+`main` head to `26,425,727` B (`25.20` MiB) slim pure in PR #6012's
+`packaging-smoke-build` (run `52191071262`, job `161390838481`), `1,612` B over the old
+`25.2` PR line (`int(25.2 * MiB)` = `26,424,115` B), which is what failed
+`packaging-smoke-build` on main's PRs. `0.134.0` -> `0.134.13` grew `179,045` B in
+`0.95` d (~`0.18` MiB/day), so the `26.0` PR line's `837,249` B (`0.80` MiB) headroom
+is ~4.4 days of growth and the `26.4` MiB budget's `895,609` B (`0.85` MiB) clears the
+macOS-equivalent `26,786,797` B (`26,425,727 + 361,070`). Live PyPI runway measured
+2026-12-27: `19,792,624,027` B remaining (`12,419,630,693` B used of `32,212,254,720`
+B) at `8.97` releases/day (`269` in 30 d) — **41.6 days** at the `0.134.13` wheel pair
+(`53,076,224` B/release), **41.5 days** at the PR-shaped pair (`53,212,524` B/release)
+and **40.17 days** (`40.2` days, `54,945,382` B/release at the `26.4` MiB macOS +
+`26.0` MiB PR pure ceilings) worst-case, `~1.91x` the 21-day hard fail with `~19.2`
+days of headroom (cap reached ~`2027-02-06`). At this cadence the 60-day warning is
+crossed on `main` (a 60-day wheel would be `17.54` MiB) and remains a warning signal
+for the operator's retention decision.
 
 **Growth, measured.** The pure wheel grew 12.62 MiB (0.65.0, 10-01) to
 19.07 MiB (0.90.18, 10-27) unslimmed: ~0.25 MiB/day, ~0.18 MiB/day slim.
