@@ -512,6 +512,9 @@ def reset_page_cache() -> None:
     """Empty the process-wide cache and forget every in-flight read."""
     _PAGE_CACHE.reset()
     _FLIGHTS.clear()
+    from local_operator.session.condensed_page_cache import reset_condensed_page_cache
+
+    reset_condensed_page_cache()
 
 
 def _forget(key: PageKey, settled: asyncio.Task[TranscriptPage]) -> None:

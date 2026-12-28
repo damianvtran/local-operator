@@ -6351,7 +6351,10 @@ def test_defer_older_runs_exact_saturation_uses_logical_index(
         assert observed[0] == (budget, budget, False)
         assert mats == [] and got.has_more
     elif delta == 1:
-        assert mats == [1]
+        # Budget-aware tail suffix: the newest older run's cost already fills the
+        # one remaining byte, so older runs are skipped without eager
+        # materialization (the page must still match the eager oracle below).
+        assert mats == []
     with monkeypatch.context() as m:
         _force_eager(m)
         want = condensed_reader.read_condensed_page(
@@ -6363,6 +6366,40 @@ def test_defer_older_runs_exact_saturation_uses_logical_index(
         want.has_newer,
     )
     assert _page_json(got) == _page_json(want)
+
+
+def test_defer_older_runs_tail_budget_skips_older_runs_that_cannot_fit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A compact first-paint tail budget stops decoding once the newer runs fill it.
+
+    Six settled turns sit behind a tiny raw tail, so the newest raw run alone
+    does not saturate the budget: the budget-aware tail suffix must decode/pread
+    only the newest older runs whose wire cost reaches the budget, skip the rest,
+    and still serve bytes identical to the eager assembly.
+    """
+    sid = "sess-defer-tail-suffix"
+    sdir = _write_session_journal(
+        tmp_path, sid, _defer_lines(settled_turns=14, tail_pairs=2, payload_chars=600)
+    )
+    _build_index_and_companion(tmp_path, sid)
+    budget = 15_000
+    counters = _DeferCounters(monkeypatch)
+    got = condensed_reader.read_condensed_page(
+        sdir, limit_turns=12, session_id=sid, max_wire_bytes=budget
+    )
+    deferred = (counters.decodes, counters.materialized)
+    assert got.condensed_state == "indexed" and got.has_more
+    with monkeypatch.context() as m:
+        _force_eager(m)
+        counters.reset()
+        want = condensed_reader.read_condensed_page(
+            sdir, limit_turns=12, session_id=sid, max_wire_bytes=budget
+        )
+        eager = (counters.decodes, counters.materialized)
+    assert _page_json(got) == _page_json(want)
+    assert deferred[1] == 0, "the tail suffix never calls the eager materializer"
+    assert deferred[0] < eager[0], "older deferred runs were not decoded"
 
 
 @pytest.mark.parametrize("race", ["delete", "replace", "generation"])

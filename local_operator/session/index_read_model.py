@@ -42,7 +42,7 @@ import zlib
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Iterable, Iterator
+from typing import Any, Callable, Iterable, Iterator, Sequence
 
 from local_operator import procstate
 from local_operator.atomic_files import atomic_write_text, discard_temp, unique_temp
@@ -2679,6 +2679,37 @@ def materialize_deferred_runs(
             covered_end=deferred.covered_end,
         )
     return runs, node_ranges
+
+
+@contextmanager
+def deferred_run_range_reader(
+    deferred: DeferredOlderRuns,
+) -> Iterator[Callable[[Sequence[CondensedRunSummary]], dict[int, tuple[str, int, int]]]]:
+    """One witnessed handle for fetching the byte ranges of chosen deferred runs.
+
+    Same proof and per-run range query as :func:`materialize_deferred_runs`, so a
+    budget-aware reader can decode and cost runs newest-first and fetch ranges
+    only for the suffix it keeps instead of every held-back run.
+    """
+    with _witnessed_reader(deferred.witness) as db:
+
+        def fetch(runs: Sequence[CondensedRunSummary]) -> dict[int, tuple[str, int, int]]:
+            node_ranges, _pre_expand = _fetch_run_ranges(
+                db,
+                runs,
+                cursor_seq=deferred.cursor_seq,
+                target_seq=deferred.target_seq,
+                display_mode=deferred.display_mode,
+                covered_end=deferred.covered_end,
+            )
+            return node_ranges
+
+        yield fetch
+
+
+def decode_deferred_run(payload: Any) -> CondensedRunSummary:
+    """Decode one held-back run blob from :attr:`DeferredOlderRuns.rows`."""
+    return _condensed_run(payload)
 
 
 RawRangeFetch = Callable[[int, int], dict[int, tuple[str, int, int]]]

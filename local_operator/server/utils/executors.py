@@ -50,7 +50,10 @@ class ServerExecutors:
         *,
         interactive_workers: int | None = None,
         background_workers: int = 4,
-        snapshot_workers: int = 2,
+        # One snapshot() open fans out several off-loop reads (history, attention,
+        # cold asks, stored title) plus the SSE frame encode; at two workers those
+        # short reads queue behind another open's history build (self-queueing).
+        snapshot_workers: int = 8,
         search_workers: int = 2,
     ) -> None:
         interactive_count = (

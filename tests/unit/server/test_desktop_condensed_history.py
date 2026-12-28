@@ -1954,3 +1954,42 @@ async def test_history_binds_the_bridges_snapshot_lane_for_its_page_read(
     page = await bridge.history(condensed=True, limit=1)
     assert page["condensed"] is True
     assert bound and bound[0] is bridge._open_worker
+
+
+@pytest.mark.asyncio
+async def test_condensed_page_cache_serves_quiet_reopen_and_invalidates_on_append(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A quiet re-open costs a dict lookup; an append misses the source witness."""
+    from local_operator.server.utils import desktop_sessions as module
+
+    sid = "c0de00000078"
+    _make_dense_journal(tmp_path, sid, turns=4, tools_per_turn=2)
+    _index_session(tmp_path, sid)
+    calls = 0
+    real = module.read_condensed_page
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(module, "read_condensed_page", spy)
+    bridge = DesktopSessionBridge(tmp_path, sid, str(tmp_path))
+    first = await bridge.history(condensed=True, limit=2)
+    second = await bridge.history(condensed=True, limit=2)
+    assert first["condensed_state"] == "indexed"
+    assert first["entries"] == second["entries"]
+    assert calls == 1, "quiet re-open is served from the assembled-page cache"
+
+    with (tmp_path / "sessions" / sid / TRANSCRIPT_FILENAME).open("ab") as fh:
+        fh.write(
+            _line(
+                "late-reopen",
+                1_700_000_900.0,
+                "message",
+                {"role": "assistant", "content": [{"type": "text", "text": "late"}]},
+            )
+        )
+    await bridge.history(condensed=True, limit=2)
+    assert calls == 2, "an appended journal row changes the witness and misses"

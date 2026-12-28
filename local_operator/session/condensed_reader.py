@@ -47,7 +47,7 @@ import copy
 import json
 import os
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -1926,6 +1926,172 @@ def _load_and_strip_span_bounded(
     return out_w, out_r, out_s, total_bytes, (lo_loaded > span_lo), (hi_loaded < span_hi)
 
 
+def _settled_run_tail_cost(
+    run: CondensedRunSummary,
+    *,
+    fetch_ranges: Callable[[Sequence[CondensedRunSummary]], dict[int, tuple[str, int, int]]],
+    journal: Path,
+    root: Path | None,
+    sid: str | None,
+    resident_index: ti.TranscriptIndex | None,
+    covered_end: int,
+    covered_rows: int,
+    live_inode: int,
+    live_size: int,
+    appended_entries: Mapping[int, TranscriptEntry],
+    node_ranges: dict[int, tuple[str, int, int]],
+    display_mode: str,
+    session_id: str | None,
+    supplements: bool,
+    diff_bindings: bool,
+    journal_order: bool,
+    strip_memo: StripMemo,
+) -> int:
+    """Conservative wire cost of one settled run for the tail-budget short-circuit.
+
+    Mirrors the plain tail projection in :func:`_assemble_indexed_page` (no
+    cursor, anchor or cross-session reprojection) and returns a LOWER BOUND on
+    the item cost :func:`_bound_condensed_page` assigns those items: the page
+    envelope and journal-order ordinal bytes are omitted, and a cross-run
+    ``invocation_start`` stamp can only add bytes. If the newest runs' bound
+    already reaches ``max_wire_bytes`` the older deferred runs cannot enter the
+    page, so they need never be decoded, pread or stripped.
+    """
+    vis_seqs = set(run.visible_seqs_by_turn)
+    if display_mode == "by-response":
+        vis_seqs.update(run.narration_seqs)
+    segs = (
+        run.segments_by_response
+        if (display_mode == "by-response" and run.segments_by_response is not None)
+        else run.segments_by_turn
+    )
+    needed: set[int] = set(vis_seqs)
+    for seg in segs:
+        needed.update(seg.media_seqs)
+    node_ranges.update(fetch_ranges([run]))
+    missing = [
+        s for s in needed if s < covered_rows and s not in appended_entries and s not in node_ranges
+    ]
+    if missing:
+        node_ranges.update(
+            _fetch_seq_range_from_store(
+                root,
+                sid,
+                resident_index,
+                journal,
+                min(missing),
+                max(missing),
+                covered_end=covered_end,
+                live_inode=live_inode,
+                existing_ranges=node_ranges,
+            )
+        )
+    ranges_to_pread: dict[int, tuple[str, int, int]] = {}
+    for s in needed:
+        if s in appended_entries or s >= covered_rows:
+            continue
+        rng = node_ranges.get(s)
+        if rng is None:
+            raise _CompanionMismatch(f"missing byte range for seq {s}")
+        ranges_to_pread[s] = rng
+    raw_by_seq: dict[int, TranscriptEntry] = dict(appended_entries)
+    if ranges_to_pread:
+        raw_by_seq.update(
+            _pread_entries_by_seq(
+                journal, ranges_to_pread, expected_inode=live_inode, file_size=live_size
+            )
+        )
+    pairs: list[tuple[int | None, TranscriptEntry]] = []
+    for s in sorted(vis_seqs):
+        entry = raw_by_seq.get(s)
+        if entry is not None:
+            pairs.append((s, entry))
+    entries, _raw, _seqs = _strip_and_clip_entries(
+        pairs,
+        session_id=session_id,
+        journal_order=journal_order,
+        clip_reason="open_frame_cap",
+        memo=strip_memo,
+    )
+    cost = sum(_entry_wire_size(row, strip_memo) + 1 for row in entries)
+    for seg in segs:
+        wire_seg = _segment_to_wire(seg, raw_by_seq, hide_cross_session=False, include_seqs=True)
+        if wire_seg is not None:
+            cost += wire_size(wire_seg) + 1
+    return cost
+
+
+def _materialize_deferred_tail_suffix(
+    deferred: index_read_model.DeferredOlderRuns,
+    *,
+    remaining_bytes: int,
+    journal: Path,
+    root: Path | None,
+    sid: str | None,
+    resident_index: ti.TranscriptIndex | None,
+    covered_end: int,
+    covered_rows: int,
+    live_inode: int,
+    live_size: int,
+    appended_entries: Mapping[int, TranscriptEntry],
+    node_ranges: dict[int, tuple[str, int, int]],
+    display_mode: str,
+    session_id: str | None,
+    supplements: bool,
+    diff_bindings: bool,
+    journal_order: bool,
+    strip_memo: StripMemo,
+) -> tuple[list[CondensedRunSummary], bool] | None:
+    """Keep only the newest deferred runs whose wire cost can reach the budget.
+
+    Decodes deferred runs newest-first and stops as soon as the lower-bound item
+    cost of the kept suffix reaches ``remaining_bytes`` (the page budget left
+    after the newest raw run): every older run is then guaranteed to be trimmed
+    by :func:`_bound_condensed_page`. Returns ``(selected_runs_ascending,
+    skipped_older)``, or ``None`` when the deferred rows are not all settled and
+    the caller must take the ordinary eager materialization.
+    """
+    decoded: list[CondensedRunSummary] = []
+    accumulated = 0
+    try:
+        with index_read_model.deferred_run_range_reader(deferred) as fetch_ranges:
+            for _pos, blob in reversed(deferred.rows):
+                run = index_read_model.decode_deferred_run(blob)
+                if not run.settled:
+                    return None
+                accumulated += _settled_run_tail_cost(
+                    run,
+                    fetch_ranges=fetch_ranges,
+                    journal=journal,
+                    root=root,
+                    sid=sid,
+                    resident_index=resident_index,
+                    covered_end=covered_end,
+                    covered_rows=covered_rows,
+                    live_inode=live_inode,
+                    live_size=live_size,
+                    appended_entries=appended_entries,
+                    node_ranges=node_ranges,
+                    display_mode=display_mode,
+                    session_id=session_id,
+                    supplements=supplements,
+                    diff_bindings=diff_bindings,
+                    journal_order=journal_order,
+                    strip_memo=strip_memo,
+                )
+                decoded.append(run)
+                if accumulated >= remaining_bytes:
+                    break
+    except index_read_model.DeferredWitnessLost as exc:
+        raise _DeferredRedo(str(exc)) from exc
+    except (_CompanionMismatch, _DeferredRedo, _DeferredSelectFailed):
+        raise
+    except Exception as exc:  # noqa: BLE001 — same route as an eager select error
+        raise _DeferredSelectFailed(str(exc)) from exc
+    selected = list(reversed(decoded))
+    return selected, len(selected) < len(deferred.rows)
+
+
 def _assemble_indexed_page(
     journal: Path,
     *,
@@ -2232,17 +2398,62 @@ def _assemble_indexed_page(
                 # decode and fetch them (same publication, witnessed) and splice them
                 # in front. The newest run's Step-1 load is REUSED by shifting its
                 # physical index to the logical one; it is never loaded twice.
-                older_runs, older_ranges = _materialize_deferred(deferred)
-                if len(older_runs) != deferred_runs:
-                    raise _DeferredSelectFailed("deferred run count mismatch")
+                #
+                # A compact first-paint tail read (small wire budget, no cursor or
+                # anchor) walks the deferred runs newest-first and stops as soon as
+                # the kept suffix's wire cost already fills the budget: an older run
+                # then cannot enter the page, so decoding/preading/stripping it was
+                # pure waste (a 12-turn window can carry thousands of items to keep
+                # a few hundred KiB). Any other shape keeps the full eager
+                # materialization.
+                tail_suffix: tuple[list[CondensedRunSummary], bool] | None = None
+                if (
+                    max_wire_bytes <= CONDENSED_SNAPSHOT_MAX_WIRE_BYTES
+                    and around_id is None
+                    and cursor_seq is None
+                    and not selection.is_prefix
+                    and not hide_cross_session
+                    and not pre_expand_ids
+                    and deferred.cursor_seq is None
+                    and deferred.target_seq is None
+                ):
+                    tail_suffix = _materialize_deferred_tail_suffix(
+                        deferred,
+                        remaining_bytes=max(1, max_wire_bytes - raw_acc_bytes),
+                        journal=journal,
+                        root=root,
+                        sid=sid,
+                        resident_index=resident_index,
+                        covered_end=selection.covered_end,
+                        covered_rows=selection.covered_rows,
+                        live_inode=live_inode,
+                        live_size=live_size,
+                        appended_entries=appended_entries,
+                        node_ranges=node_ranges,
+                        display_mode=display_mode,
+                        session_id=session_id,
+                        supplements=supplements,
+                        diff_bindings=diff_bindings,
+                        journal_order=journal_order,
+                        strip_memo=strip_memo,
+                    )
+                if tail_suffix is not None:
+                    older_runs, skipped_older = tail_suffix
+                    if skipped_older:
+                        batched_capped_older = True
+                else:
+                    older_runs, older_ranges = _materialize_deferred(deferred)
+                    if len(older_runs) != deferred_runs:
+                        raise _DeferredSelectFailed("deferred run count mismatch")
+                    for k, v in older_ranges.items():
+                        node_ranges.setdefault(k, v)
+                n_older = len(older_runs)
                 runs = older_runs + runs
-                for k, v in older_ranges.items():
-                    node_ranges.setdefault(k, v)
-                preloaded_raw = {k + deferred_runs: v for k, v in preloaded_raw.items()}
+                preloaded_raw = {k + n_older: v for k, v in preloaded_raw.items()}
                 run_modes = [
                     _run_mode(i, run_o, len(runs)) for i, run_o in enumerate(older_runs)
                 ] + run_modes
-                idx += deferred_runs
+                idx += n_older
                 end_run_idx = len(runs) - 1
                 deferred = None
                 deferred_runs = 0
