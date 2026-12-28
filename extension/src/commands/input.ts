@@ -4,7 +4,6 @@ import {
   DEFAULT_TYPE_BUDGET_S,
   FOCUS_CARET_FUNCTION,
   FOCUS_RETAINED_FUNCTION,
-  MAX_TYPE_BUDGET_S,
   buildKeyBatches,
   countCodePoints,
   normalizeTypeText,
@@ -383,7 +382,6 @@ export async function typeText(params: Record<string, unknown>): Promise<Record<
   // Clamp wire budget to [1, 12] s (clients send 8 s slices): pre-loop hops are
   // bounded, each batch checks focus and has a remaining-budget-bounded deadline,
   // and post hops are bounded, so a wire slice always answers well under 25 s.
-  void MAX_TYPE_BUDGET_S;
   const budgetMs = Math.max(1, Math.min(12, rawBudget)) * 1000;
 
   // Focus emulation MUST be enabled BEFORE this.focus() and the focus check:
@@ -414,7 +412,10 @@ export async function typeText(params: Record<string, unknown>): Promise<Record<
       );
     }
     const batches = buildKeyBatches(text);
-    if (focus.kind === "contenteditable" && mode === "replace" && batches.length > 0) {
+    // Explicit mode="replace" always clears via trusted select-all + Backspace,
+    // even when text is "" (desktop parity: replace empty clears the document,
+    // whereas default mode="" with empty text stays non-destructive).
+    if (focus.kind === "contenteditable" && mode === "replace") {
       try {
         await cdpInputBatch(tabId, selectAllDeleteEvents(focus.isMac), 3000);
       } catch {

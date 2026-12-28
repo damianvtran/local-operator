@@ -1475,7 +1475,7 @@ def test_a_ref_fill_that_did_not_take_names_the_ref_not_the_value(monkeypatch) -
     )
     assert result.is_error
     assert "did not take" in result.text
-    assert "'stale contents'" in result.text
+    assert "'stale contents'" not in result.text, "secret_ref never echoes field read-back (F3)"
     assert "value stored as 'SUDO_PASSWORD'" in result.text
     assert SECRET not in result.text
 

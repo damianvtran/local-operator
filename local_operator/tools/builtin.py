@@ -35752,9 +35752,7 @@ def _render_secret_type_result(
     }
     if details.get("error_code") is not None:
         safe_details["error_code"] = details["error_code"]
-    assert result is not None
-    via = result.get("via")
-    if failed or via == "keys" or result.get("complete") is False:
+    if failed or result is None or result.get("via") == "keys" or result.get("complete") is False:
         safe_details["complete"] = False
         return _error(
             tool_call_id,
@@ -35768,16 +35766,19 @@ def _render_secret_type_result(
         )
     got = str(result.get("value", "")).strip()
     if got != params.text.strip():
-        # Plain single-shot <input>/<textarea> setter mismatch: keep the pinned
-        # ref-aware copy with a bounded read-back quote (<=120 chars) and never
-        # place raw `value`/`tail` in details. `via == "keys"` never reaches here.
+        # NEVER interpolate ANY field read-back (even bounded) when secret_ref
+        # is set: arbitrary substrings of a passphrase survive exact-value
+        # VariableStore.redact() and must never reach result.text/details
+        # (review round 2, F3 residual). Report only non-secret facts plus the
+        # integer length; never value/tail in details.
         return _error(
             tool_call_id,
             "browser",
             f"secret fill of {selector} via secret_ref {ref!r} did not take: "
-            f"the field holds {_bounded_type_quote(got)}, not the value stored "
-            f"as {ref!r} (read-back bounded to 120 chars). Check the selector "
-            "names an editable <input> field ('snapshot' shows what is there).",
+            f"not the value stored as {ref!r} (field length {len(got)}). Field "
+            "contents are withheld so no secret fragment reaches this "
+            "transcript. Check with 'snapshot' that the selector names an "
+            "editable <input> field.",
             details=safe_details,
         )
     return _text(

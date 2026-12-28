@@ -710,7 +710,17 @@ def _store_with_secret(monkeypatch: pytest.MonkeyPatch, name: str, value: str) -
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode_case", ["tail_keys", "prefix_keys", "setter_mismatch", "bridge_err"])
+@pytest.mark.parametrize(
+    "mode_case",
+    [
+        "tail_keys",
+        "prefix_keys",
+        "setter_mismatch",
+        "prefix_no_via",
+        "interrupted_keys",
+        "bridge_err",
+    ],
+)
 async def test_f3_secret_ref_never_leaks_fragments_after_real_store_redact(
     bridge_host: Callable[[FakeHost], FakeHost],
     monkeypatch: pytest.MonkeyPatch,
@@ -739,6 +749,16 @@ async def test_f3_secret_ref_never_leaks_fragments_after_real_store_redact(
             }
         if mode_case == "setter_mismatch":
             return {"via": "value_setter", "value": "wrong-" + secret_value[-200:]}
+        if mode_case == "prefix_no_via":
+            return {"value": secret_value[:100]}
+        if mode_case == "interrupted_keys":
+            return {
+                "via": "keys",
+                "chars_typed": 120,
+                "complete": False,
+                "interrupted": True,
+                "value": secret_value[:120],
+            }
         raise BridgeError(ErrorCode.INTERNAL, "renderer failed", {})
 
     host = bridge_host(FakeHost(responder=responder))
@@ -756,18 +776,19 @@ async def test_f3_secret_ref_never_leaks_fragments_after_real_store_redact(
 
     # Neither raw result surfaces nor the real store's redaction transform carry
     # any 50/60/100/500-char fragment of the secret.
-    rendered = str(result.text) + "\n" + repr(details)
-    for frag in (
-        secret_value,
-        secret_value[-500:],
-        secret_value[-100:],
-        secret_value[-60:],
-        secret_value[:100],
-        secret_value[:50],
-    ):
-        assert frag not in rendered, f"{mode_case} leaked fragment in raw output"
-        assert frag not in store.redact(result.text)
-        assert frag not in store.redact(repr(details))
+    red_text = store.redact(result.text)
+    red_details = store.redact(str(details))
+    windows = [secret_value[i : i + 16] for i in range(0, len(secret_value) - 15)]
+    for win in windows:
+        assert win not in result.text, f"{mode_case} raw text leaked window {win!r}"
+        assert win not in str(details), f"{mode_case} details leaked window"
+        assert win not in red_text, f"{mode_case} store.redact(text) leaked window"
+        assert win not in red_details, f"{mode_case} store.redact(details) leaked window"
+    if mode_case == "bridge_err":
+        assert "Field contents are withheld" in result.text, (
+            "bridge error must take clean secret-withheld branch, not an "
+            f"internal assertion error: {result.text}"
+        )
 
     # Wire never carries mode/budget_s on secret_ref; keys result explicitly refused.
     assert len(host.sent) == 1
@@ -863,6 +884,61 @@ async def test_f5_paste_accepts_accessibility_locator_selectors(
     assert len(host.sent) == 1
     method, wire = host.sent[0]
     assert method == "paste" and wire["selector"] == selector
+
+
+@pytest.mark.asyncio
+async def test_empty_replace_sends_one_replace_wire_call_and_default_empty_is_non_destructive(
+    bridge_host: Callable[[FakeHost], FakeHost],
+) -> None:
+    # Explicit mode="replace" with text="" clears via host trusted keys and
+    # reports complete with chars_typed=0 in exactly one wire call.
+    host = bridge_host(
+        FakeHost(
+            responder=lambda m, wire: {
+                "via": "keys",
+                "chars_typed": 0,
+                "complete": True,
+                "value": "",
+                "url": "https://example.test/",
+                "title": "T",
+            }
+        )
+    )
+    r_rep = await builtin.execute_browser(
+        "t",
+        {"action": "type", "selector": "#ed", "text": "", "mode": "replace"},
+        None,
+        None,
+        ToolContext(browser=_surface()),
+    )
+    assert not r_rep.is_error, r_rep.text
+    details = r_rep.details or {}
+    assert details["complete"] is True and details["chars_typed"] == 0
+    assert len(host.sent) == 1
+    assert host.sent[0][1]["mode"] == "replace" and host.sent[0][1]["text"] == ""
+
+    # Default mode="" with text="" stays non-destructive (no mode on wire).
+    host2 = bridge_host(
+        FakeHost(
+            responder=lambda m, wire: {
+                "via": "keys",
+                "chars_typed": 0,
+                "complete": True,
+                "value": "existing content preserved",
+            }
+        )
+    )
+    r_keep = await builtin.execute_browser(
+        "t",
+        {"action": "type", "selector": "#ed", "text": ""},
+        None,
+        None,
+        ToolContext(browser=_surface()),
+    )
+    assert not r_keep.is_error, r_keep.text
+    assert (r_keep.details or {})["complete"] is True
+    assert len(host2.sent) == 1
+    assert "mode" not in host2.sent[0][1] and host2.sent[0][1]["text"] == ""
 
 
 # ---------------------------------------------------------------------------

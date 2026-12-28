@@ -619,3 +619,51 @@ test("typeText F4: focus lost before batch 1 returns chars_typed:0 and focus_los
     await close();
   }
 });
+
+
+test("typeText mode=replace with empty text clears contenteditable via trusted keys (complete:true, chars_typed:0)", async () => {
+  const model = makeContentModel("Existing content that must be cleared by trusted keys");
+  const { mod, calls, close } = await loadHandlers({
+    onCallFunction: standardCallOn(model),
+    onSendCommand: (method, params) => {
+      if (method === "Input.dispatchKeyEvent") applyKeyDownToModel(model, params);
+      return undefined;
+    },
+  });
+  try {
+    const out = await mod.typeText({ tab: SURFACE, selector: "#ed", text: "", mode: "replace" });
+    assert.equal(out.via, "keys");
+    assert.equal(out.chars_typed, 0);
+    assert.equal(out.complete, true);
+    assert.equal(model.text, "", "empty mode=replace must clear existing contenteditable content");
+    const keyDowns = calls.filter((c) => c.method === "Input.dispatchKeyEvent" && c.params.type === "keyDown").map((c) => c.params);
+    assert.ok(keyDowns.some((k) => k.key === "a" && k.modifiers !== 0), "sends trusted select-all chord");
+    assert.ok(keyDowns.some((k) => k.key === "Backspace"), "sends trusted Backspace");
+    for (const c of calls.filter((c) => c.method === "Runtime.callFunctionOn")) {
+      assert.ok(!/textContent\s*=[^=]/.test(c.params.functionDeclaration), "never writes textContent");
+    }
+  } finally {
+    await close();
+  }
+});
+
+test("typeText default mode with empty text on contenteditable is non-destructive (0 keys sent, content kept)", async () => {
+  const model = makeContentModel("Existing body that must stay");
+  const { mod, calls, close } = await loadHandlers({
+    onCallFunction: standardCallOn(model),
+    onSendCommand: (method, params) => {
+      if (method === "Input.dispatchKeyEvent") applyKeyDownToModel(model, params);
+      return undefined;
+    },
+  });
+  try {
+    const out = await mod.typeText({ tab: SURFACE, selector: "#ed", text: "" });
+    assert.equal(out.via, "keys");
+    assert.equal(out.chars_typed, 0);
+    assert.equal(out.complete, true);
+    assert.equal(model.text, "Existing body that must stay");
+    assert.equal(calls.filter((c) => c.method === "Input.dispatchKeyEvent").length, 0, "zero key events sent for empty non-replace text");
+  } finally {
+    await close();
+  }
+});
