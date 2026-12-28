@@ -167,13 +167,17 @@ def validate_cloud_server_base_url(raw: str | None) -> str:
             )
         if port is not None and not (1 <= port <= 65535):
             raise RunnerBootError("LOP_CLOUD_SERVER_BASE_URL port out of range.")
-        netloc = hostname if port is None else f"{hostname}:{port}"
+        # RFC 3986 requires brackets around IPv6 literals in netloc; urlsplit()
+        # strips them from `.hostname`, so restore them or urlsplit fails on re-parse.
+        host_part = f"[{hostname}]" if ":" in hostname else hostname
+        netloc = host_part if port is None else f"{host_part}:{port}"
         return f"http://{netloc}"
     if u.scheme != "https":
         raise RunnerBootError("LOP_CLOUD_SERVER_BASE_URL must use https://.")
     if not _ALLOWED_PROD_HOST_RE.fullmatch(hostname):
         raise RunnerBootError("LOP_CLOUD_SERVER_BASE_URL hostname is not an approved Radient host.")
-    netloc = hostname if port in (None, 443) else f"{hostname}:{port}"
+    host_part = f"[{hostname}]" if ":" in hostname else hostname
+    netloc = host_part if port in (None, 443) else f"{host_part}:{port}"
     return f"https://{netloc}"
 
 
@@ -3639,19 +3643,27 @@ def _self_test_fd_scrub_child() -> int:
     Invoked with `--self-test-fd-scrub` and `LOP_RUN_TOKEN` in the initial env.
     Performs real `execve` via `load_initial_run_token`, then prints a JSON
     report proving neither `os.environ` nor Linux `/proc/self/environ` carries
-    the token.
+    the token (kernel `envp` is read before `prctl` non-dumpable hardening).
     """
-    prctl_info = apply_prctl_hardening()
     token, _ = load_initial_run_token(allow_reexec=True)
+    proc_clean: bool | None = None
+    # PR_SET_DUMPABLE=0 makes /proc/self/environ root-owned 0400 on Linux, so the
+    # non-root child itself gets EACCES if it reads after prctl. Read right after
+    # re-exec and before prctl; tolerate OSError on masked/hidepid /proc mounts
+    # (proc_clean stays None, which `proc_clean is not False` treats as unmeasured).
+    if sys.platform.startswith("linux") and Path("/proc/self/environ").exists():
+        try:
+            raw = Path("/proc/self/environ").read_bytes()
+        except OSError:
+            raw = None
+        if raw is not None:
+            proc_clean = token.encode("utf-8") not in raw and b"LOP_RUN_TOKEN=" not in raw
+    prctl_info = apply_prctl_hardening()
     env_clean = (
         ENV_RUN_TOKEN not in os.environ
         and "RADIENT_API_KEY" not in os.environ
         and token.encode("utf-8") not in json.dumps(dict(os.environ)).encode("utf-8")
     )
-    proc_clean: bool | None = None
-    if sys.platform.startswith("linux") and Path("/proc/self/environ").exists():
-        raw = Path("/proc/self/environ").read_bytes()
-        proc_clean = token.encode("utf-8") not in raw and b"LOP_RUN_TOKEN=" not in raw
     ok = env_clean and proc_clean is not False
     print(
         json.dumps(

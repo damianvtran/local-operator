@@ -185,7 +185,13 @@ def cloud_refusal_mapping(
     if status in (503, 429):
         return _CLOUD_REFUSAL_BY_CODE["capacity_unavailable"]
     if status == 409 and operation == "patch_compute_mode":
-        return _CLOUD_REFUSAL_BY_CODE["session_running"]
+        # Uncoded/unmapped 409 on compute-mode change (e.g. proxy conflict or turn
+        # started mid-patch) is a concurrent-state refusal, never a KeyError/500.
+        # Construct the mapping directly: `session_running` is code-scoped above
+        # and intentionally absent from `_CLOUD_REFUSAL_BY_CODE`.
+        return CloudRefusalMapping(
+            "compute.next_wake", None, silent=True, compute_next_wake_hint=True
+        )
     return _CLOUD_GENERIC
 
 

@@ -9543,6 +9543,7 @@ def cloud_command(args: argparse.Namespace) -> int:
         has_radient_login,
     )
     from local_operator.remote_compute.cloud_tiers import cloud_refusal_copy_text
+    from local_operator.tunnels.errors import LoginRequired
 
     action = getattr(args, "cloud_command", None)
     if action != "resume" or not getattr(args, "session_id", None):
@@ -9564,7 +9565,14 @@ def cloud_command(args: argparse.Namespace) -> int:
     try:
         bare = bare_cloud_session_id(args.session_id)
     except Exception as exc:  # noqa: BLE001 — safe mapped input refusal, no traceback
-        print(cloud_refusal_copy_text(exc, operation="steer"), file=sys.stderr)
+        if getattr(exc, "code", None) == "invalid_request":
+            print(
+                "Enter a cloud session ID after cloud:, for example "
+                "lop cloud resume cloud:<session_id> <prompt>.",
+                file=sys.stderr,
+            )  # i18n: ignore CLI usage line
+        else:
+            print(cloud_refusal_copy_text(exc, operation="steer"), file=sys.stderr)
         return 1
     canonical = cloud_row_id(bare)
     prompt = getattr(args, "prompt", None)
@@ -9580,7 +9588,16 @@ def cloud_command(args: argparse.Namespace) -> int:
         try:
             res = _asyncio.run(_steer())
         except Exception as exc:  # noqa: BLE001 — mapped copy (sign-in on 401), never traceback
-            print(cloud_refusal_copy_text(exc, operation="steer"), file=sys.stderr)
+            # Shell CLI must name a shell command (`lop login radient`), never the
+            # TUI-only slash command `/login` which fails at a POSIX prompt.
+            if isinstance(exc, LoginRequired) or getattr(exc, "status", None) == 401:
+                print(
+                    "Sign in with Radient to run on Radient Cloud. "
+                    "Run lop login radient to sign in.",
+                    file=sys.stderr,
+                )  # i18n: ignore CLI status line
+            else:
+                print(cloud_refusal_copy_text(exc, operation="steer"), file=sys.stderr)
             return 1
         if getattr(args, "json", False):
             print(_json.dumps(res, default=str))
