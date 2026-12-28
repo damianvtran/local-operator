@@ -8,7 +8,7 @@ and the attached session was never told it could switch/detach its own team.
 
 from __future__ import annotations
 
-import asyncio
+from collections.abc import Mapping
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -102,8 +102,10 @@ def test_team_rubric_distinguishes_target_from_reference_context() -> None:
     assert "genuinely unclear between products" in text
 
     # Existing structured-choice / none / opt-out contract stays intact.
-    assert NONE_OPTION in q.criteria and q.criteria[NONE_OPTION] == NONE_OPTION_TEXT
-    assert len(q.criteria) == 3  # two teams + none; no option-shape change
+    criteria = q.criteria
+    assert isinstance(criteria, Mapping)
+    assert NONE_OPTION in criteria and criteria[NONE_OPTION] == NONE_OPTION_TEXT
+    assert len(criteria) == 3  # two teams + none; no option-shape change
     assert "Choose 'none'" in text
     for phrase in ("coordinated multi-agent roster", "substantial", "multi-step", "NOT"):
         assert phrase in text
@@ -155,12 +157,10 @@ def test_team_pick_auto_attach_confident_thresholds() -> None:
     )
 
     # High top-1 probability but close runner-up margin -> close-margin abstention.
-    narrow_probs = {"lopdev": 0.79, "otherapp": 0.79 - 0.25, "none": 0.05}
     # Construct a distribution whose top-1 clears MIN_PROBABILITY but margin < MIN_MARGIN.
     p_top = max(TEAM_AUTO_ATTACH_MIN_PROBABILITY, 0.78)
     p_second = p_top - (TEAM_AUTO_ATTACH_MIN_MARGIN / 2)
     narrow = {"lopdev": p_top, "otherapp": p_second}
-    narrow_probs  # keep linters quiet about the illustrative literal above
     assert p_top - p_second < TEAM_AUTO_ATTACH_MIN_MARGIN
     assert team_pick_auto_attach_confident(_choice_answer("lopdev", narrow, p_top)) is False
 
@@ -283,6 +283,11 @@ _SKILLS = "<skills/>"
 _ENV = "cwd: /tmp/work"
 _DATE = "2026-12-28"
 _ATTACH_OPS = frozenset({"attach", "detach"})
+_ALL_SELF_CONTROL_OPS = frozenset({"attach", "detach", "list"})
+
+
+def _self_correct_line(tb: str) -> str:
+    return next(line for line in tb.splitlines() if line.startswith("Self-correct:"))
 
 
 def _team_block(blocks: list[str]) -> str:
@@ -303,7 +308,7 @@ def test_build_system_blocks_team_self_control_ops_variants() -> None:
     assert unteamed == base_blocks
     assert "<team>" not in unteamed[-1]
 
-    # Full attach+detach self-control.
+    # Attach+detach self-control WITHOUT list: never advertise refused list.
     both = build_system_blocks(
         _TOOLS, _SKILLS, _ENV, _DATE, team_brief="brief", team_self_control_ops=_ATTACH_OPS
     )
@@ -312,7 +317,7 @@ def test_build_system_blocks_team_self_control_ops_variants() -> None:
     assert tb.endswith("</team>")
     assert "team(op='attach', name='<slug>')" in tb
     assert "team(op='detach')" in tb
-    assert "team(op='list')" in tb
+    assert "list" not in tb.lower()
     assert "replaces" in tb
     # Head blocks stay byte-identical; guidance rides ONLY the tail.
     assert both[:3] == base_blocks[:3]
@@ -320,7 +325,21 @@ def test_build_system_blocks_team_self_control_ops_variants() -> None:
     sections = split_tail_sections(both[-1])
     assert assemble_system_block_sections(3, sections) == both[-1]
 
-    # Attach-only ops: never advertise detach.
+    # Attach+detach+list self-control: all three advertised within token budget.
+    full_ops = build_system_blocks(
+        _TOOLS,
+        _SKILLS,
+        _ENV,
+        _DATE,
+        team_brief="brief",
+        team_self_control_ops=_ALL_SELF_CONTROL_OPS,
+    )
+    tb_full = _team_block(full_ops)
+    assert "team(op='attach', name='<slug>')" in tb_full
+    assert "team(op='detach')" in tb_full and "team(op='list')" in tb_full
+    assert len(_self_correct_line(tb_full)) <= 200  # 181 chars / ~50 o200k tokens
+
+    # Attach-only ops: never advertise detach or (without list scope) list.
     only_attach = _team_block(
         build_system_blocks(
             _TOOLS,
@@ -333,6 +352,21 @@ def test_build_system_blocks_team_self_control_ops_variants() -> None:
     )
     assert "team(op='attach'" in only_attach and "replaces" in only_attach
     assert "detach" not in only_attach.lower()
+    assert "list" not in only_attach.lower()
+
+    # Attach+list (no detach): attach and list named, detach never.
+    attach_list = _team_block(
+        build_system_blocks(
+            _TOOLS,
+            _SKILLS,
+            _ENV,
+            _DATE,
+            team_brief="brief",
+            team_self_control_ops=frozenset({"attach", "list"}),
+        )
+    )
+    assert "team(op='attach'" in attach_list and "team(op='list')" in attach_list
+    assert "detach" not in attach_list.lower()
 
     # Detach-only ops: mention detach only (never attach/list switch).
     only_detach = _team_block(
@@ -431,7 +465,9 @@ def _make_session(
 
 async def _blocks(session: Session) -> list[str]:
     b = session._system_blocks()
-    return await b if asyncio.iscoroutine(b) or isinstance(b, asyncio.Future) else b
+    if isinstance(b, list):
+        return b
+    return await b
 
 
 @pytest.mark.asyncio
@@ -441,8 +477,10 @@ async def test_session_team_tail_self_switch_gated_and_head_byte_stable(
     regs = _registries(tmp_path)
     s = _make_session(tmp_path, regs)
     try:
-        lop = s.team_registry.get_team_by_name("lopdev")
-        des = s.team_registry.get_team_by_name("designpod")
+        reg = s.team_registry
+        assert reg is not None
+        lop = reg.get_team_by_name("lopdev")
+        des = reg.get_team_by_name("designpod")
         assert lop is not None and des is not None
 
         unteamed_blocks = await _blocks(s)
@@ -453,6 +491,7 @@ async def test_session_team_tail_self_switch_gated_and_head_byte_stable(
         assert "<team>" in b_lop[-1] and "Self-correct" in b_lop[-1]
         assert "team(op='attach', name='<slug>')" in b_lop[-1]
         assert "team(op='detach')" in b_lop[-1]
+        assert "team(op='list')" in b_lop[-1]  # unscoped session may list teams
 
         # Swap team: self-switch guidance follows the live attached state and
         # base/head blocks stay byte-identical (brief rides tail only).
@@ -477,30 +516,78 @@ async def test_session_team_tail_self_switch_gated_and_head_byte_stable(
         await s.dispose()
 
 
+async def _scoped_team_call(s: Session, args: dict[str, Any]) -> Any:
+    tool = next(t for t in s._tools if t.name == "team")
+    return await tool.execute("tc-ops", args, None, None, s._build_tool_context())
+
+
 @pytest.mark.asyncio
 async def test_session_team_tail_guidance_respects_ops_scope_and_non_control_shapes(
     tmp_path: Path,
 ) -> None:
     regs = _registries(tmp_path)
 
-    # A) Attach before narrowing ops scope to detach-only -> mention ONLY detach.
-    s_detach = _make_session(tmp_path, regs, directory=tmp_path / "ops-detach")
+    async def _attached_session(label: str, scope: tuple[str, ...] | None) -> Session:
+        s = _make_session(tmp_path, regs, directory=tmp_path / label)
+        reg = s.team_registry
+        assert reg is not None
+        team = reg.get_team_by_name("lopdev")
+        assert team is not None
+        s.attach_team(team)
+        if scope is not None:
+            s.set_tool_inventory(["team"], unattended=True, ops={"team": scope})
+        return s
+
+    # A) Attach before narrowing ops scope to detach+list -> mention ONLY detach & list.
+    s_detach = await _attached_session("ops-detach", ("list", "detach"))
     try:
-        s_detach.attach_team(s_detach.team_registry.get_team_by_name("lopdev"))
-        s_detach.set_tool_inventory(["team"], unattended=True, ops={"team": ("list", "detach")})
         assert s_detach._team_declared_op_allowed("attach") is False
         assert s_detach._team_declared_op_allowed("detach") is True
         tb = _team_block(await _blocks(s_detach))
-        assert "team(op='detach')" in tb
+        assert "team(op='detach')" in tb and "team(op='list')" in tb
         assert "team(op='attach'" not in tb
+        assert (await _scoped_team_call(s_detach, {"op": "list"})).is_error is False
     finally:
         await s_detach.dispose()
 
-    # B) ops scope excludes both attach and detach -> no self-switch guidance.
-    s_none = _make_session(tmp_path, regs, directory=tmp_path / "ops-none")
+    # A2) Attach-only declared scope: list is REFUSED by the door and NOT advertised.
+    s_attach_only = await _attached_session("ops-attach-only", ("attach",))
     try:
-        s_none.attach_team(s_none.team_registry.get_team_by_name("lopdev"))
-        s_none.set_tool_inventory(["team"], unattended=True, ops={"team": ("list", "show")})
+        assert s_attach_only._team_control_available() is True
+        refused_list = await _scoped_team_call(s_attach_only, {"op": "list"})
+        assert refused_list.is_error is True and "Available ops: attach" in refused_list.text
+        line = _self_correct_line(_team_block(await _blocks(s_attach_only)))
+        assert "team(op='attach', name='<slug>')" in line
+        assert "team(op='detach')" not in line
+        assert "list" not in line.lower()
+    finally:
+        await s_attach_only.dispose()
+
+    # A3) Attach+detach declared scope WITHOUT list: list refused and NOT advertised.
+    s_ad_no_list = await _attached_session("ops-ad-no-list", ("attach", "detach"))
+    try:
+        refused_list = await _scoped_team_call(s_ad_no_list, {"op": "list"})
+        assert refused_list.is_error is True
+        tb = _team_block(await _blocks(s_ad_no_list))
+        line = _self_correct_line(tb)
+        assert "team(op='attach', name='<slug>')" in line and "team(op='detach')" in line
+        assert "list" not in line.lower()
+    finally:
+        await s_ad_no_list.dispose()
+
+    # A4) Attach+list declared scope: attach and list named, detach never advertised.
+    s_al = await _attached_session("ops-attach-list", ("attach", "list"))
+    try:
+        assert (await _scoped_team_call(s_al, {"op": "list"})).is_error is False
+        tb = _team_block(await _blocks(s_al))
+        assert "team(op='attach'" in tb and "team(op='list')" in tb
+        assert "team(op='detach')" not in tb
+    finally:
+        await s_al.dispose()
+
+    # B) ops scope excludes both attach and detach -> no self-switch guidance.
+    s_none = await _attached_session("ops-none", ("list", "show"))
+    try:
         assert s_none._team_control_available() is False
         tb = _team_block(await _blocks(s_none))
         assert tb and "Self-correct" not in tb and "team(op='detach')" not in tb
@@ -522,7 +609,11 @@ async def test_session_team_tail_guidance_respects_ops_scope_and_non_control_sha
             mark_session_origin(directory, markers["origin"])
         s_nc = _make_session(tmp_path, regs, directory=directory, **init_kw)
         try:
-            s_nc.attach_team(s_nc.team_registry.get_team_by_name("lopdev"))
+            reg_nc = s_nc.team_registry
+            assert reg_nc is not None
+            team_nc = reg_nc.get_team_by_name("lopdev")
+            assert team_nc is not None
+            s_nc.attach_team(team_nc)
             for k, v in attrs.items():
                 setattr(s_nc, k, v)
             assert s_nc._team_control_available() is False, label

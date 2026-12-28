@@ -14829,22 +14829,22 @@ class Session:
             return False
 
     def _team_self_control_prompt_ops(self) -> frozenset[str]:
-        """``attach``/``detach`` ops this session's ``team`` tool door actually allows.
+        """``attach``/``detach``/``list`` ops this session's ``team`` tool door allows.
 
         Mirrors ``_team_control_available()`` (subagent / non-chat shape / ctor
-        confinement / side / closing / disposed / missing ``team`` tool all
-        yield empty) intersected with the declared ``ops`` scope checks in
-        ``_team_control`` so the ``<team>`` tail line never advertises an op
-        that ``team(op=...)`` would refuse.
+        confinement / side / closing / disposed / missing ``team`` tool — and
+        scopes allowing only ``list`` without ``attach``/``detach`` — all yield
+        empty) intersected with the declared ``ops`` scope checks so the
+        ``<team>`` tail line never advertises an op (including ``list``) that
+        ``team(op=...)`` would refuse.
         """
         try:
             if not self._team_control_available():
                 return frozenset()
             ops: set[str] = set()
-            if self._team_declared_op_allowed("attach"):
-                ops.add("attach")
-            if self._team_declared_op_allowed("detach"):
-                ops.add("detach")
+            for op in ("attach", "detach", "list"):
+                if self._team_declared_op_allowed(op):
+                    ops.add(op)
             return frozenset(ops)
         except Exception:  # noqa: BLE001 — prompt probe never raises into render
             return frozenset()

@@ -6644,14 +6644,14 @@ def _make_system_blocks_provider(
         open_asks = goal_state.open_asks() if goal_state is not None else None
         # Live team self-control ops installed by ``Session`` (``team_self_control_ops``
         # attribute on this provider). Defaults to empty for bare providers,
-        # subagent child providers, and sessions lacking ``_team_control_available()``
-        # or both declared ``ops`` permissions, so prompt text never advertises an
-        # op the session's ``team`` tool door would refuse. Tail-only; never head.
+        # subagent child providers, and sessions lacking ``_team_control_available()``,
+        # so prompt text never advertises an op (including ``list``) the session's
+        # ``team`` tool door would refuse. Tail-only; never head.
         team_ops_probe = getattr(provider, "team_self_control_ops", None)
         try:
             raw_team_ops: Any = team_ops_probe() if callable(team_ops_probe) else ()
             team_self_control_ops = frozenset(
-                op for op in ("attach", "detach") if raw_team_ops and op in raw_team_ops
+                op for op in ("attach", "detach", "list") if raw_team_ops and op in raw_team_ops
             )
         except Exception:  # noqa: BLE001 — prompt probe faults fail closed to silent
             team_self_control_ops = frozenset()

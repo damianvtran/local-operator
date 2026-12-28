@@ -1405,27 +1405,36 @@ def _team_self_control_line(ops: Collection[str]) -> str:
 
     Only ops present in ``ops`` (already filtered by ``_team_control_available``
     and the declared ``ops`` scope) are named. ``team(op='list')`` is mentioned
-    only alongside ``attach`` (the op that switches to another team), never on a
-    detach-only scope. Model-facing English; never localized.
+    only when ``list`` is itself in ``ops`` — never on an ``ops`` scope that
+    excludes ``list`` (where the scoped tool wrapper refuses it). Model-facing
+    English; never localized.
     """
     can_attach = "attach" in ops
     can_detach = "detach" in ops
+    can_list = "list" in ops
     if can_attach and can_detach:
+        if can_list:
+            return (
+                "Self-correct: if this team clearly misfits the task or user asks, use "
+                "team(op='attach', name='<slug>') (replaces; team(op='list') lists) or "
+                "team(op='detach'); don't wait to be told."
+            )
         return (
             "Self-correct: if this team clearly misfits the task or user asks, use "
-            "team(op='attach', name='<slug>') (replaces; team(op='list') lists) or "
+            "team(op='attach', name='<slug>') (replaces current team) or "
             "team(op='detach'); don't wait to be told."
         )
     if can_attach:
+        listing = " (replaces team; team(op='list') lists)" if can_list else " (replaces team)"
         return (
             "Self-correct: if this team clearly misfits the task or user asks, switch via "
-            "team(op='attach', name='<slug>') (replaces team; team(op='list') lists); "
-            "don't wait to be told."
+            f"team(op='attach', name='<slug>'){listing}; don't wait to be told."
         )
     if can_detach:
+        listing = " (team(op='list') lists)" if can_list else ""
         return (
             "Self-correct: if this team clearly misfits the task or user asks for no "
-            "team, use team(op='detach'); don't keep the wrong team or wait to be told."
+            f"team, use team(op='detach'){listing}; don't keep the wrong team or wait to be told."
         )
     return ""
 
