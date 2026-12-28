@@ -4891,14 +4891,29 @@ async def _classification_recommendation(
             # into classification. Still return ``recommendation`` unchanged so
             # skill/guide rows render and ``_is_recommendation_eligible`` decides
             # the ``team:`` line (suppressed iff attached, rendered if declined).
-            try:
-                if hooks.team_auto_attach(team_name, query):
-                    hooks.classification_team_auto_attach_succeeded = True
-            except Exception:  # noqa: BLE001 — attach callback never breaks classification
-                logger.warning(
-                    "classification: team auto-attach callback failed; continuing",
-                    exc_info=True,
+            #
+            # Confidence/margin abstention: `team_auto_attach_confident=False`
+            # skips ONLY the attach call — `task_id` already spent its armed
+            # window above (so re-renders of the same task do not re-arm), while
+            # `succeeded` and session `ever_attached` stay unset and
+            # `team_suggestions_eligible` stays True so the advisory `team:` line
+            # renders on this turn. `getattr(..., True)` keeps bare seam
+            # `Recommendation` doubles without the field on prior behavior.
+            if not getattr(recommendation, "team_auto_attach_confident", True):
+                logger.info(
+                    "classification: team pick %s below auto-attach confidence/margin "
+                    "threshold; offering advisory suggestion only",
+                    team_name,
                 )
+            else:
+                try:
+                    if hooks.team_auto_attach(team_name, query):
+                        hooks.classification_team_auto_attach_succeeded = True
+                except Exception:  # noqa: BLE001 — attach callback never breaks classification
+                    logger.warning(
+                        "classification: team auto-attach callback failed; continuing",
+                        exc_info=True,
+                    )
     return recommendation
 
 
@@ -6627,6 +6642,19 @@ def _make_system_blocks_provider(
         # (unknown must not ship as a removal), because only that layer can see the
         # section the model is already reading (QA round 1, Q2).
         open_asks = goal_state.open_asks() if goal_state is not None else None
+        # Live team self-control ops installed by ``Session`` (``team_self_control_ops``
+        # attribute on this provider). Defaults to empty for bare providers,
+        # subagent child providers, and sessions lacking ``_team_control_available()``,
+        # so prompt text never advertises an op (including ``list``) the session's
+        # ``team`` tool door would refuse. Tail-only; never head.
+        team_ops_probe = getattr(provider, "team_self_control_ops", None)
+        try:
+            raw_team_ops: Any = team_ops_probe() if callable(team_ops_probe) else ()
+            team_self_control_ops = frozenset(
+                op for op in ("attach", "detach", "list") if raw_team_ops and op in raw_team_ops
+            )
+        except Exception:  # noqa: BLE001 — prompt probe faults fail closed to silent
+            team_self_control_ops = frozenset()
         cos_probe = getattr(provider, "cos_display_name", None)
         try:
             live_name = str(cos_probe() or "") if callable(cos_probe) else ""
@@ -6663,6 +6691,7 @@ def _make_system_blocks_provider(
             has_bridge,
             hooks.include_resources_catalog,
             has_deferred_mcps,
+            team_self_control_ops,
         )
         # ``deferred_tools`` is deliberately NOT passed here and NOT part of
         # ``key``: this render is the CACHED head only, and the session
@@ -6714,6 +6743,7 @@ def _make_system_blocks_provider(
             identity_name=identity_name,
             renamed_to=renamed_to,
             include_absence_notes=effective_include_absence_notes,
+            team_self_control_ops=team_self_control_ops,
             **resource_catalog_kwargs,
         )
         cached_key = key
@@ -6732,6 +6762,7 @@ def _make_system_blocks_provider(
     setattr(provider, "session_notify_membership", True)
     # Asks the owning Session to install ``live_tools`` (see ``provider``).
     setattr(provider, "session_tool_membership", True)
+    setattr(provider, "session_team_self_control", True)
     setattr(provider, "session_peer_advice", True)
     # Asks the owning Session to install ``cos_display_name`` (see above).
     setattr(provider, "session_cos_identity", True)

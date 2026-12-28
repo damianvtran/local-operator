@@ -144,6 +144,7 @@ from local_operator.classification.context import (
 from local_operator.classification.gemini import STUDIO, GeminiDecisionVendor
 from local_operator.classification.recommend import (
     DEFAULT_MAX_RECOMMENDATIONS,
+    QUESTION_ID_PREFIX,
     QuestionPlan,
     Recommendation,
     RecommendationRequest,
@@ -152,6 +153,7 @@ from local_operator.classification.recommend import (
     collect_resources,
     max_recommendations,
     render_block,
+    team_pick_auto_attach_confident,
 )
 from local_operator.classification.types import (
     Answer,
@@ -950,10 +952,19 @@ class ClassificationService:
         )
         trace = self._routing_trace if automatic is True else self._typed_trace
         skipped = trace.skipped if trace is not None else ()
+        # Confidence/margin gate for PRE-CALL auto-attach only: resources and
+        # advisory block are unchanged so an abstained pick still renders as a
+        # `team:` line instead of silently claiming the session's speaker slot.
+        team_auto_confident = True
+        if any(c.kind == "team" for c in resources):
+            team_auto_confident = team_pick_auto_attach_confident(
+                response.answers.get(f"{QUESTION_ID_PREFIX}team")
+            )
         recommendation = Recommendation(
             resources=resources,
             block=render_block(resources),
             vendor=response.vendor,
+            team_auto_attach_confident=team_auto_confident,
             # The RESOLUTION's skipped leg, not the answering leg: a later leg can
             # also answer after the first resolved one failed at request time, and
             # that runtime fallback is a different event (it is in the attempts log,

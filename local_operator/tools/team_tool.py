@@ -1396,10 +1396,11 @@ def build_team_tool(context: ToolContext) -> AgentTool | None:
             "Reusable teams: a manager plus members (roles or specialists, "
             "with counts), plus collaboration and project briefs layered on "
             "top of each member's own instructions. Discover with list/show, "
-            "author with create/update, attach one to THIS session with "
-            "op='attach' name='<team>' (its manager becomes your role from the "
-            "next model step) or detach with op='detach'. Use team_delete for "
-            "irreversible removal."
+            "author with create/update, attach or switch a team on THIS session "
+            "with op='attach' name='<team>' (replaces any current team without "
+            "detaching first; its manager becomes your role from the next model "
+            "step) or detach with op='detach'. Use team_delete for irreversible "
+            "removal."
         ),
         parameters=TeamParams.model_json_schema(),
         # WHY read-tier: self-attaching or detaching a team only moves reversible

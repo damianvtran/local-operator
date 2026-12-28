@@ -1171,7 +1171,10 @@ MEASURED_TOKENS: dict[str, int] = {
     # own ``render_tool_doc`` + ``count_text_tokens`` arm, and the ONLY entry
     # that moved. ``team`` schema is deferred, so start context is unchanged.
     # 1833 -> 1866 (bulk profile approvals): same +33 proposal notes delta as `agent`.
-    "team": 1866,
+    # RE-MEASURED (team self-switch clarity): 1866 -> 1904 (+38), `attach` description,
+    # op blurb and SELF-ASSIGN note now state `attach` replaces/switches the current
+    # team without detaching first. `team` is deferred, so start context is unchanged.
+    "team": 1904,
     "team_delete": 86,
     # RE-MEASURED (Gen 9 PR 1): 536 -> 541 (+5), showing the compact
     # ``op='init', items=[...]`` call shape in ``build_todo_tool`` description.

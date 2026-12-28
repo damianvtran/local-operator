@@ -26,6 +26,7 @@ from local_operator.classification.recommend import (
     NONE_OPTION,
     NONE_OPTION_TEXT,
     QUESTION_KIND_ORDER,
+    Recommendation,
     RecommendationRequest,
     build_questions,
     collect_resources,
@@ -266,3 +267,60 @@ async def test_service_sends_team_and_other_kinds_in_one_decision_request(
     sent2 = behaviours2["radient"].calls[0]
     assert [q.id for q in sent2.questions] == ["recommend_skill"]
     assert "teams" not in sent2.state.get("candidates", {})
+
+
+@pytest.mark.asyncio
+async def test_service_marks_team_auto_attach_confident_from_probability_and_margin(
+    manager: Any, install_legs: Any
+) -> None:
+    """Low-confidence / close-margin team picks stay in `resources` + `block` as
+    advisory lines but carry `team_auto_attach_confident=False` so pre-call
+    auto-attach never claims the session's speaker slot on a guess. Confident
+    picks carry True, and seam-constructed `Recommendation` defaults to True."""
+    team = _team("lopdev", "Ship local-operator features")
+    other = _team("ops", "Run production operations")
+
+    def _resp(probs: dict[str, float], conf: float) -> DecisionResponse:
+        return _response(
+            {
+                "recommend_team": Answer(
+                    id="recommend_team",
+                    kind="choice",
+                    value="lopdev",
+                    probabilities=probs,
+                    confidence=conf,
+                )
+            }
+        )
+
+    def _req() -> RecommendationRequest:
+        return RecommendationRequest(
+            user_message="fix lop mobile UI", context=None, candidates=[team, other]
+        )
+
+    # 1) Confident, well-separated pick.
+    install_legs(radient={"script": [_resp({"lopdev": 0.92, "ops": 0.05, "none": 0.03}, 0.92)]})
+    svc = ClassificationService(config_dir=manager, settings={"classification": {"auto": True}})
+    rec_hi = await svc.recommend_resources(_req())
+    assert [r.name for r in rec_hi.resources] == ["lopdev"]
+    assert rec_hi.team_auto_attach_confident is True
+    assert "- team:lopdev" in rec_hi.block
+    await svc.aclose()
+
+    # 2) Low top probability (close to another team) -> advisory only.
+    install_legs(radient={"script": [_resp({"lopdev": 0.62, "ops": 0.33, "none": 0.05}, 0.62)]})
+    svc = ClassificationService(config_dir=manager, settings={"classification": {"auto": True}})
+    rec_lo = await svc.recommend_resources(_req())
+    assert [r.name for r in rec_lo.resources] == ["lopdev"], "advisory pick is preserved"
+    assert rec_lo.team_auto_attach_confident is False
+    assert "- team:lopdev" in rec_lo.block
+    await svc.aclose()
+
+    # 3) Clear top probability relative to 'none' but close second team (margin guard).
+    install_legs(radient={"script": [_resp({"lopdev": 0.78, "ops": 0.42, "none": 0.02}, 0.78)]})
+    svc = ClassificationService(config_dir=manager, settings={"classification": {"auto": True}})
+    rec_margin = await svc.recommend_resources(_req())
+    assert [r.name for r in rec_margin.resources] == ["lopdev"]
+    assert rec_margin.team_auto_attach_confident is False
+    await svc.aclose()
+    assert Recommendation(resources=(team,)).team_auto_attach_confident is True

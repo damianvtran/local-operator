@@ -311,7 +311,10 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             ToolDocOp(op="show", blurb="A team's roster, briefs and project."),
             ToolDocOp(
                 op="attach",
-                blurb="Attach a team to THIS session; you run as its manager next step.",
+                blurb=(
+                    "Attach or switch a team on THIS session (replaces any current "
+                    "team); you run as its manager next step."
+                ),
             ),
             ToolDocOp(
                 op="detach",
@@ -333,7 +336,8 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
         notes=(
             "SELF-ASSIGN: ``op='attach' name='<team>'`` binds a registered team to "
             "THIS session (you run as its manager from the next model step of this "
-            "turn, replacing any attached profile — receipt names it). "
+            "turn, replacing any attached profile — receipt names it — and replaces "
+            "or switches any currently attached team without ``op='detach'`` first). "
             "``op='detach'`` removes it and frees the agent slot; ``list``'s first "
             "line shows the active team. Advisory suggestions never attach on "
             "their own; never attach when the user asked not to use a team.\n"
