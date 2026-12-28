@@ -7708,9 +7708,13 @@ class AuthStore:
         store's connection is ``check_same_thread=False`` behind the mutex
         ``_SerializedConnection`` holds, and the usage cache's read-only routing
         reader is opened with ``check_same_thread=False`` too
-        (``usage_cache._SHARE_ACROSS_THREADS``) so the handle this worker opened
-        may be closed from the loop by ``AuthStore.close`` -- it has no mutex of
-        its own; it is only ever touched by the one lane worker and that close.
+        (``usage_cache._SHARE_ACROSS_THREADS``) and every use of that handle --
+        the lane worker's ranking read, a request path's ``get``, and any
+        ``close()`` -- is serialized by the store's own mutex
+        (``usage_cache._serialized``). The flag is only sound because of that
+        mutex: the handle IS shared beyond the lane (``_cached_quota_health``
+        runs from the loop and io lanes on the same shared store), and a
+        ``close()`` racing a statement segfaulted ``serve`` on 2026-12-27.
         Both rest on sqlite's serialized build: under ``threadsafety < 3`` the
         handles stay thread-bound, the lane's single worker keeps its own reads
         and per-tier closes on one thread, and the cross-thread closes such a

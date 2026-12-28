@@ -64,6 +64,7 @@ never write, so they only report unavailable.
 from __future__ import annotations
 
 import asyncio
+import functools
 import hashlib
 import json
 import logging
@@ -71,12 +72,13 @@ import math
 import os
 import shutil
 import sqlite3
+import threading
 import time
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any
+from typing import Any, Concatenate, ParamSpec, TypeVar
 
 from local_operator.paths import config_dir
 from local_operator.providers.quota_runout import (
@@ -91,14 +93,62 @@ logger = logging.getLogger("local_operator.providers.usage_cache")
 
 #: Whether a connection opened here may be used and closed from another thread.
 #:
-#: ``AuthStore`` ranks accounts on a worker lane now
-#: (``auth_store._rows_in_selection_order``) and may then close the handle from
-#: the loop; a thread-bound connection made that a ``ProgrammingError``, which
-#: ``get`` reported as a cache miss, i.e. a silent loss of the ranking
-#: evidence. sqlite3's serialized build (``threadsafety`` 3) allows one
-#: connection to be shared between threads; a build without it keeps the
-#: guard.
+#: ``AuthStore`` ranks accounts on a worker lane (``auth_store._rows_in_selection_order``)
+#: and may then close the handle from the loop; a thread-bound connection made
+#: that a ``ProgrammingError``, which ``get`` reported as a cache miss, i.e. a
+#: silent loss of the ranking evidence. sqlite3's serialized build
+#: (``threadsafety`` 3) allows one connection to be shared between threads; a
+#: build without it keeps the guard.
+#:
+#: ``check_same_thread=False`` only lifts sqlite3's THREAD AFFINITY CHECK -- it
+#: does not make a connection safe to use from several threads at once. Every
+#: use of the handle is serialized by :data:`_serialized` (see the decorator),
+#: which is what makes this flag sound.
 _SHARE_ACROSS_THREADS = sqlite3.threadsafety >= 3
+
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+
+def _serialized(
+    method: Callable[Concatenate["UsageCacheStore", _P], _R],
+) -> Callable[Concatenate["UsageCacheStore", _P], _R]:
+    """Run a ``UsageCacheStore`` method holding the store's connection mutex.
+
+    WHY. One ``UsageCacheStore`` is shared between threads: the shared
+    ``AuthStore`` hands its ranking reader to the ``lop-auth-read`` lane worker,
+    which opens, reads and ``close()``s the handle in ``_usage_ranked_order`` /
+    ``_reset_candidates``, while request paths (``quota_eligibility``,
+    ``_cached_quota_health``) read the SAME instance from the event loop or an
+    io lane. The lane offload (#6000) split what had been one thread's use
+    across two without adding any mutual exclusion.
+
+    WHAT IT COST. ``check_same_thread=False`` let both threads in.
+    ``close()`` on thread B ran ``sqlite3_close``
+    + ``db = NULL`` while thread A's statement was in flight (the GIL is
+    released inside ``sqlite3_step`` / ``sqlite3_prepare``); thread A then
+    reached ``sqlite3_last_insert_rowid(NULL)``, or called the connection's
+    ``lru_cache`` statement cache after ``Connection.close`` had cleared (and
+    freed) it. The ``serve`` daemon segfaulted 22 times on 2026-12-27 with
+    ``_pysqlite_query_execute`` at the top of the faulting stack -- before the
+    flag was lifted, the thread-affinity check turned the same call into a
+    loud ``ProgrammingError`` (which ``get`` folds into a cache miss).
+
+    The lock is re-entrant: ``get`` -> ``_heal_if_corrupt`` -> ``_drop_connection``
+    and ``write_failure`` -> ``get`` + ``set`` nest on one thread. Every method
+    that reads or writes ``self._conn`` carries this decorator (``_connect``,
+    ``close``, the drop/abandon helpers and the quarantine path included), so a
+    handle can never be closed or replaced under a statement another thread is
+    still stepping.
+    """
+
+    @functools.wraps(method)
+    def wrapper(self: "UsageCacheStore", *args: _P.args, **kwargs: _P.kwargs) -> _R:
+        with self._lock:
+            return method(self, *args, **kwargs)
+
+    return wrapper
+
 
 #: Base time-to-live for a successful report. Five minutes matches omp: long
 #: enough that back-to-back ``/usage`` calls and every concurrent session read
@@ -489,6 +539,10 @@ class UsageCacheStore:
         #: Identity of this process in lease rows, so a release only frees a
         #: lease THIS process took.
         self._holder = f"{os.getpid()}:{uuid.uuid4().hex[:8]}"
+        #: Serializes every use of ``self._conn`` (and ``close()`` of it) between
+        #: this store's threads; see :func:`_serialized`. Re-entrant because the
+        #: heal path and ``write_failure`` nest.
+        self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
         #: SQL-read-only: construction touches nothing and no database/schema
         #: is created. The default paired-phone display branch additionally uses
@@ -509,6 +563,7 @@ class UsageCacheStore:
         self._conn_identity: tuple[int, int] | None = None
 
     # -- connection ----------------------------------------------------------
+    @_serialized
     def _connect(self) -> sqlite3.Connection | None:
         """Open (once) and return the connection, or None when unavailable.
 
@@ -588,6 +643,7 @@ class UsageCacheStore:
         """True when the path no longer names the file this connection opened."""
         return self._conn_identity is not None and self._file_identity() != self._conn_identity
 
+    @_serialized
     def _drop_connection(self) -> None:
         conn, self._conn = self._conn, None
         self._conn_identity = None
@@ -630,6 +686,7 @@ class UsageCacheStore:
         return conn
 
     # -- corruption self-heal --------------------------------------------------
+    @_serialized
     def _heal_if_corrupt(self, exc: BaseException) -> bool:
         """Quarantine the database when ``exc`` proves the FILE is corrupt.
 
@@ -809,6 +866,7 @@ class UsageCacheStore:
             logger.debug("usage cache: routing read-only open unavailable", exc_info=True)
             return None
 
+    @_serialized
     def _abandon_routing_reader(self) -> None:
         """One failed query must not retry once for every account in a ranking."""
         if not self._wal_aware:
@@ -821,6 +879,7 @@ class UsageCacheStore:
             except sqlite3.Error:
                 logger.debug("usage cache: failed routing reader close", exc_info=True)
 
+    @_serialized
     def close(self) -> None:
         # Drop the reference FIRST: on a sqlite build without serialized threads
         # the handle is bound to the thread that opened it (the auth lane's
@@ -841,6 +900,7 @@ class UsageCacheStore:
         return self._db_path
 
     # -- read-only seam reads ------------------------------------------------
+    @_serialized
     def read_only_available(self) -> bool:
         """True when a read-only handle opens AND the reports table has columns.
 
@@ -895,6 +955,7 @@ class UsageCacheStore:
         except OSError:
             return None
 
+    @_serialized
     def read_reports_read_only(
         self, key: str, *, include_expired: bool = False, strict: bool = False
     ) -> tuple[bool, list[UsageReport]]:
@@ -939,6 +1000,7 @@ class UsageCacheStore:
         return int(time.time() * 1000)
 
     # -- reads ---------------------------------------------------------------
+    @_serialized
     def get(self, key: str, *, include_expired: bool = False) -> list[UsageReport] | None:
         """The cached report list for ``key``, or None when absent/expired/bad.
 
@@ -973,6 +1035,7 @@ class UsageCacheStore:
         reports = [report for report in reports if report is not None]
         return reports
 
+    @_serialized
     def latest_account_report(self, storage_id: str, identities: set[str]) -> UsageReport | None:
         """The newest warmer-row report naming one of ``identities``, or None.
 
@@ -1035,6 +1098,7 @@ class UsageCacheStore:
                     newest = report
         return newest
 
+    @_serialized
     def expiry_ms(self, key: str) -> int | None:
         """When the cached row for ``key`` expires, or None when absent."""
         conn = self._connect()
@@ -1049,6 +1113,7 @@ class UsageCacheStore:
             return None
         return int(row[0]) if row is not None else None
 
+    @_serialized
     def fetched_at_ms(self, key: str) -> int | None:
         """When the cached row for ``key`` was fetched, or None when absent.
 
@@ -1069,6 +1134,7 @@ class UsageCacheStore:
         return int(row[0]) if row is not None else None
 
     # -- writes ----------------------------------------------------------------
+    @_serialized
     def set(
         self,
         key: str,
@@ -1125,6 +1191,7 @@ class UsageCacheStore:
             return self._heal_if_corrupt(exc)
         return False
 
+    @_serialized
     def write_failure(self, key: str, provider: str) -> list[UsageReport] | None:
         """Record a failed fetch; return the last good reports if any exist.
 
@@ -1142,6 +1209,7 @@ class UsageCacheStore:
             )
         return last_good
 
+    @_serialized
     def invalidate(self, key: str) -> None:
         """Drop one provider's cached row so the next read re-fetches it.
 
@@ -1192,6 +1260,7 @@ class UsageCacheStore:
             self._heal_if_corrupt(exc)
 
     # -- leases ----------------------------------------------------------------
+    @_serialized
     def try_lease(self, key: str, ttl_ms: int = USAGE_FETCH_LEASE_MS) -> bool:
         """Take the fetch lease for ``key`` if it is free (or expired).
 
@@ -1235,6 +1304,7 @@ class UsageCacheStore:
             self._heal_if_corrupt(exc)
             return True
 
+    @_serialized
     def release_lease(self, key: str) -> None:
         """Free the lease if this process holds it (a fetch finished).
 
