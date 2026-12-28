@@ -3840,12 +3840,28 @@ async def list_sessions(
         # the marker answers "was every read behind this row the one that
         # produced it" — a listing can be fully stamped and still be degraded.
         degraded = sorted({source for row in sessions for source in row.get("degraded") or ()})
-        if include_cloud and await asyncio.to_thread(_has_radient_login):
+        if include_cloud:
+            # Bound cloud login/cache checks like search_sessions: a slow keyring
+            # lock or multi-page upstream fetch must never hold local sidebar rows.
+            try:
+                _logged_in = await asyncio.wait_for(
+                    asyncio.to_thread(_has_radient_login), timeout=2.0
+                )
+            except Exception:  # noqa: BLE001 — cloud merge is best-effort beside local rows
+                _logged_in = False
+            _cs: list[Any] = []
+            _cdeg = False
+            if _logged_in:
+                try:
+                    _cs, _cdeg = await asyncio.wait_for(
+                        asyncio.to_thread(_cloud_cache().list_sync, limit=100), timeout=3.0
+                    )
+                except Exception:  # noqa: BLE001 — degrade to local rows on timeout/failure
+                    _cs, _cdeg = [], True
             from local_operator.server.utils.cloud_facade import (
                 cloud_summary_to_desktop_row,
             )
 
-            _cs, _cdeg = await asyncio.to_thread(_cloud_cache().list_sync, limit=100)
             _existing = {
                 (r.get("id") if isinstance(r, dict) else getattr(r, "id", None)) for r in sessions
             }

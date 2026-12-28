@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
 from typing import Any, cast
 
 """Tests for desktop cloud BFF routes, facade, sidebar/cloud projections & i18n keys."""
@@ -396,3 +397,101 @@ def test_i18n_typed_key_functions_render_english_and_fallback():
     assert "Radient Cloud" in fr_env["text"] or "Radient Cloud" in json.dumps(
         fr_env, ensure_ascii=False
     )
+
+
+@pytest.mark.asyncio
+async def test_list_sessions_route_bounds_slow_cloud_work(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Slow or wedged cloud login/listing must not stall local sidebar rows."""
+    import inspect
+    import time
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    from fastapi import params as fastapi_params
+    from starlette.requests import Request
+
+    from local_operator.server.routes import desktop_sessions as ds
+
+    class _Page:
+        rows: list[Any] = []
+        off_page: list[Any] = []
+        remote: list[Any] = []
+        truncated = False
+        next_cursor = None
+        cursor_missing = False
+        counts: dict[str, int] = {}
+
+    class _Host:
+        async def list(self, *args: Any, **kwargs: Any) -> Any:
+            return _Page()
+
+    async def _recv() -> dict[str, Any]:
+        return {"type": "http.request"}
+
+    app = SimpleNamespace(state=SimpleNamespace())
+    req = Request(
+        scope={
+            "type": "http",
+            "method": "GET",
+            "path": "/v1/desktop/sessions",
+            "headers": [],
+            "app": app,
+        },
+        receive=_recv,
+    )
+
+    def _fake_host(*args: Any, **kwargs: Any) -> Any:
+        return _Host()
+
+    @asynccontextmanager
+    async def _ok_errors(_req: Any) -> AsyncIterator[None]:
+        yield
+
+    monkeypatch.setattr(ds, "host", _fake_host)
+    monkeypatch.setattr(ds, "errors", _ok_errors)
+
+    kwargs = {}
+    for name, p in inspect.signature(ds.list_sessions).parameters.items():
+        if name == "request":
+            kwargs[name] = req
+        elif isinstance(p.default, fastapi_params.Query):
+            kwargs[name] = p.default.default
+        else:
+            kwargs[name] = p.default
+
+    # 1) Login check hangs past 2s -> local rows still return promptly, list_sync never called.
+    def _slow_login() -> bool:
+        time.sleep(6.0)
+        return True
+
+    monkeypatch.setattr(ds, "_has_radient_login", _slow_login)
+    monkeypatch.setattr(
+        ds,
+        "_cloud_cache",
+        lambda: (_ for _ in ()).throw(AssertionError("list_sync ran without login")),
+    )
+    t0 = time.monotonic()
+    resp = await ds.list_sessions(**kwargs)
+    assert time.monotonic() - t0 < 3.5
+    body1 = resp.model_dump()
+    payload1 = body1.get("result", body1)
+    assert payload1["sessions"] == []
+
+    # 2) Login True but list_sync hangs past 3s -> local rows + degraded flag.
+    monkeypatch.setattr(ds, "_has_radient_login", lambda: True)
+
+    class _SlowCache:
+        def list_sync(self, **kw: Any) -> Any:
+            time.sleep(6.0)
+            return [], False
+
+    monkeypatch.setattr(ds, "_cloud_cache", lambda: _SlowCache())
+    t1 = time.monotonic()
+    resp2 = await ds.list_sessions(**kwargs)
+    assert time.monotonic() - t1 < 4.5
+    body2 = resp2.model_dump()
+    payload = body2.get("result", body2)
+    assert payload["sessions"] == []
+    assert "cloud_listing" in payload["degraded"]

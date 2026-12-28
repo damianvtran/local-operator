@@ -820,6 +820,11 @@ ARTIFACT_INTEGRITY_GATE_MAX_WALL_MS = 250.0
 ARTIFACT_INTEGRITY_GATE_DELTA_SCAN_MS = 100.0
 ARTIFACT_INTEGRITY_GATE_MAX_FINDINGS_RENDERED = 8
 ARTIFACT_INTEGRITY_GATE_MAX_GIT_REPOS = 4
+#: Inode mtime is stamped from the kernel's coarse clock (jiffies, up to a 10 ms
+#: tick at HZ=100), whereas repair gate start uses high-resolution ``time.time_ns()``.
+#: Allow bounded tick slack so a file written immediately after gate start whose
+#: coarse mtime landed on the preceding tick is still credited as a repair edit.
+CONTRACT_REPAIR_MTIME_TICK_SLACK_NS = 50_000_000
 
 #: Matches ``cd <dir>`` or ``git -C <dir>`` prefixes in raw shell commands
 #: (including newline-separated scripts and subshells) so Step 2.25 can locate
@@ -47991,7 +47996,11 @@ class Session:
                             if (st_df.st_mtime_ns, st_df.st_size) != start_target_stats[df_real]:
                                 edited_since_repair_start = True
                                 break
-                        elif repair_start_ns > 0 and st_df.st_mtime_ns >= repair_start_ns:
+                        elif (
+                            repair_start_ns > 0
+                            and st_df.st_mtime_ns
+                            >= repair_start_ns - CONTRACT_REPAIR_MTIME_TICK_SLACK_NS
+                        ):
                             edited_since_repair_start = True
                             break
         else:
