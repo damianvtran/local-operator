@@ -177,7 +177,7 @@ NETWORK_SUBCOMMANDS: tuple[str, ...] = (
 #: help says so, because the vocabulary is one token per entry and the row is the
 #: only place the fuller spelling can live.
 NETWORK_SUBCOMMAND_HELP: dict[str, str] = {
-    "cloud": "Radient Cloud sessions (no mesh network needed)",
+    "cloud": "Radient Cloud: list, new [cheap|fast]",
     # The fuller spelling lives here because the vocabulary is one token per
     # entry (`member rm` above states the same rule).
     "approvals": "Onboarding cards: list, show, approve, deny",
@@ -2724,6 +2724,21 @@ def _is_mcp_invocation(args: str, words: tuple[str, ...]) -> bool:
     return len(parts) == 1 or bool(SERVER_NAME_RE.fullmatch(parts[1]))
 
 
+def _is_network_invocation(args: str, words: tuple[str, ...]) -> bool:
+    """`/network` argument admission, admitting `/network cloud` prompt grammar.
+
+    `/network cloud` advertises `[new] [cheap|fast] [prompt]` where `<prompt>` is
+    free text, while other `/network` verbs keep their two-token subcommand shape.
+    Uses `CLOUD_LOCALITY` so this literal-free helper never moves the AST ratchet.
+    """
+    from local_operator.remote_compute.cloud_tiers import CLOUD_LOCALITY
+
+    parts = args.split()
+    if parts and parts[0].casefold() == CLOUD_LOCALITY:
+        return True
+    return _is_mcp_invocation(args, words)
+
+
 def command_argument_is_used(spec: SlashCommand, args: str) -> bool:
     """Whether the desktop USES ``args`` as ``spec``'s argument — the ONE answer.
 
@@ -2769,6 +2784,8 @@ def command_argument_is_used(spec: SlashCommand, args: str) -> bool:
     if shape is ArgumentShape.PROVIDER:
         return _is_provider(args)
     if shape is ArgumentShape.SUBCOMMAND:
+        if spec.subcommands == NETWORK_SUBCOMMANDS:
+            return _is_network_invocation(args, words)
         return _is_mcp_invocation(args, words)
     if shape is ArgumentShape.REMOTE_PEER:
         return _is_remote_peer(args)
@@ -2795,8 +2812,10 @@ def command_argument_refusal(spec: SlashCommand, args: str) -> str | None:
         return None
     if spec.argument_shape is ArgumentShape.PROVIDER and not _is_provider(args):
         return "Choose a provider in the authentication panel"
-    if spec.argument_shape is ArgumentShape.SUBCOMMAND and not _is_mcp_invocation(
-        args, command_argument_words(spec)
+    if spec.argument_shape is ArgumentShape.SUBCOMMAND and not (
+        _is_network_invocation(args, command_argument_words(spec))
+        if spec.subcommands == NETWORK_SUBCOMMANDS
+        else _is_mcp_invocation(args, command_argument_words(spec))
     ):
         # The MCP sentence is the family's OWN — it names the form that exists for
         # it. A row with a DECLARED vocabulary gets a sentence that names its
@@ -2810,7 +2829,7 @@ def command_argument_refusal(spec: SlashCommand, args: str) -> str | None:
         # list is the picker's to paint (it has the row budget), and a refusal
         # that enumerated a device's peers would be a second rendering of the
         # catalogue in a 422 body.
-        return "Use /new remote <peer> — or /new for a session on this device"
+        return "Use /new, /new remote <peer>, or /new cloud [cheap|fast] [prompt]"
     return None
 
 

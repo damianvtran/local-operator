@@ -155,11 +155,11 @@ def validate_cloud_server_base_url(raw: str | None) -> str:
         raise RunnerBootError("LOP_CLOUD_SERVER_BASE_URL must not carry userinfo.")
     if u.query != "" or u.fragment != "" or u.path not in ("", "/"):
         raise RunnerBootError("LOP_CLOUD_SERVER_BASE_URL must be a bare origin without path/query.")
-    is_loopback = (
-        hostname == "localhost"
-        or hostname == "127.0.0.1"
-        or (hostname.startswith("127.") and hostname.count(".") == 3)
-    )
+    from local_operator.remote_compute.config import is_loopback_host
+
+    # Why `is_loopback_host` rather than a `127.` prefix: a dotted DNS name like
+    # `127.0.evil.com` has 3 dots and would pass a text prefix check over plain http.
+    is_loopback = is_loopback_host(hostname)
     if u.scheme == "http":
         if not is_loopback:
             raise RunnerBootError(

@@ -8318,6 +8318,10 @@ async def _release_voice_slot(request: Request, session_id: str) -> None:
 
 @router.post("/v1/desktop/sessions/{session_id}/watch", response_model=CRUDResponse[WatchReceipt])
 async def watch(session_id: str, body: Watch, request: Request):
+    if session_id.startswith("cloud:"):
+        # Cloud presence beats are answered by the cloud stream/pump lease, never
+        # by the local session pool (which 404s on `cloud:<id>`).
+        return reply({"lease_seconds": 45})  # i18n: ignore wire field keys
     # READ: this is the renderer's presence BEAT (every 15 s), not a mutation of
     # the conversation. It must never be refused because an existing owner is
     # slow to answer — a lost beat costs one lease interval, while a 503 here
@@ -8391,7 +8395,9 @@ async def warm(session_id: str, body: Warm, request: Request):
     for.
     """
     if session_id.startswith("cloud:"):
-        return reply({"lease_seconds": 45})
+        # WarmReceipt is `state` in warm/warming/cold; `lease_seconds` belongs to
+        # `/watch` and previously triggered a ResponseValidationError 500 here.
+        return reply({"state": "warming"})  # i18n: ignore receipt literal
     del body
     # ``allow_draft``: THIS is the engage for a new-chat pane — the warm that
     # must fire once ``/events`` holds the bridge, and the one lifetime the

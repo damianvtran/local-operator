@@ -93,6 +93,7 @@ from local_operator.ansi import strip_control_sequences
 # block so no later import reads as not-at-top (E402, the earlier slice's
 # CI failure). The counter's ` of ` reuses the existing picker separator
 # key rather than minting a second spelling of the same bytes.
+from local_operator.i18n.keys import tui_session_sidebar as _ss_keys
 from local_operator.i18n.keys import tui_small as _x
 from local_operator.i18n.text import tr
 from local_operator.paths import config_dir
@@ -118,6 +119,13 @@ from local_operator.tui.terminal_title import SPINNER_FRAMES, SPINNER_INTERVAL_S
 from local_operator.tui.widgets.tool_card import truncate_cells
 
 _t = tr("tui.small")
+_t_ss = tr("tui.session_sidebar")  # i18n: ignore i18n namespace identifier
+
+
+def _cloud_locality_label() -> str:
+    """Inline cloud locality label (`location_cloud_inline`) for picker rows."""
+    return _t_ss(_ss_keys.location_cloud_inline())
+
 
 logger = logging.getLogger(__name__)
 
@@ -1311,6 +1319,10 @@ def plan_columns(
     # Measured rather than assumed at 12: an id written by an older build with
     # a different length must still line up instead of ragging the column.
     id_col = max((cell_len(row.id) for row in rows), default=0)
+    # Cloud rows paint a readable locality phrase in `id_col` rather than a blank
+    # gap: reserve its width so `on Radient Cloud` never truncates mid-label.
+    if id_col and any(is_cloud_session_row(r) for r in rows):
+        id_col = max(id_col, cell_len(_cloud_locality_label()))
     # Not drawn, so not reserved — see the ``show_id`` paragraph above.
     if show_id is False:
         id_col = 0
@@ -1590,6 +1602,13 @@ def render_rows(
             # `AIDA_MARKER`): prefixed before truncation so a narrow column
             # eats the title, never the mark.
             name = f"{AIDA_MARKER} {name}"
+        if is_cloud_session_row(row):
+            # Sidebar's cloud mark rides the NAME too: when narrow geometry
+            # drops `id_col`, every cloud row STILL carries a visible locality
+            # cue, and local rows stay byte-identical.
+            from local_operator.remote_compute.cloud_tiers import CLOUD_MARK
+
+            name = f"{CLOUD_MARK} {name}"
         line.append(
             _pad_cells(truncate_cells(name, name_col), name_col),
             style=row_bg + Style(color=name_colour),
@@ -1600,7 +1619,12 @@ def render_rows(
         if id_col:
             line.append("  ", style=row_bg)
             if is_cloud_session_row(row):
-                line.append(" " * id_col, style=row_bg)
+                # `muted` (6.51:1 dark / 5.18:1 light), never `dim` (3.43:1): this
+                # phrase is the row's locality explanation, not a lookup key.
+                line.append(
+                    _pad_cells(_cloud_locality_label(), id_col),
+                    style=row_bg + Style(color=theme_mod.semantic_color("muted")),
+                )
             else:
                 line.append(row.id, style=row_bg + Style(color=dim))
         if soft_col:
@@ -3598,7 +3622,6 @@ class SessionPickerScreen(ModalScreen[str | None]):
         width = max(1, self._pane_width())
         fg_colour = theme_mod.semantic_color("fg")
         muted = Style(color=theme_mod.semantic_color("muted"))
-        dim = Style(color=theme_mod.semantic_color("dim"))
         out = Text()
         title_line = truncate_cells(str(info["title"]), width)
         out.append(title_line, style=Style(color=fg_colour, bold=True))
@@ -3609,7 +3632,9 @@ class SessionPickerScreen(ModalScreen[str | None]):
             if idx >= budget:
                 break
             styled = truncate_cells(str(txt), width)
-            out.append(styled, style=muted if idx == 0 else dim)
+            # Helper/action lines are instructional body copy: `muted` measures
+            # 6.51:1 on card ground (`dim` was 3.43:1, below AA 4.5:1).
+            out.append(styled, style=muted)
             if idx < budget - 1:
                 out.append("\n")
         return out

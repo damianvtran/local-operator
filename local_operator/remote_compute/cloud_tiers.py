@@ -17,6 +17,8 @@ Locked by the approved Radient Cloud RFC §7.4 and §5:
 
 from __future__ import annotations
 
+import shutil
+import textwrap
 from dataclasses import dataclass
 from typing import Any
 
@@ -99,11 +101,6 @@ _CLOUD_REFUSAL_BY_CODE: dict[str, CloudRefusalMapping] = {
     "invalid_size": CloudRefusalMapping("refusal.budget_scope", None),
     "budget_scope": CloudRefusalMapping("refusal.budget_scope", None),
     "cloud_images_unsupported": CloudRefusalMapping("images.unsupported", None),
-    # `409 session_running` on PATCH compute_mode: silent summary refetch and show
-    # the `compute.next_wake` hint, never a generic error banner (§7.4 L570).
-    "session_running": CloudRefusalMapping(
-        "compute.next_wake", None, silent=True, compute_next_wake_hint=True
-    ),
     "session_deleting": CloudRefusalMapping("refusal.generic", None, silent=True),
 }
 
@@ -163,6 +160,18 @@ def cloud_refusal_mapping(
     `refusal.generic` (`§7.4` L570). `402` with no recognised code maps to the
     insufficient-credits refusal rather than leaking a raw message.
     """
+    if code == "session_running":
+        # The `compute.next_wake` settings label belongs ONLY to a compute-mode
+        # patch; on chat steer/create or unscoped reads it is a silent summary
+        # refresh whose copy (if text is needed) describes a running turn, never
+        # the settings label and never session-start `refusal.generic`.
+        if operation in ("patch", "patch_compute_mode"):
+            return CloudRefusalMapping(
+                "compute.next_wake", None, silent=True, compute_next_wake_hint=True
+            )
+        return CloudRefusalMapping(
+            "refusal.session_running", None, silent=True, compute_next_wake_hint=False
+        )
     if isinstance(code, str) and code:
         mapped = _CLOUD_REFUSAL_BY_CODE.get(code)
         if mapped is not None:
@@ -259,8 +268,44 @@ CLOUD_COPY_EN: dict[str, str] = {
         "Remove the image or choose a computer."
     ),
     "compute.next_wake": "Compute speed on next wake",
-    "refusal.session_running": "Compute speed on next wake",
+    "refusal.session_running": (
+        "This session is already working on a turn. Try again when it finishes."
+    ),
 }
+
+
+def _untitled_label() -> str:
+    """Localized untitled conversation title from the existing sidebar key."""
+    from local_operator.i18n.keys import tui_session_sidebar as _ss_keys
+    from local_operator.i18n.text import tr
+
+    return tr("tui.session_sidebar")(_ss_keys.row_untitled())
+
+
+def truncate_words(text: str, width: int) -> str:
+    """Ellipsize to ``width`` cells at a word boundary, never slicing a word/brand.
+
+    Falls back to a hard character cut only when a single token alone exceeds the
+    budget (never mid-way through `Radient Cloud` because it breaks on spaces).
+    """
+    clean = " ".join(str(text or "").split())
+    if width <= 0:
+        return ""
+    if len(clean) <= width:
+        return clean
+    if width == 1:
+        return "…"
+    shortened = textwrap.shorten(clean, width=width, placeholder="…")
+    if shortened != "…":
+        return shortened
+    # Single overlong token: still avoid splitting `Radient Cloud` if present.
+    cut = clean[: width - 1]
+    brand = CLOUD_BRAND
+    bidx = clean.find(brand)
+    if bidx != -1 and bidx < width and bidx + len(brand) > width - 1:
+        head = clean[:bidx].rstrip()
+        return (truncate_words(head, width - 1) if head else brand)[:width] if head else brand
+    return cut.rstrip() + "…"
 
 
 #: TUI status lines for cloud create/list flows (brand `Radient Cloud`, no `!`).
@@ -294,11 +339,21 @@ def cloud_status_label(status: Any) -> str:
 
 def cloud_listing_error_text(exc: BaseException) -> str:
     """Safe listing-failure sentence for TUI/CLI stderr (never raw `code`)."""
+    from local_operator.tunnels.errors import LoginRequired
+
     code = getattr(exc, "code", None)
     status = getattr(exc, "status", None)
-    mapping = cloud_refusal_mapping(code if isinstance(code, str) else None, status=status)
+    if isinstance(exc, LoginRequired) or status == 401:
+        return _CLOUD_SIGN_IN_TUI
+    mapping = cloud_refusal_mapping(
+        code if isinstance(code, str) else None,
+        status=status if isinstance(status, int) and not isinstance(status, bool) else None,
+        operation="list",
+    )
     if mapping.refusal_key in ("refusal.try_again_later", "refusal.capacity_unavailable"):
         return CLOUD_COPY_EN["refusal.try_again_later"]
+    if mapping.refusal_key != "refusal.generic":
+        return cloud_refusal_copy_text(exc, operation="list")
     return _CLOUD_LISTING_FAILED_TUI
 
 
@@ -311,7 +366,7 @@ def cloud_refusal_copy_text(exc: BaseException, *, operation: str | None = None)
     """
     from local_operator.tunnels.errors import LoginRequired
 
-    if isinstance(exc, LoginRequired):
+    if isinstance(exc, LoginRequired) or getattr(exc, "status", None) == 401:
         return _CLOUD_SIGN_IN_TUI
     code = getattr(exc, "code", None)
     if code == "cloud_images_unsupported":
@@ -324,13 +379,17 @@ def cloud_refusal_copy_text(exc: BaseException, *, operation: str | None = None)
     )
     if mapping.refusal_key == "refusal.run_limit":
         text = run_limit_message(getattr(exc, "limit", None))
+    elif mapping.refusal_key == "compute.next_wake" and operation not in (
+        "patch",
+        "patch_compute_mode",
+    ):
+        text = CLOUD_COPY_EN["refusal.session_running"]
     else:
         text = CLOUD_COPY_EN.get(mapping.refusal_key, CLOUD_COPY_EN["refusal.generic"])
-    if (
-        mapping.remedy_key == "remedy.add_credits"
-        and mapping.refusal_key != "refusal.billing_inactive"
-    ):
-        text = f"{text} Add credits at https://console.radienthq.com"
+    # Locked RFC §7.4 strings are emitted verbatim: never append a second
+    # `Add credits at ...` sentence onto copy that already says `Add credits`.
+    # Surfaces that show a billing action render `cloud_refusal_action_hint` as a
+    # separate action/link affordance.
     ra = getattr(exc, "retry_after", None)
     if (
         mapping.honor_retry_after
@@ -344,31 +403,52 @@ def cloud_refusal_copy_text(exc: BaseException, *, operation: str | None = None)
     return text
 
 
-def tui_cloud_listing_summary(items: list[Any], *, prefix: str | None = None) -> str:
-    """Render aligned account cloud sessions with resumable `cloud:<id>` tokens."""
+def tui_cloud_listing_summary(
+    items: list[Any], *, prefix: str | None = None, width: int | None = None
+) -> str:
+    """Render aligned account cloud sessions with resumable `cloud:<id>` tokens.
+
+    Column widths are content-sized (`max(width, len(header), max(len(cell)))`),
+    and TITLE is ellipsized to the terminal budget so a long status such as
+    `Unavailable right now` never pushes rows over the notice wrap width.
+    """
     rows: list[tuple[str, str, str, str]] = []
     for it in items[:20]:
         d = it.to_dict() if hasattr(it, "to_dict") else (it if isinstance(it, dict) else {})
         sid = str(d.get("session_id") or getattr(it, "session_id", "") or "")
         cid = sid if sid.startswith("cloud:") else f"cloud:{sid}"
-        title = (
-            str(d.get("title") or getattr(it, "title", "") or "").strip() or "Untitled conversation"
-        )
+        title = str(d.get("title") or getattr(it, "title", "") or "").strip() or _untitled_label()
         st = cloud_status_label(d.get("status") or getattr(it, "status", ""))
         mode = str(d.get("compute_mode") or getattr(it, "compute_mode", "") or "cheap")
         label = tier_label(mode) if mode in CLOUD_TIER_LABELS else tier_label("cheap")
         rows.append((cid, st, label, title))
+    cols = (
+        width
+        if isinstance(width, int) and not isinstance(width, bool) and width > 0
+        else shutil.get_terminal_size((100, 24)).columns
+    )
+    budget = max(44, min(cols - 4, 90))
     id_w = max([len("ID")] + [len(r[0]) for r in rows])
     st_w = max([len("STATUS")] + [len(r[1]) for r in rows])
     md_w = max([len("MODE")] + [len(r[2]) for r in rows])
+    fixed = 2 + id_w + 2 + st_w + 2 + md_w + 2
+    title_budget = max(8, budget - fixed)
     out: list[str] = []
     if prefix:
         out.append(prefix)
     header = f"Radient Cloud ({len(items)}):"
     out.append(header)
-    out.append(f"  {'ID':<{id_w}}  {'STATUS':<{st_w}}  {'MODE':<{md_w}}  TITLE")
+    if rows:
+        col_head = f"  {'ID':<{id_w}}  {'STATUS':<{st_w}}  {'MODE':<{md_w}}  TITLE"
+        out.append(col_head if len(col_head) <= budget else col_head[:budget])
     for cid, st, label, title in rows:
-        out.append(f"  {cid:<{id_w}}  {st:<{st_w}}  {label:<{md_w}}  {title}")
+        tcell = (
+            title
+            if len(title) <= title_budget
+            else title[: max(1, title_budget - 1)].rstrip() + "…"
+        )
+        line = f"  {cid:<{id_w}}  {st:<{st_w}}  {label:<{md_w}}  {tcell}".rstrip()
+        out.append(line if len(line) <= budget else line[: budget - 1].rstrip() + "…")
     if not rows:
         out.append("  No Radient Cloud sessions yet. Start one with /new cloud [prompt].")
     out.append(
@@ -400,7 +480,7 @@ CLOUD_NETWORK_CHOICES: tuple[tuple[str, str], ...] = (
 
 def cloud_picker_preview_strings(row: Any) -> dict[str, Any]:
     """Build cloud preview header/fact lines with NO raw hex session id and NO local store read."""
-    title = str(getattr(row, "name", "") or "").strip() or "Untitled conversation"
+    title = str(getattr(row, "name", "") or "").strip() or _untitled_label()
     brand = str(getattr(row, "owner_device_name", "") or "").strip() or CLOUD_BRAND
     tier = ""
     status_word = "Running" if getattr(row, "live_state", "") == "running" else "Cloud session"
@@ -436,5 +516,36 @@ def cloud_toggle_pin_notice(ok: bool) -> str:
     return "Updated pin on Radient Cloud." if ok else "Could not update cloud pin."
 
 
+def cloud_refusal_action_hint(exc: BaseException, *, operation: str | None = None) -> str:
+    """Separate non-duplicating console URL hint for TUI action affordances.
+
+    Kept OUT of `cloud_refusal_copy_text` so locked refusal sentences stay verbatim
+    (no repeated `Add credits`), while TUI surfaces that show an action line can
+    still present the billing link once (UX 402 console-link expectation).
+    """
+    code = getattr(exc, "code", None)
+    status = getattr(exc, "status", None)
+    mapping = cloud_refusal_mapping(
+        code if isinstance(code, str) else None,
+        status=status if isinstance(status, int) and not isinstance(status, bool) else None,
+        operation=operation,
+    )
+    if (
+        mapping.remedy_key == "remedy.add_credits"
+        and mapping.refusal_key != "refusal.billing_inactive"
+    ):
+        return "https://console.radienthq.com"
+    return ""
+
+
 def cloud_network_rows_line(width: int) -> str:
-    return "  /network cloud: list or start Radient Cloud sessions"[: max(10, width)]
+    """One-line `/network cloud` summary fitted to `width` without mid-word cuts."""
+    full = "  /network cloud: list or start Radient Cloud sessions"
+    budget = max(10, int(width))
+    if len(full) <= budget:
+        return full
+    short = "  /network cloud: Radient Cloud"
+    if len(short) <= budget:
+        return short
+    tiny = "  /network cloud"
+    return tiny if len(tiny) <= budget else truncate_words("cloud", budget)

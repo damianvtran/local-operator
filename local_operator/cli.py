@@ -9438,7 +9438,13 @@ def sessions_cloud_command(args: argparse.Namespace) -> int:
         CloudComputeClient,
         has_radient_login,
     )
-    from local_operator.remote_compute.errors import RemoteComputeError
+    from local_operator.remote_compute.cloud_tiers import (
+        CLOUD_TIER_LABELS,
+        cloud_listing_error_text,
+        cloud_status_label,
+        tier_label,
+    )
+    from local_operator.tunnels.errors import LoginRequired
 
     if not has_radient_login():
         if getattr(args, "json", False):
@@ -9449,24 +9455,32 @@ def sessions_cloud_command(args: argparse.Namespace) -> int:
         )  # i18n: ignore CLI status line
         return 1
 
-    async def _list() -> tuple[list[dict[str, Any]], str | None]:
+    async def _list() -> tuple[list[dict[str, Any]], BaseException | None]:
         client = CloudComputeClient()
         try:
             page = await client.list_sessions(limit=100)
             return [s.to_dict() for s in page.sessions], None
-        except RemoteComputeError as exc:
-            return [], str(getattr(exc, "code", None) or "cloud_listing_failed")
+        except Exception as exc:  # noqa: BLE001 — format via mapped copy, never traceback
+            return [], exc
         finally:
             await client.aclose()
 
     rows, err = _asyncio.run(_list())
     if err is not None:
+        is_auth = isinstance(err, LoginRequired) or getattr(err, "status", None) == 401
         if getattr(args, "json", False):
-            print(_json.dumps({"sessions": rows, "error": {"code": err}}))
-        else:
+            code = (
+                "login_required"
+                if is_auth
+                else str(getattr(err, "code", None) or "cloud_listing_failed")
+            )
+            print(_json.dumps({"sessions": rows, "error": {"code": code}}))
+        elif is_auth:
             print(
-                f"Radient Cloud listing unavailable ({err}).", file=sys.stderr
+                "Sign in with Radient to list Radient Cloud sessions.", file=sys.stderr
             )  # i18n: ignore CLI status line
+        else:
+            print(cloud_listing_error_text(err), file=sys.stderr)
         return 1
     if getattr(args, "json", False):
         print(_json.dumps({"sessions": rows}, default=str))
@@ -9474,18 +9488,47 @@ def sessions_cloud_command(args: argparse.Namespace) -> int:
     if not rows:
         print("No Radient Cloud sessions.")  # i18n: ignore CLI status line
         return 0
-    print(f"{'ID':<20} {'STATUS':<20} {'MODE':<7} {'POOL':<10} {'COST':<10} TITLE")
+
+    from local_operator.i18n.keys import tui_session_sidebar as _ss_keys
+    from local_operator.i18n.text import tr as _i18n_tr
+
+    untitled = _i18n_tr("tui.session_sidebar")(_ss_keys.row_untitled())
+    table: list[tuple[str, str, str, str, str]] = []
     for r in rows:
-        cost = r.get("cost") or {}
-        amount = cost.get("amount_usd")
-        cost_s = f"${amount}" if amount is not None else "-"
-        pool = r.get("observed_pool") or "-"
-        mode = r.get("compute_mode") or "cheap"
-        title = str(r.get("title") or "")[:60]
-        print(
-            f"{str(r.get('session_id') or ''):<20} {str(r.get('status') or ''):<20} {mode:<7} "
-            f"{pool:<10} {cost_s:<10} {title}"
+        raw_sid = str(r.get("session_id") or "")
+        cid = raw_sid if raw_sid.startswith("cloud:") else f"cloud:{raw_sid}"
+        cost = r.get("cost")
+        amount = cost.get("amount_usd") if isinstance(cost, dict) else r.get("cost_usd")
+        cost_s = "-"
+        if isinstance(amount, (int, float, str)) and not isinstance(amount, bool):
+            try:
+                cost_s = f"${float(amount):.2f}"
+            except ValueError:
+                cost_s = "-"
+        st = cloud_status_label(r.get("status"))
+        mode = str(r.get("compute_mode") or "cheap")
+        mode_s = tier_label(mode) if mode in CLOUD_TIER_LABELS else tier_label("cheap")
+        title = str(r.get("title") or "").strip() or untitled
+        table.append((cid, st, mode_s, cost_s, title))
+
+    w_id = max([len("ID")] + [len(t[0]) for t in table])
+    w_st = max([len("STATUS")] + [len(t[1]) for t in table])
+    w_md = max([len("MODE")] + [len(t[2]) for t in table])
+    w_cost = max([len("COST")] + [len(t[3]) for t in table])
+    import shutil as _shutil
+
+    cols = _shutil.get_terminal_size((100, 24)).columns
+    fixed = w_id + w_st + w_md + w_cost + 4
+    title_budget = max(10, min(60, cols - fixed - 2))
+    print(f"{'ID':<{w_id}} {'STATUS':<{w_st}} {'MODE':<{w_md}} {'COST':<{w_cost}} TITLE")
+    for cid, st, mode_s, cost_s, title in table:
+        tcell = (
+            title
+            if len(title) <= title_budget
+            else title[: max(1, title_budget - 1)].rstrip() + "…"
         )
+        print(f"{cid:<{w_id}} {st:<{w_st}} {mode_s:<{w_md}} {cost_s:<{w_cost}} {tcell}".rstrip())
+    print("Use lop cloud resume <session_id> [prompt] to continue.")  # i18n: ignore CLI hint line
     return 0
 
 
@@ -9499,11 +9542,7 @@ def cloud_command(args: argparse.Namespace) -> int:
         CloudComputeClient,
         has_radient_login,
     )
-    from local_operator.remote_compute.cloud_tiers import (
-        CLOUD_COPY_EN,
-        cloud_refusal_mapping,
-    )
-    from local_operator.remote_compute.errors import RemoteComputeError
+    from local_operator.remote_compute.cloud_tiers import cloud_refusal_copy_text
 
     action = getattr(args, "cloud_command", None)
     if action != "resume" or not getattr(args, "session_id", None):
@@ -9522,7 +9561,11 @@ def cloud_command(args: argparse.Namespace) -> int:
         cloud_row_id,
     )
 
-    bare = bare_cloud_session_id(args.session_id)
+    try:
+        bare = bare_cloud_session_id(args.session_id)
+    except Exception as exc:  # noqa: BLE001 — safe mapped input refusal, no traceback
+        print(cloud_refusal_copy_text(exc, operation="steer"), file=sys.stderr)
+        return 1
     canonical = cloud_row_id(bare)
     prompt = getattr(args, "prompt", None)
     if prompt and str(prompt).strip():
@@ -9536,12 +9579,8 @@ def cloud_command(args: argparse.Namespace) -> int:
 
         try:
             res = _asyncio.run(_steer())
-        except RemoteComputeError as exc:
-            mapping = cloud_refusal_mapping(
-                getattr(exc, "code", None), status=getattr(exc, "status", None), operation="steer"
-            )
-            msg = CLOUD_COPY_EN.get(mapping.refusal_key, CLOUD_COPY_EN["refusal.generic"])
-            print(msg, file=sys.stderr)
+        except Exception as exc:  # noqa: BLE001 — mapped copy (sign-in on 401), never traceback
+            print(cloud_refusal_copy_text(exc, operation="steer"), file=sys.stderr)
             return 1
         if getattr(args, "json", False):
             print(_json.dumps(res, default=str))

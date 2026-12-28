@@ -73,6 +73,26 @@ def _ok(payload: Any, *, status_code: int = 200) -> JSONResponse:
     )
 
 
+# Local input-validation copy: never paired with `refusal.generic` (session start)
+# or `remedy.try_again` so a client localizing by `refusal_key` never shows session-
+# start prose for an empty message or a rejected upload. `refusal_key`/`remedy_key`
+# are omitted so desktop falls back to `code: invalid_request` + `message`.
+_MESSAGE_REQUIRED_COPY = "Message text is required."
+_FILE_TOO_LARGE_COPY = "File exceeds the 25\u00a0MB limit. Choose a smaller file and try again."
+_UPLOAD_INVALID_COPY = (
+    "We could not upload that file. Check the file path and file contents, then try again."
+)
+
+
+def _local_input_refusal(
+    message: str, *, code: str = "invalid_request", status: int = 400
+) -> JSONResponse:
+    return _ok(
+        {"error": {"code": code, "message": message, "silent": False}},
+        status_code=status,
+    )
+
+
 def _refusal(
     exc: BaseException, *, operation: str | None = None, limit: Any = None
 ) -> JSONResponse:
@@ -129,17 +149,12 @@ def _refusal(
         else:
             code = "cloud_request_failed"
     if code == "file_too_large":
-        return JSONResponse(
-            status_code=413,
-            content={
-                "error": {
-                    "code": "file_too_large",
-                    "message": "File exceeds 25 MB limit.",
-                    "refusal_key": "ui.chat.cloud_session.refusal.generic",
-                    "silent": False,
-                }
-            },
-            headers=dict(_NO_STORE_HEADERS),
+        return _local_input_refusal(_FILE_TOO_LARGE_COPY, code="file_too_large", status=413)
+    if operation == "upload_file" and code == "invalid_request":
+        return _local_input_refusal(
+            _UPLOAD_INVALID_COPY,
+            code="invalid_request",
+            status=status if 400 <= status < 500 else 400,
         )
     mapping = cloud_refusal_mapping(code, status=status, operation=operation)
     refusal_key = f"ui.chat.cloud_session.{mapping.refusal_key}"
@@ -556,10 +571,7 @@ async def steer_cloud_session(session_id: str, body: SteerCloudSessionBody) -> J
             operation="steer",
         )
     if not (body.text or "").strip():
-        return _refusal(
-            RemoteComputeError("text required", code="invalid_request", status=400),
-            operation="steer",
-        )
+        return _local_input_refusal(_MESSAGE_REQUIRED_COPY)
 
     async def _do(client: CloudComputeClient) -> JSONResponse:
         res = await client.steer(bare, body.text, request_id=body.request_id, images=None)
@@ -810,17 +822,7 @@ async def proxy_cloud_prompt(session_id: str, text: str) -> Any:
     except RemoteComputeError as exc:
         return _refusal(exc)
     if not text or not text.strip():
-        return JSONResponse(
-            status_code=400,
-            content={
-                "error": {
-                    "code": "invalid_request",
-                    "message": "Message text is required",
-                    "refusal_key": "ui.chat.cloud_session.refusal.generic",
-                }
-            },
-            headers=dict(_NO_STORE_HEADERS),
-        )
+        return _local_input_refusal(_MESSAGE_REQUIRED_COPY)
     try:
 
         async def _do(client: CloudComputeClient) -> Any:

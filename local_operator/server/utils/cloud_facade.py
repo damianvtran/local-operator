@@ -306,7 +306,13 @@ class CloudListingCache:
             return self._filter(cached, query, limit), False
         try:
             rows = await self._fetch_all(client_factory=client_factory)
-        except Exception as exc:  # noqa: BLE001 — never crash sidebar on listing failure
+        except Exception as exc:  # noqa: BLE001 — never crash sidebar on transient failure
+            # Auth failures (local OAuth missing or HTTP 401) must reach the caller
+            # so it renders a sign-in prompt rather than stale cache + "busy" copy.
+            from local_operator.tunnels.errors import LoginRequired as _LoginRequired
+
+            if isinstance(exc, _LoginRequired) or getattr(exc, "status", None) == 401:
+                raise
             code = getattr(exc, "code", None) or type(exc).__name__
             logger.debug("cloud session listing unavailable: %s", code)
             self._store_error()
@@ -418,6 +424,21 @@ class CloudListingCache:
                 return s
         return None
 
+    def find_cached(self, session_id: str) -> CloudSessionSummary | None:
+        """Local-only cache lookup by `cloud:<id>` or bare id (ZERO network I/O).
+
+        Used by `/resume <bare-id>` so an already-cached cloud session id opens its
+        cloud viewer without an extra server round-trip or misrouting to local resume.
+        """
+        bare = bare_cloud_session_id(session_id)
+        if not bare:
+            return None
+        with self._lock:
+            for s in self._summaries:
+                if s.session_id == bare:
+                    return s
+        return None
+
 
 _CLOUD_CACHE = CloudListingCache()
 
@@ -462,7 +483,26 @@ def _extract_history_items(payload: Any) -> list[Any]:
         return list(payload)
     if not isinstance(payload, Mapping):
         return []
-    for key in ("messages", "messages_tail", "entries", "items", "history"):
+    proj = payload.get("projection") if isinstance(payload.get("projection"), Mapping) else None
+    # Outer convenience arrays win when non-empty (contract §3.1/§3.2); otherwise
+    # unwrap nested `projection.messages` / `projection.messages_tail`.
+    for src in (payload, proj):
+        if not isinstance(src, Mapping):
+            continue
+        for key in ("messages", "messages_tail"):
+            v = src.get(key)
+            if isinstance(v, list) and v:
+                return list(v)
+    for src in (payload, proj):
+        if not isinstance(src, Mapping):
+            continue
+        tr_list = src.get("transcript")
+        if isinstance(tr_list, list) and any(
+            isinstance(x, Mapping) and ("role" in x or "text" in x or "content" in x)
+            for x in tr_list
+        ):
+            return list(tr_list)
+    for key in ("entries", "items", "history"):
         v = payload.get(key)
         if isinstance(v, list) and v:
             return list(v)
@@ -818,31 +858,63 @@ class CloudSessionFacade:
                 )
                 if isinstance(sdata, Mapping) and "session_id" in sdata:
                     self._summary = CloudSessionSummary.from_dict(dict(sdata))
-        except Exception:  # noqa: BLE001 — summary refresh best-effort; history still readable
-            pass
+        except Exception as exc:  # noqa: BLE001 — summary refresh best-effort unless auth failed
+            if isinstance(exc, LoginRequired) or getattr(exc, "status", None) == 401:
+                raise
         payload = await client.history(self.cloud_session_id, limit=200)
         entries = cloud_history_entries(payload)
-        if entries or not self._history:
-            self._apply_history_entries(entries, replace=True)
+        if not self._history_entries:
+            if entries:
+                self._apply_history_entries(entries, replace=True)
+        else:
+            # Merge (never wholesale replace) on turn_end / reconnect refetches:
+            # the runner's Mongo `/sync` mirror commits asynchronously, so an
+            # earlier/empty `/history` read must never wipe or shrink live tokens.
+            self._apply_history_entries(entries, replace=False)
 
     def _apply_history_entries(
-        self, entries: list[dict[str, Any]], *, replace: bool = False
+        self,
+        entries: list[dict[str, Any]],
+        *,
+        replace: bool = False,
     ) -> list[dict[str, Any]]:
-        """Merge mirror entries by stable id; return only the newly added entries."""
+        """Upsert mirror entries by stable id preserving order; return newly added rows.
+
+        Existing ids update their `text`/`content` in place (assistant text grows
+        across `projection` frames) instead of being skipped. When `replace=False`
+        (merge/poll/refetch), a shorter prefix of already-streamed local text is
+        treated as a stale mirror read and never overwrites the longer local text.
+        """
         if replace:
-            merged = list(entries)
-            added = list(entries)
+            merged = []
+            seen_ids: set[str] = set()
+            for e in entries:
+                eid = str(e["id"])
+                if eid in seen_ids:
+                    continue
+                seen_ids.add(eid)
+                merged.append(e)
+            added = list(merged)
         else:
-            by_id = {str(e["id"]): e for e in self._history_entries}
+            pos_by_id = {str(e["id"]): idx for idx, e in enumerate(self._history_entries)}
             merged = list(self._history_entries)
             added = []
             for e in entries:
                 eid = str(e["id"])
-                if eid in by_id:
+                if eid not in pos_by_id:
+                    pos_by_id[eid] = len(merged)
+                    merged.append(e)
+                    added.append(e)
                     continue
-                by_id[eid] = e
-                merged.append(e)
-                added.append(e)
+                idx = pos_by_id[eid]
+                cur = merged[idx]
+                new_txt = str(e.get("text") or "")
+                cur_txt = str(cur.get("text") or "")
+                if new_txt == cur_txt:
+                    continue
+                if cur_txt.startswith(new_txt) and len(cur_txt) > len(new_txt):
+                    continue
+                merged[idx] = e
         if len(merged) > 1000:
             merged = merged[-1000:]
         self._history_entries = merged
@@ -888,8 +960,10 @@ class CloudSessionFacade:
         )
 
         if images:
+            from local_operator.remote_compute.cloud_tiers import CLOUD_COPY_EN
+
             raise InvalidRequest(
-                "Image attachments aren't available on Radient Cloud yet.",
+                CLOUD_COPY_EN["images.unsupported"],
                 code="cloud_images_unsupported",
                 status=400,
             )
@@ -915,7 +989,10 @@ class CloudSessionFacade:
             mapping = cloud_refusal_mapping(
                 getattr(exc, "code", None), status=exc.status, operation="steer"
             )
-            if mapping.silent and not mapping.compute_next_wake_hint:
+            if mapping.silent and not (
+                mapping.compute_next_wake_hint
+                and kwargs.get("operation") in ("patch", "patch_compute_mode")
+            ):
                 return None
             raise RemoteComputeError(
                 cloud_refusal_copy_text(exc, operation="steer"),
@@ -1185,7 +1262,12 @@ class CloudSessionFacade:
                     if disposition == "stale":
                         continue
                     if disposition == "snapshot":
-                        await self._refresh_mirror_silent()
+                        # Contract §3.2 item 3: apply frame `messages_tail`/`messages`
+                        # and `session` directly as ground truth rather than
+                        # discarding them for a mandatory HTTP refetch.
+                        self._handle_stream_event(ev)
+                        if not cloud_history_entries(ev.data if isinstance(ev.data, dict) else {}):
+                            await self._refresh_mirror_silent()
                         continue
                     self._handle_stream_event(ev)
             except asyncio.CancelledError:
@@ -1209,29 +1291,61 @@ class CloudSessionFacade:
         raw_kind = str(data.get("type") or ev.event or "").casefold()
         if raw_kind in ("heartbeat", "ping", "keepalive"):
             return
-        # Projection / snapshot frames carry mirror messages — merge by stable id.
+        if raw_kind == "snapshot" and isinstance(data.get("session"), Mapping):
+            self._merge_summary_from_mapping(data["session"])
+        # Projection / snapshot frames carry mirror messages — upsert by stable id.
         if (
             raw_kind in ("projection", "projection_delta", "snapshot")
+            or isinstance(data.get("projection"), Mapping)
             or isinstance(data.get("messages_tail"), list)
             or isinstance(data.get("messages"), list)
         ):
+            before_text = {str(e["id"]): str(e.get("text") or "") for e in self._history_entries}
             entries = cloud_history_entries(data)
             added = self._apply_history_entries(
                 entries, replace=(raw_kind == "snapshot" and bool(entries))
             )
-            for e in added:
-                if e["role"] == "assistant":
+            added_ids = {str(e["id"]) for e in added}
+            current_by_id = {str(e["id"]): e for e in self._history_entries}
+            if raw_kind != "snapshot":
+                self._merge_summary_from_mapping(
+                    data.get("projection")
+                    if isinstance(data.get("projection"), Mapping)
+                    and isinstance(data["projection"].get("session"), Mapping)
+                    else {}
+                )
+            for e in entries:
+                if e["role"] != "assistant":
+                    continue
+                eid = str(e["id"])
+                stored = current_by_id.get(eid)
+                if stored is None or stored.get("text") != e["text"]:
+                    # Monotonic guard skipped a stale shorter write; do not emit it.
+                    continue
+                new_txt = str(e["text"])
+                old_txt = before_text.get(eid)
+                if eid in added_ids or old_txt is None:
                     self._emit_assistant_snapshot(
-                        Message(role="assistant", content=[TextContent(text=e["text"])])
+                        Message(role="assistant", content=[TextContent(text=new_txt)])
+                    )
+                elif new_txt != old_txt:
+                    delta = new_txt[len(old_txt) :] if new_txt.startswith(old_txt) else new_txt
+                    self._emit(
+                        MessageUpdateEvent(
+                            message=Message(role="assistant", content=[TextContent(text=new_txt)]),
+                            delta=delta,
+                        )
                     )
             return
         if raw_kind == "session_status":
-            st = data.get("status")
-            if isinstance(st, str) and self._summary is not None:
-                try:
-                    self._summary = dataclasses.replace(self._summary, status=st)
-                except Exception:  # noqa: BLE001
-                    pass
+            patch: dict[str, Any] = {}
+            if isinstance(data.get("session"), Mapping):
+                patch.update(data["session"])
+            for k in ("status", "compute_mode", "observed_pool", "restore_state"):
+                if isinstance(data.get(k), str) and data.get(k):
+                    patch[k] = data[k]
+            if patch:
+                self._merge_summary_from_mapping(patch)
             return
 
         if raw_kind in ("turn_start", "agent_start", "message_start"):
@@ -1279,6 +1393,38 @@ class CloudSessionFacade:
             await self.hydrate()
         except Exception:  # noqa: BLE001
             pass
+
+    def _merge_summary_from_mapping(self, patch: Any) -> None:
+        """Merge a frame `session` summary patch into `_summary` without raising."""
+        if not isinstance(patch, Mapping) or not patch:
+            return
+        if self._summary is None:
+            try:
+                data = dict(patch)
+                data.setdefault("session_id", self.cloud_session_id)
+                data.setdefault("status", "running")
+                data.setdefault("compute_mode", "cheap")
+                self._summary = CloudSessionSummary.from_dict(data)
+            except Exception:  # noqa: BLE001 — partial summary is decoration only
+                pass
+            return
+        known: dict[str, Any] = {}
+        for k in (
+            "title",
+            "compute_mode",
+            "status",
+            "observed_pool",
+            "restore_state",
+            "pinned",
+            "model",
+        ):
+            if k in patch and patch[k] is not None:
+                known[k] = patch[k]
+        if known:
+            try:
+                self._summary = dataclasses.replace(self._summary, **known)
+            except Exception:  # noqa: BLE001
+                pass
 
     def _emit_assistant_snapshot(self, m: Message) -> None:
         try:
@@ -1385,8 +1531,9 @@ async def open_cloud_facade(
     )
     try:
         await fac.hydrate()
-    except (
-        Exception
-    ) as exc:  # noqa: BLE001 — open succeeds with cached summary; prompt surfaces live errors
+    except Exception as exc:  # noqa: BLE001 — auth failures propagate; transient blips keep cached
+        if isinstance(exc, LoginRequired) or getattr(exc, "status", None) == 401:
+            await fac.aclose()
+            raise
         logger.debug("cloud facade initial history read failed: %s", type(exc).__name__)
     return fac
