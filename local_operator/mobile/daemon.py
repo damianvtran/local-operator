@@ -18603,6 +18603,27 @@ def _cached_phone_usage() -> dict[str, Any]:
     }
 
 
+def _phone_quota_runout(limit: Any, report: Any) -> dict[str, Any] | None:
+    """Validated additive run-out payload for the paired phone, or ``None``.
+
+    Never carries ``credential_ref``/``account_ref`` (``QuotaRunoutEstimate`` has
+    neither), and never lets an unavailable or reauth-dead report surface risk
+    copy from cached numbers. The phone renders inline text ONLY when ``surface``
+    is true and never recomputes burn or reset comparisons.
+    """
+    from local_operator.providers.quota_runout import valid_quota_runout
+
+    est = valid_quota_runout(getattr(limit, "quota_runout", None))
+    if est is None:
+        return None
+    payload = est.to_dict()
+    if getattr(report, "usage_unavailable", False) or getattr(report, "credential_invalid", False):
+        payload["surface"] = False
+        payload["will_exhaust_before_reset"] = False
+        payload["primary"] = False
+    return payload
+
+
 def _phone_usage_projection(
     reports: "list[Any]",
     positions: "list[tuple[int, int]] | None" = None,
@@ -18725,6 +18746,7 @@ def _phone_usage_projection(
                     "unlimited": limit.unlimited,
                     "supersedes_tiers": limit.supersedes_tiers,
                     "family_cap": bool(limit.tier),
+                    "quota_runout": _phone_quota_runout(limit, report),
                     "shared": bool(limit.shared) and not bool(limit.tier),
                     # Only exact canonical metadata can name a phone row. Unknown
                     # vendor strings stay unknown, never become remote account copy.

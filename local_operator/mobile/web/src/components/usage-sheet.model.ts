@@ -273,6 +273,32 @@ export function countdown(resetsAtMs: number, nowMs: number): Countdown {
 	return { unit: "minutes", minutes };
 }
 
+/** Cached run-out hints older than 30 minutes (matching backend MAX_ESTIMATE_AGE_MS)
+ *  stop painting risk copy on a phone sheet reopened long after its fetch. */
+export const RUNOUT_MAX_AGE_MS = 30 * 60_000;
+
+/** Milliseconds until projected quota run-out when the BACKEND says this row is a
+ *  surface risk, else null. Pure clock arithmetic only: no burn rates, no
+ *  reset comparisons and no thresholds are ever derived in the client. Returns
+ *  at least one minute so the localized minute countdown never prints "now". */
+export function quotaRunoutRemainingMs(
+	limit: Pick<PhoneUsageLimit, "quota_runout" | "paid_fallback" | "unlimited">,
+	nowMs: number,
+	degraded = false,
+): number | null {
+	if (degraded || limit.paid_fallback || limit.unlimited) return null;
+	const est = limit.quota_runout;
+	if (!est || typeof est !== "object") return null;
+	if (est.surface !== true || est.depleted === true) return null;
+	if (typeof est.runout_at_ms !== "number" || !Number.isFinite(est.runout_at_ms)) return null;
+	if (typeof est.as_of_ms !== "number" || !Number.isFinite(est.as_of_ms)) return null;
+	const ageMs = nowMs - est.as_of_ms;
+	if (ageMs > RUNOUT_MAX_AGE_MS || ageMs < -5 * 60_000) return null;
+	const rem = est.runout_at_ms - nowMs;
+	if (rem <= -5 * 60_000) return null;
+	return Math.max(60_000, rem);
+}
+
 export type RefreshPhase =
 	| { kind: "idle" }
 	| { kind: "refreshing" }

@@ -1,0 +1,4 @@
+{
+  "relay.usage_runout.runout_eta": "до нуля ~{value}",
+  "relay.usage_runout.runout_hint_title": "Розрахунковий час до вичерпання квоти за поточного темпу, не час скидання"
+}

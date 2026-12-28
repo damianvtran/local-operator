@@ -845,4 +845,10 @@ export const BUNDLED_LOCALE: Readonly<Record<string, Readonly<Record<string,
       "relay.usage_reset.refused": "\uc4f0\uc778 \ud06c\ub808\ub527 \uc5c6\uc74c \u2014 \ucd08\uae30\ud654\uac00 \uac70\ubd80\ub410\uc5b4\uc694. \ubaa9\ub85d\uc744 \uc0c8\ub85c \uace0\uce58\uc138\uc694.",
     },
   },
+  "relay.usage_runout": {
+    "ko": {
+      "relay.usage_runout.runout_eta": "~{value} \ud6c4 \uc18c\uc9c4",
+      "relay.usage_runout.runout_hint_title": "\ud604\uc7ac \uc18c\uc9c4 \uc18d\ub3c4\ub85c \ud560\ub2f9\ub7c9\uc774 \uc18c\uc9c4\ub420 \ub54c\uae4c\uc9c0\uc758 \uc608\uc0c1 \uc2dc\uac04(\ucd08\uae30\ud654 \uc2dc\uac04 \uc544\ub2d8)",
+    },
+  },
 };

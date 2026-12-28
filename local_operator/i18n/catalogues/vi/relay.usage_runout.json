@@ -1,0 +1,4 @@
+{
+  "relay.usage_runout.runout_eta": "hết sau ~{value}",
+  "relay.usage_runout.runout_hint_title": "Thời gian ước tính đến khi hết hạn mức ở tốc độ hiện tại, không phải lúc đặt lại"
+}

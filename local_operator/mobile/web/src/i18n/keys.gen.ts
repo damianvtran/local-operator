@@ -755,6 +755,8 @@ export type MessageParams = {
   "relay.usage_reset.outcome_nothing_to_reset": undefined;
   "relay.usage_reset.outcome_reset": { "count": number };
   "relay.usage_reset.refused": undefined;
+  "relay.usage_runout.runout_eta": { "value": string };
+  "relay.usage_runout.runout_hint_title": undefined;
   "wire.agent_badges.packaged": undefined;
   "wire.aida_cadence.interval_hours.help": undefined;
   "wire.aida_cadence.interval_hours.label": undefined;

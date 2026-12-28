@@ -42,7 +42,7 @@ import { Spinner } from "./spinner";
 import { messageRuntime, useLocaleSnapshot } from "../store";
 import { cn } from "../lib/cn";
 import {
-	accountKey, buildUsageModel, countdown, nextUltraResetAt, refreshPhase, resetAttemptBusy, resetAttemptDone,
+	accountKey, buildUsageModel, countdown, nextUltraResetAt, quotaRunoutRemainingMs, refreshPhase, resetAttemptBusy, resetAttemptDone,
 	resetAttemptSettled, resetAttemptStart, resetFlowCancel, resetFlowConfirm,
 	resetFlowSettle, resetFlowStart, resetFlowLate, resetOutcomeKey, resetRefreshPhase, resetTarget, runRateAnchorId,
 	RESET_ATTEMPTS_EMPTY, RESET_FLOW_IDLE,
@@ -115,15 +115,18 @@ function amountText(row: UsageRow): string {
 	return t("relay.shell.usage.amount_unknown");
 }
 
-function countdownText(resetsAtMs: number, nowMs: number): string {
-	const parts = countdown(resetsAtMs, nowMs);
+function durationValue(ms: number): string {
+	const parts = countdown(ms, 0);
 	if (parts.unit === "now") return t("relay.shell.usage.reset_now");
-	const value = parts.unit === "days" ? t("relay.shell.usage.countdown_days", { days: parts.days, hours: parts.hours })
+	return parts.unit === "days" ? t("relay.shell.usage.countdown_days", { days: parts.days, hours: parts.hours })
 		: parts.unit === "day" ? t("relay.shell.usage.countdown_day", { days: parts.days })
 			: parts.unit === "hours" ? t("relay.shell.usage.countdown_hours", { hours: parts.hours, minutes: parts.minutes })
 				: parts.unit === "hour" ? t("relay.shell.usage.countdown_hour", { hours: parts.hours })
 					: t("relay.shell.usage.countdown_minutes", { minutes: parts.minutes });
-	return t("relay.shell.usage.resets_in", { countdown: value });
+}
+
+function countdownText(resetsAtMs: number, nowMs: number): string {
+	return t("relay.shell.usage.resets_in", { countdown: durationValue(Math.max(0, resetsAtMs - nowMs)) });
 }
 
 const validTime = (value: number | null | undefined): value is number =>
@@ -185,11 +188,19 @@ function LimitRow({ row, dim, now, locale, runRate }: { row: UsageRow; dim: bool
 	const tone = row.limit.unlimited || row.tone === "unknown" ? "" : toneWord(row.tone);
 	const reset = validTime(row.limit.resets_at_ms) ? row.limit.resets_at_ms : null;
 	const resetText = reset !== null ? countdownText(reset, now) : null;
+	// Backend owns the risk verdict; only formatting of runout_at_ms - now runs here.
+	// When null, JSX below renders the exact pre-feature tone span with no title/child.
+	const runoutMs = quotaRunoutRemainingMs(row.limit, now, dim);
+	// Isolate {value} with FSI/PDI (never dir=auto): a localized RTL duration falling back
+	// into a Latin prefix must keep '~', digits and their units adjacent (review D6).
+	const runoutText = runoutMs !== null ? t("relay.usage_runout.runout_eta", { value: "\u2068" + durationValue(runoutMs) + "\u2069" }) : null;
 	const detail = typeof row.limit.detail === "string" && row.limit.detail.trim() !== "" ? row.limit.detail : null;
 	const detailHint = typeof row.limit.detail_hint === "string" && row.limit.detail_hint.trim() !== "" ? row.limit.detail_hint : null;
-	const a11y = tone
+	const a11yBase = tone
 		? resetText !== null ? t("relay.shell.usage.row_a11y_reset", { label, value, tone, reset: resetText }) : t("relay.shell.usage.row_a11y", { label, value, tone })
 		: resetText !== null ? t("relay.shell.usage.row_a11y_bare_reset", { label, value, reset: resetText }) : t("relay.shell.usage.row_a11y_bare", { label, value });
+	// Spoken value keeps tone and reset even though visual hint rows drop the tone prefix.
+	const a11y = runoutText !== null ? `${a11yBase}, ${runoutText}` : a11yBase;
 	return <div className={cn("flex min-w-0 flex-col gap-1", row.kind === "family" && "ps-3")}>
 		<div className="flex min-w-0 items-baseline justify-between gap-3">
 			<span className={cn("min-w-0 truncate text-body-sm", row.kind === "family" ? "text-ink-dim" : "text-ink-muted")}>{label}</span>
@@ -214,8 +225,12 @@ function LimitRow({ row, dim, now, locale, runRate }: { row: UsageRow; dim: bool
 		{detail !== null && detailHint !== null && hintOpen && (
 			<p className="min-w-0 break-words text-meta text-ink-muted" data-testid="detail-hint">{detailHint}</p>
 		)}
-		{(tone || reset !== null) && <div className="flex min-w-0 items-center justify-between gap-3 text-meta">
-			<span className={cn("min-w-0 truncate", row.tone === "exhausted" && !dim ? "text-danger" : "text-ink-dim")}>{tone}</span>
+		{(tone || reset !== null || runoutText !== null) && <div className="flex min-w-0 items-center justify-between gap-3 text-meta">
+			<span className={cn("min-w-0 truncate", row.tone === "exhausted" && !dim ? "text-danger" : "text-ink-dim")}>
+				{runoutText !== null
+					? <span className="text-warning" data-runout-hint="" title={t("relay.usage_runout.runout_hint_title")}>{runoutText}</span>
+					: tone}
+			</span>
 			{reset !== null && <ResetToggle at={reset} now={now} locale={locale} />}
 		</div>}
 		{row.kind === "paid" && row.limit.available === false && <p className="text-meta text-danger"><span aria-hidden>✕ </span>{t("relay.shell.usage.blocked")}</p>}

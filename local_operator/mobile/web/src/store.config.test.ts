@@ -89,6 +89,7 @@ describe("retainConfigStream", () => {
 			"relay.skills",
 			"relay.transcript",
 			"relay.usage_reset",
+			"relay.usage_runout",
 		]);
 		const registrations = Object.values(BUNDLED_OWNED).reduce(
 			(count, locales) => count + Object.keys(locales).length,

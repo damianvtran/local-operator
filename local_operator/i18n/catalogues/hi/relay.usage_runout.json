@@ -1,0 +1,4 @@
+{
+  "relay.usage_runout.runout_eta": "~{value} में कोटा ख़त्म",
+  "relay.usage_runout.runout_hint_title": "मौजूदा खपत दर पर कोटा ख़त्म होने तक का अनुमानित समय, रीसेट का समय नहीं"
+}

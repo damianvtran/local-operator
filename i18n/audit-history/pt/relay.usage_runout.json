@@ -1,0 +1,58 @@
+{
+  "schema": 1,
+  "locale": "pt",
+  "namespace": "relay.usage_runout",
+  "history_sha256": "2c0a3de800f86f3d54f4d24b3ab1c605a101f5aa55123ffe4798dd642e2c8a3e",
+  "entries": [
+    {
+      "locale": "pt",
+      "namespace": "relay.usage_runout",
+      "source_sha256": "fd2b985b912557abe4c4561fe13239e641bb81a96ebaf12e558f93970ec42619",
+      "context_sha256": "e5f4c8a5a3c58885951c1fb7ca0d5b61965d5daa04ea9acfe51cdb87148217e8",
+      "target_sha256": "3d0a01ba28ae446d1790bae19753cb743ef99fa2362486da9c16037a9127a948",
+      "translator": {
+        "agent": "i18n-translator (lopdev team, PR #5995 translator pass; did not author the English source)",
+        "session": "0db8df5828c2",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "fallback": "none observed",
+        "date": "2026-12-27"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator-only receipt, PR #5995 (feat/quota-runout-eta, English source head 837fe5947fa1e8da3ef41007f98406d4d081f260), direct LLM reasoning (no MT service). New namespace relay.usage_runout (2 keys: runout_eta, runout_hint_title), complete 2/2 in pt, pt/relay.usage_runout.json created; en key set, placeholder name and kind parity verified via message_arguments and render_message. Sources read: i18n/glossary.md, i18n/style-guides/pt.md, en source + .context.json sidecar, locale relay.shell.json and wire.settings.json. runout_eta (maxCells 18): 15 display cells (rich.cells.cell_len) at sidecar benchmark {value}='1h5m'. parallèle à resets_in « reinicia em {countdown} » : structure « <verbe> em ~<durée> » (« esgota », racine corpus esgotar « Cota incluída esgotada » / « uma cota se esgota », en transitivité intransitive = s’épuiser, face à « reinicia » = reset) ; « ~ » immédiatement avant {value} ; « se esgota em » complet ferait 18 cellules pile à 1h5m, « esgota em » = 15 cellules à {value}=1h5m (<=18 plafond ; cible <=14 non atteinte de 1 cellule pour garder le terme corpus esgotar). runout_hint_title (maxCells 80): 78 display cells, keeping projected time until quota runs out + current burn/consumption rate + explicit not-the-reset-time distinction. « Tempo estimado » (durée projetée/estimée) + « até a cota se esgotar » (jusqu’à épuisement de la cota — « cota » de relay.shell, infinitif personnel « até a cota se esgotar » conforme pt-BR) + « no ritmo atual » (au rythme de consommation actuel) + « não o horário de reinício » (pas l’horaire/le temps de reset, « reinício » du verbe « reinicia » de resets_in) ; você implicite, virgule ASCII, pas de point final, 78 cellules (<= 80). Independent audit NOT performed (auditor agent/model null, result pending): with relay.usage_runout carried by this locale and last row status 'translated', generate.py's per-locale _shipped_locales() gate holds this locale out of regenerated shipped.json and generate.py --check reports shipped/bundled artifacts stale until an independent i18n-auditor appends a 'passed' row for this source_sha256. Per repo precedent (6e7a0d84353, 271eceee714), generated shipping/bundle artifacts are left for the post-audit regeneration pass and not committed by this translator pass. No rendered-frame, pseudo-localization or native-speaker audit claimed."
+    },
+    {
+      "locale": "pt",
+      "namespace": "relay.usage_runout",
+      "source_sha256": "fd2b985b912557abe4c4561fe13239e641bb81a96ebaf12e558f93970ec42619",
+      "context_sha256": "e5f4c8a5a3c58885951c1fb7ca0d5b61965d5daa04ea9acfe51cdb87148217e8",
+      "target_sha256": "3d0a01ba28ae446d1790bae19753cb743ef99fa2362486da9c16037a9127a948",
+      "translator": {
+        "agent": "i18n-translator (lopdev team, PR #5995 translator pass; did not author the English source)",
+        "session": "0db8df5828c2",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "fallback": "none observed",
+        "date": "2026-12-27"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "session": "35853adbfc17",
+        "date": "2026-12-27",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "keys_reviewed": [
+        "relay.usage_runout.runout_eta",
+        "relay.usage_runout.runout_hint_title"
+      ],
+      "note": "i18n-auditor audit (no MT) PASS: pt-BR esgota em ~ parallel to reinicia em; cota and reinício match shipped cota/reinicia; hint keeps no ritmo atual + não o horário de reinício, no tu/pt-PT. cell_len eta 15@1h5m (17@23h59m), hint 78."
+    }
+  ]
+}

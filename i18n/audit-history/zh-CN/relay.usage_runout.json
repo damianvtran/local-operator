@@ -1,0 +1,58 @@
+{
+  "schema": 1,
+  "locale": "zh-CN",
+  "namespace": "relay.usage_runout",
+  "history_sha256": "f71b597067894b0488cfd47a50e64b656f15a80581075fc6fe9fd06c81858fae",
+  "entries": [
+    {
+      "locale": "zh-CN",
+      "namespace": "relay.usage_runout",
+      "source_sha256": "fd2b985b912557abe4c4561fe13239e641bb81a96ebaf12e558f93970ec42619",
+      "context_sha256": "e5f4c8a5a3c58885951c1fb7ca0d5b61965d5daa04ea9acfe51cdb87148217e8",
+      "target_sha256": "0344f717f4b09d4b947f70da9d78f7dc397e98621588637dccf921455ad85201",
+      "translator": {
+        "agent": "i18n-translator (lopdev team, PR #5995 translator pass; did not author the English source)",
+        "session": "0db8df5828c2",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "fallback": "none observed",
+        "date": "2026-12-27"
+      },
+      "auditor": {
+        "agent": null,
+        "model": null,
+        "result": "pending"
+      },
+      "status": "translated",
+      "note": "Translator-only receipt, PR #5995 (feat/quota-runout-eta, English source head 837fe5947fa1e8da3ef41007f98406d4d081f260), direct LLM reasoning (no MT service). New namespace relay.usage_runout (2 keys: runout_eta, runout_hint_title), complete 2/2 in zh-CN, zh-CN/relay.usage_runout.json created; en key set, placeholder name and kind parity verified via message_arguments and render_message. Sources read: i18n/glossary.md, i18n/style-guides/zh-CN.md, en source + .context.json sidecar, locale relay.shell.json and wire.settings.json. runout_eta (maxCells 18): 11 display cells (rich.cells.cell_len) at sidecar benchmark {value}='1h5m'. miroir exact de resets_in « {countdown}后重置 » : créneau {countdown} remplacé par « ~{value} » (« ~ » immédiatement avant {value}, sans espace CJK selon guide zh-CN) + « 后 » + « 耗尽 » (terme corpus wire.settings « 在配额耗尽之前切换 ») face à « 重置 » (reset) ; 11 cellules à {value}=1h5m (<=14 cible et <=18 plafond). runout_hint_title (maxCells 80): 48 display cells, keeping projected time until quota runs out + current burn/consumption rate + explicit not-the-reset-time distinction. « 按当前消耗速度 » (au taux de consommation courant) + « 估算的 » (projeté/estimé) + « 配额耗尽所需时间 » (durée nécessaire jusqu’à épuisement du quota, jamais une heure d’horloge) + « 非重置时间 » ; virgule pleine chasse U+FF0C, pas de 。 final sur groupe nominal, 48 cellules (<= 80). Independent audit NOT performed (auditor agent/model null, result pending): with relay.usage_runout carried by this locale and last row status 'translated', generate.py's per-locale _shipped_locales() gate holds this locale out of regenerated shipped.json and generate.py --check reports shipped/bundled artifacts stale until an independent i18n-auditor appends a 'passed' row for this source_sha256. Per repo precedent (6e7a0d84353, 271eceee714), generated shipping/bundle artifacts are left for the post-audit regeneration pass and not committed by this translator pass. No rendered-frame, pseudo-localization or native-speaker audit claimed."
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "relay.usage_runout",
+      "source_sha256": "fd2b985b912557abe4c4561fe13239e641bb81a96ebaf12e558f93970ec42619",
+      "context_sha256": "e5f4c8a5a3c58885951c1fb7ca0d5b61965d5daa04ea9acfe51cdb87148217e8",
+      "target_sha256": "0344f717f4b09d4b947f70da9d78f7dc397e98621588637dccf921455ad85201",
+      "translator": {
+        "agent": "i18n-translator (lopdev team, PR #5995 translator pass; did not author the English source)",
+        "session": "0db8df5828c2",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "fallback": "none observed",
+        "date": "2026-12-27"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "session": "35853adbfc17",
+        "date": "2026-12-27",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "keys_reviewed": [
+        "relay.usage_runout.runout_eta",
+        "relay.usage_runout.runout_hint_title"
+      ],
+      "note": "i18n-auditor audit (no MT) PASS: ~{value}后耗尽 parallel to {countdown}后重置, no space before CJK per zh-CN.md; 配额 (tui.usage quota) and 重置; hint keeps 当前消耗速度 + 非重置时间, full-width ，. cell_len eta 11@1h5m (13@23h59m), hint 48."
+    }
+  ]
+}

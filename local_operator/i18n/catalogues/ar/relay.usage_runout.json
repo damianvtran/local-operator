@@ -1,0 +1,4 @@
+{
+  "relay.usage_runout.runout_eta": "تنفد خلال ~{value}",
+  "relay.usage_runout.runout_hint_title": "الوقت المتوقع حتى تنفد الحصة بمعدل الاستهلاك الحالي، وليس وقت إعادة الضبط"
+}

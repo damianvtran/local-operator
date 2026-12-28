@@ -845,4 +845,10 @@ export const BUNDLED_LOCALE: Readonly<Record<string, Readonly<Record<string,
       "relay.usage_reset.refused": "Nada foi gasto \u2014 a redefini\u00e7\u00e3o foi recusada. Atualize a lista.",
     },
   },
+  "relay.usage_runout": {
+    "pt": {
+      "relay.usage_runout.runout_eta": "esgota em ~{value}",
+      "relay.usage_runout.runout_hint_title": "Tempo estimado at\u00e9 a cota se esgotar no ritmo atual, n\u00e3o o hor\u00e1rio de rein\u00edcio",
+    },
+  },
 };

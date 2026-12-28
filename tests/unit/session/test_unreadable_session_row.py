@@ -89,12 +89,14 @@ def root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     from local_operator.session import deep_search, unreadable_rows
 
     monkeypatch.setattr(unreadable_rows, "_WARNED", set())
+    resume._SEARCH_NAMES.clear()
     try:
         yield store
     finally:
         # ``search_store`` schedules ``deep_search``'s background SQLite indexer;
         # drain it before pytest tears down ``tmp_path`` so no thread/fd lingers.
         deep_search.drain()
+        resume._SEARCH_NAMES.clear()
 
 
 def _session(root: Path, session_id: str, name: str) -> Path:
@@ -125,6 +127,15 @@ def _store(root: Path, bad: str | None) -> Path:
 
 def _raise_for_bad(monkeypatch: pytest.MonkeyPatch) -> None:
     """A per-row reader that still raises for ``BAD`` — the backstop's case."""
+    # ``search_store_index`` binds ``_ORIG_SESSION_NAME = resume.session_name`` at
+    # import time and only calls ``resume.session_name`` in ``_build_record`` when
+    # it differs from that sentinel. ``list query=`` imports it lazily inside the
+    # FTS search: if that import happens AFTER the patch below (standalone run or
+    # a CI shard where this is the first query test), the sentinel captures our
+    # own wrapper, the ``is not`` check is False, and the reader never calls the
+    # patch. Importing first pins the sentinel to the real function.
+    from local_operator.session import search_store_index  # noqa: F401
+
     real = resume.session_name
 
     def session_name(session_dir: Path, *args: Any, **kwargs: Any) -> str:
