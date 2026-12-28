@@ -64,8 +64,8 @@ async function loadWith({ nodes = TREE, queryNodeId = 77 } = {}) {
         if (method === "DOM.pushNodesByBackendIdsToFrontend") return { nodeIds: [88] };
         if (method === "DOM.resolveNode") return { object: { objectId: "object:1" } };
         if (method === "Runtime.callFunctionOn") {
-          const value = String(params?.functionDeclaration || "").includes("inheritedEditable")
-            ? { kind: "input", tag: "input" }
+          const value = String(params?.functionDeclaration || "").includes("return { kind: 'other' };")
+            ? { kind: "input", value: "hello" }
             : "hello";
           return { result: { value } };
         }

@@ -250,13 +250,18 @@ export async function cdp<T>(
  * before awaiting any reply, riding Chrome's ordered extension IPC channel, so
  * strict key order is preserved while N keys cost one IPC round trip instead of
  * N (measured on ProseMirror with history: serial await ~30.5 chars/s vs ~98.4
- * chars/s pipelined). One `deadline(..., CDP_DEADLINE_MS, ...)` bounds the whole
- * batch — per-key deadlines would each reset and never bound total batch time,
- * which must stay inside the 25 s daemon `type` budget.
+ * chars/s pipelined). One `deadline` bounds the whole batch — per-key deadlines
+ * would each reset and never bound total batch time. `timeoutMs` defaults to
+ * `CDP_DEADLINE_MS` and is capped by it; `typeText` passes a slice-budget-bounded
+ * value so one stalled batch cannot push a wire slice past the daemon's 25 s
+ * `type` timeout. A caller whose batch times out MUST stop sending and report
+ * an interrupted partial: the abandoned batch's late keys can still land, so
+ * only batches that resolved cleanly count as confirmed `chars_typed`.
  */
 export async function cdpInputBatch(
   tabId: number,
   events: Record<string, unknown>[],
+  timeoutMs: number = CDP_DEADLINE_MS,
 ): Promise<void> {
   if (events.length === 0) return;
   await attach(tabId);
@@ -264,12 +269,10 @@ export async function cdpInputBatch(
     const pending = events.map((params) =>
       chrome.debugger.sendCommand({ tabId }, "Input.dispatchKeyEvent", params),
     );
-    // Never cut a batch's deadline below CDP_DEADLINE_MS: a timed-out batch
-    // keeps delivering its already-sent keystrokes to the page afterwards,
-    // which would desynchronize chars_typed from what actually landed.
+    const ms = Math.max(500, Math.min(CDP_DEADLINE_MS, timeoutMs));
     await deadline(
       Promise.all(pending),
-      CDP_DEADLINE_MS,
+      ms,
       `chrome.debugger.sendCommand(Input.dispatchKeyEvent batch x${events.length})`,
     );
   } catch (error) {

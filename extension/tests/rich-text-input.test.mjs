@@ -103,6 +103,11 @@ function makeContentModel(initial = "Existing body", { canFocus = true, isConten
 function standardCallOn(model) {
   return (params) => {
     const fn = params.functionDeclaration;
+    if (fn.includes("return { kind: 'other' };")) {
+      if (model.kind !== "input") return { kind: "other" };
+      model.text = String(params.arguments?.[0]?.value ?? "");
+      return { kind: "input", value: model.text };
+    }
     if (fn.includes("inheritedEditable")) return { kind: model.kind, tag: "div" };
     if (fn.includes("const m = typeof mode === 'string'")) {
       model.lastFocusMode = params.arguments?.[0]?.value ?? "insert";
@@ -480,6 +485,136 @@ test("paste on native input/textarea uses setRangeText with input/change and via
     assert.equal(out.via, "input_range");
     assert.equal(out.trusted, false);
     assert.equal(out.handled, true);
+  } finally {
+    await close();
+  }
+});
+
+test("typeText F2: batch 2 stall after batch 1 typed 50 returns interrupted:true with chars_typed:50 and never sends batch 3", async () => {
+  const model = makeContentModel("");
+  let batchKeyDowns = 0;
+  const { mod, calls, close } = await loadHandlers({
+    onCallFunction: standardCallOn(model),
+    onSendCommand: (method, params) => {
+      if (method !== "Input.dispatchKeyEvent" || params.type !== "keyDown") return undefined;
+      batchKeyDowns += 1;
+      if (batchKeyDowns > 50) {
+        // Batch 2's keyDown events never resolve so cdpInputBatch hits its
+        // slice-budget-bounded deadline; batch 1 (first 50) fully resolves.
+        return new Promise(() => {});
+      }
+      return undefined;
+    },
+  });
+  try {
+    const text = "x".repeat(400);
+    const t0 = Date.now();
+    const out = await mod.typeText({ tab: SURFACE, selector: "#ed", text, budget_s: 1 });
+    const wallMs = Date.now() - t0;
+    assert.equal(out.via, "keys");
+    assert.equal(out.chars_typed, 50, "only batch 1's 50 confirmed code points counted");
+    assert.equal(out.complete, false);
+    assert.equal(out.interrupted, true);
+    assert.equal(out.focus_lost, undefined);
+    assert.ok(wallMs < 12_000, `must answer well under daemon 25s budget, took ${wallMs}ms`);
+    // Batch 3 must never be dispatched: total keyDowns <= 100 (batch 1's 50 + batch 2's 50).
+    const keyDowns = calls.filter((c) => c.method === "Input.dispatchKeyEvent" && c.params.type === "keyDown");
+    assert.ok(keyDowns.length <= 100, `must never dispatch batch 3 after stall, keyDowns=${keyDowns.length}`);
+    const em = calls.filter((c) => c.method === "Emulation.setFocusEmulationEnabled").map((c) => c.params.enabled);
+    assert.deepEqual(em, [true, false]);
+  } finally {
+    await close();
+  }
+});
+
+test("typeText F2: select-all replace batch failure reports interrupted partial rather than throwing away result", async () => {
+  const model = makeContentModel("Old text");
+  const { mod, calls, close } = await loadHandlers({
+    onCallFunction: standardCallOn(model),
+    onSendCommand: (method, params) => {
+      if (method === "Input.dispatchKeyEvent" && params.key === "Backspace") {
+        throw new Error("simulated CDP transport failure on replace batch");
+      }
+      return undefined;
+    },
+  });
+  try {
+    const out = await mod.typeText({ tab: SURFACE, selector: "#ed", text: "New text", mode: "replace" });
+    assert.equal(out.via, "keys");
+    assert.equal(out.chars_typed, 0);
+    assert.equal(out.complete, false);
+    assert.equal(out.interrupted, true);
+    assert.equal(typeof out.value, "string");
+  } finally {
+    await close();
+  }
+});
+
+test("typeText F4: focus moves to another element before batch 2 stops with focus_lost:true and never refocuses", async () => {
+  const model = makeContentModel("Prefix: ");
+  let keyUps = 0;
+  const { mod, calls, close } = await loadHandlers({
+    onCallFunction: standardCallOn(model),
+    onSendCommand: (method, params) => {
+      if (method === "Input.dispatchKeyEvent" && params.type === "keyUp") {
+        keyUps += 1;
+        if (keyUps === 50) {
+          // Simulate page/user moving focus to decoy input after batch 1 completes.
+          model.canFocus = false;
+        }
+      }
+      return undefined;
+    },
+  });
+  try {
+    const text = "FOCUSMOVE ".repeat(350); // 3,500 chars
+    const out = await mod.typeText({ tab: SURFACE, selector: "#ed", text });
+    assert.equal(out.via, "keys");
+    assert.equal(out.chars_typed, 50);
+    assert.equal(out.complete, false);
+    assert.equal(out.focus_lost, true);
+    assert.equal(out.stopped_reason, "focus_lost");
+    // NEVER refocus after initial focus: FOCUS_CARET_FUNCTION (mode arg) called at most once.
+    const focusCaretCalls = calls.filter(
+      (c) => c.method === "Runtime.callFunctionOn" && String(c.params.functionDeclaration).includes("const m = typeof mode === 'string'"),
+    );
+    assert.equal(focusCaretCalls.length, 1, "never refocus target inside typeText after focus loss");
+    const keyDowns = calls.filter((c) => c.method === "Input.dispatchKeyEvent" && c.params.type === "keyDown");
+    assert.equal(keyDowns.length, 50, "zero key events sent after focus loss was detected");
+  } finally {
+    await close();
+  }
+});
+
+test("typeText F4: focus lost before batch 1 returns chars_typed:0 and focus_lost:true with zero keys sent", async () => {
+  const model = makeContentModel("");
+  // Initial FOCUS_CARET_FUNCTION succeeds, then focus moves before first batch check.
+  let focusDone = false;
+  const onCall = (params) => {
+    const fn = params.functionDeclaration;
+    if (fn.includes("return { kind: 'other' };")) return { kind: "contenteditable" };
+    if (fn.includes("const m = typeof mode === 'string'")) {
+      focusDone = true;
+      return { ok: true, kind: "contenteditable", isMac: true };
+    }
+    if (fn.includes("return active === this;")) return !focusDone ? true : false;
+    if (fn.includes("slice(-500)")) return model.text.slice(-500);
+    return null;
+  };
+  const { mod, calls, close } = await loadHandlers({
+    onCallFunction: onCall,
+    onSendCommand: (method, params) => {
+      if (method === "Input.dispatchKeyEvent") applyKeyDownToModel(model, params);
+      return undefined;
+    },
+  });
+  try {
+    const out = await mod.typeText({ tab: SURFACE, selector: "#ed", text: "should not type" });
+    assert.equal(out.via, "keys");
+    assert.equal(out.chars_typed, 0);
+    assert.equal(out.complete, false);
+    assert.equal(out.focus_lost, true);
+    assert.equal(calls.filter((c) => c.method === "Input.dispatchKeyEvent").length, 0);
   } finally {
     await close();
   }

@@ -492,7 +492,8 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             ),
             ToolDocOp(
                 op="select",
-                blurb="Choose option(s) by label/value or index; ARIA on desktop only. [] clears native multiples.",
+                blurb="Choose option(s) by label/value or index; ARIA on desktop only. "
+                "[] clears native multiples.",
             ),
             ToolDocOp(
                 op="setvalue",
@@ -577,11 +578,13 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             "- 'download' saves what the page offers into this session's "
             "private dir; 'upload' attaches local files to a file input "
             "(both non-cmux).\n"
-            "- Geometry reads return bounded numbers; a selector miss is element_not_found, never empty success.\n"
+            "- Geometry reads return bounded numbers; a selector miss is element_not_found, "
+            "never empty success.\n"
             "- Tab ownership: 'tabs' lists every agent-driven tab including "
             "other sessions', and a redacted handle is "
             "not yours to drive.\n"
-            "- Network capture (desktop host only): 'network_start', then 'network_read'. Bodies are opt-in per origin+path.\n"
+            "- Network capture (desktop host only): 'network_start', then 'network_read'. "
+            "Bodies are opt-in per origin+path.\n"
             "- 'record_start'/'record_stop' make an MP4 (default AV1: QuickTime "
             "only); path= is approved first. width=/height= go together "
             "(area <= 3840x2160). A default clip over 64 MiB (32 in a scratchpad) "

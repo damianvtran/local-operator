@@ -28042,7 +28042,8 @@ class BrowserParams(BaseModel):
     action: str = Field(description="The browser action to run.")
     key: str = Field(
         default="",
-        description="'press': key chord (Control+K, e, Shift+Tab); selector= focuses first. Text entry: 'type'.",
+        description="'press': key chord (Control+K, e, Shift+Tab); selector= focuses first. "
+        "Text entry: 'type'.",
     )
     options: list[str | int] = Field(
         default_factory=list,
@@ -28090,7 +28091,8 @@ class BrowserParams(BaseModel):
     )
     path: str = Field(
         default="",
-        description="'screenshot'/'record_start' destination file (.mp4, never overwritten; omit to generate under config dir).",
+        description="'screenshot'/'record_start' destination file (.mp4, never "
+        "overwritten; omit to generate under config dir).",
     )
     selector: str = Field(
         default="",
@@ -28164,7 +28166,8 @@ class BrowserParams(BaseModel):
     )
     direction: str = Field(
         default="",
-        description="'scroll': top | bottom | up | down | left | right (top/bottom jump to edges; others page).",
+        description="'scroll': top | bottom | up | down | left | right "
+        "(top/bottom jump to edges; others page).",
     )
     # logs params.
     level: str = Field(
@@ -28207,8 +28210,9 @@ class BrowserParams(BaseModel):
     resource_type: str = Field(default="", description="'network_read': CDP resource type filter.")
     timeout_s: float | None = Field(
         default=None,
-        description="Max seconds: default 120 ('type' overall budget: default 90, max 240); "
-        "'await_access' max 240; 'download' max 600 to start; 'record_start' max 600 (auto-stops/saves).",
+        description="Max seconds: default 120 ('type' overall budget: default "
+        "90, max 240); 'await_access' max 240; 'download' max 600 to start; "
+        "'record_start' max 600 (auto-stops/saves).",
     )
     width: int | None = Field(
         default=None,
@@ -29029,7 +29033,7 @@ def _validate_locator_target(action: str, params: BrowserParams) -> str:
     kind = _locator_kind(params.selector)
     if not kind:
         return ""
-    if action in ("click", "type", "upload", "hover", "press", "select", "setvalue"):
+    if action in ("click", "type", "upload", "hover", "press", "select", "setvalue", "paste"):
         # `upload` resolves its input through the same ref/CSS/locator path in
         # both hosts, so `label="Choose file"` names a file input there too
         # (agent review round 1, R1-5). `setvalue` reuses that plumbing for the
@@ -32184,6 +32188,16 @@ async def _bridge_call(
         problem.details = {"error_code": exc.code.value}
         if attach_refused:
             problem.details["attach_refused"] = True
+        # Mid-loop typing refusals (e.g. desktop auth-prompt guard firing on
+        # batch 2 after batch 1 typed) carry confirmed progress on exc.data.
+        # Copy ONLY these bounded scalar keys — never exc.data["value"] (a
+        # credential or partial secret could ride there) and never the whole
+        # dict, which other actions' pinned details shapes would inherit.
+        raw_typed_err = exc.data.get("chars_typed")
+        if isinstance(raw_typed_err, (int, float)) and not isinstance(raw_typed_err, bool):
+            problem.details["chars_typed"] = max(0, int(raw_typed_err))
+        if isinstance(exc.data.get("focus_lost"), bool):
+            problem.details["focus_lost"] = exc.data["focus_lost"]
         # Do not treat Chrome's error family alone as a retirement receipt. A
         # legacy worker or a failed cleanup supplies no positive evidence, and
         # an adoption/new allocation must not clear this session's other pin.
@@ -35679,11 +35693,101 @@ def _target_phrase(selector: str, result: dict[str, Any]) -> str:
 #: tighter per-call `asyncio.wait_for` on `browser`.
 _RICH_TYPE_DEFAULT_BUDGET_S = 90.0
 _RICH_TYPE_MAX_BUDGET_S = 240.0
-_RICH_TYPE_SLICE_CODEPOINTS = 8000
-# 8 s per wire slice leaves headroom for one full 15 s CDP batch deadline plus
-# read-back inside the daemon's 25 s `type` timeout. The client loops slices
-# automatically, so the caller still makes one `type` call.
+# Websocket frame safety cap ONLY (100k code points): normal slices send the
+# FULL remaining text so native input/textarea setter fills are never truncated
+# to a client slice (F1). Host's own keys budget loop bounds each wire call.
+_RICH_TYPE_MAX_WIRE_CODEPOINTS = 100_000
+# 8 s client wire budget per slice (host clamps to [1, 12] s). Budget clock
+# starts at host handler entry and bounds focus checks + batch deadlines +
+# read-back, so a wire slice answers well inside the daemon's 25 s timeout.
 _RICH_TYPE_SLICE_BUDGET_S = 8.0
+_TYPE_QUOTED_PREVIEW_CHARS = 120
+# Pre-typing typed refusals carry no partial keystrokes; preserve their exact
+# typed error receipts. `internal` (stall / per-call deadline / bridge timeout)
+# and disconnect errors on a keys slice go through the read-first partial path.
+_TYPE_PRE_TYPING_REFUSAL_CODES = frozenset(
+    {
+        "element_not_found",
+        "origin_not_allowed",
+        "origin_denied",
+        "origin_prompt_pending",
+        "capability_unsupported",
+        "unsupported_key",
+        "tab_closed",
+        "debugger_conflict",
+        "attach_refused",
+    }
+)
+
+
+def _bounded_type_quote(value: str, limit: int = _TYPE_QUOTED_PREVIEW_CHARS) -> str:
+    """Bounded repr for field read-backs so large fills never dump whole docs."""
+    if len(value) <= limit:
+        return repr(value)
+    return repr(value[: max(1, limit - 3)] + "...")
+
+
+def _render_secret_type_result(
+    tool_call_id: str,
+    params: BrowserParams,
+    result: dict[str, Any] | None,
+    details: dict[str, Any],
+    *,
+    failed: bool = False,
+) -> ToolResult:
+    """Secret-ref `type` receipt that never echoes ANY field read-back fragment.
+
+    `VariableStore.redact` masks the registered full secret string, not its
+    substrings: a 500-char `textContent` tail or 100-char prefix from a `via:
+    "keys"` response survives `redact()` verbatim. `secret_ref` only verifies
+    plain `<input>`/`<textarea>` setter fills, so `via == "keys"` or an explicit
+    incomplete flag is a non-success and must fail without echoing read-back.
+    """
+    ref = params.secret_ref.strip()
+    selector = params.selector.strip()
+    safe_details: dict[str, Any] = {
+        "surface_id": details.get("surface_id", ""),
+        "selector": selector,
+        "secret_ref": ref,
+    }
+    if details.get("error_code") is not None:
+        safe_details["error_code"] = details["error_code"]
+    assert result is not None
+    via = result.get("via")
+    if failed or via == "keys" or result.get("complete") is False:
+        safe_details["complete"] = False
+        return _error(
+            tool_call_id,
+            "browser",
+            f"secret fill of {selector} via secret_ref {ref!r} could not be "
+            "verified as a plain field fill (keys path is not used for "
+            "secret_ref). Field contents are withheld so no secret fragment "
+            "reaches this transcript. Check the target with 'snapshot' and "
+            "confirm it is an <input> or <textarea> field.",
+            details=safe_details,
+        )
+    got = str(result.get("value", "")).strip()
+    if got != params.text.strip():
+        # Plain single-shot <input>/<textarea> setter mismatch: keep the pinned
+        # ref-aware copy with a bounded read-back quote (<=120 chars) and never
+        # place raw `value`/`tail` in details. `via == "keys"` never reaches here.
+        return _error(
+            tool_call_id,
+            "browser",
+            f"secret fill of {selector} via secret_ref {ref!r} did not take: "
+            f"the field holds {_bounded_type_quote(got)}, not the value stored "
+            f"as {ref!r} (read-back bounded to 120 chars). Check the selector "
+            "names an editable <input> field ('snapshot' shows what is there).",
+            details=safe_details,
+        )
+    return _text(
+        tool_call_id,
+        "browser",
+        f"Typed the secret stored as {ref!r} into {selector}. "
+        "The value is not shown here and is registered for redaction for the "
+        "rest of this session.",
+        details=safe_details,
+    )
 
 
 def _render_legacy_type_result(
@@ -35694,35 +35798,43 @@ def _render_legacy_type_result(
 ) -> ToolResult:
     """The pre-existing `type` receipt for non-keys (`value` fill) results."""
     ref = params.secret_ref.strip()
+    if ref:
+        return _render_secret_type_result(tool_call_id, params, result, details)
     got = str(result.get("value", "")).strip()
+    got_quote = _bounded_type_quote(got)
     if got != params.text.strip():
-        # The ref-aware form names the ref on the EXPECTED side while the
-        # field-contents diagnostic (`got`) stays: it is what makes the
-        # failure actionable. With no ref this keeps the original copy
-        # byte-for-byte (existing tests pin it).
-        expected = f"the value stored as {ref!r}" if ref else repr(params.text)
+        expected = _bounded_type_quote(params.text)
+        extra = ""
+        if len(got) > _TYPE_QUOTED_PREVIEW_CHARS or len(params.text) > _TYPE_QUOTED_PREVIEW_CHARS:
+            extra = (
+                f" (showing preview; read-back length {len(got)}, "
+                f"expected length {len(params.text.strip())})"
+            )
         return _error(
             tool_call_id,
             "browser",
             f"fill of {params.selector.strip()} did not take: the field holds "
-            f"{got!r}, not {expected}. Check the selector names an editable "
-            "field ('snapshot' shows what is there).",
-        )
-    if ref:
-        return _text(
-            tool_call_id,
-            "browser",
-            f"Typed the secret stored as {ref!r} into {params.selector.strip()}. "
-            "The value is not shown here and is registered for redaction for the "
-            "rest of this session.",
-            details={**details, "selector": params.selector.strip()},
+            f"{got_quote}, not {expected}.{extra} Check the selector names an "
+            "editable field ('snapshot' shows what is there).",
         )
     return _text(
         tool_call_id,
         "browser",
-        f"Typed into {params.selector.strip()}. Value is now {got!r}.",
+        f"Typed into {params.selector.strip()}. Value is now {got_quote}.",
         details={**details, "selector": params.selector.strip()},
     )
+
+
+def _clamp_int(value: Any, low: int, high: int) -> int:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            n = int(value)
+        except (OverflowError, ValueError):
+            return low
+        if not math.isfinite(float(value)):
+            return low
+        return max(low, min(high, n))
+    return low
 
 
 async def _bridge_type_action(
@@ -35733,19 +35845,22 @@ async def _bridge_type_action(
     *,
     client: Any = None,
 ) -> ToolResult:
-    """`type` on a non-cmux host, gated and sliced on `rich_text_input`.
+    """`type` on a non-cmux host, gated and budgeted on `rich_text_input`.
 
     A host WITHOUT the token ignores unknown `mode`/`budget_s` params and would
     run `selectAll` + `textContent` on a contenteditable — wiping the document.
-    So on such a host we send ONLY legacy `{tab, selector, text}` (plus identity
-    keys), refuse an explicit non-empty `mode` locally before any command call,
-    and keep the legacy result check byte-for-byte.
+    So on such a host we send ONLY legacy wire params, refuse explicit `mode`
+    locally before any command call, and keep legacy result checks.
 
     On a host WITH the token:
-    - `secret_ref` stays single-shot input fill (never keys, never mode/budget).
-    - Plain `text` loops client-side in <= 8,000 code-point slices whose
-      `budget_s` fits inside the caller's `timeout_s` budget. `mode` rides ONLY
-      the first slice (a second `mode="replace"` slice would wipe slice 1!).
+    - `secret_ref` stays single-shot input fill (never keys, never mode/budget,
+      never echoes any field read-back fragment on any branch).
+    - Plain `text` sends the FULL remaining text each wire call (capped only at
+      a 100k-code-point websocket frame safety bound) with `budget_s` (default
+      8.0 s, host-clamped to [1, 12] s) so the host's own budget loop stops
+      between batches. `mode` rides ONLY the first slice. Cursor advances by
+      host-confirmed `chars_typed`; clean budget-stop partials auto-continue
+      within caller `timeout_s`, while `interrupted`/`focus_lost` stop at once.
     """
     from local_operator.browser_bridge.backend import HostCapabilities
     from local_operator.browser_bridge.protocol import RICH_TEXT_INPUT_CAPABILITY
@@ -35755,7 +35870,9 @@ async def _bridge_type_action(
     rich = capabilities.serves(RICH_TEXT_INPUT_CAPABILITY)
     selector = params.selector.strip()
 
-    async def one_call(payload: dict[str, Any]) -> tuple[dict[str, Any] | None, ToolResult | None]:
+    async def one_call(
+        payload: dict[str, Any],
+    ) -> tuple[dict[str, Any] | None, ToolResult | None]:
         res, prob = await _bridge_call(
             tool_call_id, "type", payload, surface=surface, client=client
         )
@@ -35763,8 +35880,21 @@ async def _bridge_type_action(
             state.surface_id = ""
         return res, prob
 
-    if not rich or params.secret_ref.strip():
-        if not rich and params.mode:
+    ref = params.secret_ref.strip()
+    if ref:
+        base = {**wire, "selector": selector, "text": params.text}
+        result, problem = await one_call(base)
+        sdetails: dict[str, Any] = {"surface_id": surface}
+        if problem is not None:
+            p_code = (problem.details or {}).get("error_code")
+            if p_code is not None:
+                sdetails["error_code"] = p_code
+            return _render_secret_type_result(tool_call_id, params, None, sdetails, failed=True)
+        assert result is not None
+        return _render_secret_type_result(tool_call_id, params, result, sdetails)
+
+    if not rich:
+        if params.mode:
             return _error(
                 tool_call_id,
                 "browser",
@@ -35809,13 +35939,14 @@ async def _bridge_type_action(
     first = True
     last_result: dict[str, Any] = {}
     non_keys_result: dict[str, Any] | None = None
-    saw_slice_error = False
+    saw_interrupted = False
+    saw_focus_loss = False
 
     while True:
         remaining_s = deadline_s - time.monotonic()
         if not first and (cursor >= chars_total or remaining_s <= 2.0):
             break
-        sent_text = work_text[cursor : cursor + _RICH_TYPE_SLICE_CODEPOINTS]
+        sent_text = work_text[cursor : cursor + _RICH_TYPE_MAX_WIRE_CODEPOINTS]
         slice_budget = min(
             _RICH_TYPE_SLICE_BUDGET_S,
             max(1.0, remaining_s - 2.0),
@@ -35827,38 +35958,72 @@ async def _bridge_type_action(
             "budget_s": round(slice_budget, 3),
         }
         if first and params.mode:
-            # First slice ONLY: a later `mode="replace"` slice would select-all
-            # and wipe the text typed by earlier slices.
             slice_wire["mode"] = params.mode
         result, problem = await one_call(slice_wire)
         first = False
+
         if problem is not None:
-            if cursor == 0:
+            pd = problem.details or {}
+            code = str(pd.get("error_code") or "")
+            typed_on_error = _clamp_int(pd.get("chars_typed"), 0, len(sent_text))
+            if (
+                cursor == 0
+                and typed_on_error == 0
+                and (
+                    code in _TYPE_PRE_TYPING_REFUSAL_CODES
+                    or pd.get("attach_refused") is True
+                    or (code == "" and problem.text.startswith("browser bridge unreachable"))
+                )
+            ):
                 return problem
-            # Earlier slices already typed text into the editor: never surface an
-            # opaque bridge failure that tempts a full resend. An interrupted
-            # slice's keys may still be landing, so tell the caller to verify the
-            # tail rather than blindly resending from cursor.
-            saw_slice_error = True
+            # Either keys already landed (`cursor > 0` or `typed_on_error > 0`)
+            # or a timeout/stall may have delivered unconfirmed characters:
+            # NEVER return raw "Retry" copy or blind-continue from cursor.
+            cursor += typed_on_error
+            if pd.get("focus_lost") is True:
+                saw_focus_loss = True
+            else:
+                saw_interrupted = True
             break
+
         assert result is not None
         last_result = result
         if result.get("via") != "keys":
-            # Native <input>/<textarea> setter fill (`via` "value_setter" or
-            # absent on extension input fill): one call set the whole value.
-            if cursor == 0:
+            # Native <input>/<textarea> setter fill: `sent_text` already carries
+            # the full text in normal operation (<=100k cap). Never send a second
+            # slice into a non-keys fill path.
+            if cursor == 0 and len(sent_text) >= chars_total:
                 non_keys_result = result
+                break
+            if cursor == 0:
+                full_wire: dict[str, Any] = {
+                    **wire,
+                    "selector": selector,
+                    "text": work_text,
+                }
+                if params.mode:
+                    full_wire["mode"] = params.mode
+                full_res, full_prob = await one_call(full_wire)
+                if full_prob is not None:
+                    return full_prob
+                assert full_res is not None
+                non_keys_result = full_res
+                break
+            saw_interrupted = True
             break
-        raw_typed = result.get("chars_typed", 0)
-        typed_this = (
-            int(raw_typed)
-            if isinstance(raw_typed, (int, float)) and not isinstance(raw_typed, bool)
-            else 0
-        )
-        typed_this = max(0, min(len(sent_text), typed_this))
+
+        typed_this = _clamp_int(result.get("chars_typed"), 0, len(sent_text))
         cursor += typed_this
-        # Stop on completion of all text, on a zero-progress slice (focus lost /
-        # editor refused keys — NEVER spin), or after one slice of empty text.
+        if result.get("focus_lost") is True or result.get("stopped_reason") == "focus_lost":
+            saw_focus_loss = True
+            break
+        stop_reason = result.get("stopped_reason")
+        if result.get("interrupted") or stop_reason in ("batch_error", "interrupted"):
+            saw_interrupted = True
+            break
+        # Clean budget-stop partial (typed_this > 0, complete False, not
+        # interrupted/focus_lost) continues with remaining text within budget;
+        # zero progress stops here so we never spin.
         if cursor >= chars_total or typed_this == 0:
             break
 
@@ -35869,14 +36034,14 @@ async def _bridge_type_action(
         details.update(url=href, title=title)
 
     if non_keys_result is not None:
-        href = str(non_keys_result.get("url", href))
-        title = str(non_keys_result.get("title", title))
+        nhref = str(non_keys_result.get("url", href))
+        ntitle = str(non_keys_result.get("title", title))
         ndetails: dict[str, Any] = {"surface_id": surface}
-        if href:
-            ndetails.update(url=href, title=title)
+        if nhref:
+            ndetails.update(url=nhref, title=ntitle)
         return _render_legacy_type_result(tool_call_id, params, non_keys_result, ndetails)
 
-    complete_all = cursor == chars_total
+    complete_all = cursor == chars_total and not saw_focus_loss and not saw_interrupted
     tail = str(last_result.get("value") or "")[-80:]
     details.update(
         selector=selector,
@@ -35898,6 +36063,33 @@ async def _bridge_type_action(
             f"Page: {_page_line(title, href)}{preview}",
             details=details,
         )
+    if saw_focus_loss:
+        details["focus_lost"] = True
+        return _text(
+            tool_call_id,
+            "browser",
+            f"Focus moved away from {selector} during typing after {cursor} of "
+            f"{chars_total} confirmed characters (partial — focus moved away, "
+            f"complete is false). Typing stopped immediately and {selector} was "
+            "NOT refocused. Check which element holds focus and received keys "
+            "with snapshot/read, then refocus/select the intended target and "
+            "type only the remaining text.",
+            details=details,
+        )
+    if saw_interrupted:
+        details["slice_interrupted"] = True
+        details["interrupted"] = True
+        return _text(
+            tool_call_id,
+            "browser",
+            f"Typing into {selector} was interrupted after confirming {cursor} of "
+            f"{chars_total} characters (partial — slice/batch stalled or timed "
+            "out, NOT complete). Keystrokes from an interrupted batch may still "
+            "be arriving in the page — DO NOT resend the full text blindly. "
+            f"Read or snapshot {selector} first to verify exactly what landed, "
+            "then call type with ONLY the verified remaining text.",
+            details=details,
+        )
     if cursor == 0 and chars_total > 0:
         return _error(
             tool_call_id,
@@ -35905,17 +36097,6 @@ async def _bridge_type_action(
             f"Typed 0 of {chars_total} characters into {selector} (no progress — "
             "the editor did not accept the keystrokes or focus was lost). Check the "
             "target with 'snapshot', or try 'paste' if the editor accepts paste events.",
-            details=details,
-        )
-    if saw_slice_error:
-        details["slice_interrupted"] = True
-        return _text(
-            tool_call_id,
-            "browser",
-            f"Typed {cursor} of {chars_total} characters into {selector} "
-            "(partial — a later typing slice was interrupted). Caret is near the "
-            "insertion point; inspect the editor tail with snapshot/read to confirm "
-            "exact progress, then call type with ONLY the remaining text to continue.",
             details=details,
         )
     return _text(
@@ -36075,9 +36256,7 @@ async def _bridge_action(
     # outgoing ``text`` (typed, or resolved from ``secret_ref``) is known.
     _withhold_echoed_intent(wire)
     if action == "type":
-        return await _bridge_type_action(
-            tool_call_id, state, params, wire, client=client
-        )
+        return await _bridge_type_action(tool_call_id, state, params, wire, client=client)
     result, problem = await _bridge_call(tool_call_id, action, wire, surface=surface, client=client)
     if problem is not None:
         # A nonce-invalid or user-closed tab must be forgotten immediately;

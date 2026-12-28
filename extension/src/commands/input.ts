@@ -2,7 +2,6 @@ import { locatorSuggestions, parseLocator, resolveLocator } from "../driver/ax-l
 import { describeRefusedKey, parsePressChord } from "../driver/press-chord";
 import {
   DEFAULT_TYPE_BUDGET_S,
-  EDITABLE_PROBE_FUNCTION,
   FOCUS_CARET_FUNCTION,
   FOCUS_RETAINED_FUNCTION,
   MAX_TYPE_BUDGET_S,
@@ -296,72 +295,116 @@ function selectAllDeleteEvents(isMac: boolean): Record<string, unknown>[] {
   ];
 }
 
-async function tabInfo(tabId: number): Promise<{ url: string; title: string }> {
+async function tabInfo(
+  tabId: number,
+  timeoutMs: number = CHROME_API_DEADLINE_MS,
+): Promise<{ url: string; title: string }> {
   const tab = await deadline(
     chrome.tabs.get(tabId),
-    CHROME_API_DEADLINE_MS,
+    timeoutMs,
     `chrome.tabs.get(${tabId})`,
   ).catch(() => null);
   return { url: tab?.url ?? "", title: tab?.title ?? "" };
 }
 
 export async function typeText(params: Record<string, unknown>): Promise<Record<string, unknown>> {
+  // Budget clock starts at handler entry so pre-loop target/focus hops cannot
+  // push total wire time outside the daemon's 25 s `type` budget on top of
+  // `budget_s` (review round 1, F2).
+  const handlerStartMs = performance.now();
   const surface = await requireSurface(params.tab);
   const tabId = surface.tabId;
   const selector = params.selector ?? params.ref;
-  const target = await resolveTarget(surface, selector);
+  const target = await deadline(
+    resolveTarget(surface, selector),
+    6000,
+    `type target resolution on ${tabId}`,
+  );
   const nodeId = target.nodeId;
-  await cdp(tabId, "DOM.scrollIntoViewIfNeeded", { nodeId });
-  const objectId = await objectIdFor(tabId, nodeId);
+  // Scrolling is best-effort ergonomics — never spend a typing budget on it.
+  await deadline(
+    cdp(tabId, "DOM.scrollIntoViewIfNeeded", { nodeId }),
+    1000,
+    `type scrollIntoView on ${tabId}`,
+  ).catch(() => undefined);
+  const objectId = await deadline(objectIdFor(tabId, nodeId), 2500, `type resolveNode on ${tabId}`);
   const mode = typeof params.mode === "string" ? params.mode : "";
 
-  const probe = await callOnNode<{ kind?: string }>(tabId, objectId, EDITABLE_PROBE_FUNCTION);
-
-  // Native <input>/<textarea> fill (mode "" or "replace"): KEEP the prototype
-  // setter + input/change + exact value read-back. `builtin.py`'s legacy branch
-  // compares `value == text` on this path (including `secret_ref`, which must
-  // fill password inputs cleanly and never echo the value).
-  if (probe?.kind === "input" && mode !== "insert") {
-    const value = await callOnNode<string>(
-      tabId,
-      objectId,
-      `function(text){
-        if(typeof this.focus==='function') this.focus();
-        if('value' in this){
+  // Native <input>/<textarea> fill (mode "" or "replace"): ONE round trip that
+  // classifies and, only on a native input/textarea, runs the prototype setter
+  // + input/change + exact value read-back. Combining probe+setter removes the
+  // two-hop window where a 2 s probe timeout on a briefly busy renderer would
+  // misclassify a password `<input>` and fall through to typing a secret with
+  // keys. Full `params.text` reaches this one call; `builtin.py` compares exact
+  // `value` on this path. If the call times out before confirming target kind,
+  // never fall through to blind keys — throw so client reports read-first.
+  if (mode !== "insert") {
+    const fill = await deadline(
+      callOnNode<{ kind?: string; value?: string }>(
+        tabId,
+        objectId,
+        `function(text){
+          if(!('value' in this) || (this.tagName !== 'INPUT' && this.tagName !== 'TEXTAREA')) {
+            return { kind: 'other' };
+          }
+          if(typeof this.focus==='function') this.focus();
           const setter=Object.getOwnPropertyDescriptor(Object.getPrototypeOf(this),'value');
           if(setter&&setter.set){setter.set.call(this,text);} else {this.value=text;}
           this.dispatchEvent(new Event('input',{bubbles:true}));
           this.dispatchEvent(new Event('change',{bubbles:true}));
-          return this.value;
-        }
-        return '';
-      }`,
-      [String(params.text ?? "")],
-    );
-    const info = await tabInfo(tabId);
-    return { value: value ?? "", url: info.url, title: info.title, resolved: target };
+          return { kind: 'input', value: this.value };
+        }`,
+        [String(params.text ?? "")],
+      ),
+      6000,
+      `type input setter on ${tabId}`,
+    ).catch(() => undefined);
+    if (!fill) {
+      throw new BridgeCommandError(
+        "internal",
+        `${String(selector)} target classification timed out before typing; no keys were sent`,
+        { reason: "probe_timeout" },
+      );
+    }
+    if (fill.kind === "input") {
+      const info = await tabInfo(tabId, 1500);
+      return { value: fill.value ?? "", url: info.url, title: info.title, resolved: target };
+    }
   }
 
   // Rich-text keys path: contenteditable in ANY mode, or input/textarea in
-  // `mode="insert"`. NEVER selectAll (except the explicit trusted replace chord
-  // below), NEVER write textContent, NEVER fall back to a DOM write: a rich
-  // editor's model and DOM must change only through its own input pipeline.
+  // `mode="insert"`. NEVER write textContent or use DOM select-all; only the
+  // explicit `mode="replace"` sends a trusted select-all chord before typing.
   const text = normalizeTypeText(String(params.text ?? ""));
   const totalCodePoints = countCodePoints(text);
   const rawBudget = typeof params.budget_s === "number" && Number.isFinite(params.budget_s)
     ? params.budget_s
     : DEFAULT_TYPE_BUDGET_S;
-  const budgetMs = Math.max(1, Math.min(MAX_TYPE_BUDGET_S, rawBudget)) * 1000;
+  // Clamp wire budget to [1, 12] s (clients send 8 s slices): pre-loop hops are
+  // bounded, each batch checks focus and has a remaining-budget-bounded deadline,
+  // and post hops are bounded, so a wire slice always answers well under 25 s.
+  void MAX_TYPE_BUDGET_S;
+  const budgetMs = Math.max(1, Math.min(12, rawBudget)) * 1000;
 
   // Focus emulation MUST be enabled BEFORE this.focus() and the focus check:
-  // on an intentionally inactive background tab Chrome suppresses focus()
-  // without it, so checking focus before turning emulation on falsely refuses
-  // real editable hosts (measured on Chrome 159 headless).
-  await cdp(tabId, "Emulation.setFocusEmulationEnabled", { enabled: true });
+  // Chrome suppresses focus() on inactive windows without it (measured on Chrome
+  // 159). Never refocus again after this initial focus — a later focus loss must
+  // stop typing, never redirect keys back into the editor (F4).
+  await deadline(
+    cdp(tabId, "Emulation.setFocusEmulationEnabled", { enabled: true }),
+    2000,
+    `type focus emulation on ${tabId}`,
+  );
   let charsTyped = 0;
-  const startMs = performance.now();
+  let focusLost = false;
+  let interrupted = false;
   try {
-    const focus = await callOnNode<FocusOutcome>(tabId, objectId, FOCUS_CARET_FUNCTION, ["insert"]);
+    const remForFocusMs = Math.max(1000, budgetMs - (performance.now() - handlerStartMs));
+    const focus = await deadline(
+      callOnNode<FocusOutcome>(tabId, objectId, FOCUS_CARET_FUNCTION, ["insert"]),
+      Math.min(5000, remForFocusMs),
+      `type initial focus on ${tabId}`,
+    );
     if (!focus?.ok) {
       const reason = focus?.reason === "not_focused" ? "not_focused" : "not_editable";
       throw new BridgeCommandError(
@@ -370,35 +413,64 @@ export async function typeText(params: Record<string, unknown>): Promise<Record<
         { reason },
       );
     }
-    if (focus.kind === "contenteditable" && mode === "replace") {
-      await cdpInputBatch(tabId, selectAllDeleteEvents(focus.isMac));
-    }
     const batches = buildKeyBatches(text);
-    for (let i = 0; i < batches.length; i++) {
-      const elapsedMs = performance.now() - startMs;
-      if (elapsedMs >= budgetMs) break;
-      // Focus emulation is already holding DOM focus on this tab; re-checking
-      // via Runtime.callFunctionOn before EVERY batch doubles renderer round
-      // trips and queues behind pending input work. Check before the first
-      // batch and periodically thereafter (plus truthful partial counts if a
-      // batch stalls).
-      if (i === 0 || i % 16 === 0) {
-        const stillFocused = await callOnNode<boolean>(tabId, objectId, FOCUS_RETAINED_FUNCTION).catch(
-          () => false,
-        );
-        if (!stillFocused) break;
+    if (focus.kind === "contenteditable" && mode === "replace" && batches.length > 0) {
+      try {
+        await cdpInputBatch(tabId, selectAllDeleteEvents(focus.isMac), 3000);
+      } catch {
+        // Select-all/backspace already ran in the page and may have deleted prior
+        // content — report interrupted partial rather than pretending nothing ran.
+        interrupted = true;
       }
-      await cdpInputBatch(tabId, batches[i]!.events);
+    }
+    for (let i = 0; i < batches.length && !interrupted; i++) {
+      const remainingBeforeFocusMs = budgetMs - (performance.now() - handlerStartMs);
+      if (remainingBeforeFocusMs <= 0) break;
+      // F4: check focus retention BEFORE EVERY batch (batch size stays 50 code
+      // points). On focus loss STOP immediately — never refocus or send again.
+      const focusCheckMs = Math.max(300, Math.min(800, remainingBeforeFocusMs));
+      const stillFocused = await deadline(
+        callOnNode<boolean>(tabId, objectId, FOCUS_RETAINED_FUNCTION),
+        focusCheckMs,
+        `type focus retention on ${tabId}`,
+      ).catch((err: unknown) => (err instanceof BridgeCommandError && err.data.stalled ? undefined : false));
+      if (stillFocused === false) {
+        focusLost = true;
+        break;
+      }
+      if (stillFocused === undefined) {
+        // Focus check timed out: we cannot prove keys still land in the target.
+        interrupted = true;
+        break;
+      }
+      const remainingBudgetMs = budgetMs - (performance.now() - handlerStartMs);
+      if (remainingBudgetMs <= 0) break;
+      // F2: batchTimeoutMs <= remainingBudgetMs + 1500 ALWAYS holds for positive
+      // remainingBudgetMs (so last batch finishes by budgetMs + 1.5 s) and is
+      // additionally capped at 4.5 s so one stalled batch can never hang 15 s.
+      const batchTimeoutMs = Math.min(15_000, Math.max(1500, Math.min(4500, remainingBudgetMs + 1500)));
+      try {
+        await cdpInputBatch(tabId, batches[i]!.events, batchTimeoutMs);
+      } catch {
+        // Only clean batches before this one count in charsTyped. The stalled
+        // batch's late keys may still land, so never continue to the next batch.
+        interrupted = true;
+        break;
+      }
       charsTyped += batches[i]!.codePoints;
     }
   } finally {
-    await cdp(tabId, "Emulation.setFocusEmulationEnabled", { enabled: false }).catch(() => undefined);
+    await deadline(
+      cdp(tabId, "Emulation.setFocusEmulationEnabled", { enabled: false }),
+      1200,
+      `type focus emulation off on ${tabId}`,
+    ).catch(() => undefined);
   }
 
-  // Bounded read-back tail only: rich editors transform smart quotes/markdown
-  // and preserve surrounding document text by design, so whole-field equality
-  // is meaningless here. Short 1.2 s bound so a busy renderer never loses the
-  // chars_typed receipt or pushes the reply past the daemon's 25 s timeout.
+  // Bounded tail read-back ALWAYS runs (including interrupted/focus_lost
+  // partials) and is capped tightly so it never eats the daemon timeout margin.
+  // Rich editors transform smart quotes/markdown and preserve surrounding text,
+  // so whole-field equality is meaningless here — only bounded preview is sent.
   const value = await deadline(
     callOnNode<string>(
       tabId,
@@ -408,18 +480,21 @@ export async function typeText(params: Record<string, unknown>): Promise<Record<
         return raw.slice(-500);
       }`,
     ),
-    1200,
+    800,
     `type tail read-back on ${tabId}`,
   ).catch(() => "");
-  const info = await tabInfo(tabId);
+  const info = await tabInfo(tabId, 800);
+  const complete = charsTyped === totalCodePoints && !interrupted && !focusLost;
   return {
     via: "keys",
     chars_typed: charsTyped,
-    complete: charsTyped === totalCodePoints,
+    complete,
     value: value ?? "",
     url: info.url,
     title: info.title,
     resolved: target,
+    ...(focusLost ? { focus_lost: true, stopped_reason: "focus_lost" } : {}),
+    ...(interrupted ? { interrupted: true, stopped_reason: "batch_error" } : {}),
   };
 }
 

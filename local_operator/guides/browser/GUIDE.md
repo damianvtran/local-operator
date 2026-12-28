@@ -1433,7 +1433,7 @@ Every failure is one actionable string; act on it rather than retrying blindly:
      matters especially when the paired browser is NOT the user's primary one
      — a user who lives in Arc but paired Chrome will forget Chrome exists.
      If it isn't running, ask the user for permission to start it, then
-     launch it BACKGROUNDED so it never steals focus:
+     launch it BACKGROUNDED so it never activates the tab:
      `open -g -a "Google Chrome"` (macOS) or
      `setsid google-chrome >/dev/null 2>&1 </dev/null &` (Linux — there is no
      `open -a`, and `xdg-open` takes neither `-a` nor `-g`).
