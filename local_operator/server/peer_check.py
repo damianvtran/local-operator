@@ -114,7 +114,9 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, NamedTuple, Protocol
+
+from local_operator.atomic_files import atomic_write_text
 
 logger = logging.getLogger("local_operator.server.peer_check")
 
@@ -174,9 +176,13 @@ NOT_FOUND_RESCAN_S = 0.02
 # one immediate retry landed inside the same starved window -- a 1 s quiet
 # budget each -- and the desktop's first connection after the restart was
 # refused 503 instead of being admitted. Three attempts outlast a few seconds
-# of startup starvation; the connection is still REFUSED (503) once they are
-# spent, so this delays a fail-closed answer for a transient fault and never
-# admits a peer the lookup did not attribute.
+# of startup starvation: when each attempt fails on the quiet budget the chain
+# is 3 x LOOKUP_TIMEOUT_S + 2 x ERROR_RETRY_PAUSE_S = 3.04 s. An attempt whose
+# lookup keeps ticking instead runs to its LOOKUP_DEADLINE_S ceiling, so that
+# 3.04 s is the starvation case, not the bound -- ``PeerGate.check`` states the
+# whole-call worst case. The connection is still REFUSED (503) once the
+# attempts are spent, so this delays a fail-closed answer for a transient
+# fault and never admits a peer the lookup did not attribute.
 LOOKUP_ERROR_ATTEMPTS = 3
 # Pause between those attempts: long enough to be a different moment than the
 # one that starved the previous attempt, short against a 2 s client budget.
@@ -509,6 +515,7 @@ class MacLibprocLookup:
             for pid in _load_hint_pids(hints_store, self._uid):
                 self._hints[pid] = None
         self._hints_lock = threading.Lock()
+        self._store_lock = threading.Lock()  # serialises the (rare) store writes
         self._local = threading.local()  # per-worker ctypes buffers
 
     def _buffers(self) -> tuple[Any, Any]:
@@ -702,16 +709,21 @@ class MacLibprocLookup:
         return [self._uid if pair in owners else None for pair in pairs]
 
     def _remember(self, pid: int) -> None:
+        store, snapshot = self._hints_store, None
         with self._hints_lock:
             new = pid not in self._hints
             self._hints.pop(pid, None)
             self._hints[pid] = None
             while len(self._hints) > _HINT_LRU_SIZE:
                 self._hints.popitem(last=False)
-            if new and self._hints_store is not None:
-                # Only a pid the daemon had not learned yet rewrites the store:
-                # a hint hit reorders the same pids on every connection.
-                _save_hint_pids(self._hints_store, self._uid, list(self._hints))
+            if new and store is not None:
+                # Only a pid the daemon had not learned yet rewrites the store
+                # (a hint hit reorders the same pids on every connection), and
+                # the write happens OUTSIDE the lock: the hint lane walks under it.
+                snapshot = list(self._hints)
+        if store is not None and snapshot is not None:
+            with self._store_lock:
+                _save_hint_pids(store, self._uid, snapshot)
 
 
 # --------------------------------------------------------------------------
@@ -799,22 +811,13 @@ def _load_hint_pids(path: Path, uid: int) -> list[int]:
 
 
 def _save_hint_pids(path: Path, uid: int, pids: Sequence[int]) -> None:
-    """Replace the store atomically (a private temp file, then rename)."""
+    """Replace the store with one house atomic write (private temp, O_EXCL, rename)."""
     payload = json.dumps({"version": 1, "uid": uid, "pids": list(pids)})
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     try:
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            os.write(fd, payload.encode("utf-8"))
-        finally:
-            os.close(fd)
-        os.replace(tmp, path)
+        atomic_write_text(path, payload, mode=0o600, hidden=True)
     except OSError:
-        try:
-            tmp.unlink()
-        except OSError:
-            pass
+        pass  # a cache that cannot be written costs a cold walk, never a failure
 
 
 def default_lookup_factory(platform: str = sys.platform) -> PeerLookup:
@@ -922,6 +925,15 @@ class _Progress:
         return time.monotonic() - self._last
 
 
+class _QueuedScan(NamedTuple):
+    """One pair queued for the next full-scan pass: its endpoints and its slot."""
+
+    pair: tuple[Endpoint, Endpoint]
+    future: asyncio.Future[Any]
+    progress: "_AttemptProgress"
+    slots: asyncio.Semaphore
+
+
 class _AttemptProgress:
     """One full-scan attempt's clock: the lane's ticks while queued, its pass's once started.
 
@@ -994,9 +1006,7 @@ class PeerGate:
         # Full-scan lane, batched the same way: pairs waiting for the NEXT pass,
         # and whether a pass is running. Touched only on the event loop thread,
         # and re-bound when the loop changes (as the hint queue).
-        self._scan_queue: list[
-            tuple[tuple[Endpoint, Endpoint], asyncio.Future[Any], _AttemptProgress]
-        ] = []
+        self._scan_queue: list[_QueuedScan] = []
         self._scan_pass_running = False
         self._scan_pass_scheduled = False
         self._scan_loop: asyncio.AbstractEventLoop | None = None
@@ -1162,14 +1172,18 @@ class PeerGate:
         if batch is not None:
             return list(batch(pairs, should_stop=should_stop))
         stoppable = getattr(lookup, "stoppable", False)
+        # ``should_stop=`` is the documented kwarg of a ``stoppable`` lookup's
+        # ``owner_uid`` (see PeerLookup), not part of the two-arg protocol
+        # signature that non-stoppable lookups and test doubles implement.
+        owner_uid: Callable[..., int | None] = lookup.owner_uid
         answers: list[int | None] = []
         for client, server in pairs:
             if should_stop():
                 raise LookupAbandoned("peer lookup abandoned by its caller")
             if stoppable:
-                answers.append(lookup.owner_uid(client, server, should_stop=should_stop))
+                answers.append(owner_uid(client, server, should_stop=should_stop))
             else:
-                answers.append(lookup.owner_uid(client, server))
+                answers.append(owner_uid(client, server))
         return answers
 
     def _schedule_scan_pass(self, loop: asyncio.AbstractEventLoop) -> None:
@@ -1196,29 +1210,29 @@ class PeerGate:
         """
         self._scan_pass_scheduled = False
         queued, self._scan_queue = self._scan_queue, []
-        live: list[tuple[tuple[Endpoint, Endpoint], asyncio.Future[Any], _AttemptProgress]] = []
-        for pair, fut, prog in queued:
-            if fut.done():
+        live: list[_QueuedScan] = []
+        for scan in queued:
+            if scan.future.done():
                 # Gave up (timed out or cancelled) before any pass took it.
                 self._live_full_scans -= 1
-                self._slots_for(loop).release()
+                scan.slots.release()
             else:
-                live.append((pair, fut, prog))
+                live.append(scan)
         if not live:
             self._scan_pass_running = False
             return
         self._scan_pass_running = True
         self._scan_progress.tick()  # handed to a worker: the lane is moving
         pass_progress = _Progress()
-        for _, _, prog in live:
-            prog.start(pass_progress)
-        pairs = [pair for pair, _, _ in live]
+        for scan in live:
+            scan.progress.start(pass_progress)
+        pairs = [scan.pair for scan in live]
 
         def should_stop() -> bool:
             # Abandoned only once EVERY waiter has gone: a pass that some
             # waiters left still walks for the rest, and its ticks are progress
             # for the pairs queued for the next pass too.
-            if not any(not fut.done() for _, fut, _ in live):
+            if not any(not scan.future.done() for scan in live):
                 return True
             self._scan_progress.tick()
             pass_progress.tick()
@@ -1232,10 +1246,10 @@ class PeerGate:
             # the pairs holding their slots.
             self._live_full_scans -= len(live)
             self._scan_pass_running = False
-            for _, fut, _ in live:
-                if not fut.done():
-                    fut.set_result((False, None))
-                self._slots_for(loop).release()
+            for scan in live:
+                if not scan.future.done():
+                    scan.future.set_result((False, None))
+                scan.slots.release()
             raise
 
         def _done(_cf: concurrent.futures.Future[Any]) -> None:
@@ -1254,7 +1268,7 @@ class PeerGate:
     def _finish_scan_pass(
         self,
         loop: asyncio.AbstractEventLoop,
-        live: list[tuple[tuple[Endpoint, Endpoint], asyncio.Future[Any], _AttemptProgress]],
+        live: list[_QueuedScan],
         cf: concurrent.futures.Future[Any],
     ) -> None:
         try:
@@ -1268,12 +1282,13 @@ class PeerGate:
         except Exception as exc:  # noqa: BLE001 -- a faulty pass is ERROR for every pair in it
             results = None
             self._last_error = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
-        slots = self._slots_for(loop)
-        for index, (_, fut, _) in enumerate(live):
-            if not fut.done():
-                fut.set_result((True, results[index]) if results is not None else (False, None))
+        for index, scan in enumerate(live):
+            if not scan.future.done():
+                scan.future.set_result(
+                    (True, results[index]) if results is not None else (False, None)
+                )
             self._live_full_scans -= 1
-            slots.release()  # a pair's slot returns when its pass has ended
+            scan.slots.release()  # a pair's slot returns when its pass has ended
         if self._scan_loop is loop:
             self._scan_pass_running = False  # this pass is over: the lane is free
             self._schedule_scan_pass(loop)  # whatever queued during this pass
@@ -1306,7 +1321,7 @@ class PeerGate:
             self._scan_pass_running = self._scan_pass_scheduled = False
         progress = _AttemptProgress(self._scan_progress)
         fut: asyncio.Future[Any] = loop.create_future()
-        self._scan_queue.append(((client, server), fut, progress))
+        self._scan_queue.append(_QueuedScan((client, server), fut, progress, slots))
         self._live_full_scans += 1
         self._schedule_scan_pass(loop)
         try:
@@ -1368,12 +1383,15 @@ class PeerGate:
     ) -> Decision:
         """Admit, refuse (403) or fail closed (503) one loopback connection.
 
-        ``LOOKUP_DEADLINE_S`` caps each lookup, not this whole call: a
-        connection can spend it in the hint lane, then in ``LOOKUP_ERROR_ATTEMPTS``
-        attempts for its lookup and as many again for the not-found rescan, so
-        its worst case is bounded while it holds one of the
-        ``MAX_PENDING_LOOKUPS`` slots (only a burst wider than that cap waits on
-        a slot).
+        ``LOOKUP_DEADLINE_S`` caps each lookup, not this whole call. A
+        connection's worst case, for a mechanism that keeps ticking without
+        ever answering: the hint lane (up to 30 s) + ``LOOKUP_ERROR_ATTEMPTS``
+        attempts, each up to ``LOOKUP_TIMEOUT_S`` waiting for a slot plus the
+        30 s ceiling (3 x 31 s) + ``NOT_FOUND_RESCAN_S`` + as many attempts again
+        for the not-found rescan (3 x 31 s): ~216 s, and it holds one of the
+        ``MAX_PENDING_LOOKUPS`` slots meanwhile (only a burst wider than that
+        cap waits on a slot). The ordinary error path -- every attempt dying on
+        the quiet budget -- is 3.04 s per chain.
 
         ``peer_gone``, when given, answers "has the client's end of this
         connection already closed?". A client that closed while the lookup was
