@@ -7568,7 +7568,7 @@ class TestMatchedEvaluationHooks:
         )
 
         def respond(req: ChatRequest) -> list[Any]:
-            if req.purpose == "evidence_audit":
+            if req.purpose == "completion_audit":
                 u = Usage(
                     input_tokens=400,
                     output_tokens=120,

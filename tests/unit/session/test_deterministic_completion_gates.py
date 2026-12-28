@@ -3751,7 +3751,7 @@ async def test_gen15_step225_multiline_git_scripts_and_post_commit_eviction(
                 {"verdict": "PASS", "summary": "Clean.", "passing_checks": [], "defects": []},
                 call_id="ml-c-h1-pass",
             )
-        if req.purpose == "evidence_audit":
+        if req.purpose == "completion_audit":
             return _usage_text_turn('{"verdict":"PASS","gaps":[]}')
         step_c += 1
         prompts_c.append(_last_user_text(req))

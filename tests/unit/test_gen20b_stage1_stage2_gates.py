@@ -895,7 +895,7 @@ async def test_mid_turn_gui_thrash_advisory_hint_oneshot_conditions_and_zero_cap
                 {"verdict": "PASS", "summary": "Visual ok", "defects": []},
                 call_id="gui-h2-pass",
             )
-        if req.purpose == "evidence_audit":
+        if req.purpose == "completion_audit":
             return _text_turn('{"checked":["37 UI actions completed"],"verdict":"PASS","gaps":[]}')
         last_msg = req.messages[-1] if req.messages else None
         if last_msg is not None and "[Workflow hint: 35+ sequential UI actions" in (

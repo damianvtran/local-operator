@@ -265,7 +265,7 @@ class GateRun:
                 {"verdict": "PASS", "summary": "Clean.", "passing_checks": [], "defects": []},
             )
         self.requests.append(request)
-        if request.purpose == "evidence_audit":
+        if request.purpose == "completion_audit":
             return text_turn('{"verdict":"PASS","gaps":[]}')
         if self._setup:
             name, path = self._setup.pop(0)

@@ -47274,6 +47274,24 @@ class Session:
         found.sort(key=lambda row: row[0], reverse=True)
         return [f"scratchpad://{rel} ({size} B)" for _mtime, rel, size in found[:max_items]]
 
+    def _completion_audit_prefix_digest(self) -> str:
+        """Digest of the exact prefix the completion-audit warm fork reads.
+
+        sha256 over the message ids (and count) of the wire-legal snapshot
+        ``_complete_warm_fork`` replays, in order. A changed digest after the
+        fork means the audited prefix moved — a compaction rewrote history, or
+        a newer turn appended to it — so the verdict is stale and dropped
+        silently. Mirrors the ``cache_keepalive`` prefix-digest precedent
+        (``compaction/keepalive.prefix_digest``), which is the same staleness
+        test for the same reason.
+        """
+        history = self._wire_legal_snapshot()
+        digest = hashlib.sha256(str(len(history)).encode("utf-8"))
+        for message in history:
+            digest.update(b"\x00")
+            digest.update(str(getattr(message, "id", "") or "").encode("utf-8"))
+        return digest.hexdigest()
+
     def _handle_active_post_mutation_verify_yield(self) -> list[AgentMessage]:
         """Finalize Step 2.35 Stage 2 or issue its 1-shot zero-tool anti-rubber-stamp nudge."""
         ledger = self._turn_artifact_ledger
@@ -47318,21 +47336,44 @@ class Session:
         self._finalize_active_post_mutation_verify_gate()
         return []
 
+    async def _background_completion_audit_continuation(self) -> list[AgentMessage]:
+        """S3 live entry point: one background warm-fork completion audit at clean turn end.
+
+        Runs only at a clean yield boundary of the current turn (so it never
+        interrupts a running turn or steers anything) and delegates to the
+        proof-gated evidence-audit machinery: ONE no-tools warm fork
+        (``purpose="completion_audit"``) over the warm prefix; NOTHING written
+        on PASS or fail-open; a ``harness_injected`` handoff follow-up plus the
+        existing repair budget on a proven REPAIR/VERIFY gap; latched 1/turn;
+        a stale verdict (operator typed, newer turn, prefix moved) dropped
+        silently.
+        """
+        return await self._post_mutation_verify_continuation()
+
     async def _post_mutation_verify_continuation(self) -> list[AgentMessage]:
-        """Step 2.35 of ``_guardrail_continuations``: ``history[:-1]`` evidence auditor."""
-        # Stage 1 runs ONE off-the-record warm-prefix fork over ``history[:-1]``
-        # (withholding the worker's closing prose ``M_last``) plus an ephemeral
-        # artifact manifest and strict proof-gated JSON audit prompt:
-        # * On ``PASS`` or any fail-open condition (timeout, provider error,
-        # Gemini 4+, bare tool call, malformed JSON, unproved gaps), writes ZERO
-        # messages to ``_context.messages`` or ``_transcript`` and returns ``[]``
-        # immediately (0 main-loop turns).
-        # * On ``REPAIR`` / ``VERIFY`` with validated proof-gated gaps, installs
-        # ``ScopedRequestBudget(8 if REPAIR else 4, scope="post-mutation-verify-gate")``
-        # via ``_install_completion_check_budget`` (preserving ``#5622`` unenforced
-        # counting on uncapped sessions) and injects Stage 2's Read-Before-Edit
-        # handoff prompt, guarded by a 1-shot anti-rubber-stamp nudge if 0 tools
-        # run during Stage 2.
+        """Step 2.35 of ``_guardrail_continuations``: background completion audit.
+
+        LIVE PATH (S3, operator-approved 2026-12-28): ``_guardrail_continuations``
+        calls this at clean turn end as ``_background_completion_audit_continuation``
+        — one off-the-record warm-fork request (``purpose="completion_audit"``)
+        over ``history[:-1]`` plus an ephemeral proof-gated manifest, invisible
+        on every other outcome. It is the legacy ``history[:-1]`` evidence
+        auditor, kept name-for-name so its regression suite still routes here.
+
+        The fork runs ONE off-the-record warm-prefix request over
+        ``history[:-1]`` (withholding the worker's closing prose ``M_last``)
+        plus an ephemeral artifact manifest and strict proof-gated JSON audit
+        prompt:
+        * On ``PASS`` or any fail-open condition (timeout, provider error,
+          Gemini 4+, bare tool call, malformed JSON, unproved gaps, or a stale
+          verdict), writes ZERO messages to ``_context.messages`` or
+          ``_transcript`` and returns ``[]`` immediately (0 main-loop turns).
+        * On ``REPAIR`` / ``VERIFY`` with validated proof-gated gaps, installs
+          ``ScopedRequestBudget(8 if REPAIR else 4, scope="post-mutation-verify-gate")``
+          via ``_install_completion_check_budget`` and injects the handoff
+          prompt as a ``harness_injected`` follow-up, guarded by a 1-shot
+          anti-rubber-stamp nudge if 0 tools run during the repair round.
+        """
         if self._completion_verification_mode == "off":
             return []
         if self._completion_verification_strategy != "deterministic":
@@ -47635,6 +47676,12 @@ class Session:
         self._turn_post_mutation_verify_attempted = True
         self._evidence_audit_ran = True
 
+        # Staleness inputs: the turn epoch and the exact prefix this fork reads.
+        # A handoff is only allowed to land while both still describe the turn
+        # that was audited (operator-approved S3).
+        audit_epoch = self._generation
+        audit_prefix_digest = self._completion_audit_prefix_digest()
+
         captured_usage: list[Usage] = []
         raw_response = ""
         fork_error_outcome: str | None = None
@@ -47642,7 +47689,7 @@ class Session:
             raw_response = await asyncio.wait_for(
                 self._complete_warm_fork(
                     [audit_msg],
-                    purpose="evidence_audit",
+                    purpose="completion_audit",
                     tool_call_refusal=EVIDENCE_AUDIT_TOOL_CALL_REFUSAL,
                     signal=self._signal,
                     exclude_trailing_assistant=True,
@@ -47703,6 +47750,23 @@ class Session:
         ):
             self._evidence_audit_verdict = "PASS"
             self._evidence_audit_outcome = "fail_open_aborted"
+            self._evidence_audit_gap_count = 0
+            return []
+
+        # Staleness (S3): the verdict is bound to the audited turn epoch and
+        # prefix. Drop it silently — never inject a handoff into a turn that
+        # moved on (the operator typed, a newer turn started, or the prefix was
+        # rewritten) while the fork ran. Nothing is written to the transcript.
+        stale_outcome: str | None = None
+        if self._has_queued_operator_steer():
+            stale_outcome = "fail_open_stale_operator_steer"
+        elif self._generation != audit_epoch:
+            stale_outcome = "fail_open_stale_turn"
+        elif self._completion_audit_prefix_digest() != audit_prefix_digest:
+            stale_outcome = "fail_open_stale_prefix"
+        if stale_outcome is not None:
+            self._evidence_audit_verdict = "PASS"
+            self._evidence_audit_outcome = stale_outcome
             self._evidence_audit_gap_count = 0
             return []
 
@@ -50768,6 +50832,15 @@ class Session:
             return []
         if warm_verify:
             return warm_verify
+        if self._has_queued_operator_steer():
+            return []
+        # S3: the background completion audit — one off-the-record warm-fork
+        # request at clean turn end. Returns nothing on PASS / fail-open; on a
+        # proven REPAIR/VERIFY gap it installs the repair budget and returns the
+        # harness_injected handoff follow-up.
+        completion_audit = await self._background_completion_audit_continuation()
+        if completion_audit:
+            return completion_audit
         if self._has_queued_operator_steer():
             return []
         return await self._completion_verification_continuation()
