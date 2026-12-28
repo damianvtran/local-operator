@@ -299,13 +299,14 @@ def build_questions(
             # intent from the message rather than needing a keyword denylist.
             instructions = (
                 f"Which {kind_label}, if any, would actually help with the request above? "
-                "A team is a coordinated multi-agent roster (manager + specialists). Choose a "
-                "team owning the named product, repo, app, or domain (match its name, label, "
-                "aliases, summary, and any workspace directory) for builds and bug fixes there, "
-                "including its UI, mobile, desktop, or TUI surfaces. Prefer a specific product "
-                f"team over a generic one. Choose '{NONE_OPTION}' for simple Q&A, casual chat, "
-                "out-of-domain tasks, or any request to work solo or without a team "
-                f"(direct or indirect: always '{NONE_OPTION}' on refusal); never pick for existing."
+                "A team is a coordinated multi-agent roster. Choose a team owning the named "
+                "product, repo, app, or domain (match name, label, aliases, summary, and any "
+                "workspace directory) for substantial multi-step work and smaller bug fixes "
+                "there, including its UI, mobile, desktop, or TUI surfaces; prefer a specific "
+                "product team over a generic one. Choose "
+                f"'{NONE_OPTION}' for simple Q&A, casual chat, out-of-domain tasks, or when the "
+                "user asked NOT to attach or use a team (any direct or indirect solo/no-team "
+                "refusal); never pick one merely because it exists."
             )
         else:
             instructions = (
