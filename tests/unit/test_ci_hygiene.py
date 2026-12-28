@@ -1377,53 +1377,118 @@ def _audit_unit_serial_wiring(steps: list[dict[str, Any]], env: dict[str, Any]) 
     return problems
 
 
+def _lint_tool_invocations(run: str, tool: str) -> list[str]:
+    """Lines actually invoking ``tool`` as a command token (not paths, echo or comments).
+
+    ``$HOME/.cache/black`` or ``ci-cache/black-py312`` contain the tool name as part of
+    a path token; a real invocation has ``tool`` bounded by whitespace/start and
+    followed by whitespace/end (``black ...`` or ``xargs ... black ...``).
+    """
+    found: list[str] = []
+    for raw in run.splitlines():
+        line = raw.strip()
+        if not line or line.startswith(("#", "echo ", "printf ")):
+            continue
+        if re.search(rf"(?<![\w/.-]){re.escape(tool)}(?=\s|$)", line):
+            found.append(line)
+    return found
+
+
 def _lint_format_problems(steps: list[dict[str, Any]]) -> list[str]:
     """How the lint job's formatter steps can fail to report the whole answer.
 
     Pure data in, sentences out, so the cases below can corrupt a copy of the real
-    steps. Covers only what a failed first push taught: the formatters must print their
-    diff, and must run after a successful tool install even when an earlier check failed.
-    Every branch inside a formatter step (`changed` vs `full`) must pass `--check` and
-    `--diff` to the tool.
+    steps. Covers: formatters must run after a successful install under
+    ``!cancelled()`` and never mask failure with ``continue-on-error``. ``isort`` and
+    changed-mode ``black`` pass ``--check --diff`` inline. Full-tree ``black`` must
+    run cached ``black --check .`` (``--diff`` disables black's content-hash cache,
+    causing a 12-15m cold parse), with a companion ``failure()``-gated step replaying
+    ``black --check --diff`` on the failing files so a red run still prints diffs.
     """
     problems: list[str] = []
     install = next((s for s in steps if "pip install" in (s.get("run") or "")), None)
     install_id = (install or {}).get("id")
     if not install_id:
         problems.append("the lint tool-install step has no id to gate the formatters on")
-    for tool in ("black", "isort"):
-        step = next(
-            (
-                s
-                for s in steps
-                if any(
-                    f"{tool} --check" in line.strip() for line in (s.get("run") or "").splitlines()
-                )
-            ),
-            None,
-        )
-        if step is None:
-            problems.append(f"no {tool} --check step")
-            continue
-        invocations = [
-            line.strip()
-            for line in (step.get("run") or "").splitlines()
-            if re.search(rf"\b{tool}\b", line) and not line.strip().startswith("#")
-        ]
-        if not invocations or any(
-            "--check" not in inv or "--diff" not in inv for inv in invocations
-        ):
-            problems.append(f"{tool} --check does not print its diff")
+
+    def check_gate_and_mask(step: dict[str, Any], label: str) -> None:
         gate = " ".join(str(step.get("if") or "").split())
-        if "!cancelled()" not in gate or f"steps.{install_id}.outcome == 'success'" not in gate:
-            problems.append(f"{tool} is not gated on !cancelled() and a successful install")
+        if (
+            install_id
+            and (
+                "!cancelled()" not in gate or f"steps.{install_id}.outcome == 'success'" not in gate
+            )
+        ) or (not install_id and "!cancelled()" not in gate):
+            problems.append(f"{label} is not gated on !cancelled() and a successful install")
         if step.get("continue-on-error"):
-            problems.append(f"{tool} masks its failure with continue-on-error")
+            problems.append(f"{label} masks its failure with continue-on-error")
+
+    black_step = next((s for s in steps if s.get("name") == "Run black"), None)
+    if black_step is None:
+        problems.append("no black --check step")
+    else:
+        run_lines = (black_step.get("run") or "").splitlines()
+        else_idx = next((i for i, line in enumerate(run_lines) if line.strip() == "else"), None)
+        if else_idx is None:
+            problems.append("black step has no changed/full branch split")
+            changed_inv = full_inv = _lint_tool_invocations(black_step.get("run") or "", "black")
+        else:
+            changed_inv = _lint_tool_invocations("\n".join(run_lines[:else_idx]), "black")
+            full_inv = _lint_tool_invocations("\n".join(run_lines[else_idx + 1 :]), "black")
+        if not changed_inv or any(
+            "--check" not in inv or "--diff" not in inv for inv in changed_inv
+        ):
+            problems.append("black changed-mode --check does not print its diff")
+        if not full_inv or any("--check" not in inv for inv in full_inv):
+            problems.append("black full-mode does not pass --check")
+        elif any("--diff" in inv for inv in full_inv) or not any(
+            inv.startswith("black --check .") for inv in full_inv
+        ):
+            problems.append(
+                "black full-mode must run cached 'black --check .' without --diff "
+                "(--diff bypasses the content-hash cache)"
+            )
+        check_gate_and_mask(black_step, "black")
+
+    diff_step = next((s for s in steps if s.get("name") == "Print black diffs on failure"), None)
+    if diff_step is None:
+        problems.append(
+            "missing Print black diffs on failure step so a failed full-tree run prints no diff"
+        )
+    else:
+        diff_inv = _lint_tool_invocations(diff_step.get("run") or "", "black")
+        if not diff_inv or any("--check" not in inv or "--diff" not in inv for inv in diff_inv):
+            problems.append(
+                "Print black diffs on failure must invoke black --check --diff on failing files"
+            )
+        diff_gate = " ".join(str(diff_step.get("if") or "").split())
+        if (
+            "failure()" not in diff_gate
+            or (
+                install_id is not None
+                and f"steps.{install_id}.outcome == 'success'" not in diff_gate
+            )
+            or "steps.lint_targets.outputs.mode == 'full'" not in diff_gate
+        ):
+            problems.append(
+                "Print black diffs on failure not gated on failure(), install success, full mode"
+            )
+        if diff_step.get("continue-on-error"):
+            problems.append("Print black diffs on failure masks its step with continue-on-error")
+
+    isort_step = next((s for s in steps if s.get("name") == "Run isort"), None)
+    if isort_step is None:
+        problems.append("no isort --check step")
+    else:
+        isort_inv = _lint_tool_invocations(isort_step.get("run") or "", "isort")
+        if not isort_inv or any("--check" not in inv or "--diff" not in inv for inv in isort_inv):
+            problems.append("isort --check does not print its diff")
+        check_gate_and_mask(isort_step, "isort")
     return problems
 
 
 def test_the_lint_formatters_print_their_diff_and_run_after_a_successful_install() -> None:
-    """Black and isort both report in one failed run, and neither can mask a failure."""
+    """Full/changed black and isort report diffs, gate on install and never mask failure."""
     import copy
 
     steps = _steps("lint")
@@ -1435,22 +1500,114 @@ def test_the_lint_formatters_print_their_diff_and_run_after_a_successful_install
         return _lint_format_problems(changed)
 
     def black(changed: list[dict[str, Any]]) -> dict[str, Any]:
-        return next(s for s in changed if "black --check" in (s.get("run") or ""))
+        return next(s for s in changed if s.get("name") == "Run black")
+
+    def black_diffs(changed: list[dict[str, Any]]) -> dict[str, Any]:
+        return next(s for s in changed if s.get("name") == "Print black diffs on failure")
+
+    def isort(changed: list[dict[str, Any]]) -> dict[str, Any]:
+        return next(s for s in changed if s.get("name") == "Run isort")
 
     def install(changed: list[dict[str, Any]]) -> dict[str, Any]:
         return next(s for s in changed if "pip install" in (s.get("run") or ""))
 
-    assert any("diff" in p for p in gated(lambda c: black(c).update(run="black --check .")))
+    # Full-tree black must use the cached `black --check .`, never `--diff`.
+    assert any(
+        "without --diff" in p
+        for p in gated(
+            lambda c: black(c).update(
+                run=black(c)["run"].replace("black --check .", "black --check --diff .")
+            )
+        )
+    )
+    assert any(
+        "black full-mode does not pass --check" in p
+        for p in gated(
+            lambda c: black(c).update(run=black(c)["run"].replace("black --check .", "black ."))
+        )
+    )
+    assert any("branch split" in p for p in gated(lambda c: black(c).update(run="black --check .")))
+
+    # Changed-mode black and isort still print --diff inline.
     assert any(
         "diff" in p
         for p in gated(
             lambda c: black(c).update(
-                run=black(c)["run"].replace("black --check --diff .", "black --check .")
+                run=black(c)["run"].replace("black --check --diff --", "black --check --")
             )
         )
     )
+    assert any(
+        "diff" in p
+        for p in gated(
+            lambda c: isort(c).update(
+                run=isort(c)["run"].replace("isort --check --diff", "isort --check")
+            )
+        )
+    )
+
+    # Companion failure-diff step must exist, replay --check --diff and gate on failure().
+    assert any(
+        "no diff" in p
+        for p in gated(
+            lambda c: c.__setitem__(
+                slice(None), [s for s in c if s.get("name") != "Print black diffs on failure"]
+            )
+        )
+    )
+    assert any(
+        "must invoke black --check --diff" in p
+        for p in gated(
+            lambda c: black_diffs(c).update(
+                run=black_diffs(c)["run"].replace("--check --diff", "--check")
+            )
+        )
+    )
+    assert any(
+        "failure()" in p
+        for p in gated(
+            lambda c: black_diffs(c).update({"if": black_diffs(c)["if"].replace("failure()", "")})
+        )
+    )
+    assert any(
+        "full mode" in p
+        for p in gated(
+            lambda c: black_diffs(c).update(
+                {
+                    "if": black_diffs(c)["if"].replace(
+                        " && steps.lint_targets.outputs.mode == 'full'", ""
+                    )
+                }
+            )
+        )
+    )
+    assert any(
+        "continue-on-error" in p
+        for p in gated(lambda c: black_diffs(c).update({"continue-on-error": True}))
+    )
+
+    # Gates and failure masking on the primary formatters.
     assert any("gated" in p for p in gated(lambda c: black(c).pop("if")))
+    assert any(
+        "gated" in p
+        for p in gated(
+            lambda c: black(c).update({"if": black(c)["if"].replace("!cancelled()", "")})
+        )
+    )
+    assert any(
+        "gated" in p
+        for p in gated(
+            lambda c: black(c).update(
+                {
+                    "if": black(c)["if"].replace(
+                        "steps.lint_install.outcome == 'success'", "'always'"
+                    )
+                }
+            )
+        )
+    )
     assert any("masks" in p for p in gated(lambda c: black(c).update({"continue-on-error": True})))
+    assert any("masks" in p for p in gated(lambda c: isort(c).update({"continue-on-error": True})))
     assert any("no id" in p for p in gated(lambda c: install(c).pop("id")))
 
 

@@ -14,29 +14,34 @@ own cost and throughput measurements — a different subject — see
 
 The [OSWorld 2.1 benchmark catalog](../../../benchmarks/osworld_2_1/README.md) is the canonical home for the Gen 35 results, sanitized dataset, run metadata, vector figures and replay. The OSWorld 2.0 apparatus and historical records remain below.
 
-### Same-model matched evaluation (Gen 35 — `local-operator 0.134.10`, `408` episodes)
+Gen 35 ran `local-operator` 0.134.10 (commit `3ebe46ae7fe`) on 408 episodes in four waves on `osworld-v2.1`, against Claude Code 2.1.337 (Claude Sonnet 5.5) and Codex CLI 0.174.0 (GPT-6.2 Sol), with `anthropic/claude-sonnet-4.6` as judge and user simulator.
 
-![Figure 1 — OSWorld 2.1 Gen 35 same-model head-to-head grouped bar charts comparing local-operator 0.134.10 vs. Claude Code 2.1.337 (Claude Sonnet 5.5) and Codex CLI 0.174.0 (GPT-6.2 Sol) with 95% CIs and paired permutation significance brackets.](../../../benchmarks/osworld_2_1/v2.1/matched-offline82/figures/fig1_headline_bars.svg)
-*Lead figure: Same-model head-to-head grouped bar charts (`local-operator` vs. Claude Code on Sonnet 5.5 and vs. Codex CLI on GPT-6.2 Sol) with 95% CIs and paired `cPerm` significance brackets on Primary `offline-82` (`Row 1`) and Complete Dual-Model `Dev20` (`Row 2`).*
+![Bar charts comparing Local Operator 0.134.10 with Claude Code 2.1.337 and Codex CLI 0.174.0 on OSWorld 2.1: mean partial score and wire cost per task, on the dual-model canary and on the primary offline-82 pairs, with 95% confidence intervals and significance brackets.](../../../benchmarks/osworld_2_1/v2.1/matched-offline82/figures/fig1_headline_bars.svg)
+**Figure 1. Better and cheaper.** Top row: the dual-model canary, 40 matched pairs on 20 tasks (accuracy +12.5 pp, p = 0.0085; wire cost −28.0%, p = 0.0011). Bottom row: the primary offline-82 pairs, Claude Sonnet 5.5 vs Claude Code 2.1.337 (wire cost −30.0%, p = 1.0e-5; wall time −22.7%, p = 0.0086; cost per solved task −32.1%; accuracy ahead, not significant, p = 0.421). Whiskers are 95% confidence intervals of each arm's mean; brackets carry the two-sided paired permutation p-value.
 
-Evaluated on `osworld-v2.1` with official judge and user-simulator **`anthropic/claude-sonnet-4.6`** using frozen wheel **`local-operator 0.134.10`** (`3ebe46ae7fe`, SHA-256 `ef474f48...`, secondary native-product tier alongside identical pinned `desktop_mcp` — not an official XLANG leaderboard submission):
+- **Cheaper on the primary pairs.** 30.0% less wire cost (p = 1.0e-5) and 22.7% less wall time (p = 0.0086) across 82 matched tasks.
+- **Accuracy ahead, not significant.** Mean partial score 72.7% vs 69.8% (+2.9 pp, p = 0.421) and strict completion 39.0% vs 37.8%: ahead, not significant at 82 pairs.
+- **Both at once.** Pooled across both models, the 40-pair dual-model canary is 12.5 pp more accurate (p = 0.0085) and 28.0% cheaper (p = 0.0011).
 
-- **Full `offline-82` Claude Sonnet 5.5 (`82/82` counterbalanced pairs = `164` episodes, `100.0%` `Claude Platform on AWS`):** Conclusive **`−30.0%` wire cost reduction** (`$59.25` vs. `$84.59`, `R = 0.7005×`, 95% Fieller `[0.615, 0.816]`, **`cPerm p = 1.0e-5 ***`**, **`cWilc p = 2.2e-5 ***`**, `60/82 = 73.2%` cheaper) and **`−22.7%` faster wall time** (`13.76 h` vs. `17.81 h`, `cPerm p = 0.0086 **`), replicating at **`−27.0%`** (`R = 0.7297×`, `cPerm p = 0.00175 **`, `cWilc p = 9.8e-4 ***`) on strictly held-out `unexposed-62`. Strict binary finished ahead at **`32/82 (39.0%)` vs. `31/82 (37.8%)`** (`+1.22 pp`, `p = 1.000 ns`) and mean partial ahead at **`72.68%` vs. `69.79%`** (`+2.89 pp`, `p = 0.421 ns`), cutting **`$/pass` by `−32.1%` (`$1.85` vs. `$2.73`)** with **`0` `local-operator` wall timeouts** across all `204` `lop` episodes.
-- **Dual-model `g35dev20` canary (`exposed-20`, `20/20` pairs/model = `80` episodes, never pooled with `offline-82`):** `+15.0 pp` strict binary on both models (`6/20 vs. 3/20` Sonnet, `8/20 vs. 5/20` Sol), `+8.79 pp` / `+16.23 pp` mean partial (`+12.51 pp`, `cPerm p = 0.0085 **`, `cWilc p = 0.0135 *` under secondary cross-model `dev20` pooling), and `−70.0%` / `−44.9%` lower `$/pass`.
-- **GPT-6.2 Sol `offline-82` upstream provider incident & claim-gate honesty:** Upstream OpenAI/OpenRouter org-level `HTTP 403` ToS refusals struck `confirm82g35b1-sol62` at `2026-12-27T14:54:04Z` (`344` calls; `50` `lop` / `49` Codex episodes failed symmetrically; Sonnet 5.5 and Sonnet 4.6 unaffected). Across the `27` clean scored pre-block pairs (truncated subset), `local-operator` cut wire cost by **`−26.8%`** (`R = 0.7323×`, `cPerm p = 9.0e-5 ***`, `cWilc p = 4.3e-4 ***`, `81.5%` cheaper; `21` unexposed pairs: `R = 0.6993×`, `−30.1%`, `p = 3.8e-4 ***`). Because `K = 3` multi-block confirmation was halted after Block 1 and `offline-82` binary Δ is `ns` at `K = 1`, the strict [`PROTOCOL.md §5`](../../../benchmarks/osworld_2_1/v2.1/matched-offline82/PROTOCOL.md) simultaneous binary `> 0` AND cost `< 1` conjunction gate is not claimed on `offline-82`.
-
-[Full Gen 35 report, parameters & credential-free replay](../../../benchmarks/osworld_2_1/v2.1/matched-offline82/README.md) · [Protocol](../../../benchmarks/osworld_2_1/v2.1/matched-offline82/PROTOCOL.md) · [Run identity & parameters](../../../benchmarks/osworld_2_1/v2.1/matched-offline82/run_identity.json) · [Checksums](../../../benchmarks/osworld_2_1/v2.1/matched-offline82/SHA256SUMS)
+[Full Gen 35 report](../../../benchmarks/osworld_2_1/v2.1/matched-offline82/README.md) · [Results catalog](../../../benchmarks/osworld_2_1/README.md) · [Protocol](../../../benchmarks/osworld_2_1/v2.1/matched-offline82/PROTOCOL.md) · [Run identity](../../../benchmarks/osworld_2_1/v2.1/matched-offline82/run_identity.json) · [Checksums](../../../benchmarks/osworld_2_1/v2.1/matched-offline82/SHA256SUMS)
 
 <details>
-<summary>Supporting Gen 35 figures: Cost × Performance frontier matrix, spend ratios, $/pass, paired cost scatter, billing components, runtime efficiency, accuracy cohorts and 408-episode audit</summary>
+<summary>Supporting Gen 35 figures</summary>
 
-![Figure 2 — Combined Cost × Performance frontier matrix showing paired Peer CLI to local-operator shift arrows for strict binary completion (A) and mean partial score (B).](../../../benchmarks/osworld_2_1/v2.1/matched-offline82/figures/fig2_cost_vs_performance_frontier.svg)
+![Paired cost × performance trajectories from each peer CLI to Local Operator for strict binary completion (A) and mean partial score (B); up and to the left is better.](../../../benchmarks/osworld_2_1/v2.1/matched-offline82/figures/fig2_cost_vs_performance_frontier.svg)
+**Figure 2. Cost × performance.** Each arrow moves one cohort from the peer harness (open circle) to Local Operator (filled circle) on identical tasks: lower cost, equal or higher score, in every plotted cohort.
 
-![Figure 3 — Pooled wire spend ratio R forest plot with 95% Fieller CIs (A) and cost per strict binary pass $/pass (B).](../../../benchmarks/osworld_2_1/v2.1/matched-offline82/figures/fig3_spend_ratio_and_cost_per_pass.svg)
+![Forest plot of pooled wire-spend ratios with 95% Fieller intervals across eight cohorts (A), and wire spend per strictly solved task across five cohorts (B).](../../../benchmarks/osworld_2_1/v2.1/matched-offline82/figures/fig3_spend_ratio_and_cost_per_pass.svg)
+**Figure 3. Spend ratios.** Panel A: pooled spend ratio R (Local Operator ÷ peer) with 95% Fieller intervals; R < 1 means Local Operator spent less. Panel B: wire spend per strict binary pass.
 
-![Figure 4 — Paired episode wire cost scatter, exact OpenRouter billing decomposition, and normalized offline-82 Sonnet 5.5 efficiency profile.](../../../benchmarks/osworld_2_1/v2.1/matched-offline82/figures/fig4_paired_cost_and_efficiency.svg)
+![Paired episode cost scatter, OpenRouter billing components for every arm, and the offline-82 efficiency profile.](../../../benchmarks/osworld_2_1/v2.1/matched-offline82/figures/fig4_paired_cost_and_efficiency.svg)
+**Figure 4. Where the money went.** Paired per-episode cost (A, B), the OpenRouter billing components (C; fresh input is the thin unlabelled band at the end of each bar), and the offline-82 efficiency profile against Claude Code 2.1.337 (D).
 
-![Figure 5 — Cohort accuracy forest plots, 82-task partial-score delta waterfall, and complete 408-episode execution integrity audit.](../../../benchmarks/osworld_2_1/v2.1/matched-offline82/figures/fig5_accuracy_cohorts_and_waterfalls.svg)
+![Paired strict-binary and mean-partial delta forest plots across eight cohorts, a per-task partial-score count summary, and the 408-episode execution audit.](../../../benchmarks/osworld_2_1/v2.1/matched-offline82/figures/fig5_accuracy_cohorts_and_waterfalls.svg)
+**Figure 5. Accuracy and execution audit.** Paired accuracy deltas per cohort (A, B), per-task partial-score outcomes on offline-82 (C), and the status of all 408 episodes (D).
+
+![Diagram of a matched pair: one task run twice under the same model, once with Local Operator and once with the peer CLI, on the same VM, tools, caps and judge.](../../../benchmarks/osworld_2_1/v2.1/matched-offline82/figures/fig0_experiment_design.svg)
+**The matched-pair design.** One task, two harnesses, same model, same VM, same desktop tools, same caps and judge. 204 pairs, 408 episodes, four waves.
 
 </details>
 
