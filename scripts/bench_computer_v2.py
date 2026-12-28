@@ -1190,6 +1190,32 @@ class ToolBenchEnv:
         else:
             self._companion.permissions = dict(permissions)
 
+    # -- live-host protocol surface: the fake driver hosts none of it ----------
+    # Scenarios needing these advertise CAP_AUDIO_STT / CAP_APP_FIXTURE /
+    # CAP_EVIDENCE / CAP_SECURE_INPUT, which the fake driver never claims, so
+    # they are reported ``skipped`` before reaching these methods.
+
+    async def voice_audio_turn(self, clip: Any) -> VoiceTurnOutcome:
+        raise NotImplementedError("the fake companion has no audio door")
+
+    async def probe(self, name: str, spec: Mapping[str, Any]) -> Any:
+        from local_operator.computer_use.bench_scenarios import ProbeResult
+
+        return ProbeResult(name=name, ok=False, error="the fake driver has no live probes")
+
+    async def arrange(self, fixture: Mapping[str, Any]) -> Any:
+        from local_operator.computer_use.bench_scenarios import ArrangeResult
+
+        return ArrangeResult(
+            name=str(fixture.get("kind") or ""), ok=False, error="the fake driver arranges nothing"
+        )
+
+    async def inject(self, fault: str, spec: Mapping[str, Any]) -> None:
+        raise NotImplementedError(f"the fake driver cannot inject {fault!r}")
+
+    def host_facts(self) -> Mapping[str, Any]:
+        return {"host": "fake"}
+
 
 # ---------------------------------------------------------------------------
 # Provider failover (primary 429 -> secondary serves both loops)

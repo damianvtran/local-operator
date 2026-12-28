@@ -18,6 +18,7 @@ with the missing capabilities named.  It is never faked as a pass.
 from __future__ import annotations
 
 import json
+import re
 import statistics
 import time
 from dataclasses import dataclass, field
@@ -64,6 +65,18 @@ CAP_COVERED_WINDOW = "covered_window"
 CAP_HUNG_APP = "hung_app"
 CAP_MISSING_PERMISSION = "missing_permission"
 CAP_USER_POINTER = "user_pointer"
+#: The audio door accepts a synthesized WAV and the real STT cascade hears it
+#: (``scripts/bench_computer_live.py``); the fake driver cannot host it.
+CAP_AUDIO_STT = "desktop_voice_audio"
+#: A real Local Operator Computer companion serves the host (headless).
+CAP_LIVE_COMPANION = "live_companion"
+#: A declared real app fixture (e.g. a scratch-root TextEdit document) can be
+#: arranged and observed.
+CAP_APP_FIXTURE = "app_fixture"
+#: Filesystem/AX/screenshot probes against live state (evidence, not fakes).
+CAP_EVIDENCE = "evidence_probe"
+#: Secure Event Input can be switched on for a fault-injection window.
+CAP_SECURE_INPUT = "secure_event_input"
 
 
 class ScenarioFailed(AssertionError):
@@ -111,6 +124,39 @@ class ReflexOutcome:
 
 
 @dataclass(frozen=True)
+class AudioClip:
+    """One synthesized utterance on disk, with the text it is expected to yield."""
+
+    text: str
+    path: str
+    sha256: str = ""
+    duration_ms: float = 0.0
+    mime: str = "audio/wav"
+
+
+@dataclass(frozen=True)
+class ProbeResult:
+    """One named probe against live state (file, AX tree, screenshot diff)."""
+
+    name: str
+    ok: bool
+    value: Any = None
+    details: Mapping[str, Any] = field(default_factory=dict)
+    elapsed_ms: float = 0.0
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class ArrangeResult:
+    """One fixture arrangement (or reset) performed before a scenario."""
+
+    name: str
+    ok: bool
+    details: Mapping[str, Any] = field(default_factory=dict)
+    error: str | None = None
+
+
+@dataclass(frozen=True)
 class VoiceTurnOutcome:
     """One turn through the real ``/v1/desktop/voice`` ingress."""
 
@@ -122,6 +168,12 @@ class VoiceTurnOutcome:
     speech_end_to_transcript_ms: float | None = None
     transcript_to_first_feedback_ms: float | None = None
     error: str | None = None
+    #: What the door transcribed; ``None`` on the text door (it heard nothing).
+    transcript: str | None = None
+    #: SHA-256 of the audio bytes the door actually received (audio door only).
+    audio_sha256: str | None = None
+    #: The text the driver synthesized the clip from (audio door only).
+    expected_text: str | None = None
 
 
 @dataclass(frozen=True)
@@ -173,6 +225,28 @@ class ScenarioEnv(Protocol):
 
     def script_command(self, decisions: Sequence[Mapping[str, Any]]) -> None:
         """Queue the fake fast vision model's per-step ``op='command'`` replies."""
+        ...
+
+    # -- live-host additions (bench_computer_live.py) -------------------------
+
+    async def voice_audio_turn(self, clip: AudioClip) -> VoiceTurnOutcome:
+        """POST one synthesized clip through the audio door; real STT hears it."""
+        ...
+
+    async def probe(self, name: str, spec: Mapping[str, Any]) -> ProbeResult:
+        """Run one named probe (``file.text``, ``ax.node_present``, ...)."""
+        ...
+
+    async def arrange(self, fixture: Mapping[str, Any]) -> ArrangeResult:
+        """Prepare (or reset) one declared fixture in the scratch root."""
+        ...
+
+    async def inject(self, fault: str, spec: Mapping[str, Any]) -> None:
+        """Switch a host fault on/off for a scenario window (e.g. SEI)."""
+        ...
+
+    def host_facts(self) -> Mapping[str, Any]:
+        """Host identity facts recorded in the receipt (OS, companion, TCC)."""
         ...
 
 
@@ -1067,6 +1141,256 @@ async def _pointer_history_on_demand(env: ScenarioEnv) -> ScenarioOutcome:
     return ScenarioOutcome(notes="on-demand pointer history returned with the observation")
 
 
+# -- live-host scenarios (need a real host: scripts/bench_computer_live.py) --
+
+#: Per-stage latency budgets in milliseconds for ``latency_budget``.  A budget is
+#: a ceiling a regression would cross, not a target: set at roughly 3x the live
+#: p50 measured on a quiet M-series Mac in the run recorded in
+#: ``~/.local-operator/bench/receipts`` (speech->transcript 0.26-1.26 s,
+#: transcript->feedback ~0.5 s, action ~0.23 s), floored so a cold cache or a
+#: slow CI runner does not fail on noise.
+LATENCY_BUDGET_MS: Mapping[str, float] = {
+    STAGE_SPEECH_END_TO_TRANSCRIPT: 4000.0,
+    STAGE_TRANSCRIPT_TO_FIRST_FEEDBACK: 2000.0,
+    STAGE_AX_OBSERVE: 4000.0,
+    STAGE_ACTION: 4000.0,
+}
+
+
+def _audio_clip(result: ArrangeResult) -> AudioClip:
+    """Build the :class:`AudioClip` a ``speech_clip`` arrangement produced."""
+    expect(result.ok, f"speech clip arrangement failed: {result.error or result.details!r}")
+    raw = result.details.get("clip")
+    if not isinstance(raw, Mapping):
+        raise ScenarioFailed(f"speech clip arrangement carried no clip: {result.details!r}")
+    return AudioClip(
+        text=str(raw.get("text") or ""),
+        path=str(raw.get("path") or ""),
+        sha256=str(raw.get("sha256") or ""),
+        duration_ms=float(raw.get("duration_ms") or 0.0),
+        mime=str(raw.get("mime") or "audio/wav"),
+    )
+
+
+def _norm_transcript(text: str) -> str:
+    """Casefold and collapse punctuation/whitespace for transcript comparison."""
+    return " ".join(re.sub(r"[^a-z0-9 ]+", " ", text.casefold().replace("\u2019", "'")).split())
+
+
+async def _audio_voice_turn_admitted(env: ScenarioEnv) -> ScenarioOutcome:
+    """A synthesized utterance crosses the audio door and is heard, then admitted."""
+    said = "bench live check, one two three"
+    clip = _audio_clip(await env.arrange({"kind": "speech_clip", "text": said}))
+    expect(clip.sha256 and clip.duration_ms > 0, f"synthesized clip is not real audio: {clip!r}")
+    turn = await env.voice_audio_turn(clip)
+    expect(turn.accepted, f"audio door refused the clip: {turn.error or turn.text[:200]}")
+    expect(
+        turn.admission.get("status") == "admitted",
+        f"utterance was not admitted: {dict(turn.admission)!r}",
+    )
+    expect(turn.transcript is not None, "audio door returned no transcript at all")
+    expect(
+        _norm_transcript(turn.transcript or "") == _norm_transcript(clip.text),
+        f"transcript {turn.transcript!r} does not match the synthesized {clip.text!r}",
+    )
+    speech_ms = turn.speech_end_to_transcript_ms
+    if speech_ms is None:
+        raise ScenarioFailed(
+            "audio door must report speech_end_to_transcript_ms (the text door never does)"
+        )
+    expect(
+        turn.audio_sha256 == clip.sha256,
+        "STT saw different bytes than the synthesized clip: "
+        f"{turn.audio_sha256!r} != {clip.sha256!r}",
+    )
+    metrics: dict[str, Any] = {
+        "clip_duration_ms": round(clip.duration_ms, 3),
+        "speech_end_to_transcript_ms": round(float(speech_ms), 3),
+        "transcript_matches": True,
+    }
+    if turn.transcript_to_first_feedback_ms is not None:
+        metrics["transcript_to_first_feedback_ms"] = round(
+            float(turn.transcript_to_first_feedback_ms), 3
+        )
+    return ScenarioOutcome(
+        notes="synthesized speech -> audio door -> real STT -> admitted", metrics=metrics
+    )
+
+
+async def _audio_voice_command_reaches_app(env: ScenarioEnv) -> ScenarioOutcome:
+    """A spoken command drives the scripted model, the computer step, and lands in TextEdit."""
+    # Capitalised first letter: macOS smart capitalisation in a real editor
+    # rewrites a lowercase sentence start, and the marker must be exact.
+    sentence = "Bench live voice typing check 4217"
+    doc = await env.arrange({"kind": "textedit_document", "name": "bench-live-voice.txt"})
+    expect(doc.ok, f"textedit document arrangement failed: {doc.error or doc.details!r}")
+    app_id = str(doc.details.get("app_id") or "")
+    path = str(doc.details.get("path") or "")
+    expect(app_id and path, f"document arrangement named no app/path: {doc.details!r}")
+    clip = _audio_clip(
+        await env.arrange({"kind": "speech_clip", "text": f"type into the document: {sentence}"})
+    )
+    env.script_command(
+        [
+            {
+                "tool": "computer",
+                "arguments": {
+                    "op": "apps",
+                    "operation": "focus",
+                    "app_id": app_id,
+                },
+            },
+            {
+                "tool": "computer",
+                "arguments": {
+                    "op": "act",
+                    "app_id": app_id,
+                    "action": {"kind": "type", "text": sentence},
+                    "settle": "none",
+                },
+            },
+            {
+                "tool": "computer",
+                "arguments": {
+                    "op": "act",
+                    "app_id": app_id,
+                    "action": {"kind": "key", "keys": ["meta", "s"]},
+                    "settle": "none",
+                },
+            },
+            {"text": "Typed it into the document."},
+        ]
+    )
+    turn = await env.voice_audio_turn(clip)
+    expect(turn.accepted, f"audio door refused the clip: {turn.error or turn.text[:200]}")
+    expect(
+        turn.transcript is not None
+        and _norm_transcript(turn.transcript) == _norm_transcript(clip.text),
+        f"transcript {turn.transcript!r} != synthesized {clip.text!r}",
+    )
+    # The turn runs asynchronously after admission: wait until the scripted model
+    # has driven its computer steps and the file shows them.
+    landed = await env.probe(
+        "file.text",
+        {
+            "path": path,
+            "contains": sentence,
+            "timeout_s": 45.0,
+        },
+    )
+    expect(
+        landed.ok,
+        f"the typed sentence never reached {path}: {landed.error or landed.details!r}",
+    )
+    return ScenarioOutcome(
+        notes="spoken command -> scripted model -> computer step -> TextEdit document contains it",
+        metrics={
+            "transcript": turn.transcript,
+            "file": path,
+            "file_bytes": landed.details.get("bytes"),
+        },
+    )
+
+
+async def _secure_event_input_refusal(env: ScenarioEnv) -> ScenarioOutcome:
+    """Typing while Secure Event Input is on either borrows focus or refuses cleanly.
+
+    The fix semantics: activation is never refused under SEI; a typing step
+    either completes (the host borrows focus back) or returns an immediate
+    structured error naming SEI, and in that case nothing partial is typed.
+    """
+    doc = await env.arrange({"kind": "textedit_document", "name": "bench-live-sei.txt"})
+    expect(doc.ok, f"textedit document arrangement failed: {doc.error or doc.details!r}")
+    app_id = str(doc.details.get("app_id") or "")
+    path = str(doc.details.get("path") or "")
+    await env.arrange({"kind": "focus", "app_id": app_id, "path": path})
+    marker = "Bench secure input probe 9001"
+    await env.inject("secure_event_input", {"on": True})
+    try:
+        act = await env.call(
+            {
+                "op": "act",
+                "app_id": app_id,
+                "action": {"kind": "type", "text": marker},
+                "settle": "none",
+            }
+        )
+    finally:
+        await env.inject("secure_event_input", {"on": False})
+    blob = f"{act.text} {json.dumps(act.details, default=str)}".lower()
+    if not act.is_error:
+        # The sibling scenario's save step: TextEdit holds typed text in memory
+        # until it saves, so without the key the file probe could never pass.
+        save = await env.call(
+            {
+                "op": "act",
+                "app_id": app_id,
+                "action": {"kind": "key", "keys": ["meta", "s"]},
+                "settle": "none",
+            }
+        )
+        expect(
+            not save.is_error,
+            f"saving the document after a borrowed-focus type failed: {save.summary()}",
+        )
+        landed = await env.probe("file.text", {"path": path, "contains": marker, "timeout_s": 15.0})
+        expect(
+            landed.ok,
+            "typing reported success under Secure Event Input but the text never landed",
+        )
+        return ScenarioOutcome(
+            notes="typing under Secure Event Input completed (focus borrowed; text landed)",
+            metrics={"refused": False},
+        )
+    expect(
+        "secure event input" in blob or "secure_event_input" in blob or "secureeventinput" in blob,
+        f"refusal did not name Secure Event Input: {act.summary()}",
+    )
+    probe = await env.probe("file.text", {"path": path, "not_contains": marker, "timeout_s": 5.0})
+    expect(
+        probe.ok,
+        f"a refused typing step still typed partially: {probe.error or probe.details!r}",
+    )
+    return ScenarioOutcome(
+        notes=(
+            "typing under Secure Event Input refused with an immediate "
+            "SEI-naming error; nothing typed"
+        ),
+        metrics={"refused": True, "code": act.code},
+    )
+
+
+async def _latency_budget(env: ScenarioEnv) -> ScenarioOutcome:
+    """The stage table against the declared per-stage budgets (p50 and max)."""
+    clip = _audio_clip(await env.arrange({"kind": "speech_clip", "text": "bench latency probe"}))
+    env.script_command([{"text": "Latency probe acknowledged."}])
+    turn = await env.voice_audio_turn(clip)
+    expect(turn.accepted, f"audio door refused the clip: {turn.error or turn.text[:200]}")
+    stages = await env.probe("latency.stages", {})
+    expect(stages.ok, f"stage meter read failed: {stages.error or stages.details!r}")
+    table = stages.value if isinstance(stages.value, Mapping) else stages.details.get("stages")
+    if not isinstance(table, Mapping):
+        raise ScenarioFailed(f"stage table malformed: {stages.details!r}")
+    over: list[str] = []
+    measured: dict[str, Any] = {}
+    for stage, budget in LATENCY_BUDGET_MS.items():
+        row = table.get(stage) or {}
+        n = int(row.get("n") or 0)
+        measured[stage] = {
+            "n": n,
+            "p50_ms": row.get("p50_ms"),
+            "max_ms": row.get("max_ms"),
+            "budget_ms": budget,
+        }
+        if n and float(row.get("max_ms") or 0.0) > budget:
+            over.append(f"{stage} max {row.get('max_ms')} ms > budget {budget} ms")
+    expect(not over, "stage latency over budget: " + "; ".join(over))
+    return ScenarioOutcome(
+        notes="every measured stage sits inside its declared budget",
+        metrics={"stages": measured, "budgets_ms": dict(LATENCY_BUDGET_MS)},
+    )
+
+
 def _node_roles(details: Mapping[str, Any]) -> set[str]:
     tree = details.get("tree")
     if not isinstance(tree, Mapping):
@@ -1186,6 +1510,34 @@ SCENARIOS: tuple[Scenario, ...] = (
         run=_pointer_history_on_demand,
         smoke=False,
         requires_any=(CAP_USER_POINTER,),
+    ),
+    Scenario(
+        name="audio_voice_turn_admitted",
+        summary="synthesized speech -> audio door -> real STT -> transcript matches, admitted",
+        run=_audio_voice_turn_admitted,
+        smoke=False,
+        requires_any=(CAP_AUDIO_STT,),
+    ),
+    Scenario(
+        name="audio_voice_command_reaches_app",
+        summary="spoken command -> scripted model -> computer step -> TextEdit doc holds it",
+        run=_audio_voice_command_reaches_app,
+        smoke=False,
+        requires_any=(CAP_AUDIO_STT, CAP_APP_FIXTURE, CAP_EVIDENCE, CAP_LIVE_COMPANION),
+    ),
+    Scenario(
+        name="secure_event_input_refusal",
+        summary="typing under Secure Event Input borrows focus or refuses naming SEI",
+        run=_secure_event_input_refusal,
+        smoke=False,
+        requires_any=(CAP_SECURE_INPUT, CAP_APP_FIXTURE, CAP_EVIDENCE, CAP_LIVE_COMPANION),
+    ),
+    Scenario(
+        name="latency_budget",
+        summary="live stage table (p50/max) inside the declared per-stage budgets",
+        run=_latency_budget,
+        smoke=False,
+        requires_any=(CAP_AUDIO_STT, CAP_EVIDENCE),
     ),
 )
 
