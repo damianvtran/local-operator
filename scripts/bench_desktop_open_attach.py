@@ -25,6 +25,17 @@ SCENARIOS
                      control call is in flight. SIGCONT + kill afterwards.
   --scenario list    sidebar list with the store padded to --pad-sessions directories.
 
+THE REQUEST SHAPE MATTERS (``--desktop-shape``). The renderer negotiates its first-paint
+query from what the server advertises (``local_operator/server/features.py``: ``open_frame``,
+``condensed_history``, ``journal_order``, ``inline_ui`` ...; ui ``desktop-stream.ts``
+``subscribe`` + ``chat-page``'s negotiate flags), so the real click asks for
+``frontend_replace=1&supplements=1&open_frame=1&diff_bindings=1&condensed=1&display_mode=by-turn
+&journal_order=1&inline_ui=1&inline_ui_image_grid=1``. Without them this script reads the RAW
+page: measured on the 4.75 MB real-sample profile (worktree @ 47f3b58, host load ~90) cold
+open 0.26-0.30 s with a 55-334 KB snapshot, against 1.0-2.5 s and a 0.03-1.47 MB snapshot for
+the flags the app really sends -- i.e. the bare shape understates the desktop path by 5-10x
+and hides the condensed/open-frame snapshot (``a.snap.history``) entirely.
+
 ISOLATION (AGENTS.md "Isolating a run"): fresh HOME + LOCAL_OPERATOR_CONFIG_DIR under a
 session-unique tmp root, every LOP_* / CMUX_* var stripped, ``test`` provider, own port,
 own desktop token (never printed). Only pids this script started are signalled. The root
@@ -70,6 +81,20 @@ from pathlib import Path
 from typing import Any
 
 BUDGET_MS = 300.0
+#: Query the desktop renderer's first paint really sends, see the module docstring.
+DESKTOP_SHAPE: dict[str, int | str] = {
+    "frontend_replace": 1,
+    "supplements": 1,
+    "open_frame": 1,
+    "diff_bindings": 1,
+    "condensed": 1,
+    "display_mode": "by-turn",
+    "journal_order": 1,
+    "inline_ui": 1,
+    "inline_ui_image_grid": 1,
+}
+#: Set by ``--desktop-shape``: ``{}`` means the bare ``frontend_replace=1`` shape.
+_STREAM_SHAPE: dict[str, int | str] = {}
 HERE = Path(__file__).resolve().parent
 
 
@@ -83,6 +108,11 @@ def _free_port() -> int:
 
 def _load() -> float:
     return round(os.getloadavg()[0], 1)
+
+
+def _stream_shape() -> dict[str, int | str]:
+    """The first-paint query: bare ``frontend_replace=1``, or ``--desktop-shape``'s set."""
+    return dict(_STREAM_SHAPE) if _STREAM_SHAPE else {"frontend_replace": 1}
 
 
 class Server:
@@ -201,7 +231,7 @@ class Stream:
                 c.stream(
                     "GET",
                     f"/v1/desktop/sessions/{self.sid}/events",
-                    params={"frontend_replace": 1},
+                    params=_stream_shape(),
                     headers={"Accept": "text/event-stream"},
                 ) as r,
             ):
@@ -615,9 +645,16 @@ def main() -> int:
     ap.add_argument("--pad-sessions", type=int, default=2000)
     ap.add_argument("--root", type=Path, help="reuse a fixture root (skips building)")
     ap.add_argument("--tree", type=Path, default=Path.cwd(), help="local-operator tree to serve")
+    ap.add_argument(
+        "--desktop-shape",
+        action="store_true",
+        help="send the desktop renderer's negotiated first-paint query (see DESKTOP_SHAPE)",
+    )
     ap.add_argument("--json", type=Path)
     ap.add_argument("--keep", action="store_true")
     args = ap.parse_args()
+    if args.desktop_shape:
+        _STREAM_SHAPE.update(DESKTOP_SHAPE)
     for k in [k for k in os.environ if k.startswith(("LOP_", "CMUX_"))]:
         del os.environ[k]
     root = args.root or Path(tempfile.mkdtemp(prefix="lop-arch-bench-"))

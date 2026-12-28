@@ -6741,3 +6741,121 @@ def test_condensed_provider_only_transcript_matches_base_entry_count_without_nul
     )
     if tight_span.inline_ui is not None:
         assert all(v is not None for v in tight_span.inline_ui["messages"].values())
+
+
+def test_first_paint_snapshot_wire_cap_is_capped_and_paginates_the_rest(tmp_path: Path) -> None:
+    """The first-paint condensed snapshot page is capped at
+    ``CONDENSED_SNAPSHOT_MAX_WIRE_BYTES`` (256 KiB), NOT the 1.5 MiB
+    ``OPEN_FRAME_MAX_BYTES`` ceiling, and tells the renderer so via
+    ``has_more`` / ``next_before_id``.
+
+    WHAT IT PINS. The snapshot frame is the one a desktop click waits on: a
+    12-turn condensed page of a tool-heavy journal measured 679 rows / 1.44 MB
+    of wire bytes, 145-192 ms of CPU for the read alone (0.6-1.5 s wall on a
+    loaded host) and the renderer then parses and paints the same 1.4 MB. The
+    snapshot keeps the newest rows, forces ``has_more``, anchors
+    ``next_before_id`` on the earliest surviving row, and leaves the rest to
+    ordinary ``/history`` paging, which keeps its own 4 MiB budget.
+    """
+    from local_operator.session import open_frame
+    from local_operator.session.row_clip import wire_size
+
+    assert condensed_reader.CONDENSED_SNAPSHOT_MAX_WIRE_BYTES < open_frame.OPEN_FRAME_MAX_BYTES
+
+    # 12 settled turns of a 30 KB answer each: ~360 KB of paintable rows, well
+    # past the 256 KiB first-paint budget but far below the 4 MiB /history one.
+    lines: list[bytes] = []
+    expected_ids: list[str] = []
+    base = 1_700_200_000.0
+    for turn in range(12):
+        t = base + turn * 100.0
+        lines.append(
+            _entry_line(
+                f"u-{turn}",
+                t,
+                "message",
+                {"role": "user", "content": [{"type": "text", "text": f"ask {turn}"}]},
+            )
+        )
+        lines.append(
+            _entry_line(
+                f"ans-{turn}",
+                t + 3.0,
+                "message",
+                {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": f"ans {turn} " + "a" * 30_000}],
+                },
+            )
+        )
+        lines.append(
+            _entry_line(
+                f"att-end-{turn}",
+                t + 3.5,
+                "custom",
+                {
+                    "custom_type": "completion_attention",
+                    "details": {"anchor": f"ans-{turn}", "kind": "closed"},
+                },
+            )
+        )
+        expected_ids.extend([f"u-{turn}", f"ans-{turn}", f"att-end-{turn}"])
+
+    sid = "sess-first-paint-cap"
+    sdir = _write_session_journal(tmp_path, sid, lines)
+    _build_index_and_companion(tmp_path, sid)
+    ti._reset_for_tests()
+
+    snap = condensed_reader.read_condensed_page(
+        sdir,
+        limit_turns=12,
+        live=True,
+        session_id=sid,
+        journal_order=True,
+        snapshot_budget=True,
+    )
+    assert snap.condensed_state == "indexed"
+    snap_wire = wire_size(_wire_history_page_dict(snap, journal_order=True))
+    assert snap_wire <= condensed_reader.CONDENSED_SNAPSHOT_MAX_WIRE_BYTES
+    assert snap.has_more is True
+    admitted = [e["id"] for e in snap.entries]
+    assert admitted and admitted[-1] == expected_ids[-1]  # the newest row is kept
+    assert snap.next_before_id == admitted[0]  # earliest surviving row anchors the cursor
+    assert len(admitted) < len(expected_ids)  # older rows moved to /history
+
+    # /history keeps its own (4 MiB) budget and admits what the snapshot omitted.
+    hist = condensed_reader.read_condensed_page(
+        sdir,
+        limit_turns=12,
+        live=True,
+        session_id=sid,
+        journal_order=True,
+        snapshot_budget=False,
+    )
+    hist_wire = wire_size(_wire_history_page_dict(hist, journal_order=True))
+    assert hist_wire <= condensed_reader.CONDENSED_HISTORY_MAX_WIRE_BYTES
+    assert len(hist.entries) > len(admitted)
+    assert hist_wire > condensed_reader.CONDENSED_SNAPSHOT_MAX_WIRE_BYTES
+
+    # Walking the snapshot's cursor back the way the renderer pages — /history
+    # pages with the 4 MiB history budget, not the first-paint snapshot one —
+    # recovers every row, once, in order.
+    seen = list(admitted)
+    cursor: str | None = snap.next_before_id
+    for _ in range(12):
+        if cursor is None:
+            break
+        page = condensed_reader.read_condensed_page(
+            sdir,
+            before_id=cursor,
+            limit_turns=12,
+            live=True,
+            session_id=sid,
+            journal_order=True,
+            snapshot_budget=False,
+        )
+        ids = [e["id"] for e in page.entries]
+        assert ids and ids[-1] != cursor
+        seen = ids + seen
+        cursor = page.next_before_id if page.has_more else None
+    assert seen == expected_ids

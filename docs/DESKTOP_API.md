@@ -1798,7 +1798,7 @@ could not open. Rows are now bounded per row, and the bare page in total
 | --- | --- | --- | --- |
 | open frame (`open_frame=1`) | 1.5 MiB (`OPEN_FRAME_MAX_BYTES`) | 1.5 MiB (unchanged; the newest row is always admitted) | `"open_frame_cap"` |
 | bare `/history` | 1.5 MiB | 4 MiB, newest rows first; older rows go to the next page and `has_more` is `true`. With `around_id` the page grows outward from the anchor, which is always kept; rows left out on the newer side set `has_newer: true` | `"history_cap"` |
-| condensed snapshot (`condensed=1` on `GET .../{id}` or SSE `snapshot`) | 1.5 MiB (`OPEN_FRAME_MAX_BYTES`) | 1.5 MiB (`CONDENSED_SNAPSHOT_MAX_WIRE_BYTES`), measured in SSE wire bytes across `entries`, `collapsed_segments`, `journal_ordinals`, `inline_ui`, and page metadata; newest item is always admitted, older omitted items set `has_more: true` and anchor `next_before_id` on the earliest surviving item | `"open_frame_cap"` |
+| condensed snapshot (`condensed=1` on `GET .../{id}` or SSE `snapshot`) | 1.5 MiB (`OPEN_FRAME_MAX_BYTES`) | 256 KiB (`CONDENSED_SNAPSHOT_MAX_WIRE_BYTES`), measured in SSE wire bytes across `entries`, `collapsed_segments`, `journal_ordinals`, `inline_ui`, and page metadata; newest item is always admitted, older omitted items set `has_more: true` and anchor `next_before_id` on the earliest surviving item | `"open_frame_cap"` |
 | condensed `/history` (`condensed=1`) | 1.5 MiB (`OPEN_FRAME_MAX_BYTES`) | 4 MiB (`CONDENSED_HISTORY_MAX_WIRE_BYTES`), newest-first on tail/`before_id` or outward from anchor on `around_id`; omitted older items set `has_more: true` (anchoring `next_before_id` on the earliest surviving item), and omitted newer items on `around_id` set `has_newer: true` | `"open_frame_cap"` |
 
 **Every budget counts WIRE bytes**: the row's compact JSON with non-ASCII
@@ -2188,10 +2188,15 @@ ASCII JSON with `\uXXXX` escaping) across `entries`, `collapsed_segments`,
 `journal_ordinals`, `inline_ui`, and page metadata:
 
 - Snapshot reads (`GET /v1/desktop/sessions/{id}` and initial/resync SSE
-  `snapshot` frames, `snapshot_budget=True`): **1.5 MiB**
-  (`CONDENSED_SNAPSHOT_MAX_WIRE_BYTES`, matching `OPEN_FRAME_MAX_BYTES`) so the
-  combined SSE `snapshot` record (`frontend <= 1 MiB` + `history <= 1.5 MiB`)
-  remains comfortably below the desktop renderer's 8 MiB per-record IPC limit.
+  `snapshot` frames, `snapshot_budget=True`): **256 KiB**
+  (`CONDENSED_SNAPSHOT_MAX_WIRE_BYTES`). The first-paint frame is what a click
+  waits on: a 12-turn condensed page on a tool-heavy journal measured 679 rows
+  / 1.44 MB of wire bytes (145-192 ms CPU for the read alone, 0.6-1.5 s wall on
+  a loaded host, plus the renderer's parse and paint of the same 1.4 MB). The
+  page keeps its newest row and reports `has_more: true` with `next_before_id`
+  for the rest, which `/history` (below) pages in. It also keeps the combined
+  SSE `snapshot` record far below the desktop renderer's 8 MiB per-record IPC
+  limit.
 - Explicit history pages (`GET /v1/desktop/sessions/{id}/history?condensed=1`,
   `snapshot_budget=False`): **4 MiB** (`CONDENSED_HISTORY_MAX_WIRE_BYTES`,
   matching bare `/history`).
