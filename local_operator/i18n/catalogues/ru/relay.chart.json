@@ -9,5 +9,9 @@
   "relay.chart.right_axis": "{label} · правая ось",
   "relay.chart.role": "диаграмма",
   "relay.chart.share": "{share} от общего",
+  "relay.chart.timeline_data": "Данные хронологии",
+  "relay.chart.timeline_date": "Дата",
+  "relay.chart.timeline_details": "Подробности",
+  "relay.chart.timeline_event": "Событие",
   "relay.chart.total": "Итого"
 }

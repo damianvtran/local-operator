@@ -9,5 +9,9 @@
   "relay.chart.right_axis": "{label} · 右轴",
   "relay.chart.role": "图表",
   "relay.chart.share": "占总数 {share}",
+  "relay.chart.timeline_data": "时间线数据",
+  "relay.chart.timeline_date": "日期",
+  "relay.chart.timeline_details": "详情",
+  "relay.chart.timeline_event": "事件",
   "relay.chart.total": "合计"
 }

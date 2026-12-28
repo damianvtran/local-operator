@@ -9,5 +9,9 @@
   "relay.chart.right_axis": "{label} · المحور الأيمن",
   "relay.chart.role": "مخطط",
   "relay.chart.share": "{share} من الإجمالي",
+  "relay.chart.timeline_data": "بيانات الجدول الزمني",
+  "relay.chart.timeline_date": "التاريخ",
+  "relay.chart.timeline_details": "التفاصيل",
+  "relay.chart.timeline_event": "الحدث",
   "relay.chart.total": "الإجمالي"
 }

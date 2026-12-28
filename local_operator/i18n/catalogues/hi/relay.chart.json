@@ -9,5 +9,9 @@
   "relay.chart.right_axis": "{label} · दायाँ अक्ष",
   "relay.chart.role": "चार्ट",
   "relay.chart.share": "कुल का {share}",
+  "relay.chart.timeline_data": "टाइमलाइन का डेटा",
+  "relay.chart.timeline_date": "तारीख़",
+  "relay.chart.timeline_details": "विवरण",
+  "relay.chart.timeline_event": "घटना",
   "relay.chart.total": "कुल"
 }
