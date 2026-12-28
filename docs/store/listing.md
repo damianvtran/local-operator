@@ -24,7 +24,7 @@ names).
 
 > **Your browser, with an agent in it.**
 >
-> This extension connects the free, open-source Local Operator app to the
+> This extension connects the free, source-available Local Operator app to the
 > browser you already use — Chrome, Edge, Arc, or Brave. The agent can open
 > pages, read them, click, type, and take screenshots, in your real browser
 > with your real logins. Sign in to a site by hand and the agent carries on
@@ -56,8 +56,9 @@ names).
 >
 > **Free, like the rest.**
 >
-> The extension is free and pairs with the free, MIT-licensed Local Operator
-> app. Supported by Radient, Inc.
+> The extension is free and pairs with the free, source-available Local
+> Operator app under the MIT + No Capture License (MITNC-1.1). Supported by
+> Radient, Inc.
 >
 > ---
 >
@@ -101,7 +102,7 @@ description — so these terms are woven into the copy above (verify they
 survive edits):
 
 - AI agent, browser agent, agent for your browser
-- Local Operator, local AI, on-device, open source
+- Local Operator, local AI, on-device, source-available
 - browser automation, drive the browser, fill forms, click, type, screenshot
 - Chrome / Edge / Arc / Brave
 - private, local browser connection, no cloud browser, no analytics, your logins
