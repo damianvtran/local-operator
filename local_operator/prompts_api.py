@@ -1400,6 +1400,36 @@ _COORDINATION = (
 )
 
 
+def _team_self_control_line(ops: Collection[str]) -> str:
+    """One concise model-facing self-correction line for the ``<team>`` tail block.
+
+    Only ops present in ``ops`` (already filtered by ``_team_control_available``
+    and the declared ``ops`` scope) are named. ``team(op='list')`` is mentioned
+    only alongside ``attach`` (the op that switches to another team), never on a
+    detach-only scope. Model-facing English; never localized.
+    """
+    can_attach = "attach" in ops
+    can_detach = "detach" in ops
+    if can_attach and can_detach:
+        return (
+            "Self-correct: if this team clearly misfits the task or user asks, use "
+            "team(op='attach', name='<slug>') (replaces; team(op='list') lists) or "
+            "team(op='detach'); don't wait to be told."
+        )
+    if can_attach:
+        return (
+            "Self-correct: if this team clearly misfits the task or user asks, switch via "
+            "team(op='attach', name='<slug>') (replaces team; team(op='list') lists); "
+            "don't wait to be told."
+        )
+    if can_detach:
+        return (
+            "Self-correct: if this team clearly misfits the task or user asks for no "
+            "team, use team(op='detach'); don't keep the wrong team or wait to be told."
+        )
+    return ""
+
+
 def build_system_blocks(
     tools: Sequence[AgentTool],
     skills_block: str,
@@ -1430,6 +1460,8 @@ def build_system_blocks(
     include_absence_notes: bool | None = None,
     coordinator: bool = False,
     run_brief_tag: str = "configuration-run",
+    *,
+    team_self_control_ops: Collection[str] = (),
 ) -> list[str]:
     """Build the system prompt blocks; see the module docstring.
 
@@ -1823,7 +1855,14 @@ def build_system_blocks(
         # here rather than in the cached head: attaching a team mid-session
         # must not invalidate the persona prefix, and a team is a grouping
         # for THIS conversation, not a machine-wide preference.
-        tail = f"{tail}\n\n<team>\n{team_brief.strip()}\n</team>"
+        # Self-switch line rides inside <team> (tail section ``team``) for the
+        # same cache reason: attaching/switching a team or changing self-control
+        # permission updates the ``team`` section only, never the cached head.
+        team_body = team_brief.strip()
+        switch_line = _team_self_control_line(team_self_control_ops)
+        if switch_line:
+            team_body = f"{team_body}\n\n{switch_line}"
+        tail = f"{tail}\n\n<team>\n{team_body}\n</team>"
     if agent_brief.strip():
         # `/agent <name>` rides the tail for the same cache reason as the team
         # brief. AFTER `<team>` deliberately: an agent attached mid-session is

@@ -8181,6 +8181,15 @@ class Session:
             # factory cannot answer it: it must not import her package (R17),
             # and only this facade knows whether the session is hers.
             setattr(system_blocks_provider, "cos_display_name", self._cos_display_name)
+        if getattr(system_blocks_provider, "session_team_self_control", False):
+            # Live per-op self-control permission for the ``<team>`` tail line.
+            # Evaluated on each render so team attach/swap, ``ops`` scope changes
+            # and disposal take effect immediately without touching head blocks.
+            setattr(
+                system_blocks_provider,
+                "team_self_control_ops",
+                self._team_self_control_prompt_ops,
+            )
         self._frozen_system_blocks: list[str] | None = None
         self._last_system_blocks: list[str] | None = None
         self._system_state_message_id: str | None = None
@@ -14818,6 +14827,27 @@ class Session:
             return callable(getattr(self, "attach_team", None))
         except Exception:  # noqa: BLE001 — fail closed on probe faults
             return False
+
+    def _team_self_control_prompt_ops(self) -> frozenset[str]:
+        """``attach``/``detach`` ops this session's ``team`` tool door actually allows.
+
+        Mirrors ``_team_control_available()`` (subagent / non-chat shape / ctor
+        confinement / side / closing / disposed / missing ``team`` tool all
+        yield empty) intersected with the declared ``ops`` scope checks in
+        ``_team_control`` so the ``<team>`` tail line never advertises an op
+        that ``team(op=...)`` would refuse.
+        """
+        try:
+            if not self._team_control_available():
+                return frozenset()
+            ops: set[str] = set()
+            if self._team_declared_op_allowed("attach"):
+                ops.add("attach")
+            if self._team_declared_op_allowed("detach"):
+                ops.add("detach")
+            return frozenset(ops)
+        except Exception:  # noqa: BLE001 — prompt probe never raises into render
+            return frozenset()
 
     def _team_suggestions_eligible(self) -> bool:
         """System 1 team-suggestion gate (never raises; in-memory after memoization).
