@@ -112,6 +112,9 @@ def seed(root: Path, session_id: str, *, rows: int = 3) -> Path:
         json.dumps({"v": 1, "cwd": "/home/u/proj", "at": 1.0, "source": "birth"}),
         encoding="utf-8",
     )
+    (directory / "team-suggestions-latch.json").write_text(
+        json.dumps({"ever_attached": True, "declined": True}), encoding="utf-8"
+    )
     (directory / TURN_JOURNAL_NAME).write_text(json.dumps({"turn": 2}), encoding="utf-8")
     (directory / STOP_MARKER_NAME).write_text(json.dumps({"rung": "sigterm"}), encoding="utf-8")
     # The runtime's signal receipt travels with the same reasoning as the marker
@@ -401,6 +404,7 @@ def test_the_copy_set_names_match_the_modules_that_own_them() -> None:
         # The temporary-chat mark: a moved temporary chat must still be deleted on
         # its new device, not silently retained there (sync.COPY_SET_NAMES).
         TEMPORARY_MARK_NAME,
+        "team-suggestions-latch.json",
     }
     # And the deny-list is a real deny-list: every name on it is a file a session
     # directory actually holds, so the copy's allow-list is the only thing keeping
@@ -419,6 +423,33 @@ def test_the_copy_set_names_match_the_modules_that_own_them() -> None:
 # ---------------------------------------------------------------------------
 # The copy
 # ---------------------------------------------------------------------------
+
+
+def test_team_suggestion_latch_sidecar_travels_with_copy_plan_and_lands_at_dest(
+    tmp_path: Path,
+) -> None:
+    from local_operator.resume import (
+        TEAM_SUGGESTION_LATCH_SIDECAR_NAME,
+        read_team_suggestion_latches,
+    )
+
+    source = tmp_path / "owner"
+    source.mkdir()
+    directory = seed(source, "9f3ac1e0b7d2")
+    payload = {"ever_attached": True, "declined": True}
+    raw = json.dumps(payload).encode("utf-8")
+    (directory / TEAM_SUGGESTION_LATCH_SIDECAR_NAME).write_bytes(raw)
+    dest = tmp_path / "holder"
+
+    # Assert the owner's copy plan (build_manifest) explicitly lists the latch sidecar.
+    manifest = sync.build_manifest(source, "9f3ac1e0b7d2")
+    listed = json.dumps(manifest)
+    assert TEAM_SUGGESTION_LATCH_SIDECAR_NAME in listed
+
+    result = sync.sync_from(source, "9f3ac1e0b7d2", ask=_ask(source), into=dest)
+    assert result["ok"] is True, result
+    assert (dest / TEAM_SUGGESTION_LATCH_SIDECAR_NAME).read_bytes() == raw
+    assert read_team_suggestion_latches(dest) == (True, True)
 
 
 def test_a_copy_transfers_the_whole_set_byte_for_byte_and_verifies_it(tmp_path: Path) -> None:

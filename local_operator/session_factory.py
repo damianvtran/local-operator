@@ -1503,6 +1503,35 @@ def _latest_compaction_id(transcript: Any) -> str | None:
     return None
 
 
+# Design notes:
+# Volatile environment facts for the env block (date rides there too,
+# added by ``build_system_blocks``). Kept tiny and byte-stable within a
+# run: no timestamps, no process ids. ``cwd`` comes from the session's
+# working directory, never the process-global value at call time.
+#
+# ``session_id`` is the session's own directory name, and it rides HERE for
+# one reason: it is byte-stable for the life of the run, so an agent can
+# recognise its own row in ``sessions(op='list')`` output instead of reading
+# that row as another session working the same topic. It is the same id the
+# listing prints, so the comparison is exact string equality.
+#
+# The session NAME is deliberately NOT here. Auto-naming runs mid-session and
+# a user rename can land at any time, so a name in the prefix would either
+# anchor a stale name for the whole run or force a stable-prefix rebuild on
+# every rename — both reprice the cached prompt for something the model does
+# not need to act on. The id is stable; the name is not.
+#
+# Empty ``session_id`` renders the original three-line shape, which is what a
+# caller with no transcript directory to name gets. The benchmark harness is
+# NOT such a caller: ``scripts/bench_context_budget.py`` hand-builds its own
+# env text rather than calling here, which is why the ratchet does not price
+# the extra line.
+#
+# ``tool_names`` is the session's tool membership; when given, each line
+# ships only where a held tool can use it (``prompts_api.env_detail_flags``),
+# so an MCP-only run's env block is the date and model alone. ``None`` keeps
+# every line.
+#
 def _env_details(
     cwd: str | None = None,
     session_id: str = "",
@@ -2228,23 +2257,31 @@ DEFAULT_CLASSIFICATION_TIMEOUT_MS = 1500
 #: the same task (see ``_harvest_classification``).
 DEFAULT_CLASSIFICATION_WAIT_MS = 50
 
-#: ``values.classification.teamAutoAttach`` — on an eligible new chat's opening
-#: prompt, wait for System 1's team pick inside the knowledge-block gather and
-#: attach it synchronously BEFORE model call #1's system blocks freeze, so
-#: ``<team>`` lands in model call #1's own ``request.system_blocks`` (never a
-#: mid-stream swap). False (or ``teamAutoAttachTimeoutMs: 0``) is suggestion-only
-#: advisory mode (stock ``waitMs`` wait, ``team:`` advisory lines while eligible).
-#: Default ON in config; bare ``_KnowledgeHooks`` default False so seam-only
-#: tests keep pure advisory behaviour.
+#: ``values.classification.teamAutoAttach`` — on an eligible early-unteamed chat
+#: (never attached, never declined, within the bounded early operator-message
+#: window), wait for System 1's team pick inside the knowledge-block gather and
+#: attach it synchronously BEFORE that turn's first model call freezes
+#: ``system_blocks`` (never a mid-stream or mid-turn swap). False (or
+#: ``teamAutoAttachTimeoutMs: 0``) is suggestion-only advisory mode (stock
+#: ``waitMs`` wait, ``team:`` advisory lines while eligible). Default ON in
+#: config; bare ``_KnowledgeHooks`` default False so seam-only tests keep pure
+#: advisory behaviour.
 DEFAULT_CLASSIFICATION_TEAM_AUTO_ATTACH = True
 
 #: ``values.classification.teamAutoAttachTimeoutMs`` — max pre-model-call wait for
-#: opening auto-attach inside ``_select_knowledge_block``'s gather (fast answers
-#: return immediately). A timeout shields (never cancels) the classification call
-#: so late skill/guide/team advice still harvests normally. ``0`` (and negative
-#: ints, which clamp to ``0``) disables auto-attach → advisory mode.
+#: an armed pre-call auto-attach inside ``_select_knowledge_block``'s gather
+#: (fast answers return immediately, measured from admission so slow roster
+#: preflight cannot stretch it). A timeout shields (never cancels) the
+#: classification call so late skill/guide/team advice still harvests normally.
+#: ``0`` (and negative ints, which clamp to ``0``) disables auto-attach → advisory mode.
 DEFAULT_CLASSIFICATION_TEAM_AUTO_ATTACH_TIMEOUT_MS = 1000
 _MAX_CLASSIFICATION_TEAM_AUTO_ATTACH_TIMEOUT_MS = 10_000
+
+#: Max armed pre-call auto-attach windows per session across the early-unteamed
+#: window (opener + up to two early clarification turns). Bounds how often a
+#: still-unteamed chat can pay ``teamAutoAttachTimeoutMs`` before model call #1;
+#: once attached or once exhausted, further eligible turns are advisory-only.
+_MAX_TEAM_AUTO_ATTACH_ATTEMPTS = 3
 
 #: Hard ceiling on ``team`` candidates sent to System 1 even when the operator's
 #: ``maxCandidates`` is higher. Measured on the live OpenRouter leg: K=6 keeps
@@ -2292,9 +2329,18 @@ class _KnowledgeHooks:
     #: symlink to an outer skill dir was admitted by the reachable walk; QA
     #: round 1, Q2). ``None`` on every ordinary session.
     world_root: Path | None = None
+    #: Session working directory for the compact `Workspace directory:` hint sent
+    #: alongside team candidates (only the basename, never the full path). Set by
+    #: `_make_system_blocks_provider` so `_classification_request` keeps its
+    #: historical `(hooks, query)` signature.
+    cwd: str | None = None
     skill_manifest_dir: Path | None = None
     pinned_skill_manifest: dict[str, str] | None = None
     frozen_block: str | None = None
+    #: Team-suggestion eligibility captured when ``frozen_block`` was rendered.
+    #: A flip (team attached mid-turn, refusal steer queued, early window left)
+    #: breaks freeze reuse so a stale ``team:`` line never lingers in cached text.
+    frozen_team_eligible: bool = False
     #: Compaction entry id observed when ``frozen_block`` was computed. A
     #: change here (a new compaction marker) re-opens selection once — the
     #: transcript head is being rewritten anyway, so the prompt cache the
@@ -2344,27 +2390,35 @@ class _KnowledgeHooks:
     #: ``list_teams()`` METADATA is read (never brief files).
     team_registry: Any | None = None
     #: Whether System 1 may offer ``team`` candidates right now. WRITTEN BY THE
-    #: SESSION (``Session._team_suggestions_eligible``): True only on a brand-new
-    #: unteamed chat's opening operator prompt, on a self-attach-capable
-    #: top-level session holding the ``team`` tool. Checked BOTH when building a
-    #: request AND when rendering the block, so a team attached (or detached)
-    #: mid-turn suppresses a late-harvested team line. ``None`` fails closed.
+    #: SESSION (``Session._team_suggestions_eligible``): True only on a top-level
+    #: self-attach-capable chat holding ``team`` in the early-unteamed window
+    #: (never attached, never declined/detached, bounded operator messages, no
+    #: refusal). Checked BOTH when building a request AND when rendering the
+    #: block, so a team attached (or detached/refused) mid-turn suppresses a late
+    #: harvested team line. ``None`` fails closed.
     team_suggestions_eligible: Callable[[], bool] | None = None
     #: ``values.classification.teamAutoAttach`` from the session's config. The
     #: dataclass default is False (not the config default True) so bare hooks in
     #: seam-only tests that bind no ``Session`` keep pure advisory behaviour.
     classification_team_auto_attach: bool = False
     #: ``values.classification.teamAutoAttachTimeoutMs`` in SECONDS — bounds the
-    #: opening turn's pre-model-call wait for auto-attach inside the knowledge-block
-    #: gather. ``0`` disables auto-attach (advisory mode, stock ``wait_s`` wait).
+    #: armed pre-call auto-attach wait inside the knowledge-block gather.
+    #: ``0`` disables auto-attach (advisory mode, stock ``wait_s`` wait).
     classification_team_auto_attach_timeout_s: float = (
         DEFAULT_CLASSIFICATION_TEAM_AUTO_ATTACH_TIMEOUT_MS / 1000.0
     )
-    #: At-most-once latch per SESSION: set True the moment an opening fresh
-    #: classification task arms its pre-call auto-attach wait, so later renders of
-    #: the opening task (or later turns) never repeat an extended wait or a second
-    #: auto-attach attempt.
+    #: Informational: True once at least one pre-call auto-attach window has been
+    #: armed. Retry eligibility is governed by ``classification_team_auto_attach_attempts``
+    #: (bounded by ``_MAX_TEAM_AUTO_ATTACH_ATTEMPTS``), ``_succeeded``, and per-task
+    #: dedupe — a timeout/cancel/no-pick never permanently burns later early turns.
     classification_team_auto_attach_attempted: bool = False
+    #: Count of armed pre-call auto-attach windows so far (bounded).
+    classification_team_auto_attach_attempts: int = 0
+    #: Latched True only when ``team_auto_attach`` actually attached a team.
+    classification_team_auto_attach_succeeded: bool = False
+    #: Task ids that already spent a pre-call auto-attach window (dedupes re-renders
+    #: of one operator message so only distinct early prompts/turns can retry).
+    classification_team_auto_attach_task_ids: set[str | None] = field(default_factory=set)
     #: Bound by ``Session._refresh_tool_roster`` to
     #: ``Session._auto_attach_team_from_classification``: synchronous, loop-thread,
     #: never raises. Invoked by ``_classification_recommendation`` before it
@@ -2376,6 +2430,12 @@ class _KnowledgeHooks:
     #: Stop) instead of blocking Stop for the whole ``teamAutoAttachTimeoutMs``
     #: budget. ``None`` on bare seam hooks keeps the plain ``wait_for`` race.
     team_auto_attach_abort_signal: Callable[[], Any | None] | None = None
+    #: Session-provided structural pre-call boundary probe (`_published_tools`
+    #: not yet published, turn lock + operator turn open, no queued steers, no
+    #: assistant output for this prompt). WRITTEN BY THE SESSION beside
+    #: `team_auto_attach`. `None` on bare seam/test hooks defaults to True so
+    #: direct `_classification_recommendation` callers keep working.
+    team_auto_attach_pre_call_ready: Callable[[], bool] | None = None
     #: The session-management tools THIS session actually holds, as roster rows
     #: for the ``tool`` kind (see :func:`_tool_roster_rows`). WRITTEN BY THE
     #: SESSION, not here: the factory's construction-time context lacks the
@@ -2615,6 +2675,9 @@ class _ClassificationCandidate:
     name: str
     description: str
     resource_url: str
+    #: Optional display label / extra addressing keys (team metadata).
+    label: str = ""
+    aliases: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -2925,6 +2988,28 @@ def _classification_values(config_manager: ConfigManager) -> dict[str, Any]:
     return dict(values) if isinstance(values, Mapping) else {}
 
 
+# Design notes:
+# Whether ``values.classification.auto`` turns the layer on.
+#
+# THE ONE decision the wiring makes for itself, and it is read WITHOUT
+# importing the package: this runs at session build, and ``auto: false`` must
+# leave the process's import graph exactly as it was before the layer existed.
+# With the key ABSENT the answer is the default — ON since 2026-09-18, so the
+# package IS imported on the default path — which is why the absent case is
+# still answered here, without the ``settings_io`` import, rather than by
+# importing the constant it mirrors. The two values it can return are pinned by
+# ``tests/unit/test_session_factory_classification.py`` to the package's
+# ``DEFAULT_AUTO`` and the registry row's default, so a flip in either place
+# fails a test instead of silently disagreeing with this one.
+#
+# Read through ``settings_io.strict_bool``, the same reading the service's own
+# ``enabled`` property applies, so a hand-edited ``auto: "false"`` is off here
+# and there — two readings of one toggle is how a switch ends up honoured by
+# one path and ignored by another. The FALLBACK for an unreadable value is the
+# default for the same reason: ``DEFAULT_AUTO`` is what the service would read
+# from the same garbage, so a typo cannot leave the page painting "on" for a
+# layer the wiring skipped.
+#
 def _classification_enabled(section: Mapping[str, Any]) -> bool:
     """Whether ``values.classification.auto`` turns the layer on.
 
@@ -2957,6 +3042,30 @@ def _classification_enabled(section: Mapping[str, Any]) -> bool:
     return strict_bool(raw, True)
 
 
+# Design notes:
+# Build the classification seam when the layer is switched on (§7, §9).
+#
+# Built HERE, at session construction, rather than lazily on the first user
+# message — and that ordering is a latency decision, not a style one: the
+# package's cold import measured ~1.8 s of cumulative import time
+# (``python -X importtime`` over ``local_operator.classification``), which must
+# not land inside a turn's prompt build. Session construction already spends
+# seconds on skill discovery and embeddings, so the one-off cost sits where the
+# operator is already waiting. That cost is now on the DEFAULT path: ``auto``
+# absent means ON, so a stock install pays this import once per session build.
+# Only an explicit ``auto: false`` skips it — the knob is still a real off, and
+# the reason the default is worth its price is on ``DEFAULT_AUTO``.
+#
+# The seam's keep-alive CLIENT is warmed here too, for the same reason and with a
+# number: see ``ClassificationService.warm_up`` (tens of milliseconds of SSL-context
+# setup — 19-81 ms across six fresh-process runs — once per process, otherwise paid by
+# a session's first call; the same docstring records that the first message did not
+# measurably get faster in paired runs).
+#
+# Degrades rather than failing the boot, exactly as the sibling knowledge
+# wiring does: a layer that cannot be built is a line in ``warnings_out`` and a
+# ``classifier`` of ``None``, which is byte-for-byte today's prompt.
+#
 def _attach_classification(
     hooks: _KnowledgeHooks,
     config_manager: ConfigManager,
@@ -3100,7 +3209,7 @@ class _PrefetchedRosterIO:
     discovered_skills: tuple[Any, ...] | None
     project_rows: tuple[_ClassificationCandidate, ...] | None
     team_registry: Any = None
-    teams_fp: tuple[tuple[str, str], ...] | None = None
+    teams_fp: tuple[tuple[Any, ...], ...] | None = None
     team_rows: tuple[_ClassificationCandidate, ...] | None = None
 
     def matches_skills(self, hooks: _KnowledgeHooks) -> bool:
@@ -3263,6 +3372,45 @@ def _refresh_knowledge_freshness(
     return fingerprint
 
 
+# Design notes:
+# The candidate roster, cached against the inputs it was derived from.
+#
+# ONCE PER ROSTER, never once per user message. The walk below and the row it
+# allocates per resource are session-shaped work; re-deriving them on every
+# turn is exactly the per-message overhead the latency budget forbids. A warm
+# turn therefore serializes the user message and nothing else.
+#
+# THE FOURTH INPUT IS THE SKILL TREE. The index object and the server names
+# catch a rebuild and a fan-out, but neither moves when a skill is installed or
+# edited underneath a running session — and the roster is the surface whose
+# whole job is to make the operator's installed resources reachable. A
+# fingerprint of the tree (``_skills_fingerprint``, ~0.3 ms, no scan) is the
+# "that changed" signal, so a skill authored mid-conversation is a candidate on
+# the very next message, in the parent session and in any child started
+# afterwards.
+#
+# THE FIFTH IS THE PROJECTS STORE (§8 of the projects design). Projects are
+# written from OUTSIDE this session's turn — the ``project`` tool, the desktop,
+# a sibling session — so the same rule applies: ``(count, max(updated_at))``
+# over the store (``_projects_fingerprint``, one stat when warm) is the signal
+# that makes a create/update/delete a roster change on the very next message,
+# without a session restart. A hooks object with no registry carries a stable
+# ``None`` term, so nothing here fires for a host without a store.
+#
+# THE SIXTH IS THE TOOL ROSTER (agent review round 1, PR #1863). The ``tool``
+# kind's rows are re-derived from the session's live inventory on every write
+# (``Session.set_knowledge_hooks`` / ``_refresh_tool_roster``), so the tuple
+# itself is the change signal: a tool that appears or disappears between
+# messages — MCP discovery landing, ``ask`` rescued by its handler — compares
+# unequal here and the cached roster is rebuilt. The rows are a handful of
+# small frozen objects, so the comparison stays per-message cheap.
+#
+# THE LAST TWO ARE TEAMS. Team rows exist in the cached roster only while the
+# session's team-suggestion probe is True AND teams exist in its registry;
+# the metadata ``(name, summary)`` signature catches team create/edit/delete,
+# and the eligibility term catches attach/detach or leaving the opening
+# prompt window. Both are prefetched off-loop on the async path.
+#
 def _classification_roster(hooks: _KnowledgeHooks) -> tuple[_ClassificationCandidate, ...]:
     """The candidate roster, cached against the inputs it was derived from.
 
@@ -3663,11 +3811,18 @@ def _project_roster_rows(hooks: _KnowledgeHooks) -> list[_ClassificationCandidat
     return _project_roster_rows_for_registry(hooks.project_registry)
 
 
-#: Bound on one team row's summary — the same 160-char scannable-row precedent
-#: as ``_PROJECT_ROSTER_DESCRIPTION_LIMIT``. The bound is applied AFTER
-#: collapsing whitespace so a multi-line description can never forge a block
-#: line (nor smuggle ``</resource_recommendations>`` onto its own line).
-_TEAM_ROSTER_DESCRIPTION_LIMIT = 160
+#: Bound on one team row's summary (display label + aliases + description + roles)
+#: — a single scannable line. 220 fits a meaningful label and short alias prefix
+#: alongside a ~150-char description without roles crowding out the product label
+#: (the old 160 bound left a 158–167 char description no room for label or roles).
+#: Applied AFTER collapsing whitespace so a multi-line description/label/role can
+#: never forge a block line (nor smuggle ``</resource_recommendations>``).
+_TEAM_ROSTER_DESCRIPTION_LIMIT = 220
+#: Per-field ceilings so pathological label/alias lists leave room for the summary.
+_TEAM_LABEL_LIMIT = 64
+_TEAM_ALIAS_ITEM_LIMIT = 32
+_TEAM_ALIAS_COUNT_LIMIT = 3
+_TEAM_ALIAS_TOTAL_LIMIT = 64
 
 #: Generous METADATA bound only — NOT the per-kind vendor cap. Real per-kind
 #: capping belongs to ``shortlist``/``select_candidates`` (``maxCandidates``,
@@ -3719,6 +3874,41 @@ def _list_teams_for_roster(registry: Any) -> list[Any]:
     )
 
 
+def _compact_key(text: str) -> str:
+    """Alphanumeric-only casefolded key for deduping labels/aliases vs ``name``."""
+    return "".join(ch for ch in text.casefold() if ch.isalnum())
+
+
+def _team_label_and_aliases(team: Any, name: str) -> tuple[str, tuple[str, ...]]:
+    """Cleaned ``(label, aliases)`` that add real signal beyond ``name``."""
+    name_key = _compact_key(name)
+    label = " ".join(str(getattr(team, "label", "") or "").split())
+    if label and (_compact_key(label) == name_key or len(label) > _TEAM_LABEL_LIMIT):
+        if len(label) > _TEAM_LABEL_LIMIT:
+            label = label[: _TEAM_LABEL_LIMIT - 1].rstrip() + "…"
+        if _compact_key(label) == name_key:
+            label = ""
+    seen: set[str] = {name_key, _compact_key(label)} if label else {name_key}
+    aliases: list[str] = []
+    alias_chars = 0
+    raw_aliases = getattr(team, "aliases", None) or ()
+    try:
+        iterator = iter(raw_aliases)
+    except TypeError:
+        iterator = iter(())
+    for raw in iterator:
+        if len(aliases) >= _TEAM_ALIAS_COUNT_LIMIT or alias_chars >= _TEAM_ALIAS_TOTAL_LIMIT:
+            break
+        alias = " ".join(str(raw or "").split())[:_TEAM_ALIAS_ITEM_LIMIT].rstrip()
+        key = _compact_key(alias)
+        if not alias or not key or key in seen:
+            continue
+        seen.add(key)
+        aliases.append(alias)
+        alias_chars += len(alias)
+    return label, tuple(aliases)
+
+
 def _team_summary(team: Any) -> str:
     """One line, <=160 chars: ``description`` plus roles, or manager + roles.
 
@@ -3726,6 +3916,8 @@ def _team_summary(team: Any) -> str:
     trigger brief-file hydration, and so a team with a generic (or empty)
     description still gives the classifier roster-role signal.
     """
+    name = str(getattr(team, "name", "") or "").strip()
+    label, aliases = _team_label_and_aliases(team, name)
     roles: list[str] = []
     seen_roles: set[str] = set()
     for member in getattr(team, "members", None) or ():
@@ -3736,17 +3928,29 @@ def _team_summary(team: Any) -> str:
         if role and role.casefold() not in seen_roles:
             seen_roles.add(role.casefold())
             roles.append(role)
-    summary = " ".join(str(getattr(team, "description", "") or "").split())
-    if not summary:
+    # Label + description + roles share the 220-char budget; aliases travel in
+    # Candidate.aliases / candidate_line `(aka ...)` instead of the lead.
+    # Only a non-redundant display label leads the summary; when label is empty
+    # (redundant with `name`), leading with `base` avoids duplicating an alias
+    # that also rides in `(aka ...)` and avoids misleading "growth — " prefixes.
+    lead = label
+
+    sep_len = 3 if lead else 0  # " — "
+    base_budget = max(16, _TEAM_ROSTER_DESCRIPTION_LIMIT - len(lead) - sep_len)
+    base = " ".join(str(getattr(team, "description", "") or "").split())
+    if not base:
         manager = " ".join(str(getattr(team, "manager", "") or "").split()) or "manager"
-        summary = (
+        base = (
             f"Team led by {manager} with {', '.join(roles)}" if roles else f"Team led by {manager}"
         )
     elif roles:
         suffix = f" (roles: {', '.join(roles)})"
-        if len(summary) + len(suffix) <= _TEAM_ROSTER_DESCRIPTION_LIMIT:
-            summary = summary + suffix
-    summary = " ".join(summary.split())
+        if len(base) + len(suffix) <= base_budget:
+            base = base + suffix
+    base = " ".join(base.split())
+    if len(base) > base_budget:
+        base = base[: base_budget - 1].rstrip() + "…"
+    summary = f"{lead} — {base}" if lead else base
     if len(summary) > _TEAM_ROSTER_DESCRIPTION_LIMIT:
         summary = summary[: _TEAM_ROSTER_DESCRIPTION_LIMIT - 1].rstrip() + "…"
     return summary
@@ -3758,7 +3962,12 @@ def _team_candidates_from_teams(teams: Sequence[Any]) -> list[_ClassificationCan
         name = str(getattr(team, "name", "") or "").strip()
         if not name:
             continue
-        rows.append(_ClassificationCandidate("team", name, _team_summary(team), f"team:{name}"))
+        label, aliases = _team_label_and_aliases(team, name)
+        rows.append(
+            _ClassificationCandidate(
+                "team", name, _team_summary(team), f"team:{name}", label=label, aliases=aliases
+            )
+        )
     return rows
 
 
@@ -3788,21 +3997,22 @@ def _team_roster_rows(hooks: _KnowledgeHooks) -> list[_ClassificationCandidate]:
     return _team_roster_rows_for_registry(hooks.team_registry)
 
 
-def _teams_fingerprint_for_teams(teams: Sequence[Any]) -> tuple[tuple[str, str], ...]:
+def _teams_fingerprint_for_teams(teams: Sequence[Any]) -> tuple[tuple[Any, ...], ...]:
     """Exact ``(name, summary)`` signature of the rows the metadata slice yields."""
-    return tuple(
-        (str(getattr(team, "name", "") or "").strip(), _team_summary(team))
-        for team in teams[:_TEAM_ROSTER_METADATA_LIMIT]
-    )
+    out: list[tuple[Any, ...]] = []
+    for team in teams[:_TEAM_ROSTER_METADATA_LIMIT]:
+        name = str(getattr(team, "name", "") or "").strip()
+        out.append((name, _team_summary(team), _team_label_and_aliases(team, name)[1]))
+    return tuple(out)
 
 
-def _teams_fingerprint_for_registry(registry: Any) -> tuple[tuple[str, str], ...] | None:
+def _teams_fingerprint_for_registry(registry: Any) -> tuple[tuple[Any, ...], ...] | None:
     if registry is None:
         return None
     return _teams_fingerprint_for_teams(_list_teams_for_roster(registry))
 
 
-def _teams_fingerprint(hooks: _KnowledgeHooks) -> tuple[tuple[str, str], ...] | None:
+def _teams_fingerprint(hooks: _KnowledgeHooks) -> tuple[tuple[Any, ...], ...] | None:
     """Team metadata change detector for the roster cache key (never a gate)."""
     prefetched = _PREFETCHED_ROSTER_IO.get()
     if prefetched is not None and hooks.team_registry is prefetched.team_registry:
@@ -3870,7 +4080,7 @@ def _prefetch_roster_io(
         team_suggestions_eligible
     )
     teams: list[Any] = []
-    teams_fp: tuple[tuple[str, str], ...] | None = None
+    teams_fp: tuple[tuple[Any, ...], ...] | None = None
     if team_eligible:
         teams = _list_teams_for_roster(team_registry)
         teams_fp = _teams_fingerprint_for_teams(teams)
@@ -3929,6 +4139,17 @@ def _prefetch_roster_io(
     )
 
 
+def _workspace_dir_hint(cwd: str | None) -> str:
+    """Basename of the session's working directory, bounded to 64 chars."""
+    if not cwd:
+        return ""
+    parts = [p for p in re.split(r"[/\\]+", str(cwd).strip()) if p]
+    name = " ".join(parts[-1].split()) if parts else ""
+    if len(name) > 64:
+        name = name[:63].rstrip() + "…"
+    return name
+
+
 async def _classification_request_async(
     hooks: _KnowledgeHooks, query: str
 ) -> _RecommendationRequest:
@@ -3982,17 +4203,22 @@ def _classification_request(hooks: _KnowledgeHooks, query: str) -> _Recommendati
     # imports it (agent review round 1). A seam injected by a host or a test carries
     # no shortlist and gets the roster unchanged, which is the pre-shortlist
     # behaviour rather than a degraded one.
+    ws_hint = _workspace_dir_hint(hooks.cwd)
+    roster_has_teams = any(getattr(row, "kind", None) == "team" for row in roster)
+    team_text = "\n".join(part for part in (query, hooks.image_routing_context, ws_hint) if part)
+    plain_shortlist_text = "\n".join(part for part in (query, hooks.image_routing_context) if part)
     shortlist_fn = hooks.classification_shortlist
     candidates: tuple[_ClassificationCandidate, ...] = roster
     if shortlist_fn is not None:
-        # ``tuple(...)`` is identity-preserving for the roster tuple that shortlist
-        # hands back unchanged, so the warm path still carries the cached object.
+        # Only include the workspace basename in shortlist text when team rows
+        # are actually in play, so non-team shortlists stay byte-identical.
+        sl_text = team_text if (roster_has_teams and ws_hint) else plain_shortlist_text
         candidates = cast(
             tuple[_ClassificationCandidate, ...],
             tuple(
                 shortlist_fn(
                     roster,
-                    "\n".join(part for part in (query, hooks.image_routing_context) if part),
+                    sl_text,
                     hooks.classification_max_candidates,
                 )
             ),
@@ -4011,7 +4237,6 @@ def _classification_request(hooks: _KnowledgeHooks, query: str) -> _Recommendati
         team_cap = min(hooks.classification_max_candidates, _TEAM_SHORTLIST_CAP)
         team_rows = [row for row in candidates if getattr(row, "kind", None) == "team"]
         if len(team_rows) > team_cap:
-            team_text = "\n".join(part for part in (query, hooks.image_routing_context) if part)
             ranked_teams = shortlist_fn(tuple(team_rows), team_text, team_cap)
             team_ids = {id(row) for row in team_rows}
             keep_ids: set[int] = set()
@@ -4032,9 +4257,12 @@ def _classification_request(hooks: _KnowledgeHooks, query: str) -> _Recommendati
     # Apply recommendation eligibility before calling the vendor classifier,
     # preserving the cached tuple object identity when every candidate passes.
     eligible_candidates = _filter_eligible_candidates(candidates, hooks=hooks, query=query)
+    context = hooks.image_routing_context
+    if ws_hint and any(getattr(row, "kind", None) == "team" for row in eligible_candidates):
+        context = "\n".join(part for part in (context, f"Workspace directory: {ws_hint}") if part)
     return _RecommendationRequest(
         user_message=query,
-        context=hooks.image_routing_context,
+        context=context,
         candidates=eligible_candidates,
         max_recommendations=hooks.classification_max_recommendations,
     )
@@ -4147,12 +4375,29 @@ def _harvest_classification(hooks: _KnowledgeHooks, *, task_id: str | None = Non
         return False
     arrived_in_turn = False
     running: list[_OutstandingClassification] = []
+    team_eligible_now: bool | None = None
     for call in hooks.classification_outstanding:
         if not call.task.done():
             running.append(call)
             continue
         recommendation = _task_outcome(call.task)
         if not _classification_owner_matches(call.task_id, task_id):
+            if recommendation is None or not getattr(recommendation, "resources", ()):
+                continue
+            if team_eligible_now is None:
+                team_eligible_now = _probe_team_suggestions_eligible(
+                    hooks.team_suggestions_eligible
+                )
+            if team_eligible_now:
+                team_rows = tuple(
+                    row
+                    for row in recommendation.resources
+                    if str(getattr(row, "kind", "") or "") == "team"
+                )
+                if team_rows:
+                    hooks.classification_pending.append(
+                        (task_id, _DeterministicRecommendation(resources=team_rows))
+                    )
             continue
         if recommendation is None or not getattr(recommendation, "resources", ()):
             continue
@@ -4164,6 +4409,60 @@ def _harvest_classification(hooks: _KnowledgeHooks, *, task_id: str | None = Non
     return arrived_in_turn
 
 
+# Design notes:
+# One classification pass for one user message, waited on for ``waitMs``. NEVER raises.
+#
+# Runs INSIDE the gather that also runs the embedder selection (see
+# :func:`_select_knowledge_block`), so everything synchronous in it — the
+# roster lookup, the service's state build and its serialization — is paid
+# CONCURRENTLY with the selection rather than before or after it. That is what
+# keeps the added wall-clock to the difference instead of the sum, and it is
+# why the request is built here rather than by the caller.
+#
+# THE TURN'S PATIENCE IS NOT THE CALL'S DEADLINE. The turn waits
+# ``values.classification.waitMs`` (50 ms by default); the call is bounded by
+# ``values.classification.timeoutMs``. For the shipped classifier the native probe
+# and either recommendation route share the deadline set at admission. When
+# the answer misses the wait, the turn does NOT pay the difference: the call is
+# left running (``shield``, so the wait's own cancellation cannot reach it),
+# kept in ``classification_outstanding``, and delivered if this task renders its
+# knowledge block again before a different task takes over. Two properties follow:
+#
+# - the added wall-clock per user message is bounded by the wait, whatever the
+#   vendor does — measured against a real roster the vendor takes ~250 ms, and
+#   the budget explicitly excludes that model time;
+# - the breaker keeps counting the VENDOR's deadline, once per call, inside the
+#   service. The outer deadline this replaced started microseconds before the
+#   service's own, so when it won, the service's ``_record_failure`` landed
+#   after the turn had already been handed its empty block, and the warm-up
+#   reported three failures across four messages (QA round 1, Q1).
+#
+# A cancelled WAIT is deliberately not a cancelled call: "this turn has waited
+# enough" and "throw that work away" are different statements, and only the
+# second is a user's cancel.
+#
+# When ``classification_team_auto_attach`` is on with
+# ``classification_team_auto_attach_timeout_s > 0`` (default 1000 ms),
+# ``team_suggestions_eligible`` holds (early-unteamed window, never attached or
+# declined), no attach has succeeded yet, and this ``task_id`` has not already
+# spent a window (at most ``_MAX_TEAM_AUTO_ATTACH_ATTEMPTS`` windows per
+# session), the pre-call wait is widened up to
+# ``classification_team_auto_attach_timeout_s`` (capped by ``timeoutMs`` and
+# measured from admission) and raced against the run's ``AbortSignal`` so
+# Esc/Stop never waits out the budget. A timeout/cancel/no-pick does NOT
+# permanently burn later early clarification turns. An in-budget team pick is
+# attached synchronously right here — before this coroutine returns to
+# ``_select_knowledge_block``'s gather and before model call #1's
+# ``system_blocks`` freeze. ``teamAutoAttachTimeoutMs: 0`` or
+# ``teamAutoAttach: false`` keeps the stock ``wait_s`` wait and pure advisory
+# ``team:`` lines.
+#
+# Preflight (roster build + native availability probe) is bounded by the
+# admission-anchored ``deadline`` and NEVER consumes the foreground vendor
+# call's ``timeoutMs``: ``service.recommend_resources`` gets a fresh
+# ``call_timeout_s`` budget starting when preflight has finished and the vendor
+# call actually starts (late-harvestable even if the pre-call wait missed).
+#
 async def _classification_recommendation(
     hooks: _KnowledgeHooks, query: str, *, task_id: str | None = None
 ) -> Any | None:
@@ -4232,10 +4531,10 @@ async def _classification_recommendation(
     loop = asyncio.get_running_loop()
     # False still identifies the shipped routing seam: a tripped Vertex
     # breaker must not disable the foreground's Radient takeover fence.
+    is_shipped_service = isinstance(vertex_enabled, bool)
     admitted = loop.time()
-    deadline = (
-        admitted + _classification_deadline_s(service) if isinstance(vertex_enabled, bool) else None
-    )
+    call_timeout_s = _classification_deadline_s(service)
+    deadline = admitted + call_timeout_s if is_shipped_service else None
 
     def preflight_timeout(stage: str) -> None:
         logger.warning(
@@ -4247,34 +4546,46 @@ async def _classification_recommendation(
 
     opening_request: _RecommendationRequest | None = None
 
+    async def _request_once() -> _RecommendationRequest | None:
+        nonlocal opening_request
+        if opening_request is not None:
+            return opening_request
+        try:
+            # Expiry abandons only the worker's immutable result. No worker
+            # mutates hooks, and a late result must not start a vendor attempt.
+            async with asyncio.timeout_at(deadline):
+                opening_request = await _classification_request_async(hooks, query)
+        except TimeoutError:
+            preflight_timeout("roster")
+            return None
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 — a roster fault must not fail a turn
+            logger.warning("classification: could not build the request", exc_info=True)
+            return None
+        return opening_request
+
     async def _recommend(*, vertex: bool = False) -> Any:
         if deadline is not None and loop.time() >= deadline:
             preflight_timeout("roster")
             return None
-        if opening_request is not None:
-            # Already built once for the auto-attach candidate gate on this exact
-            # classification call — never rebuild (would run ``shortlist`` twice).
-            request = opening_request
-        else:
-            try:
-                # Expiry abandons only the worker's immutable result. No worker
-                # mutates hooks, and a late result must not start a vendor attempt.
-                async with asyncio.timeout_at(deadline):
-                    request = await _classification_request_async(hooks, query)
-            except TimeoutError:
-                preflight_timeout("roster")
-                return None
-            except Exception:  # noqa: BLE001 — a roster fault must not fail a turn
-                logger.warning("classification: could not build the request", exc_info=True)
-                return None
-        if deadline is None:
+        request = await _request_once()
+        if request is None:
+            return None
+        if not is_shipped_service:
             return await _classification_call(service, request)
         # Synchronous candidate selection can outrun the timeout callback.
-        if loop.time() >= deadline:
+        if deadline is None or loop.time() >= deadline:
             preflight_timeout("roster")
             return None
+        # Foreground vendor POST gets its full `timeoutMs` from when the vendor
+        # call starts (after roster/shortlist preflight and native probe), so a
+        # slow cold preflight cannot starve and cancel the POST mid-flight.
+        # Detached Vertex keeps the original admission deadline (its budget is
+        # deliberately bounded by the native discovery window).
+        vendor_deadline = deadline if vertex else loop.time() + call_timeout_s
         recommendation = await service.recommend_resources(
-            replace(request, admitted_at=admitted), automatic=vertex, deadline=deadline
+            replace(request, admitted_at=admitted), automatic=vertex, deadline=vendor_deadline
         )
         _log_classification_cost(recommendation)
         return recommendation
@@ -4315,6 +4626,7 @@ async def _classification_recommendation(
         return await _recommend()
 
     wait_s = _classification_wait_s(hooks, service)
+
     # Pre-model-call bounded auto-attach (PR #5963 round-2 MAJOR-1/MAJOR-2): this
     # coroutine runs INSIDE ``_select_knowledge_block``'s ``asyncio.gather`` and
     # ``_make_system_blocks_provider`` reads ``goal_state.team_brief`` and freezes
@@ -4324,50 +4636,58 @@ async def _classification_recommendation(
     # budget miss the shielded task stays in ``classification_outstanding`` and
     # its late ``team:`` lines still render while ``team_suggestions_eligible``
     # holds (``_is_recommendation_eligible``), so no team pick is ever dropped.
+    def _roster_has_teams() -> bool:
+        reg = hooks.team_registry
+        if reg is None:
+            return False
+        try:
+            # `TeamRegistry.list_teams` defaults to a non-blocking refresh check
+            # and is already called from event-loop handlers (TUI `/team`).
+            return bool(reg.list_teams())
+        except Exception:  # noqa: BLE001 — roster fault defers to preflight
+            return True
+
+    def _pre_call_boundary_ready() -> bool:
+        probe = hooks.team_auto_attach_pre_call_ready
+        if probe is None:
+            return True
+        try:
+            return bool(probe())
+        except Exception:  # noqa: BLE001 — unknown boundary never arms
+            return False
+
     wants_auto_attach = bool(
         hooks.classification_team_auto_attach
         and hooks.classification_team_auto_attach_timeout_s > 0
-        and not hooks.classification_team_auto_attach_attempted
+        and not hooks.classification_team_auto_attach_succeeded
+        and hooks.classification_team_auto_attach_attempts < _MAX_TEAM_AUTO_ATTACH_ATTEMPTS
+        and task_id not in hooks.classification_team_auto_attach_task_ids
         and hooks.team_auto_attach is not None
         and _probe_team_suggestions_eligible(hooks.team_suggestions_eligible)
+        # Mid-turn steers / non-pre-call renders cannot attach synchronously:
+        # keep them on stock `waitMs` (never spend `attempts` or `task_ids`)
+        # while still offering `team` candidates via `team_suggestions_eligible`
+        # so late advisory `team:` lines continue to work.
+        and _pre_call_boundary_ready()
+        # An empty team roster can never produce a `team` candidate. Arming
+        # `teamAutoAttachTimeoutMs` there serialized preflight ahead of the
+        # non-armed `waitMs` return (preflight + waitMs instead of waitMs).
+        and _roster_has_teams()
     )
-    if wants_auto_attach:
-        # Arm ONLY when the exact request this classification sends carries ≥1
-        # ``team`` candidate. ``team`` tool presence (or a disagreeing probe) is
-        # not enough: an empty ``teams/`` store sends 0 team candidates, and the
-        # vendor's answer is validated against the request's question options,
-        # so no ``recommend_team`` pick can ever arrive — widening the wait there
-        # only dead-waits ``teamAutoAttachTimeoutMs`` (+~1 s per chat on users
-        # with no teams). Build the request ONCE here and hand it to ``_recommend``
-        # so ``_classification_request``/``shortlist`` still run once on cold path.
+    pre_abort_sig: Any | None = None
+    if wants_auto_attach and hooks.team_auto_attach_abort_signal is not None:
         try:
-            async with asyncio.timeout_at(deadline):
-                opening_request = await _classification_request_async(hooks, query)
-        except TimeoutError:
-            preflight_timeout("roster")
-            return None
-        except Exception:  # noqa: BLE001 — a roster fault must not fail a turn
-            logger.warning("classification: could not build the request", exc_info=True)
-            return None
-    auto_attach_attempt = wants_auto_attach and any(
-        getattr(candidate, "kind", None) == "team"
-        for candidate in (opening_request.candidates if opening_request is not None else ())
-    )
-    if auto_attach_attempt:
-        # Arm at-most-once immediately: a later render of this same opening task
-        # must never pay a second extended pre-call wait or attach attempt.
-        hooks.classification_team_auto_attach_attempted = True
-        # Cap by the classifier call's own deadline (``timeoutMs``): past its
-        # deadline a service cannot answer, so ``teamAutoAttachTimeoutMs=5000``
-        # on a 200 ms call must still stop waiting at ~200 ms, not 5 s.
-        timeout_s = hooks.classification_team_auto_attach_timeout_s
-        effective_wait_s = (
-            min(max(wait_s, timeout_s), _classification_deadline_s(service))
-            if service is not None
-            else max(wait_s, timeout_s)
-        )
-    else:
-        effective_wait_s = wait_s
+            pre_abort_sig = hooks.team_auto_attach_abort_signal()
+        except Exception:  # noqa: BLE001 — signal probe fault must not fail a turn
+            pre_abort_sig = None
+    if (
+        wants_auto_attach
+        and pre_abort_sig is not None
+        and bool(getattr(pre_abort_sig, "aborted", False))
+    ):
+        # Pre-aborted signal: never spawn or dead-wait on a classification call.
+        return None
+
     task = asyncio.create_task(_probe_then_call())
     hooks.classification_outstanding.append(_OutstandingClassification(task, task_id))
     _prune_outstanding(hooks)
@@ -4375,13 +4695,42 @@ async def _classification_recommendation(
     def _cancel_classification_call() -> None:
         # A cancelled opening turn (task cancel OR session.abort) ends the WORK,
         # not just the wait: stop burning vendor tokens and drop the task from
-        # harvest. Shared by outer CancelledError and AbortSignal abort branches.
+        # harvest. Cancelling `task` also cancels its in-flight `_request_once`.
         task.cancel()
         hooks.classification_outstanding = [
             outstanding
             for outstanding in hooks.classification_outstanding
             if outstanding.task is not task
         ]
+
+    # One admission-anchored pre-call budget covering preflight AND vendor answer
+    # (never preflight + timeout, never a separate preflight await before `task`,
+    # and racing `abort_sig` during preflight too). `task` calls `_request_once`
+    # once, so the request is still built exactly once. `team` candidates are
+    # guaranteed non-empty-eligible here (`team_suggestions_eligible` + non-empty
+    # roster); a `team` pick can only arrive if `team` rows were shortlisted.
+    arm_window_s = min(max(wait_s, hooks.classification_team_auto_attach_timeout_s), call_timeout_s)
+    pre_call_deadline = admitted + arm_window_s
+    auto_attach_attempt = wants_auto_attach
+    pre_call_deadline = pre_call_deadline if auto_attach_attempt else None
+    if auto_attach_attempt:
+        # At most one armed window per task_id, bounded per session; NOT a
+        # permanent once-per-session burn when preflight/timeout/no-pick missed.
+        hooks.classification_team_auto_attach_attempted = True
+        hooks.classification_team_auto_attach_attempts += 1
+        hooks.classification_team_auto_attach_task_ids.add(task_id)
+        if len(hooks.classification_team_auto_attach_task_ids) > 32:
+            hooks.classification_team_auto_attach_task_ids = set(
+                list(hooks.classification_team_auto_attach_task_ids)[-16:]
+            )
+        timeout_s = hooks.classification_team_auto_attach_timeout_s
+        effective_wait_s = (
+            min(max(wait_s, timeout_s), call_timeout_s)
+            if service is not None
+            else max(wait_s, timeout_s)
+        )
+    else:
+        effective_wait_s = wait_s
 
     def _log_wait_timeout() -> None:
         # NOT a failure and NOT an empty answer: whatever the budgeted task is doing —
@@ -4409,8 +4758,12 @@ async def _classification_recommendation(
         except asyncio.CancelledError:
             # A cancelled TURN is a user's cancel, and they mean the WORK is over, not
             # merely that this turn stopped waiting. (Review round 2, NIT 1.)
+            # An inner helper task cancelled on its own is not an outer turn cancel.
+            cur = asyncio.current_task()
             _cancel_classification_call()
-            raise
+            if cur is not None and cur.cancelling():
+                raise
+            return None
         except Exception:  # noqa: BLE001 — the layer may never fail a turn (§4)
             logger.warning("classification: recommendation failed", exc_info=True)
             return None
@@ -4444,8 +4797,14 @@ async def _classification_recommendation(
         atask: asyncio.Task[Any] | None = None
         aborted_during_wait = False
         try:
+            # Bound by admission-anchored pre_call_deadline (never preflight + timeout).
+            remaining_wait_s = (
+                max(0.0, pre_call_deadline - loop.time())
+                if pre_call_deadline is not None
+                else effective_wait_s
+            )
             wtask = asyncio.create_task(
-                asyncio.wait_for(asyncio.shield(task), timeout=effective_wait_s)
+                asyncio.wait_for(asyncio.shield(task), timeout=remaining_wait_s)
             )
             abort_awaitable: Any = None
             if callable(abort_wait):
@@ -4470,9 +4829,13 @@ async def _classification_recommendation(
             # Outer task cancellation (`prompt_task.cancel()`) still propagates
             # `CancelledError` — distinct from `session.abort()`, which only sets
             # `abort_sig` and must NOT raise here so `Session.prompt` can reach
-            # its normal pre-dispatch abort handling.
+            # its normal pre-dispatch abort handling. An inner `wtask` cancel is
+            # likewise not an outer turn cancel.
+            cur = asyncio.current_task()
             _cancel_classification_call()
-            raise
+            if cur is not None and cur.cancelling():
+                raise
+            return None
         except Exception:  # noqa: BLE001 — the layer may never fail a turn (§4)
             logger.warning("classification: recommendation failed", exc_info=True)
             return None
@@ -4494,8 +4857,11 @@ async def _classification_recommendation(
             _log_wait_timeout()
             return None
         except asyncio.CancelledError:
+            cur = asyncio.current_task()
             _cancel_classification_call()
-            raise
+            if cur is not None and cur.cancelling():
+                raise
+            return None
         except Exception:  # noqa: BLE001 — the layer may never fail a turn (§4)
             logger.warning("classification: recommendation failed", exc_info=True)
             return None
@@ -4526,7 +4892,8 @@ async def _classification_recommendation(
             # skill/guide rows render and ``_is_recommendation_eligible`` decides
             # the ``team:`` line (suppressed iff attached, rendered if declined).
             try:
-                hooks.team_auto_attach(team_name, query)
+                if hooks.team_auto_attach(team_name, query):
+                    hooks.classification_team_auto_attach_succeeded = True
             except Exception:  # noqa: BLE001 — attach callback never breaks classification
                 logger.warning(
                     "classification: team auto-attach callback failed; continuing",
@@ -5275,6 +5642,33 @@ def _select_accepts_eligible(select_fn: Any) -> bool:
     return any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values())
 
 
+# Design notes:
+# Render §7's advisory block for ONE recommendation, or ``""``.
+#
+# THE WIRING RENDERS THIS, not the package's ``render_block``, and dedupe is
+# the whole reason: dropping what the prompt already contains needs to know
+# what the embedder selected and what the MCP catalogue already advertises, and
+# the wiring is the only layer that knows either. The package keeps its own
+# renderer for callers with nothing to dedupe against.
+#
+# Anything already selected is dropped rather than demoted: a line telling the
+# model to read what the skills block has just told it to read immediately is
+# noise that costs context and teaches nothing.
+#
+# ``already`` is the SAME test one step further out: resources an earlier
+# section of THIS prompt already carries. A render can combine earlier advice
+# for this task (or legacy unknown ownership) with newly arrived advice. The
+# shared ``limit`` — the cap minus what has already been spent — keeps the
+# combined output inside ``maxRecommendations`` instead of doubling it.
+#
+# ``rendered_urls`` comes back through an OUT-LIST rather than a tuple return, and
+# the reason is outside this module: ``tests/unit/classification/test_block_parity.py``
+# compares this function's return value against the package's ``render_block`` line
+# for line, and that comparison is worth more than a tidier signature. The caller
+# needs the difference between what the recommendation CARRIED and what survived the
+# dedupe or the cap — that is what feeds ``carried`` for the next answer in the same
+# prompt — and this is how it learns it.
+#
 def _classification_block(
     hooks: _KnowledgeHooks,
     recommendation: Any,
@@ -5511,6 +5905,29 @@ async def _peer_recommendation(
     return _DeterministicRecommendation(resources=resources)
 
 
+# Design notes:
+# Reuse routing within a task, refresh for a new task or compaction row.
+#
+# ``task_id`` is an admitted user or peer row identity, never a tool-step ID, so
+# long tool loops pay one selection while a new task can discover different
+# guidance. Production Session appends changes after history instead of
+# changing the system prefix. Legacy callers omitting task_id retain their
+# compaction-only selection contract. ``cwd`` supports skill globs.
+#
+# The classification layer rides the SAME cadence (docs/design/
+# classification-layer.md §7): this function already runs once per admitted
+# user message per ``task_id`` + ``compaction_id``, which is exactly the
+# once-per-message cadence the layer wants, so it needs no freeze machinery of
+# its own. Its call is gathered with the selection below, its block is appended
+# after the catalogue, and when it is off, unavailable, unanswered or empty the
+# joined block is byte-identical to what this function returned before the
+# layer existed (asserted in ``tests/unit/test_session_factory_classification.py``).
+#
+# The turn only WAITS ``values.classification.waitMs`` for the answer. An answer
+# that arrives later can re-render this block for its own task, not a new user
+# task. The harness journals the change as a ``[session-state]`` update without
+# rewriting the cached prefix.
+#
 async def _select_knowledge_block(
     hooks: _KnowledgeHooks,
     query: str,
@@ -5549,15 +5966,26 @@ async def _select_knowledge_block(
     # provider (``_frozen_knowledge_query``) because the provider decides whether a
     # query is even handed over, and invalidating after that decision would re-render
     # the block with nothing selected.
+    if cwd and cwd != hooks.cwd:
+        hooks.cwd = cwd
     fingerprint = _refresh_knowledge_freshness(hooks, skills_read)
-    # Harvest before the freeze: an answer for THIS task needs to break it, but
-    # an answer for a superseded task isn't part of the prompt we're building.
+    # Harvest before the freeze: an answer for THIS task needs to break it, and
+    # a team-only carry from an earlier prompt of this still-early unteamed chat
+    # must reach this render too. A flip in team eligibility also breaks freeze
+    # so an attached/detached/refused team never leaves a stale `team:` line.
+    team_ok_now = _probe_team_suggestions_eligible(hooks.team_suggestions_eligible)
+    pending_before = len(hooks.classification_pending)
     arrived_in_turn = _harvest_classification(hooks, task_id=task_id)
+    harvested_now = len(hooks.classification_pending) > pending_before
     if (
         hooks.frozen_block is not None
         and hooks.frozen_compaction_id == compaction_id
         and hooks.frozen_task_id == task_id
+        and hooks.frozen_team_eligible == team_ok_now
         and not arrived_in_turn
+        # Legacy renders without `task_id` keep the historical compaction-only
+        # freeze (their pending answers wait for a compaction-key change).
+        and not (harvested_now and task_id is not None)
     ):
         return hooks.frozen_block
     # THIS MESSAGE ALREADY HAS ITS ANSWER — now, or on an earlier render of the same
@@ -5568,7 +5996,7 @@ async def _select_knowledge_block(
     already_answered = arrived_in_turn or (
         task_id is not None and hooks.classification_answered_task_id == task_id
     )
-    if arrived_in_turn and hooks.frozen_task_id == task_id and not query.strip():
+    if (arrived_in_turn or harvested_now) and hooks.frozen_task_id == task_id and not query.strip():
         # AN IN-TURN ANSWER SUPERSEDES THE FREEZE, so everything below must reproduce the
         # block the freeze replaced — with the same query. The provider decided this render
         # was unchanged and handed ``""``; the query that actually selected the frozen block
@@ -5598,6 +6026,7 @@ async def _select_knowledge_block(
         hooks.frozen_compaction_id = compaction_id
         hooks.frozen_task_id = task_id
         hooks.frozen_query = query
+        hooks.frozen_team_eligible = team_ok_now
         hooks.knowledge_fingerprint = fingerprint
         hooks.superseded_block = ""
         return hooks.frozen_block
@@ -5833,6 +6262,7 @@ async def _select_knowledge_block(
     hooks.frozen_compaction_id = compaction_id
     hooks.frozen_task_id = task_id
     hooks.frozen_query = query
+    hooks.frozen_team_eligible = team_ok_now
     # The block is now the truth at THIS fingerprint, so the next tree change is what
     # re-opens it. Recorded after the render, never before: a render that raised must
     # not claim it captured the new tree. The parked previous render is dropped HERE
@@ -5905,6 +6335,50 @@ class _SessionPlan:
     session_lease: Any | None = None
 
 
+# Design notes:
+# Build the per-turn system-prompt closure.
+#
+# Semantic routing refreshes only at admitted user/compaction boundaries.
+# Unchanged desired blocks reuse a small immutable snapshot. Session persists
+# its initial prefix and journals later state changes at the conversation
+# tail; inspecting this closure directly remains read-only.
+#
+# ``goal_state`` is the SAME holder the session facade exposes through
+# ``set_goal``, which is how a ``/goal`` edit reaches the next model step's
+# prompt without rebuilding the session. ``variable_store`` is the same
+# store the session injects into every tool context, so a ``/credential``
+# store reaches the next turn's ``<session-credentials>`` block the same
+# way.
+#
+# ``user_instructions`` is captured once by the caller and closed over
+# rather than re-read here: it lands in the byte-stable head block, so
+# re-reading the file per turn would let a mid-session edit silently
+# invalidate the whole cached prefix. Editing the file takes effect on
+# the next session, which is also what makes a session's prompt reproducible.
+#
+# ``language_line`` (SYS1) obeys the same capture-once contract, and for the
+# same reason: it rides the stable head block, so the language resolved at
+# session start is the session's language for its lifetime. A `language`
+# settings change takes effect at the next session (or the next stable-prefix
+# rebuild), never mid-session — rewriting it mid-session would reprice the
+# cached prefix from a settings edit nobody asked to be prompt-interrupting.
+#
+# ``session_id`` is captured ONCE, like the two strings above and for the
+# same reason: it rides the env block, so re-reading it per turn could not
+# produce a different answer anyway.
+#
+# A FORK passes its own id here like any other session — ``_prepare`` has no
+# fork branch. What differs is the INHERITED prefix: a fork loads the
+# parent's frozen ``system_prefix`` byte-for-byte (``session/session.py``),
+# so the wire block keeps the PARENT's ``Session ID`` line (and the parent's
+# provider cache still hits), while the fork's own id reaches the same
+# request as a ``[session-state] ## Environment`` delta. That residual is
+# deliberate and pinned by
+# ``test_a_fork_keeps_the_parent_id_in_its_prefix_and_journals_its_own``:
+# until the next prefix epoch the authoritative block names the parent while
+# ``sessions`` marks the fork's own row, and the state record is the newer
+# authority — it is in context before the first model call.
+#
 def _make_system_blocks_provider(
     tools: list[AgentTool],
     transcript: Any,
@@ -5975,6 +6449,8 @@ def _make_system_blocks_provider(
     # machine from a timer no one asked for. Also published on the provider
     # below, so ``Session._reconcile_tool_inventory`` renders the inventory
     # note from the SAME answer instead of probing again.
+    if cwd is not None:
+        hooks.cwd = str(cwd)
     from local_operator.prompts_api import host_capability_probes
 
     host_has_browser, host_has_console = host_capability_probes()
@@ -6075,6 +6551,8 @@ def _make_system_blocks_provider(
             hooks.frozen_block is not None
             and hooks.frozen_task_id == task_id
             and hooks.frozen_compaction_id == compaction_id
+            and hooks.frozen_team_eligible
+            == _probe_team_suggestions_eligible(hooks.team_suggestions_eligible)
         )
         query = "" if unchanged or peer is not None else _latest_user_query(transcript)
         if not unchanged:
@@ -6277,6 +6755,35 @@ def _make_system_blocks_provider(
     return provider
 
 
+# Design notes:
+# Pick where this session's JSONL transcript lives (CL-02).
+#
+# ``--resume <id>`` wins over every rule below: it names an existing session
+# directory, and reusing it is what makes the transcript replay (the same
+# mechanism ``--train`` uses for an agent directory).
+#
+# The THIRD element is ``is_new``: this call brings a SESSION directory into
+# existence — a conversation the operator has not been using. It is returned
+# rather than recomputed by the caller because only this frame sees the directory
+# at the moment before anything creates it — the adopt branch below creates it
+# itself, and the lease the caller takes creates it too, so a `not path.exists()`
+# read one frame later answers "no" for every session (review round 3, F1: that is
+# exactly how the escape stamp silently never fired on the phone's first message
+# and the desktop draft). `False` for an ``agents/`` directory, which is not a
+# session at all and which the branch below may well create itself (review round
+# 4, F4: the wording is "a session directory", not "any directory").
+#
+# Legacy ``--train`` semantics:
+#
+# - named agent + ``--train`` -> the agent's own directory, so history is
+#   replayed at startup and appended after each turn;
+# - named agent WITHOUT ``--train`` -> an ephemeral per-session directory:
+#   history is neither replayed from nor appended to the agent dir;
+# - no agent but ``--train`` -> the registry's autosave agent (legacy
+#   ``create_autosave_agent`` semantics);
+# - otherwise an ephemeral per-session directory under ``sessions/``: the
+#   default agent must not persist its session.
+#
 def _transcript_dir_and_agent_id(
     agent: AgentData | None, args: argparse.Namespace, agent_registry: AgentRegistry
 ) -> tuple[Path, str, bool]:
@@ -6601,6 +7108,31 @@ def _write_store_maintenance_stamp(config_dir: Path, pass_names: list[str]) -> N
         raise
 
 
+# Design notes:
+# Run the eight idempotent store passes under one daemon-owned lock.
+#
+# Separate runtime processes can start more than the 0.75-second idle delay
+# apart, so mutual exclusion alone does not suppress their duplicate walks.
+# A versioned 60-second completion stamp coalesces a launch burst; cleanup
+# and orphan-group reaping may consequently wait up to 60 seconds after a
+# completed sweep. A crash or any failed pass writes no fresh stamp, so the
+# next launch retries — and so does a pass that STOOD DOWN mid-walk because
+# this process is leaving: the five store-walking passes check the stop once
+# per directory and RETURN their partial count rather than raising, so what
+# refuses the stamp is the guard on the sequence below
+# (``all_passes_succeeded and not stop.is_set()``). That is the same event
+# read at the end, which is why a walk that left early can never publish a
+# completed sequence, and why no separate "was this pass partial" state is
+# needed here. The sidecar backfills use atomic/idempotent
+# writes and the analytics rollup advances only over committed days, making an
+# interrupted sequence safe to resume.
+#
+# The lock is acquired after the idle window and before reading the stamp,
+# then held through all serial passes and the atomic stamp replace. No
+# ``to_thread`` call is used: this function runs in one dedicated daemon
+# thread so a blocked filesystem callback cannot become a default-executor
+# worker that ``Runner.close`` waits to join for up to five minutes.
+#
 def _run_store_maintenance(
     config_manager: ConfigManager,
     config_dir: Path,
@@ -7869,6 +8401,31 @@ def _collapse_sdk_missing_failures(
     return failures
 
 
+# Design notes:
+# Tell the front end that ``mcp_startup`` moved.
+#
+# Shared by the wiring's three completion points — the two degradation
+# arms (no MCP layer; discovery raised) and the gate snapshot — because a
+# deferred-boot TUI learns about ALL of them the same way: it installed
+# its sink while the manager was still absent and needs exactly one
+# nudge per outcome to re-run its wiring and report.
+#
+# A VIEWER is a front end too, and it is told through the frontend-state
+# push rather than through a sink: a runtime child has no in-process app to
+# call (``_on_mcp_startup_settled`` is None there), so this is the only hop
+# the outcome has toward the screen. It has to happen in the arms WITHOUT a
+# manager as well — when discovery raises or the MCP layer cannot import, the
+# function returns before ``attach_mcp_dispose`` (which is what normally
+# refreshes the store for the manager arm), so a viewer bound before the
+# wiring keeps the empty outcome it was seeded with and never learns a round
+# ran at all. Measured on the deferred path with discovery raising: 0 pushes
+# carrying ``mcp_startup`` in the 3 s after the wiring, against a viewer told
+# correctly by the same code on the eager path.
+#
+# Guarded like the settle path's own lookup: a session without a sink
+# (headless, an unadopted session) is the normal case, and a sink that raises
+# must never take the wiring down with it.
+#
 def _fire_mcp_sink(session: Session) -> None:
     """Tell the front end that ``mcp_startup`` moved.
 
@@ -7918,6 +8475,28 @@ def _fire_mcp_sink(session: Session) -> None:
             logger.warning("MCP outcome refresh of the frontend store failed", exc_info=True)
 
 
+# Design notes:
+# ``candidates`` narrowed to the keyword arguments ``callee`` accepts.
+#
+# **Why narrow rather than pass.** ``discover_and_load_mcp_tools`` grew the
+# additive ``secret_base``/``register_secret`` seam, and this repo patches
+# discovery with the pre-seam signature (``(cwd, auth_store=None)``) in about
+# twenty places: passing the keywords unconditionally turned every one of those
+# doubles into a ``TypeError``, which ``wire_mcp_into_session``'s degradation
+# handler then reported as "no MCP tools" — silent, and 22 tests red on the PR
+# head (QA Q3). The same shape reaches any embedder's own discovery wrapper, so
+# the seam tolerates a callee that predates it instead of demanding it grow two
+# parameters: a callee declaring both names (the real function) gets both, a
+# callee taking ``**kwargs`` gets both, and a pre-seam callee gets exactly the
+# call it was written for.
+#
+# What that costs is stated rather than implied: for such a callee the seam is
+# NOT applied, so its manager resolves against the process config dir and
+# registers no redaction sink. That is correct for a double (which returns its
+# own canned result and builds no manager) and is why the fallback is a
+# signature probe rather than a ``try``/``except TypeError`` retry — a retry
+# would also swallow a ``TypeError`` raised from inside the real discovery.
+#
 def _accepted_kwargs(callee: Callable[..., Any], **candidates: Any) -> dict[str, Any]:
     """``candidates`` narrowed to the keyword arguments ``callee`` accepts.
 

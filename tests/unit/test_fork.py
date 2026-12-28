@@ -44,11 +44,13 @@ from local_operator.resume import (
     ATTACHMENT_SIDECAR_NAME,
     ORIGIN_FORK,
     ORIGIN_SUBAGENT,
+    TEAM_SUGGESTION_LATCH_SIDECAR_NAME,
     TITLE_SIDECAR_NAME,
     TRANSCRIPT_NAME,
     is_user_session,
     live_runtime_pid,
     mark_session_origin,
+    read_team_suggestion_latches,
     recent_sessions,
     session_origin,
 )
@@ -216,6 +218,32 @@ class TestTheCloneItself:
         both inherited and excluded, and a rename that broke that would be
         invisible until a fork misbehaved."""
         assert not set(COPIED_SIDECARS) & set(EXCLUDED_SIDECARS)
+        assert TEAM_SUGGESTION_LATCH_SIDECAR_NAME in COPIED_SIDECARS
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            {"ever_attached": True, "declined": True},
+            {"ever_attached": True, "declined": False},
+        ],
+    )
+    def test_team_suggestion_latch_sidecar_is_copied_verbatim_to_fork(
+        self, tmp_path: Path, payload: dict[str, bool]
+    ) -> None:
+        import json
+
+        parent = _seed_parent(tmp_path)
+        raw = json.dumps(payload).encode("utf-8")
+        (parent / TEAM_SUGGESTION_LATCH_SIDECAR_NAME).write_bytes(raw)
+
+        fork_id = fork_session(tmp_path, PARENT_ID)
+        fork_dir = tmp_path / "sessions" / fork_id
+
+        assert (fork_dir / TEAM_SUGGESTION_LATCH_SIDECAR_NAME).read_bytes() == raw
+        assert read_team_suggestion_latches(fork_dir) == (
+            payload["ever_attached"],
+            payload["declined"],
+        )
 
 
 class TestProvenance:
