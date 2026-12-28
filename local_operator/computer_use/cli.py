@@ -26,6 +26,13 @@ import sys
 from pathlib import Path
 from typing import Any
 
+#: Human phrasing for companion locations discovered outside the staged default.
+_STAGED_SOURCE_NOTES: dict[str, str] = {
+    "env": "from LOCAL_OPERATOR_COMPUTER_BIN",
+    "appimage": "bundled with the desktop AppImage",
+    "install": "bundled with the installed desktop app",
+}
+
 
 def _print_json(payload: dict[str, Any]) -> None:
     print(json.dumps(payload, indent=2, ensure_ascii=False))
@@ -40,20 +47,29 @@ def _status_snapshot(root: Path | None = None) -> dict[str, Any]:
         ComputerHostClient,
         ComputerHostError,
         ComputerHostUnreachable,
-        default_staged_companion_path,
+        companion_path_candidates,
+        discover_companion_path,
         verify_staged_companion,
     )
 
     liv, record = state_store.liveness(root)
-    staged_path = default_staged_companion_path()
-    probe = verify_staged_companion(staged_path) if staged_path.exists() else None
+    candidates = companion_path_candidates()
+    staged_path = discover_companion_path()
+    staged_source = next(
+        (candidate.source for candidate in candidates if candidate.path == staged_path),
+        "staged",
+    )
+    staged_exists = staged_path.exists()
+    probe = verify_staged_companion(staged_path) if staged_exists else None
     result: dict[str, Any] = {
         "liveness": liv.value,
         "state_path": str(state_store.state_path(root)),
         "host": record.model_dump(mode="json") if record is not None else None,
         "staged": {
             "path": str(staged_path),
-            "exists": staged_path.exists(),
+            "exists": staged_exists,
+            "source": staged_source,
+            "searched": [str(candidate.path) for candidate in candidates],
             "verified": probe.ok if probe is not None else False,
             "version": probe.version if probe is not None else "",
             "bundle_id": probe.bundle_id if probe is not None else "",
@@ -94,10 +110,20 @@ def _cmd_status(args: argparse.Namespace) -> int:
             else f"unverified ({staged['error']})"
         )
         print(f"Staged companion: {staged['path']} [{status_str}]")
+        source_note = _STAGED_SOURCE_NOTES.get(str(staged.get("source", "")))
+        if source_note:
+            print(f"Companion source: {source_note}")
         if staged.get("cdhash"):
             print(f"Code hash (cdhash): {staged['cdhash']}")
     else:
         print(f"Staged companion: not installed ({staged['path']})")
+        other_locations = [path for path in staged.get("searched", []) if path != staged["path"]]
+        if other_locations:
+            print(f"  Also searched: {', '.join(other_locations)}")
+        print(
+            "  Launch the Local Operator desktop app so it stages the companion here, "
+            "or set LOCAL_OPERATOR_COMPUTER_BIN to point at one directly."
+        )
 
     host = snap.get("host")
     if host:
@@ -131,12 +157,10 @@ def _cmd_start(args: argparse.Namespace) -> int:
     from local_operator.computer_use.backend import (
         ComputerHostClient,
         ComputerHostUnreachable,
-        default_staged_companion_path,
+        discover_companion_path,
     )
 
-    companion_path = (
-        Path(args.path) if getattr(args, "path", None) else default_staged_companion_path()
-    )
+    companion_path = Path(args.path) if getattr(args, "path", None) else discover_companion_path()
 
     async def _launch() -> Any:
         async with ComputerHostClient(staged_path=companion_path) as client:
@@ -233,16 +257,26 @@ def launch_permissions_wizard(companion_path: Path | None = None) -> tuple[bool,
     """Verify and open the native companion permissions wizard.
 
     Returns ``(ok, message)`` so both ``lop computer permissions --wizard`` and
-    ``lop permissions wizard`` share one deterministic return contract.
+    ``lop permissions wizard`` share one deterministic return contract. The
+    drag-to-Settings wizard is a macOS TCC affordance: the Linux/Windows
+    companion has no wizard flag and would start a daemon instead, so those
+    platforms refuse truthfully and point at the live permission status.
     """
+    if sys.platform != "darwin":
+        return (
+            False,
+            "The permissions wizard is macOS-only: this platform has no OS permission "
+            "prompts to grant. Run 'lop computer permissions' for the live permission "
+            "status and 'lop computer start' to launch the companion.",
+        )
     from local_operator.computer_use.backend import (
         companion_executable_for,
-        default_staged_companion_path,
+        discover_companion_path,
         should_launch_via_macos_open,
         verify_staged_companion,
     )
 
-    target = companion_path or default_staged_companion_path()
+    target = companion_path or discover_companion_path()
     probe = verify_staged_companion(target)
     if not probe.ok:
         return (False, f"Cannot open permissions wizard: {probe.error} ({target})")
