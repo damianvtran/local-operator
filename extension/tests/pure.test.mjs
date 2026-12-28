@@ -982,25 +982,26 @@ test("every wire method has a worker handler", async () => {
   assert.deepEqual(missing, [], `wire methods with no handler: ${missing}`);
 });
 
-// `hover` and `press` need trusted Input.dispatch{Mouse,Key}Event, which Chrome
-// drops on the extension's intentionally-inactive tab (see the constraint in
-// commands/input.ts). They are desktop-only, and the extension must therefore
-// neither serve nor ADVERTISE them: `capabilities` is derived from HANDLERS, so a
-// handler added here would make the harness send them to a host that can only
-// fake them in-page. Keep this test until a measured safe mechanism exists.
-test("the extension serves neither hover nor press (desktop-only)", async () => {
+// `hover` still needs trusted compositor pointer hit-testing, which Chrome
+// drops on the extension's intentionally-inactive tab. `press` and rich-text
+// `type` instead use CDP `Input.dispatchKeyEvent` (keyboard delivery to the
+// focused DOM element, measured working on inactive tabs with focus emulation)
+// and `paste` dispatches a page-level paste event, so all three are served.
+test("only hover is desktop-only; press and paste are served by the extension", async () => {
   const generated = await readFile(new URL("../src/protocol.gen.ts", import.meta.url), "utf8");
   const union = generated.match(/export type DesktopOnlyMethod = ([^;]+);/);
   assert.ok(union, "protocol.gen.ts must declare the DesktopOnlyMethod union");
   const desktopOnly = [...union[1].matchAll(/'([^']+)'/g)].map((m) => m[1]);
-  for (const method of ["hover", "press"]) {
-    assert.ok(desktopOnly.includes(method), `${method} must be generated as desktop-only`);
+  assert.ok(desktopOnly.includes("hover"), "hover must be generated as desktop-only");
+  for (const method of ["press", "paste"]) {
+    assert.ok(!desktopOnly.includes(method), `${method} must NOT be generated as desktop-only`);
   }
   const worker = await readFile(new URL("../src/worker.ts", import.meta.url), "utf8");
   const table = worker.match(/const HANDLERS[\s\S]*?=\s*\{([\s\S]*?)\n\};/);
   assert.ok(table, "worker.ts must declare the HANDLERS table");
-  for (const method of ["hover", "press"]) {
-    assert.doesNotMatch(table[1], new RegExp(`^\\s{2}${method}\\s*[,:]`, "m"), `${method} has a handler`);
+  assert.doesNotMatch(table[1], /^\s{2}hover\s*[,:]/m, "hover has a handler");
+  for (const method of ["press", "paste"]) {
+    assert.match(table[1], new RegExp(`^\\s{2}${method}\\s*[,:]`, "m"), `${method} has no handler`);
   }
 });
 

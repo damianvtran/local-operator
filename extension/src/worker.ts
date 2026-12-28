@@ -7,7 +7,7 @@ import {
   submitSignedDecision,
 } from "./commands/access";
 import { close, goto, open, status, tabs } from "./commands/nav";
-import { click, typeText } from "./commands/input";
+import { click, paste, press, typeText } from "./commands/input";
 import { readPage } from "./commands/read";
 import { withSurfaceOriginGate } from "./surface-origin";
 import { screenshot } from "./commands/shot";
@@ -60,6 +60,8 @@ const HANDLERS: Record<
   screenshot,
   click,
   type: typeText,
+  press,
+  paste,
   select: selectOptions,
   close,
   status,
@@ -489,8 +491,19 @@ function codeFor(code: string): ErrorCode {
 async function announceCapabilities(target?: WebSocket): Promise<void> {
   const version = chrome.runtime.getManifest().version;
   const disabled = await disabledCapabilities();
-  const methods = Object.keys(HANDLERS).filter(
-    (method) => !hasConsentSwitch(method) || !disabled.includes(method),
+  // Capability TOKENS (`rich_text_input`, `press_chord`) ride the same
+  // `methods` array beside wire method names: they are not RPC methods and so
+  // never enter HANDLERS, but `capabilities.serves(token)` on the harness side
+  // checks membership in this list to learn which parameter contracts this
+  // build understands (same convention as desktop's `press_chord`).
+  const methods = Array.from(
+    new Set([
+      ...Object.keys(HANDLERS).filter(
+        (method) => !hasConsentSwitch(method) || !disabled.includes(method),
+      ),
+      "rich_text_input",
+      "press_chord",
+    ]),
   );
   const frames: ExtensionEvent[] = [
     // `capabilities` FIRST, and the order is load-bearing (round-1 Q3). A reader

@@ -1,0 +1,18 @@
+{
+  "relay.usage_runout.runout_eta": {
+    "role": "inline run-out hint on a quota window row",
+    "tone": "concise, factual, estimated",
+    "maxCells": 18,
+    "note": "Inline quota exhaustion ETA, e.g. 'out in ~1h5m' (short for 'runs out of quota in ~1h5m', NOT leaving/going out). {value} is a duration from now (never a clock time). Keep the '~' immediately before {value} (or natural equivalent) so it reads as approximate duration remaining at current burn. Keep the verb phrase parallel to 'resets in' and clearly distinct from 'resets in'; never translate as reset. Aim for <=14 display cells at {value}='1h5m'; max 18.",
+    "placeholders": {
+      "value": "Preformatted remaining time until projected quota exhaustion, e.g. '2h40m' or '3d4h'."
+    }
+  },
+  "relay.usage_runout.runout_hint_title": {
+    "role": "hover tooltip / accessibility title explaining the run-out hint",
+    "tone": "plain, clarifying",
+    "maxCells": 80,
+    "note": "Tooltip/title attribute on the inline quota exhaustion hint (never rendered as a separate visible line) stating plainly that it is the projected time until quota runs out at current burn rate, not the reset time. Keep both the burn-rate assumption and the 'not the reset time' distinction explicit.",
+    "placeholders": {}
+  }
+}

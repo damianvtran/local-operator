@@ -1,5 +1,14 @@
 import { locatorSuggestions, parseLocator, resolveLocator } from "../driver/ax-locator";
-import { BridgeCommandError, cdp, requireSurface } from "../cdp";
+import { describeRefusedKey, parsePressChord } from "../driver/press-chord";
+import {
+  DEFAULT_TYPE_BUDGET_S,
+  FOCUS_CARET_FUNCTION,
+  FOCUS_RETAINED_FUNCTION,
+  buildKeyBatches,
+  countCodePoints,
+  normalizeTypeText,
+} from "../driver/rich-text-keys";
+import { BridgeCommandError, cdp, cdpInputBatch, requireSurface } from "../cdp";
 import { withOriginGate } from "../origins";
 import { CHROME_API_DEADLINE_MS, deadline, settle } from "../settle";
 import { getRefs, surfaceToken, type StoredSurface } from "../state";
@@ -28,6 +37,7 @@ async function callOnNode<T>(
     functionDeclaration,
     arguments: args.map((value) => ({ value })),
     returnByValue: true,
+    awaitPromise: true,
   });
   return out.result?.value as T;
 }
@@ -175,11 +185,14 @@ export async function backendNodeIdForSelector(surface: StoredSurface, selector:
   return backendNodeId;
 }
 
-// The click/type paths drive the resolved node directly rather than computing
-// a viewport point for Input.dispatchMouseEvent: the agent tab is inactive, and
-// current Chrome drops synthetic compositor input on a hidden tab, so a
-// coordinate-based click never fired (finding A9). Node-level dispatch through
-// our own debugger session is what actually works there.
+// The click path drives the resolved node directly rather than computing a
+// viewport point for Input.dispatchMouseEvent: the agent tab is inactive, and
+// current Chrome drops synthetic compositor mouse input on a hidden tab (finding
+// A9). Keyboard input is different: CDP Input.dispatchKeyEvent is delivered to
+// the focused DOM element, not hit-tested by the compositor, and reaches an
+// inactive tab with transient focus emulation on (measured on Chrome 159 with
+// ProseMirror). `press` and rich-text `type` therefore use trusted keyboard
+// events and never activate the tab; only `hover` stays desktop-only.
 
 export async function click(
   params: Record<string, unknown>,
@@ -222,15 +235,10 @@ export async function click(
       // sequence dispatched at the element, which reliably fires handlers and
       // default actions (link navigation, form submit) on a background tab.
       // This runs in the page via OUR debugger session, not injected page
-      // script, keeping it same-origin and agent-scoped.
-      //
-      // The same constraint is why this build serves NEITHER `hover` NOR `press`
-      // (both are DESKTOP_ONLY_METHODS in protocol.py): both need trusted
-      // Input.dispatch{Mouse,Key}Event, which is dropped here, and the in-page
-      // substitute above fires handlers but not CSS :hover or a key's default
-      // action. A lookalike that reports success while :hover never applied is
-      // worse than a typed refusal, and activating the tab to make real input
-      // land would break the no-focus-steal guarantee.
+      // script, keeping it same-origin and agent-scoped. `hover` stays
+      // desktop-only because synthetic mouse movement cannot set CSS :hover on
+      // an inactive tab; `press` and rich-text `type` use CDP keyboard events
+      // instead (see the file comment above).
       await callOnNode<void>(
         surface.tabId,
         objectId,
@@ -265,45 +273,464 @@ export async function click(
   return { navigated, url: tab.url ?? "", title: tab.title ?? "", resolved: target };
 }
 
+interface FocusOutcome {
+  ok: boolean;
+  reason?: string;
+  kind: "input" | "contenteditable" | "other";
+  isMac: boolean;
+}
+
+/** Trusted select-all + Backspace sequence for `mode="replace"` on a
+ * contenteditable host. DOM `textContent` writes are never used: replacing via
+ * real key chords lets ProseMirror/TipTap run their own delete transaction and
+ * keep a valid block structure (`doc.check()` clean). */
+function selectAllDeleteEvents(isMac: boolean): Record<string, unknown>[] {
+  const mod = isMac ? 4 : 2; // Meta on macOS, Control elsewhere (CDP modifier bits)
+  return [
+    { type: "keyDown", key: "a", code: "KeyA", windowsVirtualKeyCode: 65, modifiers: mod },
+    { type: "keyUp", key: "a", code: "KeyA", windowsVirtualKeyCode: 65, modifiers: mod },
+    { type: "keyDown", key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8, modifiers: 0 },
+    { type: "keyUp", key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8, modifiers: 0 },
+  ];
+}
+
+async function tabInfo(
+  tabId: number,
+  timeoutMs: number = CHROME_API_DEADLINE_MS,
+): Promise<{ url: string; title: string }> {
+  const tab = await deadline(
+    chrome.tabs.get(tabId),
+    timeoutMs,
+    `chrome.tabs.get(${tabId})`,
+  ).catch(() => null);
+  return { url: tab?.url ?? "", title: tab?.title ?? "" };
+}
+
 export async function typeText(params: Record<string, unknown>): Promise<Record<string, unknown>> {
+  // Budget clock starts at handler entry so pre-loop target/focus hops cannot
+  // push total wire time outside the daemon's 25 s `type` budget on top of
+  // `budget_s` (review round 1, F2).
+  const handlerStartMs = performance.now();
   const surface = await requireSurface(params.tab);
+  const tabId = surface.tabId;
+  const selector = params.selector ?? params.ref;
+  const target = await deadline(
+    resolveTarget(surface, selector),
+    6000,
+    `type target resolution on ${tabId}`,
+  );
+  const nodeId = target.nodeId;
+  // Scrolling is best-effort ergonomics — never spend a typing budget on it.
+  await deadline(
+    cdp(tabId, "DOM.scrollIntoViewIfNeeded", { nodeId }),
+    1000,
+    `type scrollIntoView on ${tabId}`,
+  ).catch(() => undefined);
+  const objectId = await deadline(objectIdFor(tabId, nodeId), 2500, `type resolveNode on ${tabId}`);
+  const mode = typeof params.mode === "string" ? params.mode : "";
+
+  // Native <input>/<textarea> fill (mode "" or "replace"): ONE round trip that
+  // classifies and, only on a native input/textarea, runs the prototype setter
+  // + input/change + exact value read-back. Combining probe+setter removes the
+  // two-hop window where a 2 s probe timeout on a briefly busy renderer would
+  // misclassify a password `<input>` and fall through to typing a secret with
+  // keys. Full `params.text` reaches this one call; `builtin.py` compares exact
+  // `value` on this path. If the call times out before confirming target kind,
+  // never fall through to blind keys — throw so client reports read-first.
+  if (mode !== "insert") {
+    const fill = await deadline(
+      callOnNode<{ kind?: string; value?: string }>(
+        tabId,
+        objectId,
+        `function(text){
+          if(!('value' in this) || (this.tagName !== 'INPUT' && this.tagName !== 'TEXTAREA')) {
+            return { kind: 'other' };
+          }
+          if(typeof this.focus==='function') this.focus();
+          const setter=Object.getOwnPropertyDescriptor(Object.getPrototypeOf(this),'value');
+          if(setter&&setter.set){setter.set.call(this,text);} else {this.value=text;}
+          this.dispatchEvent(new Event('input',{bubbles:true}));
+          this.dispatchEvent(new Event('change',{bubbles:true}));
+          return { kind: 'input', value: this.value };
+        }`,
+        [String(params.text ?? "")],
+      ),
+      6000,
+      `type input setter on ${tabId}`,
+    ).catch(() => undefined);
+    if (!fill) {
+      throw new BridgeCommandError(
+        "internal",
+        `${String(selector)} target classification timed out before typing; no keys were sent`,
+        { reason: "probe_timeout" },
+      );
+    }
+    if (fill.kind === "input") {
+      const info = await tabInfo(tabId, 1500);
+      return { value: fill.value ?? "", url: info.url, title: info.title, resolved: target };
+    }
+  }
+
+  // Rich-text keys path: contenteditable in ANY mode, or input/textarea in
+  // `mode="insert"`. NEVER write textContent or use DOM select-all; only the
+  // explicit `mode="replace"` sends a trusted select-all chord before typing.
+  const text = normalizeTypeText(String(params.text ?? ""));
+  const totalCodePoints = countCodePoints(text);
+  const rawBudget = typeof params.budget_s === "number" && Number.isFinite(params.budget_s)
+    ? params.budget_s
+    : DEFAULT_TYPE_BUDGET_S;
+  // Clamp wire budget to [1, 12] s (clients send 8 s slices): pre-loop hops are
+  // bounded, each batch checks focus and has a remaining-budget-bounded deadline,
+  // and post hops are bounded, so a wire slice always answers well under 25 s.
+  const budgetMs = Math.max(1, Math.min(12, rawBudget)) * 1000;
+
+  // Focus emulation MUST be enabled BEFORE this.focus() and the focus check:
+  // Chrome suppresses focus() on inactive windows without it (measured on Chrome
+  // 159). Never refocus again after this initial focus — a later focus loss must
+  // stop typing, never redirect keys back into the editor (F4).
+  await deadline(
+    cdp(tabId, "Emulation.setFocusEmulationEnabled", { enabled: true }),
+    2000,
+    `type focus emulation on ${tabId}`,
+  );
+  let charsTyped = 0;
+  let focusLost = false;
+  let interrupted = false;
+  try {
+    const remForFocusMs = Math.max(1000, budgetMs - (performance.now() - handlerStartMs));
+    const focus = await deadline(
+      callOnNode<FocusOutcome>(tabId, objectId, FOCUS_CARET_FUNCTION, ["insert"]),
+      Math.min(5000, remForFocusMs),
+      `type initial focus on ${tabId}`,
+    );
+    if (!focus?.ok) {
+      const reason = focus?.reason === "not_focused" ? "not_focused" : "not_editable";
+      throw new BridgeCommandError(
+        "element_not_found",
+        `${String(selector)} is ${reason === "not_focused" ? "unable to take or keep keyboard focus" : "not an editable input, textarea, or contenteditable editing host (interactive descendants of a rich editor cannot be typed into directly)"}; nothing was typed`,
+        { reason },
+      );
+    }
+    const batches = buildKeyBatches(text);
+    // Explicit mode="replace" always clears via trusted select-all + Backspace,
+    // even when text is "" (desktop parity: replace empty clears the document,
+    // whereas default mode="" with empty text stays non-destructive).
+    if (focus.kind === "contenteditable" && mode === "replace") {
+      try {
+        await cdpInputBatch(tabId, selectAllDeleteEvents(focus.isMac), 3000);
+      } catch {
+        // Select-all/backspace already ran in the page and may have deleted prior
+        // content — report interrupted partial rather than pretending nothing ran.
+        interrupted = true;
+      }
+    }
+    for (let i = 0; i < batches.length && !interrupted; i++) {
+      const remainingBeforeFocusMs = budgetMs - (performance.now() - handlerStartMs);
+      if (remainingBeforeFocusMs <= 0) break;
+      // F4: check focus retention BEFORE EVERY batch (batch size stays 50 code
+      // points). On focus loss STOP immediately — never refocus or send again.
+      const focusCheckMs = Math.max(300, Math.min(800, remainingBeforeFocusMs));
+      const stillFocused = await deadline(
+        callOnNode<boolean>(tabId, objectId, FOCUS_RETAINED_FUNCTION),
+        focusCheckMs,
+        `type focus retention on ${tabId}`,
+      ).catch((err: unknown) => (err instanceof BridgeCommandError && err.data.stalled ? undefined : false));
+      if (stillFocused === false) {
+        focusLost = true;
+        break;
+      }
+      if (stillFocused === undefined) {
+        // Focus check timed out: we cannot prove keys still land in the target.
+        interrupted = true;
+        break;
+      }
+      const remainingBudgetMs = budgetMs - (performance.now() - handlerStartMs);
+      if (remainingBudgetMs <= 0) break;
+      // F2: batchTimeoutMs <= remainingBudgetMs + 1500 ALWAYS holds for positive
+      // remainingBudgetMs (so last batch finishes by budgetMs + 1.5 s) and is
+      // additionally capped at 4.5 s so one stalled batch can never hang 15 s.
+      const batchTimeoutMs = Math.min(15_000, Math.max(1500, Math.min(4500, remainingBudgetMs + 1500)));
+      try {
+        await cdpInputBatch(tabId, batches[i]!.events, batchTimeoutMs);
+      } catch {
+        // Only clean batches before this one count in charsTyped. The stalled
+        // batch's late keys may still land, so never continue to the next batch.
+        interrupted = true;
+        break;
+      }
+      charsTyped += batches[i]!.codePoints;
+    }
+  } finally {
+    await deadline(
+      cdp(tabId, "Emulation.setFocusEmulationEnabled", { enabled: false }),
+      1200,
+      `type focus emulation off on ${tabId}`,
+    ).catch(() => undefined);
+  }
+
+  // Bounded tail read-back ALWAYS runs (including interrupted/focus_lost
+  // partials) and is capped tightly so it never eats the daemon timeout margin.
+  // Rich editors transform smart quotes/markdown and preserve surrounding text,
+  // so whole-field equality is meaningless here — only bounded preview is sent.
+  const value = await deadline(
+    callOnNode<string>(
+      tabId,
+      objectId,
+      `function(){
+        const raw = this.isContentEditable ? (this.textContent || '') : ('value' in this ? String(this.value || '') : (this.textContent || ''));
+        return raw.slice(-500);
+      }`,
+    ),
+    800,
+    `type tail read-back on ${tabId}`,
+  ).catch(() => "");
+  const info = await tabInfo(tabId, 800);
+  const complete = charsTyped === totalCodePoints && !interrupted && !focusLost;
+  return {
+    via: "keys",
+    chars_typed: charsTyped,
+    complete,
+    value: value ?? "",
+    url: info.url,
+    title: info.title,
+    resolved: target,
+    ...(focusLost ? { focus_lost: true, stopped_reason: "focus_lost" } : {}),
+    ...(interrupted ? { interrupted: true, stopped_reason: "batch_error" } : {}),
+  };
+}
+
+/** UI `press`'s target-focus function: focus ANY focusable element (shortcuts
+ * often live on non-editable tabindex hosts) without selecting anything. */
+const PRESS_FOCUS_FUNCTION = `function () {
+  const focusFn = this.focus;
+  if (typeof focusFn === 'function') focusFn.call(this, { preventScroll: true });
+  return this.getRootNode().activeElement === this;
+}`;
+
+/**
+ * `press`: ONE closed-grammar key chord via CDP `Input.dispatchKeyEvent` on an
+ * intentionally inactive tab. The closed grammar in `driver/press-chord.ts` is
+ * the ONLY source of key/code/vk/modifiers/text — caller `text` or `commands`
+ * params are never read, so `press` cannot smuggle strings past `type`.
+ */
+export async function press(params: Record<string, unknown>): Promise<Record<string, unknown>> {
+  // Parse before ANY page work: a refused chord must have touched nothing.
+  const chord = parsePressChord(params.key);
+  if (!chord) {
+    throw new BridgeCommandError(
+      "unsupported_key",
+      `unsupported key: ${describeRefusedKey(params.key)}`,
+      {
+        key:
+          typeof params.key === "string"
+            ? describeRefusedKey(params.key)
+            : ((params.key ?? null) as string | null),
+      },
+    );
+  }
+  const surface = await requireSurface(params.tab);
+  const tabId = surface.tabId;
+  const before = (await tabInfo(tabId)).url;
+  let target: ResolvedTarget | undefined;
+  const rawSelector = params.selector ?? params.ref;
+  const selectorStr = typeof rawSelector === "string" ? rawSelector.trim() : "";
+  let focusObjectId: string | undefined;
+  if (selectorStr) {
+    target = await resolveTarget(surface, selectorStr);
+    await cdp(tabId, "DOM.scrollIntoViewIfNeeded", { nodeId: target.nodeId });
+    focusObjectId = await objectIdFor(tabId, target.nodeId);
+  }
+
+  const event = {
+    key: chord.key,
+    code: chord.code,
+    windowsVirtualKeyCode: chord.windowsVirtualKeyCode,
+    modifiers: chord.modifiers,
+  };
+
+  let navigationSeen = false;
+  let signalNav!: () => void;
+  const navStarted = new Promise<void>((resolve) => {
+    signalNav = resolve;
+  });
+  const noteNav = (details: { tabId: number; frameId: number }) => {
+    if (details.tabId === tabId && details.frameId === 0) {
+      navigationSeen = true;
+      signalNav();
+    }
+  };
+  const onBefore = (d: chrome.webNavigation.WebNavigationParentedCallbackDetails) => noteNav(d);
+  const onHistory = (d: chrome.webNavigation.WebNavigationTransitionCallbackDetails) => noteNav(d);
+  chrome.webNavigation.onBeforeNavigate.addListener(onBefore);
+  chrome.webNavigation.onHistoryStateUpdated.addListener(onHistory);
+  try {
+    // Enable focus emulation BEFORE focusing selector (or before dispatch when
+    // no selector is given) so the inactive tab's focused element holds focus.
+    await cdp(tabId, "Emulation.setFocusEmulationEnabled", { enabled: true });
+    try {
+      if (focusObjectId) {
+        const focused = await callOnNode<boolean>(tabId, focusObjectId, PRESS_FOCUS_FUNCTION);
+        if (focused !== true) {
+          throw new BridgeCommandError(
+            "element_not_found",
+            `${selectorStr} cannot take focus (it is not focusable, e.g. a non-interactive element with no tabindex), so nothing was pressed`,
+            { reason: "not_focused" },
+          );
+        }
+      }
+      let keyDownFailed = true;
+      try {
+        await cdp(tabId, "Input.dispatchKeyEvent", {
+          ...event,
+          type: "keyDown",
+          // Only plain character presses carry text (parser decides); a
+          // shortcut with `text` would type into an editable and fire keypress.
+          ...(chord.text !== undefined
+            ? { text: chord.text, unmodifiedText: chord.unmodifiedText }
+            : {}),
+        });
+        keyDownFailed = false;
+      } finally {
+        // Always release so a failed dispatch never strands a modifier bit.
+        const release = cdp(tabId, "Input.dispatchKeyEvent", { ...event, type: "keyUp" });
+        if (keyDownFailed) await release.catch(() => undefined);
+        else await release;
+      }
+    } finally {
+      await cdp(tabId, "Emulation.setFocusEmulationEnabled", { enabled: false }).catch(() => undefined);
+    }
+    // Bounded grace for an async navigation started by Enter/button activation:
+    // return at once if navigation starts, otherwise never block on a blind 1.2 s
+    // sleep for a simple character press.
+    await Promise.race([navStarted, new Promise((resolve) => setTimeout(resolve, 150))]);
+    if (navigationSeen) {
+      await settle(tabId, 10_000).catch(() => undefined);
+    }
+  } finally {
+    chrome.webNavigation.onBeforeNavigate.removeListener(onBefore);
+    chrome.webNavigation.onHistoryStateUpdated.removeListener(onHistory);
+  }
+  const info = await tabInfo(tabId);
+  return {
+    key: chord.canonical,
+    navigated: navigationSeen || info.url !== before,
+    url: info.url,
+    title: info.title,
+    ...(target ? { resolved: target } : {}),
+  };
+}
+
+/**
+ * `paste`: insert `text` (and optional `html`) at the caret on the target.
+ *
+ * NEVER touches the OS clipboard and needs NO new manifest permissions
+ * (`clipboardWrite`/`clipboardRead`/`offscreen` would trigger a Chrome
+ * permission warning that disables auto-updated installs). On contenteditable
+ * this dispatches a page-level cancelable `ClipboardEvent` with a `DataTransfer`
+ * — ProseMirror/TipTap handle it synchronously and preserve formatting, but
+ * `isTrusted` is false and pages checking `isTrusted` reject it (reported
+ * honestly via `handled: false`, never as success). On native `<input>`/
+ * `<textarea>` untrusted paste events have no default insertion, so insertion
+ * goes through `setRangeText` + input/change.
+ */
+export async function paste(params: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const surface = await requireSurface(params.tab);
+  const tabId = surface.tabId;
   const selector = params.selector ?? params.ref;
   const target = await resolveTarget(surface, selector);
-  const nodeId = target.nodeId;
-  await cdp(surface.tabId, "DOM.scrollIntoViewIfNeeded", { nodeId });
-  const objectId = await objectIdFor(surface.tabId, nodeId);
-  // Replace-not-append (the cmux fill-vs-type lesson): focus, set the value on
-  // the node, and dispatch the input/change events a framework-controlled
-  // field listens for. Driving the node directly is what makes fills reliable
-  // on the intentionally-inactive tab, where key-event dispatch is unreliable
-  // (same background-tab constraint as click; finding A9). The read-back comes
-  // from the SAME node so a snapshot ref ("e5", not a CSS selector) verifies
-  // correctly rather than reporting a false "fill did not take" (finding A2).
-  const value = await callOnNode<string>(
-    surface.tabId,
-    objectId,
-    `function(text){
-      if(typeof this.focus==='function') this.focus();
-      if('value' in this){
-        const setter=Object.getOwnPropertyDescriptor(Object.getPrototypeOf(this),'value');
-        if(setter&&setter.set){setter.set.call(this,text);} else {this.value=text;}
-        this.dispatchEvent(new Event('input',{bubbles:true}));
-        this.dispatchEvent(new Event('change',{bubbles:true}));
-        return this.value;
-      }
-      if(this.isContentEditable){
-        this.textContent=text;
-        this.dispatchEvent(new Event('input',{bubbles:true}));
-        return this.textContent;
-      }
-      return this.textContent||'';
-    }`,
-    [String(params.text ?? "")],
-  );
-  const tab = await deadline(
-    chrome.tabs.get(surface.tabId),
-    CHROME_API_DEADLINE_MS,
-    `chrome.tabs.get(${surface.tabId})`,
-  );
-  return { value: value ?? "", url: tab.url ?? "", title: tab.title ?? "", resolved: target };
+  await cdp(tabId, "DOM.scrollIntoViewIfNeeded", { nodeId: target.nodeId });
+  const objectId = await objectIdFor(tabId, target.nodeId);
+
+  await cdp(tabId, "Emulation.setFocusEmulationEnabled", { enabled: true });
+  try {
+    const focus = await callOnNode<FocusOutcome>(tabId, objectId, FOCUS_CARET_FUNCTION, ["paste"]);
+    if (!focus?.ok) {
+      const reason = focus?.reason === "not_focused" ? "not_focused" : "not_editable";
+      throw new BridgeCommandError(
+        "element_not_found",
+        `${String(selector)} ${reason === "not_focused" ? "cannot hold keyboard focus" : "is not an editable target"}, so nothing was pasted`,
+        { reason },
+      );
+    }
+
+    const text = String(params.text ?? "");
+    const html = typeof params.html === "string" ? params.html : "";
+    if (focus.kind === "contenteditable") {
+      const out = await callOnNode<{
+        defaultPrevented?: boolean;
+        dispatchResult?: boolean;
+        handled?: boolean;
+        text?: string;
+      }>(
+        tabId,
+        objectId,
+        `async function(payload){
+          const before = this.textContent || '';
+          const dt = new DataTransfer();
+          dt.setData('text/plain', payload.text);
+          if (payload.html) dt.setData('text/html', payload.html);
+          const ev = new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true });
+          const ok = this.dispatchEvent(ev);
+          // defaultPrevented ALONE is not success: a rejecting handler calls
+          // preventDefault() without inserting. Require actual text/DOM change at
+          // the target (with a short grace only when defaultPrevented so an async
+          // handler has one tick to land its transaction).
+          let after = this.textContent || '';
+          if (ev.defaultPrevented && after === before) {
+            await new Promise((r) => setTimeout(r, 60));
+            after = this.textContent || '';
+          }
+          return { defaultPrevented: ev.defaultPrevented, dispatchResult: ok, handled: after !== before, text: after.slice(-500) };
+        }`,
+        [{ text, html }],
+      );
+      const info = await tabInfo(tabId);
+      return {
+        via: "paste_event",
+        trusted: false,
+        handled: Boolean(out?.handled),
+        value: out?.text ?? "",
+        url: info.url,
+        title: info.title,
+        resolved: target,
+      };
+    }
+
+    const out = await callOnNode<{ handled?: boolean; text?: string }>(
+      tabId,
+      objectId,
+      `function(payload){
+        const text = payload.text;
+        const before = this.value || '';
+        let inserted = false;
+        try {
+          const s = typeof this.selectionStart === 'number' ? this.selectionStart : before.length;
+          const e = typeof this.selectionEnd === 'number' ? this.selectionEnd : s;
+          this.setRangeText(text, s, e, 'end');
+          inserted = true;
+        } catch (_err) {
+          const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(this), 'value');
+          if (setter && setter.set) setter.set.call(this, text); else this.value = text;
+          inserted = true;
+        }
+        this.dispatchEvent(new Event('input', { bubbles: true }));
+        this.dispatchEvent(new Event('change', { bubbles: true }));
+        const after = this.value || '';
+        return { handled: inserted && (after !== before || text.length === 0), text: after.slice(-500) };
+      }`,
+      [{ text }],
+    );
+    const info = await tabInfo(tabId);
+    return {
+      via: "input_range",
+      trusted: false,
+      handled: Boolean(out?.handled),
+      value: out?.text ?? "",
+      url: info.url,
+      title: info.title,
+      resolved: target,
+    };
+  } finally {
+    await cdp(tabId, "Emulation.setFocusEmulationEnabled", { enabled: false }).catch(() => undefined);
+  }
 }

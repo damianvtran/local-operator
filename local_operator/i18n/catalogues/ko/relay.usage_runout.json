@@ -1,0 +1,4 @@
+{
+  "relay.usage_runout.runout_eta": "~{value} 후 소진",
+  "relay.usage_runout.runout_hint_title": "현재 소진 속도로 할당량이 소진될 때까지의 예상 시간(초기화 시간 아님)"
+}

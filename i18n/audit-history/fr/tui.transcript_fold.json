@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "fr",
   "namespace": "tui.transcript_fold",
-  "history_sha256": "6ff032d5407c74d9254ffd373bad1ae7d540c40c00498815cd5220daa6d76904",
+  "history_sha256": "f9d1e0b9ac65b805a9608781598197dc4b02db4459e8d177f72ef8eec684da9c",
   "entries": [
     {
       "locale": "fr",
@@ -98,6 +98,44 @@
         "tui.transcript_fold.work"
       ],
       "note": "Independent audit round 3 at HEAD d553d2c91 over this locale's tui.transcript_fold: the three kind nouns (kind_messages, kind_shell, kind_subagents) were added to the English source after the round-2 receipt, moving its hash from 7ba0ac8f to 5159c597; no earlier English value changed. All 7 locales were re-audited at the new hash and passed, 0 blocker / 0 major unresolved. The delta's only finding was NIT R3-1 (the unkeyed \", \" list separator, code, out of catalogue scope); carried MINOR A8 and NIT A13/R2-1 remain skipped by decision, recorded in the PR thread as deferred, never fixed. Provenance is as relayed in the integrating coder's brief and the auditor's own report (i18n-audit-fold.md round 3) and the translator's hand-off (i18n-translator-handoff.md); the coder inspected no harness route log and reports no provider fallback. The audited values are the committed values. The earlier row for this namespace stays: it is the round-2 audit at 7ba0ac8f, superseded by this row, not erased."
+    },
+    {
+      "locale": "fr",
+      "namespace": "tui.transcript_fold",
+      "source_sha256": "33c85cfd48f2aac7ddcbcfb95c5ef7edeefb16eb186f233970794c4a21438ad6",
+      "context_sha256": "47630ce1a6ce3b887d8813b695b7a2d24f222b1d79d7861420ca0790aaeae5ce",
+      "target_sha256": "61583736a2b5196c2dd21e694454f45a7f382de8623ffcebbc1191c97fa38867",
+      "translator": {
+        "agent": "i18n-translator",
+        "model": "radient/auto",
+        "date": "2026-12-27",
+        "model_kind": "actual served model as reported; no provider fallback observed"
+      },
+      "auditor": {
+        "agent": "i18n-auditor",
+        "model": "radient/auto",
+        "date": "2026-12-27",
+        "result": "passed",
+        "unresolved_blocker_major": 0,
+        "severity_counts": {
+          "blocker": 0,
+          "major": 0,
+          "minor": 0,
+          "nit": 0
+        },
+        "independent_from_translator": true,
+        "model_kind": "actual served model as reported; no provider fallback observed"
+      },
+      "status": "passed",
+      "head": "d0a24ce8e37e35db12a9faaffa3ed48c854a1131",
+      "keys_reviewed": [
+        "tui.transcript_fold.verify_by_you",
+        "tui.transcript_fold.verify_done",
+        "tui.transcript_fold.verify_edits",
+        "tui.transcript_fold.verify_live",
+        "tui.transcript_fold.verify_stopped"
+      ],
+      "note": "Independent delta audit (i18n-auditor) at d0a24ce8e37e of the 5 verify-bar keys vs en 33c85cfd: 0 BLOCKER/MAJOR. verify_live « vérification… » 13 cells vs maxCells 12 accepted as the standard French status noun; recorded as a width exception in i18n/style-guides/fr.md."
     }
   ]
 }

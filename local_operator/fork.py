@@ -68,6 +68,7 @@ from local_operator.resume import (
     GOAL_SIDECAR_NAME,
     ORIGIN_FORK,
     TEAM_STATE_SIDECAR_NAME,
+    TEAM_SUGGESTION_LATCH_SIDECAR_NAME,
     TITLE_SIDECAR_NAME,
     TRANSCRIPT_NAME,
     mark_session_origin,
@@ -150,11 +151,17 @@ FORK_BOUNDARY_INSTRUCTION = (
 #:   the same work, so it inherits the objective, its status and its settled
 #:   history — but NOT the live judge, which is rewritten to a fresh state at the
 #:   fork boundary (see :func:`_rewrite_fork_goal_judge`).
+#: - ``team-suggestions-latch.json`` carries the parent's monotonic team opt-out
+#:   (``/team clear`` / ``team(op='detach')`` / user refusal) and ever-attached latches.
+#:   Those record user intent for the conversation, not a device-local run observation
+#:   (unlike ``team-state.json`` below), so a fork that dropped them would silently
+#:   resurrect team suggestions on a cleared session inside the early window.
 COPIED_SIDECARS: tuple[str, ...] = (
     TRANSCRIPT_NAME,
     ATTACHMENT_SIDECAR_NAME,
     TITLE_SIDECAR_NAME,
     GOAL_SIDECAR_NAME,
+    TEAM_SUGGESTION_LATCH_SIDECAR_NAME,
 )
 
 #: Files that exist in a parent directory and must NOT reach the fork. Not read

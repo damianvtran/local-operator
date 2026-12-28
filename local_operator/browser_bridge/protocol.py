@@ -104,7 +104,10 @@ def proto_supported(
 #: 0.1.28 is the first tree that re-checks the tab's CURRENT origin against the
 #: site grants before every page-touching command (`src/surface-origin.ts`), so
 #: a page that navigates itself off an approved site is not read unasked.
-EXPECTED_EXTENSION_VERSION = "0.1.29"
+#: 0.1.30 is the first tree that serves `press` (trusted CDP keyboard chords),
+#: `paste` (page-level paste event, no OS clipboard), and rich-editor `type` at
+#: the caret via pipelined per-code-point keys (`rich_text_input` token).
+EXPECTED_EXTENSION_VERSION = "0.1.30"
 
 #: The first extension version that opens its pairing tab on `show_pairing`.
 #: An older install ignores the event, so `lop browser pair` tells its user to
@@ -144,6 +147,8 @@ CAPABILITY_MIN_EXTENSION_VERSION: dict[str, str] = {
     "hit_test": "0.1.21",
     "ancestors": "0.1.21",
     "query": "0.1.24",
+    "press": "0.1.30",
+    "paste": "0.1.30",
 }
 
 #: The two switches the OPERATOR owns, and the ONE spelling of each label.
@@ -199,6 +204,11 @@ CAPABILITY_GATED_METHODS: frozenset[str] = frozenset(
         # Old desktop hosts have no keyboard handler; refuse before sending
         # so their missing capability is typed, not a generic bridge failure.
         "press",
+        # Paste exists only in builds shipping the paste handler (0.1.30+).
+        # Older extensions have no handler and would answer a bare `internal`;
+        # the gate turns that into a typed `capability_unsupported` naming the
+        # first extension version that serves it.
+        "paste",
         # Pointer hover is the same story: an app that predates it has no
         # handler and would answer a bare `internal`.
         "hover",
@@ -251,6 +261,20 @@ CAPABILITY_GATED_METHODS: frozenset[str] = frozenset(
 #: is also advertised. Not in ``CAPABILITY_GATED_METHODS`` (that set is keyed by
 #: request method); the tool checks it in ``_press_chord_problem``.
 PRESS_CHORD_CAPABILITY = "press_chord"
+
+#: The capability token a host advertises when ``type`` supports rich-editor
+#: caret typing (``mode`` insert/replace and ``budget_s`` slicing on
+#: contenteditable, inserting at the caret without wiping via ``textContent``
+#: or ``selectAll``) and returns ``{via: "keys", chars_typed, complete}``.
+#:
+#: It is a capability TOKEN and NOT a wire method (not in ``METHODS`` and not in
+#: ``CAPABILITY_GATED_METHODS``). Old hosts silently ignore unknown ``type``
+#: params and run ``selectAll`` + DOM write on contenteditable — which would
+#: WIPE an existing document if the harness sent ``mode='insert'`` or ``type``
+#: expected caret insertion. The tool therefore only sends ``mode``/``budget_s``
+#: and runs multi-slice continuation when ``capabilities.serves`` this token,
+#: and refuses an explicit non-empty ``mode`` locally on hosts lacking it.
+RICH_TEXT_INPUT_CAPABILITY = "rich_text_input"
 
 #: The capability token a desktop host advertises when it implements agent
 #: presence and cooperation (docs/design/ui-browser-tab.md §11.10): it reads
@@ -558,6 +582,10 @@ METHODS = (
     # answer is the advertisement, never a fork of this tuple.
     "record_start",
     "record_stop",
+    # Insert text (and optional HTML) at the caret via paste. Appended at the
+    # END of METHODS: UI tests pin existing entry order/adjacency. Capability-
+    # gated so older extensions refuse with typed `capability_unsupported`.
+    "paste",
 )
 
 #: Wire methods only the DESKTOP app's browser host can serve.
@@ -573,21 +601,18 @@ METHODS = (
 #: test. Generated into both
 #: TypeScript targets so the two sides cannot drift.
 DESKTOP_ONLY_METHODS: tuple[str, ...] = (
-    # Owned-page CDP keyboard input is implemented only by the desktop host.
-    # Other peers neither advertise nor serve it and get capability_unsupported.
-    "press",
-    # Trusted pointer movement needs CDP Input.dispatchMouseEvent, which Chrome
-    # drops on the extension's intentionally-inactive tab (see the constraint
-    # recorded in extension/src/commands/input.ts), and the in-page synthetic
-    # substitute click uses is not a hover: it fires handlers but not CSS :hover
-    # nor a trusted pointer. Desktop only, same reason as `press`.
+    # Trusted pointer hover needs compositor hit-testing for CSS :hover, which
+    # Chrome drops on the extension's intentionally-inactive tab (see the
+    # constraint recorded in extension/src/commands/input.ts). Unlike keyboard
+    # input (`press` and rich-text `type`, served by both hosts), `hover` remains
+    # desktop-only.
     "hover",
     # Setting a form control's value runs the `setvalue` page program in the tab
     # the host owns and then reads the value back. The extension could run a page
     # script, but NOT the trusted-input half that makes a synthetic value change
     # stick on React-controlled inputs (its tab is kept intentionally inactive),
     # and a value it cannot verify is exactly the false success this verb exists
-    # to remove. Desktop only, same class as `press`.
+    # to remove. Desktop only.
     "setvalue",
     "network_start",
     "network_stop",
@@ -640,6 +665,12 @@ COMMAND_TIMEOUTS = {
     "click": 25.0,
     "type": 25.0,
     "press": 25.0,
+    # Each rich-text wire slice self-limits to budget_s <= 20 s inside the
+    # extension (CDP batch deadline 15 s per batch); the harness slices large
+    # `type` calls client-side so a 25 s daemon budget never races a slice.
+    # worker.ts also answers app-level `ping` -> `pong` independently of any
+    # in-flight HANDLERS call, so LINK_SILENCE_TIMEOUT_S (50 s) is never hit.
+    "paste": 25.0,
     # hover scrolls the target into view and moves the pointer once; no settle.
     "hover": 20.0,
     # DOM selection + bounded read-back; never waits for an OS popup.

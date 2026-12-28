@@ -151,14 +151,14 @@ is safer.
 - Top/left or centered: square Local Operator mark.
 - Product name: `Local Operator`.
 - One line only: `Your browser. Your logins. Your machine.`
-- Optional small qualifier: `Free and open source`.
+- Optional small qualifier: `Free and source-available`.
 - No button treatment, stars, rankings, user counts, Chrome logo, or claims
   that imply Google endorsement.
 
 ### 1400 × 560 marquee
 
 - Left ~40%: product name, line `The agent works where you're already signed
-  in.`, and small `Free and open source`.
+  in.`, and small `Free and source-available`.
 - Right ~60%: clean terminal/browser side-by-side frame derived from
   screenshot 4, large enough to read.
 - Preserve generous whitespace. Do not turn it into a feature list.

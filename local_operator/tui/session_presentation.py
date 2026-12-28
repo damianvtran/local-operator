@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import base64
 import sys
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Protocol, cast
 
@@ -640,6 +640,8 @@ class ReplayTarget(Protocol):
 
     def _transcript_view(self) -> TranscriptView: ...
 
+    def _transcript_entry_times(self, ids: Iterable[str]) -> dict[str, float]: ...
+
     def _append_block(
         self, block: Any, *, ends_empty_state: bool = True, pin_tail: bool = False
     ) -> None: ...
@@ -681,9 +683,24 @@ class PreparedReplay(ReplayState):
     view: TranscriptView = field(default_factory=TranscriptView)
     blocks: list[TranscriptBlock] = field(default_factory=list)
     _projection_work: Any = None
+    #: ``ids -> {id: persisted row ts}``, bound to the session this window is
+    #: being prepared FOR: an offscreen preparation runs before the app adopts
+    #: that session, so there is no ``self._session`` to ask for the verify
+    #: clock's row stamps when the projection runs.
+    entry_times: Any = None
 
     def _transcript_view(self) -> TranscriptView:
         return self.view
+
+    def _transcript_entry_times(self, ids: Iterable[str]) -> dict[str, float]:
+        lookup = self.entry_times
+        if not callable(lookup):
+            return {}
+        try:
+            found = lookup(list(ids))
+        except Exception:  # noqa: BLE001 — a clock is a side channel, never a failure
+            return {}
+        return found if isinstance(found, dict) else {}
 
     def _append_block(
         self, block: Any, *, ends_empty_state: bool = True, pin_tail: bool = False
@@ -1208,6 +1225,7 @@ def project_settled_rows(
         gate_timeout_notice,
         held_delivery_notice,
         is_ask_gate_divert_message,
+        is_completion_gate_injection,
         is_harness_chrome,
         is_harness_notice_row,
         is_hidden_tool_call,
@@ -1309,6 +1327,9 @@ def project_settled_rows(
         for child in record["child_rows"]:
             display_children.setdefault(child["root_id"], []).append(child)
     self._projection_peer_display_roles = display_roles
+    #: ``{message id: persisted row time}`` for this window, joined on demand
+    #: the first time a completion-gate row is seen (see the gate branch).
+    entry_times: dict[str, float] | None = None
     # Feed the EXISTING raw-message index pass before S1 filters quiet calls.
     # Only finite ID certificates survive paging, never another body/history.
     for message in history:
@@ -2093,6 +2114,32 @@ def project_settled_rows(
                 # (stamped, or carried forward in a compaction block without a
                 # stamp). See ``harness/rows.py`` for the one decision.
                 if is_harness_notice_row(message):
+                    # The completion gate's post-answer prompt is never a row
+                    # here either — but a resumed turn must fold the host's
+                    # check the way the live one did, so the marker (the id of
+                    # the injected row, anchored on the row it followed) goes to
+                    # the view: the same call the live `on_user_message_start`
+                    # makes, which is what keeps the two projections identical.
+                    #
+                    # WITH ITS CLOCK: the transcript's own row times for the
+                    # rows in this window are the verify span (injected prompt
+                    # to closing summary) — the number the live view watched.
+                    # Asked once per projection, only when a gate row is in it.
+                    if is_completion_gate_injection(message):
+                        view = self._transcript_view()
+                        if entry_times is None:
+                            entry_times = self._transcript_entry_times(
+                                [
+                                    str(getattr(row, "id", "") or "")
+                                    for row in history
+                                    if getattr(row, "id", None)
+                                ]
+                            )
+                            view.note_verification_times(entry_times)
+                        marker_id = str(getattr(message, "id", "") or "")
+                        view.note_verification_marker(
+                            marker_id, started_at=entry_times.get(marker_id)
+                        )
                     continue
                 # A `$skill` invocation persists as its EXPANDED payload,
                 # because that is what the model was sent. Replaying it

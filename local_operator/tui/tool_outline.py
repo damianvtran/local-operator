@@ -51,7 +51,7 @@ answer simply has not arrived yet.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal, NamedTuple
 
@@ -205,6 +205,82 @@ class Run:
 
 
 @dataclass(frozen=True)
+class VerificationMark:
+    """Where a completion-gate injection landed, as the view knows it.
+
+    ``after`` is the row id of the last visible row before the injected prompt
+    (the answer the gate followed); ``key`` is the injected row's own id, which
+    names the segment in bar keys. The injected prompt itself is never a row —
+    no surface paints it — so the segment is anchored on the row it followed.
+
+    ``started_at`` is the epoch second the injected row was written, when the
+    surface knows it: the persisted transcript row's own ``ts`` on a replay, the
+    moment the row was announced live. ``None`` when neither exists (a reduced
+    host with no transcript to ask), which reads as "unstated" — never as zero.
+    """
+
+    key: str
+    after: str
+    started_at: float | None = None
+
+
+#: What the verify bar may hide: the gate's calls and EVERY prose row it
+#: produced, the closing summary included. Scoped to the segment: a turn's own
+#: answer stays `prose_final` and is never covered by anything but the answer
+#: rule, and no other turn's rows can match (``Verification.rows``).
+VERIFY_COVERABLE_KINDS = frozenset({"tool", "prose_narration", "prose_final"})
+
+#: Successful calls of these tools are the verify bar's ``N edits`` clause: the
+#: file-mutating category of ``tui.widgets.tool_card._TOOL_CATEGORY`` (the map
+#: stays there — this module is pure and imports no widget). ``bash`` is NOT
+#: here: a shell command is not claimed as an edit.
+MUTATING_TOOLS = frozenset({"write", "edit"})
+
+#: ``live`` (the turn is still running), ``verified`` (the gate closed with a
+#: summary) or ``stopped`` (the turn settled without one).
+VerifyState = Literal["live", "verified", "stopped"]
+
+
+@dataclass(frozen=True)
+class Verification:
+    """The completion gate's post-answer work inside one turn.
+
+    Everything the host's pre-finish check did after the answer: its tool
+    calls, its narration and the closing summary. The answer is the last
+    ``prose_final`` BEFORE this segment; these rows are provenance, not the
+    operator's conversation (they fold under one verify bar and paint muted).
+
+    Derived here from the row order plus the view's marker (never from block
+    flags), so the live path and a replay derive the identical segment.
+    """
+
+    #: Marker row id — the segment's stable key (``tf:verify:<key>``).
+    key: str
+    #: The row the segment follows (the answer it answers).
+    after: str
+    #: Every visible row of the segment, in reading order.
+    rows: tuple[OutlineRow, ...]
+    #: Tally of the segment's own calls.
+    facts: ToolFacts
+    #: Successful ``write``/``edit`` calls in the segment.
+    edits: int
+    state: VerifyState
+    #: Stopped by the operator: their own message follows the segment.
+    by_user: bool
+    #: Epoch second the injected prompt was written (see :class:`VerificationMark`).
+    started_at: float | None = None
+    #: Epoch second the segment's last row (the closing summary, when the gate
+    #: wrote one) was written. ``None`` while the turn is live, so the clock
+    #: reads "now" and ticks; fixed once the segment settles.
+    ended_at: float | None = None
+
+    @property
+    def coverable(self) -> tuple[str, ...]:
+        """The segment row ids a bar may hide (tool calls and all its prose)."""
+        return tuple(row.id for row in self.rows if row.kind in VERIFY_COVERABLE_KINDS)
+
+
+@dataclass(frozen=True)
 class Turn:
     """One user prompt and everything that answered it."""
 
@@ -222,6 +298,9 @@ class Turn:
     #: By-response foot line summarise -- runs alone would miss loose calls.
     facts: ToolFacts
     nodes: tuple[Run | LooseRow, ...]
+    #: The completion gate's post-answer work, when the host ran one in this
+    #: turn (see :class:`Verification`). Never part of ``nodes``/``facts``.
+    verification: "Verification | None" = None
 
     @property
     def has_turn_bar(self) -> bool:
@@ -279,17 +358,40 @@ def tool_facts(rows: Sequence[OutlineRow]) -> ToolFacts:
     )
 
 
-def outline_of(records: Sequence[OutlineRow], live_from: str | None = None) -> Outline:
+def outline_of(
+    records: Sequence[OutlineRow],
+    live_from: str | None = None,
+    *,
+    marks: Sequence[VerificationMark] = (),
+    row_times: Mapping[str, float] | None = None,
+) -> Outline:
     """Derive the outline. Pure: the same rows always give the same outline.
 
     ``live_from`` names the first row of the live tail (see the module doc); an
     id that is no longer among ``records`` means nothing is live, which is the
     safe reading for a view whose live turn has just been replaced.
+
+    ``marks`` are the completion-gate injections the view saw, each anchored on
+    the row it followed (the injected prompt is never a row). A mark whose
+    anchor is not among ``records`` — a page seam above the loaded window — is
+    skipped: the segment is then simply unknown and the turn renders the way it
+    always did.
+
+    ``row_times`` is ``{row id: epoch second}`` for whichever rows the surface
+    can stamp with the PERSISTED transcript time (the transcript's own record of
+    when each row was written). The verify clock is the span those stamps give —
+    injected prompt to closing summary — so a replay and the live view that
+    watched the same turn agree on it, and a gate that made no call at all still
+    has a clock. A row absent from the map is unstated: the segment then has no
+    span (never a fabricated one).
     """
     rows = tuple(records)
     live_index = next((i for i, row in enumerate(rows) if row.id == live_from), None)
+    times = row_times or {}
     return Outline(
-        turns=tuple(_turn_of(rows, start, end, live_index) for start, end in _turn_spans(rows))
+        turns=tuple(
+            _turn_of(rows, start, end, live_index, marks, times) for start, end in _turn_spans(rows)
+        )
     )
 
 
@@ -302,6 +404,8 @@ def summary_clauses(
     failed: Callable[[int], str] | None = None,
     failed_compact: Callable[[int], str] | None = None,
     kind_word: Callable[[str], str] | None = None,
+    edits: int = 0,
+    edits_label: Callable[[int], str] | None = None,
 ) -> tuple[Clause, ...]:
     """The bar's left-hand summary, per the prototype's ``barSummaryST``.
 
@@ -334,6 +438,12 @@ def summary_clauses(
     without it this module keeps its English fallback.
     ``noanswer`` marks a turn that died, which
     is the only state where the failure count earns danger ink.
+
+    ``edits`` is the verify bar's ``M edits`` clause (successful file-mutating
+    calls, see :data:`MUTATING_TOOLS`): it sits between the kinds and the
+    failure tally, gives itself up only after the kinds are gone and before the
+    tally loses its word, and is never emitted for ``0`` — a clean check states
+    no edits.
     """
     count_clause = (plural or _english_actions)(facts.count)
     names: list[str] = []
@@ -352,30 +462,40 @@ def summary_clauses(
             return failed_compact(facts.failed)
         return f"✗{facts.failed}"
 
-    def build(shown: int, *, compact: bool = False) -> list[Clause]:
+    edits_clause = ""
+    if edits > 0:
+        edits_clause = edits_label(edits) if edits_label is not None else _english_edits(edits)
+
+    def build(shown: int, *, compact: bool = False, with_edits: bool = True) -> list[Clause]:
         clauses = [Clause(count_clause, "muted")]
         if shown > 0:
             more = len(names) - shown
             kinds = ", ".join(names[:shown]) + (f" +{more}" if more > 0 else "")
             clauses.append(Clause(" · ", "dim"))
             clauses.append(Clause(kinds, "muted"))
+        if edits_clause and with_edits:
+            clauses.append(Clause(" · ", "dim"))
+            clauses.append(Clause(edits_clause, "muted"))
         if facts.failed:
             clauses.append(Clause(" · ", "dim"))
             clauses.append(Clause(tally(compact), "danger" if noanswer else "failed_muted"))
         return clauses
 
     kinds_shown = min(MAX_SUMMARY_KINDS, len(names))
-    for compact in (False, True):
-        for shown in range(kinds_shown, -1, -1):
-            clauses = build(shown, compact=compact)
-            if clauses_cells(clauses) <= budget_cells:
-                return tuple(clauses)
+    # The edits clause is shed only after every kind is gone, so the loop that
+    # drops it is the outer one.
+    for with_edits in ((True, False) if edits_clause else (True,)):
+        for compact in (False, True):
+            for shown in range(kinds_shown, -1, -1):
+                clauses = build(shown, compact=compact, with_edits=with_edits)
+                if clauses_cells(clauses) <= budget_cells:
+                    return tuple(clauses)
     if facts.failed:
         # No room for the count beside the tally: the tally is the clause that
         # stays, and the reader can count calls off the bar's own body. This is
         # the last rung — nothing below it may take the tally's cells.
         return (Clause(tally(True), "danger" if noanswer else "failed_muted"),)
-    return tuple(build(0))
+    return tuple(build(0, with_edits=False))
 
 
 def clauses_cells(clauses: Sequence[Clause]) -> int:
@@ -399,6 +519,10 @@ def _english_actions(count: int) -> str:
     return f"{count} action" if count == 1 else f"{count} actions"
 
 
+def _english_edits(count: int) -> str:
+    return f"{count} edit" if count == 1 else f"{count} edits"
+
+
 def _turn_spans(rows: Sequence[OutlineRow]) -> list[tuple[int, int]]:
     """Half-open ``(start, end)`` index ranges, one per turn.
 
@@ -415,22 +539,119 @@ def _turn_spans(rows: Sequence[OutlineRow]) -> list[tuple[int, int]]:
     ]
 
 
-def _turn_of(rows: Sequence[OutlineRow], start: int, end: int, live_index: int | None) -> Turn:
+def _verification_of(
+    rows: Sequence[OutlineRow],
+    start: int,
+    end: int,
+    body_start: int,
+    live: bool,
+    marks: Sequence[VerificationMark],
+    row_times: Mapping[str, float],
+) -> tuple[Verification | None, int | None]:
+    """The turn's verification segment and where it starts in ``body``.
+
+    ``marks`` are absolute row indexes resolved by the caller; this reads the
+    segment off the row order: from the first mark's anchor to the END OF THE
+    TURN. The turn span already stops at the next operator row (a steer opens
+    the next turn), so the boundary rule needs no second walk, and a second gate
+    injection inside the same turn lands inside the one segment.
+
+    State, from the rows only (so live and replay agree):
+
+    * ``live`` — the turn has not settled (the host's check is still running,
+      whichever step it is on);
+    * ``verified`` — settled, and the segment's last prose row is the closing
+      summary (a ``prose_final``: settled, no tool calls);
+    * ``stopped`` — settled with no closing prose (steer, stop, abort, crash).
+    """
+    positions = {row.id: index for index, row in enumerate(rows)}
+    mark: VerificationMark | None = None
+    anchor_index = None
+    for candidate in marks:
+        index = positions.get(candidate.after)
+        if index is not None and start <= index < end:
+            mark, anchor_index = candidate, index
+            break
+    if mark is None or anchor_index is None:
+        return None, None
+    segment_start = anchor_index + 1
+    segment = tuple(rows[segment_start:end])
+    prose = [row for row in segment if row.kind in ("prose_narration", "prose_final")]
+    if live:
+        state: VerifyState = "live"
+    elif prose and prose[-1].kind == "prose_final":
+        state = "verified"
+    else:
+        state = "stopped"
+    by_user = state == "stopped" and end < len(rows) and rows[end].kind == "user"
+    facts = tool_facts([row for row in segment if row.kind == "tool"])
+    edits = sum(
+        1
+        for row in segment
+        if row.kind == "tool" and row.state == "success" and row.tool_name in MUTATING_TOOLS
+    )
+    # THE CLOCK IS THE SPAN THE TRANSCRIPT RECORDED. `started_at` is the injected
+    # row's own stamp; the end is the closing summary's (or, for a segment the
+    # operator cut short, the last row it got out). Live the end is not written
+    # yet, so it stays `None` and the bar reads "now" — ticking off the same start.
+    started_at = mark.started_at
+    ended_at: float | None = None
+    if state != "live":
+        closing = prose[-1] if state == "verified" else (segment[-1] if segment else None)
+        if closing is not None:
+            ended_at = row_times.get(closing.id)
+    return (
+        Verification(
+            key=mark.key,
+            after=mark.after,
+            rows=segment,
+            facts=facts,
+            edits=edits,
+            state=state,
+            by_user=by_user,
+            started_at=started_at,
+            ended_at=ended_at,
+        ),
+        segment_start - body_start,
+    )
+
+
+def _turn_of(
+    rows: Sequence[OutlineRow],
+    start: int,
+    end: int,
+    live_index: int | None,
+    marks: Sequence[VerificationMark] = (),
+    row_times: Mapping[str, float] | None = None,
+) -> Turn:
     span = rows[start:end]
     anchor = span[0] if span[0].kind == "user" else None
     body = span[1:] if anchor is not None else span
-    # The answer is the LAST final-prose row: an earlier one is prose the turn
-    # went on after, so it is a node (and a run splitter) like any other.
+    body_start = start + (1 if anchor is not None else 0)
+    live = live_index is not None and start <= live_index < end
+    verification, segment_at = _verification_of(
+        rows, start, end, body_start, live, marks, row_times or {}
+    )
+    # The answer is the LAST final-prose row BEFORE a verification segment: an
+    # earlier one is prose the turn went on after, so it is a node (and a run
+    # splitter) like any other -- and once the host ran a gate, the gate's own
+    # closing paragraph is post-answer provenance, never the answer.
+    answer_upto = segment_at if segment_at is not None else len(body)
     final_index = next(
-        (i for i in range(len(body) - 1, -1, -1) if body[i].kind == "prose_final"),
+        (i for i in range(answer_upto - 1, -1, -1) if body[i].kind == "prose_final"),
         None,
     )
-    live = live_index is not None and start <= live_index < end
     # THE TURN BAR ENDS AT THE ANSWER. A row after it is not work the answer
     # condenses: a slash receipt, a system notice, a peer message or a wake
     # that arrives while the agent is idle must stay visible, and opening the
     # bar must not reveal a second bar over the same calls (the flat rule).
-    cover_end = final_index if final_index is not None else len(body)
+    # With no answer before the gate, the pre-answer body still stops at the
+    # segment: the gate's rows belong to the verify bar, never to this one.
+    cover_end = (
+        final_index
+        if final_index is not None
+        else (segment_at if segment_at is not None else len(body))
+    )
     pre_answer = body[:cover_end]
 
     nodes: list[Run | LooseRow] = []
@@ -463,6 +684,7 @@ def _turn_of(rows: Sequence[OutlineRow], start: int, end: int, live_index: int |
         live=live,
         facts=tool_facts([row for row in pre_answer if row.kind == "tool"]),
         nodes=tuple(nodes),
+        verification=verification,
     )
 
 

@@ -45,6 +45,7 @@ from textual.message import Message
 from textual.widgets import Static
 
 from local_operator.i18n.keys import providers_google_ai_ultra as _ultra
+from local_operator.i18n.keys import relay_usage_runout as _ro
 from local_operator.i18n.keys import tui_usage as _x
 from local_operator.i18n.keys import tui_usage_refusal as _xr
 from local_operator.i18n.text import tr
@@ -60,6 +61,7 @@ if TYPE_CHECKING:
 # row out of the wave (the i18n gate audits one namespace per wave). `tr`
 # resolves one namespace per resolver, so it needs its own regardless.
 _t = tr("tui.usage")
+_t_ro = tr("relay.usage_runout")
 _tx = tr("tui.usage_refusal")
 _tu = tr("providers.google_ai_ultra")
 
@@ -513,6 +515,10 @@ class _Columns:
     reset: int
     bar: int
     reset_prefix: str = _RESET_PREFIX
+    #: Width of the optional trailing run-out hint cell, or 0 when NO window in
+    #: the panel has a run-out risk to show (in which case meter rows emit zero
+    #: new characters and layout is byte-identical to before).
+    runout: int = 0
 
 
 def _measure_columns(reports, width: int, now_ms: float) -> _Columns:  # noqa: ANN001
@@ -542,8 +548,9 @@ def _measure_columns(reports, width: int, now_ms: float) -> _Columns:  # noqa: A
         fixed = 2 + label + 2 + numbers + (2 + reset if reset else 0)
         return reset, fixed
 
-    # Buy the words around the countdown last: the longest prefix that leaves
-    # room for the label wins, and a row wider than its body is never emitted.
+    # Pre-PR baseline layout first: run-out is last to appear and first to yield,
+    # never entering the narrow degrade ladder that buys countdown prefixes or
+    # label width (hints must never strip 'resets in' or crush '5 hour' to '…').
     label, reset_prefix, reset = capped, _RESET_PREFIX, 0
     for prefix in _RESET_PREFIXES:
         candidate_reset, fixed = composed(capped, prefix)
@@ -563,13 +570,52 @@ def _measure_columns(reports, width: int, now_ms: float) -> _Columns:  # noqa: A
 
     fixed = 2 + label + 2 + numbers + (2 + reset if reset else 0)
     bar = max(0, min(BAR_MAX_CELLS, width - fixed - 2))
-    return _Columns(
+    base = _Columns(
         label=label,
         numbers=numbers,
         reset=reset,
         bar=bar,
         reset_prefix=reset_prefix,
     )
+    longest_runout = max((cell_len(_runout_hint(lim, now_ms)) for lim in limits), default=0)
+    cost = (2 + longest_runout) if longest_runout else 0
+    spare = max(0, base.bar - BAR_MIN_CELLS)
+    # Reserve the hint uniformly out of surplus bar width above BAR_MIN_CELLS only.
+    # Because bar loses exactly (2 + runout) cells and the hint cell adds (2 + runout)
+    # cells, every meter row keeps base's exact right edge and bar widths stay flush.
+    if cost > 0 and cost <= spare:
+        return replace(base, bar=base.bar - cost, runout=longest_runout)
+    return base
+
+
+def _runout_hint(limit, now_ms: float) -> str:  # noqa: ANN001
+    """Inline projected run-out fragment, or ``""`` when nothing should render.
+
+    The backend owns all burn/reset math and the visibility verdict: this reads
+    ``limit.quota_runout.surface`` and formats ``runout_at_ms - now_ms`` with the
+    existing compact countdown formatter. Non-risk rows get ``""`` (and when a
+    whole panel has no ``surface`` rows ``columns.runout == 0`` so no cells are
+    even reserved). Never drawn for paid fallbacks, unlimited windows or stale
+    cached estimates.
+    """
+    from local_operator.providers.quota_runout import (
+        MAX_ESTIMATE_AGE_MS,
+        valid_quota_runout,
+    )
+
+    if getattr(limit, "paid_fallback", False) or getattr(limit, "unlimited", False):
+        return ""
+    est = valid_quota_runout(getattr(limit, "quota_runout", None))
+    if est is None or not est.surface or est.depleted or est.runout_at_ms is None:
+        return ""
+    age_ms = now_ms - est.as_of_ms
+    if age_ms > MAX_ESTIMATE_AGE_MS or age_ms < -5 * 60_000:
+        return ""
+    rem_ms = int(est.runout_at_ms - now_ms)
+    if rem_ms <= -5 * 60_000:
+        return ""
+    value = format_countdown(max(60_000, rem_ms)) or "1m"
+    return _t_ro(_ro.runout_eta(value=value))
 
 
 def _limit_row(  # noqa: ANN001
@@ -630,6 +676,15 @@ def _limit_row(  # noqa: ANN001
         text = f"{columns.reset_prefix}{countdown}" if countdown else ""
         row.append("  ")
         row.append(text.ljust(columns.reset), style=faint)
+
+    if columns.runout:
+        # Trailing inline fragment on the SAME meter row (zero new lines, zero
+        # extra blocks). Bar absorbs the width budget; amounts/percentages and
+        # reset countdown keep their full columns.
+        hint = _runout_hint(limit, now_ms)
+        row.append("  ")
+        hint_style = Style(color=theme_mod.semantic_color("warning" if hint else "faint"))
+        row.append(truncate_cells(hint, columns.runout).ljust(columns.runout), style=hint_style)
     return row
 
 

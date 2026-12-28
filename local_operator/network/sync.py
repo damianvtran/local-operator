@@ -279,6 +279,11 @@ COPY_SET_NAMES: tuple[str, ...] = (
     # breaking the deletion the user asked for, and an unlisted file makes a
     # deleting move refuse with ``unlisted_content``.
     "temporary.json",
+    # THE TEAM SUGGESTION OPT-OUT LATCHES (``resume.TEAM_SUGGESTION_LATCH_SIDECAR_NAME``).
+    # Silent `/team clear` / `team(op='detach')` refusals live only here (not in user
+    # message text); dropping them on a move would re-suggest or auto-attach a team the
+    # user explicitly cleared on the destination device. User intent, so it travels.
+    "team-suggestions-latch.json",
 )
 
 #: Directories a session directory may hold whose FILES are the user's own

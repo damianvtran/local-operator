@@ -108,6 +108,7 @@ from local_operator.server.utils.desktop_sessions import (
     DesktopSessions,
     write_desktop_marker,
 )
+from local_operator.server.utils.lazy_import import import_off_loop
 from local_operator.session.retention import (
     COMPUTER_SHAPE,
     DESKTOP_SHAPE_KEY,
@@ -860,7 +861,12 @@ async def prewarm_computer_context(
     include_observation: bool = Query(default=True),
 ) -> CRUDResponse[dict[str, Any]]:
     """Non-blocking speech-onset prewarm of status, running apps, and warm screenshot cache."""
-    from local_operator.session.session import find_live_session
+    # The session engine stays off the boot import graph; a cold resolve costs
+    # seconds (22 s measured on a loaded host) so it runs on a worker thread,
+    # never on the event loop this speech-onset route must not stall.
+    find_live_session = (
+        await import_off_loop("local_operator.session.session", request)
+    ).find_live_session
 
     root = _config_root(request)
     canonical_root = session_registry.canonical_root(root)

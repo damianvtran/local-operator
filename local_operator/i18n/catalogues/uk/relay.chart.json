@@ -9,5 +9,9 @@
   "relay.chart.right_axis": "{label} · права вісь",
   "relay.chart.role": "діаграма",
   "relay.chart.share": "{share} від усього",
+  "relay.chart.timeline_data": "Дані часової шкали",
+  "relay.chart.timeline_date": "Дата",
+  "relay.chart.timeline_details": "Подробиці",
+  "relay.chart.timeline_event": "Подія",
   "relay.chart.total": "Разом"
 }

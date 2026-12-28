@@ -2778,3 +2778,19 @@ def test_saver_sheds_beside_fast_not_under_duration() -> None:
     ladder = _DROP_LADDER
     assert ladder.index("saver") > ladder.index("fast")
     assert ladder.index("saver") - ladder.index("fast") == 1
+
+
+# -- the completion gate's caption -------------------------------------------
+
+
+def test_the_band_says_verifying_while_the_completion_gate_runs() -> None:
+    """``working`` is the generic live word; inside the host's check the band
+    names WHAT it is doing. Shimmer off, so the caption is spelled out."""
+    status = StatusLine(_dock(200))
+    status.update(streaming=True)
+    assert status._activity_caption() == "working"
+    status.update(verifying=True)
+    assert status._activity_caption() == "verifying"
+    assert status._verifying is True
+    status.update(verifying=False)
+    assert status._activity_caption() == "working"

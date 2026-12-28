@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "vi",
   "namespace": "relay.chart",
-  "history_sha256": "9601966c30019a36dd6cbdf2c236761c654af8a9d3b9b4d1cd4b3c94225142cf",
+  "history_sha256": "3f5f220881f81659e5efbba75c4b7800212c994b6cb59409840cb4a64329a54f",
   "entries": [
     {
       "locale": "vi",
@@ -23,6 +23,26 @@
       },
       "status": "passed",
       "note": "Independent audit of all 11 relay.chart keys against en source + context (maxCells via rich cell_len, all within budget), glossary and locale style guide: meaning, tooltip/button idiom, placeholder parity, NFC/no Cf controls, register, data_toggle byte-identical to the native app's audited mobile.session.inline_chart_data (local-operator-mobile origin/main), role read as an aria-roledescription noun. Translator and auditor ran on the same model id (no fallback observed); they are separate agent sessions; the auditor edited no catalogue. Round 1 FAILED (no receipt): position '{index}/{count}' is screen-reader-only and a bare slash has no reliable spoken reading (fraction/'slash', or read as a d/m date after the date in the announcement). Round 2 re-audit of the translator's fix: position 'Mục {index} trong số {count}' (17/24 at 2-digit count), plus optional minor share '{share} của tổng' (14/24). No other key changed (verified against round-1 values). no_data at 16/16 is exactly at budget."
+    },
+    {
+      "locale": "vi",
+      "namespace": "relay.chart",
+      "source_sha256": "07061db32daf6e9b3df9e27a10901c8963705621a9026c8cfa427fbc97be2f34",
+      "translator": {
+        "agent": "i18n-translator (session ada6e1988717)",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "date": "2026-12-27"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (session f9632acd38f6)",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "date": "2026-12-27",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "Independent audit PASS, 4 relay.chart.timeline_* keys (vi). Translator session ada6e1988717 (i18n-translator) vs independent auditor session f9632acd38f6 (i18n-auditor): distinct agents, 0 strings edited by auditor, reasoning only/no MT, both model openrouter/moonshotai/kimi-k3.2-flash. Read glossary.md + style-guides/vi.md + en source/context. Checked meaning, disclosure vs header register, cell_len data/date/details/event=22/4/8/7 (max 22; caps 28/16/16/16), NFC, no BOM/bidi/quotes, key parity, +4/-0 diff only. view_timeline 'dòng thờ' + 'i' + ' gian' is standard Vietnamese timeline term, natural for dated events. Verified timeline_data == 'Dữ liệu ' + exact view_timeline bytes (syllable th+U+1EDD+i, zero apostrophe/backtick/hidden char, NFC U+1EEF/U+1EC7/U+00F2/U+1EDD), parallel to 'Dữ liệu biểu đồ'. Headers 'Ngày', 'Sự kiện', 'Chi tiết' (bridge details) natural."
     }
   ]
 }

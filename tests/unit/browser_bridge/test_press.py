@@ -106,7 +106,10 @@ def test_press_protocol_remains_registered_and_legacy_keys_unchanged() -> None:
         "close",
     )
     assert "press" in CAPABILITY_GATED_METHODS
-    assert "press" in DESKTOP_ONLY_METHODS
+    # Served by desktop AND extension >= 0.1.30 (gated on advertisement, never
+    # sent to an older build that lacks a handler).
+    assert "press" not in DESKTOP_ONLY_METHODS
+    assert "press" in CAPABILITY_GATED_METHODS
     assert COMMAND_TIMEOUTS["press"] == 25.0
     assert builtin._BROWSER_PRESS_LEGACY_KEYS == KEYS
     assert "press" in builtin.BROWSER_ACTIONS
@@ -188,12 +191,68 @@ async def test_old_desktop_refusal_is_typed_actionable_and_never_sent(
     assert result.is_error
     assert (result.details or {})["error_code"] == "capability_unsupported"
     assert result.text == (
-        "the Local Operator desktop app's browser host does not provide 'press', and "
-        "only that host serves it — the app that answered was built before this action "
-        "existed, and no desktop-app version floor is recorded for it. Please update "
+        "the Local Operator desktop app's browser host does not provide 'press' — "
+        "the app that answered was built before this action existed, and no "
+        "desktop-app version floor is recorded for it. Please update "
         "the desktop app, then retry; every other browser action still works."
     )
     assert app.sent == []
+
+
+class ExtensionApp(App):
+    host = "extension"
+
+    def capabilities(self) -> HostCapabilities:
+        return HostCapabilities(
+            methods=self.methods,
+            version="0.1.29" if "press" not in self.methods else "0.1.30",
+            capabilities_known=True,
+        )
+
+    async def call(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        self.sent.append((method, params))
+        return {"url": "https://example.test/", "title": "Keys", "key": params["key"]}
+
+
+@pytest.mark.asyncio
+async def test_old_extension_press_is_capability_refused_with_update_floor() -> None:
+    app = ExtensionApp(("click", "type"))
+    state = owned_surface()
+    state.surface_id = "bridge:7:synthetic"
+    result = await builtin._bridge_action(
+        "t",
+        state,
+        "press",
+        builtin.BrowserParams(action="press", key="Control+K"),
+        None,
+        client=app,
+    )
+    assert result.is_error
+    assert (result.details or {})["error_code"] == "capability_unsupported"
+    assert "0.1.30" in result.text
+    assert "0.1.29" in result.text
+    assert app.sent == []
+
+
+@pytest.mark.asyncio
+async def test_new_extension_press_sends_chord_and_selector() -> None:
+    app = ExtensionApp(("press", "press_chord"))
+    state = owned_surface()
+    state.surface_id = "bridge:7:synthetic"
+    result = await builtin._bridge_action(
+        "t",
+        state,
+        "press",
+        builtin.BrowserParams(action="press", key="Control+K", selector="#editor"),
+        None,
+        client=app,
+    )
+    assert not result.is_error
+    assert len(app.sent) == 1
+    method, wire = app.sent[0]
+    assert method == "press"
+    assert wire["key"] == "Control+K"
+    assert wire["selector"] == "#editor"
 
 
 @pytest.mark.asyncio

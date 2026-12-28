@@ -27672,6 +27672,10 @@ BROWSER_ACTIONS = (
     "click",
     "type",
     "press",
+    # Paste text (and optional HTML) at the caret: desktop uses its main-process
+    # clipboard + trusted paste command; extension dispatches a page-level paste
+    # event (no OS clipboard access, no new permissions). Never carries secrets.
+    "paste",
     # Trusted pointer movement (selector or viewport x/y) so :hover styles,
     # tooltips and hover menus can be exercised. Desktop host only: see
     # DESKTOP_ONLY_METHODS for why the extension cannot deliver it.
@@ -27795,6 +27799,7 @@ BROWSER_ACTIONS = (
 CMUX_UNSUPPORTED_BROWSER_ACTIONS = frozenset(
     {
         "press",
+        "paste",
         "hover",
         "select",
         # setvalue is one FIXED page program (a committed generated string, the same
@@ -28037,10 +28042,8 @@ class BrowserParams(BaseModel):
     action: str = Field(description="The browser action to run.")
     key: str = Field(
         default="",
-        description=(
-            "'press': one key chord like 'Control+K', 'e', 'Shift+Tab' "
-            "(desktop app only); text entry belongs in 'type'."
-        ),
+        description="'press': key chord (Control+K, e, Shift+Tab); selector= focuses first. "
+        "Text entry: 'type'.",
     )
     options: list[str | int] = Field(
         default_factory=list,
@@ -28082,25 +28085,20 @@ class BrowserParams(BaseModel):
     backend: str = Field(
         default="",
         description=(
-            "'open' fresh surface or *_access host: '' (default order), 'ui', "
-            "'extension' (the user's real profile) or 'cmux'. A held handle or "
-            "adoption outranks it."
+            "'open' fresh surface or *_access host: '' (default), 'ui', "
+            "'extension' (the user's real profile), 'cmux'. Held handle/adoption wins."
         ),
     )
     path: str = Field(
         default="",
-        description=(
-            "'screenshot' and 'record_start' only: the destination file. A recording "
-            "must end .mp4 and is never overwritten; omit it to get a generated name "
-            "under the config directory."
-        ),
+        description="'screenshot'/'record_start' destination file (.mp4, never "
+        "overwritten; omit to generate under config dir).",
     )
     selector: str = Field(
         default="",
-        description="CSS selector, snapshot ref, or a11y locator for the "
-        "click/type/hover/select/setvalue target (role=checkbox[name=…], label=…, text=…), "
-        "resolved against the a11y tree. Also the read/snapshot scope, query CSS, scroll "
-        "element, 'press' focus or file control.",
+        description="CSS selector, snapshot ref, or a11y locator (role=…, label=…, "
+        "text=…) for click/type/paste/hover/select/setvalue; read/snapshot scope, query "
+        "CSS, scroll element, press focus or file control.",
     )
     # The snapshot window. Three fields rather than a page token, because the
     # three questions an agent asks a cut tree are different: "give me the next
@@ -28124,9 +28122,18 @@ class BrowserParams(BaseModel):
     )
     text: str = Field(
         default="",
-        description="'type': text to enter; 'setvalue': the value (select option, "
-        "input/textarea, ISO date/time; '' clears); 'retain': reason. NEVER a credential: "
-        "'secret_ref' is 'type'-only.",
+        description="'type': text to insert/enter; 'paste': plain text to paste; "
+        "'setvalue': value (select option, input/textarea, ISO date; '' clears); "
+        "'retain': reason. NEVER a credential: 'secret_ref' is 'type'-only.",
+    )
+    mode: str = Field(
+        default="",
+        description="'type': '' or 'insert' inserts at caret (rich editors); 'replace' "
+        "replaces. Not with secret_ref.",
+    )
+    html: str = Field(
+        default="",
+        description="'paste': optional HTML markup to paste alongside text.",
     )
     secret_ref: str = Field(
         default="",
@@ -28159,8 +28166,8 @@ class BrowserParams(BaseModel):
     )
     direction: str = Field(
         default="",
-        description="'scroll' keyword: top | bottom | up | down | left | right "
-        "(top/bottom jump to the extremes; the rest move one page).",
+        description="'scroll': top | bottom | up | down | left | right "
+        "(top/bottom jump to edges; others page).",
     )
     # logs params.
     level: str = Field(
@@ -28203,12 +28210,9 @@ class BrowserParams(BaseModel):
     resource_type: str = Field(default="", description="'network_read': CDP resource type filter.")
     timeout_s: float | None = Field(
         default=None,
-        # One shared "default 120" instead of three: the wording paid for the
-        # `tool.steps` clause in the tool description, so batching costs the
-        # start-of-session budget nothing (`scripts/bench_context_budget.py`).
-        description="Max seconds, default 120: 'await_access' waits for the user's "
-        "decision (max 240); 'download' for one to start (max 600); 'record_start' "
-        "records (max 600; the host auto-stops and saves at it).",
+        description="Max seconds: default 120 ('type' overall budget: default "
+        "90, max 240); 'await_access' max 240; 'download' max 600 to start; "
+        "'record_start' max 600 (auto-stops/saves).",
     )
     width: int | None = Field(
         default=None,
@@ -29029,7 +29033,7 @@ def _validate_locator_target(action: str, params: BrowserParams) -> str:
     kind = _locator_kind(params.selector)
     if not kind:
         return ""
-    if action in ("click", "type", "upload", "hover", "press", "select", "setvalue"):
+    if action in ("click", "type", "upload", "hover", "press", "select", "setvalue", "paste"):
         # `upload` resolves its input through the same ref/CSS/locator path in
         # both hosts, so `label="Choose file"` names a file input there too
         # (agent review round 1, R1-5). `setvalue` reuses that plumbing for the
@@ -29682,12 +29686,15 @@ def _press_chord_gate(
     if not capabilities.serves("press") or capabilities.serves(PRESS_CHORD_CAPABILITY):
         return None
     why = "a 'selector' to focus first" if selector.strip() else f"the chord {chord!r}"
+    is_desktop = str(getattr(client, "host", "ui") or "ui") == "ui"
+    host_label = "desktop app" if is_desktop else "browser extension"
+    update_label = "desktop app" if is_desktop else "Local Operator extension"
     problem = _error(
         tool_call_id,
         "browser",
-        "the attached desktop app's 'press' only understands "
+        f"the attached {host_label}'s 'press' only understands "
         f"{', '.join(_BROWSER_PRESS_LEGACY_KEYS)} with no selector, so {why} was not "
-        "sent. Please update the desktop app, then retry; those keys still work now, "
+        f"sent. Please update the {update_label}, then retry; those keys still work now, "
         "and every other browser action is unaffected.",
     )
     problem.details = {
@@ -29751,6 +29758,21 @@ def _validate_browser_args(action: str, params: BrowserParams) -> str:
     locator = _validate_locator_target(action, params)
     if locator:
         return locator
+    if params.mode and action != "type":
+        return (
+            f"'mode' is only valid for 'type' (got it on '{action}'): it selects "
+            "caret insert vs replace on rich editors"
+        )
+    if params.mode and params.mode not in ("insert", "replace"):
+        return (
+            f"unknown 'mode': {params.mode!r} (expected '' (default caret insert on "
+            "rich editors), 'insert', or 'replace' — exact lowercase)"
+        )
+    if params.html and action != "paste":
+        return (
+            f"'html' is only valid for 'paste' (got it on '{action}'): optional HTML "
+            "markup to paste alongside 'text'"
+        )
     if action != "type" and params.secret_ref.strip():
         # Refused rather than silently ignored, the same house rule `tab` and
         # `backend` follow: a caller that passed a ref to an action which never
@@ -29759,6 +29781,16 @@ def _validate_browser_args(action: str, params: BrowserParams) -> str:
             f"'secret_ref' is only valid for 'type' (got it on '{action}'): it names "
             "the stored secret 'type' should enter into the field"
         )
+    if action == "paste":
+        problem = _validate_selector(params.selector, "paste")
+        if problem:
+            return problem
+        if not params.text and not params.html:
+            return (
+                "'paste' needs 'text' or 'html' (or both): pasting an empty payload "
+                "has no effect. Secrets are never pasted — use 'type' with 'secret_ref'."
+            )
+        return ""
     if action == "open" and params.tab.strip():
         # Adoption legitimately carries NO url: taking over a tab the user handed
         # you does not have to navigate it, and the host's `open` adopts without
@@ -29775,6 +29807,11 @@ def _validate_browser_args(action: str, params: BrowserParams) -> str:
         if problem or action == "click":
             return problem
         if params.secret_ref.strip():
+            if params.mode:
+                return (
+                    "'secret_ref' fills an input field and cannot be combined with "
+                    "'mode' (it replaces the field's value cleanly on its own)"
+                )
             if params.text:
                 return "'type' takes 'text' or 'secret_ref', not both."
             # The dash-shaped guard deliberately does NOT inspect a value we
@@ -32151,6 +32188,16 @@ async def _bridge_call(
         problem.details = {"error_code": exc.code.value}
         if attach_refused:
             problem.details["attach_refused"] = True
+        # Mid-loop typing refusals (e.g. desktop auth-prompt guard firing on
+        # batch 2 after batch 1 typed) carry confirmed progress on exc.data.
+        # Copy ONLY these bounded scalar keys — never exc.data["value"] (a
+        # credential or partial secret could ride there) and never the whole
+        # dict, which other actions' pinned details shapes would inherit.
+        raw_typed_err = exc.data.get("chars_typed")
+        if isinstance(raw_typed_err, (int, float)) and not isinstance(raw_typed_err, bool):
+            problem.details["chars_typed"] = max(0, int(raw_typed_err))
+        if isinstance(exc.data.get("focus_lost"), bool):
+            problem.details["focus_lost"] = exc.data["focus_lost"]
         # Do not treat Chrome's error family alone as a retirement receipt. A
         # legacy worker or a failed cleanup supplies no positive evidence, and
         # an adoption/new allocation must not clear this session's other pin.
@@ -35639,6 +35686,446 @@ def _target_phrase(selector: str, result: dict[str, Any]) -> str:
     return f"{selector} → {phrase}"
 
 
+#: Rich-text `type` client-side slicing budgets. Each wire call self-limits to
+#: `budget_s` (<= 20 s) inside the extension, inside the daemon's 25 s `type`
+#: timeout, inside the client's ~95 s HTTP timeout. The overall default (90 s)
+#: and hard cap (240 s) bound total wall time; the tool loop does not impose a
+#: tighter per-call `asyncio.wait_for` on `browser`.
+_RICH_TYPE_DEFAULT_BUDGET_S = 90.0
+_RICH_TYPE_MAX_BUDGET_S = 240.0
+# Websocket frame safety cap ONLY (100k code points): normal slices send the
+# FULL remaining text so native input/textarea setter fills are never truncated
+# to a client slice (F1). Host's own keys budget loop bounds each wire call.
+_RICH_TYPE_MAX_WIRE_CODEPOINTS = 100_000
+# 8 s client wire budget per slice (host clamps to [1, 12] s). Budget clock
+# starts at host handler entry and bounds focus checks + batch deadlines +
+# read-back, so a wire slice answers well inside the daemon's 25 s timeout.
+_RICH_TYPE_SLICE_BUDGET_S = 8.0
+_TYPE_QUOTED_PREVIEW_CHARS = 120
+# Pre-typing typed refusals carry no partial keystrokes; preserve their exact
+# typed error receipts. `internal` (stall / per-call deadline / bridge timeout)
+# and disconnect errors on a keys slice go through the read-first partial path.
+# `owner_refused` is also 0-key here: desktop `typeInto` throws it for
+# `assertKeyNotIntoAuthPrompt` (`reason="auth_request_pending"`) ONLY with 0 keys
+# typed (pre-replace guard runs before select-all; batch-loop catch rethrows only
+# when `charsTyped === 0` and returns normal `interrupted: "auth_prompt"` partial
+# when `charsTyped > 0`), and desktop's other `owner_refused` gates (ownership
+# proof/tab checks, extension/internal page guards) all run before actuation and
+# attach no `chars_typed`. Even if a future error carried positive `chars_typed`,
+# `typed_on_error == 0` below excludes it. Extension pre-typing refusals use
+# `element_not_found` (`not_editable` / `not_focused`) already listed here; its
+# `probe_timeout` (`internal`) is intentionally NOT listed because the combined
+# setter call can time out after the setter ran.
+_TYPE_PRE_TYPING_REFUSAL_CODES = frozenset(
+    {
+        "element_not_found",
+        "origin_not_allowed",
+        "origin_denied",
+        "origin_prompt_pending",
+        "capability_unsupported",
+        "unsupported_key",
+        "tab_closed",
+        "debugger_conflict",
+        "attach_refused",
+        "owner_refused",
+    }
+)
+
+
+def _bounded_type_quote(value: str, limit: int = _TYPE_QUOTED_PREVIEW_CHARS) -> str:
+    """Bounded repr for field read-backs so large fills never dump whole docs."""
+    if len(value) <= limit:
+        return repr(value)
+    return repr(value[: max(1, limit - 3)] + "...")
+
+
+def _render_secret_type_result(
+    tool_call_id: str,
+    params: BrowserParams,
+    result: dict[str, Any] | None,
+    details: dict[str, Any],
+    *,
+    failed: bool = False,
+) -> ToolResult:
+    """Secret-ref `type` receipt that never echoes ANY field read-back fragment.
+
+    `VariableStore.redact` masks the registered full secret string, not its
+    substrings: a 500-char `textContent` tail or 100-char prefix from a `via:
+    "keys"` response survives `redact()` verbatim. `secret_ref` only verifies
+    plain `<input>`/`<textarea>` setter fills, so `via == "keys"` or an explicit
+    incomplete flag is a non-success and must fail without echoing read-back.
+    """
+    ref = params.secret_ref.strip()
+    selector = params.selector.strip()
+    safe_details: dict[str, Any] = {
+        "surface_id": details.get("surface_id", ""),
+        "selector": selector,
+        "secret_ref": ref,
+    }
+    if details.get("error_code") is not None:
+        safe_details["error_code"] = details["error_code"]
+    if failed or result is None or result.get("via") == "keys" or result.get("complete") is False:
+        safe_details["complete"] = False
+        return _error(
+            tool_call_id,
+            "browser",
+            f"secret fill of {selector} via secret_ref {ref!r} could not be "
+            "verified as a plain field fill (keys path is not used for "
+            "secret_ref). Field contents are withheld so no secret fragment "
+            "reaches this transcript. Check the target with 'snapshot' and "
+            "confirm it is an <input> or <textarea> field.",
+            details=safe_details,
+        )
+    got = str(result.get("value", "")).strip()
+    if got != params.text.strip():
+        # NEVER interpolate ANY field read-back (even bounded) when secret_ref
+        # is set: arbitrary substrings of a passphrase survive exact-value
+        # VariableStore.redact() and must never reach result.text/details
+        # (review round 2, F3 residual). Report only non-secret facts plus the
+        # integer length; never value/tail in details.
+        return _error(
+            tool_call_id,
+            "browser",
+            f"secret fill of {selector} via secret_ref {ref!r} did not take: "
+            f"not the value stored as {ref!r} (field length {len(got)}). Field "
+            "contents are withheld so no secret fragment reaches this "
+            "transcript. Check with 'snapshot' that the selector names an "
+            "editable <input> field.",
+            details=safe_details,
+        )
+    return _text(
+        tool_call_id,
+        "browser",
+        f"Typed the secret stored as {ref!r} into {selector}. "
+        "The value is not shown here and is registered for redaction for the "
+        "rest of this session.",
+        details=safe_details,
+    )
+
+
+def _render_legacy_type_result(
+    tool_call_id: str,
+    params: BrowserParams,
+    result: dict[str, Any],
+    details: dict[str, Any],
+) -> ToolResult:
+    """The pre-existing `type` receipt for non-keys (`value` fill) results."""
+    ref = params.secret_ref.strip()
+    if ref:
+        return _render_secret_type_result(tool_call_id, params, result, details)
+    got = str(result.get("value", "")).strip()
+    got_quote = _bounded_type_quote(got)
+    if got != params.text.strip():
+        expected = _bounded_type_quote(params.text)
+        extra = ""
+        if len(got) > _TYPE_QUOTED_PREVIEW_CHARS or len(params.text) > _TYPE_QUOTED_PREVIEW_CHARS:
+            extra = (
+                f" (showing preview; read-back length {len(got)}, "
+                f"expected length {len(params.text.strip())})"
+            )
+        return _error(
+            tool_call_id,
+            "browser",
+            f"fill of {params.selector.strip()} did not take: the field holds "
+            f"{got_quote}, not {expected}.{extra} Check the selector names an "
+            "editable field ('snapshot' shows what is there).",
+        )
+    return _text(
+        tool_call_id,
+        "browser",
+        f"Typed into {params.selector.strip()}. Value is now {got_quote}.",
+        details={**details, "selector": params.selector.strip()},
+    )
+
+
+def _clamp_int(value: Any, low: int, high: int) -> int:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            n = int(value)
+        except (OverflowError, ValueError):
+            return low
+        if not math.isfinite(float(value)):
+            return low
+        return max(low, min(high, n))
+    return low
+
+
+async def _bridge_type_action(
+    tool_call_id: str,
+    state: BrowserSurfaceProtocol,
+    params: BrowserParams,
+    wire: dict[str, Any],
+    *,
+    client: Any = None,
+) -> ToolResult:
+    """`type` on a non-cmux host, gated and budgeted on `rich_text_input`.
+
+    A host WITHOUT the token ignores unknown `mode`/`budget_s` params and would
+    run `selectAll` + `textContent` on a contenteditable — wiping the document.
+    So on such a host we send ONLY legacy wire params, refuse explicit `mode`
+    locally before any command call, and keep legacy result checks.
+
+    On a host WITH the token:
+    - `secret_ref` stays single-shot input fill (never keys, never mode/budget,
+      never echoes any field read-back fragment on any branch).
+    - Plain `text` sends the FULL remaining text each wire call (capped only at
+      a 100k-code-point websocket frame safety bound) with `budget_s` (default
+      8.0 s, host-clamped to [1, 12] s) so the host's own budget loop stops
+      between batches. `mode` rides ONLY the first slice. Cursor advances by
+      host-confirmed `chars_typed`; clean budget-stop partials auto-continue
+      within caller `timeout_s`, while `interrupted`/`focus_lost` stop at once.
+    """
+    from local_operator.browser_bridge.backend import HostCapabilities
+    from local_operator.browser_bridge.protocol import RICH_TEXT_INPUT_CAPABILITY
+
+    surface = state.surface_id
+    capabilities = client.capabilities() if client is not None else HostCapabilities()
+    rich = capabilities.serves(RICH_TEXT_INPUT_CAPABILITY)
+    selector = params.selector.strip()
+
+    async def one_call(
+        payload: dict[str, Any],
+    ) -> tuple[dict[str, Any] | None, ToolResult | None]:
+        res, prob = await _bridge_call(
+            tool_call_id, "type", payload, surface=surface, client=client
+        )
+        if prob is not None and (prob.details or {}).get("error_code") == "tab_closed":
+            state.surface_id = ""
+        return res, prob
+
+    ref = params.secret_ref.strip()
+    if ref:
+        base = {**wire, "selector": selector, "text": params.text}
+        result, problem = await one_call(base)
+        sdetails: dict[str, Any] = {"surface_id": surface}
+        if problem is not None:
+            p_code = (problem.details or {}).get("error_code")
+            if p_code is not None:
+                sdetails["error_code"] = p_code
+            return _render_secret_type_result(tool_call_id, params, None, sdetails, failed=True)
+        assert result is not None
+        return _render_secret_type_result(tool_call_id, params, result, sdetails)
+
+    if not rich:
+        if params.mode:
+            return _error(
+                tool_call_id,
+                "browser",
+                "this browser host predates rich-text caret typing ('rich_text_input' "
+                "is not advertised), so 'mode' was not sent and nothing was typed. "
+                "Update the desktop app or the Local Operator browser extension to "
+                "a build supporting rich-text input, then retry; on an older host "
+                "plain 'type' (mode='') still fills inputs and replaces rich-editor "
+                "contents on desktop.",
+                details={
+                    "error_code": "capability_unsupported",
+                    "method": "type",
+                    "capability": RICH_TEXT_INPUT_CAPABILITY,
+                    "host": str(getattr(client, "host", "extension") or "extension"),
+                },
+            )
+        base = {**wire, "selector": selector, "text": params.text}
+        result, problem = await one_call(base)
+        if problem is not None:
+            return problem
+        assert result is not None
+        href = str(result.get("url", ""))
+        title = str(result.get("title", ""))
+        details: dict[str, Any] = {"surface_id": surface}
+        if href:
+            details.update(url=href, title=title)
+        return _render_legacy_type_result(tool_call_id, params, result, details)
+
+    work_text = params.text.replace("\r\n", "\n").replace("\r", "\n")
+    chars_total = len(work_text)
+    raw_timeout = params.timeout_s
+    overall_s = (
+        min(_RICH_TYPE_MAX_BUDGET_S, max(1.0, float(raw_timeout)))
+        if isinstance(raw_timeout, (int, float))
+        and not isinstance(raw_timeout, bool)
+        and math.isfinite(float(raw_timeout))
+        and raw_timeout > 0
+        else _RICH_TYPE_DEFAULT_BUDGET_S
+    )
+    deadline_s = time.monotonic() + overall_s
+    cursor = 0
+    first = True
+    last_result: dict[str, Any] = {}
+    non_keys_result: dict[str, Any] | None = None
+    saw_interrupted = False
+    saw_focus_loss = False
+
+    while True:
+        remaining_s = deadline_s - time.monotonic()
+        if not first and (cursor >= chars_total or remaining_s <= 2.0):
+            break
+        sent_text = work_text[cursor : cursor + _RICH_TYPE_MAX_WIRE_CODEPOINTS]
+        slice_budget = min(
+            _RICH_TYPE_SLICE_BUDGET_S,
+            max(1.0, remaining_s - 2.0),
+        )
+        slice_wire: dict[str, Any] = {
+            **wire,
+            "selector": selector,
+            "text": sent_text,
+            "budget_s": round(slice_budget, 3),
+        }
+        if first and params.mode:
+            slice_wire["mode"] = params.mode
+        result, problem = await one_call(slice_wire)
+        first = False
+
+        if problem is not None:
+            pd = problem.details or {}
+            code = str(pd.get("error_code") or "")
+            typed_on_error = _clamp_int(pd.get("chars_typed"), 0, len(sent_text))
+            # `owner_refused` is pre-typing ONLY when zero keys were typed in
+            # this error (`typed_on_error == 0`, `cursor == 0`); positive
+            # `chars_typed` drops straight into the read-first partial path.
+            if (
+                cursor == 0
+                and typed_on_error == 0
+                and (
+                    code in _TYPE_PRE_TYPING_REFUSAL_CODES
+                    or pd.get("attach_refused") is True
+                    or (code == "" and problem.text.startswith("browser bridge unreachable"))
+                )
+            ):
+                return problem
+            # Either keys already landed (`cursor > 0` or `typed_on_error > 0`)
+            # or a timeout/stall may have delivered unconfirmed characters:
+            # NEVER return raw "Retry" copy or blind-continue from cursor.
+            cursor += typed_on_error
+            if pd.get("focus_lost") is True:
+                saw_focus_loss = True
+            else:
+                saw_interrupted = True
+            break
+
+        assert result is not None
+        last_result = result
+        if result.get("via") != "keys":
+            # Native <input>/<textarea> setter fill: `sent_text` already carries
+            # the full text in normal operation (<=100k cap). Never send a second
+            # slice into a non-keys fill path.
+            if cursor == 0 and len(sent_text) >= chars_total:
+                non_keys_result = result
+                break
+            if cursor == 0:
+                full_wire: dict[str, Any] = {
+                    **wire,
+                    "selector": selector,
+                    "text": work_text,
+                }
+                if params.mode:
+                    full_wire["mode"] = params.mode
+                full_res, full_prob = await one_call(full_wire)
+                if full_prob is not None:
+                    return full_prob
+                assert full_res is not None
+                non_keys_result = full_res
+                break
+            saw_interrupted = True
+            break
+
+        typed_this = _clamp_int(result.get("chars_typed"), 0, len(sent_text))
+        cursor += typed_this
+        if result.get("focus_lost") is True or result.get("stopped_reason") == "focus_lost":
+            saw_focus_loss = True
+            break
+        stop_reason = result.get("stopped_reason")
+        if result.get("interrupted") or stop_reason in ("batch_error", "interrupted"):
+            saw_interrupted = True
+            break
+        # Clean budget-stop partial (typed_this > 0, complete False, not
+        # interrupted/focus_lost) continues with remaining text within budget;
+        # zero progress stops here so we never spin.
+        if cursor >= chars_total or typed_this == 0:
+            break
+
+    href = str(last_result.get("url", ""))
+    title = str(last_result.get("title", ""))
+    details = {"surface_id": surface}
+    if href:
+        details.update(url=href, title=title)
+
+    if non_keys_result is not None:
+        nhref = str(non_keys_result.get("url", href))
+        ntitle = str(non_keys_result.get("title", title))
+        ndetails: dict[str, Any] = {"surface_id": surface}
+        if nhref:
+            ndetails.update(url=nhref, title=ntitle)
+        return _render_legacy_type_result(tool_call_id, params, non_keys_result, ndetails)
+
+    complete_all = cursor == chars_total and not saw_focus_loss and not saw_interrupted
+    tail = str(last_result.get("value") or "")[-80:]
+    details.update(
+        selector=selector,
+        chars_typed=cursor,
+        chars_total=chars_total,
+        complete=complete_all,
+        remaining_chars=max(0, chars_total - cursor),
+        via="keys",
+    )
+    if tail:
+        details["tail"] = tail
+
+    if complete_all:
+        preview = f" Tail: {tail!r}" if tail else ""
+        return _text(
+            tool_call_id,
+            "browser",
+            f"Typed {chars_total} characters into {selector} at the caret (complete). "
+            f"Page: {_page_line(title, href)}{preview}",
+            details=details,
+        )
+    if saw_focus_loss:
+        details["focus_lost"] = True
+        return _text(
+            tool_call_id,
+            "browser",
+            f"Focus moved away from {selector} during typing after {cursor} of "
+            f"{chars_total} confirmed characters (partial — focus moved away, "
+            f"complete is false). Typing stopped immediately and {selector} was "
+            "NOT refocused. Check which element holds focus and received keys "
+            "with snapshot/read, then refocus/select the intended target and "
+            "type only the remaining text.",
+            details=details,
+        )
+    if saw_interrupted:
+        details["slice_interrupted"] = True
+        details["interrupted"] = True
+        return _text(
+            tool_call_id,
+            "browser",
+            f"Typing into {selector} was interrupted after confirming {cursor} of "
+            f"{chars_total} characters (partial — slice/batch stalled or timed "
+            "out, NOT complete). Keystrokes from an interrupted batch may still "
+            "be arriving in the page — DO NOT resend the full text blindly. "
+            f"Read or snapshot {selector} first to verify exactly what landed, "
+            "then call type with ONLY the verified remaining text.",
+            details=details,
+        )
+    if cursor == 0 and chars_total > 0:
+        return _error(
+            tool_call_id,
+            "browser",
+            f"Typed 0 of {chars_total} characters into {selector} (no progress — "
+            "the editor did not accept the keystrokes or focus was lost). Check the "
+            "target with 'snapshot', or try 'paste' if the editor accepts paste events.",
+            details=details,
+        )
+    return _text(
+        tool_call_id,
+        "browser",
+        f"Typed {cursor} of {chars_total} characters into {selector} "
+        "(partial — time budget reached). Caret is at the insertion point; "
+        "call type again with ONLY the remaining text to continue. "
+        f"Page: {_page_line(title, href)}",
+        details=details,
+    )
+
+
 async def _bridge_action(
     tool_call_id: str,
     state: BrowserSurfaceProtocol,
@@ -35776,9 +36263,16 @@ async def _bridge_action(
             # 12): the wire value is already honest, and the page-side clamp is
             # what bounds a peer whose own validation is older.
             wire["depth"] = max(1, min(16, int(params.depth)))
+    elif action == "paste":
+        wire["selector"] = params.selector.strip()
+        wire["text"] = params.text
+        if params.html:
+            wire["html"] = params.html
     # After every branch above, because this is the first point at which the
     # outgoing ``text`` (typed, or resolved from ``secret_ref``) is known.
     _withhold_echoed_intent(wire)
+    if action == "type":
+        return await _bridge_type_action(tool_call_id, state, params, wire, client=client)
     result, problem = await _bridge_call(tool_call_id, action, wire, surface=surface, client=client)
     if problem is not None:
         # A nonce-invalid or user-closed tab must be forgotten immediately;
@@ -35904,6 +36398,37 @@ async def _bridge_action(
             f"Pressed {chord!r} in the owned page{target}. Page: {_page_line(title, href)}",
             details={**details, "key": chord},
         )
+    if action == "paste":
+        via = str(result.get("via") or "paste")
+        trusted = bool(result.get("trusted"))
+        handled = bool(result.get("handled"))
+        trusted_word = "true" if trusted else "false"
+        details.update(
+            selector=params.selector.strip(),
+            via=via,
+            trusted=trusted,
+            handled=handled,
+        )
+        if not handled:
+            # Never fake a paste receipt: an untrusted paste event rejected by a
+            # page checking isTrusted leaves nothing inserted, and the caller
+            # must switch to `type` (real key events) instead of retrying paste.
+            return _error(
+                tool_call_id,
+                "browser",
+                f"Paste into {params.selector.strip()} was not handled by the page "
+                f"(via={via}, trusted={trusted_word}); the editor rejected the "
+                "paste event and nothing was reported pasted. Use 'type' (inserts "
+                "at the caret with trusted keystrokes) to enter the text.",
+                details=details,
+            )
+        return _text(
+            tool_call_id,
+            "browser",
+            f"Pasted {len(params.text)} characters into {params.selector.strip()} "
+            f"(via={via}, trusted={trusted_word}). Page: {_page_line(title, href)}",
+            details=details,
+        )
     if action == "select":
         selected = _geometry_entry_list(result, "selected")
         # Do not infer successful selection from a returned label alone: ARIA
@@ -36028,36 +36553,7 @@ async def _bridge_action(
             details=details,
         )
     if action == "type":
-        ref = params.secret_ref.strip()
-        got = str(result.get("value", "")).strip()
-        if got != params.text.strip():
-            # The ref-aware form names the ref on the EXPECTED side while the
-            # field-contents diagnostic (`got`) stays: it is what makes the
-            # failure actionable. With no ref this keeps the original copy
-            # byte-for-byte (existing tests pin it).
-            expected = f"the value stored as {ref!r}" if ref else repr(params.text)
-            return _error(
-                tool_call_id,
-                "browser",
-                f"fill of {params.selector.strip()} did not take: the field holds "
-                f"{got!r}, not {expected}. Check the selector names an editable "
-                "field ('snapshot' shows what is there).",
-            )
-        if ref:
-            return _text(
-                tool_call_id,
-                "browser",
-                f"Typed the secret stored as {ref!r} into {params.selector.strip()}. "
-                "The value is not shown here and is registered for redaction for the "
-                "rest of this session.",
-                details={**details, "selector": params.selector.strip()},
-            )
-        return _text(
-            tool_call_id,
-            "browser",
-            f"Typed into {params.selector.strip()}. Value is now {got!r}.",
-            details={**details, "selector": params.selector.strip()},
-        )
+        return _render_legacy_type_result(tool_call_id, params, result, details)
 
     # The extension returns bytes, never a filesystem path. The Python tool
     # keeps path resolution, PNG validation and write approval in one place.
@@ -36728,7 +37224,7 @@ async def _execute_browser_owned(
     # a peer. Keep the preflight specific to this additive action so existing
     # actions retain their established validation/ownership ordering.
     preflight_action = str(args.get("action", "")).strip().lower()
-    if preflight_action in ("press", "hover", "select", "setvalue"):
+    if preflight_action in ("press", "paste", "hover", "select", "setvalue"):
         try:
             keyboard = BrowserParams(**args)
         except ValidationError as exc:
@@ -37515,7 +38011,7 @@ async def _dispatch_browser(
     refusal = _browser_press_refusal(tool_call_id, action, params)
     if refusal is not None:
         return refusal
-    if action in ("press", "hover", "select", "setvalue"):
+    if action in ("press", "paste", "hover", "select", "setvalue"):
         # Host-free target validation, before ANY discovery (the same ordering
         # execute_browser's preflight gives the public entry point). `setvalue`
         # belongs here for the same reason as its neighbours: an absent target or

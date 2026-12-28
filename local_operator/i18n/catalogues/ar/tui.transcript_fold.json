@@ -15,5 +15,10 @@
   "tui.transcript_fold.no_failed": "لا توجد استدعاءات فاشلة في هذا الدور",
   "tui.transcript_fold.times": "×{label}",
   "tui.transcript_fold.turn": "دور",
+  "tui.transcript_fold.verify_by_you": "إيقافك",
+  "tui.transcript_fold.verify_done": "تم التحقق",
+  "tui.transcript_fold.verify_edits": "{count, plural, zero {التعديلات: #} one {التعديلات: #} two {التعديلات: #} few {التعديلات: #} many {التعديلات: #} other {التعديلات: #}}",
+  "tui.transcript_fold.verify_live": "جارٍ التحقق…",
+  "tui.transcript_fold.verify_stopped": "متوقف",
   "tui.transcript_fold.work": "عمل"
 }

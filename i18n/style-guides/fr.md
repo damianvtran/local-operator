@@ -85,6 +85,12 @@ for `fr`; when this file and a habit disagree, this file wins.
   `rich.cells.cell_len` against the 80/78 status budget. The durability clause
   and the scope name lengthen them; shortening either drops the logout-only
   qualification this copy exists to keep.
+- Recorded width exception: `tui.transcript_fold.verify_live` (verify-bar delta,
+  2026-12-27) reads `vérification…` at 13 cells with `rich.cells.cell_len`
+  against the 12-cell `maxCells`. One cell over, accepted: `vérification…` is
+  the standard French nominal status beside `démarrage…` and `connexion…`, and
+  the only shorter form (`vérif…`) is an informal abbreviation. Recorded rather
+  than rewritten, per the shorter-synonym rule above.
 
 ## Punctuation & typography
 

@@ -195,6 +195,10 @@ export type MessageParams = {
   "relay.chart.right_axis": { "label": string };
   "relay.chart.role": undefined;
   "relay.chart.share": { "share": string };
+  "relay.chart.timeline_data": undefined;
+  "relay.chart.timeline_date": undefined;
+  "relay.chart.timeline_details": undefined;
+  "relay.chart.timeline_event": undefined;
   "relay.chart.total": undefined;
   "relay.chrome.appearance.group_by_tag": undefined;
   "relay.chrome.appearance.off": undefined;
@@ -751,6 +755,8 @@ export type MessageParams = {
   "relay.usage_reset.outcome_nothing_to_reset": undefined;
   "relay.usage_reset.outcome_reset": { "count": number };
   "relay.usage_reset.refused": undefined;
+  "relay.usage_runout.runout_eta": { "value": string };
+  "relay.usage_runout.runout_hint_title": undefined;
   "wire.agent_badges.packaged": undefined;
   "wire.aida_cadence.interval_hours.help": undefined;
   "wire.aida_cadence.interval_hours.label": undefined;

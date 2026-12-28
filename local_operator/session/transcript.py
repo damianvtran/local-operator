@@ -115,6 +115,7 @@ from local_operator.supplements.contract import SUPPLEMENT_CUSTOM_TYPE
 if TYPE_CHECKING:
     from local_operator.session.history_window import _DisplayWindowCache
     from local_operator.session.input_classifiers import ProfileTrustFold
+    from local_operator.session.session import Session
     from local_operator.session.side_conversations import SideSnapshot
 
 logger = logging.getLogger(__name__)
@@ -9611,6 +9612,28 @@ def _admitted_command_id(entry: TranscriptEntry) -> str | None:
     if not isinstance(message, Message) or message.role != "user":
         return None
     return command_id
+
+
+def session_entry_times(session: "Session", ids: Iterable[str]) -> dict[str, float]:
+    """``{row id: epoch second}`` for ``ids`` of an IN-PROCESS session's transcript.
+
+    The owner-side half of the transcript row clock (the verify fold's elapsed
+    span). A viewer is served :meth:`AttachedSession.history_entry_times` — the
+    owner's ``{entry id: ts}`` display-page join — but an in-process ``Session``
+    has no such member: ``history_entry_times`` is declared on
+    ``ViewerSessionProtocol`` alone, and implementing it on ``Session`` would
+    make the class satisfy that viewer protocol (the split
+    ``tests/unit/session/test_viewer_protocol.py`` pins). So the TUI asks
+    through THIS helper, whose parameter is the CONCRETE ``Session``: pyright
+    checks ``session.transcript`` against the real class (the documented
+    read-only store property), and the host adds no duck-typed probe of its
+    own. Rows the transcript never wrote are absent — the caller reads that as
+    "unstated", never as a fabricated time.
+    """
+    transcript = session.transcript
+    if transcript is None:
+        return {}
+    return transcript.entry_times_for(ids)
 
 
 def _entry_to_message(

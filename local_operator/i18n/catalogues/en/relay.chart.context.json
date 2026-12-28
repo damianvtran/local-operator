@@ -59,6 +59,30 @@
     "maxCells": 24,
     "note": "Tooltip line under a value in a pie, stacked or 100% chart giving its share of the whole, e.g. '38.2% of total'. {share} is an ALREADY-FORMATTED percentage including its % sign; do not reformat it."
   },
+  "relay.chart.timeline_data": {
+    "role": "button label (disclosure)",
+    "tone": "Sentence-case noun phrase, no punctuation.",
+    "maxCells": 28,
+    "note": "Collapsed button under every inline timeline widget in an assistant reply on the phone. Expanding it shows a table with every event's date, label and description. Distinct from 'Chart data' (data_toggle), which belongs to numeric charts."
+  },
+  "relay.chart.timeline_date": {
+    "role": "table column header",
+    "tone": "One short noun, sentence case, no punctuation.",
+    "maxCells": 16,
+    "note": "Header of the first column of the 'Timeline data' table on the phone. Each cell holds the event's display date or era label verbatim (e.g. '1833', '1883–1911'); not a numeric chart axis."
+  },
+  "relay.chart.timeline_details": {
+    "role": "table column header",
+    "tone": "One short plural noun, sentence case, no punctuation.",
+    "maxCells": 16,
+    "note": "Header of the third column of the 'Timeline data' table on the phone. Each cell holds the event's free-text description (empty when an event has none). Labels the timeline details table, not a chart axis."
+  },
+  "relay.chart.timeline_event": {
+    "role": "table column header",
+    "tone": "One short noun, sentence case, no punctuation.",
+    "maxCells": 16,
+    "note": "Header of the second column of the 'Timeline data' table on the phone. Each cell holds the short milestone or event name (the label that 'highlight' matches). Labels the timeline table column, not a chart axis."
+  },
   "relay.chart.total": {
     "role": "tooltip row label",
     "tone": "One word.",

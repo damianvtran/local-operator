@@ -2,6 +2,7 @@
   "tui.status.agents": "{count, plural, one {# agente} other {# agentes}}",
   "tui.status.band.starting": "iniciando…",
   "tui.status.band.working": "trabalhando",
+  "tui.status.band_verifying": "verificando",
   "tui.status.jobs": "{count, plural, one {# tarefa} other {# tarefas}}",
   "tui.status.model.connecting": "conectando…",
   "tui.status.model.setup": "configuração",

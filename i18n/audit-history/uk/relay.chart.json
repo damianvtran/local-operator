@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "uk",
   "namespace": "relay.chart",
-  "history_sha256": "3c4e47ca17f2e5d00e80a64792e4b601c57eecb443d0a7f112115461bc20a374",
+  "history_sha256": "2968c75f94a7a91051e00ccea44b9aef8359338ab23cbfec6d2914712c71c328",
   "entries": [
     {
       "locale": "uk",
@@ -22,6 +22,26 @@
       },
       "status": "passed",
       "note": "Idiomatic native audit pass for ar/ko/pt/uk expansion (session d500b4018780): translated by openrouter/anthropic/claude-sonnet-5.5; primary independent native audit by openrouter/openai/gpt-6.1-sol, all BLOCKER/MAJOR findings remediated and verified 0 verifier errors. Key parity 11 keys vs en; target sha256 e9b422eee8eb3202."
+    },
+    {
+      "locale": "uk",
+      "namespace": "relay.chart",
+      "source_sha256": "07061db32daf6e9b3df9e27a10901c8963705621a9026c8cfa427fbc97be2f34",
+      "translator": {
+        "agent": "i18n-translator (session ada6e1988717)",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "date": "2026-12-27"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (session f9632acd38f6)",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "date": "2026-12-27",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "Independent audit PASS, 4 relay.chart.timeline_* keys (uk). Translator session ada6e1988717 (i18n-translator) vs independent auditor session f9632acd38f6 (i18n-auditor): distinct agents, 0 strings edited by auditor, reasoning only/no MT, both model openrouter/moonshotai/kimi-k3.2-flash. Read glossary.md + style-guides/uk.md + en source/context. Checked meaning, disclosure vs header register, cell_len data/date/details/event=18/4/9/5 (max 18; caps 28/16/16/16), NFC, no BOM/bidi/quotes, key parity, +4/-0 diff only. view_timeline term 'часова шкала' is settled Ukrainian for timeline and natural for dated chronology; gen.sg 'часової шкали' (ї U+0457) parallels 'Дані діаграми'. Nominative headers per uk guide: 'Дата', 'Подія' (-ія with і, not RU -ия), pl 'Подробиці' (bridge details); zero RU-only letters or ASCII apostrophe."
     }
   ]
 }

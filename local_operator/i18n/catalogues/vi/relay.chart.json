@@ -9,5 +9,9 @@
   "relay.chart.right_axis": "{label} · trục phải",
   "relay.chart.role": "biểu đồ",
   "relay.chart.share": "{share} của tổng",
+  "relay.chart.timeline_data": "Dữ liệu dòng thời gian",
+  "relay.chart.timeline_date": "Ngày",
+  "relay.chart.timeline_details": "Chi tiết",
+  "relay.chart.timeline_event": "Sự kiện",
   "relay.chart.total": "Tổng"
 }

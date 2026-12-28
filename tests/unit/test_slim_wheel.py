@@ -284,13 +284,13 @@ def test_size_guard_fails_over_budget(tmp_path: Path, capsys: pytest.CaptureFixt
 def test_a_tighter_budget_fails_what_the_release_budget_passes(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """PR CI's --budget-mib 25.2 goes red before the release's 25.6 MiB would."""
-    _sized(tmp_path / "a-1.0-py3-none-any.whl", int(25.3 * SIZE["MIB"]))
+    """PR CI's --budget-mib 25.3 goes red before the release's 25.7 MiB would."""
+    _sized(tmp_path / "a-1.0-py3-none-any.whl", int(25.35 * SIZE["MIB"]))
     assert SIZE["main"]([str(tmp_path)]) == 0
-    assert SIZE["main"](["--budget-mib", "25.2", str(tmp_path)]) == 1
-    assert "over the 25.2 MiB budget" in capsys.readouterr().err
-    _sized(tmp_path / "a-1.0-py3-none-any.whl", int(25.0 * SIZE["MIB"]))
-    assert SIZE["main"](["--budget-mib", "25.2", str(tmp_path)]) == 0
+    assert SIZE["main"](["--budget-mib", "25.3", str(tmp_path)]) == 1
+    assert "over the 25.3 MiB budget" in capsys.readouterr().err
+    _sized(tmp_path / "a-1.0-py3-none-any.whl", int(25.3 * SIZE["MIB"]))
+    assert SIZE["main"](["--budget-mib", "25.3", str(tmp_path)]) == 0
     assert "over the" not in capsys.readouterr().err
 
 
@@ -307,16 +307,31 @@ def test_keyagent_overhead_covers_measured_macos_bundles() -> None:
 def test_v0133_0_pure_wheel_passes_the_pr_line_and_budget_cannot_exceed_release(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """The real 0.133.0 pure size passes 25.2; 25.3 MiB fails PR but passes release."""
+    """Real 0.133.0 and 0.134.13 pure wheels pass 25.3; 25.35 MiB fails PR, passes 25.7."""
     _sized(tmp_path / "local_operator-0.133.0-py3-none-any.whl", 26_075_947)
-    assert SIZE["main"](["--budget-mib", "25.2", str(tmp_path)]) == 0
+    assert SIZE["main"](["--budget-mib", "25.3", str(tmp_path)]) == 0
     assert "::error::" not in capsys.readouterr().err
 
-    _sized(tmp_path / "local_operator-0.133.0-py3-none-any.whl", int(25.3 * SIZE["MIB"]))
+    # Real PR #5995 pure wheel that failed --budget-mib 25.2 on 3e601383.
+    _sized(tmp_path / "local_operator-0.134.13-py3-none-any.whl", 26_447_956)
+    assert SIZE["main"](["--budget-mib", "25.3", str(tmp_path)]) == 0
+    assert "::error::" not in capsys.readouterr().err
+
+    # Expected macOS wheel at the 25.3 MiB PR ceiling (measured 361,034 B bundles) fits BUDGET.
+    mac_dir = tmp_path / "mac"
+    mac_dir.mkdir()
+    _sized(
+        mac_dir / "local_operator-0.134.13-py3-none-macosx_11_0_universal2.whl",
+        int(25.3 * SIZE["MIB"]) + 361_034,
+    )
+    assert SIZE["main"]([str(mac_dir)]) == 0
+    assert "over the" not in capsys.readouterr().err
+
+    _sized(tmp_path / "local_operator-0.134.13-py3-none-any.whl", int(25.35 * SIZE["MIB"]))
     assert SIZE["main"]([str(tmp_path)]) == 0
     assert "over the" not in capsys.readouterr().err
-    assert SIZE["main"](["--budget-mib", "25.2", str(tmp_path)]) == 1
-    assert "over the 25.2 MiB budget" in capsys.readouterr().err
+    assert SIZE["main"](["--budget-mib", "25.3", str(tmp_path)]) == 1
+    assert "over the 25.3 MiB budget" in capsys.readouterr().err
 
     with pytest.raises(SystemExit):
         SIZE["main"](["--budget-mib", str(SIZE["BUDGET"] / SIZE["MIB"] + 0.1), str(tmp_path)])

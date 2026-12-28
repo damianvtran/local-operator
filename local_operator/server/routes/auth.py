@@ -42,6 +42,7 @@ from local_operator.server.utils.desktop_auth import (
     SignInUnavailableError,
     apply_desktop_login_defaults,
 )
+from local_operator.server.utils.lazy_import import import_off_loop
 
 # Only route-owned error constructors are catalogued here. Lower-layer reasons
 # remain opaque params: parsing or rewording them could alter provider verdicts
@@ -431,7 +432,7 @@ def _radient_login_with_fallback(rows: list[Any], tunnel: dict[str, Any]) -> Any
 @router.get(
     "/v1/auth/status", response_model=CRUDResponse[AuthStatus], response_model_exclude_unset=True
 )
-async def account_status(host: DesktopAuth = Depends(get_desktop_auth)):
+async def account_status(request: Request, host: DesktopAuth = Depends(get_desktop_auth)):
     accounts = []
     rows = host.store.list_credentials()
     selected = AuthStore.google_ai_ultra_account(rows)
@@ -490,8 +491,10 @@ async def account_status(host: DesktopAuth = Depends(get_desktop_auth)):
     # Imported per request, not at module scope: ``tunnels.report`` pulls the
     # tunnel gateway (PyJWT, httpx, starlette) and this router is imported by
     # ``server.app``, so every ``lop serve`` boot paid for it (backend load
-    # report B-F10).
-    from local_operator.tunnels import report
+    # report B-F10). Off the event loop because the first such import is
+    # seconds under load (2.6 s measured) and this route is polled beside the
+    # login form.
+    report = await import_off_loop("local_operator.tunnels.report", request)
 
     tunnel = await report.local_payload(reachable=False)
     radient_login = _radient_login_with_fallback(rows, tunnel)

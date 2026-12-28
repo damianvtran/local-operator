@@ -1,0 +1,4 @@
+{
+  "relay.usage_runout.runout_eta": "~{value}后耗尽",
+  "relay.usage_runout.runout_hint_title": "按当前消耗速度估算的配额耗尽所需时间，非重置时间"
+}

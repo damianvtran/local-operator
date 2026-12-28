@@ -15,5 +15,10 @@
   "tui.transcript_fold.no_failed": "Nenhuma chamada com falha neste turno",
   "tui.transcript_fold.times": "×{label}",
   "tui.transcript_fold.turn": "turno",
+  "tui.transcript_fold.verify_by_you": "por você",
+  "tui.transcript_fold.verify_done": "verificado",
+  "tui.transcript_fold.verify_edits": "{count, plural, one {# edição} many {# edições} other {# edições}}",
+  "tui.transcript_fold.verify_live": "verificando…",
+  "tui.transcript_fold.verify_stopped": "parado",
   "tui.transcript_fold.work": "trabalho"
 }

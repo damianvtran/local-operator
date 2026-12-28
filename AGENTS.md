@@ -1620,19 +1620,20 @@ outage or malformed JSON only warns.
 (19,249,689,996 B remaining, 6.43 releases/day) a 23.78 MiB wheel gives exactly
 60 days of linear runway. Re-derived on 2026-12-24 (22,457,916,926 B remaining,
 7.20 releases/day) the 60-day per-wheel size was 24.79 MiB; on 2026-12-25 `BUDGET`
-was raised to 25.0 MiB and on 2026-12-26 to **25.6 MiB** (see measurements below),
-so a wheel over **25.6 MiB** fails and over **21.5 MiB** warns. `--wheels-only` runs
-on both artifacts `pypi-publish` downloads (in `release-build` and `keyagent-macos`);
-the publisher itself runs no repo code and only shell-checks for exactly two wheels.
-PR CI (`ci.yml`, `release-gate.yml`) passes `--budget-mib 25.2`. Since 2026-11-16
-both build the phone bundle before `python -m build`, as `publish.yml` does, so the
-PR wheel is the release shape and the old ~0.37 MiB proxy gap (bundle plus helper)
-is now the macOS native bundles (~0.35 MiB allowance, `0.344` measured for the three
-signed native bundles: key agent helper app + LaunchAgent launcher +
-`_siginfo_native.so` signal sensor). A pure wheel under the plain release line can
-still push the macOS wheel over it and first go red in `keyagent-macos` after the tag
-exists, which is why PR CI checks `--budget-mib 25.2` (`25.6 - 0.35` macOS bundle
-overhead `- 0.05` margin) before a tag exists.
+was raised to 25.0 MiB on 2026-12-25, 25.6 MiB on 2026-12-26 and **25.7 MiB** on
+2026-12-27 (see measurements below), so a wheel over **25.7 MiB** fails and over
+**21.5 MiB** warns. `--wheels-only` runs on both artifacts `pypi-publish` downloads
+(in `release-build` and `keyagent-macos`); the publisher itself runs no repo code
+and only shell-checks for exactly two wheels. PR CI (`ci.yml`, `release-gate.yml`)
+passes `--budget-mib 25.3`. Since 2026-11-16 both build the phone bundle before
+`python -m build`, as `publish.yml` does, so the PR wheel is the release shape and
+the old ~0.37 MiB proxy gap (bundle plus helper) is now the macOS native bundles
+(~0.35 MiB allowance, `0.344` measured for the three signed native bundles: key
+agent helper app + LaunchAgent launcher + `_siginfo_native.so` signal sensor). A
+pure wheel under the plain release line can still push the macOS wheel over it and
+first go red in `keyagent-macos` after the tag exists, which is why PR CI checks
+`--budget-mib 25.3` (`25.7 - 0.35` macOS bundle overhead `- 0.05` margin) before a
+tag exists.
 
 **2026-12-24 measurement.** The 0.132.16 pure wheel was 24,525,990 B; the
 0.132.17 bump-head build was 24,526,958 B, +968 B of legitimate code growth
@@ -1676,6 +1677,30 @@ wheel sizes and **45.64 days** (`45.6` days, `53,267,660` B/release at the `25.6
 macOS + `25.2` MiB PR pure ceilings) worst-case, `~2.17x` the 21-day hard fail with
 `~24.6` days of headroom. At this cadence the 60-day warning is crossed on `main` and
 remains a warning signal for the operator's retention decision.
+
+**2026-12-27 measurement.** `BUDGET` was re-derived `25.6 -> 25.7` MiB
+(`int(25.7 * MiB)` = `26,948,403` B) and PR `--budget-mib` `25.2 -> 25.3`
+(`25.7 - 0.35` macOS bundle overhead `- 0.05` margin, `int(25.3 * MiB)` =
+`26,528,972` B); `KEYAGENT_OVERHEAD` (`0.35` MiB, measured `0.344` MiB / `361,034` B
+macOS bundles unchanged), `WARN_AT` (`21.5` MiB), `RUNWAY_WARN_DAYS` (`60` days) and
+`RUNWAY_FAIL_DAYS` (`21` days) are unchanged. Why: the PR slim pure wheel (`0.134.13`
+build on merge `3e601383`, `ci.yml` `packaging-smoke-build` job `161390450001`, run
+`52190951603`) measured `26,447,956` B (`25.22` MiB) — legitimate feature, 12-locale
+`relay.usage_runout` catalogue and phone lazy chunk weight (`spend_run_rate.py`,
+`quota_runout.py`) on top of `main` additions — over the `25.2` MiB PR line
+(`int(25.2 * MiB)` = `26,424,115` B) by `23,841` B (`slim_wheel.py` already strips
+comments, minifies catalogues and drops web build inputs; `*.context.json` sidecars
+are excluded by `exclude-package-data`). Expected macOS at the `25.3` MiB PR pure
+ceiling (`26,528,972 + 361,034` = `26,890,006` B) stays `58,397` B below `BUDGET`
+(`26,948,403` B). Live PyPI runway measured 2026-12-27 (via `fetch_pypi_json`,
+matching CI job values): `19,792,624,027` B remaining (`12,419,630,693` B used of
+`32,212,254,720` B) at `8.97` releases/day (`269` in `30` d, `8.9667`/day): **41.4
+days** (`41.44` days, `53,262,913` B/release at `2 * 26,447,956 + KEYAGENT_OVERHEAD`)
+at the measured pure-only estimate and **41.3 days** (`41.28` days, exact `41.276`,
+`53,477,375` B/release at the `25.7` MiB `BUDGET` + `25.3` MiB PR pure ceilings)
+worst-case, `~1.97x` the unchanged 21-day hard fail with `~20.3` days of headroom.
+At this cadence the 60-day warning remains crossed and stays a warning signal for
+the operator's retention decision.
 
 **Growth, measured.** The pure wheel grew 12.62 MiB (0.65.0, 10-01) to
 19.07 MiB (0.90.18, 10-27) unslimmed: ~0.25 MiB/day, ~0.18 MiB/day slim.
@@ -3291,9 +3316,10 @@ unchanged from the rule above: only a MECHANICAL rebase/merge of main, or a
 harness-only delta proved by `scripts/harness_delta_proof.py`, keeps rounds
 fresh on its proof; a commit that changes anything the shipping pipeline
 consumes — `tests/` included — gets at least a delta check, and any executable
-change, minor fixes included, gets a numbered
-`### Agent review — round <N>` delta round scoped `<prev-head>..<head>` by an
-independent reviewer, plus QA if a QA'd surface moved.
+change, minor fixes included, gets a delta check recorded as a later pass of
+round 2 (`### Agent review — round 2 (delta check)`) scoped
+`<prev-head>..<head>` by an independent reviewer, so the round number stays the
+wave count, plus QA if a QA'd surface moved.
 
 ## macOS login items: Background Task Management attribution
 

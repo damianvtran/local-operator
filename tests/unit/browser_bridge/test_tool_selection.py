@@ -123,9 +123,12 @@ def test_scroll_logs_and_tabs_are_advertised_actions() -> None:
     # app's browser host serves every one of them.
     assert builtin.CMUX_UNSUPPORTED_BROWSER_ACTIONS == frozenset(
         {
-            # Keyboard input is owned-page CDP input on the desktop host;
-            # cmux cannot honor this narrow key contract.
+            # Keyboard chord input is owned-page CDP input (served by desktop
+            # and extension 0.1.30+); cmux cannot honor this narrow key contract.
             "press",
+            # Paste inserts at the caret via a page-level event or main-process
+            # paste; cmux has no such primitive.
+            "paste",
             # Trusted pointer movement is owned-page CDP input on the desktop host.
             "hover",
             "select",
