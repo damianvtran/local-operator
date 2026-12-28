@@ -192,12 +192,10 @@ def _computer_companion_lines() -> list[str]:
 
         try:
             live = asyncio.run(_fetch_live())
+            from local_operator.computer_use.protocol import format_permissions
+
             perms = live.permissions
-            lines.append(
-                f"  Permissions: accessibility={perms.accessibility}, "
-                f"screen_recording={perms.screen_recording}, "
-                f"microphone={perms.microphone}, input={perms.input}"
-            )
+            lines.append(f"  Permissions: {format_permissions(perms)}")
             lines.append(
                 f"  Capture tier: {live.capture_tier}, "
                 f"listening: {'on' if live.listening else 'off'}"

@@ -97,6 +97,8 @@ def _status_snapshot(root: Path | None = None) -> dict[str, Any]:
 
 
 def _cmd_status(args: argparse.Namespace) -> int:
+    from local_operator.computer_use.protocol import format_permissions
+
     snap = _status_snapshot()
     if getattr(args, "json", False):
         _print_json(snap)
@@ -134,13 +136,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
     live = snap.get("live_status")
     if live:
         perms = live.get("permissions", {})
-        print(
-            "Permissions: "
-            f"accessibility={perms.get('accessibility', 'unknown')}, "
-            f"screen_recording={perms.get('screen_recording', 'unknown')}, "
-            f"microphone={perms.get('microphone', 'unknown')}, "
-            f"input={perms.get('input', 'unknown')}"
-        )
+        print(f"Permissions: {format_permissions(perms)}")
         print(
             f"Capture tier: {live.get('capture_tier', 0)} · "
             f"Listening: {live.get('listening', False)} · "
@@ -309,14 +305,11 @@ def _cmd_permissions(args: argparse.Namespace) -> int:
             return 1
         print(message)
         return 0
+    from local_operator.computer_use.protocol import PERMISSION_NAMES
+
     snap = _status_snapshot()
     live = snap.get("live_status") or {}
-    perms = live.get("permissions") or {
-        "accessibility": "unknown",
-        "screen_recording": "unknown",
-        "microphone": "unknown",
-        "input": "unknown",
-    }
+    perms = live.get("permissions") or {name: "unknown" for name in PERMISSION_NAMES}
     payload = {
         "liveness": snap["liveness"],
         "staged": snap["staged"],
@@ -326,7 +319,7 @@ def _cmd_permissions(args: argparse.Namespace) -> int:
         _print_json(payload)
         return 0
     print(f"Local Operator Computer permissions (host={snap['liveness']}):")
-    for key in ("accessibility", "screen_recording", "microphone", "input"):
+    for key in PERMISSION_NAMES:
         print(f"  {key}: {perms.get(key, 'unknown')}")
     return 0
 
