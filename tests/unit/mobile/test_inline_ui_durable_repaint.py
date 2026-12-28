@@ -61,9 +61,7 @@ async def _write_durable(cfg: Path, session_id: str) -> None:
     msg._inline_ui_source_version = 1
     await journal.append_messages([Message.user("Show"), msg])
     journal.flush()
-    (directory / DESKTOP_MARKER_NAME).write_text(
-        json.dumps({"cwd": str(work)}), encoding="utf-8"
-    )
+    (directory / DESKTOP_MARKER_NAME).write_text(json.dumps({"cwd": str(work)}), encoding="utf-8")
 
 
 def _widget_types(payload: dict[str, Any]) -> list[str]:
@@ -151,15 +149,13 @@ async def test_durable_repaints_keep_filtered_inline_ui_for_every_subscriber(
             assert event == "projection", (label, event)
             assert _widget_types(payload) == ["image_grid", "bar"], label
             assert payload["inline_ui"]["messages"]["ans-grid"]["widgets"][0]["span"] > 0
-            # F fallback Markdown stays in the row text for every viewer.
+            # `F` fallback Markdown stays in the row text for every viewer.
             assert "![Before](/tmp/before.png)" in payload["transcript"][-1]["text"]
             return events
 
         # Producer 1: the stopped-screen repaint path (cold ask dismiss / visibility).
         await daemon._repaint_stopped_screen(session_id)
-        stopped = await assert_repaint_kept_overlay("stopped-screen")
-        # The repaint was delivered to the opted-in streams.
-        assert stopped["grid_delta"][0] in ("projection", "projection_delta")
+        await assert_repaint_kept_overlay("stopped-screen")
 
         # Producer 2: an attention change repaint, as the scan's revision loop
         # queues to every subscriber of a stopped session.
@@ -196,3 +192,55 @@ async def test_durable_repaints_keep_filtered_inline_ui_for_every_subscriber(
                 queue.get_nowait()
             queue.put_nowait(frame)
         await assert_repaint_kept_overlay("unretained-fold")
+
+
+@pytest.mark.asyncio
+async def test_durable_capped_frame_keeps_grid_overlay_for_prefix_truncated_answer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = tmp_path / "config"
+    cfg.mkdir()
+    monkeypatch.setattr("local_operator.paths.config_dir", lambda: cfg)
+    session_id = "inline-durable-capped"
+    directory = cfg / "sessions" / session_id
+    work = cfg.parent / "work"
+    work.mkdir(exist_ok=True)
+    journal = Transcript(directory)
+    source = (
+        "Lead prose.\n\n```lop-ui\n" + json.dumps(GRID) + "\n```\n\n" + "Long tail prose. " * 400
+    )
+    answer = Message.assistant(source, id="ans-grid")
+    answer._inline_ui_source_version = 1
+    await journal.append_messages([Message.user("x" * 800_000), answer])
+    journal.flush()
+    (directory / DESKTOP_MARKER_NAME).write_text(json.dumps({"cwd": str(work)}), encoding="utf-8")
+    daemon = MobileDaemon(port=0, password="pw", dial_registrants=False)
+    app = build_app(daemon)
+
+    async with (
+        asyncio.timeout(20),
+        _sse_view(app, session_id, b"inline_ui=1&inline_ui_image_grid=1&delta=1") as grid,
+        _sse_view(app, session_id, b"inline_ui=1&delta=1") as v1,
+    ):
+        grid_event, grid_seed = await _next_event(grid)
+        v1_event, v1_seed = await _next_event(v1)
+        assert grid_event == v1_event == "projection"
+        row = next(r for r in grid_seed["transcript"] if r["id"] == "ans-grid")
+        assert row["text_complete"] is False and row["text"].endswith("…")
+        assert len(row["text"]) <= 4000
+        assert _widget_types(grid_seed) == ["image_grid"]
+        assert grid_seed["inline_ui"]["messages"]["ans-grid"]["widgets"][0]["span"] > 0
+        assert "image_grid" not in json.dumps(v1_seed)
+
+        await daemon._repaint_stopped_screen(session_id)
+        grid_repaint_event, grid_repaint = await _next_event(grid)
+        v1_repaint_event, v1_repaint = await _next_event(v1)
+        assert grid_repaint_event in ("projection", "projection_delta")
+        assert "inline_ui" not in (grid_repaint.get("remove_meta") or [])
+        assert "inline_ui" not in (grid_repaint.get("meta") or {})
+        if grid_repaint_event == "projection":
+            assert _widget_types(grid_repaint) == ["image_grid"]
+            assert grid_repaint["inline_ui"]["messages"]["ans-grid"]["widgets"][0]["span"] > 0
+        assert v1_repaint_event in ("projection", "projection_delta")
+        assert "image_grid" not in json.dumps(v1_repaint)
+        assert "inline_ui" not in (v1_repaint.get("remove_meta") or [])

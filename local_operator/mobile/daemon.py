@@ -4503,7 +4503,7 @@ def _transcript_entry_json(entry: Any) -> dict[str, Any]:
     return entry.to_json()
 
 
-class _ProjectionFrame(dict):
+class _ProjectionFrame(dict[str, Any]):
     """One serialized projection frame that remembers its durable inline-UI sources.
 
     ``json.dumps`` and every plain ``dict`` consumer see only the wire keys, so
@@ -4521,10 +4521,18 @@ class _ProjectionFrame(dict):
 
     def __init__(self, data: dict[str, Any], transcript: Any) -> None:
         super().__init__(data)
+        # Only rows the capped frame actually carries: a tier-4 tail trim may
+        # drop older marked rows and should not spend sidecar budget on them.
+        visible_ids = {
+            row.get("id")
+            for row in data.get("transcript") or ()
+            if isinstance(row, dict) and isinstance(row.get("id"), str)
+        }
         self._inline_ui_rows = tuple(
             row
             for row in transcript
-            if getattr(row, "kind", None) == "assistant"
+            if getattr(row, "id", None) in visible_ids
+            and getattr(row, "kind", None) == "assistant"
             and getattr(row, "_inline_ui_source", None) is not None
         )
         self._inline_ui_cache: dict[str, Any] = {}
@@ -5954,7 +5962,11 @@ def _range_window(header: str, size: int) -> tuple[int, int] | Literal["unsatisf
 
 
 def _inline_ui_envelope_frame(
-    frame: dict[str, Any], messages: dict[str, Any], *, image_grid: bool = False
+    frame: dict[str, Any],
+    messages: dict[str, Any],
+    *,
+    image_grid: bool = False,
+    durable: bool = False,
 ) -> dict[str, Any]:
     """Attach one subscriber's filtered inline_ui envelope to a projection frame.
 
@@ -5986,8 +5998,11 @@ def _inline_ui_envelope_frame(
         if not isinstance(candidate, dict) or not isinstance(candidate.get("text"), str):
             continue
         # The subscriber may still hold an older queued projection. Don't
-        # join an overlay to a different revision of the same prose row.
-        if row["text"].strip() != candidate["text"].strip():
+        # join an overlay to a different revision of the same prose row. A
+        # durable row clipped by cap_projection_frame tier 6 is still that
+        # revision: its text_complete flag + trailing ellipsis mark a prefix of
+        # the same journal row, so accept a tight whitespace-collapsed prefix.
+        if not _inline_ui_row_text_matches(row, candidate["text"], durable=durable):
             continue
         filtered = base_inline_ui_envelope({"version": 1, "messages": {row_id: candidate}})
         filtered = (
@@ -6004,6 +6019,22 @@ def _inline_ui_envelope_frame(
             visible[row_id] = row_envelope
             used += size
     return {**frame, "inline_ui": envelope} if visible else frame
+
+
+def _inline_ui_row_text_matches(row: dict[str, Any], candidate_text: str, *, durable: bool) -> bool:
+    """Whether a frame row is the same prose revision as its sidecar candidate."""
+    row_text = row.get("text")
+    if not isinstance(row_text, str):
+        return False
+    if row_text.strip() == candidate_text.strip():
+        return True
+    if not durable or row.get("text_complete") is not False or not row_text.endswith("…"):
+        return False
+    prefix = " ".join(row_text[:-1].split())
+    if not prefix:
+        return False
+    candidate = " ".join(candidate_text.split())
+    return len(candidate) > len(prefix) and candidate.startswith(prefix)
 
 
 def _inline_ui_frame(
@@ -6040,12 +6071,13 @@ def _durable_inline_ui_messages(frame: dict[str, Any]) -> dict[str, Any]:
     return messages
 
 
-def _durable_inline_ui_frame(
-    frame: dict[str, Any], *, image_grid: bool = False
-) -> dict[str, Any]:
+def _durable_inline_ui_frame(frame: dict[str, Any], *, image_grid: bool = False) -> dict[str, Any]:
     """Per-subscriber durable inline UI overlay for a seed or repaint frame."""
     return _inline_ui_envelope_frame(
-        frame, _durable_inline_ui_messages(frame), image_grid=image_grid
+        frame,
+        _durable_inline_ui_messages(frame),
+        image_grid=image_grid,
+        durable=True,
     )
 
 
