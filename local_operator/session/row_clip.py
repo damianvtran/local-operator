@@ -51,7 +51,8 @@ import hashlib
 import hmac
 import json
 import secrets
-from typing import Any, Final, Literal, Mapping, Sequence
+from collections.abc import Mapping, Sequence
+from typing import Any, Final, Literal
 
 #: The per-row budget: a clipped row, its ``truncated`` marker included, is at
 #: most this many WIRE bytes (``wire_size``). The same figure as

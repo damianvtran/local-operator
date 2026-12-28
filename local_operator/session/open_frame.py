@@ -38,15 +38,13 @@ import json
 import logging
 from bisect import bisect_right
 from dataclasses import dataclass
+from collections.abc import Iterable, Mapping, Sequence
 from typing import (
     TYPE_CHECKING,
     Any,
     Callable,
     Final,
-    Iterable,
     Literal,
-    Mapping,
-    Sequence,
 )
 
 from local_operator.harness.rows import is_harness_chrome, is_harness_injection

@@ -2265,6 +2265,33 @@ def _json_copy(value: Any) -> Any:
     return json.loads(json.dumps(value))
 
 
+def _start_index_refresh(root: Path, session_id: str, *, snapshot_budget: bool = False) -> Any:
+    """Start a session's background index refresh from an open's read path.
+
+    PRICED AGAINST THE BUDGET THAT IS ACTUALLY WAITING. ``transcript_index``
+    defers a refresh whose hydration + rederivation cannot land inside its
+    first-paint wait (``_FIRST_PAINT_WAIT_S``, the manifest's 200 ms). The
+    desktop open frame's snapshot budget is its own, shorter one
+    (``OPEN_FRAME_SNAPSHOT_BUDGET_S``, 120 ms), and a live paint hold is by
+    definition that frame being built (the events route holds it from entry
+    until the snapshot is written). So a refresh started here while a hold is
+    live -- or by the frame's own ``_frame_index`` -- is priced against the
+    snapshot's budget: a stale index whose decode cannot land inside it is
+    deferred until the frame is out instead of starting its GIL-holding JSON
+    step beside the frame, and ``refresh_paused_for_paint`` (asked with the
+    same budget) tells the frame not to spend its budget awaiting it. Outside a
+    hold the plain two-argument call is made unchanged, so substituted
+    refreshers keep their signature.
+    """
+    from local_operator.session import transcript_index
+
+    if snapshot_budget or transcript_index.paint_hold_live(root, session_id):
+        return transcript_index.start_refresh(
+            root, session_id, wait_s=OPEN_FRAME_SNAPSHOT_BUDGET_S
+        )
+    return transcript_index.start_refresh(root, session_id)
+
+
 class DesktopSessionBridge:
     def __init__(
         self,
@@ -7330,14 +7357,23 @@ class DesktopSessionBridge:
         if index is not None:
             return index
         try:
-            task, _started = index_module.start_refresh(self.root, self.session_id)
+            # Priced against THIS request's budget (the snapshot budget), not the
+            # manifest's longer first-paint wait: a stale index whose hydration
+            # or scan cannot land inside 120 ms must not start its GIL-heavy
+            # decode beside the frame being built; it waits for the paint hold
+            # like any other unpayable refresh.
+            task, _started = _start_index_refresh(
+                self.root, self.session_id, snapshot_budget=True
+            )
         except Exception:  # noqa: BLE001 — a refresh is an optimisation, not the answer
             logger.debug("open frame: refresh start failed", exc_info=True)
             return None
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return None
-        if index_module.refresh_paused_for_paint(self.root, self.session_id):
+        if index_module.refresh_paused_for_paint(
+            self.root, self.session_id, wait_s=OPEN_FRAME_SNAPSHOT_BUDGET_S
+        ):
             # A cold, unpayable scan waiting on the paint hold this very open
             # owns (``transcript_index``'s "The paint hold"), or one already
             # running that pauses for that hold ("ITS OWN OPEN TOO" -- the warm
@@ -7508,7 +7544,11 @@ class DesktopSessionBridge:
         try:
             if transcript_index.fresh_resident(self.root, self.session_id) is not None:
                 return
-            task, _started = transcript_index.start_refresh(self.root, self.session_id)
+            # Under a live paint hold (an open frame is being built right now)
+            # this refresh is priced against that frame's snapshot budget; see
+            # ``_start_index_refresh``. Outside one the manifest's wait still
+            # applies.
+            task, _started = _start_index_refresh(self.root, self.session_id)
             task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
         except Exception:  # noqa: BLE001 — an optimisation, never the answer
             logger.debug("journal order: resident warm could not start", exc_info=True)
@@ -7583,7 +7623,10 @@ class DesktopSessionBridge:
                         and await self._companion_order_correction()
                     ):
                         return
-                    task, _ = transcript_index.start_refresh(self.root, self.session_id)
+                    # Same budget rule as the resident warm: an open frame is in
+                    # flight under its paint hold, so this correction's refresh
+                    # must not start a GIL-heavy hydration beside that frame.
+                    task, _ = _start_index_refresh(self.root, self.session_id)
                     await asyncio.shield(task)
                     if self._closing:
                         return

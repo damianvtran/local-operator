@@ -2347,6 +2347,53 @@ async def test_hydration_and_rederivation_cost_sum_without_stranding_fallback(tm
         release()
 
 
+@pytest.mark.asyncio
+async def test_refresh_is_priced_against_the_callers_own_first_paint_budget(tmp_path):
+    """The event stream's snapshot budget is 120 ms, the manifest's wait 200 ms.
+
+    An index whose hydration fits the manifest's wait but not the snapshot's must
+    be deferred like any other unpayable refresh, and ``refresh_paused_for_paint``
+    must agree when asked with the same budget: otherwise the decode starts its
+    GIL-holding JSON step beside the first frame, and the snapshot spends its
+    whole budget awaiting a refresh that could not have landed.
+    """
+    from local_operator.session.open_frame import OPEN_FRAME_SNAPSHOT_BUDGET_S
+
+    write_rows(tmp_path, [user("u1", 1.0), assistant("a1", 1.1)])
+    refreshed(tmp_path)
+    # Pad the index document so the hydration decode lands between the two
+    # budgets (0.12 s vs 0.2 s of scan-rate bytes, converted at the hydration
+    # decode rate): payable for the manifest, unpayable for the snapshot.
+    with ti.index_path(tmp_path, SID).open("a", encoding="utf-8") as handle:
+        handle.write(" " * (10 << 20))
+    journal = journal_path(tmp_path).stat()
+    _has_previous, rederive, hydration = ti._paint_refresh_cost(tmp_path, SID, journal)
+    assert rederive == 0 and hydration > 0
+    snapshot_budget = ti._FIRST_PAINT_SCAN_BYTES_PER_S * OPEN_FRAME_SNAPSHOT_BUDGET_S
+    manifest_budget = ti._FIRST_PAINT_SCAN_BYTES_PER_S * ti._FIRST_PAINT_WAIT_S
+    assert snapshot_budget < hydration < manifest_budget
+
+    # The manifest's question (default wait) still admits the refresh...
+    release = ti.hold_paint(tmp_path, SID)
+    try:
+        assert ti._defer_for_paint(tmp_path, SID) is None
+        # ...while the snapshot's own budget defers it and says awaiting is futile.
+        assert ti._defer_for_paint(
+            tmp_path, SID, wait_s=OPEN_FRAME_SNAPSHOT_BUDGET_S
+        ) is not None
+        task, started = ti.start_refresh(
+            tmp_path, SID, wait_s=OPEN_FRAME_SNAPSHOT_BUDGET_S
+        )
+        assert started and ti.refresh_deferred(tmp_path, SID)
+        assert ti.refresh_paused_for_paint(
+            tmp_path, SID, wait_s=OPEN_FRAME_SNAPSHOT_BUDGET_S
+        )
+    finally:
+        release()
+    assert await asyncio.wait_for(task, 30) is not None
+    assert not ti.refresh_deferred(tmp_path, SID)
+
+
 def _stale_large_index(root: Path) -> None:
     """A witnessed journal whose index document is >= 20 MB and NOT this
     process's parse: the shape of an active conversation whose live runtime (in

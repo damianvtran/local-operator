@@ -47,10 +47,11 @@ import copy
 import json
 import os
 import time
+from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Final, Literal, Mapping, Sequence
+from typing import Any, Final, Literal
 
 from local_operator.harness.intent import INTENT_FIELD, sanitize_intent
 from local_operator.harness.rows import visible_transcript_rows
