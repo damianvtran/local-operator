@@ -8,7 +8,7 @@ import subprocess
 import sys
 import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -297,6 +297,51 @@ def test_stat_dir_cache_scans_without_creating_and_invalidates_inplace(tmp_path:
     third = dict(cache.scan_entries(store, loader))
     assert parsed == ["b.json"]
     assert third["b.json"]["rows"] == [2, 3, 4]
+
+
+def test_a_warm_hit_never_takes_the_cache_lock(tmp_path: Path) -> None:
+    """Hits read an immutable snapshot: no lock, so readers never convoy.
+
+    The live incident was many worker threads blocked on this one lock inside
+    warm ``get_or_load`` calls. Wrap the lock in a counter and prove a hit --
+    with a ``copy_fn``, the costliest kind -- does not touch it; a mutation
+    still does.
+    """
+    cache: StatFileCache[dict[str, int]] = StatFileCache(maxsize=8)
+    target = tmp_path / "hot.json"
+    target.write_text(json.dumps({"i": 1}), encoding="utf-8")
+
+    def load(path: Path) -> dict[str, int]:
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    assert cache.get_or_load(target, load, copy_fn=clone_json) == {"i": 1}
+
+    class CountingLock:
+        def __init__(self, inner: Any) -> None:
+            self.inner = inner
+            self.entries = 0
+
+        def __enter__(self) -> Any:
+            self.entries += 1
+            return self.inner.__enter__()
+
+        def __exit__(self, *exc: Any) -> Any:
+            return self.inner.__exit__(*exc)
+
+    proxy = CountingLock(cache._lock)
+    # The lock attribute is typed as the concrete lock class; the proxy is a
+    # duck-typed stand-in for it, hence the cast.
+    cache._lock = cast(Any, proxy)
+    try:
+        for _ in range(5):
+            hit = cache.get_or_load(target, load, copy_fn=clone_json)
+            assert hit == {"i": 1}
+        assert proxy.entries == 0, "a warm hit must not acquire the cache lock"
+        cache.invalidate(target)
+        assert proxy.entries == 1, "invalidate still republishes under the lock"
+    finally:
+        cache._lock = proxy.inner
+    assert len(cache) == 0
 
 
 def test_a_warm_copy_never_holds_the_cache_lock(tmp_path: Path) -> None:

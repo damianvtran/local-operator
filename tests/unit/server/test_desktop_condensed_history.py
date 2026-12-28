@@ -1924,3 +1924,33 @@ async def test_malformed_custom_type_replay_hole_serves_200_via_fallback(
         assert "peer-bad-ct" in [e["id"] for e in res["entries"]]
     finally:
         await pool.close()
+
+
+@pytest.mark.asyncio
+async def test_history_binds_the_bridges_snapshot_lane_for_its_page_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``/history``'s condensed read must not fall to ``open_io``'s unbound lane.
+
+    ``DesktopSessions.session`` lends the snapshot lane to ``acquire`` only, so
+    the route body used to reach ``open_io.offload(read_condensed_page, ...)``
+    with no worker bound: the asyncio default executor, one journal
+    ``json.loads`` per concurrent open sharing the GIL with the event loop.
+    """
+    from local_operator.server.utils import desktop_sessions as module
+    from local_operator.session import open_io
+
+    sid = "c0de00000077"
+    _make_dense_journal(tmp_path, sid, turns=2)
+    bridge = DesktopSessionBridge(tmp_path, sid, str(tmp_path))
+    bound: list[object] = []
+    real = module.read_condensed_page
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        bound.append(open_io._worker.get())
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(module, "read_condensed_page", spy)
+    page = await bridge.history(condensed=True, limit=1)
+    assert page["condensed"] is True
+    assert bound and bound[0] is bridge._open_worker

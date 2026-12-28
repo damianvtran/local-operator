@@ -1904,6 +1904,7 @@ _LAZY_DETAILS_EXEMPT_TOOLS = frozenset(
         "generate_voiceover",
         "generate_sound_effect",
         "ask",
+        "places",
     }
 )
 _LAZY_DETAILS_SETTLED_STATES = frozenset({"done", "failed", "interrupted"})
@@ -3720,6 +3721,28 @@ def bind_owner_identity(
             # The callback only schedules the registrant's projection push;
             # do not re-enter the canonical frontend publisher from here.
             notify()
+
+    return cast(Callable[[], None], subscribe(on_update, internal=True))
+
+
+def bind_location_prompt(
+    fold: ProjectionFold, session: Any, notify: Callable[[], None]
+) -> Callable[[], None]:
+    """Mirror ``FrontendSessionState.location_prompt`` into phone projection frames."""
+    store = getattr(session, "_frontend_state_store", None)
+    store_state = getattr(store, "state", None)
+    initial_prompt = getattr(store_state, "location_prompt", None)
+    if isinstance(initial_prompt, dict):
+        fold.set_location_prompt(initial_prompt)
+    subscribe = getattr(store, "subscribe_updates", None)
+    if not callable(subscribe):
+        return lambda: None
+
+    def on_update(update: Any) -> None:
+        if "location_prompt" in getattr(update, "changes", {}):
+            prompt = update.changes.get("location_prompt")
+            if fold.set_location_prompt(prompt if isinstance(prompt, dict) else None):
+                notify()
 
     return cast(Callable[[], None], subscribe(on_update, internal=True))
 
@@ -6725,6 +6748,13 @@ class ProjectionFold:
             return 3
 
         self.projection.subagents = sorted(self._subagents.values(), key=rank)
+
+    def set_location_prompt(self, prompt: dict[str, Any] | None) -> bool:
+        if self.projection.location_prompt == prompt:
+            return False
+        self.projection.location_prompt = dict(prompt) if prompt is not None else None
+        self._bump()
+        return True
 
     def set_effective_identity(self, identity: dict[str, str] | None) -> bool:
         if self.projection.effective_identity == identity:

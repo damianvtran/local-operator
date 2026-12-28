@@ -20,9 +20,9 @@ Import contract:
 from __future__ import annotations
 
 import copy
+import itertools
 import os
 import threading
-from collections import OrderedDict
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Generic, TypeVar
@@ -57,8 +57,34 @@ def clone_json(value: Any) -> Any:
     return copy.deepcopy(value)
 
 
+class _CacheEntry(Generic[T]):
+    """One cached value plus the stat signature it was loaded under.
+
+    ``stamp`` is the last-use tick LRU eviction orders by. It is the ONE field
+    a hit writes, and it writes it without any lock: the read path never takes
+    a shared lock (see :class:`StatFileCache`).
+    """
+
+    __slots__ = ("sig", "stamp", "value")
+
+    def __init__(self, sig: StatSig, value: T | None, stamp: int) -> None:
+        self.sig = sig
+        self.value = value
+        self.stamp = stamp
+
+
 class StatFileCache(Generic[T]):
     """Thread-safe bounded LRU cache validated by ``os.stat`` before every read.
+
+    HITS ARE LOCK-FREE. The live map is an immutable ``dict`` snapshot held in
+    ``self._entries``; a hit reads that reference, looks up its key, refreshes
+    the entry's own LRU tick and returns, taking no lock at all. Only a
+    mutation (a miss store, ``invalidate``, ``clear``) takes ``self._lock`` and
+    publishes a NEW dict, so a reader always sees one consistent snapshot and
+    many threads walking the same directory never queue on a shared lock. LRU
+    order is a monotonic tick per entry (``next`` on an ``itertools.count`` is
+    atomic under the GIL); eviction -- already under the lock -- drops the
+    entry with the smallest tick.
 
     Missing or unreadable files (``os.stat`` raising ``OSError``) are never
     cached: any stale entry is evicted and ``None`` is returned so file
@@ -71,8 +97,10 @@ class StatFileCache(Generic[T]):
         if maxsize < 1:
             raise ValueError("maxsize must be >= 1")
         self._maxsize = maxsize
-        self._lock = threading.RLock()
-        self._entries: OrderedDict[tuple[str, Any], tuple[StatSig, T | None]] = OrderedDict()
+        self._lock = threading.Lock()
+        # Replaced wholesale under ``_lock``; never mutated once published.
+        self._entries: dict[tuple[str, Any], _CacheEntry[T]] = {}
+        self._ticks = itertools.count(1)
 
     @property
     def maxsize(self) -> int:
@@ -97,49 +125,43 @@ class StatFileCache(Generic[T]):
         cache. Without it the caller receives the SHARED stored value and must
         not mutate it: other threads may be copying or reading it at that moment.
         """
-        target = Path(path)
-        path_str = os.fspath(target)
+        path_str = os.fspath(path)
         key = (path_str, extra_key)
 
         if stat_result is None:
             try:
                 info = os.stat(path_str)
             except OSError:
-                with self._lock:
-                    self._entries.pop(key, None)
+                self._discard(key)
                 return None
         else:
             info = stat_result
 
         sig = stat_sig(info)
-        with self._lock:
-            cached = self._entries.get(key)
-            if cached is not None and cached[0] == sig:
-                self._entries.move_to_end(key)
-                hit = True
-                cached_val = cached[1]
-            else:
-                hit = False
-                cached_val = None
-        if hit:
-            # COPY OUTSIDE THE LOCK. ``copy_fn`` is usually a pure-Python walk
-            # (``clone_json``), so holding the one cache lock across it made every
-            # warm hit in every thread wait for every other thread's copy, with a
-            # GIL handoff per waiter: a lock convoy the event loop joined whenever
-            # it read through here. The reference alone is enough, because a stored
-            # value is immutable by contract: it is only ever REPLACED under the
-            # lock, ``copy_fn`` callers get their own copy, and a caller that
-            # passes no ``copy_fn`` promises to treat the shared value as read-only.
-            if cached_val is None or copy_fn is None:
-                return cached_val
-            return copy_fn(cached_val)
+        # A HIT TAKES NO LOCK: one attribute read for the current snapshot, one
+        # dict lookup, one tick store on the entry itself. A concurrent writer
+        # publishes a new dict and never mutates the one this reader holds.
+        entry = self._entries.get(key)
+        if entry is not None and entry.sig == sig:
+            entry.stamp = next(self._ticks)
+            # THE COPY RUNS LOCK-FREE TOO. ``copy_fn`` is usually a pure-Python
+            # walk (``clone_json``), so keeping it out of the lock means every
+            # warm hit in every thread runs its own copy without waiting for any
+            # other thread's, with no GIL handoff per waiter. The reference alone
+            # is enough, because a stored value is immutable by contract: it is
+            # only ever REPLACED under the lock, ``copy_fn`` callers get their own
+            # copy, and a caller that passes no ``copy_fn`` promises to treat the
+            # shared value as read-only.
+            if entry.value is None or copy_fn is None:
+                return entry.value
+            return copy_fn(entry.value)
 
         # Load outside the lock so disk I/O / parsing never stalls warm hits
-        # on unrelated keys in other threads.
-        value = loader(target)
+        # on unrelated keys in other threads. ``Path`` is built only here: a hit
+        # never constructs one.
+        value = loader(Path(path_str))
         if value is None and not cache_none:
-            with self._lock:
-                self._entries.pop(key, None)
+            self._discard(key)
             return None
 
         # Store under the pre-read stat signature: if the file changed while
@@ -150,32 +172,47 @@ class StatFileCache(Generic[T]):
             result = copy_fn(value)
 
         with self._lock:
-            self._entries[key] = (sig, stored)
-            self._entries.move_to_end(key)
-            while len(self._entries) > self._maxsize:
-                self._entries.popitem(last=False)
+            entries = dict(self._entries)
+            entries[key] = _CacheEntry(sig, stored, next(self._ticks))
+            while len(entries) > self._maxsize:
+                oldest = min(entries, key=lambda candidate: entries[candidate].stamp)
+                del entries[oldest]
+            self._entries = entries
 
         return result
 
+    def _discard(self, key: tuple[str, Any]) -> None:
+        """Drop one key, republishing the snapshot so readers stay lock-free."""
+        with self._lock:
+            entries = self._entries
+            if key not in entries:
+                return
+            updated = dict(entries)
+            del updated[key]
+            self._entries = updated
+
     def invalidate(self, path: Path | str, *, extra_key: Any = _UNSET) -> None:
         """Remove cached entries for ``path`` (all ``extra_key`` variants if omitted)."""
-        path_str = os.fspath(Path(path))
+        path_str = os.fspath(path)
         with self._lock:
+            entries = self._entries
             if extra_key is not _UNSET:
-                self._entries.pop((path_str, extra_key), None)
+                key = (path_str, extra_key)
+                if key in entries:
+                    updated = dict(entries)
+                    del updated[key]
+                    self._entries = updated
                 return
-            stale = [key for key in self._entries if key[0] == path_str]
-            for key in stale:
-                self._entries.pop(key, None)
+            if any(key[0] == path_str for key in entries):
+                self._entries = {k: v for k, v in entries.items() if k[0] != path_str}
 
     def clear(self) -> None:
         """Drop every cached entry."""
         with self._lock:
-            self._entries.clear()
+            self._entries = {}
 
     def __len__(self) -> int:
-        with self._lock:
-            return len(self._entries)
+        return len(self._entries)
 
 
 class StatDirCache(Generic[T]):

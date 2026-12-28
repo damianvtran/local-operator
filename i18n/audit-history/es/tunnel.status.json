@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "es",
   "namespace": "tunnel.status",
-  "history_sha256": "3cf564781ec008e2e0539e52b81ba85d5aa122365bb1a5ee5874674625a72c64",
+  "history_sha256": "01d8054454173ac2583160944bdc0837b728a624a8d728d315cc0947cc94998a",
   "entries": [
     {
       "locale": "es",
@@ -152,6 +152,34 @@
       "evidence": "i18n/audits/evidence/es/tunnel.status/rc1/record.json",
       "round": "rc1",
       "keys_audited": 4
+    },
+    {
+      "locale": "es",
+      "namespace": "tunnel.status",
+      "source_sha256": "10811ab773b475004cee892999e173b65b6f374e01161eba6883b1d25d2cd1a8",
+      "target_sha256": "21377ed4c9712a2e4d1c069fbdc06635b1268c0b9f2724c4f1157028cd3ca8bb",
+      "context_sha256": "61787f3eb88b28692cb8a44b45ce0a1f5426e76be79699f76b9aa13b5393d18a",
+      "translator": {
+        "agent": "i18n translator pass — independent LLM translator, `task` subagent on the radientdev team, job bba655729562 (session 4e564e23e113); superseded the coder's LLM draft; did not audit its own translation",
+        "model": "radient/auto",
+        "date": "2026-12-27"
+      },
+      "auditor": {
+        "agent": "independent translation auditor — `task` subagent on the radientdev team, Wave-1 job e20622025d28 (session a7c301dc6d55) and Wave-2 delta re-audit job 1279ea435187; did not translate or edit any value it judged",
+        "model": "radient/auto",
+        "date": "2026-12-27",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "2026-12-27 billing-mode delta (2 new keys). Independent LLM translator pass then independent audit: Wave-1 APPROVED — TERMINAL (0 BLOCKER, 0 MAJOR); Wave-2 delta re-audit APPROVED — TERMINAL after the batched fixes (FR-1 MINOR, ZH-1/KO-1 width NITs) — findings=0, unresolved blocker/major=0. One non-blocking fr width NIT deferred.",
+      "keys_audited": 2,
+      "keys_reviewed": [
+        "tunnel.status.quote.metered",
+        "tunnel.status.quote.complimentary"
+      ],
+      "round": "a1"
     }
   ]
 }

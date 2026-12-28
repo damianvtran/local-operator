@@ -310,6 +310,12 @@ _PATH_SHAPED = re.compile(r"^(?!\.\.?(?:/|$))[A-Za-z0-9._-]+(?:/(?!\.\.?(?:/|$))
 #: the way the import list was. Every module with at least one candidate appears here, so
 #: "a module I did not think about" is itself a failing state.
 _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
+    "local_operator/session/search_store_index.py": (
+        1,
+        "``_SIDECAR_NAME`` ('store-index-v1.sqlite3') names the derived per-store FTS5 "
+        "sidecar cache DB under <config_dir>/cache/chat-search/, never inside a session "
+        "directory. It is rebuilt from transcripts and must never be copied with a session.",
+    ),
     "local_operator/tools/plugins_tool.py": (
         1,
         "``_NAME`` is the public tool identifier, not a session directory entry.",

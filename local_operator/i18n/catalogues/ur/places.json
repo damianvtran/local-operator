@@ -1,0 +1,22 @@
+{
+  "places.card.approximate_network_note": "نیٹ ورک کی لوکیشن سے اندازہ لگایا گیا ہے اور ہو سکتا ہے یہ آپ کی اصل جگہ نہ ہو۔ درست نتائج کے لیے محلہ یا شہر کا نام بتائیں۔",
+  "places.card.refresh_details": "تفصیلات تازہ کریں",
+  "places.card.refresh_map": "نقشہ تازہ کریں",
+  "places.card.show_in_maps": "Google Maps میں کھولیں",
+  "places.card.straight_line_distance": "سیدھی لکیر میں",
+  "places.card.stub_refresh_hint": "پچھلے پیغام کی جگہ کی تفصیلات محفوظ نہیں ہوتیں۔ Google Maps سے موجودہ تفصیلات لوڈ کرنے کے لیے تازہ کریں۔",
+  "places.consent.allow_button": "لوکیشن کی اجازت دیں",
+  "places.consent.cancel_pending": "لوکیشن کی درخواست منسوخ کریں",
+  "places.consent.deny_button": "ابھی نہیں",
+  "places.consent.prompt_short": "قریبی جگہوں اور راستوں کے لیے اپنی لوکیشن شیئر کریں؟",
+  "places.consent.waiting_approval": "لوکیشن کی اجازت کے انتظار میں",
+  "places.consent.waiting_location": "آپ کی لوکیشن حاصل کی جا رہی ہے",
+  "places.status.device_capability_unavailable": "اس فون پر ایپ ابھی یہاں GPS لوکیشن شیئر نہیں کر سکتی۔ Local Operator کو اپ ڈیٹ کریں یا کوئی علاقہ بتائیں۔",
+  "places.status.insufficient_credit": "Google Maps کے لیے Radient بیلنس میں پیسے ہونے چاہئیں۔ اپنے Radient کنسول میں بیلنس ٹاپ اپ کریں۔",
+  "places.status.location_declined": "لوکیشن شیئرنگ چالو نہیں کی گئی۔ تلاش کے لیے اس کے بجائے محلہ یا پتہ بتائیں۔",
+  "places.status.location_pending": "آپ کی لوکیشن منظوری کے انتظار میں — منظوری ملتے ہی خودکار طور پر جاری رہے گا۔",
+  "places.status.location_unavailable": "لوکیشن حاصل نہیں ہو سکی۔ محلہ، مشہور مقام یا پتہ بتانے کی کوشش کریں۔",
+  "places.status.network_area_unavailable": "نیٹ ورک سے اندازہ لگایا گیا علاقہ یقینی نہیں۔ درست نتائج کے لیے محلہ یا سڑکوں کا چوراہا بتائیں۔",
+  "places.status.os_permission_denied": "سسٹم ترتیبات میں Local Operator کے لیے لوکیشن کی اجازت بند ہے۔",
+  "places.status.rate_limited": "Google Maps کو اس وقت بہت زیادہ درخواستیں موصول ہو رہی ہیں۔ تھوڑی دیر بعد دوبارہ کوشش کریں۔"
+}

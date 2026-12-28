@@ -20,6 +20,7 @@ import os
 import re
 import sqlite3
 import sys
+import threading
 import time
 import uuid
 from collections import deque
@@ -33,7 +34,7 @@ from collections.abc import (
 )
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, BinaryIO, Final, Literal, cast
+from typing import TYPE_CHECKING, Any, BinaryIO, Final, Literal, TypeVar, cast
 
 from anyio import CancelScope
 from fastapi import HTTPException
@@ -75,6 +76,7 @@ from local_operator.server.utils.attention_coordinator import AttentionCoordinat
 from local_operator.server.utils.executors import (
     run_background,
     run_interactive,
+    run_search,
     run_snapshot,
 )
 
@@ -218,7 +220,7 @@ from local_operator.session.runtime.inline_ui_egress import (
     without_desktop_inline_ui,
 )
 from local_operator.session.runtime.types import JOURNAL_ORDER_EVENT
-from local_operator.session.session_search import search_store
+from local_operator.session.session_search import SessionMatch, search_store
 from local_operator.session.temporary import RowProjector as _TemporaryRows
 from local_operator.session.transcript import (
     ENTRY_MESSAGE,
@@ -986,6 +988,44 @@ def _log_abandoned_frame_read(task: asyncio.Future[Any]) -> None:
         )
 
 
+# Bound to the wrapped method's signature so decorators keep the coroutine
+# return type visible to callers (a plain ``Callable[..., Awaitable[Any]]``
+# erases it and makes every ``await bridge.history(...)`` a type error).
+_F = TypeVar("_F", bound=Callable[..., Awaitable[Any]])
+
+
+def _open_io_lane(method: _F) -> _F:
+    """Lend this bridge's snapshot lane to every ``open_io.offload`` inside a page read.
+
+    WHY. ``DesktopSessions.session`` binds the lane only across ``acquire`` and
+    deliberately not across the route body, so a page read reached through
+    ``/history`` ran its ``open_io.offload(read_condensed_page, ...)`` with no
+    worker bound -- on the asyncio default executor, one full journal
+    ``json.loads`` per request sharing the GIL with the event loop (see
+    ``session.open_io``). These three reads ARE the heavy page reads the
+    snapshot route already runs on that lane; binding it here gives the
+    ``/history`` route the same bounded workers.
+
+    A PEER'S conversation is answered by the owner over the wire, so its reads
+    keep the fallback lane instead (same rule as the ``acquire`` binding).
+
+    CONTEXTVAR LEAKAGE: ``use_worker`` sets a ContextVar, and every task created
+    inside this decorated route (``asyncio.create_task`` / an executor hop) copies
+    the context -- so a task the route spawns and leaves behind keeps this lane
+    binding after the ``with`` block exits (see ``open_io.use_worker``). Fine for
+    the bounded reads these three routes start; do not spawn long-lived
+    background work from inside them.
+    """
+
+    @functools.wraps(method)
+    async def on_lane(self: "DesktopSessionBridge", /, *args: Any, **kwargs: Any) -> Any:
+        worker = self._open_worker if self.remote_row is None else None
+        with open_io.use_worker(worker):
+            return await method(self, *args, **kwargs)
+
+    return cast(_F, on_lane)
+
+
 async def _bounded_frame_read(
     deadline: float | None, func: Any, /, *args: Any, executors: Any = None, **kwargs: Any
 ) -> tuple[bool, Any]:
@@ -999,7 +1039,7 @@ async def _bounded_frame_read(
     exactly as the bare ``asyncio.to_thread`` call did.
     """
     if deadline is None:
-        return True, await asyncio.to_thread(func, *args, **kwargs)
+        return True, await open_io.offload(func, *args, **kwargs)
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         # Spent before the read began: starting a worker only to discard it
@@ -6239,6 +6279,7 @@ class DesktopSessionBridge:
             answer["inline_ui"] = result.inline_ui
         return answer
 
+    @_open_io_lane
     async def history_span(
         self,
         *,
@@ -6257,7 +6298,7 @@ class DesktopSessionBridge:
         """Bounded forward slice of raw rows in ``[from_id..to_id]`` for lazy bar expand."""
         if self.remote_row is not None:
             raise ValueError("history spans are served for local sessions only")
-        result = await asyncio.to_thread(
+        result = await open_io.offload(
             read_history_span,
             self.root / "sessions" / self.session_id,
             from_id=from_id,
@@ -6287,6 +6328,7 @@ class DesktopSessionBridge:
             answer["inline_ui"] = result.inline_ui
         return answer
 
+    @_open_io_lane
     async def history(
         self,
         *,
@@ -6610,7 +6652,7 @@ class DesktopSessionBridge:
         # clipped to 1.5 MiB (a checkpoint is withheld, not cut) and the page
         # to 4 MiB (wire bytes), newest rows first — or outward from
         # ``around_id``, which is always kept; the full rows stay one ref away.
-        entries, capped_older, capped_newer = await asyncio.to_thread(
+        entries, capped_older, capped_newer = await open_io.offload(
             _bounded_page, page.entries, self.session_id, around_id
         )
         answer = {
@@ -6644,6 +6686,7 @@ class DesktopSessionBridge:
             else answer
         )
 
+    @_open_io_lane
     async def history_row(self, *, ref: str, offset: int, limit: int) -> dict[str, Any]:
         """One byte range of the FULL row a clipped ``truncated.ref`` names.
 
@@ -6679,7 +6722,7 @@ class DesktopSessionBridge:
         rows = [row for row in self._wire_rows(page.entries) if row.get("id") == row_id]
         if not rows:
             raise KeyError(ref)
-        content = await asyncio.to_thread(canonical_row_bytes, rows[0])
+        content = await open_io.offload(canonical_row_bytes, rows[0])
         return row_range(content, offset=offset, limit=limit)
 
     async def _open_frame_history(
@@ -11066,6 +11109,20 @@ RESIDENT_PIN_HEARTBEAT_S: Final[float] = 15.0
 RESIDENT_PIN_MAX_ACTIVE: Final[int] = 2
 
 
+class _CallerSearchCancelled(Exception):
+    """Internal: this caller's cancel token fired while sharing a flight."""
+
+
+@dataclass(slots=True)
+class _SearchFlight:
+    """One shared in-flight local search with refcounted cooperative cancel."""
+
+    loop: asyncio.AbstractEventLoop
+    cancel: threading.Event
+    task: asyncio.Task[list[SessionMatch]]
+    waiters: int = 0
+
+
 @dataclass
 class _ResidentPin:
     """TTL-bounded server-side residency lease holding one bridge & runtime warm."""
@@ -11112,6 +11169,7 @@ class DesktopSessions:
             tuple[Any, ...],
             tuple[int, asyncio.AbstractEventLoop, asyncio.Task[SessionPage]],
         ] = {}
+        self._inflight_searches: dict[tuple[Any, ...], _SearchFlight] = {}
         #: Session ids with at least one caller inside the HANDOUT window — from
         #: the moment this pool resolves a bridge for them to the moment that
         #: caller's first ``acquire()`` returns. Eviction skips a session in this
@@ -13369,29 +13427,91 @@ class DesktopSessions:
         *,
         include_archived: bool = False,
         include_peers: bool = False,
+        cancel: threading.Event | None = None,
     ) -> list[dict[str, Any]]:
         """Past conversations matching ``query``, each carrying its pin state.
 
-        The projection lives here rather than in the route for the reason
-        :meth:`list`'s does: the adapter is what owns the config root, and this
-        is the only place that knows a row's wire shape needs the pin store read
-        at all.
+        Local ``search_store`` runs on the isolated ``search`` executor lane
+        (``lop-io-search``) so a search storm cannot starve the ``interactive``
+        pool. Identical in-flight local searches for ``(root, query, limit,
+        include_archived)`` coalesce into ONE shared task; each waiter awaits it
+        shielded and holds a refcount on a cooperative ``threading.Event`` that
+        is set only when the last waiter leaves or ``close()`` runs, so one
+        disconnecting caller never aborts work another caller still needs.
 
-        ONE ``read_pins`` PER REQUEST — a membership test per match, not a file
-        read per match — and both reads sit in the SAME worker thread as the
-        scan, so a request costs one store walk and one pin-file read however
-        many rows it answers. ``read_pins`` already applies the store's read-time
-        prune (an id whose directory is gone is not a pin) and the id-shape rule,
-        so neither is re-implemented here, and a pinned-but-unresolvable id
-        simply does not match anything to begin with.
+        ONE ``read_pins`` PER REQUEST in the projection step, and
+        ``include_peers`` remote rows merge per caller's own flag.
         """
+        loop = asyncio.get_running_loop()
+        key = (str(self.root), query, limit, bool(include_archived))
+        flight = self._inflight_searches.get(key)
+        if flight is None or flight.loop is not loop or flight.task.done():
+            flight_cancel = threading.Event()
+
+            def local_search() -> list[SessionMatch]:
+                return search_store(
+                    self.root,
+                    query,
+                    limit=limit,
+                    include_archived=include_archived,
+                    cancel=flight_cancel,
+                )
+
+            task = loop.create_task(run_search(self._executors, local_search))
+            flight = _SearchFlight(loop=loop, cancel=flight_cancel, task=task)
+            self._inflight_searches[key] = flight
+
+            def _cleanup(
+                done_task: asyncio.Task[list[SessionMatch]],
+                k: tuple[Any, ...] = key,
+                fl: _SearchFlight = flight,
+            ) -> None:
+                if self._inflight_searches.get(k) is fl:
+                    self._inflight_searches.pop(k, None)
+                if not done_task.cancelled():
+                    # Consume exceptions even when every waiter disconnected.
+                    done_task.exception()
+
+            task.add_done_callback(_cleanup)
+
+        flight.waiters += 1
+        watch_task: asyncio.Task[None] | None = None
+        try:
+            if cancel is not None and cancel.is_set():
+                raise _CallerSearchCancelled
+            if cancel is None:
+                matches = await asyncio.shield(flight.task)
+            else:
+
+                async def _watch_caller() -> None:
+                    while not cancel.is_set():
+                        await asyncio.sleep(0.05)
+
+                watch_task = loop.create_task(_watch_caller())
+                await asyncio.wait(
+                    {flight.task, watch_task},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if flight.task.done():
+                    matches = flight.task.result()
+                else:
+                    raise _CallerSearchCancelled
+        except _CallerSearchCancelled:
+            return []
+        finally:
+            if watch_task is not None:
+                watch_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await watch_task
+            flight.waiters -= 1
+            if flight.waiters <= 0 and not flight.task.done():
+                flight.cancel.set()
 
         def rows() -> list[dict[str, Any]]:
             # Lazy for ``list``'s reason: the mesh projection drags the network
             # package in, and a search that did not ask for peers must not pay it.
             from local_operator.server.utils.desktop_mesh import remote_session_rows
 
-            matches = search_store(self.root, query, limit=limit, include_archived=include_archived)
             pins = set(read_pins(self.root))
             hits = [
                 {
@@ -14964,8 +15084,12 @@ class DesktopSessions:
                 pin.released = True
         for pin in pins:
             await self._teardown_resident_pin(pin, cancel_heartbeat=True)
-        inflight = [task for _, _, task in self._inflight_lists.values()]
+        inflight: list[asyncio.Task[Any]] = [task for _, _, task in self._inflight_lists.values()]
         self._inflight_lists.clear()
+        for fl in self._inflight_searches.values():
+            fl.cancel.set()
+            inflight.append(fl.task)
+        self._inflight_searches.clear()
         for task in inflight:
             task.cancel()
         if inflight:
@@ -14980,6 +15104,22 @@ class DesktopSessions:
         # queued ones rather than let the interpreter's exit join run them.
         shutdown_snapshot_pool()
 
+        # The lazy process-wide lanes these reads start go with the host too, so a
+        # serve stop (or a closed TestClient) leaves no worker still running
+        # reads nobody will await: ``open_io``'s unbound parse lane and blocking
+        # lane and the auth tier lane (imported here, not at module load, to
+        # keep this module's import graph free of the providers package). All
+        # restart lazily on next use.
+        open_io.shutdown_fallback_pool()
+        # The blocking lane is the one lane that is JOINED, not dropped: a call
+        # already running there can be a credential rotation on the wire whose
+        # replacement token must land on disk (``cold_model``'s resolve), so
+        # serve stop waits for the offloads that started and only drops the
+        # ones still queued behind them.
+        open_io.shutdown_blocking_pool(wait=True)
+        from local_operator.providers.auth_store import shutdown_selection_lane
+
+        shutdown_selection_lane()
 
 async def cloud_facade_for_session(
     session_id: str,

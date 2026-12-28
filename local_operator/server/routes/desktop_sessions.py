@@ -12,9 +12,10 @@ import pathlib
 import sqlite3
 import stat
 import sys
+import threading
 import time
 from collections.abc import AsyncIterator, Awaitable, Mapping
-from contextlib import aclosing, asynccontextmanager
+from contextlib import aclosing, asynccontextmanager, suppress
 from typing import TYPE_CHECKING, Annotated, Any, Callable, Literal, NamedTuple, cast
 
 from anyio import CancelScope
@@ -3884,9 +3885,26 @@ async def search_sessions(
     deliberate act for a surface that has already revealed them (the picker's
     reveal toggle), and every hit carries its own ``archived`` either way.
     """
-    async with errors(request):
+    cancel = threading.Event()
+
+    async def _watch_disconnect() -> None:
+        try:
+            while not cancel.is_set():
+                if await request.is_disconnected():
+                    cancel.set()
+                    return
+                await asyncio.sleep(0.2)
+        except asyncio.CancelledError:
+            pass
+
+    watcher = asyncio.create_task(_watch_disconnect())
+    try:
         _rows_s = await host(request).search(
-            q, limit, include_archived=include_archived, include_peers=include_peers
+            q,
+            limit,
+            include_archived=include_archived,
+            include_peers=include_peers,
+            cancel=cancel,
         )
         if include_cloud and q and await asyncio.to_thread(_has_radient_login):
             _cs, _cdeg = await asyncio.to_thread(_cloud_cache().list_sync, query=q, limit=limit)
@@ -3913,7 +3931,16 @@ async def search_sessions(
                     },
                 ]
         return reply({"sessions": _rows_s, "query": q, "limit": limit})
-
+    except asyncio.CancelledError:
+        # Client/connection teardown cancelled the handler: signal cooperative
+        # cancellation to search_store and exit without a noisy 500 traceback.
+        cancel.set()
+        raise
+    finally:
+        cancel.set()
+        watcher.cancel()
+        with suppress(asyncio.CancelledError):
+            await watcher
 
 def _config_run_directory(pool: Any) -> str:
     """The working directory a CONFIGURATION RUN is created in: the config root.

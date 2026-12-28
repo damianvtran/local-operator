@@ -14,6 +14,8 @@
   "tunnel.status.last_exit.plain": "Последняя остановка коннектора: {label}",
   "tunnel.status.login.deferred_retried": "Вход: обновление отложено — повтор выполнится автоматически.",
   "tunnel.status.login.unchecked": "Вход: проверить не удалось (запрос на обновление не дошёл до Radient).",
+  "tunnel.status.quote.complimentary": "Radient: бесплатно",
+  "tunnel.status.quote.metered": "Radient: оплата по факту использования — ежемесячный счёт",
   "tunnel.status.requests.heading": "Запросы (последние {window}): {tally}",
   "tunnel.status.requests.no_response": "нет ответа",
   "tunnel.status.server_unavailable.label": "Ошибка сервера Radient",

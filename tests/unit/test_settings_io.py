@@ -818,6 +818,11 @@ def _consumer_defaults() -> dict[str, object]:
     consumers["guard.work_safety.standing_policy_v1.continue_in_scope"] = (
         DEFAULT_STANDING_POLICY_CONTINUE_IN_SCOPE
     )
+    from local_operator.places import consent as location_consent
+
+    consumers["privacy.location_access"] = location_consent.DEFAULT_LOCATION_ACCESS
+    consumers["privacy.location_precision"] = location_consent.DEFAULT_LOCATION_PRECISION
+    consumers["privacy.location_ip_fallback"] = location_consent.DEFAULT_LOCATION_IP_FALLBACK
     return consumers
 
 

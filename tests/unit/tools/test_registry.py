@@ -220,6 +220,12 @@ def _force_browser_available(monkeypatch):
     from local_operator.tools import guard_tool
 
     monkeypatch.setattr(guard_tool, "_gate", lambda: (True, False))
+    # ``places`` (Radient Maps): createIf-gated on Radient login; forced open in
+    # the full-surface fixture (signed-out absence + deferred zero-trace contract
+    # pinned in tests/unit/places/test_places_gating.py).
+    from local_operator.places import tool as places_tool
+
+    monkeypatch.setattr(places_tool, "places_radient_available", lambda *a, **k: True)
     from local_operator.computer_use import state as computer_state
 
     monkeypatch.setattr(computer_state, "advertisable", lambda *a, **k: True)
@@ -389,6 +395,7 @@ def test_the_newest_appends_stay_last_in_both_tables() -> None:
         "upload_music_reference",
         "computer",
         "overview",
+        "places",
     ]
     assert list(TOOL_BUILDERS)[-len(tail) :] == tail
     assert DEFAULT_TOOL_NAMES[-len(tail) :] == tail

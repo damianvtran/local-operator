@@ -1,6 +1,10 @@
 {
+  "providers.radient.recovery.complimentary": "Бесплатное использование",
+  "providers.radient.recovery.metered": "Оплата по факту использования — ежемесячное списание с вашей карты, сохранённой в Radient",
+  "providers.radient.usage.complimentary_label": "Radient — бесплатно",
   "providers.radient.usage.credit_balance": "Баланс кредитов (USD)",
   "providers.radient.usage.key_spend": "Расход ключа",
+  "providers.radient.usage.metered_label": "Radient — оплата по факту использования (ежемесячный счёт)",
   "providers.radient.usage.spend_periods": "{daily} за 24 ч · {weekly} за 7 дней · {monthly} за 30 дней",
   "providers.radient.usage.user_spend": "Личный расход"
 }

@@ -1,0 +1,28 @@
+{
+  "schema": 1,
+  "locale": "es",
+  "namespace": "places.settings",
+  "history_sha256": "484a561daebbd3e75fcc06f9b879ffaa009039a1d3df06eac4395281ab4a674c",
+  "entries": [
+    {
+      "auditor": {
+        "agent": "i18n-auditor",
+        "date": "2026-12-27",
+        "findings": 4,
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "result": "passed"
+      },
+      "locale": "es",
+      "namespace": "places.settings",
+      "note": "Cross-pair independent i18n-auditor (subagent job 45a24558dd0a) passed 20 keys with 2 corrections applied (Verified tú register, neutral teléfono, infinitive action buttons, Radient Console verbatim, and U+2026/typographic quotes. Fixed Deny singular-device scope and remembered-devices phrasing in settings.); second independent consent-safety i18n-auditor (subagent job independent-second-consent-auditor, subagent job bd9f9ddbb05c) reviewed all 21 consent/privacy keys per docs/I18N.md section 3 and passed after fixes (reconciled by manager against exact en source on overlap; Urdu ask_description retained 'unless' per en). All provenance sessions ran openrouter/moonshotai/kimi-k3.2-flash (distinct subagent contexts, distinct from translator job 043c5a90023b and implementer). target_sha256=e07b29ba5bf2f2bf6ac87229d37e88dfcf10d645e9e38cca2d6de51fb3a927be.",
+      "source_sha256": "763b07c6a2d23806ba51b27bb9cf556cef4d94e3b6a419198188bb46d54eecd7",
+      "status": "passed",
+      "target_sha256": "e07b29ba5bf2f2bf6ac87229d37e88dfcf10d645e9e38cca2d6de51fb3a927be",
+      "translator": {
+        "agent": "i18n-translator",
+        "date": "2026-12-27",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash"
+      }
+    }
+  ]
+}

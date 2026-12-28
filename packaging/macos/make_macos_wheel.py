@@ -49,6 +49,7 @@ from pathlib import Path
 
 #: Where the bundle lands inside the wheel, and therefore inside ``site-packages``.
 BUNDLE_DEST = Path("local_operator") / "operator" / "macos" / "lop-keyagent.app"
+LOPLocation_DEST = Path("local_operator") / "places" / "macos" / "LOPLocation.app"
 
 #: Where the CI-signed LaunchAgent launcher lands (``update.LAUNCHER_PACKAGE_PATH``
 #: must agree). ``update.ensure_daemon_launcher`` copies it from here to
@@ -152,6 +153,25 @@ def _launcher_entries(launcher: Path) -> dict[str, tuple[bytes, int]]:
     return entries
 
 
+def _location_app_entries(app: Path) -> dict[str, tuple[bytes, int]]:
+    """LOPLocation.app files for macOS wheels, validated like the key agent bundle."""
+    executable = app / "Contents" / "MacOS" / "lop-location"
+    if not executable.is_file():
+        raise SystemExit(f"{app} has no Contents/MacOS/lop-location")
+    if not (app / "Contents" / "Info.plist").is_file():
+        raise SystemExit(f"{app} has no Contents/Info.plist")
+    entries: dict[str, tuple[bytes, int]] = {}
+    for path in sorted(app.rglob("*")):
+        if not path.is_file() or path.name == ".source-sha256":
+            continue
+        mode = _EXECUTABLE if path == executable else _REGULAR
+        entries[(LOPLocation_DEST / path.relative_to(app)).as_posix()] = (
+            path.read_bytes(),
+            mode,
+        )
+    return entries
+
+
 def _retagged(metadata: str) -> str:
     """WHEEL with the macOS tag and a non-purelib root, everything else untouched."""
     lines = []
@@ -166,7 +186,12 @@ def _retagged(metadata: str) -> str:
 
 
 def retag(
-    wheel: Path, app: Path, out_dir: Path, launcher: Path | None = None, sensor: Path | None = None
+    wheel: Path,
+    app: Path,
+    out_dir: Path,
+    launcher: Path | None = None,
+    sensor: Path | None = None,
+    location_app: Path | None = None,
 ) -> Path:
     """Write the macOS wheel into ``out_dir`` and return its path.
 
@@ -184,6 +209,8 @@ def retag(
         injected.update(_launcher_entries(launcher))
     if sensor is not None:
         injected[SENSOR_DEST] = (sensor.read_bytes(), _REGULAR)
+    if location_app is not None:
+        injected.update(_location_app_entries(location_app))
 
     with zipfile.ZipFile(wheel) as src:
         names = src.namelist()
@@ -197,6 +224,8 @@ def retag(
             raise SystemExit(f"{wheel.name} already contains the launcher bundle")
         if SENSOR_DEST in names:
             raise SystemExit(f"{wheel.name} already contains the signal sensor")
+        if any(n.startswith(f"{LOPLocation_DEST}/") for n in names):
+            raise SystemExit(f"{wheel.name} already contains the location helper bundle")
         written: dict[str, tuple[bytes, int]] = {}
         for info in src.infolist():
             if info.filename == record_name:
@@ -251,9 +280,17 @@ def main(argv: list[str] | None = None) -> int:
         help="the signed 'Local Operator.lopruntime' LaunchAgent launcher",
     )
     parser.add_argument("--sensor", type=Path, help="the signed universal2 signal sensor")
+    parser.add_argument(
+        "--location-app", type=Path, help="the optional LOPLocation.app bundle for macOS wheels"
+    )
     args = parser.parse_args(argv)
     destination = retag(
-        args.wheel, args.app, args.out_dir, launcher=args.launcher, sensor=args.sensor
+        args.wheel,
+        args.app,
+        args.out_dir,
+        launcher=args.launcher,
+        sensor=args.sensor,
+        location_app=args.location_app,
     )
     print(destination)
     return 0

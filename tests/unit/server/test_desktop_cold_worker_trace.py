@@ -35,7 +35,7 @@ from local_operator.server.early_paint_hold import EarlyPaintHoldMiddleware
 from local_operator.server.routes import desktop_sessions
 from local_operator.server.utils.desktop_sessions import DesktopSessions
 from local_operator.server.utils.executors import ServerExecutors
-from local_operator.session import open_trace, transcript_index
+from local_operator.session import open_io, open_trace, transcript_index
 from local_operator.session.attached import AttachedSession
 from local_operator.session.frontend_state import (
     FRONTEND_CHECKPOINT_CUSTOM_TYPE,
@@ -446,6 +446,46 @@ async def test_cold_frame_and_create_do_not_queue_behind_default_workers(
                 await app.state.desktop_sessions.close()
                 app.state.desktop_receipts.close()
                 workers.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_serve_stop_joins_a_blocking_offload_already_on_the_wire(tmp_path: Path) -> None:
+    """Serve stop waits for a blocking offload that started; it does not drop it.
+
+    The blocking lane (``open_io.offload_blocking``) is where a cold resolve
+    runs its own event loop, so a call already running at serve stop can be a
+    credential rotation on the wire whose replacement token has to reach disk.
+    ``DesktopSessions.close`` used to drop the lane's work with no join; it
+    drops only what never started now.
+    """
+    sessions = DesktopSessions(tmp_path)
+    entered, release = threading.Event(), threading.Event()
+    events: list[str] = []
+
+    def rotation() -> None:
+        entered.set()
+        assert release.wait(10), "test did not release the blocking offload"
+        events.append("rotation-finished")
+
+    viewer = asyncio.create_task(open_io.offload_blocking(rotation))
+    assert await asyncio.to_thread(entered.wait, 10)
+    viewer.cancel()  # the viewer went away; the rotation is already running
+    with pytest.raises(asyncio.CancelledError):
+        await viewer
+
+    def release_after_the_join_has_had_to_wait() -> None:
+        time.sleep(0.3)
+        release.set()
+
+    releaser = threading.Thread(target=release_after_the_join_has_had_to_wait, daemon=True)
+    releaser.start()
+    await sessions.close()
+    events.append("serve-stopped")
+    releaser.join(10)
+    # ``serve-stopped`` after ``rotation-finished`` is the proof: a ``close``
+    # that dropped the lane's running work would have returned 0.3 s earlier,
+    # with nothing appended yet.
+    assert events == ["rotation-finished", "serve-stopped"]
 
 
 @pytest.mark.asyncio

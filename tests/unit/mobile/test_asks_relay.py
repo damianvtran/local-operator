@@ -1692,3 +1692,51 @@ def test_the_aggregate_follows_a_window_written_after_the_daemon_started() -> No
     )
     after = [row["ask_id"] for row in client.get("/api/asks").json()["asks"]]
     assert after == ["ask-answered"]
+
+
+def test_cold_ask_paths_receive_config_callable_daemon_and_answer_cold(monkeypatch) -> None:
+    """Regression: cold /command passes callable config_dir, live daemon, _answer_cold.
+
+    On `5f4ecc52` the 5 omitted closure args defaulted to `None`, crashing cold
+    `ask_dismiss` (`config_dir=None()` / `daemon=None`) and `ask_respond`.
+    """
+    from local_operator.asks import dismiss as dismiss_mod
+
+    _client_fake, engagements = _cold_engage(monkeypatch)
+    _durable_lapsed_ask("ask-lapsed")
+    client, daemon = _client_and_daemon()
+
+    cfg_seen: list[object] = []
+    real_dismiss_cold = dismiss_mod.dismiss_cold
+
+    async def spy_dismiss_cold(cfg, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003, ANN202
+        cfg_seen.append(cfg)
+        return await real_dismiss_cold(cfg, *args, **kwargs)
+
+    monkeypatch.setattr(dismiss_mod, "dismiss_cold", spy_dismiss_cold)
+
+    repaints: list[str] = []
+    real_repaint = daemon._repaint_stopped_screen
+
+    async def spy_repaint(sid: str) -> None:
+        repaints.append(sid)
+        await real_repaint(sid)
+
+    monkeypatch.setattr(daemon, "_repaint_stopped_screen", spy_repaint)
+
+    r1 = client.post(
+        f"/api/sessions/{SESSION_A}/command",
+        json={"op": "ask_dismiss", "ask_id": "ask-lapsed"},
+    )
+    assert r1.status_code == 200, r1.text
+    assert cfg_seen == [Path(config_dir())]
+    assert repaints == [SESSION_A]
+
+    # Cold non-dismiss ask answer falls through to `_answer_cold(session_id, op, body, dropped)`.
+    r2 = client.post(
+        f"/api/sessions/{SESSION_A}/command",
+        json={"op": "ask_respond", "ask_id": "ask-open-2", "answers": {"q1": ["yes"]}},
+    )
+    assert r2.status_code == 200, r2.text
+    assert r2.json()["detail"] == "answered"
+    assert len(engagements) == 1 and engagements[0][0] == SESSION_A

@@ -1,0 +1,102 @@
+{
+  "places.card.approximate_network_note": {
+    "note": "Do not translate 'Google Maps' or 'Radient'; keep URLs and place_ids out of prose unless already present.",
+    "role": "places tool / location card UI string",
+    "tone": "concise, friendly, clear"
+  },
+  "places.card.refresh_details": {
+    "note": "Do not translate 'Google Maps' or 'Radient'; keep URLs and place_ids out of prose unless already present.",
+    "role": "places tool / location card UI string",
+    "tone": "concise, friendly, clear"
+  },
+  "places.card.refresh_map": {
+    "note": "Do not translate 'Google Maps' or 'Radient'; keep URLs and place_ids out of prose unless already present.",
+    "role": "places tool / location card UI string",
+    "tone": "concise, friendly, clear"
+  },
+  "places.card.show_in_maps": {
+    "note": "Do not translate 'Google Maps' or 'Radient'; keep URLs and place_ids out of prose unless already present.",
+    "role": "places tool / location card UI string",
+    "tone": "concise, friendly, clear"
+  },
+  "places.card.straight_line_distance": {
+    "note": "Do not translate 'Google Maps' or 'Radient'; keep URLs and place_ids out of prose unless already present.",
+    "role": "places tool / location card UI string",
+    "tone": "concise, friendly, clear"
+  },
+  "places.card.stub_refresh_hint": {
+    "note": "Do not translate 'Google Maps' or 'Radient'; keep URLs and place_ids out of prose unless already present.",
+    "role": "places tool / location card UI string",
+    "tone": "concise, friendly, clear"
+  },
+  "places.consent.allow_button": {
+    "note": "Do not translate 'Google Maps' or 'Radient'; keep URLs and place_ids out of prose unless already present.",
+    "role": "places tool / location card UI string",
+    "tone": "concise, friendly, clear"
+  },
+  "places.consent.cancel_pending": {
+    "note": "Do not translate 'Google Maps' or 'Radient'; keep URLs and place_ids out of prose unless already present.",
+    "role": "places tool / location card UI string",
+    "tone": "concise, friendly, clear"
+  },
+  "places.consent.deny_button": {
+    "note": "Do not translate 'Google Maps' or 'Radient'; keep URLs and place_ids out of prose unless already present.",
+    "role": "places tool / location card UI string",
+    "tone": "concise, friendly, clear"
+  },
+  "places.consent.prompt_short": {
+    "note": "Do not translate 'Google Maps' or 'Radient'; keep URLs and place_ids out of prose unless already present.",
+    "role": "places tool / location card UI string",
+    "tone": "concise, friendly, clear"
+  },
+  "places.consent.waiting_approval": {
+    "note": "Do not translate 'Google Maps' or 'Radient'; keep URLs and place_ids out of prose unless already present.",
+    "role": "places tool / location card UI string",
+    "tone": "concise, friendly, clear"
+  },
+  "places.consent.waiting_location": {
+    "note": "Do not translate 'Google Maps' or 'Radient'; keep URLs and place_ids out of prose unless already present.",
+    "role": "places tool / location card UI string",
+    "tone": "concise, friendly, clear"
+  },
+  "places.status.device_capability_unavailable": {
+    "note": "Do not translate 'Google Maps' or 'Radient'; keep URLs and place_ids out of prose unless already present.",
+    "role": "places tool / location card UI string",
+    "tone": "concise, friendly, clear"
+  },
+  "places.status.insufficient_credit": {
+    "note": "Do not translate 'Google Maps' or 'Radient'; keep URLs and place_ids out of prose unless already present.",
+    "role": "places tool / location card UI string",
+    "tone": "concise, friendly, clear"
+  },
+  "places.status.location_declined": {
+    "note": "Do not translate 'Google Maps' or 'Radient'; keep URLs and place_ids out of prose unless already present.",
+    "role": "places tool / location card UI string",
+    "tone": "concise, friendly, clear"
+  },
+  "places.status.location_pending": {
+    "note": "Do not translate 'Google Maps' or 'Radient'; keep URLs and place_ids out of prose unless already present.",
+    "role": "places tool / location card UI string",
+    "tone": "concise, friendly, clear"
+  },
+  "places.status.location_unavailable": {
+    "note": "Do not translate 'Google Maps' or 'Radient'; keep URLs and place_ids out of prose unless already present.",
+    "role": "places tool / location card UI string",
+    "tone": "concise, friendly, clear"
+  },
+  "places.status.network_area_unavailable": {
+    "note": "Do not translate 'Google Maps' or 'Radient'; keep URLs and place_ids out of prose unless already present.",
+    "role": "places tool / location card UI string",
+    "tone": "concise, friendly, clear"
+  },
+  "places.status.os_permission_denied": {
+    "note": "Do not translate 'Google Maps' or 'Radient'; keep URLs and place_ids out of prose unless already present.",
+    "role": "places tool / location card UI string",
+    "tone": "concise, friendly, clear"
+  },
+  "places.status.rate_limited": {
+    "note": "Do not translate 'Google Maps' or 'Radient'; keep URLs and place_ids out of prose unless already present.",
+    "role": "places tool / location card UI string",
+    "tone": "concise, friendly, clear"
+  }
+}

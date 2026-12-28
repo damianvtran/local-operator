@@ -1,0 +1,22 @@
+{
+  "places.settings.description": "控制Local Operator何时可以读取你的设备位置以用于地图和地点搜索。立即生效。",
+  "places.settings.location_access_choice_allow_description": "允许已有“Allow”授权记录的设备使用位置；仅凭此选项不会批准新设备。",
+  "places.settings.location_access_choice_allow_label": "允许",
+  "places.settings.location_access_choice_ask_description": "在此设备上分享位置前先询问，除非该设备已有“Allow”授权记录。",
+  "places.settings.location_access_choice_ask_label": "询问",
+  "places.settings.location_access_choice_deny_description": "全面阻止设备位置访问，并立即取消待处理的位置请求。",
+  "places.settings.location_access_choice_deny_label": "拒绝",
+  "places.settings.location_access_help": "使用你的位置前先询问，或允许已记住的设备。“拒绝”会阻止全部设备位置访问，直到你重新开启位置访问。",
+  "places.settings.location_access_label": "位置访问权限",
+  "places.settings.location_ip_fallback_help": "当设备GPS不可用时，根据网络位置估算城市级区域。在蜂窝网络或VPN下可能不准确。",
+  "places.settings.location_ip_fallback_label": "大致网络区域",
+  "places.settings.location_precision_choice_balanced_description": "街道级精度，适合大多数附近搜索和路线规划。",
+  "places.settings.location_precision_choice_balanced_label": "均衡",
+  "places.settings.location_precision_choice_coarse_description": "街区级精度，电池消耗更低。",
+  "places.settings.location_precision_choice_coarse_label": "粗略",
+  "places.settings.location_precision_choice_precise_description": "可用的最高GPS精度，适合步行或精确定位集合地点。",
+  "places.settings.location_precision_choice_precise_label": "精确",
+  "places.settings.location_precision_help": "此设备上附近搜索和路线规划的首选GPS精度。",
+  "places.settings.location_precision_label": "位置精度",
+  "places.settings.title": "位置隐私"
+}

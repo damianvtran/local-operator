@@ -1,0 +1,22 @@
+{
+  "places.card.approximate_network_note": "Ước tính từ vị trí mạng và có thể không đúng vị trí thực của bạn. Hãy cho biết khu vực hoặc thành phố để có kết quả chính xác.",
+  "places.card.refresh_details": "Làm mới chi tiết",
+  "places.card.refresh_map": "Làm mới bản đồ",
+  "places.card.show_in_maps": "Mở trong Google Maps",
+  "places.card.straight_line_distance": "theo đường thẳng",
+  "places.card.stub_refresh_hint": "Chi tiết địa điểm từ lượt trước không được lưu. Làm mới để tải chi tiết hiện tại từ Google Maps.",
+  "places.consent.allow_button": "Cho phép truy cập vị trí",
+  "places.consent.cancel_pending": "Hủy yêu cầu vị trí",
+  "places.consent.deny_button": "Để sau",
+  "places.consent.prompt_short": "Chia sẻ vị trí của bạn để tìm địa điểm gần đây và đường đi?",
+  "places.consent.waiting_approval": "Đang chờ quyền truy cập vị trí",
+  "places.consent.waiting_location": "Đang lấy vị trí của bạn",
+  "places.status.device_capability_unavailable": "Ứng dụng trên điện thoại này chưa thể chia sẻ vị trí GPS ở đây. Hãy cập nhật Local Operator hoặc cho biết một khu vực.",
+  "places.status.insufficient_credit": "Google Maps cần số dư Radient đã nạp tiền. Hãy nạp tiền trong bảng điều khiển Radient.",
+  "places.status.location_declined": "Chưa bật chia sẻ vị trí. Hãy cho biết khu vực hoặc địa chỉ để tìm kiếm thay thế.",
+  "places.status.location_pending": "Đang chờ quyền truy cập vị trí — sẽ tự động tiếp tục ngay khi bạn cho phép.",
+  "places.status.location_unavailable": "Không thể xác định vị trí. Hãy thử cho biết khu vực, địa danh hoặc địa chỉ.",
+  "places.status.network_area_unavailable": "Khu vực ước tính qua mạng không chắc chắn. Hãy cho biết khu vực hoặc giao lộ để có kết quả chính xác.",
+  "places.status.os_permission_denied": "Quyền vị trí cho Local Operator đang bị tắt trong cài đặt hệ thống.",
+  "places.status.rate_limited": "Google Maps đang nhận quá nhiều yêu cầu lúc này. Hãy thử lại sau ít phút."
+}

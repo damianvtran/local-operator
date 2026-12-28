@@ -3250,6 +3250,20 @@ class AttachClient:
         """Cancel the running generator attempt; a settled job answers neutrally."""
         return await self._request("supplement_cancel", anchor=anchor, job=job)
 
+    async def location_provide_local(self, frame: dict[str, Any]) -> dict[str, Any]:
+        """Forward a local-authority fix frame; returns the full ack reply dict."""
+        clean = {k: v for k, v in dict(frame).items() if k not in ("operator_cap", "op", "req")}
+        reply = await self._request_frame("location_provide_local", **clean)
+        return dict(reply) if isinstance(reply, dict) else {"ok": False, "detail": reply}
+
+    async def location_cancel_local(
+        self, request_id: str, reason: str = "cancelled"
+    ) -> dict[str, Any]:
+        reply = await self._request_frame(
+            "location_cancel_local", request_id=str(request_id), reason=str(reason or "cancelled")
+        )
+        return dict(reply) if isinstance(reply, dict) else {"ok": True, "detail": reply}
+
     async def supplement_steer(self, anchor: str, job: str, text: str) -> str:
         """Cut the in-flight attempt and start version + 1 with ``text``."""
         return await self._request("supplement_steer", anchor=anchor, job=job, text=text)
