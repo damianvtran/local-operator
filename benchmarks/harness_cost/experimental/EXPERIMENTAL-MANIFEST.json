@@ -22,7 +22,7 @@
     },
     "SOURCE-AUDIT.json": {
       "bytes": 28949,
-      "sha256": "7d730b29ee6b47dc8aa349202a1509f60a8afcebcc1c12e2324412999a9aa5d0"
+      "sha256": "4b7f9e744662f6cd4162fa19d45925ab2612f489806a6a81e33fc4a545ca3d81"
     },
     "TASKS.md": {
       "bytes": 10352,
@@ -89,8 +89,8 @@
       "sha256": "2bdbbde7ab78ab9baee19db4fe6512513c87abd72bb19d49dfd04ec0d954fb5f"
     },
     "coding/THIRD_PARTY_NOTICES.md": {
-      "bytes": 2494,
-      "sha256": "fa04dcf380284e2482ef255952687030dbc6867781165e384f6620d37a311225"
+      "bytes": 2506,
+      "sha256": "c2814ea878500de5256e001e3a7cae47200877d3c12d4bfdaa8e8f699bdda2c0"
     },
     "coding/adapters.py": {
       "bytes": 15452,

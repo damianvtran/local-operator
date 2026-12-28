@@ -50,7 +50,7 @@
     {
       "path": "experimental/EXPERIMENTAL-MANIFEST.json",
       "bytes": 8771,
-      "sha256": "4479f307b21d50d28200c15557bd0e7cec32be3ea51a9813eedc798e2d504d70"
+      "sha256": "278de6a94664bd60975fad2dd118d77b15d3441b07d7d1f5822986c0c176ec98"
     },
     {
       "path": "experimental/PREREGISTRATION.md",
@@ -70,7 +70,7 @@
     {
       "path": "experimental/SOURCE-AUDIT.json",
       "bytes": 28949,
-      "sha256": "7d730b29ee6b47dc8aa349202a1509f60a8afcebcc1c12e2324412999a9aa5d0"
+      "sha256": "4b7f9e744662f6cd4162fa19d45925ab2612f489806a6a81e33fc4a545ca3d81"
     },
     {
       "path": "experimental/TASKS.md",

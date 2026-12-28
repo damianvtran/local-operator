@@ -230,7 +230,7 @@
     },
     {
       "destination": "coding/THIRD_PARTY_NOTICES.md",
-      "destination_sha256": "fa04dcf380284e2482ef255952687030dbc6867781165e384f6620d37a311225",
+      "destination_sha256": "c2814ea878500de5256e001e3a7cae47200877d3c12d4bfdaa8e8f699bdda2c0",
       "sources": [],
       "treatment": "new experimental documentation or offline guard/check"
     },
