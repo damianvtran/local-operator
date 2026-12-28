@@ -2,7 +2,7 @@
 
 The original benchmark glue was ported from `harness-cost-bench/coding`, with
 portability/authentication/safety changes documented in README.md. It is covered
-by the enclosing benchmark kit's MIT license (`../../LICENSE`, Copyright (c)
+by the enclosing benchmark kit's MITNC-1.1 license (`../../LICENSE`, Copyright (c)
 2024 Radient Inc.). No separate upstream license header was present in those
 source glue modules; no attribution header was removed.
 
@@ -35,4 +35,4 @@ task text or reference implementations.
 The common public MCP schema snapshot and its third-party notices remain at
 `../../public_loadout` and `../../THIRD_PARTY_NOTICES.md`; no schema copy is added
 here. This records what was examined locally, not legal advice or a statement
-that unbundled payloads are relicensable under the kit's MIT license.
+that unbundled payloads are relicensable under the kit's MITNC-1.1 license.

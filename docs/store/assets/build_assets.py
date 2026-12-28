@@ -800,7 +800,7 @@ def build_small_tile(path: str):
 
     Tiny canvas, so the composition is a centred stack on paper with a faint
     dot field: chip, Fraunces name in ink, Figtree line in ink-muted, and the
-    mono 'free & open source' eyebrow in accent green as the only colour.
+    mono 'free and source-available' eyebrow in accent green as the only colour.
     """
     W, H = 440, 280
     cv = Image.new("RGB", (W, H), PAPER)
@@ -820,7 +820,7 @@ def build_small_tile(path: str):
     d.text(((W - d.textlength(line, font=line_f)) // 2, 180), line, font=line_f, fill=INK_MUTED)
 
     tag_f = font("mono", 12, 500)
-    tag = "FREE AND OPEN SOURCE"
+    tag = "FREE AND SOURCE-AVAILABLE"
     tw = text_width(d, tag, tag_f, 0.08 * 12)
     draw_tracked(d, ((W - tw) // 2, 222), tag, tag_f, ACCENT, 0.08 * 12)
     cv.save(path)
@@ -856,7 +856,7 @@ def build_marquee(path: str):
         d.text((x, y), ln, font=line_f, fill=INK_MUTED)
         y += round(23 * 1.55)
     y += 26
-    draw_tracked(d, (x, y), "FREE AND OPEN SOURCE", font("mono", 13, 500), ACCENT, 0.08 * 13)
+    draw_tracked(d, (x, y), "FREE AND SOURCE-AVAILABLE", font("mono", 13, 500), ACCENT, 0.08 * 13)
 
     # Right ~60%: the reached page (typeset in-theme — see _demo_page) in
     # browser chrome with the connected popup.

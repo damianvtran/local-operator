@@ -14,8 +14,8 @@
     },
     {
       "path": "LICENSE",
-      "bytes": 1069,
-      "sha256": "37e3aead966aa224452f18402f470e2cff22e81bb930bf4d40c91ac7321d2ea5"
+      "bytes": 7923,
+      "sha256": "e99acfad6d177eb13541477e28f9ed1ee19a72089535a705574bad7918e4ed96"
     },
     {
       "path": "PROVENANCE.json",
@@ -24,8 +24,8 @@
     },
     {
       "path": "README.md",
-      "bytes": 18936,
-      "sha256": "4236a23ba6111317a8992ec6ccf8e6a7e0ff0ba9a7f91d759d5d894c14626c62"
+      "bytes": 18963,
+      "sha256": "d710ee34056e07f67a751fada209db2db7c4c13a13a1cb67a5f92f874ca92101"
     },
     {
       "path": "REPRODUCTION.md",
@@ -34,8 +34,8 @@
     },
     {
       "path": "THIRD_PARTY_NOTICES.md",
-      "bytes": 2709,
-      "sha256": "19386b77789de71aa4bcb14dfa338be1d882df683f98b075870fe881c79f0379"
+      "bytes": 2742,
+      "sha256": "3db8a862ac6fbd052de2c944a9948495a03b079660f1f1bee8fe7daed6d15213"
     },
     {
       "path": "experimental/ADAPTERS.md",
@@ -50,7 +50,7 @@
     {
       "path": "experimental/EXPERIMENTAL-MANIFEST.json",
       "bytes": 8771,
-      "sha256": "4479f307b21d50d28200c15557bd0e7cec32be3ea51a9813eedc798e2d504d70"
+      "sha256": "278de6a94664bd60975fad2dd118d77b15d3441b07d7d1f5822986c0c176ec98"
     },
     {
       "path": "experimental/PREREGISTRATION.md",
@@ -70,7 +70,7 @@
     {
       "path": "experimental/SOURCE-AUDIT.json",
       "bytes": 28949,
-      "sha256": "7d730b29ee6b47dc8aa349202a1509f60a8afcebcc1c12e2324412999a9aa5d0"
+      "sha256": "4b7f9e744662f6cd4162fa19d45925ab2612f489806a6a81e33fc4a545ca3d81"
     },
     {
       "path": "experimental/TASKS.md",
@@ -154,8 +154,8 @@
     },
     {
       "path": "experimental/coding/THIRD_PARTY_NOTICES.md",
-      "bytes": 2494,
-      "sha256": "fa04dcf380284e2482ef255952687030dbc6867781165e384f6620d37a311225"
+      "bytes": 2506,
+      "sha256": "c2814ea878500de5256e001e3a7cae47200877d3c12d4bfdaa8e8f699bdda2c0"
     },
     {
       "path": "experimental/coding/adapters.py",

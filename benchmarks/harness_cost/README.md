@@ -300,8 +300,9 @@ regression/negative controls (16 tests, no additional dependencies).
 See [REPRODUCTION.md](REPRODUCTION.md) for the kit-only extraction test,
 negative controls, actual reconciliations and rendered-frame checks. Numerical
 parity is the acceptance criterion; **pixel-identical plots across platforms or
-fonts are not promised**. This folder inherits the repository MIT license;
-third-party schema notices and full upstream license texts are included.
+fonts are not promised**. This folder inherits the repository's MIT + No
+Capture License (MITNC-1.1); third-party schema notices and full upstream
+license texts are included.
 
 ## Disclosure
 

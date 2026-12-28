@@ -1,5 +1,6 @@
 [build-system]
-requires = ["setuptools>=61.0.0", "wheel"]
+# PEP 639 (`license` as an SPDX expression + `license-files`) needs setuptools 77+.
+requires = ["setuptools>=77.0.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,9 +9,9 @@ version = "0.135.1"
 description = "A team of proactive AI assistants that can work together behind the scenes to help you get mundane tasks done so you can focus on the fun stuff."
 readme = "README.md"
 authors = [{ name = "Radient Inc.", email = "contact@radienthq.com" }]
-license = { file = "LICENSE" }
+license = "LicenseRef-MITNC-1.1"
+license-files = ["LICENSE"]
 classifiers = [
-    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
@@ -448,7 +449,7 @@ local_operator = [
     "mobile/web/scripts/*.d.mts",
     "mobile/web/public/*",
     # The source tree is enumerated by directory rather than with `**`: the
-    # `setuptools>=61.0.0` floor in [build-system] admits releases whose
+    # `setuptools>=77.0.0` floor in [build-system] admits releases whose
     # package-data globbing does not recurse (measured on 84.0.0, where it
     # does), and a `**` that stopped recursing would silently drop the whole
     # tree — the unrecoverable-503 failure this block exists to prevent. New

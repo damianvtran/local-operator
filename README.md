@@ -7,11 +7,11 @@
 
 <h1 align="center">Local Operator</h1>
 
-<p align="center"><b>An open-source AI agent hub: organizations of collaborating agents that run on your own machine, around the clock.</b></p>
+<p align="center"><b>A source-available AI agent hub: organizations of collaborating agents that run on your own machine, around the clock.</b></p>
 
 <p align="center">
   <a href="https://pypi.org/project/local-operator/"><img alt="PyPI version" src="https://img.shields.io/pypi/v/local-operator"></a>
-  <a href="./LICENSE"><img alt="License: MIT" src="https://img.shields.io/github/license/damianvtran/local-operator"></a>
+  <a href="./LICENSE"><img alt="License: MITNC-1.1" src="https://img.shields.io/badge/License-MITNC--1.1-red.svg"></a>
   <a href="https://github.com/damianvtran/local-operator-ui/releases/latest"><img alt="Desktop app latest release" src="https://img.shields.io/github/v/release/damianvtran/local-operator-ui?label=desktop%20app"></a>
 </p>
 
@@ -22,7 +22,8 @@ tool-restricted workers, messages sibling sessions in other repos, schedules
 its own follow-ups and picks them back up after you close the terminal. It
 runs on your machine, asks before it writes or executes when you set Ask,
 draws on the ChatGPT, Claude, Kimi, Grok, Z.AI and Qwen subscriptions you
-already pay for, and is MIT licensed.
+already pay for, and is source-available under the MIT + No Capture License
+(MITNC-1.1).
 
 ## Get it
 
@@ -409,4 +410,5 @@ Core contributor: Damian Tran &lt;[damian@gominerva.com](mailto:damian@gominerva
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+Local Operator is source-available under the MIT + No Capture License
+(MITNC-1.1), not OSI-approved open source. See [LICENSE](LICENSE).

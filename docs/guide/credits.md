@@ -119,11 +119,15 @@ are called over their APIs; nothing of theirs is redistributed here.
 ## A note on reuse and credit
 
 The agent-harness projects above are open source under permissive licenses
-(MIT; the Anthropic skills cited above are Apache-2.0), the session-voice
-projects carry the licenses named beside each, and Local Operator itself is
-MIT. Under that license, you are free to draw inspiration from or reuse code
-from Local Operator in your own work. Verbatim reuse of the code requires
-retaining the copyright notice and license text, as the license states. Beyond that legal
+(MIT; the Anthropic skills cited above are Apache-2.0), and the session-voice
+projects carry the licenses named beside each. Local Operator itself is
+source-available under the MIT + No Capture License (MITNC-1.1, see
+[LICENSE](../../LICENSE)): an MIT-style grant to everyone except the AI-lab
+parties excluded by its Section 2, and not an OSI-approved open-source
+license. If you are not an excluded party, you are free to draw inspiration
+from or reuse code from Local Operator in your own work. Verbatim reuse of
+the code requires retaining the copyright notice, the complete license text
+and its SPDX identifier, as the license states. Beyond that legal
 minimum, we appreciate credit where credit is due: an acknowledgement
 of the projects and people whose work you build on, in the same spirit as the
 credits above. It costs little and it keeps open source healthy.

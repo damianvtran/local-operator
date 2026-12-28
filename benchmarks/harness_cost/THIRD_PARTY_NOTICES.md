@@ -1,5 +1,5 @@
 # Third-party notices
-This kit's original analysis/scripts use the repository MIT license (LICENSE).
+This kit's original analysis/scripts use the repository license, MITNC-1.1 (MIT + No Capture License; LICENSE).
 Public tool schemas are captured from the following pinned OSS packages.
 The full upstream license texts are retained under licenses/. Source links,
 package commands and per-schema hashes are also in public_loadout/public_mcp_schemas.json.
