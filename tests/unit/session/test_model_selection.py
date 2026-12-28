@@ -12,6 +12,7 @@ naive "first v2 row": an invalid v2 row ABOVE a valid one.
 from __future__ import annotations
 
 import json
+import os
 import uuid
 from pathlib import Path
 from typing import Any
@@ -475,13 +476,13 @@ def test_the_refusal_reader_is_memoised_on_the_same_key(tmp_path, monkeypatch):
 
     directory = _journal(tmp_path / "sessions" / "memo-refusal", [_selection_row(PROVIDER_A)])
     calls: list[int] = []
-    real = module._iter_complete_lines_backward
+    real = module._selection_candidate_rows
 
-    def counting(handle, end):
+    def counting(handle, end, **kwargs):
         calls.append(end)
-        return real(handle, end)
+        return real(handle, end, **kwargs)
 
-    monkeypatch.setattr(module, "_iter_complete_lines_backward", counting)
+    monkeypatch.setattr(module, "_selection_candidate_rows", counting)
     assert refused_decision_only_selection(directory) is None
     assert refused_decision_only_selection(directory) is None
     assert len(calls) == 1, "the second call re-walked the journal for a refusal"
@@ -617,3 +618,138 @@ def test_a_checkpoint_row_is_never_decoded_by_the_backward_readers(tmp_path, mon
     decoded.clear()
     assert module._read_refusal(directory) is None
     assert len(decoded) == 1 and CHECKPOINT_TYPE not in decoded[0]
+
+
+# ---------------------------------------------------------------------------
+# The raw-byte candidate scan (block find)
+#
+# The backward readers no longer split the journal into lines and test every
+# row in Python: they read blocks toward the head and find the rows to parse
+# with ONE ``bytes.find`` needle per block, so a checkpoint row is never copied
+# out of the file let alone decoded. These pin that the candidate rows (and the
+# answer built from them) are the line walk's for every block size — including
+# rows that straddle a block boundary, a needle split across one, a row longer
+# than the block, and a final row with no newline.
+# ---------------------------------------------------------------------------
+
+
+def _line_walk_candidates(directory: Path) -> list[bytes]:
+    """The pre-scan candidate stream: line walker + the spelling filter."""
+    from local_operator.session import model_selection as module
+    from local_operator.session import transcript as transcript_module
+
+    with (directory / "transcript.jsonl").open("rb") as handle:
+        handle.seek(0, os.SEEK_END)
+        rows: list[bytes] = []
+        for _start, lines in transcript_module._iter_complete_lines_backward(handle, handle.tell()):
+            for raw in lines:
+                if module._may_be_selection_row(raw):
+                    rows.append(raw)
+    return rows
+
+
+_CANDIDATE_SCAN_CASES: dict[str, list[Any]] = {
+    "a selection switch mid-journal": [
+        _selection_row(PROVIDER_A),
+        *[_message_row(f"turn {i} " + "x" * 50) for i in range(40)],
+        _selection_row(PROVIDER_B),
+        *[_message_row(f"later {i}") for i in range(10)],
+    ],
+    "checkpoints carrying the key between rows": [
+        _selection_row(PROVIDER_A),
+        _checkpoint_row(),
+        _message_row("y" * 300),
+        _checkpoint_row(),
+        _selection_row(PROVIDER_B),
+        _checkpoint_row(),
+    ],
+    "a row longer than the block": [
+        _selection_row(PROVIDER_A),
+        _message_row("z" * 5000),
+        _selection_row(PROVIDER_B),
+    ],
+    "a truncated row that still carries the needle": [
+        _selection_row(PROVIDER_A),
+        '{"type":"custom","payload":{"custom_type":"selected_model"',
+        _message_row("w" * 200),
+    ],
+}
+
+
+@pytest.mark.parametrize("newline", [True, False], ids=["trailing-newline", "torn-tail"])
+@pytest.mark.parametrize("block_bytes", [1, 5, 64, 1024, 1 << 20])
+@pytest.mark.parametrize("name", sorted(_CANDIDATE_SCAN_CASES))
+def test_the_candidate_scan_yields_what_the_line_walk_yielded(
+    tmp_path: Path, name: str, block_bytes: int, newline: bool
+) -> None:
+    """Same candidate rows, same order, every block size, both row spellings."""
+    from local_operator.session import model_selection as module
+
+    for compact in (False, True):
+        write = (
+            _compact_journal if compact else (lambda d, rows: _journal(d, rows, newline=newline))
+        )
+        directory = write(
+            tmp_path / f"sessions-{int(compact)}-{block_bytes}-{newline}",
+            _CANDIDATE_SCAN_CASES[name],
+        )
+        if compact and not newline:
+            path = directory / "transcript.jsonl"
+            path.write_bytes(path.read_bytes()[:-1])
+        saved = read_model_selection(directory)
+        assert saved == _forward_fold(directory)
+        with (directory / "transcript.jsonl").open("rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            candidates = list(
+                module._selection_candidate_rows(handle, size, block_bytes=block_bytes)
+            )
+        assert all(module._SELECTION_ROW_SCAN_NEEDLE in row for row in candidates)
+        accepted = [row for row in candidates if module._may_be_selection_row(row)]
+        assert accepted == _line_walk_candidates(directory)
+
+
+@pytest.mark.parametrize("block_bytes", [3, 17, 64])
+@pytest.mark.parametrize("compact", [False, True], ids=["spaced", "compact"])
+def test_a_mid_file_selection_change_settles_on_the_newest_valid_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, block_bytes: int, compact: bool
+) -> None:
+    """A switch mid-journal wins over the birth row, at any block size."""
+    from local_operator.session import model_selection as module
+
+    monkeypatch.setattr(module, "_SELECTION_SCAN_BLOCK_BYTES", block_bytes)
+    write = _compact_journal if compact else _journal
+    directory = write(
+        tmp_path / "sessions" / "switch",
+        [
+            _selection_row(PROVIDER_A),
+            *[_message_row(f"early {i}") for i in range(12)],
+            _selection_row(PROVIDER_B),
+            *[_message_row(f"late {i}") for i in range(12)],
+            _checkpoint_row(provider="test", model_id="conversation-a"),
+        ],
+    )
+    saved = read_model_selection(directory)
+    assert saved is not None and saved.selector == PROVIDER_B
+    assert saved == _forward_fold(directory)
+
+
+@pytest.mark.parametrize("block_bytes", [4, 31])
+def test_a_bad_v2_row_above_a_valid_one_is_recovered_at_any_block_size(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, block_bytes: int
+) -> None:
+    """``recovered`` survives the raw-byte scan's block boundaries."""
+    from local_operator.session import model_selection as module
+
+    monkeypatch.setattr(module, "_SELECTION_SCAN_BLOCK_BYTES", block_bytes)
+    directory = _compact_journal(
+        tmp_path / "sessions" / "recovered",
+        [
+            _selection_row(PROVIDER_A),
+            _message_row("q" * 300),
+            _selection_row("missing-provider/model"),
+        ],
+    )
+    saved = read_model_selection(directory)
+    assert saved is not None and saved.selector == PROVIDER_A and saved.recovered is True
+    assert saved == _forward_fold(directory)

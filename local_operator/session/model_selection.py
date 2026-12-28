@@ -16,16 +16,15 @@ import threading
 from collections import OrderedDict
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any, BinaryIO, Callable, Iterable, Iterator
 
-# The backward row walker is IMPORTED rather than re-written here. Its job —
-# splitting a journal into rows while reading toward the head, including a row
-# larger than one chunk and a row whose bytes straddle a boundary — is subtle
-# enough that transcript.py already shares ONE implementation between the page
-# reader and the latest-custom reader for exactly that reason. A second copy in
-# this module would be a second thing to keep in step with it, and the failure
-# mode of getting it wrong is a silently mis-parsed row rather than an error.
-from local_operator.session.transcript import _iter_complete_lines_backward
+# The two backward readers below used to walk rows with transcript.py's line
+# walker (``_iter_complete_lines_backward``) and filter each line in Python.
+# That loop was the whole cost of the settle scan on a long journal (see
+# ``_SELECTION_ROW_SCAN_NEEDLE``), so the scan now reads raw blocks and finds
+# the rows to parse in C; the row bytes it yields are the same rows the line
+# walker produced (same split, same newline-free payload), including a row
+# larger than a block and a row whose bytes straddle one.
 
 SELECTED_MODEL_CUSTOM_TYPE = "selected_model"
 SELECTION_VERSION = 2
@@ -69,6 +68,125 @@ _SELECTION_ROW_NEEDLES = tuple(
 def _may_be_selection_row(raw: bytes) -> bool:
     """Whether ``raw`` could be a selection row; ``False`` is a proof it is not."""
     return any(needle in raw for needle in _SELECTION_ROW_NEEDLES)
+
+
+#: The single substring EVERY row :func:`_may_be_selection_row` accepts carries:
+#: both spellings of the ``custom_type`` member hold the quoted type literal.
+#:
+#: WHY A SECOND, RAW-BYTE SCAN EXISTS. The settle scan used to split the journal
+#: into lines and test every row against both spellings in Python, and that
+#: per-row loop is what made it O(file) in interpreter time: measured 2026-12-28
+#: on the 207 MB / 18,301-row xl fixture, ``bytes.split`` alone was 123 ms and
+#: the per-row ``in`` test 112 ms of a 248 ms CPU scan — to answer a two-field
+#: question whose newest evidence sits at byte 104. Scanning blocks of raw bytes
+#: with ONE ``bytes.find`` needle per block and materialising only the rows a hit
+#: lands in costs the bytes once in C. The needle can only OVER-match (a
+#: ``frontend_state_checkpoint_v1`` row carries the same literal as a state KEY):
+#: every candidate row is still judged by :func:`_may_be_selection_row` and then
+#: by the exact parse-and-validate body, so the accepted rows and their order are
+#: the line walker's, and the needle cannot invent a row.
+_SELECTION_ROW_SCAN_NEEDLE = b'"selected_model"'
+
+#: Read granularity of the backward candidate scan. Large enough that the 207 MB
+#: fixture is ~26 reads (16 MiB measured ~92 ms CPU for the whole scan against
+#: ~98 ms at 4 MiB and ~106 ms at 1 MiB), small enough to stay a bounded buffer
+#: on a journal of any size; tests override it to exercise rows that straddle a
+#: block boundary.
+_SELECTION_SCAN_BLOCK_BYTES = 16 << 20
+
+
+def _selection_row_bounds(
+    handle: BinaryIO, size: int, window: bytes, window_start: int, hit: int
+) -> tuple[int, int]:
+    """``(start, end)`` byte offsets of the row holding ``window[hit]``, newline excluded.
+
+    ``end`` is the offset of the row's terminating newline, or ``size`` for a
+    row that runs to EOF without one (the torn tail the line walker also yields
+    as a row). ``window`` is the block read from ``window_start`` and may be
+    shorter than the row: the bounds are extended by bounded reads in either
+    direction only when the newline is outside it.
+    """
+    line_start = window.rfind(b"\n", 0, hit)
+    if line_start >= 0:
+        row_start = window_start + line_start + 1
+    else:
+        row_start = window_start
+        while row_start > 0:
+            block_start = max(0, row_start - _SELECTION_SCAN_BLOCK_BYTES)
+            handle.seek(block_start)
+            before = handle.read(row_start - block_start)
+            if not before:
+                break
+            line_start = before.rfind(b"\n")
+            if line_start >= 0:
+                row_start = block_start + line_start + 1
+                break
+            row_start = block_start
+    line_end = window.find(b"\n", hit)
+    if line_end >= 0:
+        return row_start, window_start + line_end
+    row_end = window_start + len(window)
+    while row_end < size:
+        handle.seek(row_end)
+        after = handle.read(min(size, row_end + _SELECTION_SCAN_BLOCK_BYTES) - row_end)
+        if not after:
+            break
+        line_end = after.find(b"\n")
+        if line_end >= 0:
+            return row_start, row_end + line_end
+        row_end += len(after)
+    return row_start, size
+
+
+def _selection_candidate_rows(
+    handle: BinaryIO,
+    size: int,
+    *,
+    block_bytes: int | None = None,
+) -> Iterator[bytes]:
+    """Complete journal rows that may be selection rows, newest first, at C speed.
+
+    The byte-level equivalent of walking ``_iter_complete_lines_backward`` and
+    keeping ``_may_be_selection_row`` rows: same rows, same newest-first order,
+    same ``errors="replace"`` decode by the caller. Blocks are read backward from
+    ``size`` and searched with a single ``bytes.find`` per block; the window
+    reaches ``len(needle) - 1`` bytes past the block so a needle split across a
+    boundary is still seen whole, and only hits that START inside the block are
+    taken so the overlap never yields a row twice. A row a hit lands in is
+    materialised once (later hits inside it are skipped) and only after the
+    caller's own filter — a hit that is not a selection row costs one row read.
+    """
+    needle = _SELECTION_ROW_SCAN_NEEDLE
+    overlap = len(needle) - 1
+    if block_bytes is None:
+        block_bytes = _SELECTION_SCAN_BLOCK_BYTES
+    end = size
+    # Hits at or above this offset sit in a row already yielded; rows are found
+    # newest-first, so the boundary only ever moves toward the file's start.
+    covered_from = size
+    while end > 0:
+        start = max(0, end - block_bytes)
+        handle.seek(start)
+        window = handle.read(min(size, end + overlap) - start)
+        span = end - start
+        hits: list[int] = []
+        pos = window.find(needle)
+        while 0 <= pos < span:
+            hits.append(pos)
+            pos = window.find(needle, pos + 1)
+        for hit in reversed(hits):
+            if start + hit >= covered_from:
+                continue
+            row_start, row_end = _selection_row_bounds(handle, size, window, start, hit)
+            if row_start >= covered_from:
+                continue
+            covered_from = row_start
+            if row_start >= start and row_end <= start + len(window):
+                yield window[row_start - start : row_end - start]
+            else:
+                handle.seek(row_start)
+                yield handle.read(row_end - row_start)
+        end = start
 
 
 #: Revision of the RULES that turn journal rows into a ``StoredModelSelection``:
@@ -513,50 +631,49 @@ def _settled_selection(directory: Path, *, read_only: bool = False) -> StoredMod
         return None
     with handle:
         handle.seek(0, os.SEEK_END)
+        size = handle.tell()
         unusable = False
-        for _chunk_start, lines in _iter_complete_lines_backward(handle, handle.tell()):
-            for raw in lines:
-                # A row without the selection spelling cannot be a selection
-                # row, and the checkpoint rows this skips are most of the bytes
-                # (see _SELECTION_ROW_NEEDLES for why the narrow spelling is
-                # sound). The forward fold stays broad: it folds checkpoints.
-                if not _may_be_selection_row(raw):
-                    continue
-                try:
-                    row = json.loads(raw.decode("utf-8", errors="replace"))
-                except (ValueError, TypeError):
-                    continue
-                if not isinstance(row, dict) or row.get("type") != "custom":
-                    continue
-                payload = row.get("payload")
-                if not isinstance(payload, dict):
-                    continue
-                if payload.get("custom_type") != SELECTED_MODEL_CUSTOM_TYPE:
-                    continue
-                details = payload.get("details")
-                # ``details`` that is not a mapping is skipped by the fold too
-                # (``selection_from_payloads``'s first test), and a version
-                # that is neither 2 nor absent is neither authoritative nor
-                # legacy there, so it cannot raise ``recovered`` either.
-                if not isinstance(details, dict):
-                    continue
-                if details.get("version") != SELECTION_VERSION:
-                    continue
-                selected = _selection(
-                    details.get("selector"),
-                    details.get("effort"),
-                    authoritative=True,
-                    boot=details.get("boot"),
-                    fast=details.get("fast"),
-                    auth_route_default=details.get("auth_route_default"),
-                )
-                if selected is not None:
-                    return replace(selected, recovered=unusable)
-                # A version-2 row whose selector is unusable: the fold records
-                # this as `recovered`, clears it again if a NEWER valid v2 row
-                # is read, and keeps looking back otherwise — which is exactly
-                # what this flag does on the way toward the head.
-                unusable = True
+        # Candidate rows, newest first (see _selection_candidate_rows): the
+        # raw-byte scan that replaces the per-line spelling loop without moving
+        # the answer. The forward fold stays broad: it folds checkpoints.
+        for raw in _selection_candidate_rows(handle, size):
+            if not _may_be_selection_row(raw):
+                continue
+            try:
+                row = json.loads(raw.decode("utf-8", errors="replace"))
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(row, dict) or row.get("type") != "custom":
+                continue
+            payload = row.get("payload")
+            if not isinstance(payload, dict):
+                continue
+            if payload.get("custom_type") != SELECTED_MODEL_CUSTOM_TYPE:
+                continue
+            details = payload.get("details")
+            # ``details`` that is not a mapping is skipped by the fold too
+            # (``selection_from_payloads``'s first test), and a version
+            # that is neither 2 nor absent is neither authoritative nor
+            # legacy there, so it cannot raise ``recovered`` either.
+            if not isinstance(details, dict):
+                continue
+            if details.get("version") != SELECTION_VERSION:
+                continue
+            selected = _selection(
+                details.get("selector"),
+                details.get("effort"),
+                authoritative=True,
+                boot=details.get("boot"),
+                fast=details.get("fast"),
+                auth_route_default=details.get("auth_route_default"),
+            )
+            if selected is not None:
+                return replace(selected, recovered=unusable)
+            # A version-2 row whose selector is unusable: the fold records
+            # this as `recovered`, clears it again if a NEWER valid v2 row
+            # is read, and keeps looking back otherwise — which is exactly
+            # what this flag does on the way toward the head.
+            unusable = True
     return None
 
 
@@ -789,37 +906,36 @@ def _read_refusal(directory: Path) -> str | None:
         return None
     with handle:
         handle.seek(0, os.SEEK_END)
-        for _chunk_start, lines in _iter_complete_lines_backward(handle, handle.tell()):
-            for raw in lines:
-                # In step with _settled_selection: the same rows, the same filter.
-                if not _may_be_selection_row(raw):
-                    continue
-                try:
-                    row = json.loads(raw.decode("utf-8", errors="replace"))
-                except (ValueError, TypeError):
-                    continue
-                if not isinstance(row, dict) or row.get("type") != "custom":
-                    continue
-                payload = row.get("payload")
-                if not isinstance(payload, dict):
-                    continue
-                if payload.get("custom_type") != SELECTED_MODEL_CUSTOM_TYPE:
-                    continue
-                details = payload.get("details")
-                if not isinstance(details, dict) or details.get("version") != SELECTION_VERSION:
-                    continue
-                selector = details.get("selector")
-                if not isinstance(selector, str) or "/" not in selector:
-                    # The newest v2 row is settled but unreadable, so the fold would
-                    # have kept looking below it and any name here would be a guess.
-                    return None
-                provider = selector.split("/", 1)[0]
-                refused = (
-                    is_decision_only(provider)
-                    or is_speech_only(provider)
-                    or is_media_only(provider)
-                )
-                return provider if provider and refused else None
+        size = handle.tell()
+        # In step with _settled_selection: the same rows, the same filter, and the
+        # same raw-byte candidate scan (_selection_candidate_rows).
+        for raw in _selection_candidate_rows(handle, size):
+            if not _may_be_selection_row(raw):
+                continue
+            try:
+                row = json.loads(raw.decode("utf-8", errors="replace"))
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(row, dict) or row.get("type") != "custom":
+                continue
+            payload = row.get("payload")
+            if not isinstance(payload, dict):
+                continue
+            if payload.get("custom_type") != SELECTED_MODEL_CUSTOM_TYPE:
+                continue
+            details = payload.get("details")
+            if not isinstance(details, dict) or details.get("version") != SELECTION_VERSION:
+                continue
+            selector = details.get("selector")
+            if not isinstance(selector, str) or "/" not in selector:
+                # The newest v2 row is settled but unreadable, so the fold would
+                # have kept looking below it and any name here would be a guess.
+                return None
+            provider = selector.split("/", 1)[0]
+            refused = (
+                is_decision_only(provider) or is_speech_only(provider) or is_media_only(provider)
+            )
+            return provider if provider and refused else None
     return None
 
 

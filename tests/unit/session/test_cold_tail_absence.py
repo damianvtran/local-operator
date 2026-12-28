@@ -39,6 +39,7 @@ from local_operator.session.transcript import (
     TranscriptEntry,
     _custom_type_spellings,
     _spellings_absent,
+    _spellings_absent_backward,
     read_cold_tail,
     read_replay_suffix,
     usages_since_newest_shrink,
@@ -664,7 +665,13 @@ def test_archive_declines_read_only(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_legacy_journal_is_claimed_with_eager_facts(tmp_path: Path) -> None:
+async def test_a_legacy_journal_is_claimed_with_eager_facts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Probe disabled: this case pins the ROW-BOUND walk (the walk stops at
+    # _DEFAULT_TAIL_ROWS with rows still below it). The probe's own stop is
+    # pinned by test_a_checkpoint_less_journal_stops_at_the_absence_probe.
+    monkeypatch.setattr(transcript_module, "_EARLY_ABSENCE_PROBE_BYTES", 1 << 60)
     directory = await _journal(tmp_path, turns=600)
     suffix = read_cold_tail(directory, checkpoint_types=WANTED)
     assert suffix is not None, "nothing exists below the tail, so absence is proven"
@@ -1042,3 +1049,144 @@ def tail_facts_if_absent(directory: Path) -> dict[str, Any]:
     """What the tail answered on b3fc4d605d8 for every case above: the buried
     row "proven absent". Eager must differ from it, or the test proves nothing."""
     return {"checkpoint": None, "spend": None, "order": {}, "seed": None}
+
+
+# ---------------------------------------------------------------------------
+# The early absence probe (checkpoint-less journals)
+#
+# A journal that carries NONE of the required types can never satisfy the
+# walk's early return, so it used to be parsed row by row to its first byte.
+# Once ``_EARLY_ABSENCE_PROBE_BYTES`` of tail rows are walked and the parsed
+# facts are settled, the still-missing facts get the SAME absence proof the
+# post-loop code runs at the bound — proved by ``_spellings_absent_backward``.
+# These pin that the answer is the walk's (never just "a" answer), that the
+# probe actually stops the walk, and that a checkpoint BELOW the probe window
+# is still found because a failed probe leaves the walk exactly as it was.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_checkpoint_less_journal_stops_at_the_absence_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Same facts as the full walk, fewer rows parsed, proven absence reported."""
+    directory = await _journal(tmp_path, turns=400)
+    size = (directory / "transcript.jsonl").stat().st_size
+    assert size > transcript_module._EARLY_ABSENCE_PROBE_BYTES, "premise: the probe fires"
+    with monkeypatch.context() as context:
+        context.setattr(transcript_module, "_EARLY_ABSENCE_PROBE_BYTES", 1 << 60)
+        walked = read_cold_tail(directory, checkpoint_types=WANTED)
+    probed = read_cold_tail(directory, checkpoint_types=WANTED)
+    assert walked is not None and probed is not None
+    assert probed.rows_read < walked.rows_read, "the probe did not stop the walk"
+    assert probed.bytes_read < walked.bytes_read
+    assert walked.rows_read == 800 and walked.absence_covered_end == 0
+    assert probed.checkpoints == walked.checkpoints == {}
+    assert probed.checkpoint_order == walked.checkpoint_order == {}
+    assert probed.usage_proven_absent is True and walked.usage_proven_absent is True
+    assert probed.absence_needles == walked.absence_needles
+    assert 0 < probed.absence_scan_bytes < size
+    assert probed.absence_covered_end > 0, "the stop boundary is below the tail"
+    raw = (directory / "transcript.jsonl").read_bytes()
+    assert raw[probed.absence_covered_end - 1 : probed.absence_covered_end] == b"\n"
+    assert tail_facts(directory) == eager_facts(directory)
+
+
+@pytest.mark.asyncio
+async def test_the_probe_keeps_the_usage_seed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A receipt in the walked tail is still the seed after the probe stops it."""
+    directory = await _journal(tmp_path, turns=400)
+    writer = Transcript(directory)
+    await writer.append_message(
+        Message(
+            id="receipt",
+            role="assistant",
+            content=[TextContent(text="ok")],
+            usage=Usage(input_tokens=3, output_tokens=4),
+        )
+    )
+    writer.flush()
+    writer.close()
+    with monkeypatch.context() as context:
+        context.setattr(transcript_module, "_EARLY_ABSENCE_PROBE_BYTES", 1 << 60)
+        walked = read_cold_tail(directory, checkpoint_types=WANTED)
+    probed = read_cold_tail(directory, checkpoint_types=WANTED)
+    assert walked is not None and probed is not None
+    assert probed.rows_read < walked.rows_read
+    assert _facts(probed.entries, probed.checkpoints, probed.checkpoint_order) == _facts(
+        walked.entries, walked.checkpoints, walked.checkpoint_order
+    )
+    assert (probed.usage_proven_absent, walked.usage_proven_absent) == (False, False)
+    assert tail_facts(directory) == eager_facts(directory)
+    facts = tail_facts(directory)
+    assert facts is not None and facts["seed"] is not None, "the fixture seeds from the receipt"
+
+
+@pytest.mark.asyncio
+async def test_a_checkpoint_below_the_probe_window_is_still_found(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed probe abandons itself; the walk finds the buried checkpoint."""
+    directory = tmp_path / "session"
+    transcript = Transcript(directory)
+    await transcript.append_custom(FRONTEND_CHECKPOINT_CUSTOM_TYPE, {"checkpoint_id": "buried"})
+    for turn in range(400):
+        await transcript.append_message(
+            Message(id=f"u{turn}", role="user", content=[TextContent(text=f"filler {turn}")])
+        )
+    await transcript.append_message(
+        Message(
+            id="receipt",
+            role="assistant",
+            content=[TextContent(text="ok")],
+            usage=Usage(input_tokens=1, output_tokens=2),
+        )
+    )
+    transcript.flush()
+    transcript.close()
+    with monkeypatch.context() as context:
+        context.setattr(transcript_module, "_EARLY_ABSENCE_PROBE_BYTES", 1 << 60)
+        walked = read_cold_tail(directory, checkpoint_types=WANTED)
+    probed = read_cold_tail(directory, checkpoint_types=WANTED)
+    assert walked is not None and probed is not None
+    assert probed.checkpoints[FRONTEND_CHECKPOINT_CUSTOM_TYPE] == {"checkpoint_id": "buried"}
+    assert (
+        probed.checkpoint_order == walked.checkpoint_order == {FRONTEND_CHECKPOINT_CUSTOM_TYPE: 402}
+    )
+    assert probed.rows_read == walked.rows_read, "the failed probe must not shorten the walk"
+    assert tail_facts(directory) == eager_facts(directory)
+
+
+@pytest.mark.parametrize("spaced", [False, True])
+@pytest.mark.parametrize("split", range(1, 30))
+def test_the_backward_absence_scan_finds_a_split_spelling(split: int, spaced: bool) -> None:
+    """Every split point of the needle across a backward window edge is a hit."""
+    spellings = _custom_type_spellings(FRONTEND_CHECKPOINT_CUSTOM_TYPE)
+    assert spellings is not None
+    needle = spellings[int(spaced)]
+    assert split < len(needle)
+    window = 64
+    data = b"x" * (window - split) + needle + b"x" * 200
+    assert not _spellings_absent_backward(
+        io.BytesIO(data), 0, len(data), (needle,), window_bytes=window
+    )
+    damaged = data.replace(needle, needle[:-2] + b"X" + needle[-1:])
+    assert _spellings_absent_backward(
+        io.BytesIO(damaged), 0, len(damaged), (needle,), window_bytes=window
+    )
+
+
+def test_the_backward_absence_scan_never_counts_a_hit_past_the_range_end() -> None:
+    """As forward: the read stops at ``end``, so a hit reaching past it is absent."""
+    needle = b'"usage":{'
+    data = b"x" * 100 + needle
+    assert _spellings_absent_backward(io.BytesIO(data), 0, 104, (needle,), window_bytes=16)
+    assert not _spellings_absent_backward(
+        io.BytesIO(data), 0, len(data), (needle,), window_bytes=16
+    )
+    assert _spellings_absent_backward(
+        io.BytesIO(data), 0, len(data), (b'"spend":{',), window_bytes=16
+    )
+    assert _spellings_absent_backward(io.BytesIO(data), 0, 0, (needle,), window_bytes=16)
