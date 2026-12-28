@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "es",
   "namespace": "relay.chart",
-  "history_sha256": "897eb39a328b8034dd02b1b308bce2b05ce8f48034a7f4dd68b2b65cafad31bc",
+  "history_sha256": "2f540896a72fb13d15beed3a142190def835f831121f4d9c6779afa16d041454",
   "entries": [
     {
       "locale": "es",
@@ -23,6 +23,26 @@
       },
       "status": "passed",
       "note": "Independent audit of all 11 relay.chart keys against en source + context (maxCells via rich cell_len, all within budget), glossary and locale style guide: meaning, tooltip/button idiom, placeholder parity, NFC/no Cf controls, register, data_toggle byte-identical to the native app's audited mobile.session.inline_chart_data (local-operator-mobile origin/main), role read as an aria-roledescription noun. Translator and auditor ran on the same model id (no fallback observed); they are separate agent sessions; the auditor edited no catalogue."
+    },
+    {
+      "locale": "es",
+      "namespace": "relay.chart",
+      "source_sha256": "07061db32daf6e9b3df9e27a10901c8963705621a9026c8cfa427fbc97be2f34",
+      "translator": {
+        "agent": "i18n-translator (session ada6e1988717)",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "date": "2026-12-27"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (session f9632acd38f6)",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "date": "2026-12-27",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "Independent audit PASS, 4 relay.chart.timeline_* keys (es). Translator session ada6e1988717 (i18n-translator) vs independent auditor session f9632acd38f6 (i18n-auditor): distinct agents, 0 strings edited by auditor, reasoning only/no MT, both model openrouter/moonshotai/kimi-k3.2-flash. Read glossary.md + style-guides/es.md + en source/context. Checked meaning, disclosure vs header register, cell_len data/date/details/event=22/5/8/6 (max 22; caps 28/16/16/16), NFC, no BOM/bidi/quotes, key parity, +4/-0 diff only. view_timeline term 'cronología' is natural neutral Spanish for historical chronology and distinct from chart 'gráfico'; 'Datos de la cronología' mirrors 'Datos del gráfico'. Headers 'Fecha', 'Evento' (natural milestone/historical event), pl 'Detalles' (matches bridge details) fit."
     }
   ]
 }

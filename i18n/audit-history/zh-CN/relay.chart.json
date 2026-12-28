@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "zh-CN",
   "namespace": "relay.chart",
-  "history_sha256": "c985f153d28c6558483aa6f81997bf8efc30183db4f08b3eb337aabd28590871",
+  "history_sha256": "9c185e7421f908d9e77bab5fd7b4a87e4a89e57bb49a8e9534d0f3191261e97f",
   "entries": [
     {
       "locale": "zh-CN",
@@ -23,6 +23,26 @@
       },
       "status": "passed",
       "note": "Independent audit of all 11 relay.chart keys against en source + context (maxCells via rich cell_len, all within budget), glossary and locale style guide: meaning, tooltip/button idiom, placeholder parity, NFC/no Cf controls, register, data_toggle byte-identical to the native app's audited mobile.session.inline_chart_data (local-operator-mobile origin/main), role read as an aria-roledescription noun. Translator and auditor ran on the same model id (no fallback observed); they are separate agent sessions; the auditor edited no catalogue. Accepted MINOR (not applied): more/position/share put ASCII spaces around placeholders (还有 {count} 项 / 第 {index} 项，共 {count} 项 / 占总数 {share}); the style guide prefers no space between CJK and digit runs (还有{count}项), but existing passed relay catalogues are mixed (16 spaced vs 66 unspaced), position is spoken only, and widths fit."
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "relay.chart",
+      "source_sha256": "07061db32daf6e9b3df9e27a10901c8963705621a9026c8cfa427fbc97be2f34",
+      "translator": {
+        "agent": "i18n-translator (session ada6e1988717)",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "date": "2026-12-27"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (session f9632acd38f6)",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "date": "2026-12-27",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "Independent audit PASS, 4 relay.chart.timeline_* keys (zh-CN). Translator session ada6e1988717 (i18n-translator) vs independent auditor session f9632acd38f6 (i18n-auditor): distinct agents, 0 strings edited by auditor, reasoning only/no MT, both model openrouter/moonshotai/kimi-k3.2-flash. Read glossary.md + style-guides/zh-CN.md + en source/context. Checked meaning, disclosure vs header register, cell_len data/date/details/event=10/4/4/4 (max 10; caps 28/16/16/16), NFC, no BOM/bidi/quotes, key parity, +4/-0 diff only. view_timeline term '时间线' is the settled Chinese timeline term and natural for dated event chronology; '时间线数据' parallels '图表数据' without chart ambiguity. Headers '日期', '事件', '详情' are concise standard labels (no 请 or trailing 。, 4 cells each)."
     }
   ]
 }

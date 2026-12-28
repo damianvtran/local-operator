@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "fr",
   "namespace": "relay.chart",
-  "history_sha256": "0d9d4d49abf8aafe20de60061468a2f3353728f381ed0ce7fd08dd7a5c33f5f3",
+  "history_sha256": "41dc0c461c60844978358ef4b0a36e6b36db402300f9eae7ac9524a7edf01a8b",
   "entries": [
     {
       "locale": "fr",
@@ -23,6 +23,26 @@
       },
       "status": "passed",
       "note": "Independent audit of all 11 relay.chart keys against en source + context (maxCells via rich cell_len, all within budget), glossary and locale style guide: meaning, tooltip/button idiom, placeholder parity, NFC/no Cf controls, register, data_toggle byte-identical to the native app's audited mobile.session.inline_chart_data (local-operator-mobile origin/main), role read as an aria-roledescription noun. Translator and auditor ran on the same model id (no fallback observed); they are separate agent sessions; the auditor edited no catalogue. Round 1 FAILED (no receipt): also 'Aussi : {items}' and axis_value '{label} : {value}' used U+0020 before ':' where the fr style guide requires U+202F; 'Aussi' sentence-initial reads as 'therefore'. Round 2 re-audit of the translator's fix: also 'Également\\u202f: {items}', axis_value '{label}\\u202f: {value}' (U+202F verified by codepoint), plus optional minor more '+{count} autres' (10/16). No other key changed (verified against round-1 values)."
+    },
+    {
+      "locale": "fr",
+      "namespace": "relay.chart",
+      "source_sha256": "07061db32daf6e9b3df9e27a10901c8963705621a9026c8cfa427fbc97be2f34",
+      "translator": {
+        "agent": "i18n-translator (session ada6e1988717)",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "date": "2026-12-27"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (session f9632acd38f6)",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "date": "2026-12-27",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "Independent audit PASS, 4 relay.chart.timeline_* keys (fr). Translator session ada6e1988717 (i18n-translator) vs independent auditor session f9632acd38f6 (i18n-auditor): distinct agents, 0 strings edited by auditor, reasoning only/no MT, both model openrouter/moonshotai/kimi-k3.2-flash. Read glossary.md + style-guides/fr.md + en source/context. Checked meaning, disclosure vs header register, cell_len data/date/details/event=25/4/7/9 (max 25; caps 28/16/16/16), NFC, no BOM/bidi/quotes, key parity, +4/-0 diff only. view_timeline term 'chronologie' is idiomatic French for historical event chronology and distinct from 'graphique'; 'Données de la chronologie' uses correct fem 'de la' parallel to 'Données du graphique'. Headers 'Date' (native FR), 'Événement' (precomposed É), pl 'Détails' (bridge details) fit."
     }
   ]
 }
