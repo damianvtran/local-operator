@@ -57,8 +57,9 @@ async def test_cold_module_imports_on_a_worker_thread_while_the_loop_ticks(
 
     assert module.LOADED is True
     assert module.IMPORT_THREAD != loop_thread
-    # A synchronous import on the loop thread would leave ~0 ticks in 0.2 s.
-    assert ticks >= 3, f"event loop starved during the cold import: {ticks} ticks"
+    # A synchronous import on the loop thread leaves 0 ticks: the ticker task is
+    # never scheduled while the import blocks. Any tick proves the loop yielded.
+    assert ticks >= 1, f"event loop starved during the cold import: {ticks} ticks"
 
 
 @pytest.mark.asyncio

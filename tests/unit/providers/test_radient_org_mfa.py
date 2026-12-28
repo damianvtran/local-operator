@@ -638,6 +638,9 @@ async def test_account_status_non_tunnel_fallback_and_tunnel_enrichment(
             org_name="Acme Corp",
         )
         host = cast(Any, SimpleNamespace(store=store))
+        request = cast(
+            Any, SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(executors=None)))
+        )
 
         # Non-tunnel case: local_payload returns configured=False, login.state=unknown, remedy=None.
         async def _no_tunnel(*, reachable: bool = False) -> dict[str, Any]:
@@ -651,7 +654,7 @@ async def test_account_status_non_tunnel_fallback_and_tunnel_enrichment(
         from local_operator.tunnels import report as tunnel_report
 
         monkeypatch.setattr(tunnel_report, "local_payload", _no_tunnel)
-        resp = await auth_route.account_status(host=host)
+        resp = await auth_route.account_status(request=request, host=host)
         result = resp.result
         assert isinstance(result, dict)
         assert result["tunnel_remedy"] is None
@@ -672,7 +675,7 @@ async def test_account_status_non_tunnel_fallback_and_tunnel_enrichment(
             }
 
         monkeypatch.setattr(tunnel_report, "local_payload", _tunnel_dead)
-        resp2 = await auth_route.account_status(host=host)
+        resp2 = await auth_route.account_status(request=request, host=host)
         result2 = resp2.result
         assert isinstance(result2, dict)
         assert result2["radient_login"] == {
@@ -695,7 +698,7 @@ async def test_account_status_non_tunnel_fallback_and_tunnel_enrichment(
             },
         )
         monkeypatch.setattr(tunnel_report, "local_payload", _no_tunnel)
-        resp3 = await auth_route.account_status(host=host)
+        resp3 = await auth_route.account_status(request=request, host=host)
         result3 = resp3.result
         assert isinstance(result3, dict)
         assert result3["radient_login"] == {"credential_id": None, "state": "unknown"}

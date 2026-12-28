@@ -1445,7 +1445,7 @@ async def _read_skills(
     roots: list[pathlib.Path],
     name: str | None,
     *,
-    skills_mod: Any,
+    skills_mod: Any = None,
     config_dir: pathlib.Path | None = None,
     target: Any = None,
 ) -> dict[str, Any]:
@@ -1459,9 +1459,12 @@ async def _read_skills(
     ``name`` resolves through the runtime's closed ``skill://`` resolver, never
     through a caller-supplied path.
     """
-    # ``skills_mod`` is resolved once by the caller (``import_off_loop``): the
+    # ``skills_mod`` is resolved once by the route caller (``import_off_loop``);
+    # a direct caller that does not pass it resolves the package here. The
     # package ``__init__`` already imports ``skills.api``, so one cold import
     # covers both names and a resident request pays no thread hop at all.
+    if skills_mod is None:
+        skills_mod = await import_off_loop("local_operator.skills", target)
     skills_api = skills_mod.api
     discover_skills = skills_mod.discover_skills
     resolve_skill_url = skills_api.resolve_skill_url
