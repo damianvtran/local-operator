@@ -2969,6 +2969,16 @@ class ToolContext(BaseModel):
     decide_profile_proposal: Callable[[str, str], Awaitable[str]] | None = Field(
         default=None, exclude=True, repr=False
     )
+    #: Batch sibling of ``decide_profile_proposal``: host-only decision for N
+    #: proposals behind ONE review card; never a model-supplied permission flag.
+    decide_profile_proposals: Callable[[list[str], str], Awaitable[str]] | None = Field(
+        default=None, exclude=True, repr=False
+    )
+    #: Host hook scheduled after proposal writes/denials so parked gates and open
+    #: asks on this session converge immediately (non-blocking schedule).
+    reconcile_profile_proposals: Callable[[], Awaitable[None]] | None = Field(
+        default=None, exclude=True, repr=False
+    )
     #: Host-held operator-turn witness (``harness/owner_turn.py``): called with
     #: the exact command the operator must have typed, it answers
     #: whether THIS run's own operator turn asked for it, and which entry did.

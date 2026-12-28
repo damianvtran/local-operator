@@ -1,3 +1,6 @@
+from pathlib import Path
+from typing import Any
+
 """Desktop human decision endpoints over isolated real profile stores."""
 
 import uuid
@@ -11,6 +14,14 @@ from tests.unit.test_profile_proposals import _agent, _file, _prompt
 api = profile_api
 
 pytestmark = pytest.mark.asyncio
+
+
+def _rec(root: Path, pid: str) -> dict[str, Any]:
+    from local_operator import profile_proposals as P
+
+    rec = P.stored_record(root, pid)
+    assert rec is not None, f"missing stored proposal {pid}"
+    return rec
 
 
 async def test_list_get_edit_accept_and_idempotency(api):
@@ -182,3 +193,181 @@ async def test_skill_proposal_edit_accept_reject_and_stale(api):
     assert stale.json()["detail"]["code"] == "profile_proposal_stale"
     assert "Moved." in stale.json()["detail"]["current"]["files"]["SKILL.md"]
     assert "Second." not in _skill_text(root)
+
+
+def _file_untrusted(root, name, body):
+    from local_operator import profile_proposals as P
+
+    row, before = _agent(root, name=name, prompt="Before " + name + ".")
+    after = dict(before, instructions=body)
+    rec = P.file(
+        root,
+        profile_kind="agent",
+        operation="update",
+        target_id=row.id,
+        name=row.name,
+        before=before,
+        after=after,
+        session_id="sess-untrusted",
+        trust="untrusted",
+    )
+    return row, rec
+
+
+async def test_batch_multi_accept_and_reject_actor_desktop(api):
+    client, root = api
+    client._transport.app.include_router(desktop_profile_proposals.router)
+    pairs = [_file_untrusted(root, f"bulk-{i}", f"After {i}.") for i in range(5)]
+    decisions = [
+        {"proposal_id": pairs[0][1]["id"], "action": "accept"},
+        {
+            "proposal_id": pairs[1][1]["id"],
+            "action": "accept",
+            "after": {"instructions": "Edited 1."},
+        },
+        {"proposal_id": pairs[2][1]["id"], "action": "accept"},
+        {"proposal_id": pairs[3][1]["id"], "action": "reject", "note": "no"},
+        {"proposal_id": pairs[4][1]["id"], "action": "reject"},
+    ]
+    resp = await client.post(
+        "/v1/desktop/profile-proposals/batch",
+        json={"request_id": str(uuid.uuid4()), "decisions": decisions},
+    )
+    assert resp.status_code == 200, resp.text
+    payload = resp.json()["result"]
+    assert payload["accepted"] == 3 and payload["rejected"] == 2 and payload["failed"] == 0
+    assert all(r["ok"] for r in payload["results"])
+    for i, (row, rec) in enumerate(pairs):
+        stored = _rec(root, rec["id"])
+        assert stored["decided_by"] == "desktop"
+        if i < 3:
+            assert stored["state"] == "accepted"
+        else:
+            assert stored["state"] == "rejected"
+    assert _prompt(root, pairs[0][0].id) == "After 0."
+    assert _prompt(root, pairs[1][0].id) == "Edited 1."
+    assert _prompt(root, pairs[3][0].id) == "Before bulk-3."
+
+
+async def test_batch_partial_stale_and_missing(api):
+    client, root = api
+    client._transport.app.include_router(desktop_profile_proposals.router)
+    row1, rec1 = _file_untrusted(root, "part-1", "Good.")
+    row2, rec2 = _file_untrusted(root, "part-2", "Stale.")
+    from local_operator.agents import AgentRegistry
+
+    AgentRegistry(root).set_agent_system_prompt(row2.id, "Moved.")
+    resp = await client.post(
+        "/v1/desktop/profile-proposals/batch",
+        json={
+            "request_id": str(uuid.uuid4()),
+            "decisions": [
+                {"proposal_id": rec1["id"], "action": "accept"},
+                {"proposal_id": rec2["id"], "action": "accept"},
+                {"proposal_id": "pp_" + "f" * 16, "action": "reject"},
+            ],
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    data = resp.json()["result"]
+    assert (data["accepted"], data["rejected"], data["failed"]) == (1, 0, 2)
+    by_id = {r["proposal_id"]: r for r in data["results"]}
+    assert by_id[rec1["id"]]["ok"] is True and by_id[rec1["id"]]["state"] == "accepted"
+    stale = by_id[rec2["id"]]
+    assert stale["ok"] is False and stale["state"] == "pending"
+    assert stale["error"]["status"] == 409 and stale["error"]["code"] == "profile_proposal_stale"
+    missing = by_id["pp_" + "f" * 16]
+    assert missing["ok"] is False and missing["error"]["status"] == 404
+    assert _prompt(root, row1.id) == "Good."
+
+
+async def test_batch_validation_422(api):
+    client, root = api
+    client._transport.app.include_router(desktop_profile_proposals.router)
+    _row, rec = _file_untrusted(root, "val-1", "V.")
+    pid = rec["id"]
+    url = "/v1/desktop/profile-proposals/batch"
+    bad_bodies = [
+        {"request_id": str(uuid.uuid4()), "decisions": []},
+        {
+            "request_id": str(uuid.uuid4()),
+            "decisions": [
+                {"proposal_id": pid, "action": "accept"},
+                {"proposal_id": pid, "action": "reject"},
+            ],
+        },
+        {
+            "request_id": str(uuid.uuid4()),
+            "decisions": [
+                {"proposal_id": pid, "action": "reject", "after": {"instructions": "x"}},
+            ],
+        },
+        {
+            "request_id": str(uuid.uuid4()),
+            "force": True,
+            "decisions": [
+                {"proposal_id": pid, "action": "accept"},
+            ],
+        },
+        {
+            "request_id": str(uuid.uuid4()),
+            "decisions": [
+                {"proposal_id": pid, "action": "accept", "consent": True},
+            ],
+        },
+        {
+            "request_id": str(uuid.uuid4()),
+            "decisions": [
+                {"proposal_id": "bad-id", "action": "accept"},
+            ],
+        },
+        {
+            "request_id": str(uuid.uuid4()),
+            "decisions": [{"proposal_id": f"pp_{i:016x}", "action": "accept"} for i in range(101)],
+        },
+    ]
+    for body in bad_bodies:
+        resp = await client.post(url, json=body)
+        assert resp.status_code == 422, (body, resp.status_code, resp.text)
+
+    assert _rec(root, pid)["state"] == "pending"
+
+
+async def test_batch_idempotency_replay(api):
+    client, root = api
+    client._transport.app.include_router(desktop_profile_proposals.router)
+    row, rec = _file_untrusted(root, "idem-1", "Idem body.")
+    body = {
+        "request_id": str(uuid.uuid4()),
+        "decisions": [{"proposal_id": rec["id"], "action": "accept"}],
+    }
+    first = await client.post("/v1/desktop/profile-proposals/batch", json=body)
+    assert first.status_code == 200, first.text
+    repeated = await client.post("/v1/desktop/profile-proposals/batch", json=body)
+    assert repeated.status_code == 200, repeated.text
+    replay = repeated.json()["result"]
+    assert replay.pop("replayed") is True
+    assert replay == first.json()["result"]
+
+    assert _rec(root, rec["id"])["state"] == "accepted"
+
+
+async def test_batch_requires_desktop_bearer(api):
+    client, root = api
+    client._transport.app.include_router(desktop_profile_proposals.router)
+    _row, rec = _file_untrusted(root, "auth-1", "Auth body.")
+    from httpx import ASGITransport, AsyncClient
+
+    async with AsyncClient(
+        transport=ASGITransport(app=client._transport.app), base_url="http://localhost"
+    ) as bare:
+        resp = await bare.post(
+            "/v1/desktop/profile-proposals/batch",
+            json={
+                "request_id": str(uuid.uuid4()),
+                "decisions": [{"proposal_id": rec["id"], "action": "accept"}],
+            },
+        )
+    assert resp.status_code == 401, resp.text
+
+    assert _rec(root, rec["id"])["state"] == "pending"

@@ -1076,3 +1076,80 @@ async def test_withdraw_owner_words_grant_dismissal_never_apply(stores, text_tem
     finally:
         await filer.dispose()
         await session.dispose()
+
+
+async def test_batch_ids_apply_one_bound_card_and_already_approved_is_idempotent(stores):
+    from local_operator.agents import AgentRegistry
+    from local_operator.harness.profile_gate_context import current_gate_proposal_ids
+    from local_operator.profile_approval import snapshot
+    from tests.unit.tools.test_agent_tool import _edit_fields
+
+    seen_bindings: list[tuple[str, ...]] = []
+
+    class _BoundGate:
+        def __init__(self) -> None:
+            self.cards: list[tuple[str, str]] = []
+
+        async def __call__(self, title: str, description: str) -> bool:
+            self.cards.append((title, description))
+            seen_bindings.append(current_gate_proposal_ids())
+            return True
+
+    gate = _BoundGate()
+    session = _session(stores, gate=gate)
+    try:
+        root = stores["agents"].config_dir
+        registry = AgentRegistry(root)
+        pids: list[str] = []
+        for i in range(3):
+            name = f"batch-role-{i}"
+            agent = registry.create_agent(
+                _edit_fields(name=name, tags=["role"], categories=["role"])
+            )
+            registry.set_agent_system_prompt(agent.id, "Before.")
+            before = snapshot(root, "agent", agent.id)
+            assert before is not None
+            rec = P.file(
+                root,
+                profile_kind="agent",
+                operation="update",
+                target_id=agent.id,
+                name=name,
+                before=before,
+                after={**before, "instructions": f"Batch {i}."},
+                session_id="filer-x",
+                trust="untrusted",
+            )
+            pids.append(rec["id"])
+
+        ctx = _ctx(session, stores)
+        ctx.decide_profile_proposals = session.decide_profile_proposals
+        start(session, PEER)
+        result = await execute_profile_proposal(
+            "batch-apply",
+            {"op": "apply", "ids": [pids[0], pids[1], pids[0], pids[2]]},
+            None,
+            None,
+            ctx,
+        )
+        assert not result.is_error, result.content
+        assert len(gate.cards) == 1, gate.cards
+        assert seen_bindings == [tuple(pids)], seen_bindings
+        card = gate.cards[0][1]
+        assert not card.startswith("Apply proposal pp_"), card
+        assert gate.cards[0][0] == "account profile save"
+        for pid in pids:
+            rec = _get(root, pid)
+            assert rec["state"] == "accepted"
+            assert rec["decided_by"] == f"conversation:{session.session_id}"
+
+        # Re-running apply on one already-accepted proposal reports applied,
+        # never calls P.apply again, and parks no card.
+        again = await execute_profile_proposal(
+            "batch-again", {"op": "apply", "id": pids[0]}, None, None, ctx
+        )
+        assert not again.is_error, again.content
+        assert "(already approved)" in str(again.content)
+        assert len(gate.cards) == 1
+    finally:
+        await session.dispose()

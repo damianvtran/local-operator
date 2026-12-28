@@ -8434,6 +8434,7 @@ class Session:
             fallback=self._resolve_tool_outside_inventory,
         )
         self._request_approval = request_approval
+        self._profile_proposal_reconcile_hook: Callable[[], Any] | None = None
         self._authorize_durable_write = authorize_durable_write
         self._owner_prompt_consent = bool(owner_prompt_consent)
         self._exec_profile_proposals = False
@@ -20472,6 +20473,61 @@ class Session:
             return
         self._spawn_background(self._prompt_messages(list(messages), opener="ask"))
 
+    async def deliver_profile_proposal_notice(
+        self, text: str, *, proposal_ids: Sequence[str]
+    ) -> bool:
+        """Deliver a host-authored proposal-decision notice and wake/notify the run.
+
+        Uses ``custom_type="profile_proposal_result"`` (already in
+        ``_PROFILE_BENIGN_INPUTS``): ``_note_run_input`` classifies it ``benign``
+        and its non-None ``custom_type`` keeps it out of the ``_run_owner_texts``
+        branch, so it NEVER sets ``_run_owner_consent``, ``_run_owner_texts`` or
+        ``_run_untrusted_input``. ``render.py`` lists the type so the model
+        actually receives ``details['text']``. Respects disposal and Guard seals.
+        """
+        if self._disposed or not text:
+            return False
+        try:
+            from local_operator.guard.session_scope import require_session_writable
+
+            require_session_writable(self._config_dir, self._session_id)
+        except Exception:  # noqa: BLE001 — sealed sessions take no new turns
+            return False
+        message = CustomMessage(
+            custom_type="profile_proposal_result",
+            attribution="system",
+            details={"text": text, "proposal_ids": list(proposal_ids)},
+        )
+        busy = self._is_streaming
+        if busy:
+            self._courtesy_wake_count += 1
+            self._steering_queue.put_nowait(message)
+            self._peer_arrival.mark(message.custom_type)
+            return True
+
+        async def _run_notice_turn() -> None:
+            # Re-check ``_disposed`` with NO suspension point before entering
+            # ``_prompt_messages``: ``Session.dispose`` sets ``_disposed`` well
+            # before it cancels ``_background_tasks``, so a wake task first
+            # scheduled inside that window would otherwise run into
+            # ``_prompt_messages``'s disposed raise and log a false failure.
+            if self._disposed:
+                return
+            await self._prompt_messages([message], opener="profile_proposal")
+
+        self._spawn_background(_run_notice_turn())
+        return True
+
+    async def _reconcile_profile_proposals_for_host(self) -> None:
+        """Non-blocking host schedule hook used by ``profile_proposal`` after writes."""
+        hook = self._profile_proposal_reconcile_hook
+        if callable(hook):
+            import inspect as _inspect
+
+            result = hook()
+            if _inspect.isawaitable(result):
+                await result
+
     # -- Location broker (Radient ``places`` tool, RAM-only coordinates) ---------
 
     def _location_origin_for_turn(self) -> dict[str, Any]:
@@ -26735,6 +26791,14 @@ class Session:
             # ``_note_run_input``, which binds each owner text to the
             # proposal displayed before it arrived).
             self._last_displayed_profile_proposal = record["id"]
+            # Arm the host reconcile watcher so decisions made externally on
+            # these proposals reach this origin session even with no gate/ask.
+            hook = self._profile_proposal_reconcile_hook
+            if callable(hook):
+                try:
+                    hook()
+                except Exception:  # noqa: BLE001
+                    pass
         return ProposedProfileWrite(
             state=str(record["state"]),
             review_only=review_only,
@@ -27613,61 +27677,59 @@ class Session:
         )
 
     async def decide_profile_proposal(self, proposal_id: str, action: str) -> str:
-        """Host-only decision: model parameters cannot manufacture owner consent.
+        """Single-proposal host decision (see :meth:`decide_profile_proposals`)."""
+        return await self._decide_profile_proposals([proposal_id], action)
 
-        Returns ``shown``, ``granted`` (an owner's explicit words), ``autonomous``
-        (a clean local agent applying a trusted proposal itself, or an agent
-        withdrawing/rejecting a pending proposal), ``card`` (the person approved
-        the card) or ``refused``.
+    async def decide_profile_proposals(self, proposal_ids: list[str], action: str) -> str:
+        """Batch host-only decision for N proposals behind ONE review card.
 
-        ``reject`` and ``withdraw`` are synonyms: both only mark a pending
-        proposal rejected and NEVER write a profile. Because dismissing a draft
-        is the safe direction, no owner consent, clean/untainted run, root
-        lineage or approval card is required -- a declined or unwanted draft
-        must always be closable by the agent, even after reading untrusted
-        input or inside a review-only workstream. Explicit clean owner words
-        (including ``withdraw <id>``) still return ``granted`` so the audit
-        records ``decided_by=conversation:<id>``; otherwise ``autonomous`` so
-        the audit honestly records ``agent:<id>``. Explicit verbs are
-        action-specific: ``withdraw`` counts only for dismissal, never as an
-        apply instruction on the ``apply`` ladder below.
+        ``profile_proposal_ids`` binds the card to its proposal ids via a
+        contextvar (host-only; never a tool parameter), and ``"denied"`` is
+        returned ONLY when the card future resolved False from an explicit human
+        Deny recorded by the serving RPC path — timeouts, aborts, unavailable
+        gates and child-session refusals all stay ``"refused"``.
+        """
+        ids = list(dict.fromkeys(str(i) for i in proposal_ids if isinstance(i, str) and i))
+        return await self._decide_profile_proposals(ids, action)
 
-        For ``apply`` (which DOES write a profile, and keeps the full consent
-        ladder below unchanged), first match:
+    async def _decide_profile_proposals(self, proposal_ids: list[str], action: str) -> str:
+        """Host-only decision ladder shared by single and batched proposal calls.
 
-        Applying writes the LOCAL account copy only (an org-hub link does not
-        change that; publish/push are separate gated paths), so there is no
-        hub-link rung here.
+        For ``apply`` (which writes profiles), first match on the still-pending
+        target ids:
 
         1. Owner's explicit words (bound "yes" to the displayed proposal, or an
            imperative naming its id) in a clean top-level run: granted, even
-           for an untrusted-origin proposal -- that IS the user's
-           confirmation, so no second card is shown.
-        2. A clean local agent and a TRUSTED proposal: autonomous. Trusted
-           means origin trust is not ``untrusted`` AND either the record's
-           host-stamped lineage says it was filed clean, or (records from
-           before lineage existed, whose children did not inherit taint) it
-           was filed by THIS session. Anything else needs the person.
-        3. Otherwise the card, when one can be drawn.
+           for untrusted origin. Ask answers never grant (``_run_owner_consent``
+           is not bound to a proposal — fail closed).
+        2. Clean local agent lineage and EVERY pending proposal trusted (or own
+           safe pre-filed plan): autonomous.
+        3. Otherwise ONE ``ACCOUNT_PROFILE_GATE`` card (3-line ``approval_card_text``
+           for a single id, host-authored per-item summary lines for a batch).
+
+        ``reject``/``withdraw`` never write a profile and need no approval card:
+        they return ``"granted"`` (clean explicit owner words) or ``"autonomous"``.
         """
         from local_operator import profile_proposals as P
-        from local_operator.harness.approval import ACCOUNT_PROFILE_GATE, ask_approval
+        from local_operator.harness.approval import (
+            ACCOUNT_PROFILE_GATE,
+            ApprovalUnavailableError,
+            ask_approval,
+        )
+        from local_operator.harness.profile_gate_context import profile_card_scope
         from local_operator.profile_scope import owner_text_assents
 
-        if action not in {"apply", "reject", "withdraw", "show"}:
+        ids = list(dict.fromkeys(str(i) for i in proposal_ids if isinstance(i, str) and i))
+        if not ids or action not in {"apply", "reject", "withdraw", "show"}:
             return "refused"
-        # A workstream can file for review and withdraw drafts, never apply:
-        # even a trusted pre-file from this session must not reach an apply rung.
-        if self._exec_profile_proposals and action == "apply":
-            return "refused"
-        registry = self.agent_registry or self.team_registry
-        if registry is None:
-            return "refused"
-        proposal = P.get(Path(registry.config_dir), proposal_id)
-        if proposal is None:
-            return "refused"
-        if action == "show":
-            self._last_displayed_profile_proposal = proposal_id
+        if action == "show" and len(ids) == 1:
+            registry = self.agent_registry or self.team_registry
+            if registry is None:
+                return "refused"
+            proposal = P.get(Path(registry.config_dir), ids[0])
+            if proposal is None:
+                return "refused"
+            self._last_displayed_profile_proposal = ids[0]
             lineage = (proposal.get("origin") or {}).get("lineage")
             if (proposal.get("origin") or {}).get("trust") == "untrusted" or (
                 isinstance(lineage, Mapping) and lineage.get("clean") is not True
@@ -27675,25 +27737,35 @@ class Session:
                 self._run_untrusted_proposal_read = True
                 self._taint_profile_episode()
             return "shown"
-        # A generic owner input is not approval. A contextual assent binds only
-        # to the proposal that was displayed BEFORE that owner text arrived
-        # (snapshotted per text in ``_note_run_input``), and an explicit
-        # instruction must name this exact proposal ID. Model parameters and
-        # model-run ``show`` calls never manufacture consent. A reply naming a
-        # DIFFERENT proposal id is about that one, never a bound yes to this one
-        # ("apply pp_other" after this was displayed). The imperative verb set
-        # is action-specific: dismissal accepts ``withdraw`` alongside the
-        # original verbs, while ``apply`` keeps the exact base verb regex so a
-        # ``withdraw <id>`` instruction can never authorize a profile write.
-        if action in {"reject", "withdraw"}:
-            dismiss_explicit = any(
+        if action == "show":
+            # Multiple ids shown at once: each still records its own display
+            # witness and untrusted-read taint via the single-id seam.
+            results = [await self._decide_profile_proposals([pid], "show") for pid in ids]
+            return "shown" if all(r == "shown" for r in results) else "refused"
+        if self._exec_profile_proposals and action == "apply":
+            return "refused"
+        registry = self.agent_registry or self.team_registry
+        if registry is None:
+            return "refused"
+        root = Path(registry.config_dir)
+        # Cheap raw store reads (clock expiry folded; NO per-id live profile
+        # snapshot): decisions and staleness checks belong after consent.
+        records = [P.stored_record(root, pid) for pid in ids]
+        known = [(pid, rec) for pid, rec in zip(ids, records, strict=True) if rec is not None]
+        if not known:
+            return "refused"
+        ids = [pid for pid, _ in known]
+        known_records = [rec for _, rec in known]
+
+        def _explicit_dismiss(pid: str) -> bool:
+            return any(
                 (
-                    binding == proposal_id
+                    binding == pid
                     and owner_text_assents(text)
-                    and all(named == proposal_id for named in re.findall(r"\bpp_[0-9a-z]+", text))
+                    and all(named == pid for named in re.findall(r"\bpp_[0-9a-z]+", text))
                 )
                 or (
-                    proposal_id in text
+                    pid in text
                     and re.match(
                         r"^\s*(?:please\s+)?(?:apply|accept|approve|reject|withdraw)\b",
                         text,
@@ -27704,76 +27776,87 @@ class Session:
                     self._run_owner_texts, self._run_owner_text_bindings, strict=False
                 )
             )
-            # FAIL CLOSED on ask answers: ``_run_owner_consent`` (a person
-            # answered an ask) is not bound to any proposal here either.
+
+        if action in {"reject", "withdraw"}:
+            dismiss_explicit = all(_explicit_dismiss(pid) for pid in ids)
             dismiss_consent = self._profile_owner_consent() and dismiss_explicit
             return "granted" if dismiss_consent else "autonomous"
-        explicit = any(
-            (
-                binding == proposal_id
-                and owner_text_assents(text)
-                and all(named == proposal_id for named in re.findall(r"\bpp_[0-9a-z]+", text))
-            )
-            or (
-                proposal_id in text
-                and re.match(r"^\s*(?:please\s+)?(?:apply|accept|approve|reject)\b", text, re.I)
-            )
-            for text, binding in zip(
-                self._run_owner_texts, self._run_owner_text_bindings, strict=False
-            )
-        )
-        # FAIL CLOSED on ask answers: ``_run_owner_consent`` (a person answered
-        # an ask) is not bound to any proposal, so it never grants one here;
-        # the exact-proposal card below remains the route for that case.
-        consent = self._profile_owner_consent() and explicit
-        if consent:
+
+        # Already-decided targets need no card: the tool reports each one's
+        # stored state and never re-applies. Only still-pending ids need consent.
+        pending_pairs = [
+            (pid, record)
+            for pid, record in zip(ids, known_records, strict=True)
+            if record.get("state") == P.STATE_PENDING
+        ]
+        if not pending_pairs:
             return "granted"
-        origin = proposal.get("origin") or {}
-        lineage = origin.get("lineage")
-        own_session = bool(self._session_id) and origin.get("session_id") == self._session_id
-        clean_lineage = isinstance(lineage, Mapping) and lineage.get("clean") is True
-        trusted_origin = origin.get("trust") in {"agent", "owner"} and (
-            clean_lineage or (lineage is None and own_session)
-        )
-        if (
-            trusted_origin
-            and not self.profile_lineage()[1]
-            and (clean_lineage or self._prefiled_plan_is_safe(proposal))
-        ):
-            return "autonomous"
-        # OWN PRE-FILED TRUSTED PLAN (2026-11 ruling): a root session may apply
-        # what IT filed while trusted -- or a verified-clean child of it filed
-        # -- even after a later peer receipt tainted the episode, because the
-        # after-image was fixed BEFORE that input arrived and ``apply`` writes
-        # exactly it (CAS on the stored base). A tainted run cannot use this to
-        # approve itself: anything it files is stamped ``untrusted``. Legacy
-        # records (no lineage, own root) qualify only when their after-image
-        # passes the preview-marker and line-loss guards, so an old clipped
-        # plan cannot delete a brief's middle; those go to review/re-author.
-        own_child = clean_lineage and (lineage or {}).get("parent_session_id") == self._session_id
-        if (
-            trusted_origin
-            and not self._parent_session_id
-            and (own_session or own_child)
-            and self._prefiled_plan_is_safe(proposal)
-        ):
+        pending_ids = [pid for pid, _ in pending_pairs]
+
+        def _explicit_apply(pid: str) -> bool:
+            return any(
+                (
+                    binding == pid
+                    and owner_text_assents(text)
+                    and all(named == pid for named in re.findall(r"\bpp_[0-9a-z]+", text))
+                )
+                or (
+                    pid in text
+                    and re.match(r"^\s*(?:please\s+)?(?:apply|accept|approve|reject)\b", text, re.I)
+                )
+                for text, binding in zip(
+                    self._run_owner_texts, self._run_owner_text_bindings, strict=False
+                )
+            )
+
+        # FAIL CLOSED on ask answers: ``_run_owner_consent`` (a person answered an
+        # ask) is not bound to any proposal, so it never grants one here.
+        if self._profile_owner_consent() and all(_explicit_apply(pid) for pid in pending_ids):
+            return "granted"
+
+        lineage_tainted = bool(self.profile_lineage()[1])
+        is_root = not self._parent_session_id
+
+        def _autonomous_ok(proposal: dict[str, Any]) -> bool:
+            origin = proposal.get("origin") or {}
+            lineage = origin.get("lineage")
+            own_session = bool(self._session_id) and origin.get("session_id") == self._session_id
+            clean_lineage = isinstance(lineage, Mapping) and lineage.get("clean") is True
+            trusted_origin = origin.get("trust") in {"agent", "owner"} and (
+                clean_lineage or (lineage is None and own_session)
+            )
+            if not trusted_origin:
+                return False
+            if not lineage_tainted and (clean_lineage or self._prefiled_plan_is_safe(proposal)):
+                return True
+            own_child = (
+                clean_lineage and (lineage or {}).get("parent_session_id") == self._session_id
+            )
+            return bool(
+                is_root and (own_session or own_child) and self._prefiled_plan_is_safe(proposal)
+            )
+
+        if all(_autonomous_ok(record) for _, record in pending_pairs):
             return "autonomous"
         if self._parent_session_id or self._request_approval is None:
             # A child never raises the card itself: what it cannot apply
             # autonomously is its parent's (or the person's) to decide.
             return "refused"
-        # A bounded summary, never the full before → after text: a multi-KB
-        # team brief inline made the ask card fill the conversation and hide
-        # its own options. The diff is reviewed in Agents → <name>; the first
-        # line's form is a contract with the UI (see approval_card_text).
-        card = P.approval_card_text(
-            proposal, P.detail(Path(registry.config_dir), proposal)["changes"]
-        )
-        return (
-            "card"
-            if await ask_approval(self._request_approval, ACCOUNT_PROFILE_GATE, card, None)
-            else "refused"
-        )
+        if len(pending_ids) == 1:
+            only_record = pending_pairs[0][1]
+            card = P.approval_card_text(only_record, P.detail(root, only_record)["changes"])
+        else:
+            card = P.batch_approval_card_text([record for _, record in pending_pairs])
+        try:
+            with profile_card_scope(pending_ids) as denial_box:
+                approved = await ask_approval(
+                    self._request_approval, ACCOUNT_PROFILE_GATE, card, None
+                )
+        except ApprovalUnavailableError:
+            return "refused"
+        if approved:
+            return "card"
+        return "denied" if denial_box else "refused"
 
     #: How long the host-filed hub-pull ask stays answerable. A day, the
     #: queue's maximum: the question is "take your org's latest", which stays
@@ -38392,6 +38475,8 @@ class Session:
                 self._propose_workstream_write if self._exec_profile_proposals else None
             ),
             decide_profile_proposal=self.decide_profile_proposal,
+            decide_profile_proposals=self.decide_profile_proposals,
+            reconcile_profile_proposals=self._reconcile_profile_proposals_for_host,
             # Host-held witness for ops that act AS the owner (bridge
             # channel_rename); a model argument can never supply it.
             owner_turn_witness=self.owner_turn_witness,

@@ -249,6 +249,7 @@ def test_the_ask_wire_carries_every_field_the_picker_reads() -> None:
         plain_text_detail=True,
         detail_review_required=True,
         bridge_notice="Untrusted Team Bridge content",
+        profile_proposal_ids=["pp_0123456789abcdef"],
     )
     approval_payload = SessionProjection(session_id="s1", pid=0, pending=approval).to_json()
     approval_received = _projection_from_json(approval_payload, _record())
@@ -279,6 +280,9 @@ def test_the_ask_wire_carries_every_field_the_picker_reads() -> None:
     assert approval_from_gate.plain_text_detail is True
     assert approval_from_gate.detail_review_required is True
     assert approval_from_gate.bridge_notice == "Untrusted Team Bridge content"
+    assert approval_received.pending.profile_proposal_ids == ["pp_0123456789abcdef"]
+    assert approval_payload["pending"]["profile_proposal_ids"] == ["pp_0123456789abcdef"]
+    assert approval_from_gate.profile_proposal_ids == ["pp_0123456789abcdef"]
 
     # The fields this question cannot exercise, each with why. `secret` and
     # `persist` are covered non-default by the secret test below, which is the
@@ -292,6 +296,7 @@ def test_the_ask_wire_carries_every_field_the_picker_reads() -> None:
         "plain_text_detail",
         "detail_review_required",
         "bridge_notice",
+        "profile_proposal_ids",
     }
     not_derivable_here = {
         "secret",

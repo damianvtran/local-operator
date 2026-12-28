@@ -1459,6 +1459,10 @@ class PendingRequest:
     #: newer clients can strip or display it without breaking structured card
     #: parsing (e.g. ``account profile save`` proposal headers).
     bridge_notice: str = ""
+    #: Proposal ids this approval gate decides (host-stamped, never model input).
+    #: Omitted from ``to_json()`` unless non-empty so ordinary cards and ask cards
+    #: keep their historical wire shape.
+    profile_proposal_ids: list[str] | None = None
 
     def to_json(self) -> dict[str, Any]:
         # Emit the four additive gate-descriptor / bridge-notice keys sparsely
@@ -1474,6 +1478,8 @@ class PendingRequest:
             data.pop("detail_review_required", None)
         if not self.bridge_notice:
             data.pop("bridge_notice", None)
+        if not self.profile_proposal_ids:
+            data.pop("profile_proposal_ids", None)
         return data
 
 
@@ -1485,6 +1491,7 @@ def approval_pending_request(
     taint_raised: bool = False,
     bridge_latched: bool = False,
     bridge_notice: str = "",
+    profile_proposal_ids: list[str] | None = None,
 ) -> PendingRequest:
     """Build an approval ``PendingRequest`` stamped with canonical gate descriptors.
 
@@ -1510,6 +1517,7 @@ def approval_pending_request(
         plain_text_detail=spec.plain_text_detail,
         detail_review_required=spec.detail_review,
         bridge_notice=notice,
+        profile_proposal_ids=(list(profile_proposal_ids) if profile_proposal_ids else None),
     )
 
 
@@ -1547,6 +1555,9 @@ def stamp_gate_payload(
         payload.setdefault("plain_text_detail", False)
         payload.setdefault("detail_review_required", False)
     payload.setdefault("bridge_notice", "")
+    # Matches PendingGateState's declared default so FrontendStateStore.mutate
+    # compares equal on no-op refreshes (same rule as bridge_notice above).
+    payload.setdefault("profile_proposal_ids", None)
     if approval_mode is not None:
         payload["approval_mode"] = approval_mode
     if approval_provenance is not None:

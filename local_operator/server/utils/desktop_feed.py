@@ -457,6 +457,29 @@ def _fingerprint(path: Path) -> tuple[int, int, int] | None:
     return (stat.st_ino, stat.st_size, stat.st_mtime_ns)
 
 
+def _proposals_dir_fingerprint(directory: Path) -> tuple[int, int] | None:
+    """``profile-proposals`` doorbell: dir mtime_ns + pp_*.json count (stat-free names).
+
+    ``_durable_json`` writes via temp-file + ``os.replace``, which bumps the
+    directory's ``st_mtime_ns`` on every state change; counting names via
+    ``scandir`` (no per-entry ``stat``) also catches an in-place replace that
+    landed inside the filesystem's timestamp granularity.
+    """
+    try:
+        st = directory.stat()
+    except OSError:
+        return None
+    count = 0
+    try:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if entry.name.startswith("pp_") and entry.name.endswith(".json"):
+                    count += 1
+    except OSError:
+        return None
+    return (st.st_mtime_ns, count)
+
+
 #: The sidecars SQLite commits into, which the doorbell must watch as well.
 #:
 #: WHY THE MAIN FILE ALONE IS NOT THE DOORBELL (review round 1, R1). A writer's
@@ -634,6 +657,11 @@ class DesktopFeed:
         self._config_primed = False
         self._config_fingerprint: tuple[int, int, int] | None = None
         self._config_values: dict[str, Any] | None = None
+        #: Proposal review doorbell (like ``_config_fingerprint``): primed at
+        #: baseline so existing proposals never burst on subscribe.
+        self.proposals_dir = root / "profile-proposals"
+        self._proposals_primed = False
+        self._proposals_fingerprint: tuple[int, int] | None = None
         #: Set when a tick read its delta but could not finish processing it
         #: (R5). The cursors committed in ``_emit_delta`` are left untouched in
         #: that case, so the work is still owed — and this flag is what tells
@@ -1270,6 +1298,8 @@ class DesktopFeed:
         self._config_primed = True
         self._config_fingerprint = _fingerprint(self.config_path)
         self._config_values = _read_config_values(self.config_path)
+        self._proposals_primed = True
+        self._proposals_fingerprint = _proposals_dir_fingerprint(self.proposals_dir)
         # THE STATUS BASELINE, on the same rule: a status that predates this
         # connection is history. Primed here WITHOUT publishing — the ``open``
         # snapshot's list read is what the client sees the current pair on, and
@@ -1431,13 +1461,15 @@ class DesktopFeed:
         tuple[int, int, int] | None,
         tuple[int, int, int] | None,
         tuple[tuple[int, int, int] | None, ...],
+        tuple[int, int] | None,
     ]:
-        """Sample all four quiet-tick stat doorbells (8 stats total) in one worker call."""
+        """Sample all five quiet-tick stat doorbells in ONE worker call (no extra hop)."""
         return (
             _db_fingerprint(self.store.path),
             _fingerprint(self._registry_dir),
             _fingerprint(self.config_path),
             _db_fingerprint(self.notifications.path),
+            _proposals_dir_fingerprint(self.proposals_dir),
         )
 
     async def _tick(self) -> None:
@@ -1458,6 +1490,7 @@ class DesktopFeed:
             registry_fingerprint,
             config_fingerprint,
             notifications_fingerprint,
+            proposals_fingerprint,
         ) = await run_background(self._executors, self._poll_doorbells)
         # THE BOUNDED AUTHORITATIVE RECOVERY (R1). A "nothing moved" answer is not
         # proof, so the revision is ALSO read on its own slow clock and a move
@@ -1598,6 +1631,17 @@ class DesktopFeed:
                             "config",
                             config_frame_payload(changed, language),
                         )
+        # 1d. THE PROPOSAL DOORBELL: one cached-dir fingerprint (no profile
+        # snapshot), primed at baseline. Proposals are account-wide, so the
+        # frame is machine-wide and live-only — clients re-read the list route
+        # on receipt, and ``_tick_had_change`` resets ``quiet_ticks`` naturally.
+        if not self._proposals_primed:
+            self._proposals_primed = True
+            self._proposals_fingerprint = proposals_fingerprint
+        elif proposals_fingerprint != self._proposals_fingerprint:
+            self._proposals_fingerprint = proposals_fingerprint
+            self._tick_had_change = True
+            self.publish_profile_proposals_changed()
         # 3. THE CATALOGUE HAS ITS OWN SCHEDULE (R2). Deliberately outside the
         # doorbell branch above: it was reached only when the attention database
         # had moved, so on a quiet store — which is the common case — session
@@ -2622,6 +2666,15 @@ class DesktopFeed:
         for event_type in events:
             self._crossing_revision += 1
             self._publish(event_type, {"revision": self._crossing_revision})
+
+    def publish_profile_proposals_changed(self) -> None:
+        """Announce that profile proposals changed (machine-wide, live-only).
+
+        ``GET /v1/desktop/profile-proposals`` is the baseline; missed frames
+        cost staleness until the next reconnect/tick, never wrong final state.
+        No ``session_id`` on the envelope: proposals belong to the account.
+        """
+        self._publish("profile_proposals", {"changed": True})
 
     def _crossing_hint_snapshot(self) -> tuple[tuple[int, int, int] | None, list[str]]:
         try:

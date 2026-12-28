@@ -13727,6 +13727,12 @@ def _pending_request(state: Any) -> PendingRequest | None:
         plain_text_detail=bool(getattr(state, "plain_text_detail", False)),
         detail_review_required=bool(getattr(state, "detail_review_required", False)),
         bridge_notice=str(getattr(state, "bridge_notice", "") or ""),
+        profile_proposal_ids=(
+            [str(pid) for pid in ids if isinstance(pid, str)]
+            if (ids := getattr(state, "profile_proposal_ids", None)) and isinstance(ids, list)
+            else None
+        )
+        or None,
     )
 
 

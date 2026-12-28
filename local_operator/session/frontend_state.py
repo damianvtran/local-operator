@@ -1898,6 +1898,10 @@ class PendingGateState(BaseModel):
     #: Exact Team Bridge notice line when ``bridge_latched=True``; the legacy
     #: S-46 prefix also remains on ``detail`` for older clients.
     bridge_notice: str = ""
+    #: Host-bound proposal ids this approval gate decides (never model input).
+    #: ``None`` unless non-empty; ``stamp_gate_payload`` fills the default so
+    #: no-op refreshes compare equal against ``model_dump(mode="json")``.
+    profile_proposal_ids: list[str] | None = None
 
 
 class PendingAskState(BaseModel):

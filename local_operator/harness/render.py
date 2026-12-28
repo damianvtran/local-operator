@@ -542,6 +542,11 @@ def _default_convert_to_llm(
             # line how the ask it pointed at ended, and an unlisted type is
             # dropped as bookkeeping — the exact trap this tuple documents.
             ASK_RELAY_CUSTOM_TYPE,
+            # Host-authored notice that proposals bound to an ask were decided
+            # on another surface (e.g. Agents bulk review): already in
+            # `_PROFILE_BENIGN_INPUTS`, so it reaches the model as an injected
+            # non-owner/non-consent user row and never taints or grants.
+            "profile_proposal_result",
         ):
             # A monitor delivery (a delta, or a lifecycle notice — disabled,
             # stalled, restored) is the same shape: ``Session._deliver_monitor``

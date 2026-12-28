@@ -2711,18 +2711,19 @@ def test_the_probe_is_a_reader(tmp_path):
     asyncio.run(feed.close())
 
 
-def test_a_quiet_tick_costs_eight_stats_and_no_record_reads(tmp_path):
+def test_a_quiet_tick_costs_nine_stats_and_no_record_reads(tmp_path):
     """THE I/O BUDGET, as a COUNT. One extra stat is the whole cost of watching.
 
     The record doorbell is one ``os.stat`` on ``run/mobile`` and the settings
     doorbell one on ``config.yml``, added to a tick that already made three (the
     attention store and its two journal sidecars); the inbox doorbell adds
     three (``notifications.db`` and the same two sidecars through the shared
-    fingerprint, docs/design/notifications-inbox.md §5.3). On
+    fingerprint, docs/design/notifications-inbox.md §5.3), and the proposal
+    doorbell adds one on ``profile-proposals``. On
     a store where nothing moved it must read NOTHING: not one record, not the
-    wake index, no SQL. Every later byte on this path is paid per event rather
-    than per tick, which is the difference between this and the whole-list refetch
-    it replaces.
+    wake index, no SQL, no directory scan. Every later byte on this path is paid
+    per event rather than per tick, which is the difference between this and the
+    whole-list refetch it replaces.
     """
     root = tmp_path
     sid = "ea" * 6
@@ -2777,13 +2778,12 @@ def test_a_quiet_tick_costs_eight_stats_and_no_record_reads(tmp_path):
     with _io_watch(feed._registry_dir, stats_under=root) as counts:
         _tick(feed)
     assert _statuses(_queued(subscription)) == []
-    # THE BUDGET, NAMED PATH BY PATH. Eight is a real constant: the attention
+    # THE BUDGET, NAMED PATH BY PATH. Nine is a real constant: the attention
     # store and its two journal sidecars (3, ``_db_fingerprint``), ``run/mobile``
-    # (1), ``config.yml`` (1), ``notifications.db`` and its two sidecars (3). A
-    # bare ``<= 8`` could not say WHOSE stat it charged, so it failed as a flake
-    # when another thread in this xdist worker stat'd something during the window
-    # (#4230's gate counted 9). The scoped count is the real claim; the integer
-    # below is the design's own number, kept as the secondary pin.
+    # (1), ``config.yml`` (1), ``notifications.db`` and its two sidecars (3), and
+    # the ``profile-proposals`` directory (1, absent dir is still one stat).
+    # The scoped list names WHOSE stat it charged so a foreign stat cannot hide
+    # behind a bare integer; the integer below is the secondary pin.
     expected = sorted(
         os.path.abspath(root / name)
         for name in (
@@ -2795,6 +2795,7 @@ def test_a_quiet_tick_costs_eight_stats_and_no_record_reads(tmp_path):
             "notifications.db",
             "notifications.db-wal",
             "notifications.db-journal",
+            "profile-proposals",
         )
     )
     # The literals above are the feed's wiring, not a transcription that could
@@ -2805,14 +2806,16 @@ def test_a_quiet_tick_costs_eight_stats_and_no_record_reads(tmp_path):
         os.path.abspath(feed._registry_dir),
         os.path.abspath(feed.config_path),
         os.path.abspath(feed.notifications.path),
+        os.path.abspath(feed.proposals_dir),
     } == {
         os.path.abspath(root / "attention.db"),
         os.path.abspath(root / "run/mobile"),
         os.path.abspath(root / "config.yml"),
         os.path.abspath(root / "notifications.db"),
+        os.path.abspath(root / "profile-proposals"),
     }
     assert sorted(counts["stat_scoped_paths"] + counts["lstat_scoped_paths"]) == expected, counts
-    assert counts["stat_scoped"] + counts["lstat_scoped"] <= 8, counts
+    assert counts["stat_scoped"] + counts["lstat_scoped"] <= 9, counts
     assert counts["record_reads"] == 0, counts
     # SCOPED, like the stats (review round 1, R2). The bare ``counts["scandir"]``
     # was process-wide and path-blind: any thread in this xdist worker that
@@ -2823,6 +2826,34 @@ def test_a_quiet_tick_costs_eight_stats_and_no_record_reads(tmp_path):
     # probes' readdirs are what the gates above hold shut — so a scoped zero is
     # the same statement with attribution, and a foreign walk costs nothing.
     assert counts["scandir_scoped"] == 0, counts
+    asyncio.run(feed.close())
+
+
+def test_profile_proposals_doorbell_publishes_machine_wide_frame(tmp_path):
+    from local_operator import profile_proposals as P
+
+    root = tmp_path
+    feed = _feed(root)
+    feed._take_baseline()
+    subscription = feed.subscribe()
+    _tick(feed)
+    assert [f for f in _queued(subscription) if f.get("type") == "profile_proposals"] == []
+
+    # Write one proposal file into the watched directory (atomic rename).
+    pdir = root / "profile-proposals"
+    pdir.mkdir(parents=True, exist_ok=True)
+    (pdir / "pp_0123456789abcdef.json").write_text('{"schema": 1}')
+    _tick(feed)
+    frames = [f for f in _queued(subscription) if f.get("type") == "profile_proposals"]
+    assert len(frames) == 1, frames
+    assert frames[0]["payload"] == {"changed": True}
+    assert "session_id" not in frames[0]
+
+    # Direct publish helper (called from routes after commit) also emits one.
+    feed.publish_profile_proposals_changed()
+    direct = [f for f in _queued(subscription) if f.get("type") == "profile_proposals"]
+    assert len(direct) == 1
+    assert P.PROPOSALS_DIRNAME == "profile-proposals"
     asyncio.run(feed.close())
 
 

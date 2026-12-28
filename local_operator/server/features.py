@@ -44,6 +44,8 @@ DESKTOP_ONLY_FEATURES = frozenset(
         "notification_bulk_selection",
         "notification_bulk_ask_read",
         "profile_proposals",
+        "profile_proposal_batch",
+        "session_answer_batch",
         "plugins",  # The curated shelf and install routes belong to the desktop owner.
         # The phone relay serves no `/v1/desktop/mobile/password`; a phone
         # client must not be told it can read the portal password it signs in
@@ -1206,6 +1208,10 @@ def static_feature_flags() -> dict[str, Any]:
         # Signed profile continuations disclose/apply through the same inbox.
         "profile_approvals": 1,
         "profile_proposals": 1,
+        # Batch proposal accept/reject and batch gate answers: one HTTP round-trip
+        # for N items; separate keys so older renderers never 404 an unseen route.
+        "profile_proposal_batch": 1,
+        "session_answer_batch": 1,
         # THE ONE DIAL on the projects surface: `POST
         # /v1/desktop/projects/{key}/request-update`, which asks the linked
         # sessions for a progress update through the same peer-send core the
