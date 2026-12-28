@@ -48,6 +48,13 @@ async def rig(tmp_path, monkeypatch):
     monkeypatch.setattr(module.open_trace, "enabled", lambda: True)
     monkeypatch.setattr(module.open_trace, "mark", mark)
     bridge = module.DesktopSessionBridge(tmp_path, "synthetic-acquire", str(tmp_path))
+    # The read-attach grace only runs when a local owner could exist: acquire
+    # skips it for a cold-built facade with no ``.session.pid`` claim mirror
+    # (see ``test_desktop_read_grace_skip.py``). This rig tests the grace
+    # branch/policy, so give the session an owner claim mirror.
+    marker = tmp_path / "sessions" / "synthetic-acquire" / ".session.pid"
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text(str(__import__("os").getpid()))
     # Do not start attention I/O; the diagnostics must not alter its ownership.
     bridge.attention_task = asyncio.current_task()
     return SimpleNamespace(

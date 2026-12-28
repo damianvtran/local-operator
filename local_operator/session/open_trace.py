@@ -333,6 +333,10 @@ class ReadAttachOwnerLookupTrace:
     def __init__(self, acquire_id: str) -> None:
         self._acquire_id = acquire_id
         self._during_acquire: OwnerLookupResult | None = OwnerLookupResult.UNKNOWN
+        # Created on first wait: a traced acquire that skips the attach grace
+        # waits for the lookup observation itself (bounded by that grace)
+        # instead of for the whole attempt.
+        self._recorded: asyncio.Event | None = None
 
     def record(self, *, has_record: bool, has_pid: bool) -> None:
         # ``none`` means the seam returned (None, None). On a peer, that
@@ -346,6 +350,28 @@ class ReadAttachOwnerLookupTrace:
         if self._during_acquire is not None:
             self._during_acquire = result
         mark("a.attach.owner_lookup", acquire_id=self._acquire_id, result=result)
+        recorded = self._recorded
+        if recorded is not None:
+            recorded.set()
+
+    async def wait_recorded(self, timeout: float) -> OwnerLookupResult:
+        """Wait up to ``timeout`` for the lookup to be observed, then report it.
+
+        Only a traced acquire whose attach grace was skipped calls this: it
+        needs the claim-mirror lookup that justified the skip attributed at
+        acquire exit, without waiting for the whole attach attempt. An
+        already-recorded (or already-frozen) observation returns at once; a
+        slow or blocked lookup leaves ``UNKNOWN`` at timeout.
+        """
+        if self._during_acquire is None or self._during_acquire is not OwnerLookupResult.UNKNOWN:
+            return self._during_acquire or OwnerLookupResult.UNKNOWN
+        event = self._recorded
+        if event is None:
+            event = self._recorded = asyncio.Event()
+        with suppress(TimeoutError):
+            await asyncio.wait_for(event.wait(), timeout=timeout)
+        result = self._during_acquire
+        return result if result is not None else OwnerLookupResult.UNKNOWN
 
     def finish_acquire(self) -> OwnerLookupResult:
         result = self._during_acquire
