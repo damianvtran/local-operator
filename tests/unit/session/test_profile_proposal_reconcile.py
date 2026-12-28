@@ -326,6 +326,13 @@ async def test_open_ask_closes_and_delivers_non_consent_host_notice_waking_idle_
         ask_id = enq["details"]["ask_id"]
         assert len(queue.open_records()) == 1
 
+        # Cancel the enqueue-triggered poller before the explicit pass so this
+        # pass is the sole observer of the open ask (same setup as the other
+        # explicit-count tests below). Any pass re-armed by withdraw_ask's
+        # state sink is serialized behind this pass by the handle's lock.
+        handle._cancel_proposal_reconcile_task()
+        await asyncio.sleep(0.05)
+
         # Approve in Agents (no chat answer to the ask).
         P.apply(root, rec["id"], actor="desktop")
         out = await handle.reconcile_profile_proposals()
@@ -921,3 +928,110 @@ async def test_reconcile_hooks_noop_on_partial_init_handle_without_session(monke
     handle2._loop = closed_loop
     handle2._request_profile_reconcile_schedule(immediate=True)
     assert getattr(handle2, "_proposal_reconcile_task", None) is None
+
+
+async def test_concurrent_reconcile_serialized_and_dispose_never_wakes(stores, monkeypatch, caplog):
+    """Two concurrent passes serialize; disposal never wakes or logs a failure.
+
+    Controlled barriers (no sleeps-only timing assertions): pass 2 is started
+    while pass 1 holds the handle lock inside ``_origin_proposals_cached``
+    offload and cannot enter until pass 1 finishes, so ``seen_keys`` dedupes to
+    exactly one delivered notice. On unserialized code pass 2 enters the offload
+    during pass 1's hold and both deliver -> this test fails deterministically.
+    """
+    import asyncio
+
+    from local_operator.session import open_io
+
+    root, session, handle, _stream = await _rig(stores, monkeypatch)
+    sid = session._session_id
+    real_offload = open_io.offload
+    first_in_offload = asyncio.Event()
+    release_first = asyncio.Event()
+    offload_calls = 0
+    deliver_calls = 0
+    orig_deliver = session.deliver_profile_proposal_notice
+
+    async def fake_offload(fn, *args, **kwargs):
+        nonlocal offload_calls
+        out = await real_offload(fn, *args, **kwargs)
+        if getattr(fn, "__name__", "") == "_origin_proposals_cached":
+            offload_calls += 1
+            if offload_calls == 1:
+                first_in_offload.set()
+                # Bound the hold so unserialized code also terminates promptly.
+                try:
+                    await asyncio.wait_for(release_first.wait(), timeout=2.0)
+                except asyncio.TimeoutError:
+                    pass
+        return out
+
+    async def slow_deliver(text, *, proposal_ids):
+        nonlocal deliver_calls
+        deliver_calls += 1
+        # Yield before real delivery so an unserialized sibling pass can reach
+        # its own deliver() before the first marks ``_proposal_notice_seen``.
+        await asyncio.sleep(0.05)
+        return await orig_deliver(text, proposal_ids=proposal_ids)
+
+    try:
+        rec = _file_for_session(root, "conc-race", "Concurrent body.", sid)
+        P.apply(root, rec["id"], actor="desktop")
+        monkeypatch.setattr(open_io, "offload", fake_offload)
+        monkeypatch.setattr(session, "deliver_profile_proposal_notice", slow_deliver)
+        handle._cancel_proposal_reconcile_task()
+
+        t1 = asyncio.create_task(handle.reconcile_profile_proposals())
+        await asyncio.wait_for(first_in_offload.wait(), timeout=5.0)
+        t2 = asyncio.create_task(handle.reconcile_profile_proposals())
+        # While t1 holds the lock inside its offload hold, t2 must not enter.
+        await asyncio.sleep(0.1)
+        assert (
+            offload_calls == 1
+        ), f"second pass entered critical section concurrently: {offload_calls}"
+        release_first.set()
+        r1, r2 = await asyncio.wait_for(asyncio.gather(t1, t2), timeout=10.0)
+        assert r1 == {"gates": 0, "asks": 0} and r2 == {"gates": 0, "asks": 0}
+        assert deliver_calls == 1, f"expected exactly one notice delivery, got {deliver_calls}"
+
+        await _wait_for(
+            lambda: len(_custom_messages(session, "profile_proposal_result")) >= 1,
+            timeout=8.0,
+        )
+        await asyncio.sleep(0.15)
+        assert len(_custom_messages(session, "profile_proposal_result")) == 1
+        assert session._run_owner_consent is False
+
+        # Disposal race: session flips _disposed AFTER spawning the wake task but
+        # BEFORE that task's first loop slice (the 360-line dispose window).
+        monkeypatch.setattr(session, "deliver_profile_proposal_notice", orig_deliver)
+        handle._cancel_proposal_reconcile_task()
+        with caplog.at_level("WARNING", logger="local_operator.session.session"):
+            delivered = await orig_deliver(
+                "System update: the user reviewed proposals in Agents and "
+                f"approved/applied: {rec['id']}; rejected/denied: none.",
+                proposal_ids=[rec["id"]],
+            )
+            assert delivered is True
+            session._disposed = True  # synchronous: before wake task ever runs
+            try:
+                await asyncio.sleep(0.05)
+            finally:
+                session._disposed = False
+        assert "background session task failed" not in caplog.text, caplog.text
+        assert "session is disposed" not in caplog.text, caplog.text
+
+        # Already-disposed session is a clean no-op on both entry points.
+        session._disposed = True
+        try:
+            assert (
+                await session.deliver_profile_proposal_notice("x", proposal_ids=[rec["id"]])
+                is False
+            )
+            assert await handle.reconcile_profile_proposals() == {"gates": 0, "asks": 0}
+        finally:
+            session._disposed = False
+    finally:
+        monkeypatch.setattr(open_io, "offload", real_offload)
+        handle._cancel_proposal_reconcile_task()
+        await handle.dispose()

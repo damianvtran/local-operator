@@ -19780,7 +19780,18 @@ class Session:
             self._steering_queue.put_nowait(message)
             self._peer_arrival.mark(message.custom_type)
             return True
-        self._spawn_background(self._prompt_messages([message], opener="profile_proposal"))
+
+        async def _run_notice_turn() -> None:
+            # Re-check ``_disposed`` with NO suspension point before entering
+            # ``_prompt_messages``: ``Session.dispose`` sets ``_disposed`` well
+            # before it cancels ``_background_tasks``, so a wake task first
+            # scheduled inside that window would otherwise run into
+            # ``_prompt_messages``'s disposed raise and log a false failure.
+            if self._disposed:
+                return
+            await self._prompt_messages([message], opener="profile_proposal")
+
+        self._spawn_background(_run_notice_turn())
         return True
 
     async def _reconcile_profile_proposals_for_host(self) -> None:

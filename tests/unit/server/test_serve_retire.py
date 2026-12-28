@@ -1225,6 +1225,16 @@ REFUSAL_MATRIX: tuple[_DoorRoute, ...] = (
         },
     ),
     _DoorRoute(
+        "answer_batch",
+        "POST",
+        "/v1/desktop/sessions/{session_id}/answers/batch",
+        {
+            "epoch": "epoch",
+            "request_ids": ["01234567-89ab-cdef-0123-456789abcdef"],
+            "approved": True,
+        },
+    ),
+    _DoorRoute(
         "watch",
         "POST",
         "/v1/desktop/sessions/{session_id}/watch",

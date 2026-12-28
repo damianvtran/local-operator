@@ -3084,7 +3084,10 @@ class ServingSessionHandle(SessionHandle):
         self._unsubscribe_admitted_commands()
         self._command_reservations.clear()
         self._accepted_steers.clear()
+        reconcile_task = getattr(self, "_proposal_reconcile_task", None)
         self._cancel_proposal_reconcile_task()
+        if reconcile_task is not None and reconcile_task is not asyncio.current_task():
+            await asyncio.gather(reconcile_task, return_exceptions=True)
         self._deny_pending_gates()
         gate_clear = self._gate_clear_task
         if gate_clear is not None and not gate_clear.done():
@@ -4973,6 +4976,14 @@ class ServingSessionHandle(SessionHandle):
           deduped across ids already covered by a gate/ask or prior notice and
           across reconcile cycles.
         """
+        lock = getattr(self, "_profile_reconcile_lock", None)
+        if lock is None:
+            lock = self._profile_reconcile_lock = asyncio.Lock()
+        async with lock:
+            return await self._reconcile_profile_proposals_locked()
+
+    async def _reconcile_profile_proposals_locked(self) -> dict[str, int]:
+        """One serialized pass; callers hold ``_profile_reconcile_lock``."""
         from local_operator import profile_proposals as P
         from local_operator.session import open_io
 
@@ -5104,7 +5115,7 @@ class ServingSessionHandle(SessionHandle):
                 "briefly to the user."
             )
             deliver: Any = getattr(session, "deliver_profile_proposal_notice", None)
-            if deliver is not None:
+            if deliver is not None and not getattr(session, "_disposed", False):
                 try:
                     await deliver(text, proposal_ids=list(notice_records))
                 except Exception:  # noqa: BLE001
