@@ -78,7 +78,13 @@ read once per process). The operator's constraint is ZERO user-visible friction:
   socket that no longer exists, which is not evidence about an OS user, and
   logging it as a refusal reads an aborted fetch as an intruder (20 of the 26
   lines in the live log were exactly that). The gate asks the transport -- see
-  ``_peer_gone_probe`` -- and never admits on the answer.
+  ``_peer_gone_probe`` -- and never admits on the answer. A client that IS
+  still there but whose socket has no owner row even after the rescan is
+  refused with 503 ``peer_uid_unknown``, not 403: attribution can transiently
+  miss on a just-opened same-user loopback socket (the desktop's first voice
+  press, 2026-12-28) and that miss must stay retryable rather than look like
+  a foreign peer. A uid that positively resolves to another user is still a
+  hard 403. Nothing is admitted without a positive same-uid match either way.
 * The hint pids -- pids that owned an admitted connection -- are saved under
   the config dir's ``cache/`` (``HINTS_STORE_FILENAME``) and loaded by the next
   daemon, so a restart starts warm: the desktop and its helpers reconnect
@@ -192,7 +198,9 @@ ERROR_RETRY_PAUSE_S = 0.02
 # SELF_PROBE_LOOKUP_BUDGET_S (design §3: 500 ms).
 SELF_PROBE_CONNECT_TIMEOUT_S = 10.0
 SELF_PROBE_LOOKUP_BUDGET_S = 0.5
-# Refusal logging: one line per peer uid (or "unknown") per minute.
+# Refusal logging: one line per refusal key (peer uid, "unknown", "error") per
+# minute; repeats suppressed inside the interval are counted and reported on
+# that key's next line so a burst is never silent.
 REFUSAL_LOG_INTERVAL_S = 60.0
 
 
@@ -213,6 +221,14 @@ _RESPONSE_403 = _raw_response(
 )
 _RESPONSE_503 = _raw_response(
     "503 Service Unavailable", b"peer user check failed; retry the request"
+)
+# The lookup could not attribute the peer to any uid (the socket has no owner
+# row yet). Distinct from a foreign 403 and from a lookup-error 503, and
+# retryable: a just-opened same-user socket can be briefly unattributed.
+_RESPONSE_503_UNKNOWN = _raw_response(
+    "503 Service Unavailable",
+    b"peer_uid_unknown: the connecting process could not be attributed to this "
+    b"daemon's OS user; retry the request",
 )
 
 Address = ipaddress.IPv4Address | ipaddress.IPv6Address
@@ -1015,6 +1031,9 @@ class PeerGate:
         self._scan_progress = _Progress()
         self._live_full_scans = 0  # pairs queued in, or being answered by, a pass
         self._last_logged: dict[str, float] = {}
+        # Repeats suppressed by the per-key interval above, reported on that
+        # key's next line instead of being dropped.
+        self._suppressed_refusals: dict[str, int] = {}
         self._last_error = ""
         self._last_error_attempts = 0
 
@@ -1381,7 +1400,13 @@ class PeerGate:
         *,
         peer_gone: Callable[[], bool] | None = None,
     ) -> Decision:
-        """Admit, refuse (403) or fail closed (503) one loopback connection.
+        """Admit, refuse (403) or fail closed/retryably (503) one loopback connection.
+
+        A positively resolved foreign uid gets 403. An owner the lookup
+        cannot attribute (``None`` even after the rescan, on a connection
+        whose client is still there) gets 503 ``peer_uid_unknown``: the miss
+        may be transient on a just-opened same-user socket, so it must stay
+        distinguishable and retryable. Neither outcome admits.
 
         ``LOOKUP_DEADLINE_S`` caps each lookup, not this whole call. A
         connection's worst case, for a mechanism that keeps ticking without
@@ -1419,22 +1444,32 @@ class PeerGate:
             if peer_gone is not None and peer_gone():
                 return Decision(False)  # it closed during the rescan pause
             self._log_refusal(
-                "unknown", f"client {client[0]}:{client[1]} is not owned by uid {self._uid}"
+                "unknown",
+                f"client {client[0]}:{client[1]} is not owned by uid {self._uid} "
+                "(peer_uid_unknown; answered 503, retryable)",
             )
-        else:
-            self._log_refusal(str(uid), f"client {client[0]}:{client[1]} is owned by uid {uid}")
+            return Decision(False, _RESPONSE_503_UNKNOWN)
+        self._log_refusal(str(uid), f"client {client[0]}:{client[1]} is owned by uid {uid}")
         return Decision(False, _RESPONSE_403)
 
     def _log_refusal(self, key: str, detail: str) -> None:
         now = time.monotonic()
         last = self._last_logged.get(key)
         if last is not None and now - last < REFUSAL_LOG_INTERVAL_S:
+            self._suppressed_refusals[key] = self._suppressed_refusals.get(key, 0) + 1
             return
+        suppressed = self._suppressed_refusals.pop(key, 0)
         self._last_logged[key] = now
+        repeats = (
+            f"; {suppressed} repeat{'s' if suppressed != 1 else ''} suppressed since the last line"
+            if suppressed
+            else ""
+        )
         logger.warning(
-            "peer-uid check: refused a loopback connection (%s); "
+            "peer-uid check: refused a loopback connection (%s)%s; "
             "set %s=off if this is a client you trust",
             detail,
+            repeats,
             ENV_VAR,
         )
 
