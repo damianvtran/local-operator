@@ -24,12 +24,15 @@ Touch ID sheet) and then signs each request's `(action, session_id, request_id,
 challenge)` message with a dedicated NON-presence Secure Enclave window key
 (`WINDOW_APPLICATION_TAG`). The window is FIXED per grant — use never slides it —
 and a config change to `0` disables warm acceptance on the next check. Phone
-pairing (`issue_device_cert`), credential/refresh signing, single-item hold
-release (`load_signer` + `sign_message` callers), phone ask-answer proofs and
-site-card `decide` proofs never touch this path; they stay on the main
-presence-gated key every time. Bulk held-message release opts in explicitly via
+pairing (`issue_device_cert`), credential/refresh signing, phone ask-answer
+proofs and site-card `decide` proofs never touch this path; they stay on the
+main presence-gated key every time. Held-message release — single Deliver/
+Discard and bulk batches alike — opts in explicitly via `ensure_window_grant` /
 `sign_windowed_message(purpose="decide")`, which also carries the `WindowGrant`
-so connectors verify deferred consumption inside the grant's lifetime.
+so connectors verify deferred consumption inside the grant's lifetime. Single
+release keeps its unchanged main-key v1 row (plain `load_signer` +
+`sign_message`) wherever no window exists (`window_s=0`, non-SE, `file-only`,
+non-darwin) or an older live connector cannot read a `batch-v1:` proof yet.
 
 IN-PROCESS USE IS ALLOWED, AND IS NOT A HOLE. The TUI and the desktop backend
 call this directly instead of shelling out to the CLI. That is safe for exactly
@@ -586,6 +589,9 @@ def sign_windowed_message(
     falling back or smuggling a window signature). Outside a window (window_s=0,
     non-SE anchor, non-darwin, or ``file-only``), falls back to the exact main-key
     ``load_signer`` + ``sign_message`` path returning ``window_cert == ""``.
+    Callers that choose a row format by window availability (single held-message
+    release) probe :func:`window_signing_available` first so the fallback keeps
+    its legacy format.
 
     ``Signature.window_cert`` non-empty tells the caller the returned ``sig`` is
     under ``key_id`` (the window key's id), delegated by the main anchor key via
@@ -623,6 +629,22 @@ def sign_windowed_message(
         return sign_message(signer, message, timeout=timeout)
     finally:
         signer.close()
+
+
+def window_signing_available(*, config_root: Path, backend_name: str | None = None) -> bool:
+    """Whether this host/config rides the shared presence window at all.
+
+    A pure capability probe: never mints a grant, never loads a key backend and
+    never prompts. True only where :func:`ensure_window_grant` /
+    :func:`sign_windowed_message` would use the non-presence window key — macOS,
+    a usable installed Secure Enclave ``presence`` anchor, and a positive
+    effective ``operator.presence_window_s``. Callers whose output format depends
+    on window availability (single held-message release) use this to keep their
+    unchanged legacy main-key path and row format everywhere else.
+    """
+    if effective_config_window_s(config_root) <= 0:
+        return False
+    return _window_se_anchor(config_root=config_root, backend_name=backend_name) is not None
 
 
 def ensure_window_grant(

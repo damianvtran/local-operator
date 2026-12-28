@@ -1,13 +1,26 @@
 # Held-message batch release and the shared 15-minute Touch ID window
 
-Held Team Bridge messages can be Delivered or Discarded one at a time (the unchanged
-v1 routes) or as **one explicit, frozen selection** of 1–100 items through a single
-signed batch. On a Secure Enclave `presence` anchor with `operator.presence_window_s`
-(default 900 s, hard ceiling 900 s), batch signing rides the **same** 15-minute
-presence window as session approvals and `bridge_decide` decisions: one Touch ID
-gesture mints a `WindowGrant` into `<config>/operator/presence-window.json`, and
-every batch in that fixed window signs with the non-presence window key with **zero
-further Touch ID sheets**.
+Held Team Bridge messages can be Delivered or Discarded one at a time or as **one
+explicit, frozen selection** of 1–100 items through a single signed batch. On a
+Secure Enclave `presence` anchor with `operator.presence_window_s` (default
+900 s, hard ceiling 900 s), both paths ride the **same** 15-minute presence
+window as session approvals and `bridge_decide` decisions: one Touch ID gesture
+mints a `WindowGrant` into `<config>/operator/presence-window.json`, and every
+single Deliver/Discard and batch in that fixed window signs with the
+non-presence window key with **zero further Touch ID sheets**.
+
+A single Deliver/Discard is expressed as a one-item batch selection
+(`[message_id, conversation_id, kind, binding, sha256(payload_for_row(row)),
+batch_decision_token(decision)]`, built from the `_prepare_release` decision
+snapshot) through the SAME `prepare_batch` → `sign_prepared_batch` →
+`commit_batch` engine whenever the host has a Secure Enclave presence window
+(`operator.sign.window_signing_available`: darwin, installed SE presence anchor,
+effective window > 0) AND the live connector is batch-capable
+(`batch_writer_ready`). Its row is therefore a normal verified `batch-v1:` proof
+carrying `batch_window_cert`; the HTTP result stays the unchanged single receipt
+shape. Everywhere else — an older live connector, `window_s=0`, non-SE,
+`file-only`, non-darwin — single Deliver/Discard keeps the unchanged legacy v1
+`owner_releases` row signed by the main key, byte-for-byte as before.
 
 A batch is an exact selection the person confirmed, never a wildcard or a server-side
 query for "all holds". The write never calls the hub or delivers a message itself: it
@@ -22,7 +35,8 @@ through the unchanged `screening._consume_owner_release` spine.
   `hold_release.batch_writer_ready()` returns `True` (re-read on every call; the
   static and live halves remain disjoint). It is omitted otherwise.
 - `batch_writer_ready(config_dir)` is an automatic live readiness gate — there is
-  **no manual config switch**:
+  **no manual config switch** (it ALSO gates whether single Deliver/Discard may
+  write a window-delegated `batch-v1:` proof instead of the legacy v1 row):
   - If `team_bridge/connector_runtime.json` names a **proven live** receiver for
     this store (`runtime_record._receiver_alive(pid, root) is True`), its recorded
     `version` must parse as strict three-part `X.Y.Z` `>= 0.118.26` (the release
@@ -163,6 +177,15 @@ For non-batch rows `verify_row` is byte-for-byte unchanged. For `is_batch_releas
    on every decision `discard_reviewable` offers, so no `eligible` rule was weakened.
 
 ## Pre-sign checks, post-sign fences and atomic commit
+
+- Single Deliver/Discard on a window host with a batch-capable connector calls
+  the same engine with a one-item selection after all of `decide`'s own
+  pre-sign checks (`_prepare_release`, edit supersession, existing-row
+  idempotency) pass: `prepare_batch` → `sign_prepared_batch` → `_commit_signed_batch`.
+  The single route response is still the unchanged `_receipt(row)` dict
+  (`message_id`, `state`, `decided_at`, `key_id`, `record_digest`, `outcome`);
+  idempotency (`already_decided`/same-word replay), local-terminal outcomes and
+  audit rows, hold wake-up and closed refusal codes are unchanged.
 
 - Service flow (`prepare_batch` → `sign_prepared_batch` → `commit_batch` in
   `desktop_team_bridge_holds.py`, run via `asyncio.to_thread` in the route):
