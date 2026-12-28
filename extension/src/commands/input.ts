@@ -346,39 +346,50 @@ export async function typeText(params: Record<string, unknown>): Promise<Record<
   // `mode="insert"`. NEVER selectAll (except the explicit trusted replace chord
   // below), NEVER write textContent, NEVER fall back to a DOM write: a rich
   // editor's model and DOM must change only through its own input pipeline.
-  const focus = await callOnNode<FocusOutcome>(tabId, objectId, FOCUS_CARET_FUNCTION, ["insert"]);
-  if (!focus?.ok) {
-    const reason = focus?.reason === "not_focused" ? "not_focused" : "not_editable";
-    throw new BridgeCommandError(
-      "element_not_found",
-      `${String(selector)} is ${reason === "not_focused" ? "unable to take or keep keyboard focus" : "not an editable input, textarea, or contenteditable editing host (interactive descendants of a rich editor cannot be typed into directly)"}; nothing was typed`,
-      { reason },
-    );
-  }
-
   const text = normalizeTypeText(String(params.text ?? ""));
   const totalCodePoints = countCodePoints(text);
   const rawBudget = typeof params.budget_s === "number" && Number.isFinite(params.budget_s)
     ? params.budget_s
     : DEFAULT_TYPE_BUDGET_S;
   const budgetMs = Math.max(1, Math.min(MAX_TYPE_BUDGET_S, rawBudget)) * 1000;
-  const startMs = performance.now();
-  let charsTyped = 0;
 
+  // Focus emulation MUST be enabled BEFORE this.focus() and the focus check:
+  // on an intentionally inactive background tab Chrome suppresses focus()
+  // without it, so checking focus before turning emulation on falsely refuses
+  // real editable hosts (measured on Chrome 159 headless).
   await cdp(tabId, "Emulation.setFocusEmulationEnabled", { enabled: true });
+  let charsTyped = 0;
+  const startMs = performance.now();
   try {
+    const focus = await callOnNode<FocusOutcome>(tabId, objectId, FOCUS_CARET_FUNCTION, ["insert"]);
+    if (!focus?.ok) {
+      const reason = focus?.reason === "not_focused" ? "not_focused" : "not_editable";
+      throw new BridgeCommandError(
+        "element_not_found",
+        `${String(selector)} is ${reason === "not_focused" ? "unable to take or keep keyboard focus" : "not an editable input, textarea, or contenteditable editing host (interactive descendants of a rich editor cannot be typed into directly)"}; nothing was typed`,
+        { reason },
+      );
+    }
     if (focus.kind === "contenteditable" && mode === "replace") {
       await cdpInputBatch(tabId, selectAllDeleteEvents(focus.isMac));
     }
     const batches = buildKeyBatches(text);
-    for (const batch of batches) {
-      if (performance.now() - startMs >= budgetMs) break;
-      const stillFocused = await callOnNode<boolean>(tabId, objectId, FOCUS_RETAINED_FUNCTION).catch(
-        () => false,
-      );
-      if (!stillFocused) break;
-      await cdpInputBatch(tabId, batch.events);
-      charsTyped += batch.codePoints;
+    for (let i = 0; i < batches.length; i++) {
+      const elapsedMs = performance.now() - startMs;
+      if (elapsedMs >= budgetMs) break;
+      // Focus emulation is already holding DOM focus on this tab; re-checking
+      // via Runtime.callFunctionOn before EVERY batch doubles renderer round
+      // trips and queues behind pending input work. Check before the first
+      // batch and periodically thereafter (plus truthful partial counts if a
+      // batch stalls).
+      if (i === 0 || i % 16 === 0) {
+        const stillFocused = await callOnNode<boolean>(tabId, objectId, FOCUS_RETAINED_FUNCTION).catch(
+          () => false,
+        );
+        if (!stillFocused) break;
+      }
+      await cdpInputBatch(tabId, batches[i]!.events);
+      charsTyped += batches[i]!.codePoints;
     }
   } finally {
     await cdp(tabId, "Emulation.setFocusEmulationEnabled", { enabled: false }).catch(() => undefined);
@@ -386,15 +397,19 @@ export async function typeText(params: Record<string, unknown>): Promise<Record<
 
   // Bounded read-back tail only: rich editors transform smart quotes/markdown
   // and preserve surrounding document text by design, so whole-field equality
-  // is meaningless here. Read-back failure after typing must not throw away a
-  // truthful chars_typed receipt.
-  const value = await callOnNode<string>(
-    tabId,
-    objectId,
-    `function(){
-      const raw = this.isContentEditable ? (this.textContent || '') : ('value' in this ? String(this.value || '') : (this.textContent || ''));
-      return raw.slice(-500);
-    }`,
+  // is meaningless here. Short 1.2 s bound so a busy renderer never loses the
+  // chars_typed receipt or pushes the reply past the daemon's 25 s timeout.
+  const value = await deadline(
+    callOnNode<string>(
+      tabId,
+      objectId,
+      `function(){
+        const raw = this.isContentEditable ? (this.textContent || '') : ('value' in this ? String(this.value || '') : (this.textContent || ''));
+        return raw.slice(-500);
+      }`,
+    ),
+    1200,
+    `type tail read-back on ${tabId}`,
   ).catch(() => "");
   const info = await tabInfo(tabId);
   return {
@@ -442,18 +457,12 @@ export async function press(params: Record<string, unknown>): Promise<Record<str
   const before = (await tabInfo(tabId)).url;
   let target: ResolvedTarget | undefined;
   const rawSelector = params.selector ?? params.ref;
-  if (typeof rawSelector === "string" && rawSelector.trim()) {
-    target = await resolveTarget(surface, rawSelector.trim());
+  const selectorStr = typeof rawSelector === "string" ? rawSelector.trim() : "";
+  let focusObjectId: string | undefined;
+  if (selectorStr) {
+    target = await resolveTarget(surface, selectorStr);
     await cdp(tabId, "DOM.scrollIntoViewIfNeeded", { nodeId: target.nodeId });
-    const objectId = await objectIdFor(tabId, target.nodeId);
-    const focused = await callOnNode<boolean>(tabId, objectId, PRESS_FOCUS_FUNCTION);
-    if (focused !== true) {
-      throw new BridgeCommandError(
-        "element_not_found",
-        `${rawSelector.trim()} cannot take focus (it is not focusable, e.g. a non-interactive element with no tabindex), so nothing was pressed`,
-        { reason: "not_focused" },
-      );
-    }
+    focusObjectId = await objectIdFor(tabId, target.nodeId);
   }
 
   const event = {
@@ -479,8 +488,20 @@ export async function press(params: Record<string, unknown>): Promise<Record<str
   chrome.webNavigation.onBeforeNavigate.addListener(onBefore);
   chrome.webNavigation.onHistoryStateUpdated.addListener(onHistory);
   try {
+    // Enable focus emulation BEFORE focusing selector (or before dispatch when
+    // no selector is given) so the inactive tab's focused element holds focus.
     await cdp(tabId, "Emulation.setFocusEmulationEnabled", { enabled: true });
     try {
+      if (focusObjectId) {
+        const focused = await callOnNode<boolean>(tabId, focusObjectId, PRESS_FOCUS_FUNCTION);
+        if (focused !== true) {
+          throw new BridgeCommandError(
+            "element_not_found",
+            `${selectorStr} cannot take focus (it is not focusable, e.g. a non-interactive element with no tabindex), so nothing was pressed`,
+            { reason: "not_focused" },
+          );
+        }
+      }
       let keyDownFailed = true;
       try {
         await cdp(tabId, "Input.dispatchKeyEvent", {
@@ -544,50 +565,88 @@ export async function paste(params: Record<string, unknown>): Promise<Record<str
   await cdp(tabId, "DOM.scrollIntoViewIfNeeded", { nodeId: target.nodeId });
   const objectId = await objectIdFor(tabId, target.nodeId);
 
-  const focus = await callOnNode<FocusOutcome>(tabId, objectId, FOCUS_CARET_FUNCTION, ["paste"]);
-  if (!focus?.ok) {
-    const reason = focus?.reason === "not_focused" ? "not_focused" : "not_editable";
-    throw new BridgeCommandError(
-      "element_not_found",
-      `${String(selector)} ${reason === "not_focused" ? "cannot hold keyboard focus" : "is not an editable target"}, so nothing was pasted`,
-      { reason },
-    );
-  }
+  await cdp(tabId, "Emulation.setFocusEmulationEnabled", { enabled: true });
+  try {
+    const focus = await callOnNode<FocusOutcome>(tabId, objectId, FOCUS_CARET_FUNCTION, ["paste"]);
+    if (!focus?.ok) {
+      const reason = focus?.reason === "not_focused" ? "not_focused" : "not_editable";
+      throw new BridgeCommandError(
+        "element_not_found",
+        `${String(selector)} ${reason === "not_focused" ? "cannot hold keyboard focus" : "is not an editable target"}, so nothing was pasted`,
+        { reason },
+      );
+    }
 
-  const text = String(params.text ?? "");
-  const html = typeof params.html === "string" ? params.html : "";
-  if (focus.kind === "contenteditable") {
-    const out = await callOnNode<{
-      defaultPrevented?: boolean;
-      dispatchResult?: boolean;
-      handled?: boolean;
-      text?: string;
-    }>(
+    const text = String(params.text ?? "");
+    const html = typeof params.html === "string" ? params.html : "";
+    if (focus.kind === "contenteditable") {
+      const out = await callOnNode<{
+        defaultPrevented?: boolean;
+        dispatchResult?: boolean;
+        handled?: boolean;
+        text?: string;
+      }>(
+        tabId,
+        objectId,
+        `async function(payload){
+          const before = this.textContent || '';
+          const dt = new DataTransfer();
+          dt.setData('text/plain', payload.text);
+          if (payload.html) dt.setData('text/html', payload.html);
+          const ev = new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true });
+          const ok = this.dispatchEvent(ev);
+          // defaultPrevented ALONE is not success: a rejecting handler calls
+          // preventDefault() without inserting. Require actual text/DOM change at
+          // the target (with a short grace only when defaultPrevented so an async
+          // handler has one tick to land its transaction).
+          let after = this.textContent || '';
+          if (ev.defaultPrevented && after === before) {
+            await new Promise((r) => setTimeout(r, 60));
+            after = this.textContent || '';
+          }
+          return { defaultPrevented: ev.defaultPrevented, dispatchResult: ok, handled: after !== before, text: after.slice(-500) };
+        }`,
+        [{ text, html }],
+      );
+      const info = await tabInfo(tabId);
+      return {
+        via: "paste_event",
+        trusted: false,
+        handled: Boolean(out?.handled),
+        value: out?.text ?? "",
+        url: info.url,
+        title: info.title,
+        resolved: target,
+      };
+    }
+
+    const out = await callOnNode<{ handled?: boolean; text?: string }>(
       tabId,
       objectId,
-      `async function(payload){
-        const before = this.textContent || '';
-        const dt = new DataTransfer();
-        dt.setData('text/plain', payload.text);
-        if (payload.html) dt.setData('text/html', payload.html);
-        const ev = new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true });
-        const ok = this.dispatchEvent(ev);
-        // defaultPrevented ALONE is not success: a rejecting handler calls
-        // preventDefault() without inserting. Require actual text/DOM change at
-        // the target (with a short grace only when defaultPrevented so an async
-        // handler has one tick to land its transaction).
-        let after = this.textContent || '';
-        if (ev.defaultPrevented && after === before) {
-          await new Promise((r) => setTimeout(r, 60));
-          after = this.textContent || '';
+      `function(payload){
+        const text = payload.text;
+        const before = this.value || '';
+        let inserted = false;
+        try {
+          const s = typeof this.selectionStart === 'number' ? this.selectionStart : before.length;
+          const e = typeof this.selectionEnd === 'number' ? this.selectionEnd : s;
+          this.setRangeText(text, s, e, 'end');
+          inserted = true;
+        } catch (_err) {
+          const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(this), 'value');
+          if (setter && setter.set) setter.set.call(this, text); else this.value = text;
+          inserted = true;
         }
-        return { defaultPrevented: ev.defaultPrevented, dispatchResult: ok, handled: after !== before, text: after.slice(-500) };
+        this.dispatchEvent(new Event('input', { bubbles: true }));
+        this.dispatchEvent(new Event('change', { bubbles: true }));
+        const after = this.value || '';
+        return { handled: inserted && (after !== before || text.length === 0), text: after.slice(-500) };
       }`,
-      [{ text, html }],
+      [{ text }],
     );
     const info = await tabInfo(tabId);
     return {
-      via: "paste_event",
+      via: "input_range",
       trusted: false,
       handled: Boolean(out?.handled),
       value: out?.text ?? "",
@@ -595,40 +654,7 @@ export async function paste(params: Record<string, unknown>): Promise<Record<str
       title: info.title,
       resolved: target,
     };
+  } finally {
+    await cdp(tabId, "Emulation.setFocusEmulationEnabled", { enabled: false }).catch(() => undefined);
   }
-
-  const out = await callOnNode<{ handled?: boolean; text?: string }>(
-    tabId,
-    objectId,
-    `function(payload){
-      const text = payload.text;
-      const before = this.value || '';
-      let inserted = false;
-      try {
-        const s = typeof this.selectionStart === 'number' ? this.selectionStart : before.length;
-        const e = typeof this.selectionEnd === 'number' ? this.selectionEnd : s;
-        this.setRangeText(text, s, e, 'end');
-        inserted = true;
-      } catch (_err) {
-        const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(this), 'value');
-        if (setter && setter.set) setter.set.call(this, text); else this.value = text;
-        inserted = true;
-      }
-      this.dispatchEvent(new Event('input', { bubbles: true }));
-      this.dispatchEvent(new Event('change', { bubbles: true }));
-      const after = this.value || '';
-      return { handled: inserted && (after !== before || text.length === 0), text: after.slice(-500) };
-    }`,
-    [{ text }],
-  );
-  const info = await tabInfo(tabId);
-  return {
-    via: "input_range",
-    trusted: false,
-    handled: Boolean(out?.handled),
-    value: out?.text ?? "",
-    url: info.url,
-    title: info.title,
-    resolved: target,
-  };
 }

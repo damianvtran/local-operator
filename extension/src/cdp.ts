@@ -264,6 +264,9 @@ export async function cdpInputBatch(
     const pending = events.map((params) =>
       chrome.debugger.sendCommand({ tabId }, "Input.dispatchKeyEvent", params),
     );
+    // Never cut a batch's deadline below CDP_DEADLINE_MS: a timed-out batch
+    // keeps delivering its already-sent keystrokes to the page afterwards,
+    // which would desynchronize chars_typed from what actually landed.
     await deadline(
       Promise.all(pending),
       CDP_DEADLINE_MS,

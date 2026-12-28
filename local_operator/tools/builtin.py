@@ -35680,7 +35680,10 @@ def _target_phrase(selector: str, result: dict[str, Any]) -> str:
 _RICH_TYPE_DEFAULT_BUDGET_S = 90.0
 _RICH_TYPE_MAX_BUDGET_S = 240.0
 _RICH_TYPE_SLICE_CODEPOINTS = 8000
-_RICH_TYPE_SLICE_BUDGET_S = 20.0
+# 8 s per wire slice leaves headroom for one full 15 s CDP batch deadline plus
+# read-back inside the daemon's 25 s `type` timeout. The client loops slices
+# automatically, so the caller still makes one `type` call.
+_RICH_TYPE_SLICE_BUDGET_S = 8.0
 
 
 def _render_legacy_type_result(
@@ -35806,6 +35809,7 @@ async def _bridge_type_action(
     first = True
     last_result: dict[str, Any] = {}
     non_keys_result: dict[str, Any] | None = None
+    saw_slice_error = False
 
     while True:
         remaining_s = deadline_s - time.monotonic()
@@ -35832,8 +35836,10 @@ async def _bridge_type_action(
             if cursor == 0:
                 return problem
             # Earlier slices already typed text into the editor: never surface an
-            # opaque bridge failure that tempts a full resend. Report partial
-            # progress below so the model continues from the remaining tail.
+            # opaque bridge failure that tempts a full resend. An interrupted
+            # slice's keys may still be landing, so tell the caller to verify the
+            # tail rather than blindly resending from cursor.
+            saw_slice_error = True
             break
         assert result is not None
         last_result = result
@@ -35899,6 +35905,17 @@ async def _bridge_type_action(
             f"Typed 0 of {chars_total} characters into {selector} (no progress — "
             "the editor did not accept the keystrokes or focus was lost). Check the "
             "target with 'snapshot', or try 'paste' if the editor accepts paste events.",
+            details=details,
+        )
+    if saw_slice_error:
+        details["slice_interrupted"] = True
+        return _text(
+            tool_call_id,
+            "browser",
+            f"Typed {cursor} of {chars_total} characters into {selector} "
+            "(partial — a later typing slice was interrupted). Caret is near the "
+            "insertion point; inspect the editor tail with snapshot/read to confirm "
+            "exact progress, then call type with ONLY the remaining text to continue.",
             details=details,
         )
     return _text(

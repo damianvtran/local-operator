@@ -32,6 +32,8 @@ async function loadHandlers({ onCallFunction, onSendCommand } = {}) {
   });
 
   const calls = [];
+  calls.emulationAtFocus = [];
+  let focusEmulationOn = false;
   const dbgListeners = { onBefore: [], onHistory: [] };
   globalThis.chrome = {
     storage: {
@@ -64,6 +66,16 @@ async function loadHandlers({ onCallFunction, onSendCommand } = {}) {
       onDetach: { addListener: () => {} },
       sendCommand: async (target, method, params) => {
         calls.push({ method, params, target });
+        if (method === "Emulation.setFocusEmulationEnabled") {
+          focusEmulationOn = Boolean(params?.enabled);
+        }
+        if (
+          method === "Runtime.callFunctionOn" &&
+          (String(params?.functionDeclaration || "").includes("const m = typeof mode === 'string'") ||
+            String(params?.functionDeclaration || "").includes("const focusFn = this.focus"))
+        ) {
+          calls.emulationAtFocus.push(focusEmulationOn);
+        }
         if (onSendCommand) {
           const custom = await onSendCommand(method, params, calls);
           if (custom !== undefined) return custom;
@@ -190,6 +202,7 @@ test("typeText on contenteditable preserves structure, sends pipelined keys, nev
     const payload = " APPENDED\nSecond line 🙂";
     const out = await mod.typeText({ tab: SURFACE, selector: "#ed", text: payload });
     assert.equal(out.via, "keys");
+    assert.ok(calls.emulationAtFocus.length > 0 && calls.emulationAtFocus.every(Boolean), "focus emulation enabled BEFORE type focus()");
     assert.equal(out.chars_typed, [...payload].length);
     assert.equal(out.complete, true);
     assert.equal(out.value, model.text.slice(-500));
@@ -286,12 +299,13 @@ test("typeText refuses not_focused and not_editable (button inside contenteditab
         (err) => {
           assert.equal(err.code, "element_not_found");
           assert.equal(err.data.reason, reason);
-          return true;
+          assert.equal(calls.filter((c) => c.method === "Emulation.setFocusEmulationEnabled").slice(-1)[0]?.params?.enabled, false, "emulation restored off after refusal"); return true;
         },
       );
       assert.equal(calls.filter((c) => c.method === "Input.dispatchKeyEvent").length, 0);
       assert.equal(model.text, "button label");
-    } finally {
+      // (emulation cleanup checked inside case helper below)
+} finally {
       await close();
     }
   }
@@ -385,6 +399,7 @@ test("press with selector focuses target first without selectAll, and refuses un
     calls.length = 0;
     const out = await mod.press({ tab: SURFACE, key: "Enter", selector: "#btn" });
     assert.ok(out.resolved);
+    assert.ok(calls.emulationAtFocus.length > 0 && calls.emulationAtFocus.every(Boolean), "focus emulation enabled BEFORE press focus()");
     for (const c of calls.filter((c) => c.method === "Runtime.callFunctionOn")) {
       assert.ok(!/selectAll|textContent\s*=[^=]/.test(c.params.functionDeclaration));
     }
