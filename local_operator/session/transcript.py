@@ -3904,6 +3904,24 @@ ABSENCE_SCAN_MAX_BYTES = 128 << 20
 #: chunk so the scan costs the same per byte as the walk it replaces.
 _ABSENCE_SCAN_WINDOW_BYTES = 1 << 20
 
+#: Rows-worth of the cold tail :func:`read_cold_tail` walks from EOF BEFORE it
+#: asks whether the facts it is still missing are proven absent from the whole
+#: journal by a byte scan (:func:`_spellings_absent_backward`).
+#:
+#: WHY. A checkpoint-less journal (the legacy population: no frontend checkpoint
+#: row and often no spend row either) can never satisfy the walk's early return,
+#: so it used to be parsed row by row all the way to the file's start — 781 rows
+#: / 1.57 MB on the p90 fixture, 600 rows on the legacy absence test — just to
+#: learn that the types it looked for are not there. Bytes can answer that
+#: question at memchr speed, so after this much of the tail is parsed and the
+#: parsed facts are settled (a usage seed is in hand, or no usage row was met),
+#: the remaining missing facts get the same absence proof the post-loop path
+#: already runs — only earlier, and from the tail down so a marker that DOES sit
+#: below the tail is found in its first window instead of costing a full scan.
+#: A probe that does not prove absence is simply abandoned (one attempt) and the
+#: walk continues exactly as it always did; nothing about the answer changes.
+_EARLY_ABSENCE_PROBE_BYTES = 32 << 10
+
 #: The ``key: value`` separators a JSON row can carry around a needle. The
 #: repo's one writer is compact; ``json.dumps``' default is ``": "``. Both are
 #: searched for, so absence does not rest on which writer produced the row
@@ -3948,6 +3966,40 @@ def _spellings_absent(
         if any(needle in window for needle in needles):
             return False
         position = stop
+    return True
+
+
+def _spellings_absent_backward(
+    handle: BinaryIO,
+    start: int,
+    end: int,
+    needles: tuple[bytes, ...],
+    *,
+    window_bytes: int = _ABSENCE_SCAN_WINDOW_BYTES,
+) -> bool:
+    """Whether none of ``needles`` occurs in ``[start, end)``, newest window first.
+
+    The same proof as :func:`_spellings_absent` — the same overlap so a needle
+    split across a window boundary is seen whole, the same ``end``-bounded read
+    so a match running past ``end`` is outside the range — walked from ``end``
+    DOWN. The direction matters for the early probe in :func:`read_cold_tail`:
+    the marker it is looking for (a checkpoint row below the tail) is usually
+    near the tail it just walked, so the first window that contains it ends the
+    probe instead of the scan streaming the whole prefix first. Raises ``OSError``
+    from the handle, and a caller proving absence must treat that as "not
+    proven", like its sibling.
+    """
+    if not needles or start >= end:
+        return True
+    overlap = max(len(needle) for needle in needles) - 1
+    position = end
+    while position > start:
+        window_start = max(start, position - window_bytes)
+        handle.seek(window_start)
+        window = handle.read(min(end, position + overlap) - window_start)
+        if any(needle in window for needle in needles):
+            return False
+        position = window_start
     return True
 
 
@@ -4264,6 +4316,21 @@ def read_cold_tail(
     it lies in the scanned range, and any unmet type below it is still
     looked for. A shrink met BEFORE a parseable receipt still declines.
 
+    THE CHECKPOINT-LESS SHORT-CUT: a journal that carries none of the required
+    types can never take the early return, so it used to be parsed to its first
+    byte (or the bound). Instead, once ``_EARLY_ABSENCE_PROBE_BYTES`` of tail rows
+    have been walked and the parsed facts are settled (a seed is in hand, or no
+    usage row was met), the missing types get the SAME absence proof the
+    post-loop code runs at the bound, proved by :func:`_spellings_absent_backward`
+    from the tail down over ``[0, scan_end)``. If that probe proves absence the
+    walk stops there with ``early_proven`` set, the post-loop proof is the same
+    statement and skips its second pass, and the desktop checkpoint recovery is
+    skipped because there is proven nothing below to recover. If the probe does
+    NOT prove absence (a missing spelling IS below the tail) it is abandoned after
+    that one attempt and the walk continues exactly as it always did, so every
+    accepted or declined answer and every field it reports agree with the walk —
+    only the bytes a checkpoint-less tail parses differ.
+
     What each guard protects, because two of them look alike:
 
     * The usage SEED's soundness is owned by :func:`usages_since_newest_shrink`,
@@ -4310,6 +4377,15 @@ def read_cold_tail(
     # ``selected_model`` row was met OR the walk reached BOF (``low == 0``).
     selection_seen_rev: list[dict[str, Any]] = []
     selection_settled = False
+    # Set once the whole-journal absence probe has answered (either way): one
+    # attempt is enough, a failed probe never changes how the walk proceeds.
+    probe_done = False
+    # The probe proved every still-missing fact absent from the whole journal, so
+    # the walk stopped below the tail instead of parsing the rest of it.
+    early_proven = False
+    # Bytes the probe actually scanned; what a suffix built on it reports as
+    # ``absence_scan_bytes`` (the proof ran, just earlier than the post-loop one).
+    early_scan_bytes = 0
     try:
         with path.open("rb") as handle:
             handle.seek(0, os.SEEK_END)
@@ -4411,11 +4487,57 @@ def read_cold_tail(
                                 else None
                             ),
                         )
+                    # THE CHECKPOINT-LESS SHORT-CUT (see _EARLY_ABSENCE_PROBE_BYTES).
+                    # The early return above needs every required type MET; a
+                    # journal that carries none of them never gets there and used
+                    # to parse its whole length row by row just to miss them. Once
+                    # the parsed facts are settled (a seed is in hand, or no usage
+                    # row was met) and a probe window of rows has been walked, the
+                    # facts still missing get the SAME absence proof the post-loop
+                    # code runs at the walk's bound — just now, and from the tail
+                    # down so a marker that really is below the tail ends the probe
+                    # on its first windows. A proof that fails simply abandons the
+                    # probe and the walk continues exactly as before.
+                    if (
+                        not probe_done
+                        and low > 0
+                        and (have_seed or not have_usage)
+                        and end - low >= _EARLY_ABSENCE_PROBE_BYTES
+                    ):
+                        probe_done = True
+                        probe_needles: list[bytes] = []
+                        probe_supported = True
+                        for probe_name in checkpoint_types:
+                            if probe_name in checkpoints:
+                                continue
+                            spelling = spellings[probe_name]
+                            if spelling is None:
+                                probe_supported = False
+                                break
+                            probe_needles.extend(spelling)
+                        if probe_supported and not have_usage:
+                            probe_needles.extend(_USAGE_SPELLINGS)
+                        if probe_supported and probe_needles:
+                            probe_longest = max(len(needle) for needle in probe_needles)
+                            probe_end = min(end, low + probe_longest - 1)
+                            probe_start = 0
+                            if known_absent is not None and set(probe_needles) <= known_absent[1]:
+                                probe_start = max(
+                                    0, min(known_absent[0], probe_end) - (probe_longest - 1)
+                                )
+                            if probe_end <= max_scan_bytes and _spellings_absent_backward(
+                                handle, probe_start, probe_end, tuple(probe_needles)
+                            ):
+                                early_proven = True
+                                early_scan_bytes = probe_end - probe_start
+                                stopped = True
+                                break
                 first = False
                 if stopped:
                     break
-            # Here the walk stopped (row bound, or a shrink below a seed) or
-            # the walker ran out (byte bound, or BOF with ``low == 0``).
+            # Here the walk stopped (row bound, a shrink below a seed, or the
+            # whole-journal absence probe) or the walker ran out (byte bound, or
+            # BOF with ``low == 0``).
             bytes_read = end - low
             if low >= end:
                 return decline("empty_tail")
@@ -4441,7 +4563,9 @@ def read_cold_tail(
                     return max(0, min(known_absent[0], scan_end) - (longest - 1))
                 return 0
 
-            scan_start = absence_start(needles)
+            # ``early_proven`` already proved the missing spellings absent from
+            # [0, scan_end), so that proof needs no second pass.
+            scan_start = scan_end if early_proven else absence_start(needles)
             recovery = None
             name = checkpoint_types[0]
             frontend_needles = spellings[name]
@@ -4449,9 +4573,12 @@ def read_cold_tail(
             # before any shrink lets this lookup cross shrinks for order without
             # changing usage; spend must be valid in the tail or still pass its
             # original absence proof, on the original range and cap. Don't
-            # pay for a lookup when the cap already rules that proof out.
+            # pay for a lookup when the cap already rules that proof out, or when
+            # ``early_proven`` proved the checkpoint spelling absent below the
+            # walk's stop — there is then nothing below to recover.
             if (
-                desktop_source is not None
+                not early_proven
+                and desktop_source is not None
                 and have_seed
                 and name in missing
                 and frontend_needles
@@ -4507,7 +4634,7 @@ def read_cold_tail(
                 bytes_read=bytes_read,
                 rows_read=len(parsed),
                 usage_proven_absent=not have_usage,
-                absence_scan_bytes=scan_end - scan_start,
+                absence_scan_bytes=early_scan_bytes if early_proven else scan_end - scan_start,
                 absence_covered_end=low if needles else 0,
                 absence_needles=tuple(needles),
                 recovered_checkpoint=recovery is not None,

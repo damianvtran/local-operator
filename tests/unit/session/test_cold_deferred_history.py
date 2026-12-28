@@ -1618,6 +1618,39 @@ def cold_trace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 
 @pytest.mark.asyncio
+async def test_a_cold_miss_hands_the_record_and_tail_proof_to_one_worker(
+    isolated_config: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A record MISS is ONE ``open_io.offload`` handoff, not two.
+
+    The record lookup and the tail proof that follows a miss read the same
+    metadata path for the same journal witness: run as two sequential offloads
+    the second submit→resume round trip cost 10-330 ms of wall under load for
+    the tail read's ~1 ms of CPU. The combined worker still runs on the same
+    lane, and neither half is handed off on its own any more.
+    """
+    from local_operator.session import open_io
+
+    await seed_journal(isolated_config)
+    names: list[str] = []
+    real = open_io.offload
+
+    async def counting(fn, *args, **kwargs):
+        names.append(getattr(fn, "__name__", str(fn)))
+        return await real(fn, *args, **kwargs)
+
+    monkeypatch.setattr(open_io, "offload", counting)
+    facade = await cold_open(isolated_config, deferred=True)
+    try:
+        assert facade._deferred_history is not None, "premise: the proof filed a record"
+        assert names.count("_cold_record_or_tail_proof") == 1
+        assert "read_cold_metadata" not in names
+        assert "build_cold_tail_metadata" not in names
+    finally:
+        await facade.dispose()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("proof", ["hit", "tail", "none"])
 async def test_cold_trace_discriminates_actual_proof_and_delays(
     isolated_config: Path, monkeypatch: pytest.MonkeyPatch, cold_trace, proof: str

@@ -1234,6 +1234,27 @@ def _accepts_updating(callback: Any) -> bool:
     return any(parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values())
 
 
+def _cold_record_or_tail_proof(
+    witness: ReplayKey, path: Path, stats: dict[str, Any] | None = None
+) -> tuple[ColdMetadata | None, bool]:
+    """The durable record HIT, else the bounded tail proof that files one.
+
+    ONE worker call for both reads. They are two synchronous lookups of the same
+    metadata path for the same journal witness, and running them as two
+    sequential ``open_io.offload`` handoffs made the deferred proof wait for a
+    second submit→resume round trip that measured 10-330 ms of wall under load
+    for the tail read's ~1 ms of CPU. Nothing between them needs the event loop:
+    a HIT is final, and a MISS falls straight into
+    :func:`replay_cache.build_cold_tail_metadata`, which re-validates the journal
+    witness it is handed before filing anything. Returns ``(record, hit)`` so a
+    traced open can still label the phase ``hit`` or ``miss``.
+    """
+    record = read_cold_metadata(path, witness_for(witness))
+    if record is not None:
+        return record, True
+    return build_cold_tail_metadata(witness, path, stats), False
+
+
 class _DeferredHistory:
     """A cold facade that holds its first frame but has read NO message list.
 
@@ -8289,15 +8310,15 @@ class AttachedSession:
         trace = getattr(self, "_cold_open_trace", None)
         if witness is None or path is None:
             return None
-        record = await open_io.offload(read_cold_metadata, path, witness_for(witness))
+        # ONE handoff for the record lookup and the bounded tail proof that follows
+        # a miss (see ``_cold_record_or_tail_proof``): they read the same metadata
+        # path for the same journal witness, and the second submit→resume hop was
+        # queue wait under load, not work.
+        stats: dict[str, Any] | None = {} if trace is not None else None
+        record, hit = await open_io.offload(_cold_record_or_tail_proof, witness, path, stats)
         if trace is not None:
-            trace.fields["metadata_record"] = "hit" if record is not None else "miss"
-        if record is None:
-            # A traced MISS records only the proof's fixed reasons, counts
-            # and times. No stats allocation or lookup clock on untraced opens.
-            stats: dict[str, Any] | None = {} if trace is not None else None
-            record = await open_io.offload(build_cold_tail_metadata, witness, path, stats)
-            if trace is not None and stats is not None:
+            trace.fields["metadata_record"] = "hit" if hit else "miss"
+            if stats:
                 trace.fields.update(stats)
         if record is None:
             return None
