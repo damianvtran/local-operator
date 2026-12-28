@@ -2902,7 +2902,23 @@ class DesktopSessionBridge:
                                 phases["grace_elapsed_ms"] = 0.0
                                 phases["grace_skipped"] = True
                             attach_landed = False
-                            if not task.done():
+                            if owner_lookup_trace is not None:
+                                # The acquire trace freezes the owner lookup
+                                # result at acquire exit. Give the lookup that
+                                # justified the skip a bounded chance to land
+                                # (up to the grace this traced request would
+                                # otherwise have spent) so a fast lookup is
+                                # still attributed (none/record/pid_only) and a
+                                # slow or blocked one stays unknown; the
+                                # untraced open keeps the zero-wait skip.
+                                await owner_lookup_trace.wait_recorded(grace)
+                            if task.done():
+                                attach_landed = (
+                                    not task.cancelled()
+                                    and task.exception() is None
+                                    and bool(task.result())
+                                )
+                            else:
                                 self.read_attach_outran.add(task)
                                 self._read_attach_ownerless_task = task
                         else:
