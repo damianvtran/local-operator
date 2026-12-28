@@ -89,8 +89,7 @@ def test_close_cannot_pull_the_handle_out_from_under_an_in_flight_statement(tmp_
     assert store._conn is None
 
 
-_HAMMER = textwrap.dedent(
-    """
+_HAMMER = textwrap.dedent("""
     import sys, threading, time
 
     from local_operator.providers.usage_cache import UsageCacheStore, account_preflight_key
@@ -129,8 +128,7 @@ _HAMMER = textwrap.dedent(
     for thread in threads:
         thread.join(10)
     print("HAMMER-OK" if not failures else f"HAMMER-ERRORS {failures[:5]}")
-    """
-)
+    """)
 
 
 def test_concurrent_readers_against_a_closer_do_not_segfault(tmp_path):
@@ -144,7 +142,7 @@ def test_concurrent_readers_against_a_closer_do_not_segfault(tmp_path):
         text=True,
         timeout=60,
     )
-    assert proc.returncode == 0, (
-        f"hammer exited {proc.returncode} (negative = killed by signal): {proc.stderr[-800:]}"
-    )
+    assert (
+        proc.returncode == 0
+    ), f"hammer exited {proc.returncode} (negative = killed by signal): {proc.stderr[-800:]}"
     assert "HAMMER-OK" in proc.stdout, proc.stdout[-400:]
