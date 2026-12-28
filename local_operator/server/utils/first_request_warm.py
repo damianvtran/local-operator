@@ -145,3 +145,61 @@ def warm_first_request_dispatch(app: Any, *, cancelled: threading.Event | None =
         warm_route_contexts(app, cancelled=cancelled)
     except Exception:  # noqa: BLE001 — a warm-up must never be the failure
         logger.debug("route-context warm unavailable at startup", exc_info=True)
+
+
+#: Entry points of the import graph a FIRST cold desktop open pulls in lazily.
+#: Measured on a fresh ``lop serve`` (`sys.modules` delta of one open-frame
+#: snapshot, v0.135.4, 51 MB session): 277 modules, ~0.5 s CPU, and the first
+#: snapshot after a daemon (re)start paid it as ~1 s of extra time-to-headers
+#: even for a 268 KB conversation (receipt ``mainHeadersEpochMs -
+#: mainFetchStartEpochMs`` 1040 ms cold vs 25 ms warm). The modules below are
+#: the public entry points of that graph — the rest is transitive — and are
+#: the same ones the cold attach (``AttachedSession.cold``, model selection,
+#: the deferred-history proof) and the open-frame page reader import inside
+#: their hot functions, on whichever thread happens to reach them first.
+_COLD_OPEN_IMPORTS: tuple[str, ...] = (
+    "local_operator.session.attached",
+    "local_operator.session.frontend_state",
+    "local_operator.session.condensed_reader",
+    "local_operator.session.model_selection",
+    "local_operator.session.replay_cache",
+    "local_operator.session.cold_metadata",
+    "local_operator.session.index_read_model",
+    "local_operator.session.transcript_index",
+    "local_operator.session.goal",
+    "local_operator.session.mcp_status",
+    "local_operator.session.roster_sidecar",
+    "local_operator.session.tail_anchor",
+    "local_operator.providers.registry",
+    "local_operator.model.discovery",
+    "local_operator.model.configure",
+    "local_operator.skills",
+    "local_operator.teams",
+    "local_operator.stt",
+    "local_operator.wakes.store",
+    "local_operator.monitors.store",
+)
+
+
+def warm_cold_open_imports(*, cancelled: threading.Event | None = None) -> int:
+    """Import the cold-open import graph on a boot thread; returns how many landed.
+
+    Idempotent and best-effort: every module is a plain import with no startup
+    side effects, a failure is skipped (the open path imports it itself exactly
+    as before), and ``cancelled`` is honoured between modules so shutdown is
+    never held up. Call it BEFORE a first open arrives, on a background worker
+    — never on the event loop, where the import lock and bytecode compilation
+    would delay the very frame they exist to make cheap.
+    """
+    import importlib
+
+    loaded = 0
+    for name in _COLD_OPEN_IMPORTS:
+        if cancelled is not None and cancelled.is_set():
+            break
+        try:
+            importlib.import_module(name)
+            loaded += 1
+        except Exception:  # noqa: BLE001 — a warm-up must never be the failure
+            logger.debug("cold-open import warm skipped %s", name, exc_info=True)
+    return loaded

@@ -37,17 +37,9 @@ from __future__ import annotations
 import json
 import logging
 from bisect import bisect_right
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import (
-    TYPE_CHECKING,
-    Any,
-    Callable,
-    Final,
-    Iterable,
-    Literal,
-    Mapping,
-    Sequence,
-)
+from typing import TYPE_CHECKING, Any, Callable, Final, Literal
 
 from local_operator.harness.rows import is_harness_chrome, is_harness_injection
 from local_operator.session.condensed_projection import is_video_receipt

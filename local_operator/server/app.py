@@ -313,10 +313,16 @@ async def _boot_warmup_coordinator(
             return
         try:
             from local_operator.server.utils.first_request_warm import (
+                warm_cold_open_imports,
                 warm_first_request_dispatch,
             )
 
             warm_first_request_dispatch(app, cancelled=cancelled)
+            # The cold-open import graph too: the first desktop open after a
+            # (re)start otherwise imports it on its own path (~0.5 s CPU).
+            # Same job, after the dispatch warm, so a request that lands early
+            # still finds the route cache and worker backend already built.
+            warm_cold_open_imports(cancelled=cancelled)
         except Exception:  # noqa: BLE001 — a warm-up must never be the failure
             logger.debug("first-request dispatch warm unavailable at startup", exc_info=True)
 

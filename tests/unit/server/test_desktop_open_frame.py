@@ -2676,3 +2676,79 @@ async def test_rows_queued_while_the_companion_correction_awaits_are_answered(
             published = [row["id"] for event in events for row in event["rows"]]
             assert published == ["user01", "ans01"]
             assert bridge._order_pending == {}
+
+
+@pytest.mark.asyncio
+async def test_open_path_refresh_is_priced_against_the_snapshot_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every refresh an open starts while its paint hold is live carries the
+    snapshot budget (``OPEN_FRAME_SNAPSHOT_BUDGET_S``), not the manifest's wait.
+
+    Reverting a call site back to the two-argument ``start_refresh`` would let a
+    stale index start its GIL-holding hydration beside the first frame again;
+    this pins both the helper's two doors and that a real open-frame snapshot
+    under its hold never reaches ``start_refresh`` with the default wait.
+    """
+    from local_operator.server.utils import desktop_sessions as ds
+    from local_operator.session.open_frame import OPEN_FRAME_SNAPSHOT_BUDGET_S
+
+    seen: list[float | None] = []
+    real = ti.start_refresh
+
+    def spy(root: Any, sid: str, *, wait_s: float | None = None) -> Any:
+        seen.append(wait_s)
+        return real(root, sid, **({} if wait_s is None else {"wait_s": wait_s}))
+
+    monkeypatch.setattr(ti, "start_refresh", spy)
+
+    # The helper's doors, on a journal-less id so no state is primed for the
+    # real open below: no hold -> plain two-argument form; live hold or the
+    # frame's own door -> the snapshot budget.
+    door_root = tmp_path / "doors"
+    door_sid = "door00000001"
+    (door_root / "sessions" / door_sid).mkdir(parents=True)
+    ds._start_index_refresh(door_root, door_sid)
+    assert seen[-1] is None
+    door_release = ti.hold_paint(door_root, door_sid)
+    try:
+        ds._start_index_refresh(door_root, door_sid)
+        assert seen[-1] == OPEN_FRAME_SNAPSHOT_BUDGET_S
+        ds._start_index_refresh(door_root, door_sid, snapshot_budget=True)
+        assert seen[-1] == OPEN_FRAME_SNAPSHOT_BUDGET_S
+    finally:
+        door_release()
+
+    async with _Harness(tmp_path / "store") as harness:
+        harness.seed(turns=8)
+        seen.clear()
+        release = ti.hold_paint(harness.root, harness.session_id)
+        try:
+            async with harness.pool.session(harness.session_id, read=True) as bridge:
+                sub = bridge.subscribe(journal_order=True)
+                stream = bridge.events(
+                    sub,
+                    epoch=None,
+                    after_seq=0,
+                    open_frame=True,
+                    condensed=True,
+                    journal_order=True,
+                )
+                try:
+                    for _ in range(6):
+                        frame = await asyncio.wait_for(stream.__anext__(), timeout=10)
+                        kind = getattr(frame, "kind", None) or frame.get("type")
+                        if kind == "snapshot":
+                            break
+                finally:
+                    await stream.aclose()
+            # An open whose page could not carry final coordinates arms the
+            # coalesced correction; let it reach its refresh start while the
+            # hold is still live (a small journal's refresh is payable inside
+            # the snapshot budget and finishes).
+            if bridge._order_correction is not None:
+                await asyncio.wait_for(asyncio.shield(bridge._order_correction), timeout=10)
+            assert seen, "the open frame never touched the refresh path"
+            assert all(wait_s == OPEN_FRAME_SNAPSHOT_BUDGET_S for wait_s in seen)
+        finally:
+            release()

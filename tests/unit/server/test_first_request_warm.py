@@ -187,6 +187,37 @@ def test_first_request_dispatch_warm_is_inert_without_a_lazy_route_cache() -> No
     warm_first_request_dispatch(plain)
 
 
+def test_cold_open_import_warm_loads_the_first_open_graph() -> None:
+    """The first cold desktop open must find its lazy modules already imported."""
+    assert first_request_warm.warm_cold_open_imports() == len(first_request_warm._COLD_OPEN_IMPORTS)
+    for name in first_request_warm._COLD_OPEN_IMPORTS:
+        assert name in sys.modules
+
+
+def test_cold_open_import_warm_is_best_effort_and_cancellable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failing module is skipped, other modules still load, and cancel stops it."""
+    calls: list[str] = []
+    real_import = importlib.import_module
+
+    def failing_import(name: str, *args: Any, **kwargs: Any) -> Any:
+        calls.append(name)
+        if name == first_request_warm._COLD_OPEN_IMPORTS[0]:
+            raise ImportError("boom")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(importlib, "import_module", failing_import)
+    loaded = first_request_warm.warm_cold_open_imports()
+    assert loaded == len(first_request_warm._COLD_OPEN_IMPORTS) - 1
+    assert calls[0] == first_request_warm._COLD_OPEN_IMPORTS[0]
+    cancelled = threading.Event()
+    cancelled.set()
+    calls.clear()
+    assert first_request_warm.warm_cold_open_imports(cancelled=cancelled) == 0
+    assert calls == []
+
+
 def test_route_context_warm_stops_between_routers_when_cancelled() -> None:
     """Cancellation (daemon shutdown) is honoured between routers, not after all."""
     builds: list[str] = []

@@ -6624,7 +6624,23 @@ def refresh_deferred(config_dir: str | Path, session_id: str) -> bool:
     return _key(config_dir, session_id) in _DEFERRED
 
 
-def refresh_paused_for_paint(config_dir: str | Path, session_id: str) -> bool:
+def paint_hold_live(config_dir: str | Path, session_id: str) -> bool:
+    """Whether a desktop first-frame paint hold is live for this session.
+
+    The route takes it from its entry until the snapshot frame is written, so
+    while it is held any refresh a bridge starts from the open path is priced
+    against that frame's own budget (``OPEN_FRAME_SNAPSHOT_BUDGET_S``), not the
+    manifest's longer first-paint wait. One dict lookup.
+    """
+    return bool(_PAINT_HOLDS.get(_key(config_dir, session_id)))
+
+
+def refresh_paused_for_paint(
+    config_dir: str | Path,
+    session_id: str,
+    *,
+    wait_s: float = _FIRST_PAINT_WAIT_S,
+) -> bool:
     """Whether awaiting this session's refresh from inside its own open is futile.
 
     :func:`refresh_deferred`, plus the case "ITS OWN OPEN TOO" created: a refresh
@@ -6640,6 +6656,16 @@ def refresh_paused_for_paint(config_dir: str | Path, session_id: str) -> bool:
     :func:`scan_payable_in_budget` says no first-paint wait could have paid for
     (a payable scan never pauses, and waiting on it still pays). Loop thread; two
     ``stat`` calls, and only while this session holds a paint.
+
+    ``wait_s`` IS THE BUDGET THE CALLER ACTUALLY HAS. It defaults to the
+    manifest's ``_FIRST_PAINT_WAIT_S`` (0.2 s); the desktop event stream's
+    snapshot budget is ``open_frame.OPEN_FRAME_SNAPSHOT_BUDGET_S`` (0.12 s) and
+    it passes that, because a hydration or scan priced payable against 0.2 s
+    can still be impossible to land inside 0.12 s -- the wait would burn the
+    snapshot's whole budget for the same ``building`` frame, and the refresh
+    would start its GIL-heavy decode beside the frame being built. Same
+    predicate, same constants, only the wait it is priced against is the
+    caller's own.
     """
     if refresh_deferred(config_dir, session_id):
         return True
@@ -6659,11 +6685,16 @@ def refresh_paused_for_paint(config_dir: str | Path, session_id: str) -> bool:
         has_previous=has_previous,
         rederive_bytes=rederive,
         hydration_bytes=hydration,
-        wait_s=_FIRST_PAINT_WAIT_S,
+        wait_s=wait_s,
     )
 
 
-def _defer_for_paint(config_dir: str | Path, session_id: str) -> asyncio.Event | None:
+def _defer_for_paint(
+    config_dir: str | Path,
+    session_id: str,
+    *,
+    wait_s: float = _FIRST_PAINT_WAIT_S,
+) -> asyncio.Event | None:
     """The hold event a NEW refresh must wait on, or ``None`` to start now.
 
     Decided synchronously when the task is created, so :func:`refresh_deferred`
@@ -6708,7 +6739,7 @@ def _defer_for_paint(config_dir: str | Path, session_id: str) -> asyncio.Event |
         has_previous=has_previous,
         rederive_bytes=rederive,
         hydration_bytes=hydration,
-        wait_s=_FIRST_PAINT_WAIT_S,
+        wait_s=wait_s,
     ):
         return None
     return entry[1]
@@ -7178,7 +7209,12 @@ def arm_refresh(config_dir: str | Path, session_id: str) -> "asyncio.Task[Any] |
     return task
 
 
-def start_refresh(config_dir: str | Path, session_id: str) -> "tuple[asyncio.Task[Any], bool]":
+def start_refresh(
+    config_dir: str | Path,
+    session_id: str,
+    *,
+    wait_s: float | None = None,
+) -> "tuple[asyncio.Task[Any], bool]":
     """Start (or join) the background refresh for one session.
 
     Single-flight per session, with the strong reference asyncio tasks need —
@@ -7226,7 +7262,11 @@ def start_refresh(config_dir: str | Path, session_id: str) -> "tuple[asyncio.Tas
                 return proxy, False
 
     previous_index = _PREVIOUS_INDEX.get()
-    hold = _defer_for_paint(config_dir, session_id)
+    hold = _defer_for_paint(
+        config_dir,
+        session_id,
+        wait_s=_FIRST_PAINT_WAIT_S if wait_s is None else wait_s,
+    )
     if hold is not None:
         _DEFERRED.add(key)
 
