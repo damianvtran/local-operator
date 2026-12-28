@@ -9,5 +9,9 @@
   "relay.chart.right_axis": "{label} · 오른쪽 축",
   "relay.chart.role": "차트",
   "relay.chart.share": "전체의 {share}",
+  "relay.chart.timeline_data": "타임라인 데이터",
+  "relay.chart.timeline_date": "날짜",
+  "relay.chart.timeline_details": "세부 정보",
+  "relay.chart.timeline_event": "이벤트",
   "relay.chart.total": "합계"
 }

@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ar",
   "namespace": "relay.chart",
-  "history_sha256": "1bc41a5d8430158bdc7106a26864da5c5d8bb1ef95d510ea11f1506557a7c4dd",
+  "history_sha256": "2a3d0da58e164b6f54d921b3bab8bb4776fe7b6c64daf7cdc433dad21f4e30e7",
   "entries": [
     {
       "locale": "ar",
@@ -22,6 +22,26 @@
       },
       "status": "passed",
       "note": "Idiomatic native audit pass for ar/ko/pt/uk expansion (session d500b4018780): translated by openrouter/anthropic/claude-sonnet-5.5; primary audit by openrouter/openai/gpt-6.1-sol, all BLOCKER/MAJOR findings remediated and verified 0 errors. Key parity 11 keys vs en; target sha256 29b7849259bfc22a…"
+    },
+    {
+      "locale": "ar",
+      "namespace": "relay.chart",
+      "source_sha256": "07061db32daf6e9b3df9e27a10901c8963705621a9026c8cfa427fbc97be2f34",
+      "translator": {
+        "agent": "i18n-translator (session ada6e1988717)",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "date": "2026-12-27"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (session f9632acd38f6)",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "date": "2026-12-27",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "Independent audit PASS, 4 relay.chart.timeline_* keys (ar). Translator session ada6e1988717 (i18n-translator) vs independent auditor session f9632acd38f6 (i18n-auditor): distinct agents, 0 strings edited by auditor, reasoning only/no MT, both model openrouter/moonshotai/kimi-k3.2-flash. Read glossary.md + style-guides/ar.md + en source/context. Checked meaning, disclosure vs header register, cell_len data/date/details/event=20/7/8/5 (max 20; caps 28/16/16/16), NFC, no BOM/bidi/quotes, key parity, +4/-0 diff only. view_timeline term 'الجدول الزمني' (also binding_show_timeline) is idiomatic MSA for timeline and natural for an event chronology, consistent across product and distinct from chart 'المخطط'. 'بيانات الجدول الزمني' has correct إضافة (indef بيانات + def الجدول الزمني, parallel to 'بيانات المخطط'). Definite headers per ar guide: 'التاريخ', 'الحدث' (natural event), pl 'التفاصيل' (bridge details). Standard Arabic letters."
     }
   ]
 }

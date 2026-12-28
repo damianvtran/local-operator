@@ -9,5 +9,9 @@
   "relay.chart.right_axis": "{label} · eje derecho",
   "relay.chart.role": "gráfico",
   "relay.chart.share": "{share} del total",
+  "relay.chart.timeline_data": "Datos de la cronología",
+  "relay.chart.timeline_date": "Fecha",
+  "relay.chart.timeline_details": "Detalles",
+  "relay.chart.timeline_event": "Evento",
   "relay.chart.total": "Total"
 }
