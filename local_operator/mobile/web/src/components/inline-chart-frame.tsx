@@ -165,8 +165,9 @@ export type DataTable = {
 	/** Optional per-column emphasis (series `highlightSeries`). */
 	highlightColumns?: boolean[];
 	rows: { label?: string; cells: string[]; highlight?: boolean }[];
-	/** Prose columns (timelines) align start and wrap anywhere instead of
-	 * numeric end-aligned nowrap cells, keeping narrow tables inside the column. */
+	/** Prose columns (timelines) align start and wrap anywhere in a fixed-layout
+	 * table with explicit column shares, instead of numeric end-aligned nowrap
+	 * cells, keeping narrow tables inside the column without starving dates. */
 	textColumns?: boolean;
 	/** Overrides the highlighted-row summary caption when provided (`""` hides it). */
 	caption?: string;
@@ -215,6 +216,14 @@ export function ChartBlock({ title, table, toggleLabel, children }: {
 		.map((row) => row.label ?? row.cells.join(", "));
 	const emphasisedColumns = table.columns.filter((_, i) => table.highlightColumns?.[i]);
 	const emphasisedText = table.caption ?? [...emphasised, ...emphasisedColumns].join(", ");
+	const hasCorner = table.rows.some((row) => row.label !== undefined);
+	// Timeline (corner Date + Event/Details) gets fixed shares so long Details
+	// prose cannot starve Date into mid-year breaks; other prose tables keep
+	// `table-fixed`'s equal distribution. Literal classes only: Tailwind v4
+	// scans source text and never emits interpolated `w-[${n}%]` strings.
+	const textColWidths = table.textColumns && hasCorner && table.columns.length === 2
+		? ["w-[25%]", "w-[30%]", "w-[45%]"]
+		: null;
 	return (
 		// 16px margin + the transcript's 8px gap = the 24px block rhythm. No card,
 		// border or fill: the chart sits on the message ground (spec §1), so the
@@ -225,7 +234,7 @@ export function ChartBlock({ title, table, toggleLabel, children }: {
 			<button type="button" aria-expanded={open} aria-controls={tableId} onClick={() => setOpen(!open)}
 				className="mt-3 inline-flex min-h-11 items-center gap-1 rounded-sm text-meta text-ink-muted focus-visible:outline-accent">
 				{toggleLabel ?? messageRuntime.t("relay.chart.data_toggle")}
-				<svg aria-hidden="true" viewBox="0 0 12 12" className={`size-3 transition-transform duration-120 motion-reduce:transition-none ${open ? "rotate-180" : ""}`}>
+				<svg aria-hidden="true" viewBox="0 0 12 12" className={`size-3 shrink-0 transition-transform duration-120 motion-reduce:transition-none ${open ? "rotate-180" : ""}`}>
 					<path d="M3 4.5 6 7.5 9 4.5" className="fill-none stroke-current" strokeWidth={1.5} strokeLinecap="round" strokeLinejoin="round" />
 				</svg>
 			</button>
@@ -234,23 +243,24 @@ export function ChartBlock({ title, table, toggleLabel, children }: {
 			<div id={tableId} hidden={!open} className={wide ? "mt-2 overflow-x-auto rounded-sm focus-visible:outline-accent" : "mt-2 min-w-0"} {...(wide ? {
 				role: "region", "aria-labelledby": titleId, tabIndex: 0,
 			} : {})}>
-				<table ref={tableRef} aria-labelledby={titleId} className={`${wide ? "w-max min-w-full" : "w-full"} border-collapse text-meta`}>
+				<table ref={tableRef} aria-labelledby={titleId} className={`${wide ? "w-max min-w-full" : "w-full"}${table.textColumns ? " table-fixed" : ""} border-collapse text-meta`}>
 					{emphasisedText && <caption className="sr-only">{emphasisedText}</caption>}
+					{textColWidths && <colgroup>{textColWidths.map((w, i) => <col key={i} className={w} />)}</colgroup>}
 					<thead className="text-ink-muted">
 						<tr className="h-7">
-							{table.rows.some((row) => row.label !== undefined) && <th scope="col" className="px-2 text-start font-medium wrap-anywhere"><bdi>{table.corner ?? ""}</bdi></th>}
+							{hasCorner && <th scope="col" className={`px-2 ${table.textColumns ? "py-1.5 align-top " : ""}text-start font-medium wrap-anywhere`}><bdi>{table.corner ?? ""}</bdi></th>}
 							{table.columns.map((column, i) => <th key={i} scope="col" data-highlighted={table.highlightColumns?.[i] ? "" : undefined}
-								className={`px-2 ${table.textColumns ? "text-start" : "text-end"} wrap-anywhere ${table.highlightColumns?.[i] ? "font-semibold text-ink" : "font-medium"}`}><bdi>{column}</bdi></th>)}
+								className={`px-2 ${table.textColumns ? "py-1.5 align-top text-start" : "text-end"} wrap-anywhere ${table.highlightColumns?.[i] ? "font-semibold text-ink" : "font-medium"}`}><bdi>{column}</bdi></th>)}
 						</tr>
 					</thead>
 					<tbody>
 						{table.rows.map((row, i) => (
 							<tr key={i} data-highlighted={row.highlight ? "" : undefined}
 								className={`h-7 border-t border-hairline ${row.highlight ? "font-semibold" : ""}`}>
-								{row.label !== undefined && <th scope="row" className={`px-2 text-start wrap-anywhere ${row.highlight ? "font-semibold text-ink" : "font-normal text-ink-muted"}`}><bdi>{row.label}</bdi></th>}
+								{row.label !== undefined && <th scope="row" className={`px-2 ${table.textColumns ? "py-1.5 align-top " : ""}text-start wrap-anywhere ${row.highlight ? "font-semibold text-ink" : "font-normal text-ink-muted"}`}><bdi>{row.label}</bdi></th>}
 								{row.cells.map((cell, j) => <td key={j} data-highlighted={row.highlight ? "" : undefined}
 									className={table.textColumns
-										? `px-2 text-start wrap-anywhere ${row.highlight ? "font-semibold" : "font-normal"}`
+										? `px-2 py-1.5 align-top text-start wrap-anywhere ${row.highlight ? "font-semibold" : "font-normal"}`
 										: `px-2 text-end tabular-nums whitespace-nowrap ${row.highlight ? "font-semibold" : ""}`}><bdi>{cell}</bdi></td>)}
 							</tr>
 						))}

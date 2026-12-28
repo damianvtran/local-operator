@@ -8,6 +8,7 @@
  * and every cell wraps anywhere, so 320px never scrolls sideways and
  * `ChartBlock`'s measured `wide` rail stays inactive.
  */
+import { useId } from "react";
 import type { Timeline } from "../inline-ui-parts";
 import { messageRuntime, useLocaleSnapshot } from "../store";
 import { ChartBlock, type DataTable } from "./inline-chart-frame";
@@ -20,15 +21,21 @@ export function InlineTimeline({ value }: { value: Timeline }) {
 	const highlightLabels = [...new Set(
 		value.events.filter(e => hlSet.has(e.label.trim())).map(e => e.label),
 	)];
+	const hasMatchedHighlight = highlightLabels.length > 0;
+	// `caption` names the highlighted milestones (never row keys, which are
+	// dates here); `""` suppresses the generic caption when none matched. The
+	// same summary also describes the rail `<ol>` directly, because `<caption>`
+	// lives inside the collapsed `hidden` table panel where AT cannot reach it
+	// as the list's own description unless referenced from outside it.
+	const highlightSummary = hasMatchedHighlight
+		? new Intl.ListFormat(locale, { type: "unit", style: "short" }).format(highlightLabels)
+		: "";
+	const hlSummaryId = useId();
 	const table: DataTable = {
 		corner: t("relay.chart.timeline_date"),
 		columns: [t("relay.chart.timeline_event"), t("relay.chart.timeline_details")],
 		textColumns: true,
-		// `caption` names the highlighted milestones (never row keys, which are
-		// dates here); `""` suppresses the generic caption when none matched.
-		caption: highlightLabels.length
-			? new Intl.ListFormat(locale, { type: "unit", style: "short" }).format(highlightLabels)
-			: "",
+		caption: highlightSummary,
 		rows: value.events.map(e => ({
 			label: e.date,
 			cells: [e.label, e.description?.trim() ? e.description : ""],
@@ -38,35 +45,38 @@ export function InlineTimeline({ value }: { value: Timeline }) {
 	return (
 		<ChartBlock title={value.title} toggleLabel={t("relay.chart.timeline_data")} table={table}>
 			{({ titleId }) => (
-				<ol aria-labelledby={titleId} className="mt-2 min-w-0 list-none ps-0">
-					{value.events.map((event, index) => {
-						const hl = hlSet.has(event.label.trim());
-						const last = index === value.events.length - 1;
-						return (
-							<li key={index} data-highlighted={hl ? "" : undefined} className="flex min-w-0 items-stretch gap-3">
-								<div aria-hidden="true" className="flex w-4 shrink-0 flex-col items-center self-stretch">
-									<div className="mt-[3px] flex size-3 shrink-0 items-center justify-center">
-										<div className={hl ? "size-3 rounded-full bg-accent" : "size-2 rounded-full bg-ink-muted"} />
+				<>
+					{hasMatchedHighlight ? <span id={hlSummaryId} className="sr-only">{highlightSummary}</span> : null}
+					<ol aria-labelledby={titleId} aria-describedby={hasMatchedHighlight ? hlSummaryId : undefined} className="mt-2 min-w-0 list-none ps-0">
+						{value.events.map((event, index) => {
+							const hl = hlSet.has(event.label.trim());
+							const last = index === value.events.length - 1;
+							return (
+								<li key={index} data-highlighted={hl ? "" : undefined} className="flex min-w-0 items-stretch gap-3">
+									<div aria-hidden="true" className="flex w-4 shrink-0 flex-col items-center self-stretch">
+										<div className="mt-[3px] flex size-3 shrink-0 items-center justify-center">
+											<div className={hl ? "size-3 rounded-full bg-accent" : "size-2 rounded-full bg-ink-muted"} />
+										</div>
+										{last ? null : <div className="mt-1 w-px flex-1 bg-hairline" />}
 									</div>
-									{last ? null : <div className="mt-1 w-px flex-1 bg-hairline" />}
-								</div>
-								{/* Spacing lives on the content column (never on `<li>`) so the
-								    rail column stretches unbroken across the 20px inter-item gap. */}
-								<div className={last ? "min-w-0 flex-1" : "min-w-0 flex-1 pb-5"}>
-									<p className={hl ? "text-start text-meta font-medium text-ink wrap-anywhere" : "text-start text-meta text-ink-muted wrap-anywhere"}>
-										<bdi>{event.date}</bdi>
-									</p>
-									<p className={hl ? "mt-0.5 text-start text-body-sm font-semibold text-accent wrap-anywhere" : "mt-0.5 text-start text-body-sm font-medium text-ink wrap-anywhere"}>
-										<bdi>{event.label}</bdi>
-									</p>
-									{event.description?.trim() ? (
-										<p className="mt-1 text-start text-body-sm text-ink-muted wrap-anywhere"><bdi>{event.description}</bdi></p>
-									) : null}
-								</div>
-							</li>
-						);
-					})}
-				</ol>
+									{/* Spacing lives on the content column (never on `<li>`) so the
+									    rail column stretches unbroken across the 20px inter-item gap. */}
+									<div className={last ? "min-w-0 flex-1" : "min-w-0 flex-1 pb-5"}>
+										<p className={hl ? "text-start text-meta font-medium text-ink wrap-anywhere" : "text-start text-meta text-ink-muted wrap-anywhere"}>
+											<bdi>{event.date}</bdi>
+										</p>
+										<p className={hl ? "mt-0.5 text-start text-body-sm font-semibold text-accent wrap-anywhere" : "mt-0.5 text-start text-body-sm font-medium text-ink wrap-anywhere"}>
+											<bdi>{event.label}</bdi>
+										</p>
+										{event.description?.trim() ? (
+											<p className="mt-1 text-start text-body-sm text-ink-muted wrap-anywhere"><bdi>{event.description}</bdi></p>
+										) : null}
+									</div>
+								</li>
+							);
+						})}
+					</ol>
+				</>
 			)}
 		</ChartBlock>
 	);

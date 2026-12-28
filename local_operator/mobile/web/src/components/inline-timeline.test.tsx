@@ -1775,16 +1775,43 @@ describe("InlineTimeline component", () => {
 		expect(within(table).getAllByRole("columnheader").map(th => th.textContent)).toEqual([
 			"Date", "Event", "Details",
 		]);
+		// Fixed layout + literal <colgroup> shares keep Date from being starved by
+		// long Details prose, while staying inside the wrapper (no sideways rail).
+		expect(table.classList.contains("w-full")).toBe(true);
+		expect(table.classList.contains("table-fixed")).toBe(true);
+		expect(table.className).not.toContain("w-max");
+		expect(panel.className).not.toContain("overflow-x-auto");
+		const cols = Array.from(table.querySelectorAll("colgroup > col"));
+		expect(cols).toHaveLength(3);
+		const shares = cols.map(col => {
+			const m = col.className.match(/^w-\[(\d+)%\]$/);
+			expect(m, `literal width class on <col>: ${col.className}`).not.toBeNull();
+			return Number(m![1]);
+		});
+		expect(shares.reduce((a, b) => a + b, 0)).toBe(100);
 		const rows = within(table).getAllByRole("row").slice(1);
 		expect(rows).toHaveLength(3);
 		expect(within(rows[1]).getByText("Factory Act").closest("td")?.className).toContain("font-semibold");
 		expect(rows[1].getAttribute("data-highlighted")).toBe("");
+		for (const th of table.querySelectorAll("th")) {
+			expect(th.className).toContain("py-1.5");
+			expect(th.className).toContain("align-top");
+			expect(th.className).toContain("wrap-anywhere");
+		}
+		for (const th of table.querySelectorAll('tbody th[scope="row"]')) {
+			expect(th.classList.contains("py-1.5")).toBe(true);
+			expect(th.classList.contains("align-top")).toBe(true);
+		}
 		for (const td of table.querySelectorAll("td")) {
+			expect(td.className).toContain("py-1.5");
+			expect(td.className).toContain("align-top");
 			expect(td.className).toContain("text-start");
 			expect(td.className).toContain("wrap-anywhere");
 			expect(td.className).not.toContain("whitespace-nowrap");
 			expect(td.className).not.toContain("text-end");
 		}
+		// Chevron keeps its 12×12 square even when the label wraps at 200% text scale.
+		expect(toggle.querySelector("svg")?.classList.contains("shrink-0")).toBe(true);
 		// sr-only caption names the highlighted milestone labels, not dates.
 		expect(table.querySelector("caption")?.textContent).toBe("Factory Act");
 
@@ -1797,6 +1824,65 @@ describe("InlineTimeline component", () => {
 		render(<InlineTimeline value={{ ...sample, highlight: ["Not here"] }} />);
 		fireEvent.click(screen.getByRole("button", { name: "Timeline data" }));
 		expect(document.querySelector("caption")).toBeNull();
+	});
+
+	it("describes the rail list with matched highlight labels in an sr-only node outside the collapsed table", () => {
+		const value: Timeline = {
+			...sample,
+			highlight: ["Factory Act", "Welfare laws", "Factory Act", "Not An Event"],
+		};
+		const { container } = render(<InlineTimeline value={value} />);
+		const list = screen.getByRole("list", { name: sample.title });
+		const descId = list.getAttribute("aria-describedby");
+		expect(descId).toBeTruthy();
+		const desc = document.getElementById(descId!)!;
+		expect(desc).not.toBeNull();
+		expect(desc.tagName).toBe("SPAN");
+		expect(desc.classList.contains("sr-only")).toBe(true);
+		// Sibling of <ol>, never inside ChartBlock's hidden table wrapper.
+		expect(desc.parentElement).toBe(list.parentElement);
+		expect(list.contains(desc)).toBe(false);
+		expect(desc.closest("[hidden]")).toBeNull();
+		// Names only matched highlighted labels (deduped, localized list), never dates or misses.
+		const expectedSummary = new Intl.ListFormat("en", { type: "unit", style: "short" }).format(["Factory Act", "Welfare laws"]);
+		expect(desc.textContent).toBe(expectedSummary);
+		expect(desc.textContent).toContain("Factory Act");
+		expect(desc.textContent).toContain("Welfare laws");
+		expect(desc.textContent).not.toContain("Not An Event");
+		expect(desc.textContent).not.toContain("Steam power");
+		expect(desc.textContent).not.toContain("1883");
+
+		const toggle = screen.getByRole("button", { name: "Timeline data" });
+		const panel = document.getElementById(toggle.getAttribute("aria-controls")!)!;
+		expect(panel.hidden).toBe(true);
+		fireEvent.click(toggle);
+		expect(panel.hidden).toBe(false);
+		expect(list.getAttribute("aria-describedby")).toBe(descId);
+		expect(document.getElementById(descId!)?.closest("[hidden]")).toBeNull();
+		fireEvent.click(toggle);
+		expect(panel.hidden).toBe(true);
+		expect(list.getAttribute("aria-describedby")).toBe(descId);
+		expect(desc.closest("[hidden]")).toBeNull();
+		// Every aria-describedby token on the timeline resolves to a real element.
+		for (const el of Array.from(container.querySelectorAll("[aria-describedby]"))) {
+			for (const id of (el.getAttribute("aria-describedby") ?? "").split(/\s+/).filter(Boolean)) {
+				expect(document.getElementById(id)).not.toBeNull();
+			}
+		}
+	});
+
+	it("omits aria-describedby and the summary node for unmatched-only or absent highlight", () => {
+		for (const value of [
+			{ ...sample, highlight: ["Not An Event", "Also missing"] },
+			{ type: "timeline", title: sample.title, events: sample.events } as Timeline,
+		]) {
+			const { unmount } = render(<InlineTimeline value={value} />);
+			const list = screen.getByRole("list", { name: sample.title });
+			expect(list.hasAttribute("aria-describedby")).toBe(false);
+			expect(list.getAttribute("aria-describedby")).toBeNull();
+			expect(list.previousElementSibling).toBeNull();
+			unmount();
+		}
 	});
 
 	it("wraps 64-char unbroken dates/labels and 256-char descriptions with zero horizontal scrollers", () => {
@@ -1845,12 +1931,21 @@ describe("InlineTimeline component", () => {
 		const toggle = screen.getByRole("button", { name: "Chart data" });
 		fireEvent.click(toggle);
 		const table = screen.getByRole("table");
+		// Numeric tables keep auto layout, no prose <colgroup>, and compact `px-2` cells.
+		expect(table.classList.contains("table-fixed")).toBe(false);
+		expect(table.querySelector("colgroup")).toBeNull();
 		const ths = within(table).getAllByRole("columnheader");
 		expect(ths[ths.length - 1].className).toContain("text-end");
 		const td = table.querySelector("td")!;
 		expect(td.className).toContain("text-end");
 		expect(td.className).toContain("tabular-nums");
 		expect(td.className).toContain("whitespace-nowrap");
+		expect(td.classList.contains("py-1.5")).toBe(false);
+		expect(td.classList.contains("align-top")).toBe(false);
+		for (const cell of table.querySelectorAll("th")) {
+			expect(cell.classList.contains("py-1.5")).toBe(false);
+			expect(cell.classList.contains("align-top")).toBe(false);
+		}
 	});
 });
 
