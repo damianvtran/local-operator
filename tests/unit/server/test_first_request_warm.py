@@ -45,6 +45,32 @@ def _query_app() -> FastAPI:
     return app
 
 
+def _included_router(app: FastAPI) -> Any:
+    """The app's included-router object — the one carrying fastapi's lazy cache."""
+    included = [
+        route
+        for route in app.router.routes
+        if callable(getattr(route, "effective_candidates", None))
+    ]
+    assert len(included) == 1, included
+    return included[0]
+
+
+def _cached_contexts(included: Any) -> list[Any]:
+    """Effective contexts the router's cached candidates already hold; builds nothing.
+
+    Reads the router's own cache instead of asking fastapi to resolve contexts, so a
+    cold candidate counts as ``None`` rather than being built by the read. Covers both
+    fastapi layouts: the cached list holds the contexts directly (<= 0.143) or holds a
+    candidate wrapper whose ``.context`` is built on first use (0.169+).
+    """
+    held_contexts: list[Any] = []
+    for candidate in list(getattr(included, "_effective_candidates", None) or []):
+        held = getattr(candidate, "context", candidate)
+        held_contexts.append(held if getattr(held, "dependant", None) is not None else None)
+    return held_contexts
+
+
 @pytest.mark.asyncio
 async def test_route_context_warm_runs_on_a_worker_thread_while_the_loop_ticks() -> None:
     """The build happens off the event-loop thread and never blocks the loop."""
@@ -83,44 +109,34 @@ async def test_route_context_warm_runs_on_a_worker_thread_while_the_loop_ticks()
 
 
 @pytest.mark.asyncio
-async def test_route_context_warm_builds_the_real_lazy_cache_once(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_route_context_warm_builds_the_real_lazy_cache_once() -> None:
     """The warm fills fastapi's included-router cache; the cache version matches."""
     app = _query_app()
-    included = [route for route in app.router.routes if hasattr(route, "effective_candidates")]
-    assert len(included) == 1
-    builder: Any = included[0]
+    builder = _included_router(app)
+    assert _cached_contexts(builder) == [], "a fresh included router must start cold"
     assert builder._effective_candidates_version != builder.original_router._get_routes_version()
 
     built = warm_route_contexts(app)
 
     assert built == 1
     assert builder._effective_candidates_version == builder.original_router._get_routes_version()
+    warmed = _cached_contexts(builder)
+    assert len(warmed) == 1 and warmed[0] is not None, "warm did not build the route context"
+    assert warmed[0].dependant is not None
     # A second pass is a plain cache read: same build count, nothing rebuilt.
     assert warm_route_contexts(app) == 1
+    assert _cached_contexts(builder)[0] is warmed[0]
 
 
 @pytest.mark.asyncio
-async def test_a_request_after_the_warm_does_not_rebuild_route_contexts(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Post-warm, the request path only reads the built dependants (no get_dependant)."""
-    import fastapi.routing as fastapi_routing
-
-    calls: list[Any] = []
-    real_get_dependant = fastapi_routing.get_dependant
-
-    def counting_get_dependant(**kwargs: Any) -> Any:
-        calls.append(kwargs.get("path"))
-        return real_get_dependant(**kwargs)
-
-    monkeypatch.setattr(fastapi_routing, "get_dependant", counting_get_dependant)
+async def test_a_request_after_the_warm_does_not_rebuild_route_contexts() -> None:
+    """The warm fills fastapi's lazy cache; the request after finds it and builds nothing."""
     app = _query_app()
-    after_routes_registered = len(calls)
-    warm_route_contexts(app)
-    after_warm = len(calls)
-    assert after_warm > after_routes_registered, "warm did not build the lazy route context"
+    included = _included_router(app)
+    assert warm_route_contexts(app) >= 1
+    warmed = _cached_contexts(included)
+    assert len(warmed) == 1 and warmed[0] is not None, "warm did not build the lazy route context"
+    candidates = included._effective_candidates
 
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://probe.test"
@@ -129,26 +145,19 @@ async def test_a_request_after_the_warm_does_not_rebuild_route_contexts(
 
     assert response.status_code == 200
     assert response.json() == {"item_id": "abc", "limit": 3}
-    assert len(calls) == after_warm, "the request rebuilt dependants the warm had built"
+    after = _cached_contexts(included)
+    assert (
+        len(after) == 1 and after[0] is warmed[0]
+    ), "the request rebuilt the route context the warm had built"
+    assert included._effective_candidates is candidates
 
 
 @pytest.mark.asyncio
-async def test_without_the_warm_the_first_request_pays_the_lazy_build(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Negative control: cold, the same request does build the router's dependants."""
-    import fastapi.routing as fastapi_routing
-
-    calls: list[Any] = []
-    real_get_dependant = fastapi_routing.get_dependant
-
-    def counting_get_dependant(**kwargs: Any) -> Any:
-        calls.append(kwargs.get("path"))
-        return real_get_dependant(**kwargs)
-
-    monkeypatch.setattr(fastapi_routing, "get_dependant", counting_get_dependant)
+async def test_without_the_warm_the_first_request_builds_the_route_context() -> None:
+    """Negative control: cold, the same request is what builds the router's context."""
     app = _query_app()
-    cold = len(calls)
+    included = _included_router(app)
+    assert _cached_contexts(included) == [], "a fresh included router must start cold"
 
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://probe.test"
@@ -156,7 +165,8 @@ async def test_without_the_warm_the_first_request_pays_the_lazy_build(
         response = await client.get("/probe/abc?limit=3")
 
     assert response.status_code == 200
-    assert len(calls) > cold, "cold request did not hit the lazy route-context build"
+    built = _cached_contexts(included)
+    assert len(built) == 1 and built[0] is not None, "cold request did not build the route context"
 
 
 def test_threadpool_backend_warm_makes_anyio_asyncio_backend_resident() -> None:
