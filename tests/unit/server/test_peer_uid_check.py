@@ -2,7 +2,8 @@
 
 What these pin, and why each matters:
 
-* the per-connection decision (same user admitted, foreign refused, root only
+* the per-connection decision (same user admitted, foreign refused with 403,
+  unknown owner refused with retryable 503 ``peer_uid_unknown``, root only
   where the kernel can attribute it, error -> one retry -> refuse) with injected
   lookups, so every branch runs on every OS, plus the flood/burst properties
   (hint lane ahead of slow scans, slot waiting, abandoned scans stopped);
@@ -110,6 +111,33 @@ def test_refusal_log_is_rate_limited_per_uid(caplog: pytest.LogCaptureFixture) -
     assert sum("refused a loopback connection" in r.message for r in caplog.records) == 1
 
 
+def test_suppressed_refusals_are_counted_in_the_next_log_line(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.WARNING, logger=LOGGER)
+    gate = _enforcing(FakeLookup(MY_UID + 1000))
+    key = str(MY_UID + 1000)
+
+    def lines() -> list[str]:
+        return [r.message for r in caplog.records if "refused a loopback connection" in r.message]
+
+    for _ in range(4):  # one logged, three suppressed inside the interval
+        assert not _check(gate).admit
+    assert len(lines()) == 1 and "suppressed" not in lines()[0]
+
+    gate._last_logged[key] = time.monotonic() - pc.REFUSAL_LOG_INTERVAL_S
+    assert not _check(gate).admit
+    assert len(lines()) == 2
+    assert "3 repeats suppressed since the last line" in lines()[1], lines()[1]
+
+    # The counter resets once reported: a single suppressed repeat is singular.
+    assert not _check(gate).admit
+    gate._last_logged[key] = time.monotonic() - pc.REFUSAL_LOG_INTERVAL_S
+    assert not _check(gate).admit
+    assert len(lines()) == 3
+    assert "1 repeat suppressed since the last line" in lines()[2], lines()[2]
+
+
 def test_root_is_admitted_only_where_the_mechanism_can_see_root() -> None:
     # Linux: uid 0 is positively attributed and admitted (manager decision 1).
     assert _check(_enforcing(FakeLookup(0, admits_root=True))).admit
@@ -122,11 +150,21 @@ def test_overflow_uid_is_refused() -> None:
     assert not _check(_enforcing(FakeLookup(65534, admits_root=True))).admit
 
 
-def test_not_found_is_rescanned_once_then_refused() -> None:
+def test_not_found_is_rescanned_once_then_refused_with_retryable_503(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Unknown owner: still refused, never admitted, but 503 + peer_uid_unknown
+    so a fresh same-user socket whose owner row is not there yet can retry."""
+    caplog.set_level(logging.WARNING, logger=LOGGER)
     lookup = FakeLookup(None)
     decision = _check(_enforcing(lookup))
-    assert decision.response.startswith(b"HTTP/1.1 403 ")
+    assert not decision.admit
+    assert decision.response.startswith(b"HTTP/1.1 503 "), decision.response
+    assert b"peer_uid_unknown" in decision.response
+    assert b"not this daemon's OS user" not in decision.response
     assert len(lookup.calls) == 2
+    assert f"not owned by uid {MY_UID}" in caplog.text
+    assert "peer_uid_unknown" in caplog.text
 
 
 def test_not_found_then_found_on_rescan_is_admitted() -> None:
@@ -161,7 +199,8 @@ def test_a_connected_client_is_still_refused_after_the_rescan() -> None:
             _ep("127.0.0.1", 50000), _ep("127.0.0.1", 1111), peer_gone=lambda: False
         )
     )
-    assert decision.response.startswith(b"HTTP/1.1 403 ")
+    assert decision.response.startswith(b"HTTP/1.1 503 ")
+    assert b"peer_uid_unknown" in decision.response
     assert len(lookup.calls) == 2, "the rescan still happens for a client that is there"
 
 
@@ -1283,11 +1322,15 @@ def test_a_client_that_closed_before_the_verdict_is_closed_quietly(
 def test_a_live_client_that_is_not_found_is_still_refused_after_the_rescan(
     serve: Callable[..., int],
 ) -> None:
-    """The quiet close must not swallow a live client's refusal (probe = EAGAIN)."""
+    """The quiet close must not swallow a live client's refusal (probe = EAGAIN).
+
+    An unattributed owner is refused with the retryable 503 `peer_uid_unknown`,
+    distinct from a resolved foreign uid's hard 403."""
     app, lookup = SpyApp(), FakeLookup(None)
     port = serve(app, pc.make_gated_protocol(_base_protocol(), _gate_source(_enforcing(lookup))))
     status, body = _get(port)
-    assert status == 403 and b"not this daemon's OS user" in body
+    assert status == 503 and b"peer_uid_unknown" in body, (status, body)
+    assert b"not this daemon's OS user" not in body
     assert app.calls == 0
     assert len(lookup.calls) == 2, "a client that is there still gets the rescan"
 
