@@ -263,7 +263,7 @@ async def test_read_only_prompt_strips_only_trailing_plain_assistant_and_marks_d
         )
         fork_req = ChatRequest(
             model=ANTHROPIC_MODEL,
-            purpose="evidence_audit",
+            purpose="completion_audit",
             system_blocks=list(blocks_fork),
             system_blocks_frozen=True,
             messages=fork_msgs,
@@ -369,7 +369,7 @@ async def test_stage1_pass_adds_zero_messages_and_records_telemetry_for_both_usa
 
         def reply(req: ChatRequest) -> list[Any]:
             nonlocal step
-            if req.purpose == "evidence_audit":
+            if req.purpose == "completion_audit":
                 audit_requests.append(req)
                 return _text_turn('{"verdict": "PASS", "gaps": []}', usage=audit_usage)
             step += 1
@@ -401,7 +401,7 @@ async def test_stage1_pass_adds_zero_messages_and_records_telemetry_for_both_usa
         assert step == 11
         assert len(audit_requests) == 1
         req = audit_requests[0]
-        assert req.tool_choice == "none"
+        assert req.tool_choice == "auto"
         assert req.effort_override is None
         assert req.max_tokens == EVIDENCE_AUDIT_MAX_TOKENS
         assert len(req.tools) == len(sess._side_channel_tools())
@@ -471,7 +471,7 @@ async def test_stage2_repair_handoff_nudge_and_budget_enforcement(
 
     def reply_a(req: ChatRequest) -> list[Any]:
         nonlocal step_a, seen_handoff, seen_nudge
-        if req.purpose == "evidence_audit":
+        if req.purpose == "completion_audit":
             return _text_turn(repair_json)
         step_a += 1
         if step_a <= 9:
@@ -546,7 +546,7 @@ async def test_stage2_repair_handoff_nudge_and_budget_enforcement(
 
     def reply_b(req: ChatRequest) -> list[Any]:
         nonlocal step_b
-        if req.purpose == "evidence_audit":
+        if req.purpose == "completion_audit":
             return _text_turn(repair_json)
         step_b += 1
         if step_b <= 9:
@@ -595,7 +595,7 @@ async def test_stage2_repair_handoff_nudge_and_budget_enforcement(
 
     def reply_c(req: ChatRequest) -> list[Any]:
         nonlocal step_c
-        if req.purpose == "evidence_audit":
+        if req.purpose == "completion_audit":
             return _text_turn(repair_json)
         step_c += 1
         if step_c <= 9:
@@ -650,7 +650,7 @@ async def test_stage1_fail_open_paths_zero_cold_retry_and_zero_messages(
 
     def reply_bare_tool(req: ChatRequest) -> list[Any]:
         nonlocal audit_call_count, step
-        if req.purpose == "evidence_audit":
+        if req.purpose == "completion_audit":
             audit_call_count += 1
             assert req.tools != [], "must NEVER perform a cold tools=[] retry"
             return _tool_turn("read", {"path": "src.txt"}, call_id="audit-tc")
@@ -687,7 +687,7 @@ async def test_stage1_fail_open_paths_zero_cold_retry_and_zero_messages(
 
     def reply_bad_json(req: ChatRequest) -> list[Any]:
         nonlocal step_bad
-        if req.purpose == "evidence_audit":
+        if req.purpose == "completion_audit":
             return _text_turn("Not JSON at all: looks fine to me!")
         step_bad += 1
         if step_bad <= 9:
@@ -761,7 +761,7 @@ async def test_stage1_fail_open_paths_zero_cold_retry_and_zero_messages(
 
     def reply_err(req: ChatRequest) -> list[Any]:
         nonlocal step_err
-        if req.purpose == "evidence_audit":
+        if req.purpose == "completion_audit":
             raise RuntimeError("Bedrock Converse ValidationException: toolChoice none unsupported")
         step_err += 1
         if step_err <= 9:
@@ -795,7 +795,7 @@ async def test_stage1_fail_open_paths_zero_cold_retry_and_zero_messages(
 
     def reply_g4(req: ChatRequest) -> list[Any]:
         nonlocal step_g4
-        if req.purpose == "evidence_audit":
+        if req.purpose == "completion_audit":
             raise AssertionError("Gemini 4+ must NEVER invoke Stage 1 warm fork")
         step_g4 += 1
         if step_g4 <= 9:
@@ -846,7 +846,7 @@ async def test_runs_after_clean_step225_and_step230_but_skips_on_budget_hit_or_s
 
     def reply_after_225(req: ChatRequest) -> list[Any]:
         nonlocal step_225, audit_seen_after_225
-        if req.purpose == "evidence_audit":
+        if req.purpose == "completion_audit":
             audit_seen_after_225 = True
             return _text_turn('{"verdict":"PASS","gaps":[]}')
         step_225 += 1
@@ -1076,7 +1076,7 @@ async def test_stage1_manifest_does_not_mark_unverified_indirect_writes_as_inspe
 
     def reply_a(req: ChatRequest) -> list[Any]:
         nonlocal step_a, seen_audit_prompt_a
-        if req.purpose == "evidence_audit":
+        if req.purpose == "completion_audit":
             seen_audit_prompt_a = req.messages[-1].text or ""
             return _text_turn('{"verdict":"PASS","gaps":[]}')
         step_a += 1
@@ -1139,7 +1139,7 @@ async def test_stage1_manifest_does_not_mark_unverified_indirect_writes_as_inspe
 
     def reply_b(req: ChatRequest) -> list[Any]:
         nonlocal step_b, seen_audit_prompt_b
-        if req.purpose == "evidence_audit":
+        if req.purpose == "completion_audit":
             seen_audit_prompt_b = req.messages[-1].text or ""
             return _text_turn('{"verdict":"PASS","gaps":[]}')
         step_b += 1
@@ -1190,7 +1190,7 @@ async def test_stage1_manifest_does_not_mark_unverified_indirect_writes_as_inspe
 
     def reply_v(req: ChatRequest) -> list[Any]:
         nonlocal seen_visual_prompt
-        if req.purpose == "evidence_audit":
+        if req.purpose == "completion_audit":
             seen_visual_prompt = req.messages[-1].text or ""
             return _text_turn('{"verdict":"PASS","gaps":[]}')
         return _text_turn("ok")

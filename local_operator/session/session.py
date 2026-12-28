@@ -9365,6 +9365,7 @@ class Session:
         self._turn_warm_evidence_verify_has_admissions: bool = False
         self._turn_warm_evidence_verify_has_visual: bool = False
         self._turn_warm_evidence_verify_requests: int = 0
+        self._turn_warm_evidence_verify_rounds: int = 0
         self._turn_warm_evidence_verify_tool_calls: int = 0
         self._turn_skipped_verification_attempted: bool = False
         self._turn_in_skipped_verification: bool = False
@@ -25910,7 +25911,13 @@ class Session:
         return getattr(root, "_request_admission", None) is not None
 
     def _install_completion_check_budget(
-        self, max_requests: int, *, scope: str
+        self,
+        max_requests: int,
+        *,
+        scope: str,
+        enforce: bool = False,
+        inheritable: bool = True,
+        graceful_stop: bool = False,
     ) -> tuple[ScopedRequestBudget, Callable[[], None]]:
         """Install one automatic completion check's request budget on the live turn.
 
@@ -25923,13 +25930,36 @@ class Session:
         (e.g. a benchmark worker with a deadline or spend limit, which must keep
         a check from eating the remaining allowance). Otherwise it only counts.
 
+        ``enforce=True`` is the ONE narrow exception, used by Step 2.35 warm
+        evidence verification (operator-approved 2026-12-28): that gate's own
+        prompt is a self-contained check that must stop on its own, and an
+        uncapped interactive gate ran 50-239 requests because its budget never
+        stopped anything. Its budget lives only while the gate is active —
+        installed at the clean-yield injection and uninstalled by
+        ``_finalize_active_warm_evidence_verify`` at the next gate yield or turn
+        end — so it bounds the gate, not the operator's own work.
+
+        ``inheritable=False`` keeps that same enforced gate budget out of child
+        sessions: ``SessionStreamFn.fork()`` copies enforced budgets for life,
+        so a subagent spawned during the gate would inherit the gate's
+        already-spent count and be refused on its first request.
+
+        ``graceful_stop=True`` tells the agent loop that a refusal by this
+        budget is the end of the gate's own bounded check: the run completes
+        normally and commits NO assistant message (the refused request never
+        reached the provider), instead of the aborted terminal persisting an
+        empty ``stop_reason="aborted"`` row that transcript folds paint as an
+        interrupted, user-stopped turn.
+
         Without the cap, each check's once-per-turn latch is what prevents a
         nudge loop, so callers must set that latch before calling this.
         """
         budget = ScopedRequestBudget(
             max_requests,
             scope=scope,
-            enforced=self._run_explicitly_capped(),
+            enforced=enforce or self._run_explicitly_capped(),
+            inheritable=inheritable,
+            graceful_stop=graceful_stop,
         )
         return budget, self.install_scoped_request_budget(budget)
 
@@ -29456,6 +29486,42 @@ class Session:
         self._pending_held_job_stops.update(self._tracked_held_job_results)
         self._cut_off_cause = ""
         self._cut_off_detail = ""
+
+    def _classify_gate_budget_stop(self, event: AgentEndEvent) -> AgentEndEvent:
+        """Re-label a completion-gate budget refusal as a normal completion.
+
+        S2 enforces Step 2.35 warm evidence verification's request budget on
+        ordinary interactive turns. When the gate spends its last request and
+        the model asks for another, the stream's pre-dispatch admission refuses
+        (``ScopedRequestBudgetExceeded``) and the loop's ``RequestAdmissionRefused``
+        arm ends the run with ``aborted=True`` and no error — the same shape a
+        DELIBERATE stop produces. Every surface would then label the turn
+        "Interrupted — the session was stopped by the user" (``kind=interrupted``,
+        ``cause=user-stop``, ``notify=True``), though nothing was stopped by the
+        user: the gate simply ran out of budget.
+
+        A refusal by the active WEV budget (``exhausted`` is set only when
+        ``ScopedRequestBudget.admit`` refuses a request) with no aborted signal
+        is therefore rewritten to a plain completion: ``aborted=False``, no
+        error. The gate is still finalized by
+        ``_finalize_completion_verification_turn`` and telemetry still records
+        ``warm_verify_budget_hit``.
+
+        Belt-and-braces since review round 2: the loop's refusal arm now ends a
+        ``graceful`` scoped-budget refusal at the source (stop_reason ``stop``,
+        no assistant message committed), so the aborted shape never reaches
+        here for this gate. This rewrite stays for any path that still frames
+        an exhausted WEV budget's end as ``aborted``.
+        """
+        if not event.aborted or event.error or event.cut_off_cause:
+            return event
+        if self._signal is not None and self._signal.aborted:
+            # A real operator stop outranks the gate's budget.
+            return event
+        budget = getattr(self, "_turn_warm_evidence_verify_budget", None)
+        if budget is None or not bool(getattr(budget, "exhausted", False)):
+            return event
+        return event.model_copy(update={"aborted": False})
 
     def _classify_cut_off(self, event: AgentEndEvent) -> AgentEndEvent:
         """Re-label an involuntary abort as a CUT-OFF error before it is emitted.
@@ -33447,6 +33513,9 @@ class Session:
             # publish) does the right thing without being taught a new field. A
             # deliberate stop is left exactly as it was.
             event = self._classify_cut_off(event)
+            # S2: an enforced completion-gate budget refusal ends the GATE, not
+            # the turn — never let it wear the deliberate-stop label.
+            event = self._classify_gate_budget_stop(event)
             if event.error or event.aborted or event.cut_off_cause:
                 event = event.model_copy(update={"quiet_accepted": False})
             # A held item banner decides whether this run's completion banner
@@ -44771,6 +44840,7 @@ class Session:
         self._turn_warm_evidence_verify_has_admissions = False
         self._turn_warm_evidence_verify_has_visual = False
         self._turn_warm_evidence_verify_requests = 0
+        self._turn_warm_evidence_verify_rounds = 0
         self._turn_warm_evidence_verify_tool_calls = 0
         self._turn_skipped_verification_attempted = False
         self._turn_in_skipped_verification = False
@@ -45562,6 +45632,7 @@ class Session:
             self._warm_verify_completed_tool_calls += self._turn_warm_evidence_verify_tool_calls
         self._turn_in_warm_evidence_verify = False
         self._turn_warm_evidence_verify_requests = 0
+        self._turn_warm_evidence_verify_rounds = 0
         self._turn_warm_evidence_verify_tool_calls = 0
         return budget_hit
 
@@ -47262,6 +47333,24 @@ class Session:
         found.sort(key=lambda row: row[0], reverse=True)
         return [f"scratchpad://{rel} ({size} B)" for _mtime, rel, size in found[:max_items]]
 
+    def _completion_audit_prefix_digest(self) -> str:
+        """Digest of the exact prefix the completion-audit warm fork reads.
+
+        sha256 over the message ids (and count) of the wire-legal snapshot
+        ``_complete_warm_fork`` replays, in order. A changed digest after the
+        fork means the audited prefix moved — a compaction rewrote history, or
+        a newer turn appended to it — so the verdict is stale and dropped
+        silently. Mirrors the ``cache_keepalive`` prefix-digest precedent
+        (``compaction/keepalive.prefix_digest``), which is the same staleness
+        test for the same reason.
+        """
+        history = self._wire_legal_snapshot()
+        digest = hashlib.sha256(str(len(history)).encode("utf-8"))
+        for message in history:
+            digest.update(b"\x00")
+            digest.update(str(getattr(message, "id", "") or "").encode("utf-8"))
+        return digest.hexdigest()
+
     def _handle_active_post_mutation_verify_yield(self) -> list[AgentMessage]:
         """Finalize Step 2.35 Stage 2 or issue its 1-shot zero-tool anti-rubber-stamp nudge."""
         ledger = self._turn_artifact_ledger
@@ -47306,21 +47395,44 @@ class Session:
         self._finalize_active_post_mutation_verify_gate()
         return []
 
+    async def _background_completion_audit_continuation(self) -> list[AgentMessage]:
+        """S3 live entry point: one background warm-fork completion audit at clean turn end.
+
+        Runs only at a clean yield boundary of the current turn (so it never
+        interrupts a running turn or steers anything) and delegates to the
+        proof-gated evidence-audit machinery: ONE no-tools warm fork
+        (``purpose="completion_audit"``) over the warm prefix; NOTHING written
+        on PASS or fail-open; a ``harness_injected`` handoff follow-up plus the
+        existing repair budget on a proven REPAIR/VERIFY gap; latched 1/turn;
+        a stale verdict (operator typed, newer turn, prefix moved) dropped
+        silently.
+        """
+        return await self._post_mutation_verify_continuation()
+
     async def _post_mutation_verify_continuation(self) -> list[AgentMessage]:
-        """Step 2.35 of ``_guardrail_continuations``: ``history[:-1]`` evidence auditor."""
-        # Stage 1 runs ONE off-the-record warm-prefix fork over ``history[:-1]``
-        # (withholding the worker's closing prose ``M_last``) plus an ephemeral
-        # artifact manifest and strict proof-gated JSON audit prompt:
-        # * On ``PASS`` or any fail-open condition (timeout, provider error,
-        # Gemini 4+, bare tool call, malformed JSON, unproved gaps), writes ZERO
-        # messages to ``_context.messages`` or ``_transcript`` and returns ``[]``
-        # immediately (0 main-loop turns).
-        # * On ``REPAIR`` / ``VERIFY`` with validated proof-gated gaps, installs
-        # ``ScopedRequestBudget(8 if REPAIR else 4, scope="post-mutation-verify-gate")``
-        # via ``_install_completion_check_budget`` (preserving ``#5622`` unenforced
-        # counting on uncapped sessions) and injects Stage 2's Read-Before-Edit
-        # handoff prompt, guarded by a 1-shot anti-rubber-stamp nudge if 0 tools
-        # run during Stage 2.
+        """Step 2.35 of ``_guardrail_continuations``: background completion audit.
+
+        LIVE PATH (S3, operator-approved 2026-12-28): ``_guardrail_continuations``
+        calls this at clean turn end as ``_background_completion_audit_continuation``
+        — one off-the-record warm-fork request (``purpose="completion_audit"``)
+        over ``history[:-1]`` plus an ephemeral proof-gated manifest, invisible
+        on every other outcome. It is the legacy ``history[:-1]`` evidence
+        auditor, kept name-for-name so its regression suite still routes here.
+
+        The fork runs ONE off-the-record warm-prefix request over
+        ``history[:-1]`` (withholding the worker's closing prose ``M_last``)
+        plus an ephemeral artifact manifest and strict proof-gated JSON audit
+        prompt:
+        * On ``PASS`` or any fail-open condition (timeout, provider error,
+          Gemini 4+, bare tool call, malformed JSON, unproved gaps, or a stale
+          verdict), writes ZERO messages to ``_context.messages`` or
+          ``_transcript`` and returns ``[]`` immediately (0 main-loop turns).
+        * On ``REPAIR`` / ``VERIFY`` with validated proof-gated gaps, installs
+          ``ScopedRequestBudget(8 if REPAIR else 4, scope="post-mutation-verify-gate")``
+          via ``_install_completion_check_budget`` and injects the handoff
+          prompt as a ``harness_injected`` follow-up, guarded by a 1-shot
+          anti-rubber-stamp nudge if 0 tools run during the repair round.
+        """
         if self._completion_verification_mode == "off":
             return []
         if self._completion_verification_strategy != "deterministic":
@@ -47332,7 +47444,12 @@ class Session:
             return []
         # Allowed to run after Step 2.25 or Step 2.30 resolved cleanly without
         # hitting budget; mutually exclusive with Step 2.45/2.5/2.75/3, any
-        # prior budget hit, or any active scoped request budget.
+        # prior budget hit, or any active scoped request budget. NOT excluded
+        # by the in-session WEV gate having spent its own budget
+        # (``_warm_verify_budget_hit``): that flag says the gate's enforced
+        # 4-request cap was reached — the normal, healthy end of a gate that
+        # did real work — and a background turn-end audit must still run on
+        # those turns rather than be conflated with "audit not allowed".
         if (
             self._turn_skipped_verification_attempted
             or self._turn_self_confession_fix_attempted
@@ -47343,7 +47460,6 @@ class Session:
             or self._integrity_gate_budget_hit
             or self._visual_gate_budget_hit
             or self._skipped_verification_budget_hit
-            or self._warm_verify_budget_hit
             or self._has_active_scoped_request_budget()
         ):
             return []
@@ -47623,6 +47739,12 @@ class Session:
         self._turn_post_mutation_verify_attempted = True
         self._evidence_audit_ran = True
 
+        # Staleness inputs: the turn epoch and the exact prefix this fork reads.
+        # A handoff is only allowed to land while both still describe the turn
+        # that was audited (operator-approved S3).
+        audit_epoch = self._generation
+        audit_prefix_digest = self._completion_audit_prefix_digest()
+
         captured_usage: list[Usage] = []
         raw_response = ""
         fork_error_outcome: str | None = None
@@ -47630,13 +47752,22 @@ class Session:
             raw_response = await asyncio.wait_for(
                 self._complete_warm_fork(
                     [audit_msg],
-                    purpose="evidence_audit",
+                    purpose="completion_audit",
                     tool_call_refusal=EVIDENCE_AUDIT_TOOL_CALL_REFUSAL,
                     signal=self._signal,
                     exclude_trailing_assistant=True,
                     max_tokens=EVIDENCE_AUDIT_MAX_TOKENS,
                     allow_tool_fallback_retry=False,
                     capture_usage=captured_usage,
+                    # The turn's own tool_choice, exactly what compaction_advisor
+                    # and contract_verify_warm send. With "none" DeepSeek drops
+                    # the tools block from prompt tokenization, so the request is
+                    # no longer a prefix-extension of the turn's cached prompt:
+                    # measured on one identical audit prompt (same prompt_hash),
+                    # "none" read 0 of 25,012 tokens from cache ($0.00997) while
+                    # "auto" read 28,928 of 29,410 (98.4%, $0.00171). Nothing is
+                    # executed from a tool-call delta here either way.
+                    tool_choice="auto",
                 ),
                 timeout=EVIDENCE_AUDIT_FORK_TIMEOUT_S,
             )
@@ -47691,6 +47822,23 @@ class Session:
         ):
             self._evidence_audit_verdict = "PASS"
             self._evidence_audit_outcome = "fail_open_aborted"
+            self._evidence_audit_gap_count = 0
+            return []
+
+        # Staleness (S3): the verdict is bound to the audited turn epoch and
+        # prefix. Drop it silently — never inject a handoff into a turn that
+        # moved on (the operator typed, a newer turn started, or the prefix was
+        # rewritten) while the fork ran. Nothing is written to the transcript.
+        stale_outcome: str | None = None
+        if self._has_queued_operator_steer():
+            stale_outcome = "fail_open_stale_operator_steer"
+        elif self._generation != audit_epoch:
+            stale_outcome = "fail_open_stale_turn"
+        elif self._completion_audit_prefix_digest() != audit_prefix_digest:
+            stale_outcome = "fail_open_stale_prefix"
+        if stale_outcome is not None:
+            self._evidence_audit_verdict = "PASS"
+            self._evidence_audit_outcome = stale_outcome
             self._evidence_audit_gap_count = 0
             return []
 
@@ -48848,12 +48996,26 @@ class Session:
 
     def _handle_active_warm_evidence_verify_yield(self) -> list[AgentMessage]:
         """Finalize Step 2.35 warm evidence verify or issue its 1-shot anti-rubber-stamp nudge."""
+        from local_operator.harness.completion_gate import (
+            WARM_EVIDENCE_VERIFY_MAX_ROUNDS,
+        )
+
         ledger = self._turn_artifact_ledger
         step_seq = int(getattr(ledger, "step_seq", 0) or 0) if ledger is not None else 0
         new_tool_calls = max(0, step_seq - self._turn_warm_evidence_verify_start_step_seq)
         self._turn_warm_evidence_verify_tool_calls = max(
             self._turn_warm_evidence_verify_tool_calls, new_tool_calls
         )
+
+        # Hard round bound (operator-approved 2026-12-28): the gate stops after
+        # WARM_EVIDENCE_VERIFY_MAX_ROUNDS clean-yield rounds whatever the nudge
+        # or the request budget would otherwise still allow. A round is one
+        # yield boundary the gate is active at: the reply to the gate prompt,
+        # then the optional 1-shot zero-tool nudge reply.
+        self._turn_warm_evidence_verify_rounds += 1
+        if self._turn_warm_evidence_verify_rounds >= WARM_EVIDENCE_VERIFY_MAX_ROUNDS:
+            self._finalize_active_warm_evidence_verify()
+            return []
 
         budget = self._turn_warm_evidence_verify_budget
         if budget is not None:
@@ -49310,7 +49472,9 @@ class Session:
 
         # Adaptive WEV budget: full 10 reqs on host anomalies; 4 reqs on clean
         # evidence (PLR < 2 only), auto-extending 4 -> 8 on a genuine mutation.
-        # Counting-only (enforced=False) on uncapped #5622 turns.
+        # ENFORCED on interactive turns too (operator-approved 2026-12-28): the
+        # gate's budget only counts while the gate is active, so it bounds the
+        # gate itself and stops the 50-239 request gates #5622 left uncapped.
         wev_initial_budget = (
             WARM_EVIDENCE_VERIFY_BUDGET_REQUESTS
             if has_host_anomaly
@@ -49319,6 +49483,9 @@ class Session:
         wev_budget, uninstall = self._install_completion_check_budget(
             wev_initial_budget,
             scope="warm-evidence-verify",
+            enforce=True,
+            inheritable=False,
+            graceful_stop=True,
         )
         self._turn_warm_evidence_verify_budget = wev_budget
         self._turn_warm_evidence_verify_uninstall = uninstall
@@ -49337,8 +49504,8 @@ class Session:
             attached_images or used_fallback_screen or any_visual_deliverable or gui_tool_calls > 0
         )
         self._turn_warm_evidence_verify_requests = 0
+        self._turn_warm_evidence_verify_rounds = 0
         self._turn_warm_evidence_verify_tool_calls = 0
-
         self._warm_evidence_verify_ran = True
         self._warm_verify_triggered = True
         self._warm_evidence_verify_images_attached += len(attached_images)
@@ -50739,6 +50906,15 @@ class Session:
             return []
         if warm_verify:
             return warm_verify
+        if self._has_queued_operator_steer():
+            return []
+        # S3: the background completion audit — one off-the-record warm-fork
+        # request at clean turn end. Returns nothing on PASS / fail-open; on a
+        # proven REPAIR/VERIFY gap it installs the repair budget and returns the
+        # harness_injected handoff follow-up.
+        completion_audit = await self._background_completion_audit_continuation()
+        if completion_audit:
+            return completion_audit
         if self._has_queued_operator_steer():
             return []
         return await self._completion_verification_continuation()
@@ -58048,6 +58224,7 @@ class Session:
         max_tokens: int | None = None,
         allow_tool_fallback_retry: bool = True,
         capture_usage: list[Usage] | None = None,
+        tool_choice: str = "none",
     ) -> str:
         """One off-the-record read-only fork on the live turn's warm cache prefix.
 
@@ -58058,8 +58235,15 @@ class Session:
         path including failure.
 
         Preserves the provider cache prefix by sending
-        ``tools=self._side_channel_tools()`` with ``tool_choice="none"``,
-        ``effort_override=None``, ``isolated=False``, and ``replayable=True``.
+        ``tools=self._side_channel_tools()`` with ``tool_choice`` (default
+        ``"none"``), ``effort_override=None``, ``isolated=False``, and
+        ``replayable=True``. The no-tool contract does not depend on
+        ``tool_choice``: tool-call deltas are never executed here, and a bare
+        tool call with no text returns ``""``. A caller that measured the
+        turn's prefix failing to read under ``"none"`` may pass the turn's own
+        ``"auto"`` (DeepSeek: identical prompt, 0% cache read under ``none`` vs
+        98.4% under ``auto`` — the provider drops the tools block from prompt
+        tokenization when tool choice is none).
         When ``allow_tool_fallback_retry=True``, retries once with
         ``tools=[]``, ``isolated=True``, and ``tool_call_refusal`` if the model
         replies with a bare tool call and no text; when ``False``, returns
@@ -58086,7 +58270,7 @@ class Session:
             # at length — the tools block leads the prefix, so an empty array
             # would change position 0 and force a full re-process.
             "tools": self._side_channel_tools(),
-            "tool_choice": "none",
+            "tool_choice": tool_choice,
             # Never throttle reasoning_effort below the live turn's matched level.
             "effort_override": None,
             # Same prefix as the turn, so the same size — the session stamps its

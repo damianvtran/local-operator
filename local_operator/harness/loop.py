@@ -5578,6 +5578,11 @@ class AgentLoop:
                     turn_failing_model = ""
                     turn_failover_from = ""
                     turn_provider_failure: ProviderFailure | None = None
+                    # Set when a scoped budget that owns its bounded check
+                    # refused this call at pre-dispatch: the run ends as a
+                    # clean stop with no assistant message committed (see
+                    # ``_model_turn``'s refusal arm).
+                    turn_graceful_budget_stop = False
                     # The spec this call was BUILT with, which is not
                     # ``config.model`` whenever the host resolves per call. The
                     # echo fill below is gated on what was actually sent.
@@ -5631,6 +5636,7 @@ class AgentLoop:
                             turn_failing_model = event.failure_selector
                             turn_failover_from = event.failure_failover_from
                             turn_provider_failure = event.failure_evidence
+                            turn_graceful_budget_stop = event.graceful_budget_stop
                         else:
                             yield event
                     if assistant is None:
@@ -6094,6 +6100,27 @@ class AgentLoop:
                         # omits it must not blank a figure the previous call
                         # (or the host's seed) supplied.
                         run_context_tokens = int(assistant.usage.context_tokens)
+                    if turn_graceful_budget_stop:
+                        # A bounded check that owns this request spent its
+                        # enforced budget and the scoped admission refused the
+                        # next one BEFORE dispatch. No provider call happened,
+                        # so there is NO assistant message to commit, announce
+                        # or persist: end the run through the ordinary
+                        # completion shape (``aborted=False``, no error). The
+                        # aborted terminal would append an empty
+                        # ``stop_reason="aborted"`` row to ``new_messages``
+                        # (persisted, replayed on resume) that every transcript
+                        # fold reads as an interrupted, user-stopped turn —
+                        # contradicting the completion the session publishes.
+                        yield TurnEndEvent(message=assistant, tool_results=[])
+                        yield AgentEndEvent(
+                            messages=new_messages,
+                            aborted=False,
+                            generation=generation,
+                        )
+                        self._discard_pending_custom(pending)
+                        return
+
                     stored = _scrub_history_arguments(
                         assistant, config.redact_tool_result, config.redact_tool_arguments
                     )
@@ -8345,6 +8372,9 @@ class AgentLoop:
         provider_payload: dict[str, Any] | None = None
         stop_reason = "stop"
         error: str | None = None
+        #: Set by the refusal arm when the refusing budget declared the refusal
+        #: the end of its own bounded check (``ScopedRequestBudget.graceful_stop``).
+        graceful_budget_stop = False
         # Set only by the except arm below, from the exception's own flag: the
         # harness cannot import ``providers`` to classify this itself.
         connectivity_loss = False
@@ -8891,11 +8921,25 @@ class AgentLoop:
                     list(request._one_turn_secrets.values()),
                 )
             raise
-        except RequestAdmissionRefused:
+        except RequestAdmissionRefused as exc:
             # The policy declined or an abort landed before dispatch. Use the
             # existing aborted terminal path without rendering or retrying a
             # provider failure.
-            stop_reason = "aborted"
+            #
+            # A scoped budget that caps its OWN bounded check (``graceful`` —
+            # the in-session WEV gate's enforced round cap) refuses only after
+            # that check spent its budget: the request never reached the
+            # provider and nothing failed or was stopped. The run then ends as
+            # a clean ``stop`` and the caller commits NO assistant message,
+            # instead of the aborted terminal persisting an empty
+            # ``stop_reason="aborted"`` row every transcript fold paints as an
+            # interrupted, user-stopped turn while the attention store says
+            # the turn completed.
+            if getattr(exc, "graceful", False) and not (signal is not None and signal.aborted):
+                graceful_budget_stop = True
+                stop_reason = "stop"
+            else:
+                stop_reason = "aborted"
         except Exception as exc:
             # `error` below is handed straight to the UI, which prints it as a
             # single "× HTTP 400: ..." line. Re-emitting the same failure as a
@@ -9207,6 +9251,7 @@ class AgentLoop:
             failure_failover_from=failure_failover_from,
             failure_evidence=failure_evidence,
             degenerate=degenerate if stop_reason == "length" else None,
+            graceful_budget_stop=graceful_budget_stop,
         )
 
     @staticmethod
@@ -13030,3 +13075,10 @@ class _ModelTurnResult:
     #: event's ``provider_failure`` (``providers/failure_evidence.py``). Set
     #: only on an ``error`` stop raised by a provider failure.
     failure_evidence: "ProviderFailure | None" = None
+    #: Set when a scoped budget that owns its own bounded check refused this
+    #: request at pre-dispatch (``ScopedRequestBudgetExceeded.graceful`` — the
+    #: in-session WEV gate's enforced round cap). The run loop completes
+    #: normally and commits NO assistant message: no provider call happened, and
+    #: the aborted terminal's empty ``stop_reason="aborted"`` row would be a
+    #: phantom "interrupted / stopped by the user" turn on every transcript fold.
+    graceful_budget_stop: bool = False
