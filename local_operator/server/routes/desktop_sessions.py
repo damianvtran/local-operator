@@ -16,7 +16,16 @@ import threading
 import time
 from collections.abc import AsyncIterator, Awaitable, Mapping
 from contextlib import aclosing, asynccontextmanager, suppress
-from typing import TYPE_CHECKING, Annotated, Any, Callable, Literal, NamedTuple, cast
+from typing import (
+    TYPE_CHECKING,
+    Annotated,
+    Any,
+    Callable,
+    Final,
+    Literal,
+    NamedTuple,
+    cast,
+)
 
 from anyio import CancelScope
 from fastapi import (
@@ -121,6 +130,7 @@ from local_operator.server.utils.desktop_sessions import (
     DesktopSessions,
     DraftAlreadyMaterialised,
     LegacySubscriberDuringMove,
+    OpenFrameTiming,
     PeerAttachmentFile,
     PeerAttachmentOutdated,
     PeerAttachmentRetryable,
@@ -9238,6 +9248,54 @@ def _sse_data(frame: Any) -> str:
     return "data: " + wire_json(frame) + "\n\n"
 
 
+#: A first-snapshot open (route entry -> the snapshot frame's wire text ready)
+#: slower than this logs ONE ``[open-slow]`` stage line. Same always-on
+#: diagnostic shape as ``frontend_state``'s 50 ms slow-apply warning: numbers
+#: only, never conversation content, and negligible when fast (a few monotonic
+#: reads already on the open path).
+OPEN_SLOW_THRESHOLD_S: Final[float] = 0.3
+
+
+def _log_slow_open(session_id: str, timing: OpenFrameTiming, now: float) -> None:
+    """Emit the ``[open-slow]`` stage breakdown when the open crossed the threshold.
+
+    Stages are milliseconds; ``-1.0`` marks a stage that did not run on this
+    open. ``preheader_ms`` is route entry -> response start (gate waits, pool
+    acquire, cold facade build, read-attach grace), ``pool_queue_ms`` is the
+    wait for a ``_snapshot_pool`` worker to start the wire build,
+    ``attention_ms``/``history_ms`` are the parallel snapshot reads,
+    ``rest_ms`` is the snapshot total less the longer of those two (capture,
+    wire build, overhead), ``gen_snapshot_ms`` is generator start -> snapshot
+    frame built, and ``encode_ms`` is the SSE encode (``_sse_data``).
+    """
+    open_s = now - timing.route_at
+    if open_s <= OPEN_SLOW_THRESHOLD_S:
+        return
+
+    def ms(seconds: float | None) -> float:
+        return -1.0 if seconds is None else seconds * 1000.0
+
+    snap_total_s = timing.snap_total_s
+    parallel_s = max(timing.attention_s or 0.0, timing.history_s or 0.0)
+    rest_s = None if snap_total_s is None else max(0.0, snap_total_s - parallel_s)
+    logger.warning(
+        "[open-slow] session=%s chars=%d open_ms=%.1f preheader_ms=%.1f "
+        "pool_queue_ms=%.1f attention_ms=%.1f history_ms=%.1f rest_ms=%.1f "
+        "snap_total_ms=%.1f gen_snapshot_ms=%.1f encode_ms=%.1f",
+        session_id,
+        timing.chars or 0,
+        open_s * 1000.0,
+        ms(timing.preheader_s),
+        ms(timing.pool_queue_s),
+        ms(timing.attention_s),
+        ms(timing.history_s),
+        ms(rest_s),
+        ms(snap_total_s),
+        ms(timing.gen_snapshot_s),
+        ms(timing.encode_s),
+    )
+
+
 @router.get("/v1/desktop/sessions/{session_id}/events")
 async def events(
     session_id: str,
@@ -9269,6 +9327,9 @@ async def events(
     # instead of receiving a truthy ``Query`` sentinel.
     delta_resume: Annotated[bool, Query()] = False,
 ):
+    # Per-open stage marks (always on, a few monotonic reads): the first
+    # snapshot's slow-open warning is logged from this carrier.
+    open_timing = OpenFrameTiming(time.monotonic())
     scope = getattr(request, "scope", None)
     ingress_trace = (
         scope.get(early_paint_hold.TRACE_SCOPE_KEY)
@@ -9424,6 +9485,7 @@ async def events(
         **delta_resume_opts,
         peer_journal_source=bool(peer_journal_source),
         trace_open_id=open_id,
+        open_timing=open_timing,
     )
     # A PEER'S CONVERSATION WITH NO LIVE STREAM IS THE OWNER'S TO ANSWER, and the
     # answer can be a refusal, which only has a status before the response starts.
@@ -9500,7 +9562,16 @@ async def events(
                             # large session's open does not spend loop time here
                             # (serve stall, 2026-11-15). Sequential with the
                             # other yields, so frame order is unchanged.
-                            text = await run_snapshot(request.app, _sse_data, frame)
+                            if open_timing.chars is None:
+                                # The first snapshot is the open's critical path:
+                                # time its encode and emit the slow-open line.
+                                encode_at = time.monotonic()
+                                text = await run_snapshot(request.app, _sse_data, frame)
+                                open_timing.encode_s = time.monotonic() - encode_at
+                                open_timing.chars = len(text)
+                                _log_slow_open(session_id, open_timing, time.monotonic())
+                            else:
+                                text = await run_snapshot(request.app, _sse_data, frame)
                         else:
                             text = _sse_data(frame)
                         if ser_at:
@@ -9565,6 +9636,10 @@ async def events(
             finally:
                 release_paint()
 
+    # Route entry -> response start, measured where the response is handed
+    # back; Starlette sends the headers immediately afterwards, before the
+    # first body iteration.
+    open_timing.preheader_s = time.monotonic() - open_timing.route_at
     return PaintHeldResponse(
         stream(),
         media_type="text/event-stream",

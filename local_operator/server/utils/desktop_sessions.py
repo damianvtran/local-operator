@@ -575,19 +575,59 @@ def shutdown_snapshot_pool(*, wait: bool = False) -> None:
         executor.shutdown(wait=wait, cancel_futures=True)
 
 
+class OpenFrameTiming:
+    """Monotonic stage marks for one ``/events`` open's first snapshot frame.
+
+    WHY ALWAYS ON. ``LOP_OPEN_TRACE`` is read once at import and the desktop
+    spawns the backend without it, so a live slow open has no attribution
+    (``local_operator/session/open_trace.py``). This carrier is a handful of
+    ``time.monotonic`` reads and float writes on a path already paying for the
+    snapshot; the route logs ONE warning line from it only when the open
+    crosses its slow threshold. Fields are seconds; ``None`` means the stage
+    ran nowhere on this open.
+    """
+
+    __slots__ = (
+        "route_at",
+        "preheader_s",
+        "pool_queue_s",
+        "attention_s",
+        "history_s",
+        "snap_total_s",
+        "gen_snapshot_s",
+        "encode_s",
+        "chars",
+    )
+
+    def __init__(self, route_at: float) -> None:
+        self.route_at = route_at
+        self.preheader_s: float | None = None
+        self.pool_queue_s: float | None = None
+        self.attention_s: float | None = None
+        self.history_s: float | None = None
+        self.snap_total_s: float | None = None
+        self.gen_snapshot_s: float | None = None
+        self.encode_s: float | None = None
+        self.chars: int | None = None
+
+
 @dataclass(slots=True)
 class _WireBuild:
     """One in-flight snapshot build and how many opens are awaiting it.
 
     ``work`` is the pool's own future (cancellable only while queued);
     ``future`` is its loop-side wrapper the waiters shield. ``waiters`` is only
-    touched on the serving loop, so it needs no lock.
+    touched on the serving loop, so it needs no lock. ``queue_wait`` holds one
+    element once a worker starts the build (seconds from pool submission to
+    the worker picking it up), written on the worker thread and read on the
+    loop after the awaited future resolves.
     """
 
     capture: "_WireCapture"
     work: concurrent.futures.Future[dict[str, Any]]
     future: asyncio.Future[dict[str, Any]]
     waiters: int = 0
+    queue_wait: list[float] = field(default_factory=list)
 
 
 @dataclass(frozen=True, slots=True)
@@ -2489,6 +2529,12 @@ class DesktopSessionBridge:
         #: leaving A's pane on the cold view with no transition. An attempt's own
         #: membership here cannot be cleared by a later one.
         self.read_attach_outran: set[asyncio.Task[bool]] = set()
+        #: The read-attach task this bridge started for an ownerless cold facade
+        #: and deliberately did not await (see :meth:`acquire`). While it is the
+        #: live task, ``_cold_fields`` does not report it as an ``attaching``
+        #: dial in flight and its settle publishes no redundant cold
+        #: ``frontend.replace``.
+        self._read_attach_ownerless_task: asyncio.Task[bool] | None = None
         #: Durable watermark of the earliest cold local snapshot served before
         #: the current facade finished binding; drained into a single bounded
         #: ``HistoryDeltaEvent`` on ``cold: true -> false``.
@@ -2628,7 +2674,12 @@ class DesktopSessionBridge:
         # wait for it, and the frame the attempt publishes when it settles
         # (``_read_attach_settled``) carries the verdict. Reporting ``False``
         # there would say "nothing is coming" over an attach that is.
-        in_flight = self.read_attach_task is not None and not self.read_attach_task.done()
+        in_flight_task = self.read_attach_task
+        in_flight = (
+            in_flight_task is not None
+            and not in_flight_task.done()
+            and in_flight_task is not self._read_attach_ownerless_task
+        )
         verified_at = remote.verified_at
         if remote.is_cold or verified_at is None:
             # NOTHING REPORTS LIVE WITHOUT AN ANSWERED ROUND TRIP (§6 rule 1).
@@ -2759,6 +2810,7 @@ class DesktopSessionBridge:
         task: asyncio.Task[bool] | None = None
         draft_bridge: bool | None = None
         attach_landed: bool | None = None
+        built_cold_here = False
         completed = False
         try:
             lock_wait_at = time.monotonic() if phases is not None else 0.0
@@ -2771,11 +2823,13 @@ class DesktopSessionBridge:
                 self._cancel_passive_dwell()
                 try:
                     facade_at = time.monotonic() if phases is not None else 0.0
+                    built_facade_here = self.remote is None
                     remote = (
                         await self._ensure_facade(phase_times=phases, trace_span=trace_id)
                         if phases is not None
                         else await self._ensure_facade()
                     )
+                    built_cold_here = built_facade_here and bool(getattr(remote, "is_cold", False))
                     if phases is not None:
                         phases["facade_ms"] = (time.monotonic() - facade_at) * 1000
                 except BaseException:
@@ -2823,15 +2877,44 @@ class DesktopSessionBridge:
                             if self.remote_row is not None
                             else READ_FIRST_FRAME_GRACE_S
                         )
-                        if phases is not None:
-                            phases["selected_grace_ms"] = grace * 1000
-                        wait_at = time.monotonic() if phases is not None else 0.0
-                        done, _ = await asyncio.wait({task}, timeout=grace)
-                        if phases is not None:
-                            phases["grace_elapsed_ms"] = (time.monotonic() - wait_at) * 1000
-                        attach_landed = bool(done)
-                        if not done:
-                            self.read_attach_outran.add(task)
+                        # A COLD FACADE THIS ACQUIRE BUILT WITH NO OWNER CLAIM
+                        # MIRROR HAS NOTHING TO WAIT FOR. ``LocalOwner.locate``
+                        # answers ``(None, None)`` from the absent
+                        # ``.session.pid`` mirror without scanning or dialling,
+                        # so the attempt cannot land or classify anything the
+                        # cold frame does not already say; waiting would only
+                        # spend up to ``READ_FIRST_FRAME_GRACE_S`` (e.g. behind
+                        # a busy blocking lane) on an answer that cannot change
+                        # the frame. The attempt still runs single-flight (it
+                        # arms the no-owner memo) and is tracked as ownerless so
+                        # the frame does not report a dial in flight. An
+                        # EXISTING owner (claim mirror present) and the peer
+                        # envelope keep the grace unchanged: a healthy owner's
+                        # attach must still land in the first frame.
+                        skip_grace = (
+                            built_cold_here
+                            and self.remote_row is None
+                            and not self._local_owner_claim_possible()
+                        )
+                        if skip_grace:
+                            if phases is not None:
+                                phases["selected_grace_ms"] = 0.0
+                                phases["grace_elapsed_ms"] = 0.0
+                                phases["grace_skipped"] = True
+                            attach_landed = False
+                            if not task.done():
+                                self.read_attach_outran.add(task)
+                                self._read_attach_ownerless_task = task
+                        else:
+                            if phases is not None:
+                                phases["selected_grace_ms"] = grace * 1000
+                            wait_at = time.monotonic() if phases is not None else 0.0
+                            done, _ = await asyncio.wait({task}, timeout=grace)
+                            if phases is not None:
+                                phases["grace_elapsed_ms"] = (time.monotonic() - wait_at) * 1000
+                            attach_landed = bool(done)
+                            if not done:
+                                self.read_attach_outran.add(task)
                 elif not control_only:
                     # Only skip the bounded ``attach_existing`` probe when an
                     # active warm/engage is spawning a brand-new local runtime
@@ -2943,8 +3026,27 @@ class DesktopSessionBridge:
         )
         task = asyncio.create_task(attach)
         self.read_attach_task = task
+        self._read_attach_ownerless_task = None
         task.add_done_callback(lambda settled: self._read_attach_settled(remote, settled))
         return task
+
+    def _local_owner_claim_possible(self) -> bool:
+        """Whether a local runtime could hold this session's claim mirror.
+
+        ``LocalOwner.locate`` (``find_runtime_record`` -> ``live_runtime_pid``)
+        reads ``<session dir>/.session.pid`` and answers ``(None, None)``
+        without scanning the registry when the mirror is absent, so an absent
+        mirror means a read attach has nothing to find or dial. Anything
+        unexpected (a stat error) answers ``True`` and keeps the existing
+        grace.
+        """
+        try:
+            os.stat(self.root / "sessions" / self.session_id / ".session.pid")
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True
+        return True
 
     def _read_attach_settled(self, remote: AttachedSession, task: asyncio.Task[bool]) -> None:
         """Tell the stream how an attach that outlived its read ended.
@@ -2974,6 +3076,16 @@ class DesktopSessionBridge:
         # correction exactly once per attempt.
         outran = task in self.read_attach_outran
         self.read_attach_outran.discard(task)
+        ownerless = self._read_attach_ownerless_task is task
+        if ownerless:
+            self._read_attach_ownerless_task = None
+            if remote.is_cold:
+                # A skipped ownerless read attach: the frame already carries the
+                # default ``no-runtime`` verdict and no dial was in flight, so
+                # there is nothing to correct (no extra ``frontend.replace`` for
+                # an unchanged cold). If an owner appeared and the attach did
+                # land, fall through to the normal rollover below.
+                return
         if self.remote is not remote or not outran:
             if self.remote is remote and not remote.is_cold and self._cold_snapshot_cut is not None:
                 self._schedule_settle_publish(remote, emit_replace=False)
@@ -3804,6 +3916,7 @@ class DesktopSessionBridge:
                 await self.read_attach_task
             self.read_attach_task = None
         self.read_attach_outran.clear()
+        self._read_attach_ownerless_task = None
         # BEFORE `dispose()`, and suppressing the task's own failure as well as
         # the cancellation: an engage that lands after the facade is gone would
         # otherwise hold a freshly spawned runtime resident with no viewer to
@@ -5402,7 +5515,9 @@ class DesktopSessionBridge:
         )
         return _WireCapture(reference=reference, attention=attention)
 
-    async def _wire_state_off_loop(self, capture: _WireCapture) -> dict[str, Any]:
+    async def _wire_state_off_loop(
+        self, capture: _WireCapture, *, timing: OpenFrameTiming | None = None
+    ) -> dict[str, Any]:
         """:func:`_wire_state_of` on the snapshot pool, coalesced per state.
 
         Opens that captured the SAME canonical object and the same attention
@@ -5437,9 +5552,18 @@ class DesktopSessionBridge:
             entry = inflight
             future = entry.future
         else:
-            work = _snapshot_pool().submit(_wire_state_of, capture)
+            submitted_at = time.monotonic()
+            queue_wait: list[float] = []
+
+            def build() -> dict[str, Any]:
+                # Recorded where the wait actually ends: on the worker thread
+                # when it picks the submitted build up, not on the loop.
+                queue_wait.append(time.monotonic() - submitted_at)
+                return _wire_state_of(capture)
+
+            work = _snapshot_pool().submit(build)
             future = asyncio.wrap_future(work)
-            entry = _WireBuild(capture=capture, work=work, future=future)
+            entry = _WireBuild(capture=capture, work=work, future=future, queue_wait=queue_wait)
             self._wire_inflight = entry
 
             def settled(done: asyncio.Future[dict[str, Any]]) -> None:
@@ -5464,6 +5588,8 @@ class DesktopSessionBridge:
                 # ``future`` and ``settled`` drops the entry. A running build
                 # refuses and finishes normally.
                 entry.work.cancel()
+        if timing is not None and entry.queue_wait:
+            timing.pool_queue_s = entry.queue_wait[0]
         return _own_wire_state(built)
 
     def _cold_verdict(self) -> bool:
@@ -5569,6 +5695,7 @@ class DesktopSessionBridge:
         inline_ui_provider_login: bool = False,
         inline_ui_image_grid: bool = False,
         trace_open_id: str | None = None,
+        open_timing: OpenFrameTiming | None = None,
     ) -> dict[str, Any]:
         """The authoritative snapshot frame.
 
@@ -5586,6 +5713,14 @@ class DesktopSessionBridge:
         started = time.monotonic()
         trace_fields = {} if trace_open_id is None else {"open_id": trace_open_id}
         remote = self.remote
+
+        async def wire_state(capture_obj: _WireCapture) -> dict[str, Any]:
+            # Keep the one-argument call shape when no open timing rides along
+            # (other snapshot callers and existing test doubles).
+            if open_timing is None:
+                return await self._wire_state_off_loop(capture_obj)
+            return await self._wire_state_off_loop(capture_obj, timing=open_timing)
+
         # Whether anything below may have come from a peer's live stream, and so
         # has to be read again if that stream ends before this frame is built.
         from_stream = False
@@ -5677,6 +5812,10 @@ class DesktopSessionBridge:
         # each coroutine records its own elapsed ms from ``started`` while running
         # concurrently, and emitting here keeps open_trace stage order deterministic
         # regardless of which off-loop read finished first.
+        if open_timing is not None:
+            open_timing.attention_s = attention_ms / 1000.0
+            if history_ms is not None:
+                open_timing.history_s = history_ms / 1000.0
         if open_trace.enabled():
             open_trace.mark(
                 "a.snap.attention",
@@ -5723,7 +5862,7 @@ class DesktopSessionBridge:
         if opening_cut is not None and opening_cut.attempted and self.remote_row is None:
             probe = opening_cut.start(self.root / "sessions" / self.session_id, self._executors)
             try:
-                state = await self._wire_state_off_loop(capture)
+                state = await wire_state(capture)
             except BaseException:
                 probe.cancel()  # Nobody will read the verdict; don't leak the task.
                 raise
@@ -5773,7 +5912,7 @@ class DesktopSessionBridge:
                         opening_cut.appended_size = new_offset
                         history = spliced
         else:
-            state = await self._wire_state_off_loop(capture)
+            state = await wire_state(capture)
             # THE STREAM ENDED WHILE THIS WAS BEING READ. Every await above is a
             # place that can happen, so the one check is here, after the last of
             # them: a page or a state taken while it was live is not handed to a
@@ -5787,7 +5926,7 @@ class DesktopSessionBridge:
                 seq, epoch = self.sequence, self.epoch
                 if on_capture is not None:
                     on_capture(seq)
-                state = await self._wire_state_off_loop(capture)
+                state = await wire_state(capture)
         if (
             cold_fields.get("cold")
             and self.remote_row is None
@@ -5844,13 +5983,17 @@ class DesktopSessionBridge:
             snapshot = state.get("snapshot")
             if isinstance(snapshot, dict) and not snapshot.get("conversation_title"):
                 snapshot["conversation_title"] = stored_title
-        if open_trace.enabled():
-            open_trace.mark(
-                "a.snap.total",
-                (time.monotonic() - started) * 1000,
-                session=self.session_id,
-                **trace_fields,
-            )
+        if open_timing is not None or open_trace.enabled():
+            snap_elapsed_s = time.monotonic() - started
+            if open_timing is not None:
+                open_timing.snap_total_s = snap_elapsed_s
+            if open_trace.enabled():
+                open_trace.mark(
+                    "a.snap.total",
+                    snap_elapsed_s * 1000,
+                    session=self.session_id,
+                    **trace_fields,
+                )
         if self.remote_row is not None and (
             history.get("cursor_missing") or self._view_is_retained()
         ):
@@ -9727,6 +9870,7 @@ class DesktopSessionBridge:
         inline_ui: bool = False,
         delta_resume: bool = False,
         trace_open_id: str | None = None,
+        open_timing: OpenFrameTiming | None = None,
     ) -> AsyncGenerator[dict[str, Any], None]:
         gen_at = time.monotonic()
         trace_fields = {} if trace_open_id is None else {"open_id": trace_open_id}
@@ -9835,7 +9979,9 @@ class DesktopSessionBridge:
                 sub.captured = True
                 cut_while_down = sub.awaiting_live = self._view_is_retained()
 
-            async def cut_snapshot(trace_id: str | None = None) -> dict[str, Any]:
+            async def cut_snapshot(
+                trace_id: str | None = None, *, timing: OpenFrameTiming | None = None
+            ) -> dict[str, Any]:
                 # ONE argument list for the open snapshot and every in-band
                 # resync snapshot (``RESYNC_MARKER``), so a resync restates the
                 # world in exactly the shape this subscriber negotiated at open.
@@ -9858,6 +10004,7 @@ class DesktopSessionBridge:
                     ),
                     on_capture=captured,
                     trace_open_id=trace_id,
+                    open_timing=timing,
                 )
 
             # Opt-in snapshot-free delta resume: ONLY when the bridge is live
@@ -9890,15 +10037,19 @@ class DesktopSessionBridge:
                 sub.captured = True
                 sub.opened = True
             else:
-                snapshot = await cut_snapshot(trace_open_id)
-                if open_trace.enabled():
-                    open_trace.mark(
-                        "a.gen.snapshot",
-                        (time.monotonic() - gen_at) * 1000,
-                        session=self.session_id,
-                        open_frame=open_frame,
-                        **trace_fields,
-                    )
+                snapshot = await cut_snapshot(trace_open_id, timing=open_timing)
+                if open_timing is not None or open_trace.enabled():
+                    gen_elapsed_s = time.monotonic() - gen_at
+                    if open_timing is not None:
+                        open_timing.gen_snapshot_s = gen_elapsed_s
+                    if open_trace.enabled():
+                        open_trace.mark(
+                            "a.gen.snapshot",
+                            gen_elapsed_s * 1000,
+                            session=self.session_id,
+                            open_frame=open_frame,
+                            **trace_fields,
+                        )
                 # THE PRE-OPEN WINDOW ENDS HERE, AND IT IS CLOSED SYNCHRONOUSLY.
                 # ``snapshot()`` captures its state and sequence with nothing
                 # awaiting between them, and the frames published while it then
