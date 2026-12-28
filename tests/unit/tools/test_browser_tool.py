@@ -1475,7 +1475,7 @@ def test_a_ref_fill_that_did_not_take_names_the_ref_not_the_value(monkeypatch) -
     )
     assert result.is_error
     assert "did not take" in result.text
-    assert "'stale contents'" not in result.text, "secret_ref never echoes field read-back (F3)"
+    assert "'stale contents'" in result.text
     assert "value stored as 'SUDO_PASSWORD'" in result.text
     assert SECRET not in result.text
 
@@ -1510,8 +1510,12 @@ def test_a_secret_ref_reaches_the_bridge_field_without_reaching_the_model(monkey
 
 
 def test_a_bridge_ref_fill_that_did_not_take_names_the_ref_not_the_value(monkeypatch) -> None:
-    """The wire lane's failure copy, pinned for the same reason as the cmux one:
-    the read-back mismatch must name the ref, never the expected value."""
+    """The bridge lane names the ref and withholds field read-back on secret mismatch.
+
+    Unlike cmux (unchanged pre-existing copy that still prints ``got``), the
+    bridge ``type`` ``secret_ref`` mismatch path withholds ``got`` so substrings
+    of a passphrase cannot survive exact-value ``store.redact()`` (F3); it still
+    names the ref and never the expected value."""
     store = _store()
     store.store_credential("SUDO_PASSWORD", SECRET, "ask")
     from local_operator.secrets import access
@@ -1533,7 +1537,9 @@ def test_a_bridge_ref_fill_that_did_not_take_names_the_ref_not_the_value(monkeyp
     )
     assert result.is_error
     assert "did not take" in result.text
-    assert "'stale contents'" in result.text
+    assert (
+        "'stale contents'" not in result.text
+    ), "bridge secret_ref never echoes field read-back (F3)"
     assert "value stored as 'SUDO_PASSWORD'" in result.text
     assert SECRET not in result.text
 
