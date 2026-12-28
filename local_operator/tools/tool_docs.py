@@ -1652,7 +1652,7 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             ),
             ToolDocOp(
                 op="observe",
-                blurb="AX (auto-screenshots sparse AX), OCR, or screenshot.",
+                blurb="AX, OCR, or screenshot.",
                 fields=(
                     "app_id",
                     "window_id",
@@ -1679,7 +1679,7 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             ),
             ToolDocOp(
                 op="act",
-                blurb="One action (auto input lease; inline return_screenshot).",
+                blurb="One action (auto input lease).",
                 fields=(
                     "app_id",
                     "window_id",

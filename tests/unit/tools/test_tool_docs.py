@@ -713,7 +713,14 @@ MEASURED_TOKENS: dict[str, int] = {
     # command op blurb and its notes line were rewritten; the doc sits at 8,187
     # chars (5 under the 8,192-char soft cap); 2165 -> 2174 deferred tokens; no
     # other tool moved.
-    "computer": 2174,
+    # RE-MEASURED 2026-12-28 via this ledger (fix-forward: `device_control` added
+    # to PermissionName grew the rendered doc to 8,204 chars, 12 over the
+    # 8,192-char soft cap): the `observe` op blurb drops its "(auto-screenshots
+    # sparse AX)" parenthetical (the Purpose line still states it) and the `act`
+    # blurb drops its "inline return_screenshot" clause (the `return_screenshot`
+    # param description still states it), back to 8,149 chars; 2174 -> 2165
+    # deferred tokens; no other tool moved.
+    "computer": 2165,
     "console": 1228,
     # The ordered-hunks and anchor-line descriptions were shortened without
     # changing their contract; this is the measured tool://edit cost (347 -> 326).
