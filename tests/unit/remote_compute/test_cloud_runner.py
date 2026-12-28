@@ -14,14 +14,17 @@ import subprocess
 import sys
 import tarfile
 import time
+import urllib.request
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
 import yaml
 
 from local_operator.agent_shell import DAEMON_BEARER_ENVS, without_daemon_bearer
+from local_operator.remote_compute import runner as runner_mod
 from local_operator.remote_compute.runner import (
     PR_GET_DUMPABLE,
     PR_GET_NO_NEW_PRIVS,
@@ -32,10 +35,12 @@ from local_operator.remote_compute.runner import (
     RunnerBootError,
     RunnerControlClient,
     UnsafeSnapshotError,
+    _probe_task_role_zero_permissions,
     build_reexec_env,
     build_runner_config_values,
     load_initial_run_token,
     run_image_probes_strict,
+    run_isolation_probes,
     safe_extract_archive,
     validate_cloud_server_base_url,
     write_runner_config,
@@ -527,6 +532,535 @@ def test_image_probes_missing_on_linux_fails_closed(tmp_path: Path, monkeypatch)
             probes_script=str(tmp_path / "missing-probes.py"),
             scratch_dir=tmp_path,
         )
+
+
+# -- Task IAM role zero-permission probe (P4 OBS1) -----------------------------
+
+
+class _FakeAwsCall:
+    def __init__(self, outcome: Any):
+        self.outcome = outcome
+        self.calls: list[dict[str, Any]] = []
+
+    def __call__(self, **kwargs: Any) -> Any:
+        self.calls.append(kwargs)
+        if isinstance(self.outcome, BaseException):
+            raise self.outcome
+        return self.outcome
+
+
+class _FakeBotocoreSession:
+    def __init__(self, s3_outcome: Any, ssm_outcome: Any, init_error: Exception | None = None):
+        self.put_object = _FakeAwsCall(s3_outcome)
+        self.get_parameter = _FakeAwsCall(ssm_outcome)
+        self.init_error = init_error
+        self.create_client_calls: list[tuple[str, dict[str, Any]]] = []
+        self._clients = {
+            "s3": SimpleNamespace(put_object=self.put_object),
+            "ssm": SimpleNamespace(get_parameter=self.get_parameter),
+        }
+
+    def create_client(self, service_name: str, **kwargs: Any) -> Any:
+        self.create_client_calls.append((service_name, kwargs))
+        if self.init_error is not None:
+            raise self.init_error
+        return self._clients[service_name]
+
+
+class _FakeBoto3Session:
+    """boto3.Session double exposing `.client(name, config=...)` for fallback test."""
+
+    def __init__(self, session: _FakeBotocoreSession):
+        self._inner = session
+        self.session_kwargs: dict[str, Any] | None = None
+        self.client_calls: list[tuple[str, dict[str, Any]]] = []
+
+    def client(self, service_name: str, **kwargs: Any) -> Any:
+        self.client_calls.append((service_name, kwargs))
+        return self._inner.create_client(service_name, **kwargs)
+
+
+def _ecs_denied() -> Any:
+    from botocore.exceptions import ClientError
+
+    return ClientError({"Error": {"Code": "AccessDenied", "Message": "denied"}}, "Probe")
+
+
+def _ecs_client_error(code: str) -> Any:
+    from botocore.exceptions import ClientError
+
+    return ClientError({"Error": {"Code": code, "Message": code}}, "Probe")
+
+
+def _setup_ecs_creds(
+    monkeypatch: pytest.MonkeyPatch,
+    rel_uri: str = "/v2/credentials/test",
+    payload: dict[str, Any] | None = None,
+) -> Any:
+    monkeypatch.setenv("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", rel_uri)
+    monkeypatch.setenv("AWS_REGION", "ca-central-1")
+    if payload is None:
+        payload = {
+            "AccessKeyId": "unit-test-access-key",
+            "SecretAccessKey": "unit-test-secret-key",
+            "Token": "session-token-example",
+            "RoleArn": "arn:aws:iam::123456789012:role/radient-task-zero",
+        }
+    body = json.dumps(payload).encode("utf-8")
+
+    opened_urls: list[str] = []
+
+    class _Opener:
+        def open(self, url: str, timeout: float = 0):
+            opened_urls.append(url)
+            return io.BytesIO(body)
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *a, **k: _Opener())
+    return opened_urls
+
+
+@pytest.mark.parametrize(
+    "denied_code", ["AccessDenied", "AccessDeniedException", "UnauthorizedOperation", "403"]
+)
+def test_task_role_probe_botocore_denied_when_boto3_missing(
+    monkeypatch: pytest.MonkeyPatch,
+    denied_code: str,
+    _no_probe_network,
+):
+    from botocore.exceptions import ClientError
+
+    opened_urls = _setup_ecs_creds(monkeypatch)
+    # Simulate pure wheel /opt/lop: botocore present, boto3 absent.
+    monkeypatch.setitem(sys.modules, "boto3", cast(Any, None))
+    fake_session = _FakeBotocoreSession(
+        ClientError({"Error": {"Code": denied_code}}, "PutObject"),
+        ClientError({"Error": {"Code": denied_code}}, "GetParameter"),
+    )
+    monkeypatch.setattr("botocore.session.get_session", lambda: fake_session)
+
+    out = _probe_task_role_zero_permissions(run_token="run-token-1234567890")
+
+    assert out == {"task_role_checked": True, "boto3_available": False, "region": "ca-central-1"}
+    assert opened_urls == ["http://169.254.170.2/v2/credentials/test"]
+    assert sys.modules["boto3"] is None
+    assert [name for name, _ in fake_session.create_client_calls] == ["s3", "ssm"]
+    for _, kw in fake_session.create_client_calls:
+        assert kw["aws_access_key_id"] == "unit-test-access-key"
+        assert kw["aws_session_token"] == "session-token-example"
+        assert kw["region_name"] == "ca-central-1"
+        cfg = kw["config"]
+        assert cfg.connect_timeout == 3 and cfg.read_timeout == 3
+        assert cfg.retries == {"max_attempts": 1} and cfg.proxies == {}
+    assert fake_session.put_object.calls == [
+        {"Bucket": "radient-task-role-permission-probe", "Key": "probe", "Body": b"x"}
+    ]
+    assert fake_session.get_parameter.calls == [{"Name": "/radient/prod/run-token-probe"}]
+
+
+def test_task_role_probe_botocore_session_class_mock_with_boto3_present(
+    monkeypatch: pytest.MonkeyPatch,
+    _no_probe_network,
+):
+    _setup_ecs_creds(monkeypatch)
+    fake_session = _FakeBotocoreSession(_ecs_denied(), _ecs_denied())
+    monkeypatch.setattr("botocore.session.Session", lambda *a, **k: fake_session)
+
+    out = _probe_task_role_zero_permissions(run_token="run-token-1234567890")
+
+    assert out["task_role_checked"] is True and out["boto3_available"] is True
+    assert [name for name, _ in fake_session.create_client_calls] == ["s3", "ssm"]
+
+
+def test_task_role_probe_boto3_fallback_when_botocore_session_absent(
+    monkeypatch: pytest.MonkeyPatch,
+    _no_probe_network,
+):
+    _setup_ecs_creds(monkeypatch)
+    inner = _FakeBotocoreSession(_ecs_denied(), _ecs_denied())
+    fake_boto3 = _FakeBoto3Session(inner)
+    monkeypatch.setitem(sys.modules, "botocore.session", cast(Any, None))
+    monkeypatch.setattr("boto3.Session", lambda **kw: fake_boto3)
+
+    out = _probe_task_role_zero_permissions(run_token="run-token-1234567890")
+
+    assert out == {"task_role_checked": True, "boto3_available": True, "region": "ca-central-1"}
+    assert [name for name, _ in fake_boto3.client_calls] == ["s3", "ssm"]
+    assert inner.put_object.calls and inner.get_parameter.calls
+
+
+@pytest.mark.parametrize("missing_module", ["botocore.session", "botocore"])
+def test_task_role_probe_neither_sdk_importable_reports_unchecked_false(
+    monkeypatch: pytest.MonkeyPatch,
+    missing_module: str,
+    _no_probe_network,
+):
+    _setup_ecs_creds(monkeypatch)
+    # Clear cached submodules too: importlib returns sys.modules children even
+    # when a parent package entry is set to None.
+    prefixes = (
+        ("botocore", "botocore.", "boto3", "boto3.")
+        if missing_module == "botocore"
+        else ("botocore.session", "boto3", "boto3.")
+    )
+    for name in list(sys.modules):
+        if any(name == p or name.startswith(p) for p in prefixes):
+            monkeypatch.setitem(sys.modules, name, cast(Any, None))
+
+    out = _probe_task_role_zero_permissions(run_token="run-token-1234567890")
+
+    assert out["task_role_checked"] is False
+    assert out["boto3_available"] is False
+    assert out["reason"] == "aws_sdk_unavailable"
+
+
+@pytest.mark.parametrize(
+    "s3_outcome,ssm_outcome,match",
+    [
+        ({"ResponseMetadata": {"HTTPStatusCode": 200}}, _ecs_denied(), "allowed S3 PutObject"),
+        (_ecs_denied(), {"ResponseMetadata": {"HTTPStatusCode": 200}}, "allowed SSM GetParameter"),
+        (
+            _ecs_client_error("NoSuchBucket"),
+            _ecs_denied(),
+            "S3 PutObject probe was not AccessDenied",
+        ),
+        (
+            _ecs_client_error("InvalidAccessKeyId"),
+            _ecs_denied(),
+            "S3 PutObject probe was not AccessDenied",
+        ),
+        (
+            _ecs_denied(),
+            _ecs_client_error("ParameterNotFound"),
+            "SSM GetParameter probe was not AccessDenied",
+        ),
+    ],
+)
+def test_task_role_probe_permission_allowed_or_non_denial_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+    s3_outcome: Any,
+    ssm_outcome: Any,
+    match: str,
+    _no_probe_network,
+):
+    _setup_ecs_creds(monkeypatch)
+    fake_session = _FakeBotocoreSession(s3_outcome, ssm_outcome)
+    monkeypatch.setattr("botocore.session.get_session", lambda: fake_session)
+
+    with pytest.raises(IsolationProbeError, match=match):
+        _probe_task_role_zero_permissions(run_token="run-token-1234567890")
+
+
+@pytest.mark.parametrize("phase", ["s3", "ssm", "init"])
+def test_task_role_probe_timeout_and_network_errors_never_count_as_denied(
+    monkeypatch: pytest.MonkeyPatch,
+    phase: str,
+    _no_probe_network,
+):
+    from botocore.exceptions import (
+        ConnectTimeoutError,
+        EndpointConnectionError,
+        ReadTimeoutError,
+    )
+
+    for transport_exc in (
+        ConnectTimeoutError(endpoint_url="https://s3.ca-central-1.amazonaws.com"),
+        ReadTimeoutError(endpoint_url="https://ssm.ca-central-1.amazonaws.com"),
+        EndpointConnectionError(endpoint_url="https://s3.ca-central-1.amazonaws.com"),
+        RuntimeError("unexpected client failure"),
+    ):
+        _setup_ecs_creds(monkeypatch)
+        fake_session = _FakeBotocoreSession(
+            transport_exc if phase == "s3" else _ecs_denied(),
+            transport_exc if phase == "ssm" else _ecs_denied(),
+            init_error=transport_exc if phase == "init" else None,
+        )
+        monkeypatch.setattr("botocore.session.get_session", lambda s=fake_session: s)
+
+        out = _probe_task_role_zero_permissions(run_token="run-token-1234567890")
+
+        assert out["task_role_checked"] is False, f"{type(transport_exc).__name__} marked checked"
+        expected_prefix = {
+            "s3": "s3_probe_error:",
+            "ssm": "ssm_probe_error:",
+            "init": "client_init_error:",
+        }[phase]
+        assert out["reason"] == expected_prefix + type(transport_exc).__name__
+
+
+def test_task_role_probe_credentials_uri_edge_cases(
+    monkeypatch: pytest.MonkeyPatch, _no_probe_network
+):
+    monkeypatch.delenv("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", raising=False)
+    assert _probe_task_role_zero_permissions(run_token="tok") == {
+        "task_role_checked": False,
+        "reason": "no_ecs_credentials_uri",
+    }
+
+    monkeypatch.setenv("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "v2/no-leading-slash")
+    with pytest.raises(IsolationProbeError, match="malformed"):
+        _probe_task_role_zero_permissions(run_token="tok")
+
+    _setup_ecs_creds(monkeypatch, rel_uri="/v2/creds", payload={"AccessKeyId": ""})
+    with pytest.raises(IsolationProbeError, match="did not return credentials"):
+        _probe_task_role_zero_permissions(run_token="tok")
+
+
+@pytest.fixture(autouse=False)
+def _no_probe_network(monkeypatch: pytest.MonkeyPatch):
+    """Hard-stop real TCP connects so a mock leak can never reach AWS/metadata."""
+    import socket
+
+    def _blocked(*a: Any, **k: Any) -> Any:
+        raise AssertionError("real socket connection attempted in task-role probe test")
+
+    monkeypatch.setattr(socket.socket, "connect", _blocked)
+    monkeypatch.setattr(socket.socket, "connect_ex", _blocked)
+    monkeypatch.setattr(socket, "create_connection", _blocked)
+
+
+def _stub_isolation_sibling_probes(monkeypatch: pytest.MonkeyPatch) -> None:
+    from local_operator.tools.shell_env import MODE_ALLOWLIST
+
+    monkeypatch.setattr(
+        "local_operator.tools.shell_env.load_policy",
+        lambda: ShellEnvironmentPolicy(mode=MODE_ALLOWLIST, inherit=(), exclude=frozenset()),
+    )
+    monkeypatch.setattr(
+        runner_mod,
+        "read_prctl_int",
+        lambda which: 1 if which == PR_GET_NO_NEW_PRIVS else 0,
+    )
+    monkeypatch.setattr(
+        runner_mod,
+        "_probe_child_env_and_proc",
+        lambda env, token: {"child_env_clean": True, "child_proc_environ_checked": False},
+    )
+    monkeypatch.setattr(
+        runner_mod,
+        "_probe_same_uid_cannot_read_supervisor_proc",
+        lambda: {"same_uid_proc_read_blocked": False},
+    )
+    monkeypatch.setattr(runner_mod, "_read_listening_non_loopback_ports", lambda: [])
+
+
+@pytest.mark.parametrize(
+    "rel_uri,aws_report,should_raise",
+    [
+        (
+            "/v2/creds",
+            {"task_role_checked": False, "boto3_available": False, "reason": "aws_sdk_unavailable"},
+            True,
+        ),
+        (
+            "/v2/creds",
+            {
+                "task_role_checked": False,
+                "boto3_available": False,
+                "reason": "s3_probe_error:ConnectTimeoutError",
+            },
+            True,
+        ),
+        (
+            "/v2/creds",
+            {"task_role_checked": True, "boto3_available": False, "region": "ca-central-1"},
+            False,
+        ),
+        (None, {"task_role_checked": False, "reason": "no_ecs_credentials_uri"}, False),
+    ],
+)
+def test_run_isolation_probes_task_role_gate_fail_closed_semantics(
+    monkeypatch: pytest.MonkeyPatch,
+    rel_uri: str | None,
+    aws_report: dict[str, Any],
+    should_raise: bool,
+    _no_probe_network,
+):
+    _stub_isolation_sibling_probes(monkeypatch)
+    if rel_uri is None:
+        monkeypatch.delenv("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", raising=False)
+    else:
+        monkeypatch.setenv("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", rel_uri)
+    monkeypatch.setattr(
+        runner_mod, "_probe_task_role_zero_permissions", lambda *, run_token: dict(aws_report)
+    )
+
+    if should_raise:
+        with pytest.raises(IsolationProbeError, match="did not verify permissions"):
+            run_isolation_probes(
+                run_token="run-token-1234567890",
+                connection=_connection(),
+                shared_client=_mock_shared(),
+            )
+    else:
+        report = run_isolation_probes(
+            run_token="run-token-1234567890",
+            connection=_connection(),
+            shared_client=_mock_shared(),
+        )
+        assert report["task_role_checked"] is aws_report["task_role_checked"]
+
+
+def test_run_isolation_probes_real_timeout_on_ecs_aborts_gate(
+    monkeypatch: pytest.MonkeyPatch, _no_probe_network
+):
+    from botocore.exceptions import ConnectTimeoutError
+
+    _stub_isolation_sibling_probes(monkeypatch)
+    _setup_ecs_creds(monkeypatch)
+    fake_session = _FakeBotocoreSession(
+        ConnectTimeoutError(endpoint_url="https://s3.ca-central-1.amazonaws.com"),
+        _ecs_denied(),
+    )
+    monkeypatch.setattr("botocore.session.get_session", lambda: fake_session)
+
+    with pytest.raises(IsolationProbeError, match="s3_probe_error:ConnectTimeoutError"):
+        run_isolation_probes(
+            run_token="run-token-1234567890",
+            connection=_connection(),
+            shared_client=_mock_shared(),
+        )
+
+
+def test_supervisor_boot_exits_nonzero_before_daemon_when_task_role_unchecked(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _no_probe_network,
+):
+    captured: dict[str, Any] = {"start_bodies": [], "resume_bodies": [], "commands": []}
+    daemon_app = _make_daemon_asgi(captured)
+    loopback = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=daemon_app), base_url="http://127.0.0.1:4098"
+    )
+    b = _bootstrap_fixture(4188)
+    control = _FakeControl(b)
+    daemon_built: list[Any] = []
+
+    _stub_isolation_sibling_probes(monkeypatch)
+    monkeypatch.setenv("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "/v2/credentials/test")
+    monkeypatch.setattr(
+        runner_mod,
+        "_probe_task_role_zero_permissions",
+        lambda *, run_token: {
+            "task_role_checked": False,
+            "boto3_available": False,
+            "reason": "aws_sdk_unavailable",
+            "region": "ca-central-1",
+        },
+    )
+
+    def _forbidden_image_probes(*a: Any, **k: Any) -> dict[str, Any]:
+        raise AssertionError("image probes must not run after unchecked task role")
+
+    monkeypatch.setattr(runner_mod, "run_image_probes_strict", _forbidden_image_probes)
+
+    sup = CloudRunnerSupervisor(
+        shared_client=_mock_shared(),
+        env={"LOP_CLOUD_SERVER_BASE_URL": "https://api.radienthq.com", "LOP_CLOUD_GENERATION": "4"},
+        workspace_root=tmp_path / "workspace",
+        config_dir=tmp_path / "cfg",
+        control=cast(RunnerControlClient, control),
+        loopback_client=loopback,
+        daemon_factory=lambda pw: daemon_built.append(pw) or (_FakeDaemon(pw), daemon_app),
+        probe_fn=None,
+        start_servers=False,
+    )
+
+    code = asyncio.run(sup.run(token="run-token-abcdefghijklmnop", install_signals=False))
+
+    assert code == 1 and sup.state.exit_code == 1
+    assert daemon_built == []
+    assert captured["start_bodies"] == [] and captured["commands"] == []
+    assert not any(ep == "sync" and body.get("status") == "ready" for ep, body in control.posts)
+    assert sup.relay_connector is None
+
+
+def test_task_role_probe_pure_python_subprocess_never_loads_boto3(
+    tmp_path: Path, _no_probe_network
+):
+    repo_root = Path(__file__).resolve().parents[3]
+    script = r"""
+import io
+import json
+import sys
+import urllib.request
+
+sys.modules["boto3"] = None
+
+from botocore.exceptions import ClientError
+from local_operator.remote_compute.runner import _probe_task_role_zero_permissions
+
+class _Call:
+    def __init__(self, code):
+        self.code = code
+        self.calls = []
+    def __call__(self, **kw):
+        self.calls.append(kw)
+        raise ClientError({"Error": {"Code": self.code}}, "Op")
+
+put_object = _Call("AccessDenied")
+get_parameter = _Call("AccessDeniedException")
+
+from types import SimpleNamespace
+
+clients = {
+    "s3": SimpleNamespace(put_object=put_object),
+    "ssm": SimpleNamespace(get_parameter=get_parameter),
+}
+created = []
+
+class _Session:
+    def create_client(self, name, **kw):
+        created.append(name)
+        assert kw["aws_access_key_id"] == "subprocess-access-key"
+        return clients[name]
+
+import botocore.session
+botocore.session.get_session = lambda: _Session()
+
+class _Opener:
+    def open(self, url, timeout=0):
+        assert url == "http://169.254.170.2/v2/creds"
+        return io.BytesIO(json.dumps({
+            "AccessKeyId": "subprocess-access-key", "SecretAccessKey": "secret_test", "Token": "tok"
+        }).encode())
+
+urllib.request.build_opener = lambda *a, **k: _Opener()
+import os
+os.environ["AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"] = "/v2/creds"
+os.environ["AWS_REGION"] = "ca-central-1"
+
+out = _probe_task_role_zero_permissions(run_token="tok-1234567890")
+assert out == {"task_role_checked": True, "boto3_available": False, "region": "ca-central-1"}, out
+assert sys.modules["boto3"] is None
+assert created == ["s3", "ssm"]
+assert len(put_object.calls) == 1 and len(get_parameter.calls) == 1
+import local_operator
+assert local_operator.__file__.startswith(sys.argv[1] + os.sep), local_operator.__file__
+print("RESULT:" + json.dumps(out))
+"""
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(tmp_path),
+        "PYTHONPATH": str(repo_root),
+        "AWS_EC2_METADATA_DISABLED": "true",
+        "NO_PROXY": "*",
+        "no_proxy": "*",
+    }
+    proc = subprocess.run(
+        [sys.executable, "-B", "-c", script, str(repo_root)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    line = next(ln for ln in proc.stdout.splitlines() if ln.startswith("RESULT:"))
+    assert json.loads(line.split(":", 1)[1]) == {
+        "task_role_checked": True,
+        "boto3_available": False,
+        "region": "ca-central-1",
+    }
 
 
 # -- Gateway max_stream_seconds + connector_ready lambda --------------------

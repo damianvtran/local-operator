@@ -31,6 +31,7 @@ import argparse
 import asyncio
 import ctypes
 import hashlib
+import importlib
 import json
 import logging
 import os
@@ -1007,8 +1008,83 @@ def _probe_same_uid_cannot_read_supervisor_proc() -> dict[str, Any]:
     return {"same_uid_proc_read_blocked": False}
 
 
+def _task_role_probe_clients(
+    creds: Mapping[str, Any], *, region: str
+) -> tuple[Any, Any, bool] | None:
+    """Build ``(s3_client, ssm_client, boto3_available)`` via botocore (or boto3).
+
+    Returns ``None`` only when neither botocore nor boto3 is importable. Client
+    construction exceptions propagate to the caller, which reports unchecked.
+    """
+    # Short timeouts + one retry cap bound the boot gate; proxies={} (not None)
+    # stops botocore from reading ambient HTTP(S)_PROXY (botocore/endpoint.py
+    # reads environment proxies only when proxies is None).
+    try:
+        botocore_session = importlib.import_module("botocore.session")
+        botocore_config = importlib.import_module("botocore.config")
+        importlib.import_module("botocore.exceptions")
+    except ImportError:
+        pass
+    else:
+        try:
+            importlib.import_module("boto3")
+            boto3_available = True
+        except ImportError:
+            boto3_available = False
+        client_config = botocore_config.Config(
+            connect_timeout=3,
+            read_timeout=3,
+            retries={"max_attempts": 1},
+            proxies={},
+        )
+        session = botocore_session.get_session()
+        client_kwargs = {
+            "region_name": region,
+            "aws_access_key_id": creds["AccessKeyId"],
+            "aws_secret_access_key": creds["SecretAccessKey"],
+            "aws_session_token": creds.get("Token"),
+            "config": client_config,
+        }
+        return (
+            session.create_client("s3", **client_kwargs),
+            session.create_client("ssm", **client_kwargs),
+            boto3_available,
+        )
+
+    # Fallback only: boto3 depends on botocore, so real runtimes never reach
+    # here without botocore; kept for non-standard partial installations.
+    try:
+        boto3_mod = importlib.import_module("boto3")
+        botocore_config = importlib.import_module("botocore.config")
+        importlib.import_module("botocore.exceptions")
+    except ImportError:
+        return None
+    client_config = botocore_config.Config(
+        connect_timeout=3,
+        read_timeout=3,
+        retries={"max_attempts": 1},
+        proxies={},
+    )
+    boto3_session = boto3_mod.Session(
+        aws_access_key_id=creds["AccessKeyId"],
+        aws_secret_access_key=creds["SecretAccessKey"],
+        aws_session_token=creds.get("Token"),
+        region_name=region,
+    )
+    return (
+        boto3_session.client("s3", config=client_config),
+        boto3_session.client("ssm", config=client_config),
+        True,
+    )
+
+
 def _probe_task_role_zero_permissions(*, run_token: str) -> dict[str, Any]:
-    """Verify task IAM role has ZERO permissions (S3 PutObject + SSM GetParameter denied)."""
+    """Verify task IAM role has ZERO permissions (S3 PutObject + SSM GetParameter denied).
+
+    ``task_role_checked`` is True only when both calls were denied by IAM via
+    ``ClientError`` with an explicit denial code; skipped or errored probes
+    report False with a ``reason``.
+    """
     rel_uri = os.environ.get("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "").strip()
     if not rel_uri:
         return {"task_role_checked": False, "reason": "no_ecs_credentials_uri"}
@@ -1031,19 +1107,35 @@ def _probe_task_role_zero_permissions(*, run_token: str) -> dict[str, Any]:
     ):
         raise IsolationProbeError("ECS task credentials endpoint did not return credentials.")
     region = os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION") or "ca-central-1"
+
+    # The pure-wheel product runtime (/opt/lop) installs botocore (a base
+    # dependency for the Bedrock provider) but NOT boto3, which lives only in
+    # the separate /opt/probe instrument venv. Drive the probe through
+    # botocore directly so it measures real IAM denials in /opt/lop instead of
+    # skipping. A skipped or unverified probe must NEVER report
+    # task_role_checked=True; run_isolation_probes fails closed on ECS when
+    # this returns task_role_checked=False.
     try:
-        import boto3  # type: ignore[import-not-found]
-        from botocore.exceptions import ClientError  # type: ignore[import-not-found]
-    except ImportError:
-        return {"task_role_checked": True, "boto3_available": False, "region": region}
-    session = boto3.Session(
-        aws_access_key_id=creds["AccessKeyId"],
-        aws_secret_access_key=creds["SecretAccessKey"],
-        aws_session_token=creds.get("Token"),
-        region_name=region,
-    )
+        clients = _task_role_probe_clients(creds, region=region)
+    except Exception as exc:  # noqa: BLE001 — client init failure is unchecked, not verified
+        return {
+            "task_role_checked": False,
+            "reason": f"client_init_error:{type(exc).__name__}",
+            "region": region,
+        }
+    if clients is None:
+        return {
+            "task_role_checked": False,
+            "boto3_available": False,
+            "reason": "aws_sdk_unavailable",
+            "region": region,
+        }
+    s3, ssm, boto3_available = clients
+    # Guaranteed importable here: both success branches of
+    # _task_role_probe_clients already imported botocore.exceptions.
+    from botocore.exceptions import ClientError  # type: ignore[import-not-found]
+
     denied_codes = {"AccessDenied", "AccessDeniedException", "UnauthorizedOperation", "403"}
-    s3 = session.client("s3")
     try:
         s3.put_object(Bucket="radient-task-role-permission-probe", Key="probe", Body=b"x")
     except ClientError as exc:
@@ -1052,9 +1144,15 @@ def _probe_task_role_zero_permissions(*, run_token: str) -> dict[str, Any]:
             raise IsolationProbeError(
                 "Task role S3 PutObject probe was not AccessDenied."
             ) from None
+    except Exception as exc:  # noqa: BLE001 — timeouts/transport errors are never IAM denials
+        return {
+            "task_role_checked": False,
+            "boto3_available": boto3_available,
+            "reason": f"s3_probe_error:{type(exc).__name__}",
+            "region": region,
+        }
     else:
         raise IsolationProbeError("Task role unexpectedly allowed S3 PutObject.")
-    ssm = session.client("ssm")
     try:
         ssm.get_parameter(Name="/radient/prod/run-token-probe")
     except ClientError as exc:
@@ -1063,9 +1161,16 @@ def _probe_task_role_zero_permissions(*, run_token: str) -> dict[str, Any]:
             raise IsolationProbeError(
                 "Task role SSM GetParameter probe was not AccessDenied."
             ) from None
+    except Exception as exc:  # noqa: BLE001 — timeouts/transport errors are never IAM denials
+        return {
+            "task_role_checked": False,
+            "boto3_available": boto3_available,
+            "reason": f"ssm_probe_error:{type(exc).__name__}",
+            "region": region,
+        }
     else:
         raise IsolationProbeError("Task role unexpectedly allowed SSM GetParameter.")
-    return {"task_role_checked": True, "boto3_available": True, "region": region}
+    return {"task_role_checked": True, "boto3_available": boto3_available, "region": region}
 
 
 def run_isolation_probes(
@@ -1127,7 +1232,21 @@ def run_isolation_probes(
 
     report.update(_probe_same_uid_cannot_read_supervisor_proc())
     if probe_aws:
-        report.update(_probe_task_role_zero_permissions(run_token=run_token))
+        aws_report = _probe_task_role_zero_permissions(run_token=run_token)
+        report.update(aws_report)
+        # Step 3 is a fail-closed gate (see IsolationProbeError / run() exit 1),
+        # not telemetry: when running under an ECS task role, an unchecked
+        # result (SDK missing, client init failure, or transport/timeout error)
+        # must abort boot non-zero before daemon or model credentials start.
+        # Off ECS (no_ecs_credentials_uri) there is no task role to verify.
+        if (
+            aws_report.get("task_role_checked") is not True
+            and os.environ.get("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "").strip()
+        ):
+            raise IsolationProbeError(
+                "Task role zero-permission probe did not verify permissions "
+                f"(reason={aws_report.get('reason', 'unknown')})."
+            )
 
     from local_operator.tunnels.gateway import OriginVerifier
 
