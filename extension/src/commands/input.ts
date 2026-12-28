@@ -39,6 +39,7 @@ async function callOnNode<T>(
     functionDeclaration,
     arguments: args.map((value) => ({ value })),
     returnByValue: true,
+    awaitPromise: true,
   });
   return out.result?.value as T;
 }
@@ -559,20 +560,28 @@ export async function paste(params: Record<string, unknown>): Promise<Record<str
     const out = await callOnNode<{
       defaultPrevented?: boolean;
       dispatchResult?: boolean;
-      changed?: boolean;
+      handled?: boolean;
       text?: string;
     }>(
       tabId,
       objectId,
-      `function(payload){
+      `async function(payload){
         const before = this.textContent || '';
         const dt = new DataTransfer();
         dt.setData('text/plain', payload.text);
         if (payload.html) dt.setData('text/html', payload.html);
         const ev = new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true });
         const ok = this.dispatchEvent(ev);
-        const after = this.textContent || '';
-        return { defaultPrevented: ev.defaultPrevented, dispatchResult: ok, changed: after !== before, text: after.slice(-500) };
+        // defaultPrevented ALONE is not success: a rejecting handler calls
+        // preventDefault() without inserting. Require actual text/DOM change at
+        // the target (with a short grace only when defaultPrevented so an async
+        // handler has one tick to land its transaction).
+        let after = this.textContent || '';
+        if (ev.defaultPrevented && after === before) {
+          await new Promise((r) => setTimeout(r, 60));
+          after = this.textContent || '';
+        }
+        return { defaultPrevented: ev.defaultPrevented, dispatchResult: ok, handled: after !== before, text: after.slice(-500) };
       }`,
       [{ text, html }],
     );
@@ -580,7 +589,7 @@ export async function paste(params: Record<string, unknown>): Promise<Record<str
     return {
       via: "paste_event",
       trusted: false,
-      handled: Boolean(out && (out.defaultPrevented || out.changed)),
+      handled: Boolean(out?.handled),
       value: out?.text ?? "",
       url: info.url,
       title: info.title,

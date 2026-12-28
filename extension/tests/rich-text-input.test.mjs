@@ -404,7 +404,8 @@ test("paste on contenteditable builds DataTransfer + ClipboardEvent, never touch
         pastePayload = params.arguments[0].value;
         assert.ok(!fn.includes("navigator.clipboard"));
         assert.ok(!fn.includes("execCommand"));
-        return { defaultPrevented: true, dispatchResult: false, changed: true, text: (model.text + params.arguments[0].value.text).slice(-500) };
+        assert.ok(fn.includes("async function"), "paste page function awaits async insert grace");
+        return { defaultPrevented: true, dispatchResult: false, handled: true, text: (model.text + params.arguments[0].value.text).slice(-500) };
       }
       return null;
     },
@@ -431,7 +432,8 @@ test("paste on contenteditable builds DataTransfer + ClipboardEvent, never touch
       const fn = params.functionDeclaration;
       if (fn.includes("const m = typeof mode === 'string'")) return { ok: true, kind: "contenteditable", isMac: true };
       if (fn.includes("new ClipboardEvent('paste'")) {
-        return { defaultPrevented: false, dispatchResult: true, changed: false, text: "abc" };
+        // Page called preventDefault() to reject WITHOUT inserting anything.
+        return { defaultPrevented: true, dispatchResult: false, handled: false, text: "abc" };
       }
       return null;
     },
