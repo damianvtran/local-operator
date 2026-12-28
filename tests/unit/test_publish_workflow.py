@@ -833,7 +833,7 @@ def test_release_audit_gate_validates_the_event_parent(workflow: str) -> None:
 
 # --- PR-side wheels are built in the release shape -------------------------------------
 # ci.yml's packaging-smoke-build and release-gate.yml's release-artifact enforce the
-# 25.2 MiB PR budget. They must build the phone bundle BEFORE `python -m build`, as
+# 25.3 MiB PR budget. They must build the phone bundle BEFORE `python -m build`, as
 # publish.yml does, or the wheel they measure lacks dist/ and keeps the ~1.0 MB of web
 # build inputs slim_wheel.py drops only when dist/ is present (scripts/slim_wheel.py).
 
@@ -857,7 +857,7 @@ def _bundle_order_problems(steps: list[dict[str, Any]]) -> list[str]:
     )
     build = first(runs("python -m build"))
     slim = first(runs("scripts/slim_wheel.py"))
-    size = first(runs("scripts/check_dist_size.py --budget-mib 25.2"))
+    size = first(runs("scripts/check_dist_size.py --budget-mib 25.3"))
     problems = []
     if bundle is None:
         problems.append("no mobile web bundle build")
@@ -888,7 +888,7 @@ def test_size_budgets_and_workflow_pr_lines_share_one_overhead_derivation() -> N
 
     v0.133.0 failed keyagent-macos after tagging because BUDGET/overhead and the PR
     line were derived from a stale 0.07 MiB helper overhead. Pin the exact MiB
-    identity ``25.2 + 0.35 + 0.05 == 25.6`` and the byte identity so editing one
+    identity ``25.3 + 0.35 + 0.05 == 25.7`` and the byte identity so editing one
     without the others fails here on the PR.
     """
     size = runpy.run_path(str(WORKFLOWS.parents[1] / "scripts" / "check_dist_size.py"))
@@ -899,15 +899,16 @@ def test_size_budgets_and_workflow_pr_lines_share_one_overhead_derivation() -> N
     ):
         text = (WORKFLOWS / workflow).read_text()
         found = re.findall(r"check_dist_size\.py --budget-mib ([0-9.]+)", text)
-        assert found and set(found) == {"25.2"}, found
+        assert found and set(found) == {"25.3"}, found
         doc = yaml.safe_load(text)
         job_runs = "\n".join(str(s.get("run", "")) for s in doc["jobs"][job]["steps"])
-        assert re.findall(r"check_dist_size\.py --budget-mib ([0-9.]+)", job_runs) == ["25.2"]
+        assert re.findall(r"check_dist_size\.py --budget-mib ([0-9.]+)", job_runs) == ["25.3"]
         for value in found:
-            # MiB identity within 1e-5 (int() drops <1 B); exact bytes pinned below.
+            # MiB identity within 1e-5; budget never sits below the sum of floored
+            # byte terms (three int() truncations drop strictly < 3 B in total).
             assert abs(float(value) + 0.35 + 0.05 - budget / mib) < 1e-5
             assert int(round(float(value) * mib + overhead + 0.05 * mib)) == budget
-            assert abs(int(float(value) * mib) + overhead + int(0.05 * mib) - budget) <= 1
+            assert 0 <= budget - (int(float(value) * mib) + overhead + int(0.05 * mib)) < 3
 
 
 def test_the_bundle_order_checker_catches_a_missing_or_late_bundle() -> None:
