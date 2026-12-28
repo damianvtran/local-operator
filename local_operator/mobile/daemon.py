@@ -4503,6 +4503,33 @@ def _transcript_entry_json(entry: Any) -> dict[str, Any]:
     return entry.to_json()
 
 
+class _ProjectionFrame(dict):
+    """One serialized projection frame that remembers its durable inline-UI sources.
+
+    ``json.dumps`` and every plain ``dict`` consumer see only the wire keys, so
+    legacy subscribers stay byte-identical. Durable replay rows keep their
+    marked ``_inline_ui_source`` beside the already projected ``text``; SSE
+    emission needs those sources to rebuild the ``inline_ui`` sidecar for a
+    durable session repaint, which has no live ``SessionEntry`` to ask. Keeping
+    the source-bearing rows on the frame puts the fix at the one serialization
+    boundary instead of patching every durable repaint producer, and lets the
+    SSE edge compute the overlay once per frame (cached here) while filtering
+    each subscriber's ``image_grid`` opt-in copy-on-write.
+    """
+
+    __slots__ = ("_inline_ui_rows", "_inline_ui_cache")
+
+    def __init__(self, data: dict[str, Any], transcript: Any) -> None:
+        super().__init__(data)
+        self._inline_ui_rows = tuple(
+            row
+            for row in transcript
+            if getattr(row, "kind", None) == "assistant"
+            and getattr(row, "_inline_ui_source", None) is not None
+        )
+        self._inline_ui_cache: dict[str, Any] = {}
+
+
 def _projection_frame(projection: SessionProjection) -> dict[str, Any]:
     """The daemon's serialization boundary: one capped frame dict."""
     # The daemon's serialization boundary: one capped frame dict.
@@ -4630,7 +4657,7 @@ def _projection_frame(projection: SessionProjection) -> dict[str, Any]:
             "mobile daemon: capped oversized projection frame for session %s",
             projection.session_id,
         )
-    return data
+    return _ProjectionFrame(data, projection.transcript)
 
 
 #: The ops that settle a queued ask on a session with NO live runtime (design
@@ -5926,32 +5953,43 @@ def _range_window(header: str, size: int) -> tuple[int, int] | Literal["unsatisf
     return (size - length, size - 1)
 
 
-def _inline_ui_frame(
-    frame: dict[str, Any], entry: SessionEntry, *, image_grid: bool = False
+def _inline_ui_envelope_frame(
+    frame: dict[str, Any], messages: dict[str, Any], *, image_grid: bool = False
 ) -> dict[str, Any]:
+    """Attach one subscriber's filtered inline_ui envelope to a projection frame.
+
+    ``messages`` is the shared superset overlay (base widgets plus ``image_grid``
+    placements); the phone's opt-in and the frame's prose revision are applied
+    here so a durable or live repaint keeps the overlay its stream was seeded
+    with instead of emitting a frame without ``inline_ui`` (which a delta would
+    turn into ``remove_meta: ["inline_ui"]`` and tear the widget down).
+    """
     from local_operator.mobile.projection import base_inline_ui_envelope
     from local_operator.session.runtime.inline_ui_egress import (
         _MAX_SIDECAR_BYTES,
         filter_image_grid,
     )
 
-    messages = entry.live_inline_ui()
     if not messages:
+        return frame
+    rows = frame.get("transcript")
+    if not isinstance(rows, list):
         return frame
     # As with the durable page, bound the optional data without clipping its
     # exact text or widget offsets. Prefer the visible tail when both won't fit.
     visible: dict[str, dict[str, Any]] = {}
     envelope = {"version": 1, "messages": visible}
     used = len(json.dumps(envelope, separators=(",", ":")))
-    for row in reversed(frame["transcript"]):
+    for row in reversed(rows):
         row_id = row["id"]
-        if row["kind"] != "assistant" or row_id not in messages:
+        candidate = messages.get(row_id) if row["kind"] == "assistant" else None
+        if not isinstance(candidate, dict) or not isinstance(candidate.get("text"), str):
             continue
         # The subscriber may still hold an older queued projection. Don't
         # join an overlay to a different revision of the same prose row.
-        if row["text"].strip() != messages[row_id]["text"].strip():
+        if row["text"].strip() != candidate["text"].strip():
             continue
-        filtered = base_inline_ui_envelope({"version": 1, "messages": {row_id: messages[row_id]}})
+        filtered = base_inline_ui_envelope({"version": 1, "messages": {row_id: candidate}})
         filtered = (
             filter_image_grid({"inline_ui": filtered}, capable=image_grid).get("inline_ui") or {}
         )
@@ -5966,6 +6004,67 @@ def _inline_ui_frame(
             visible[row_id] = row_envelope
             used += size
     return {**frame, "inline_ui": envelope} if visible else frame
+
+
+def _inline_ui_frame(
+    frame: dict[str, Any], entry: SessionEntry, *, image_grid: bool = False
+) -> dict[str, Any]:
+    return _inline_ui_envelope_frame(frame, entry.live_inline_ui(), image_grid=image_grid)
+
+
+def _durable_inline_ui_messages(frame: dict[str, Any]) -> dict[str, Any]:
+    """The shared ``image_grid`` superset overlay for one durable frame.
+
+    The frame's :class:`_ProjectionFrame` carries the durable replay rows (with
+    their marked ``_inline_ui_source`` beside the already projected prose).
+    The superset is folded once per frame object and cached there, so every
+    subscriber sharing a frame reuses it and no repaint re-reads the transcript
+    from disk. Each subscriber's opt-in and visible-revision filtering happens
+    in :func:`_inline_ui_envelope_frame`.
+    """
+    rows = getattr(frame, "_inline_ui_rows", None)
+    cache = getattr(frame, "_inline_ui_cache", None)
+    if not rows or cache is None:
+        return {}
+    cached = cache.get("messages")
+    if cached is not None:
+        return cached
+    from local_operator.mobile.projection import durable_inline_ui
+
+    carrier = durable_inline_ui(rows, image_grid=True)
+    envelope = carrier.get("inline_ui") if isinstance(carrier, dict) else None
+    messages = envelope.get("messages") if isinstance(envelope, dict) else None
+    if not isinstance(messages, dict):
+        messages = {}
+    cache["messages"] = messages
+    return messages
+
+
+def _durable_inline_ui_frame(
+    frame: dict[str, Any], *, image_grid: bool = False
+) -> dict[str, Any]:
+    """Per-subscriber durable inline UI overlay for a seed or repaint frame."""
+    return _inline_ui_envelope_frame(
+        frame, _durable_inline_ui_messages(frame), image_grid=image_grid
+    )
+
+
+def _inline_ui_for_frame(
+    frame: dict[str, Any], entry: SessionEntry | None, *, image_grid: bool
+) -> dict[str, Any]:
+    """Attach the subscriber-filtered inline_ui sidecar for one stream frame.
+
+    A live owner keeps its runtime-fed overlay; when it has none for the
+    visible rows (an ended entry whose live cache is gone, or a durable
+    session), the durable overlay from the frame's marked rows keeps the
+    envelope the seed painted. Frames with neither keep their exact shape, so
+    a subscriber that did not negotiate inline_ui never gains the key.
+    """
+    if entry is not None:
+        live = _inline_ui_frame(frame, entry, image_grid=image_grid)
+        if "inline_ui" in live:
+            return live
+    return _durable_inline_ui_frame(frame, image_grid=image_grid)
 
 
 class _DeferredProjectionFrame:
@@ -10741,20 +10840,8 @@ def build_app(daemon: MobileDaemon):
                     # moves it is a real change the phone must receive in full.
                     frame = _projection_frame(projection)
                     if inline_ui:
-                        if live is not None and live.projection is projection:
-                            frame = _inline_ui_frame(frame, live, image_grid=image_grid)
-                        else:
-                            from local_operator.mobile.projection import (
-                                durable_inline_ui,
-                            )
-
-                            visible = {row["id"] for row in frame["transcript"]}
-                            frame.update(
-                                durable_inline_ui(
-                                    (row for row in projection.transcript if row.id in visible),
-                                    image_grid=image_grid,
-                                )
-                            )
+                        owner = live if live is not None and live.projection is projection else None
+                        frame = _inline_ui_for_frame(frame, owner, image_grid=image_grid)
                     await _refresh_temporary()
                     prepared_seed = local_client_frame(frame)
                     yield _projection_seed_event(prepared_seed, have)
@@ -10785,8 +10872,11 @@ def build_app(daemon: MobileDaemon):
                         # can't erase freshly seeded or newer row deltas.
                         pid = frame.get("pid")
                         owner = daemon.table.entries.get(pid) if isinstance(pid, int) else None
-                        if owner is not None and owner.record.session_id == session_id:
-                            frame = _inline_ui_frame(frame, owner, image_grid=image_grid)
+                        if owner is not None and (
+                            owner.record.session_id != session_id or owner.projection is None
+                        ):
+                            owner = None
+                        frame = _inline_ui_for_frame(frame, owner, image_grid=image_grid)
                     await _refresh_temporary()
                     prepared_live = local_client_frame(frame)
                     yield _projection_delta_or_live_event(
