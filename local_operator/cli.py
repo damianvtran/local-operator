@@ -1831,6 +1831,19 @@ def build_cli_parser() -> LocalizedArgumentParser:
     # the VISIBLE set; `hold`/`holds`/`unhold` remain callable and are documented
     # in `guides/configuration/GUIDE.md`. They are added below, after the other
     # visible commands, and a new visible command must be added here too.
+    sessions_parser.add_argument(
+        "--cloud", action="store_true", default=False, help="List Radient Cloud sessions"
+    )  # i18n: ignore CLI flag summary mirrors argparse flags
+    cloud_parser = subparsers.add_parser(
+        "cloud",
+        parents=[parent_parser],
+        help="Radient Cloud sessions",  # i18n: ignore CLI help summary
+    )
+    cloud_sub = cloud_parser.add_subparsers(dest="cloud_command")
+    cloud_resume_p = cloud_sub.add_parser("resume", parents=[parent_parser])
+    cloud_resume_p.add_argument("session_id")
+    cloud_resume_p.add_argument("prompt", nargs="?", default=None)
+
     sessions_subparsers = sessions_parser.add_subparsers(
         dest="sessions_command",
         metavar="{cleanup,reclaim,resume,move,setup-deps,sync,notifications}",
@@ -9416,6 +9429,134 @@ def sessions_unhold_command(args: argparse.Namespace) -> int:
     return 0
 
 
+def sessions_cloud_command(args: argparse.Namespace) -> int:
+    """`lop sessions --cloud` — list account Radient Cloud sessions (status/mode/cost)."""
+    import asyncio as _asyncio
+    import json as _json
+
+    from local_operator.remote_compute.cloud_client import (
+        CloudComputeClient,
+        has_radient_login,
+    )
+    from local_operator.remote_compute.errors import RemoteComputeError
+
+    if not has_radient_login():
+        if getattr(args, "json", False):
+            print(_json.dumps({"sessions": [], "error": {"code": "login_required"}}))
+            return 1
+        print(
+            "Sign in with Radient to list Radient Cloud sessions.", file=sys.stderr
+        )  # i18n: ignore CLI status line
+        return 1
+
+    async def _list() -> tuple[list[dict[str, Any]], str | None]:
+        client = CloudComputeClient()
+        try:
+            page = await client.list_sessions(limit=100)
+            return [s.to_dict() for s in page.sessions], None
+        except RemoteComputeError as exc:
+            return [], str(getattr(exc, "code", None) or "cloud_listing_failed")
+        finally:
+            await client.aclose()
+
+    rows, err = _asyncio.run(_list())
+    if err is not None:
+        if getattr(args, "json", False):
+            print(_json.dumps({"sessions": rows, "error": {"code": err}}))
+        else:
+            print(
+                f"Radient Cloud listing unavailable ({err}).", file=sys.stderr
+            )  # i18n: ignore CLI status line
+        return 1
+    if getattr(args, "json", False):
+        print(_json.dumps({"sessions": rows}, default=str))
+        return 0
+    if not rows:
+        print("No Radient Cloud sessions.")  # i18n: ignore CLI status line
+        return 0
+    print(f"{'ID':<20} {'STATUS':<20} {'MODE':<7} {'POOL':<10} {'COST':<10} TITLE")
+    for r in rows:
+        cost = r.get("cost") or {}
+        amount = cost.get("amount_usd")
+        cost_s = f"${amount}" if amount is not None else "-"
+        pool = r.get("observed_pool") or "-"
+        mode = r.get("compute_mode") or "cheap"
+        title = str(r.get("title") or "")[:60]
+        print(
+            f"{str(r.get('session_id') or ''):<20} {str(r.get('status') or ''):<20} {mode:<7} "
+            f"{pool:<10} {cost_s:<10} {title}"
+        )
+    return 0
+
+
+def cloud_command(args: argparse.Namespace) -> int:
+    """`lop cloud resume <session_id> [prompt]` — resume cloud session in TUI or send one steer."""
+    import asyncio as _asyncio
+    import json as _json
+    import uuid as _uuid
+
+    from local_operator.remote_compute.cloud_client import (
+        CloudComputeClient,
+        has_radient_login,
+    )
+    from local_operator.remote_compute.cloud_tiers import (
+        CLOUD_COPY_EN,
+        cloud_refusal_mapping,
+    )
+    from local_operator.remote_compute.errors import RemoteComputeError
+
+    action = getattr(args, "cloud_command", None)
+    if action != "resume" or not getattr(args, "session_id", None):
+        print(
+            "Usage: lop cloud resume <session_id> [prompt]", file=sys.stderr
+        )  # i18n: ignore CLI usage line
+        return 2
+    if not has_radient_login():
+        print(
+            "Sign in with Radient to open Radient Cloud sessions.", file=sys.stderr
+        )  # i18n: ignore CLI status line
+        return 1
+
+    from local_operator.server.utils.cloud_facade import (
+        bare_cloud_session_id,
+        cloud_row_id,
+    )
+
+    bare = bare_cloud_session_id(args.session_id)
+    canonical = cloud_row_id(bare)
+    prompt = getattr(args, "prompt", None)
+    if prompt and str(prompt).strip():
+
+        async def _steer() -> dict[str, Any]:
+            client = CloudComputeClient()
+            try:
+                return await client.steer(bare, str(prompt).strip(), request_id=str(_uuid.uuid4()))
+            finally:
+                await client.aclose()
+
+        try:
+            res = _asyncio.run(_steer())
+        except RemoteComputeError as exc:
+            mapping = cloud_refusal_mapping(
+                getattr(exc, "code", None), status=getattr(exc, "status", None), operation="steer"
+            )
+            msg = CLOUD_COPY_EN.get(mapping.refusal_key, CLOUD_COPY_EN["refusal.generic"])
+            print(msg, file=sys.stderr)
+            return 1
+        if getattr(args, "json", False):
+            print(_json.dumps(res, default=str))
+        else:
+            print(str(res.get("command_id") or canonical))
+        return 0
+
+    # Interactive TUI attach through the tested CLI `--resume` path (`session_factory`
+    # resolves `cloud:` rows via `remote_open.open_remote_viewer`).
+    import subprocess as _sp
+
+    cmd = [sys.executable, "-m", "local_operator.cli", "--resume", canonical]
+    return int(_sp.call(cmd))
+
+
 def sessions_command(args: argparse.Namespace) -> int:
     """``lop sessions`` — list active sessions and their resource usage.
 
@@ -9424,6 +9565,9 @@ def sessions_command(args: argparse.Namespace) -> int:
     otherwise. HEARTBEAT_AGE surfaces wedged-ness numerically so counts can be
     eyeballed against reality."""
     import json as _json
+
+    if bool(getattr(args, "cloud", False)):
+        return sessions_cloud_command(args)
 
     if getattr(args, "sessions_command", None) == "cleanup":
         return sessions_cleanup_command(args)
@@ -20738,6 +20882,8 @@ def main() -> int:
             return model_command(args)
         elif args.subcommand == "sessions":
             return sessions_command(args)
+        elif args.subcommand == "cloud":
+            return cloud_command(args)
         elif args.subcommand == "stop":
             return stop_command(args)
         elif args.subcommand == "refresh":

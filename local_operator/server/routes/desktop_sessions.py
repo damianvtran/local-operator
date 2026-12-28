@@ -103,6 +103,7 @@ from local_operator.server.utils.browser_owner_status import (
     BrowserOwnerStatus,
     read_browser_owner_status,
 )
+from local_operator.server.utils.cloud_facade import cloud_summary_to_desktop_row
 from local_operator.server.utils.desktop_commands import OWNER_COMMANDS, native_action
 from local_operator.server.utils.desktop_feed import DesktopFeed
 from local_operator.server.utils.desktop_receipts import (
@@ -215,6 +216,19 @@ from local_operator.supplements.contract import (
     STEER_TEXT_MAX_CHARS,
     supplement_read_options,
 )
+
+
+def _cloud_cache():
+    from local_operator.server.utils.cloud_facade import cloud_listing_cache
+
+    return cloud_listing_cache()
+
+
+def _has_radient_login() -> bool:
+    from local_operator.remote_compute.cloud_client import has_radient_login
+
+    return has_radient_login()
+
 
 if TYPE_CHECKING:
     from typing import TypedDict
@@ -3715,6 +3729,7 @@ async def list_sessions(
     # Only names a subset of the already authorized local page, never expands
     # membership or starts a feed. Share the page's existing cardinality bound.
     workspace_rest_id: list[_WorkspaceRestID] = Query(default=[], max_length=_SESSION_PAGE_LIMIT),
+    include_cloud: bool = Query(default=True),
 ):
     # REFUSED BEFORE THE STORE IS TOUCHED, so a malformed scope costs no scan and
     # cannot be answered by anything the store says.
@@ -3797,6 +3812,18 @@ async def list_sessions(
         # the marker answers "was every read behind this row the one that
         # produced it" — a listing can be fully stamped and still be degraded.
         degraded = sorted({source for row in sessions for source in row.get("degraded") or ()})
+        if include_cloud and await asyncio.to_thread(_has_radient_login):
+            _cs, _cdeg = await asyncio.to_thread(_cloud_cache().list_sync, limit=100)
+            _existing = {
+                (r.get("id") if isinstance(r, dict) else getattr(r, "id", None)) for r in sessions
+            }
+            for _s in _cs:
+                _cd = cloud_summary_to_desktop_row(_s)
+                if _cd["id"] not in _existing:
+                    sessions = [*list(sessions), _cd]
+                    _existing.add(_cd["id"])
+            if _cdeg and "cloud_listing" not in degraded:
+                degraded = [*degraded, "cloud_listing"]
         return reply(
             {
                 "sessions": sessions,
@@ -3829,6 +3856,7 @@ async def search_sessions(
     limit: int = Query(default=100, ge=1, le=500),
     include_archived: bool = Query(default=False),
     include_peers: bool = Query(default=False),
+    include_cloud: bool = Query(default=True),
 ):
     """Past conversations matching ``q`` by name, id, or what was SAID in them.
 
@@ -3857,15 +3885,34 @@ async def search_sessions(
     reveal toggle), and every hit carries its own ``archived`` either way.
     """
     async with errors(request):
-        return reply(
-            {
-                "sessions": await host(request).search(
-                    q, limit, include_archived=include_archived, include_peers=include_peers
-                ),
-                "query": q,
-                "limit": limit,
-            }
+        _rows_s = await host(request).search(
+            q, limit, include_archived=include_archived, include_peers=include_peers
         )
+        if include_cloud and q and await asyncio.to_thread(_has_radient_login):
+            _cs, _cdeg = await asyncio.to_thread(_cloud_cache().list_sync, query=q, limit=limit)
+            _existing = {
+                (r.get("id") if isinstance(r, dict) else getattr(r, "id", None)) for r in _rows_s
+            }
+            for _s in _cs:
+                _cid = "cloud:" + _s.session_id
+                if _cid in _existing or _s.session_id in _existing:
+                    continue
+                _rows_s = [
+                    *list(_rows_s),
+                    {
+                        "id": _cid,
+                        "name": _s.title or "Radient Cloud",
+                        "mtime": _s.activity_epoch() or time.time(),
+                        "rank": -1,
+                        "pinned": bool(_s.pinned),
+                        "archived": False,
+                        "locality": "cloud",
+                        "owner_device": "",
+                        "owner_device_name": "Radient Cloud",
+                        "reachable": True,
+                    },
+                ]
+        return reply({"sessions": _rows_s, "query": q, "limit": limit})
 
 
 def _config_run_directory(pool: Any) -> str:
@@ -4677,6 +4724,12 @@ async def snapshot(
     # embedded page as from ``/history``, or the two frames would disagree about
     # the same rows. The flag is additive and defaults off, exactly as on
     # ``/history``.
+    if session_id.startswith("cloud:"):
+        from local_operator.server.routes.desktop_cloud_sessions import (
+            proxy_cloud_snapshot,
+        )
+
+        return await proxy_cloud_snapshot(session_id)
     pool = host(request)
     release_paint_hold = (
         transcript_index.hold_paint(pool.root, session_id)
@@ -4840,6 +4893,12 @@ async def history(
     # defaults to 0, and every row keeps today's serve-stamp and today's bytes
     # (plus the additive ``ts_source: served``, which an old reader ignores).
     # The matching feature key is ``entry_ts`` in ``GET /v1/capabilities``' ``features``.
+    if session_id.startswith("cloud:"):
+        from local_operator.server.routes.desktop_cloud_sessions import (
+            proxy_cloud_history,
+        )
+
+        return await proxy_cloud_history(session_id, before_id=before_id, limit=limit)
     async with (
         errors(request),
         host(request).session(session_id, read=True, allow_draft=True) as bridge,
@@ -6120,6 +6179,13 @@ async def prompt(session_id: str, body: Prompt, request: Request):
     on the latch and not on the record: an announced daemon is still the only
     place its client can work (``server/retire.py``).
     """
+    if session_id.startswith("cloud:"):
+        from local_operator.server.routes.desktop_cloud_sessions import (
+            proxy_cloud_prompt,
+        )
+
+        _txt = getattr(body, "text", None) or getattr(body, "message", "") or ""
+        return await proxy_cloud_prompt(session_id, str(_txt))
     # THE ACKNOWLEDGEMENT GOES OUT BEFORE THE DOOR, AND THE OUTCOME FOLLOWS IT.
     # Both positions are the whole point of this handler:
     #
@@ -8458,6 +8524,12 @@ async def interrupt(session_id: str, body: Interrupt, request: Request):
     Origin, 503 a desktop capability that is not configured or an owner that
     cannot be reached (``ConnectionError``/``RuntimeError``/``TimeoutError``).
     """
+    if session_id.startswith("cloud:"):
+        from local_operator.server.routes.desktop_cloud_sessions import (
+            proxy_cloud_interrupt,
+        )
+
+        return await proxy_cloud_interrupt(session_id)
     async with errors(request), host(request).session(session_id) as bridge:
 
         async def execute():

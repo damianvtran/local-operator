@@ -142,7 +142,7 @@ class SessionRow(BaseModel):
     #: the block, and an earlier revision of this comment generalised this surface's rule
     #: to "the federated listing" in both directions (first wrong about remote rows,
     #: Q-INT-5; then wrong about the listing, Q-D5).
-    locality: Literal["local", "remote"] = "local"
+    locality: Literal["local", "remote", "cloud"] = "local"
     peer: dict[str, Any] | None = None
     #: -- THE FLAT LOCALITY FIELDS (mesh build plan, Addendum 2 B). The renderer
     #: groups and labels from THESE, not from the nested ``peer`` block: with only
@@ -576,7 +576,7 @@ class SessionSearchRow(BaseModel):
     #: answer — the client would see a search hit with no ``locality`` while the
     #: same conversation carried one in the catalogue, which is exactly the
     #: disagreement the field exists to prevent.
-    locality: Literal["local", "remote"] = "local"
+    locality: Literal["local", "remote", "cloud"] = "local"
     owner_device: str = ""
     owner_device_name: str = ""
     reachable: bool = True

@@ -1,0 +1,320 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import pathlib
+import subprocess
+from types import SimpleNamespace
+from typing import Any, cast
+
+import pytest
+
+from local_operator.i18n.keys import tui_session_sidebar as _ss
+from local_operator.proc_env import strip_run_credentials
+from local_operator.remote_compute import errors as rc_errors
+from local_operator.remote_compute.cloud_tiers import (
+    CLOUD_BRAND,
+    CLOUD_COPY_EN,
+    tui_cloud_listing_summary,
+)
+from local_operator.remote_compute.runner import validate_cloud_server_base_url
+from local_operator.resume import SessionRow
+from local_operator.tui.app import OperatorApp
+from local_operator.tui.widgets import session_sidebar as ss_mod
+
+SUPPORTED_12 = (
+    "en",
+    "fr",
+    "es",
+    "zh-CN",
+    "ru",
+    "vi",
+    "ur",
+    "hi",
+    "ar",
+    "ko",
+    "pt",
+    "uk",
+)
+
+
+class _FakeAppHost:
+    """Minimal stand-in owning only the attributes `_cmd_*_cloud` touch.
+
+    Mounting the real 21k-line `OperatorApp` would boot Textual screens,
+    MCP discovery and background pollers to exercise a pure command router.
+    """
+
+    def __init__(self) -> None:
+        self.created: list[tuple[str, str]] = []
+        self.notices: list[tuple[str, str]] = []
+        self.transitions: list[Any] = []
+
+    def _cmd_new_cloud(self, tail: str, notice: Any) -> None:
+        OperatorApp._cmd_new_cloud(cast(Any, self), tail, notice)
+
+    def _cmd_network_cloud(self, arg: str, notice: Any) -> None:
+        OperatorApp._cmd_network_cloud(cast(Any, self), arg, notice)
+
+    def _create_and_open_cloud(self, mode: str, prompt: str, notice: Any):
+        self.created.append((mode, prompt))
+
+        async def _done() -> None:
+            return None
+
+        return _done()
+
+    def _run_session_transition(self, coro: Any) -> None:
+        asyncio.run(coro)
+
+    def _start_new_local_session(self, notice: Any, **kwargs: Any) -> None:
+        self.created.append(("local", ""))
+
+    def _system_notice(self, text: str, level: str) -> None:
+        self.notices.append((text, level))
+
+
+@pytest.mark.parametrize(
+    ("arg", "expected_mode", "expected_prompt"),
+    [
+        ("", "cheap", ""),
+        ("write a test", "cheap", "write a test"),
+        ("fast write it", "fast", "write it"),
+        ("Faster write it", "fast", "write it"),
+        ("cheaper tidy logs", "cheap", "tidy logs"),
+    ],
+)
+def test_new_cloud_routes_cheap_default_and_faster_selector(
+    arg: str, expected_mode: str, expected_prompt: str
+) -> None:
+    host = _FakeAppHost()
+    notice = lambda _t, _l=None: None  # noqa: E731 — tiny test notice sink
+
+    OperatorApp._cmd_new(cast(Any, host), f"cloud {arg}".rstrip(), notice)  # type: ignore[arg-type]
+
+    assert host.created == [(expected_mode, expected_prompt)]
+
+
+def test_new_local_and_remote_grammar_unaffected_by_cloud_branch() -> None:
+    host = _FakeAppHost()
+    notice = lambda _t, _l=None: None  # noqa: E731
+    OperatorApp._cmd_new(cast(Any, host), "ordinary prompt", notice)  # type: ignore[arg-type]
+    assert host.created == [("local", "")]
+
+
+def test_network_cloud_works_with_zero_mesh_networks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """RFC §7: `/network cloud` never prompts `lop network init`."""
+    from local_operator.server.utils import cloud_facade as cf
+
+    class _FakeCache:
+        async def alist(self, force: bool = False):
+            return ([{"title": "demo", "status": "running", "compute_mode": "cheap"}], False)
+
+    monkeypatch.setattr(cf, "cloud_listing_cache", lambda: _FakeCache())
+    host = _FakeAppHost()
+    notices: list[tuple[str, str]] = []
+    host._system_notice = lambda t, level: notices.append((t, level))  # type: ignore[method-assign]
+
+    OperatorApp._cmd_network(cast(Any, host), "cloud", lambda *_: None)  # type: ignore[arg-type]
+
+    assert host.created == []  # bare `/network cloud` lists, does not create
+    assert len(notices) == 1
+    assert notices[0][1] == "info"
+    assert "network init" not in notices[0][0]
+
+
+def test_open_remote_viewer_cloud_prefix_uses_cloud_facade(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+    from local_operator.server.utils import cloud_facade as cf
+    from local_operator.session import remote_open
+
+    sentinel = SimpleNamespace(marker="cloud-facade-sentinel")
+    called: list[tuple[str, Any]] = []
+
+    async def fake_open(cloud_id: str, *, config_dir: Any = None, summary: Any = None) -> Any:
+        called.append((cloud_id, config_dir))
+        return sentinel
+
+    async def _takeover() -> Any:
+        return None
+
+    monkeypatch.setattr(cf, "open_cloud_facade", fake_open)
+    got = asyncio.run(
+        remote_open.open_remote_viewer(
+            "cloud:cs-real-9", config_dir=tmp_path, takeover=_takeover
+        )
+    )
+    assert got is sentinel
+    assert called and called[0][0] == "cloud:cs-real-9"
+
+
+def test_remote_row_for_and_silence_resolve_cloud_prefix_without_mesh(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from local_operator.session import remote_open
+
+    row = remote_open.remote_row_for("cloud:cs-xyz", pathlib.Path("/nonexistent-root"))
+    assert row is not None
+    assert row.id == "cloud:cs-xyz"
+    assert row.locality == "cloud"
+    assert row.is_remote is True or getattr(row, "locality", "") == "cloud"
+    same, silence = remote_open.remote_row_and_silence(
+        "cloud:cs-xyz", pathlib.Path("/nonexistent-root")
+    )
+    assert same is not None and same.id == "cloud:cs-xyz"
+    assert silence == ()
+
+
+def test_sidebar_tooltip_and_marks_for_cloud_rows() -> None:
+    row = SessionRow(
+        id="cloud:cs-1",
+        mtime=1_700_000_000.0,
+        name="Cloud chat",
+        kind="cloud",
+        locality="cloud",
+        owner_device="",
+        owner_device_name="Radient Cloud",
+        reachable=True,
+    )
+    entry = SimpleNamespace(
+        id=row.id,
+        row=row,
+        shows_completion_mark=False,
+        completion_kind="",
+        human_token="",
+        human_kind="",
+        human_completion_kind="",
+        completion_reason="",
+        status="Running",
+        status_code="running",
+    )
+    fake_sb = SimpleNamespace()
+    desc = ss_mod.SessionSidebar._describe(fake_sb, entry)  # type: ignore[arg-type]
+    assert desc is not None
+    assert "On Radient Cloud" in desc.splitlines()
+    assert ss_mod.REMOTE_MARK == "↗"
+
+
+def test_tui_session_sidebar_keys_exact_and_all_12_locales_present() -> None:
+    root = pathlib.Path("local_operator/i18n/catalogues")
+    present = sorted(p.name for p in root.iterdir() if p.is_dir() and not p.name.startswith("."))
+    assert present == sorted(SUPPORTED_12), f"unexpected catalogue dirs: {present}"
+    for bad in ("de", "ja", "pt-BR", "zh-TW"):
+        assert not (root / bad).exists()
+
+    en = json.loads((root / "en" / "tui.session_sidebar.json").read_text(encoding="utf-8"))
+    assert en["tui.session_sidebar.tooltip.cloud_location"] == "On Radient Cloud"
+    assert en["tui.session_sidebar.location_cloud_inline"] == "on Radient Cloud"
+    assert len(en["tui.session_sidebar.tooltip.cloud_location"]) == 16
+    assert len(en["tui.session_sidebar.location_cloud_inline"]) == 16
+    assert str(_ss.tooltip_cloud_location().code) == "tui.session_sidebar.tooltip.cloud_location"
+    assert str(_ss.location_cloud_inline().code) == "tui.session_sidebar.location_cloud_inline"
+
+    for loc in SUPPORTED_12:
+        data = json.loads((root / loc / "tui.session_sidebar.json").read_text(encoding="utf-8"))
+        for key in (
+            "tui.session_sidebar.tooltip.cloud_location",
+            "tui.session_sidebar.location_cloud_inline",
+        ):
+            assert key in data
+            assert "Radient Cloud" in data[key], f"{loc} lost brand name: {data[key]!r}"
+            assert data[key] == data[key].strip()
+
+
+def test_cloud_en_copy_matches_spec_punctuation_rules() -> None:
+    assert CLOUD_BRAND == "Radient Cloud"
+    assert CLOUD_COPY_EN["refusal.billing_inactive"] == (
+        "Cloud compute is not available on this billing account. Check your "
+        "Radient Console billing settings."
+    )
+    for k, val in CLOUD_COPY_EN.items():
+        assert "..." not in val, f"{k} uses three dots instead of ellipsis"
+        assert "!" not in val, f"{k} uses exclamation"
+        assert "Radiant" not in val
+        assert "—" not in val, f"{k} uses em dash"
+
+
+def test_tui_cloud_listing_summary_renders_status_mode_cost() -> None:
+    from local_operator.remote_compute.cloud_client import CloudSessionSummary
+
+    s = CloudSessionSummary.from_dict(
+        {
+            "session_id": "cs-1",
+            "title": "Build runner",
+            "status": "running",
+            "compute_mode": "cheap",
+            "target_pool": "spot",
+            "cost_usd": "0.12",
+        }
+    )
+    text = tui_cloud_listing_summary([s])
+    assert "Radient Cloud (1):" in text
+
+
+def test_errors_map_revoked_and_cloud_codes_per_contract() -> None:
+    e401_revoked = rc_errors.refusal_for(401, code="revoked")
+    assert isinstance(e401_revoked, rc_errors.RemoteComputeRevoked)
+    assert not isinstance(e401_revoked, rc_errors.LoginRequired)
+    e402_bi = rc_errors.refusal_for(402, code="billing_inactive")
+    assert isinstance(e402_bi, rc_errors.BillingInactive)
+    e402_be = rc_errors.refusal_for(402, code="billing_exhausted_running")
+    assert isinstance(e402_be, rc_errors.BillingExhaustedRunning)
+    assert isinstance(e402_be, rc_errors.InsufficientCredit)
+
+
+def test_validate_cloud_server_base_url_canonical_rules() -> None:
+    assert (
+        validate_cloud_server_base_url("https://api.radienthq.com/") == "https://api.radienthq.com"
+    )
+    assert validate_cloud_server_base_url("http://127.0.0.1:18080") == "http://127.0.0.1:18080"
+    with pytest.raises(ValueError):
+        validate_cloud_server_base_url("http://api.radienthq.com")
+
+
+def test_probe_spawns_strip_run_credentials_without_mutating_parent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from local_operator import memory_guard
+    from local_operator.tools import group_reaper
+
+    captured: list[dict[str, str]] = []
+
+    def fake_run(*args: Any, **kwargs: Any) -> SimpleNamespace:
+        captured.append(dict(kwargs.get("env") or {}))
+        return SimpleNamespace(returncode=0, stdout="Mon 27 Dec 00:00:00 2026\n")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setenv("RADIENT_API_KEY", "secret-run-key")
+    monkeypatch.setenv("LOP_RUN_TOKEN", "secret-run-token")
+
+    group_reaper._run_ps(["ps", "-eo", "pid="])
+    group_reaper._owner_start_token(os.getpid())
+    memory_guard._run_probe(["ps", "-o", "rss="], 1.0)
+
+    assert len(captured) == 3
+    for env in captured:
+        assert "RADIENT_API_KEY" not in env
+        assert "LOP_RUN_TOKEN" not in env
+        assert "PATH" in env
+    assert os.environ["RADIENT_API_KEY"] == "secret-run-key"
+    assert os.environ["LOP_RUN_TOKEN"] == "secret-run-token"
+    cleaned = strip_run_credentials(dict(os.environ))
+    assert "RADIENT_API_KEY" not in cleaned and "LOP_RUN_TOKEN" not in cleaned
+
+
+def test_provenance_env_without_git_and_forge_cli_env_strip_run_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from local_operator.guardrails import provenance
+
+    monkeypatch.setenv("RADIENT_API_KEY", "secret-model-token")
+    monkeypatch.setenv("LOP_RUN_TOKEN", "secret-run-token")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/tmp/should-be-filtered")
+    e1 = provenance._env_without_git()
+    e2 = provenance._forge_cli_env("gh")
+    for env in (e1, e2):
+        assert "RADIENT_API_KEY" not in env
+        assert "LOP_RUN_TOKEN" not in env
+    assert os.environ["RADIENT_API_KEY"] == "secret-model-token"

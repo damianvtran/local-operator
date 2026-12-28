@@ -63,6 +63,7 @@ from local_operator.server.routes import (
     desktop_approvals,
     desktop_catalogues,
     desktop_claim,
+    desktop_cloud_sessions,
     desktop_code_requests,
     desktop_community,
     desktop_computer,
@@ -1989,6 +1990,7 @@ app.include_router(desktop_notifications.router)
 # declares that prefix. The prefix is what keeps it off the sessions router's
 # ``/v1/desktop/{...}`` family, of which there is none.
 app.include_router(desktop_remote_compute.router)
+app.include_router(desktop_cloud_sessions.router)
 # Notification sounds (`features.notification_sounds`): the built-in and custom
 # sound list, rendered audio, and add/rename/remove of the user's own sounds.
 # Its own `/v1/notification-sounds` prefix shares nothing with the desktop

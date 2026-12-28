@@ -2567,7 +2567,11 @@ class SessionSidebar(Widget, can_focus=True):
         # absence already avoids.
         location = ""
         unreachable = ""
-        if entry.row.is_remote or entry.row.owner_device:
+        if entry.row.locality == "cloud":
+            # Cloud rows have no owner device or mesh network; their place is the
+            # locked location sentence (`On Radient Cloud`), never a device name.
+            location = _t_ss(_ss.tooltip_cloud_location())
+        elif entry.row.is_remote or entry.row.owner_device:
             # Four whole messages rather than an `on …` stem plus appended
             # clauses: a translator must be free to reorder device, network
             # and the staleness caveat, which concatenation would forbid.
@@ -3049,7 +3053,7 @@ class SessionSidebar(Widget, can_focus=True):
                 line.append("»" if requested else "›")
             else:
                 line.append(" ")
-            if entry.row.is_remote:
+            if entry.row.is_remote or entry.row.locality == "cloud":
                 # The LOCALITY mark: `↗` (or `↛` when unreachable) occupies one
                 # cell of the slot the caret run reserved, and it never
                 # displaces the caret. Muted, like the other prefixes: it is a

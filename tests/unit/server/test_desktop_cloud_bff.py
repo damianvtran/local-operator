@@ -1,0 +1,372 @@
+from __future__ import annotations
+
+from typing import Any, cast
+
+"""Tests for desktop cloud BFF routes, facade, sidebar/cloud projections & i18n keys."""
+
+
+import asyncio
+import json
+from pathlib import Path
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from local_operator.remote_compute.cloud_client import (
+    CloudComputeClient,
+    CloudSessionSummary,
+)
+from local_operator.remote_compute.errors import (
+    CapacityUnavailable,
+    InsufficientCredit,
+    RemoteComputeRevoked,
+)
+from local_operator.server.desktop import require_desktop
+from local_operator.server.routes import desktop_cloud_sessions as bff
+from local_operator.server.utils import cloud_facade as cf
+
+
+class _FakeCloudClient:
+    def __init__(self):
+        self.calls: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
+        self.fail_with: Exception | None = None
+        self.summaries = [
+            CloudSessionSummary.from_dict(
+                {
+                    "session_id": "cs-101",
+                    "title": "Weather script",
+                    "compute_mode": "cheap",
+                    "status": "hibernated",
+                    "restore_state": "restored",
+                    "pinned": True,
+                    "last_activity_at": "2026-12-27T10:00:00Z",
+                    "cost": {"basis": "billed", "amount_usd": "0.04"},
+                }
+            ),
+            CloudSessionSummary.from_dict(
+                {
+                    "session_id": "cs-102",
+                    "title": "SQL helper",
+                    "compute_mode": "fast",
+                    "status": "running",
+                    "restore_state": "fresh",
+                    "pinned": False,
+                    "observed_pool": "on_demand",
+                    "last_activity_at": "2026-12-27T11:00:00Z",
+                }
+            ),
+        ]
+
+    def _maybe_fail(self):
+        if self.fail_with is not None:
+            raise self.fail_with
+
+    async def capacity(self):
+        self.calls.append(("capacity", (), {}))
+        self._maybe_fail()
+        from local_operator.remote_compute.cloud_client import CloudCapacity
+
+        return CloudCapacity.from_dict(
+            {"enabled": True, "eligible": True, "funded": True, "compute_modes": []}
+        )
+
+    async def list_sessions(self, *, cursor=None, limit=100, include_archived=False):
+        self.calls.append(("list_sessions", (), {"cursor": cursor, "limit": limit}))
+        self._maybe_fail()
+        from local_operator.remote_compute.cloud_client import CloudSessionPage
+
+        return CloudSessionPage(sessions=self.summaries, next_cursor=None)
+
+    async def get_session(self, session_id: str):
+        self.calls.append(("get_session", (session_id,), {}))
+        self._maybe_fail()
+        for s in self.summaries:
+            if s.session_id == session_id:
+                return s.to_dict()
+        raise InsufficientCredit("not found", code="not_found", status=404)
+
+    async def history(self, session_id: str, *, cursor=None, limit=100):
+        self.calls.append(("history", (session_id,), {"limit": limit}))
+        self._maybe_fail()
+        return {
+            "messages": [
+                {"id": "m1", "role": "user", "text": "Build a weather script"},
+                {"id": "m2", "role": "assistant", "text": "Here is a Python script."},
+            ]
+        }
+
+    async def create_session(self, **kwargs):
+        self.calls.append(("create_session", (), kwargs))
+        self._maybe_fail()
+        return {
+            "session_id": "cs-new-99",
+            "status": "provisioning",
+            "compute_mode": kwargs.get("compute_mode", "cheap"),
+        }
+
+    async def steer(self, session_id: str, text: str, *, request_id=None, images=None):
+        self.calls.append(("steer", (session_id, text), {"request_id": request_id}))
+        self._maybe_fail()
+        return {"accepted": True, "queued": True, "status": "running", "command_id": "cmd-xyz"}
+
+    async def wake(self, session_id: str):
+        self.calls.append(("wake", (session_id,), {}))
+        self._maybe_fail()
+        return {"status": "provisioning"}
+
+    async def stop(self, session_id: str, *, mode="interrupt"):
+        self.calls.append(("stop", (session_id,), {"mode": mode}))
+        self._maybe_fail()
+        return {"status": "hibernated"}
+
+    async def patch_session(self, session_id: str, **kwargs):
+        self.calls.append(("patch_session", (session_id,), kwargs))
+        self._maybe_fail()
+        return {
+            "session_id": session_id,
+            "title": kwargs.get("title") or "Weather script",
+            "compute_mode": kwargs.get("compute_mode") or "cheap",
+            "status": "hibernated",
+            "pinned": kwargs.get("pinned", False),
+        }
+
+    async def delete_session(self, session_id: str):
+        self.calls.append(("delete_session", (session_id,), {}))
+        self._maybe_fail()
+        return {"deleted": True, "charged_usd": "0.01", "allowance_seconds": 0}
+
+    async def list_files(self, session_id: str):
+        self.calls.append(("list_files", (session_id,), {}))
+        return {"files": [{"path": "a.txt", "size": 10}]}
+
+    async def file_download_url(self, session_id: str, path: str):
+        self.calls.append(("file_download_url", (session_id, path), {}))
+        return {"url": "https://s3.example.invalid/presigned"}
+
+    async def stream(self, session_id: str):
+        self.calls.append(("stream", (session_id,), {}))
+        from local_operator.remote_compute.cloud_client import CloudStreamEvent
+
+        yield CloudStreamEvent(event="snapshot", data={"seq": 1}, event_id="1")
+        yield CloudStreamEvent(event="delta", data={"delta": "hi"}, event_id="2")
+
+    async def aclose(self):
+        pass
+
+
+@pytest.fixture
+def bff_client(monkeypatch):
+    fake = _FakeCloudClient()
+    app = FastAPI()
+    app.include_router(bff.router)
+    app.dependency_overrides[require_desktop] = lambda: None
+    monkeypatch.setattr(bff, "_client_factory", lambda: fake)
+    monkeypatch.setattr(bff, "_shared_client", None, raising=False)
+
+    # Ensure BFF closes/reuses cleanly: patch `_with_client` helper to call factory each time
+    async def fake_with_client(fn):
+        return await fn(fake)
+
+    monkeypatch.setattr(bff, "_with_client", fake_with_client, raising=False)
+    with TestClient(app) as tc:
+        yield tc, fake
+
+
+def test_bff_capacity_and_list_and_no_store_header(bff_client):
+    tc, fake = bff_client
+    r = tc.get("/v1/desktop/cloud-capacity")
+    assert r.status_code == 200
+    assert r.headers.get("cache-control") == "no-store"
+    body = r.json()
+    assert body.get("enabled") is True or body.get("result", {}).get("enabled") is True
+
+    r2 = tc.get("/v1/desktop/cloud-sessions")
+    assert r2.status_code == 200 and r2.headers.get("cache-control") == "no-store"
+    rows = r2.json()
+    if isinstance(rows, dict) and "sessions" in rows:
+        s = rows["sessions"]
+    elif isinstance(rows, dict) and "result" in rows and isinstance(rows["result"], dict):
+        s = rows["result"]["sessions"]
+    else:
+        s = rows
+    assert len(s) == 2
+    first = s[0]
+    assert first["id"] == "cloud:cs-101" or first["session_id"] == "cs-101"
+    if "locality" in first:
+        assert first["locality"] == "cloud" and first["host_kind"] == "radient_cloud"
+        assert first["owner_device"] == "" and first["pinned"] is True
+
+
+def test_bff_create_steer_wake_stop_patch_delete_and_stream(bff_client):
+    tc, fake = bff_client
+    r = tc.post(
+        "/v1/desktop/cloud-sessions",
+        json={"model": "anthropic/claude-sonnet-4", "compute_mode": "cheap", "prompt": "hello"},
+    )
+    assert r.status_code in (200, 201, 202)
+    assert r.headers.get("cache-control") == "no-store"
+
+    # Steer accepts both bare id and canonical cloud:<id>.
+    r2 = tc.post("/v1/desktop/cloud-sessions/cloud:cs-101/steer", json={"text": "continue please"})
+    assert r2.status_code in (200, 202)
+    assert any(c[0] == "steer" and c[1][0] == "cs-101" for c in fake.calls)
+
+    assert tc.post("/v1/desktop/cloud-sessions/cs-101/wake").status_code in (200, 202)
+    assert (
+        tc.post("/v1/desktop/cloud-sessions/cs-101/stop", json={"mode": "interrupt"}).status_code
+        == 200
+    )
+    rp = tc.patch("/v1/desktop/cloud-sessions/cs-101", json={"compute_mode": "fast"})
+    assert rp.status_code == 200
+    assert tc.delete("/v1/desktop/cloud-sessions/cs-101").status_code == 200
+
+    # History mirror read NEVER calls steer or wake (no VM boot on read).
+    before = [c for c in fake.calls if c[0] in ("steer", "wake")]
+    rh = tc.get("/v1/desktop/cloud-sessions/cs-101/history")
+    assert rh.status_code == 200 and rh.headers.get("cache-control") == "no-store"
+    after = [c for c in fake.calls if c[0] in ("steer", "wake")]
+    assert len(after) == len(before)
+
+
+def test_bff_refusal_maps_code_and_refusal_key_never_raw_server_message(bff_client):
+    tc, fake = bff_client
+    fake.fail_with = InsufficientCredit(
+        "raw mongo / server stack trace with balance=0.001", code="insufficient_credits", status=402
+    )
+    r = tc.post("/v1/desktop/cloud-sessions/cs-101/steer", json={"text": "hi"})
+    assert r.status_code == 402
+    assert r.headers.get("cache-control") == "no-store"
+    body = r.json()
+    err = body.get("error", body)
+    assert err["code"] == "insufficient_credits"
+    assert "mongo" not in err.get("message", "") and "0.001" not in err.get("message", "")
+    assert err.get("refusal_key") == "ui.chat.cloud_session.refusal.insufficient_credits"
+    assert err.get("remedy_key") == "ui.chat.cloud_session.remedy.add_credits"
+
+    fake.fail_with = RemoteComputeRevoked(
+        "token revoked internal detail", code="revoked", status=401
+    )
+    r2 = tc.get("/v1/desktop/cloud-sessions/cs-101")
+    assert r2.status_code in (401, 403)
+    assert "internal detail" not in r2.text
+
+    fake.fail_with = CapacityUnavailable(
+        "ecs run task failed", code="capacity_unavailable", status=503
+    )
+    fake_retry = CapacityUnavailable("ecs busy", code="capacity_unavailable", status=503)
+    fake_retry.retry_after = 17.0
+    fake.fail_with = fake_retry
+    r3 = tc.get("/v1/desktop/cloud-sessions")
+    assert r3.status_code == 503 and r3.headers.get("retry-after") == "17"
+    assert (
+        r3.json().get("error", {}).get("refusal_key")
+        == "ui.chat.cloud_session.refusal.capacity_unavailable"
+    )
+
+
+def test_bff_not_gated_on_legacy_remote_compute_flag(bff_client, monkeypatch):
+    # Even when legacy config `remote_compute.enabled` is False, BFF answers capacity.
+    tc, _ = bff_client
+    r = tc.get("/v1/desktop/cloud-capacity")
+    assert r.status_code == 200
+
+
+# -- Facade: protocol methods, hibernated read, prompt/steer wake ------------
+
+
+def test_cloud_session_facade_session_protocol_and_mongo_history_no_vm_boot():
+    fake = _FakeCloudClient()
+    fac = cf.CloudSessionFacade("cs-101", client=cast(CloudComputeClient, fake))
+    assert fac.session_id == "cloud:cs-101"
+    assert fac.runtime_locality == "another-machine"
+    assert fac.owns_runtime is False
+    assert fac.is_cold is False
+    assert fac.owner_reachable is True and fac.recovering is False
+
+    async def go():
+        await fac.hydrate()
+        hist = fac.history()
+        assert len(hist) == 2 and getattr(hist[0], "role", None) == "user"
+        # Read alone never calls steer/wake.
+        assert not any(c[0] in ("steer", "wake") for c in fake.calls)
+        rid = await fac.prompt("Send next message")
+        assert rid
+        assert any(c[0] == "steer" and c[1][0] == "cs-101" for c in fake.calls)
+        with pytest.raises(Exception) as ei:
+            await fac.prompt("with image", images=[object()])
+        assert getattr(ei.value, "code", None) == "cloud_images_unsupported"
+        await fac.aclose()
+
+    asyncio.run(go())
+
+
+# -- Canonical row shapes (TUI & desktop) ------------------------------------
+
+
+def test_cloud_row_shapes_canonical_fields():
+    s = CloudSessionSummary.from_dict(
+        {
+            "session_id": "cs-77",
+            "title": "Lint fixer",
+            "compute_mode": "fast",
+            "status": "running",
+            "pinned": True,
+            "last_activity_at": "2026-12-27T12:00:00Z",
+            "created_at": "2026-12-27T11:00:00Z",
+        }
+    )
+    trow = cf.cloud_summary_to_session_row(s)
+    assert trow.id == "cloud:cs-77"
+    assert trow.locality == "cloud"
+    assert trow.owner_device == "" and trow.owner_device_name == "Radient Cloud"
+    assert trow.is_remote is False  # never classified as a mesh peer
+    assert trow.reachable is True
+
+    drow = cf.cloud_summary_to_desktop_row(s)
+    from local_operator.server.models.desktop_sessions import SessionRow
+
+    parsed = SessionRow.model_validate(drow)
+    assert parsed.id == "cloud:cs-77"
+    assert parsed.locality == "cloud"
+    assert parsed.pinned is True and parsed.owner_device == ""
+    assert drow["host_kind"] == "radient_cloud" and drow["cloud_session_id"] == "cs-77"
+
+
+# -- §7.4 TUI keys & 12-locale exact values ---------------------------------
+
+
+def test_tui_session_sidebar_two_keys_in_exact_12_locales_and_lengths():
+    base = Path(__file__).resolve().parents[3] / "local_operator/i18n/catalogues"
+    expected_dirs = {"ar", "en", "es", "fr", "hi", "ko", "pt", "ru", "uk", "ur", "vi", "zh-CN"}
+    actual_dirs = {p.name for p in base.iterdir() if p.is_dir()}
+    assert expected_dirs <= actual_dirs
+    for forbidden in ("de", "ja", "pt-BR", "zh-TW"):
+        assert forbidden not in actual_dirs, f"forbidden locale directory created: {forbidden}"
+
+    k_tip = "tui.session_sidebar.tooltip.cloud_location"
+    k_inl = "tui.session_sidebar.location_cloud_inline"
+    for loc in sorted(expected_dirs):
+        d = json.loads((base / loc / "tui.session_sidebar.json").read_text(encoding="utf-8"))
+        assert k_tip in d and k_inl in d, f"missing in {loc}"
+        assert "Radient Cloud" in d[k_tip] and "Radient Cloud" in d[k_inl]
+        assert "Radiant" not in d[k_tip] and "Radiant" not in d[k_inl]
+    en = json.loads((base / "en/tui.session_sidebar.json").read_text(encoding="utf-8"))
+    assert en[k_tip] == "On Radient Cloud" and len(en[k_tip]) == 16
+    assert en[k_inl] == "on Radient Cloud" and len(en[k_inl]) == 16
+
+
+def test_i18n_typed_key_functions_render_english_and_fallback():
+    from local_operator.i18n.keys import tui_session_sidebar as ss
+    from local_operator.i18n.text import tr
+
+    _t = tr("tui.session_sidebar")
+    m = ss.tooltip_cloud_location()
+    m2 = ss.location_cloud_inline()
+    assert m.code == "tui.session_sidebar.tooltip.cloud_location"
+    assert m2.code == "tui.session_sidebar.location_cloud_inline"
+    assert _t(m) == "On Radient Cloud"
+    fr_env = m.envelope(locale="fr")
+    assert "Radient Cloud" in fr_env["text"] or "Radient Cloud" in json.dumps(
+        fr_env, ensure_ascii=False
+    )

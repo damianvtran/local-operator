@@ -21,6 +21,8 @@ from local_operator.remote_compute.errors import (
     LOGIN_REQUIRED,
     REFUSAL_CODES,
     RETRY_AFTER_MAX_S,
+    BillingExhaustedRunning,
+    BillingInactive,
     CapacityUnavailable,
     Conflict,
     IdempotencyConflict,
@@ -28,6 +30,7 @@ from local_operator.remote_compute.errors import (
     InvalidRequest,
     PreviewNotEnabled,
     RemoteComputeError,
+    RemoteComputeRevoked,
     RunBusy,
     RunLimitReached,
     RunNotFound,
@@ -50,7 +53,7 @@ EXPECTED_BY_CODE: dict[str, type[RemoteComputeError] | object] = {
     "name_claimed": Conflict,
     "not_found": RunNotFound,
     "run_finished": Conflict,
-    "revoked": LOGIN_REQUIRED,
+    "revoked": RemoteComputeRevoked,
     "invalid_request": InvalidRequest,
     "invalid_idempotency_key": InvalidRequest,
     "capacity_unavailable": CapacityUnavailable,
@@ -58,6 +61,15 @@ EXPECTED_BY_CODE: dict[str, type[RemoteComputeError] | object] = {
     "not_configured": Conflict,
     "org_mfa_enrollment_required": LOGIN_REQUIRED,
     "org_mfa_reauth_required": LOGIN_REQUIRED,
+    "billing_inactive": BillingInactive,
+    "billing_exhausted_running": BillingExhaustedRunning,
+    "session_deleting": Conflict,
+    "session_running": Conflict,
+    "session_terminal": Conflict,
+    "cloud_images_unsupported": InvalidRequest,
+    "invalid_compute_mode": InvalidRequest,
+    "invalid_size": InvalidRequest,
+    "relay_not_ready": CapacityUnavailable,
 }
 
 
@@ -88,10 +100,10 @@ def test_each_code_maps_to_its_class(code: str, expected: type[Exception] | obje
 
 @pytest.mark.parametrize(
     "code",
-    sorted(c for c in EXPECTED_BY_CODE if c not in {"revoked"}),
+    sorted(EXPECTED_BY_CODE),
 )
 def test_a_coded_refusal_does_not_depend_on_its_status(code: str) -> None:
-    """The STATUS cannot change the reading once a code is present."""
+    """The STATUS cannot change the reading once a code is present (revoked included)."""
     by_conflict = refusal_for(409, code=code)
     by_bad_request = refusal_for(400, code=code)
     assert type(by_conflict) is type(by_bad_request)
@@ -287,3 +299,18 @@ def test_the_retry_after_the_server_really_sends_is_carried_uncapped() -> None:
     error = refusal_for(429, retry_after=retry_after_seconds("3600"))
     assert isinstance(error, RemoteComputeError)
     assert error.retry_after == 3600.0
+
+
+def test_revoked_never_raises_login_required_even_on_401() -> None:
+    """P4 brief: `revoked` is a revoked run/session token, never a dead OAuth login."""
+    for status in (400, 401, 409):
+        err = refusal_for(status, code="revoked")
+        assert isinstance(err, RemoteComputeRevoked)
+        assert not isinstance(err, LoginRequired)
+        assert err.code == "revoked"
+        assert err.status == status
+
+
+def test_unauthenticated_401_without_revoked_code_still_maps_to_login_required() -> None:
+    assert isinstance(refusal_for(401), LoginRequired)
+    assert isinstance(refusal_for(401, code="not_configured"), LoginRequired)

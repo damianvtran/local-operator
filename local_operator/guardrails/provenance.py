@@ -80,6 +80,7 @@ from local_operator.guardrails import git_launcher, hostpath, spawned
 from local_operator.guardrails._cwd_scope import CWD_INSPECTION
 from local_operator.guardrails.hostpath import os
 from local_operator.guardrails.repository_reach import git_reach
+from local_operator.proc_env import strip_run_credentials
 from local_operator.sqlite_file_identity import decode_stat, encode_stat
 
 logger = logging.getLogger(__name__)
@@ -2193,11 +2194,14 @@ def _env_without_git() -> dict[str, str]:
     provenance read has never looked at them: its global scope is ``$HOME``'s. The
     two variables that only SWITCH OFF system configuration are kept.
     """
-    return {
-        k: v
-        for k, v in os.environ.items()
-        if not k.startswith("GIT_") or k in _NO_SYSTEM_CONFIG_VARS
-    }
+    # R-I3b: git probes never need the cloud run token; strip it alongside GIT_*.
+    return strip_run_credentials(
+        {
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith("GIT_") or k in _NO_SYSTEM_CONFIG_VARS
+        }
+    )
 
 
 def _git_proc(
@@ -2865,6 +2869,7 @@ def _cwd_entries(*, fresh: bool = False) -> tuple[CwdEntry, ...] | None:
                 text=True,
                 timeout=_CWD_INVENTORY_TIMEOUT_S,
                 check=False,
+                env=strip_run_credentials(os.environ),
             )
         except subprocess.TimeoutExpired:
             reason = f"lsof timed out after {_CWD_INVENTORY_TIMEOUT_S:g} s"
@@ -3119,6 +3124,7 @@ def _process_table() -> dict[int, tuple[int, str]] | None:
             text=True,
             timeout=_CWD_INVENTORY_TIMEOUT_S,
             check=False,
+            env=strip_run_credentials(os.environ),
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -6455,7 +6461,7 @@ def _forge_cli_env(cli: str = "gh", **overrides: str) -> dict[str, str]:
     Only :data:`_FORGE_TOKEN_NAMES` for ``cli`` are taken from the provider,
     whatever else it returns.
     """
-    env = dict(os.environ, **overrides)
+    env = strip_run_credentials(dict(os.environ, **overrides))
     provider = FORGE_AUTH.get()
     if provider is None:
         return env

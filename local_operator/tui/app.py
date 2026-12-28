@@ -12703,6 +12703,25 @@ class OperatorApp(App[None]):
             # which is what makes the notice cost no second read (design note §1).
             peer_rows, unanswered = read_listing(root)
             entries = [*entries, *(CatalogEntry(row) for row in peer_rows)]
+            # Radient Cloud rows belong to the account, not a mesh (RFC §7.2):
+            # merge them independently of peer rows into ordinary time sections.
+            # `list_sync` is TTL-cached and off-loop when a loop is running, so
+            # the 2 s sidebar poll never blocks on control-plane HTTP.
+            try:
+                from local_operator.server.utils.cloud_facade import (
+                    cloud_listing_cache,
+                    cloud_summary_to_session_row,
+                )
+
+                _cloud_items, _ = cloud_listing_cache().list_sync()
+                _seen_entry_ids = {e.id for e in entries}
+                for _cs in _cloud_items:
+                    _crow = cloud_summary_to_session_row(_cs)
+                    if _crow.id not in _seen_entry_ids:
+                        entries.append(CatalogEntry(_crow))
+                        _seen_entry_ids.add(_crow.id)
+            except Exception:
+                logger.debug("cloud sidebar merge skipped", exc_info=True)
             # The peers that said NOTHING are read but NOT painted: the
             # per-device (and heading-only) sections retired with the operator's
             # convergence, and §8.3 still drops a silent peer's ROWS — so the
@@ -19414,6 +19433,23 @@ class OperatorApp(App[None]):
             # ``_pool`` drops them while it is off — so the default list a user
             # sees here is the same list every other surface offers.
             rows = recent_session_rows(config_dir(), limit=None, include_archived=True)
+            try:
+                from local_operator.server.utils.cloud_facade import (
+                    cloud_listing_cache,
+                    cloud_summary_to_session_row,
+                )
+
+                _resume_cloud_summaries, _ = cloud_listing_cache().list_sync()
+                if _resume_cloud_summaries:
+                    _local_row_ids = {r.id for r in rows}
+                    _crow_list = [
+                        cloud_summary_to_session_row(s)
+                        for s in _resume_cloud_summaries
+                        if cloud_summary_to_session_row(s).id not in _local_row_ids
+                    ]
+                    rows = [*_crow_list, *rows]
+            except Exception:
+                logger.debug("resume cloud row merge skipped", exc_info=True)
             # NOT enriched with creation dates here, and that is a measured
             # decision rather than an omission. ``recent_session_rows`` leaves
             # ``created_at`` at 0.0 because it is on the CLI startup path and
@@ -19626,6 +19662,10 @@ class OperatorApp(App[None]):
             live_runtime_pid,
             resolve_resume_id,
         )
+
+        if isinstance(resume_id, str) and resume_id.startswith("cloud:"):
+            self._open_session_or_refuse(resume_id, config_dir())
+            return
 
         async def _resolve_and_resume() -> None:
             cfg = config_dir()
@@ -21080,6 +21120,9 @@ class OperatorApp(App[None]):
             if pieces[0].casefold() == "remote":
                 self._cmd_new_remote(pieces[1] if len(pieces) > 1 else "", notice)
                 return
+            if pieces[0].casefold() == "cloud":
+                self._cmd_new_cloud(pieces[1] if len(pieces) > 1 else "", notice)
+                return
             # ``/new temporary [prompt]`` — a fresh TEMPORARY chat. The word is
             # reserved in the single-word form, like ``remote``; the mark and the
             # optional first prompt land once the new session binds.
@@ -21089,6 +21132,132 @@ class OperatorApp(App[None]):
                 )
                 return
         self._start_new_local_session(notice)
+
+    def _cmd_new_cloud(self, tail: str, notice: NoticeFn) -> None:
+        """`/new cloud [cheap|fast] [prompt]` — start a Radient Cloud conversation.
+
+        Default compute speed is `cheap` (`Cheaper`) on desktop/CLI per RFC §7.2
+        and §7.4; `fast` (`Faster`) selects on-demand. Account-scoped client uses
+        local Radient OAuth (never mesh, never local daemon required).
+        """
+        clean = tail.strip()
+        mode = "cheap"
+        first_word = clean.split(maxsplit=1)[0].casefold() if clean else ""
+        if first_word in ("cheap", "cheaper"):
+            mode = "cheap"
+            clean = clean[len(first_word) :].lstrip()
+        elif first_word in ("fast", "faster"):
+            mode = "fast"
+            clean = clean[len(first_word) :].lstrip()
+        self._run_session_transition(self._create_and_open_cloud(mode, clean, notice))
+
+    def _cmd_network_cloud(self, arg: str, notice: NoticeFn) -> None:
+        """`/network cloud [cheap|fast|new cheap|fast] [prompt]` — cloud destination in `/network`.
+
+        Reachable with zero mesh networks configured (no `network_id` or
+        `lop network init` prerequisite). Bare `/network cloud` lists account
+        cloud sessions; `cheap`/`fast` creates and opens one.
+        """
+        tail = arg.strip()[len("cloud") :].strip()
+        pieces = tail.split(maxsplit=2)
+        if not tail:
+
+            async def _list_cloud() -> None:
+                from local_operator.remote_compute.cloud_tiers import (
+                    tui_cloud_listing_summary,
+                )
+                from local_operator.server.utils.cloud_facade import cloud_listing_cache
+
+                summaries, degraded = await cloud_listing_cache().alist(force=True)
+                text = tui_cloud_listing_summary(summaries)
+                if degraded:
+                    from local_operator.remote_compute.cloud_tiers import CLOUD_COPY_EN
+
+                    text = text + "\n" + CLOUD_COPY_EN["refusal.try_again_later"]
+                self._system_notice(text, "info")
+
+            self._run_session_transition(_list_cloud())
+            return
+        first = pieces[0].casefold()
+        if first == "new":
+            self._cmd_new_cloud(tail[len("new") :].strip(), notice)
+            return
+        if first in ("cheap", "cheaper", "fast", "faster"):
+            self._cmd_new_cloud(tail, notice)
+            return
+        # `/network cloud <prompt>` defaults to Cheaper with tail as prompt.
+        self._cmd_new_cloud(tail, notice)
+
+    async def _create_and_open_cloud(self, mode: str, prompt: str, notice: NoticeFn) -> None:
+        """Create cloud session via `CloudComputeClient` then adopt its cloud facade."""
+        import uuid as _uuid
+
+        from local_operator.paths import config_dir
+        from local_operator.remote_compute.cloud_client import CloudComputeClient
+        from local_operator.remote_compute.cloud_tiers import (
+            CLOUD_COPY_EN,
+            CLOUD_TUI_NOTICES,
+            cloud_refusal_mapping,
+        )
+        from local_operator.remote_compute.errors import RemoteComputeError
+        from local_operator.server.utils.cloud_facade import open_cloud_facade
+        from local_operator.tunnels.errors import LoginRequired
+
+        model = "default"
+        m = getattr(self._session, "model", None)
+        m_provider = getattr(m, "provider", None) if m is not None else None
+        m_model_id = getattr(m, "model_id", None) if m is not None else None
+        if m_provider and m_model_id:
+            model = f"{m_provider}/{m_model_id}"
+        client = CloudComputeClient()
+        try:
+            res = await client.create_session(
+                model=model,
+                compute_mode=mode,
+                prompt=prompt or None,
+                client_request_id=str(_uuid.uuid4()),
+                idempotency_key=str(_uuid.uuid4()),
+            )
+            payload = res if isinstance(res, dict) else {}
+            _raw_s = payload.get("session")
+            nested: dict[str, Any] = _raw_s if isinstance(_raw_s, dict) else {}
+            new_id = str(payload.get("session_id") or nested.get("session_id") or "").strip()
+            if not new_id:
+                text = CLOUD_COPY_EN["refusal.generic"]
+                self._system_notice(text, "warning")
+                return
+            summary = {
+                "session_id": new_id,
+                "title": prompt[:80] if prompt else CLOUD_TUI_NOTICES["cheaper_default"],
+                "status": payload.get("status") or "provisioning",
+                "compute_mode": payload.get("compute_mode") or mode,
+            }
+            facade = await open_cloud_facade(
+                f"cloud:{new_id}",
+                client=None,
+                config_dir=config_dir(),
+                summary=summary,
+            )
+            await self._adopt_built_viewer(facade)
+            self._system_notice(CLOUD_TUI_NOTICES["starting"], "info")
+        except LoginRequired:
+            self._system_notice(CLOUD_TUI_NOTICES["sign_in"], "warning")
+        except RemoteComputeError as exc:
+            mapping = cloud_refusal_mapping(
+                getattr(exc, "code", None),
+                status=getattr(exc, "status", None),
+                operation="create",
+            )
+            text = CLOUD_COPY_EN.get(mapping.refusal_key, CLOUD_COPY_EN["refusal.generic"])
+            self._system_notice(text, "warning")
+        except Exception as exc:  # noqa: BLE001 — network errors never crash TUI loop
+            logger.debug("cloud create failed: %s", type(exc).__name__)
+            self._system_notice(
+                CLOUD_TUI_NOTICES["sign_in"] if not prompt else CLOUD_COPY_EN["refusal.generic"],
+                "warning",
+            )
+        finally:
+            await client.aclose()
 
     def _cmd_new_remote(self, tail: str, notice: NoticeFn) -> None:
         """``/new remote <peer> [prompt]`` — create the session on ANOTHER device.
@@ -59362,6 +59531,9 @@ class OperatorApp(App[None]):
         """
         pieces = arg.split()
         verb = pieces[0].casefold() if pieces else "ls"
+        if verb == "cloud":
+            self._cmd_network_cloud(arg, notice)
+            return
         if verb not in NETWORK_SUBCOMMANDS:
             self._system_notice(
                 f"Use /network <{'|'.join(NETWORK_SUBCOMMANDS)}> — /network alone lists this "

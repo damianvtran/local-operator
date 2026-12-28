@@ -116,6 +116,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from local_operator import procstate
+from local_operator.proc_env import strip_run_credentials
 from local_operator.session.retention import _process_alive
 
 logger = logging.getLogger(__name__)
@@ -285,7 +286,7 @@ def _owner_start_token(pid: int) -> str | None:
             ["ps", "-o", "lstart=", "-p", str(pid)],
             capture_output=True,
             text=True,
-            env={**os.environ, "LC_ALL": "C"},
+            env={**strip_run_credentials(os.environ), "LC_ALL": "C"},
             check=False,
         )
     except (OSError, ValueError) as exc:  # ps missing, or bad argv
@@ -556,7 +557,7 @@ def _run_ps(argv: list[str]) -> subprocess.CompletedProcess[str] | None:
             argv,
             capture_output=True,
             text=True,
-            env={**os.environ, "LC_ALL": "C"},
+            env={**strip_run_credentials(os.environ), "LC_ALL": "C"},
             check=False,
             timeout=_PS_TIMEOUT_S,
         )

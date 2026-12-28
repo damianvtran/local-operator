@@ -1,0 +1,891 @@
+"""Account-scoped Radient Cloud client against ``/v1/remote-compute/cloud``.
+
+OWNER-TOKEN ONLY, NEVER A KEY CASCADE. Every call reuses the tunnels /
+``RemoteComputeClient`` Radient OAuth ``aud=lop`` bearer flow
+(``AuthStore.ensure_oauth_fresh_or_raise`` on the ``radient`` ``oauth`` row), never
+an ambient inference API key or env key: cloud sessions are owned by, billed to
+and visible to ONE Radient account, so a quota event may not switch accounts.
+
+NO BODY OR BEARER IN ERRORS. Error bodies are read ONLY through the closed
+``refusal_code`` / ``refusal_message`` readers in ``remote_compute.errors`` and
+``httpx`` exceptions are never chained (an ``httpx`` error holds ``.request``,
+which holds the ``Authorization`` header). SSE responses never expose
+``Set-Cookie`` or any upstream header to callers.
+
+NEVER FOLLOW A SERVER-SUPPLIED STREAM URL WITH A BEARER. Create responses carry
+``stream_url`` as a convenience hint, but this client always constructs stream
+and detail URLs from its own validated API origin + ``session_id`` so a hostile
+or stale payload cannot redirect an OAuth bearer to another host.
+
+SSE CONTRACT (RFC §5.1). Each connection starts with a ``snapshot`` frame
+carrying ``epoch`` and ``version`` (1), followed by per-connection monotonic
+``version`` deltas for that ``epoch``. ``StreamEpochTracker`` drops deltas from
+old epochs and signals a gap when ``version != last_version + 1`` so the caller
+reconnects for a fresh snapshot instead of applying an incomplete delta.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import datetime
+import enum
+import json
+import logging
+import math
+import urllib.parse
+import uuid
+from collections.abc import AsyncIterator, Mapping
+from contextlib import closing
+from typing import Any
+
+import httpx
+
+from local_operator.providers.auth_store import AuthStore
+from local_operator.remote_compute.client import (
+    RemoteComputeClient,
+    _decoded,
+    _failed,
+    check_idempotency_key,
+    new_idempotency_key,
+)
+from local_operator.remote_compute.cloud_tiers import (
+    ALLOWED_IDLE_TIMEOUT_SECONDS,
+    CLOUD_COMPUTE_MODES,
+    canonical_pool,
+    is_valid_compute_mode,
+)
+from local_operator.remote_compute.config import is_loopback_host, resolve_api_url
+from local_operator.remote_compute.errors import (
+    InvalidRequest,
+    RemoteComputeError,
+    Unreachable,
+    UnreadableEnvelope,
+)
+from local_operator.tunnels import api as tunnels_api
+from local_operator.tunnels.errors import LoginRequired
+
+logger = logging.getLogger(__name__)
+
+#: All owner/client cloud routes mount under this prefix on the Radient API host.
+CLOUD_BASE_PATH = "/v1/remote-compute/cloud"
+
+#: Maximum UTF-8 byte length of one `steer` text (`§5` L278: <=32 KiB).
+STEER_MAX_TEXT_BYTES = 32 * 1024
+
+#: SLEEPING set from `§5` (`PATCH compute_mode` / `/wake` / steer wake rules).
+CLOUD_SLEEPING_STATUSES: frozenset[str] = frozenset({"hibernated", "capacity_unavailable"})
+
+
+class CloudSessionStatus(str, enum.Enum):
+    """Exact `CloudSessionSummary.status` enum values from RFC §5."""
+
+    PROVISIONING = "provisioning"
+    RUNNING = "running"
+    HIBERNATING = "hibernating"
+    HIBERNATED = "hibernated"
+    RECLAIMING = "reclaiming"
+    CAPACITY_UNAVAILABLE = "capacity_unavailable"
+    FAILED = "failed"
+    DELETING = "deleting"
+
+
+#: The exact set of `CloudSessionSummary.status` values as plain strings.
+CLOUD_SESSION_STATUSES: frozenset[str] = frozenset(s.value for s in CloudSessionStatus)
+
+#: Valid `restore_state` values reported by runner/server (§3.2 step 4, §7.4 3e).
+CLOUD_RESTORE_STATES: frozenset[str] = frozenset({"fresh", "restored", "history_only"})
+
+
+def _timestamp_epoch(value: object) -> float | None:
+    """Convert an ISO-8601 string or numeric epoch (s or ms) to epoch seconds."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        if not math.isfinite(value) or value < 0:
+            return None
+        numeric = float(value)
+        # Millisecond epochs from JS clients/servers are ~1.7e12 today.
+        return numeric / 1000.0 if numeric >= 1e11 else numeric
+    if isinstance(value, str) and value.strip():
+        raw = value.strip()
+        try:
+            stamp = datetime.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=datetime.timezone.utc)
+        return stamp.timestamp()
+    return None
+
+
+def _session_path(session_id: str) -> str:
+    if not isinstance(session_id, str) or not session_id.strip():
+        raise InvalidRequest("A cloud session id is required.", code="invalid_request", status=400)
+    return "/" + urllib.parse.quote(session_id, safe="")
+
+
+def _validate_base_url(raw: str) -> str:
+    """Validate a bare API origin (https, or http on loopback for local tests)."""
+    try:
+        u = urllib.parse.urlsplit(raw)
+    except ValueError:
+        raise InvalidApiOriginError() from None
+    if (
+        u.username is not None
+        or u.password is not None
+        or u.query != ""
+        or u.fragment != ""
+        or u.path not in ("", "/")
+        or not u.hostname
+        or any(ord(c) <= 32 or c == "%" for c in raw)
+    ):
+        raise InvalidApiOriginError()
+    if u.scheme == "http":
+        if not is_loopback_host(u.hostname):
+            raise InvalidApiOriginError()
+    elif u.scheme != "https":
+        raise InvalidApiOriginError()
+    return f"{u.scheme}://{u.netloc}"
+
+
+class InvalidApiOriginError(RemoteComputeError):
+    """Base URL override is not a bare https origin (or loopback http for tests)."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "Cloud API base URL must be a bare https origin (http only on loopback).",
+            code="not_configured",
+        )
+
+
+def has_radient_login(credential_id: int | None = None) -> bool:
+    """Whether this device holds a Radient OAuth login row (never raises)."""
+    try:
+        selected = credential_id if credential_id is not None else tunnels_api.credential_id(None)
+        with closing(AuthStore()) as store:
+            row = store.get_credential(selected)
+            return row is not None and row.provider == "radient" and row.credential_type == "oauth"
+    except Exception:  # noqa: BLE001 — absence of login is False, never a crash in UI gates
+        return False
+
+
+@dataclasses.dataclass(frozen=True)
+class CloudSessionCost:
+    """Live or billed cost block on `CloudSessionSummary` (§5)."""
+
+    basis: str = "quote"
+    amount_usd: str | float | None = None
+    allowance_discount_usd: str | float | None = None
+    uncollected_usd: str | float | None = None
+    pool: str = ""
+
+    @classmethod
+    def from_dict(cls, value: object) -> "CloudSessionCost | None":
+        if not isinstance(value, dict):
+            return None
+        return cls(
+            basis=str(value.get("basis") or "quote"),
+            amount_usd=value.get("amount_usd"),
+            allowance_discount_usd=value.get("allowance_discount_usd"),
+            uncollected_usd=value.get("uncollected_usd"),
+            pool=canonical_pool(value.get("pool") if isinstance(value.get("pool"), str) else ""),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "basis": self.basis,
+            "amount_usd": self.amount_usd,
+            "allowance_discount_usd": self.allowance_discount_usd,
+            "uncollected_usd": self.uncollected_usd,
+            "pool": self.pool,
+        }
+
+
+@dataclasses.dataclass(frozen=True)
+class CloudSessionSummary:
+    """Typed summary matching `CloudSessionSummary` in RFC §5 exactly."""
+
+    session_id: str
+    title: str
+    compute_mode: str
+    status: CloudSessionStatus
+    observed_pool: str = ""
+    restore_state: str = "fresh"
+    created_at: str | None = None
+    updated_at: str | None = None
+    last_activity_at: str | None = None
+    pinned: bool = False
+    repo_label: str | None = None
+    cost: CloudSessionCost | None = None
+    model: str | None = None
+    extra: Mapping[str, Any] = dataclasses.field(default_factory=dict, repr=False, compare=False)
+
+    @classmethod
+    def from_dict(cls, value: object) -> "CloudSessionSummary":
+        if not isinstance(value, dict):
+            raise RemoteComputeError("Radient returned an invalid cloud session summary.")
+        session_id = value.get("session_id")
+        status_raw = value.get("status")
+        if not isinstance(session_id, str) or not session_id:
+            raise RemoteComputeError("Radient returned an invalid cloud session summary.")
+        try:
+            status = CloudSessionStatus(str(status_raw))
+        except ValueError:
+            raise RemoteComputeError("Radient returned an unknown cloud session status.") from None
+        compute_mode = value.get("compute_mode")
+        compute = compute_mode if isinstance(compute_mode, str) else ""
+        restore = value.get("restore_state")
+        restore_state = restore if isinstance(restore, str) and restore else "fresh"
+        known = {
+            "session_id",
+            "title",
+            "compute_mode",
+            "observed_pool",
+            "status",
+            "restore_state",
+            "created_at",
+            "updated_at",
+            "last_activity_at",
+            "pinned",
+            "repo_label",
+            "cost",
+            "model",
+        }
+        extra = {k: v for k, v in value.items() if k not in known}
+        repo_label = value.get("repo_label")
+        model = value.get("model")
+        return cls(
+            session_id=session_id,
+            title=str(value.get("title") or ""),
+            compute_mode=compute,
+            status=status,
+            observed_pool=canonical_pool(
+                value.get("observed_pool") if isinstance(value.get("observed_pool"), str) else ""
+            ),
+            restore_state=restore_state,
+            created_at=(
+                value.get("created_at") if isinstance(value.get("created_at"), str) else None
+            ),
+            updated_at=(
+                value.get("updated_at") if isinstance(value.get("updated_at"), str) else None
+            ),
+            last_activity_at=(
+                value.get("last_activity_at")
+                if isinstance(value.get("last_activity_at"), str)
+                else None
+            ),
+            pinned=bool(value.get("pinned", False)),
+            repo_label=repo_label if isinstance(repo_label, str) and repo_label else None,
+            cost=CloudSessionCost.from_dict(value.get("cost")),
+            model=model if isinstance(model, str) and model else None,
+            extra=extra,
+        )
+
+    def activity_epoch(self) -> float:
+        """Best epoch seconds for sidebar ordering (never 0 when timestamps exist)."""
+        for candidate in (self.last_activity_at, self.updated_at, self.created_at):
+            epoch = _timestamp_epoch(candidate)
+            if epoch is not None:
+                return epoch
+        return 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        out = dict(self.extra)
+        out.update(
+            {
+                "session_id": self.session_id,
+                "title": self.title,
+                "compute_mode": self.compute_mode,
+                "observed_pool": self.observed_pool,
+                "status": self.status.value,
+                "restore_state": self.restore_state,
+                "created_at": self.created_at,
+                "updated_at": self.updated_at,
+                "last_activity_at": self.last_activity_at,
+                "pinned": self.pinned,
+                "repo_label": self.repo_label,
+                "cost": self.cost.to_dict() if self.cost is not None else None,
+                "model": self.model,
+            }
+        )
+        return out
+
+
+@dataclasses.dataclass(frozen=True)
+class CloudSessionPage:
+    sessions: list[CloudSessionSummary]
+    next_cursor: str | None = None
+
+
+@dataclasses.dataclass(frozen=True)
+class CloudComputeModeInfo:
+    id: str
+    label_key: str = ""
+    pool: str = ""
+    ready: bool = False
+    price_usd_per_hour: str | None = None
+    upstream_usd_per_hour: str | None = None
+    display_price: str | None = None
+    idle_timeout_seconds: int = 0
+    expected_start_seconds: int = 0
+
+    @classmethod
+    def from_dict(cls, row: Mapping[str, Any]) -> "CloudComputeModeInfo":
+        def _int(name: str) -> int:
+            v = row.get(name)
+            return int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else 0
+
+        def _str(name: str) -> str | None:
+            v = row.get(name)
+            return v if isinstance(v, str) and v else None
+
+        mode_id = str(row.get("id") or "")
+        return cls(
+            id=mode_id,
+            label_key=str(row.get("label_key") or ""),
+            pool=str(row.get("pool") or ""),
+            ready=bool(row.get("ready", False)),
+            price_usd_per_hour=_str("price_usd_per_hour"),
+            upstream_usd_per_hour=_str("upstream_usd_per_hour"),
+            display_price=_str("display_price"),
+            idle_timeout_seconds=_int("idle_timeout_seconds"),
+            expected_start_seconds=_int("expected_start_seconds"),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "label_key": self.label_key,
+            "pool": self.pool,
+            "ready": self.ready,
+            "price_usd_per_hour": self.price_usd_per_hour,
+            "upstream_usd_per_hour": self.upstream_usd_per_hour,
+            "display_price": self.display_price,
+            "idle_timeout_seconds": self.idle_timeout_seconds,
+            "expected_start_seconds": self.expected_start_seconds,
+        }
+
+
+@dataclasses.dataclass(frozen=True)
+class CloudCapacity:
+    """Typed `/cloud/capacity` answer (§5 row 1, §7.1 visibility rules)."""
+
+    enabled: bool
+    eligible: bool
+    funded: bool
+    offered: bool = True
+    reason_code: str | None = None
+    open_to_all: bool = False
+    compute_modes: tuple[CloudComputeModeInfo, ...] = ()
+    size: str = "m"
+    free_hours: Mapping[str, Any] = dataclasses.field(default_factory=dict)
+    balance_usd: str | float | None = None
+    raw: Mapping[str, Any] = dataclasses.field(default_factory=dict, repr=False, compare=False)
+
+    @classmethod
+    def from_dict(cls, value: object) -> "CloudCapacity":
+        if not isinstance(value, dict):
+            raise RemoteComputeError("Radient returned an invalid cloud capacity answer.")
+        rows = value.get("compute_modes")
+        modes = (
+            tuple(CloudComputeModeInfo.from_dict(r) for r in rows if isinstance(r, dict))
+            if isinstance(rows, list)
+            else ()
+        )
+        free = value.get("free_hours")
+        reason = value.get("reason_code")
+        # §7.1: server may report `offered: false` or `enabled: false` to hide the row.
+        offered = bool(value.get("offered", True)) and bool(value.get("enabled", False))
+        return cls(
+            enabled=bool(value.get("enabled", False)),
+            offered=offered,
+            eligible=bool(value.get("eligible", False)),
+            funded=bool(value.get("funded", False)),
+            reason_code=reason if isinstance(reason, str) and reason else None,
+            open_to_all=bool(value.get("open_to_all", False)),
+            compute_modes=modes,
+            size=str(value.get("size") or "m"),
+            free_hours=dict(free) if isinstance(free, dict) else {},
+            balance_usd=value.get("balance_usd"),
+            raw=value,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        out = dict(self.raw)
+        out.update(
+            {
+                "enabled": self.enabled,
+                "offered": self.offered,
+                "eligible": self.eligible,
+                "funded": self.funded,
+                "reason_code": self.reason_code,
+                "open_to_all": self.open_to_all,
+                "compute_modes": [m.to_dict() for m in self.compute_modes],
+                "size": self.size,
+                "free_hours": dict(self.free_hours),
+                "balance_usd": self.balance_usd,
+            }
+        )
+        return out
+
+
+@dataclasses.dataclass(frozen=True)
+class CloudStreamEvent:
+    """One parsed SSE frame from `/cloud/sessions/:sid/stream`."""
+
+    event: str
+    data: dict[str, Any]
+    event_id: str | None = None
+
+
+class CloudStreamGap(Exception):
+    """A delta `version` gap (or epoch mismatch requiring resync) was observed."""
+
+
+class StreamEpochTracker:
+    """Apply §5.1 snapshot/delta ordering on one logical stream view.
+
+    - `snapshot` resets ground truth to its `epoch` and `version`.
+    - Deltas from an older `epoch` are ignored (return `"stale"`).
+    - Deltas for the current `epoch` apply only when `version == last_version + 1`;
+      otherwise raises `CloudStreamGap` so the caller reconnects for a snapshot.
+    """
+
+    def __init__(self) -> None:
+        self.epoch: str | None = None
+        self.last_version: int = 0
+
+    def accept(self, event: CloudStreamEvent) -> str:
+        etype = str(event.data.get("type") or event.event or "")
+        if etype == "snapshot":
+            epoch = event.data.get("epoch")
+            self.epoch = str(epoch) if isinstance(epoch, str) and epoch else None
+            v = event.data.get("version", 1)
+            self.last_version = int(v) if isinstance(v, int) and not isinstance(v, bool) else 1
+            return "snapshot"
+        epoch = event.data.get("epoch")
+        if self.epoch is not None and isinstance(epoch, str) and epoch != self.epoch:
+            return "stale"
+        v = event.data.get("version")
+        if isinstance(v, int) and not isinstance(v, bool):
+            if v != self.last_version + 1:
+                raise CloudStreamGap(f"expected version {self.last_version + 1}, got {v}")
+            self.last_version = v
+        return "apply"
+
+
+def _decode_sse_block(block_lines: list[str]) -> CloudStreamEvent | None:
+    event_name = ""
+    event_id: str | None = None
+    data_lines: list[str] = []
+    for line in block_lines:
+        if not line or line.startswith(":"):
+            continue
+        field, sep, rest = line.partition(":")
+        if sep and rest.startswith(" "):
+            rest = rest[1:]
+        if field == "event":
+            event_name = rest
+        elif field == "data":
+            data_lines.append(rest)
+        elif field == "id":
+            event_id = rest
+    if not data_lines:
+        return None  # pure heartbeat comment or retry field: no event payload
+    raw = "\n".join(data_lines)
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return None
+    data = parsed if isinstance(parsed, dict) else {"value": parsed}
+    kind = event_name or (str(data.get("type")) if isinstance(data.get("type"), str) else "message")
+    return CloudStreamEvent(event=kind, data=data, event_id=event_id)
+
+
+class CloudComputeClient:
+    """Async owner-scoped client for `/v1/remote-compute/cloud/*`.
+
+    Pass an existing `httpx.AsyncClient` (BFF server lifetime) or omit to have the
+    client own one closed by `aclose()` / `async with`.
+    """
+
+    def __init__(
+        self,
+        client: httpx.AsyncClient | None = None,
+        *,
+        credential_id: int | None = None,
+        base_url: str | None = None,
+    ) -> None:
+        self._owns_client = client is None
+        self.client = client if client is not None else httpx.AsyncClient()
+        self.selected = credential_id
+        self.api_url = _validate_base_url(base_url if base_url is not None else resolve_api_url())
+        # Delegate bearer acquisition to RemoteComputeClient so the OAuth store
+        # lookup, refresh, and error taxonomy are one implementation.
+        self._auth = RemoteComputeClient(self.client, credential_id=credential_id)
+        self._auth.api_url = self.api_url
+
+    async def __aenter__(self) -> "CloudComputeClient":
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        await self.aclose()
+
+    async def aclose(self) -> None:
+        if self._owns_client:
+            await self.client.aclose()
+
+    async def _headers(self) -> dict[str, str]:
+        return await self._auth._headers()
+
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        body: dict[str, Any] | None = None,
+        params: dict[str, Any] | None = None,
+        idempotency_key: str | None = None,
+        timeout: float = 30.0,
+    ) -> Any:
+        headers = await self._headers()
+        if idempotency_key is not None:
+            headers["Idempotency-Key"] = check_idempotency_key(idempotency_key)
+        # Outside-handler raise so no httpx error (with Authorization header in
+        # `.request`) survives on `__context__` or `__cause__`.
+        response: httpx.Response | None = None
+        try:
+            response = await self.client.request(
+                method,
+                self.api_url + CLOUD_BASE_PATH + path,
+                json=body if body is not None or method in ("POST", "PATCH") else None,
+                params=params,
+                headers=headers,
+                timeout=timeout,
+                follow_redirects=False,
+            )
+        except httpx.HTTPError:
+            pass
+        except (httpx.InvalidURL, UnicodeError):
+            raise InvalidApiOriginError() from None
+        if response is None:
+            raise Unreachable("Radient could not be reached for this cloud request.")
+        if response.status_code >= 400:
+            raise _failed(response)
+        if not response.content.strip():
+            return {}
+        return _decoded(response)
+
+    # -- read paths ---------------------------------------------------------
+
+    async def capacity(self) -> CloudCapacity:
+        payload = await self._request("GET", "/capacity")
+        return CloudCapacity.from_dict(payload)
+
+    async def list_sessions(
+        self,
+        *,
+        cursor: str | None = None,
+        limit: int = 100,
+        include_archived: bool = False,
+    ) -> CloudSessionPage:
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 500:
+            raise InvalidRequest(
+                "limit must be between 1 and 500.", code="invalid_request", status=400
+            )
+        params: dict[str, Any] = {"limit": limit}
+        if cursor:
+            params["cursor"] = cursor
+        if include_archived:
+            params["include_archived"] = "true"
+        payload = await self._request("GET", "/sessions", params=params)
+        rows = payload.get("sessions") if isinstance(payload, dict) else None
+        if not isinstance(rows, list):
+            raise UnreadableEnvelope("Radient returned a cloud session list without sessions.")
+        summaries = [CloudSessionSummary.from_dict(row) for row in rows]
+        next_cursor = payload.get("next_cursor") if isinstance(payload, dict) else None
+        return CloudSessionPage(
+            sessions=summaries,
+            next_cursor=next_cursor if isinstance(next_cursor, str) and next_cursor else None,
+        )
+
+    async def get_session(self, session_id: str) -> dict[str, Any]:
+        payload = await self._request("GET", f"/sessions{_session_path(session_id)}")
+        if isinstance(payload, dict) and isinstance(payload.get("session"), dict):
+            return payload["session"]
+        if not isinstance(payload, dict):
+            raise RemoteComputeError("Radient returned an invalid cloud session detail.")
+        return payload
+
+    async def get_summary(self, session_id: str) -> CloudSessionSummary:
+        detail = await self.get_session(session_id)
+        merged = {**detail, "session_id": detail.get("session_id") or session_id}
+        return CloudSessionSummary.from_dict(merged)
+
+    async def history(
+        self,
+        session_id: str,
+        *,
+        cursor: str | None = None,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"limit": limit}
+        if cursor:
+            params["cursor"] = cursor
+        payload = await self._request(
+            "GET", f"/sessions{_session_path(session_id)}/history", params=params
+        )
+        return payload if isinstance(payload, dict) else {}
+
+    async def list_files(self, session_id: str) -> dict[str, Any]:
+        payload = await self._request("GET", f"/sessions{_session_path(session_id)}/files")
+        return payload if isinstance(payload, dict) else {}
+
+    async def file_download_url(self, session_id: str, path: str) -> dict[str, Any]:
+        if (
+            not isinstance(path, str)
+            or not path.strip()
+            or path.startswith("/")
+            or ".." in path.split("/")
+        ):
+            raise InvalidRequest(
+                "path must be a relative workspace path.", code="invalid_request", status=400
+            )
+        payload = await self._request(
+            "POST",
+            f"/sessions{_session_path(session_id)}/files/download-url",
+            body={"path": path},
+        )
+        return payload if isinstance(payload, dict) else {}
+
+    # -- write paths --------------------------------------------------------
+
+    async def create_session(
+        self,
+        *,
+        model: str,
+        compute_mode: str = "cheap",
+        prompt: str | None = None,
+        client_request_id: str | None = None,
+        idempotency_key: str | None = None,
+        images: list[Any] | None = None,
+        repo_url: str | None = None,
+        repo_sha: str | None = None,
+        budget_usd: float | None = None,
+    ) -> dict[str, Any]:
+        if not is_valid_compute_mode(compute_mode):
+            raise InvalidRequest(
+                "compute_mode must be 'cheap' or 'fast'.", code="invalid_compute_mode", status=400
+            )
+        if images:
+            raise InvalidRequest(
+                "Image attachments are not supported on Radient Cloud.",
+                code="cloud_images_unsupported",
+                status=400,
+            )
+        if not isinstance(model, str) or not model.strip():
+            raise InvalidRequest("model is required.", code="invalid_request", status=400)
+        body: dict[str, Any] = {
+            "client_request_id": client_request_id or str(uuid.uuid4()),
+            "model": model,
+            "compute_mode": compute_mode,
+        }
+        if prompt is not None and prompt != "":
+            body["prompt"] = prompt
+        if repo_url:
+            body["repo_url"] = repo_url
+        if repo_sha:
+            body["repo_sha"] = repo_sha
+        if budget_usd is not None:
+            if isinstance(budget_usd, bool) or not isinstance(budget_usd, (int, float)):
+                raise InvalidRequest(
+                    "budget_usd must be a number.", code="invalid_request", status=400
+                )
+            if not math.isfinite(budget_usd) or budget_usd < 0:
+                raise InvalidRequest("budget_usd must be >= 0.", code="invalid_request", status=400)
+            body["budget_usd"] = budget_usd
+        key = check_idempotency_key(idempotency_key or new_idempotency_key())
+        payload = await self._request("POST", "/sessions", body=body, idempotency_key=key)
+        if not isinstance(payload, dict) or not isinstance(payload.get("session_id"), str):
+            raise RemoteComputeError("Radient returned a cloud create response without session_id.")
+        return payload
+
+    async def prepare(
+        self, *, compute_mode: str = "fast", client_request_id: str | None = None
+    ) -> dict[str, Any]:
+        if not is_valid_compute_mode(compute_mode):
+            raise InvalidRequest(
+                "compute_mode must be 'cheap' or 'fast'.", code="invalid_compute_mode", status=400
+            )
+        body: dict[str, Any] = {"compute_mode": compute_mode}
+        if client_request_id:
+            body["client_request_id"] = client_request_id
+        payload = await self._request("POST", "/prepare", body=body)
+        return payload if isinstance(payload, dict) else {}
+
+    async def steer(
+        self,
+        session_id: str,
+        text: str,
+        *,
+        request_id: str | None = None,
+        images: list[Any] | None = None,
+    ) -> dict[str, Any]:
+        if not isinstance(text, str) or not text.strip():
+            raise InvalidRequest(
+                "text must be a non-empty string.", code="invalid_request", status=400
+            )
+        if len(text.encode("utf-8")) > STEER_MAX_TEXT_BYTES:
+            raise InvalidRequest("text exceeds 32 KiB.", code="invalid_request", status=400)
+        if images:
+            raise InvalidRequest(
+                "Image attachments are not supported on Radient Cloud.",
+                code="cloud_images_unsupported",
+                status=400,
+            )
+        rid = request_id if request_id is not None else str(uuid.uuid4())
+        try:
+            uuid.UUID(str(rid))
+        except ValueError:
+            raise InvalidRequest(
+                "request_id must be a UUID string.", code="invalid_request", status=400
+            ) from None
+        body = {"text": text, "request_id": str(rid)}
+        payload = await self._request(
+            "POST", f"/sessions{_session_path(session_id)}/steer", body=body, timeout=30.0
+        )
+        return payload if isinstance(payload, dict) else {}
+
+    async def wake(self, session_id: str) -> dict[str, Any]:
+        payload = await self._request(
+            "POST", f"/sessions{_session_path(session_id)}/wake", body={}, timeout=30.0
+        )
+        return payload if isinstance(payload, dict) else {}
+
+    async def stop(self, session_id: str, *, mode: str = "interrupt") -> dict[str, Any]:
+        if mode not in ("interrupt", "hibernate"):
+            raise InvalidRequest(
+                "mode must be 'interrupt' or 'hibernate'.", code="invalid_request", status=400
+            )
+        payload = await self._request(
+            "POST", f"/sessions{_session_path(session_id)}/stop", body={"mode": mode}, timeout=30.0
+        )
+        return payload if isinstance(payload, dict) else {}
+
+    async def patch_session(
+        self,
+        session_id: str,
+        *,
+        pinned: bool | None = None,
+        title: str | None = None,
+        compute_mode: str | None = None,
+        idle_timeout_seconds: int | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {}
+        if pinned is not None:
+            if not isinstance(pinned, bool):
+                raise InvalidRequest(
+                    "pinned must be a boolean.", code="invalid_request", status=400
+                )
+            body["pinned"] = pinned
+        if title is not None:
+            body["title"] = title
+        if compute_mode is not None:
+            if not is_valid_compute_mode(compute_mode):
+                raise InvalidRequest(
+                    "compute_mode must be 'cheap' or 'fast'.",
+                    code="invalid_compute_mode",
+                    status=400,
+                )
+            body["compute_mode"] = compute_mode
+        if idle_timeout_seconds is not None:
+            if (
+                isinstance(idle_timeout_seconds, bool)
+                or not isinstance(idle_timeout_seconds, int)
+                or idle_timeout_seconds not in ALLOWED_IDLE_TIMEOUT_SECONDS
+            ):
+                raise InvalidRequest(
+                    "idle_timeout_seconds is not an allowed value.",
+                    code="invalid_request",
+                    status=400,
+                )
+            body["idle_timeout_seconds"] = idle_timeout_seconds
+        payload = await self._request(
+            "PATCH", f"/sessions{_session_path(session_id)}", body=body, timeout=30.0
+        )
+        if isinstance(payload, dict) and isinstance(payload.get("session"), dict):
+            return payload["session"]
+        return payload if isinstance(payload, dict) else {}
+
+    async def delete_session(self, session_id: str) -> dict[str, Any]:
+        payload = await self._request(
+            "DELETE", f"/sessions{_session_path(session_id)}", timeout=60.0
+        )
+        return payload if isinstance(payload, dict) else {}
+
+    # -- SSE stream ---------------------------------------------------------
+
+    async def stream(self, session_id: str) -> AsyncIterator[CloudStreamEvent]:
+        """Yield SSE frames from `/cloud/sessions/:sid/stream` (no cookie exposure)."""
+        headers = await self._headers()
+        headers["Accept"] = "text/event-stream"
+        headers["Cache-Control"] = "no-cache"
+        timeout = httpx.Timeout(connect=10.0, read=None, write=30.0, pool=10.0)
+        url = self.api_url + CLOUD_BASE_PATH + f"/sessions{_session_path(session_id)}/stream"
+
+        # Keep `httpx` exceptions out of `__context__` on failure (bearer hygiene).
+        failure: BaseException | None = None
+        try:
+            async with self.client.stream(
+                "GET", url, headers=headers, timeout=timeout, follow_redirects=False
+            ) as response:
+                if response.status_code >= 400:
+                    await response.aread()
+                    raise _failed(response)
+                block: list[str] = []
+                async for raw_line in response.aiter_lines():
+                    line = (
+                        raw_line.decode("utf-8")
+                        if isinstance(raw_line, (bytes, bytearray))
+                        else raw_line
+                    ).rstrip("\r")
+                    if line == "":
+                        event = _decode_sse_block(block)
+                        block = []
+                        if event is not None:
+                            yield event
+                    else:
+                        block.append(line)
+                event = _decode_sse_block(block)
+                if event is not None:
+                    yield event
+        except GeneratorExit:
+            raise
+        except Exception as exc:  # noqa: BLE001 — normalize below without context chaining
+            if isinstance(exc, (LoginRequired, RemoteComputeError)):
+                failure = exc
+            else:
+                failure = Unreachable("Radient cloud event stream closed unexpectedly.")
+        if failure is not None:
+            raise failure from None
+
+
+__all__ = [
+    "CLOUD_BASE_PATH",
+    "CLOUD_SESSION_STATUSES",
+    "CLOUD_SLEEPING_STATUSES",
+    "CLOUD_RESTORE_STATES",
+    "CLOUD_COMPUTE_MODES",
+    "STEER_MAX_TEXT_BYTES",
+    "CloudCapacity",
+    "CloudComputeClient",
+    "CloudComputeModeInfo",
+    "CloudSessionCost",
+    "CloudSessionPage",
+    "CloudSessionStatus",
+    "CloudSessionSummary",
+    "CloudStreamEvent",
+    "CloudStreamGap",
+    "StreamEpochTracker",
+    "has_radient_login",
+]

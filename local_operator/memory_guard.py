@@ -58,6 +58,7 @@ from local_operator.mobile.resources import (
     footprint_denied,
     listed_ppid_pgid,
 )
+from local_operator.proc_env import strip_run_credentials
 
 
 def _platform() -> str:
@@ -202,7 +203,14 @@ def _run_probe(argv: list[str], timeout_s: float) -> tuple[int, str]:
     command it is guarding.
     """
     try:
-        proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout_s, check=False)
+        proc = subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+            env=strip_run_credentials(os.environ),
+        )
         return proc.returncode, proc.stdout
     except (OSError, subprocess.SubprocessError):
         return 1, ""

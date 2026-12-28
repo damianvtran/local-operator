@@ -1,0 +1,1028 @@
+from __future__ import annotations
+
+from typing import Any, cast
+
+"""Unit & loopback integration tests for Radient Cloud runner supervisor (P4, RFC §3.2)."""
+
+
+import asyncio
+import io
+import json
+import os
+import stat
+import subprocess
+import sys
+import tarfile
+import time
+import uuid
+from pathlib import Path
+
+import httpx
+import pytest
+import yaml
+
+from local_operator.agent_shell import DAEMON_BEARER_ENVS, without_daemon_bearer
+from local_operator.remote_compute.runner import (
+    PR_GET_DUMPABLE,
+    PR_GET_NO_NEW_PRIVS,
+    PR_SET_DUMPABLE,
+    PR_SET_NO_NEW_PRIVS,
+    CloudRunnerSupervisor,
+    IsolationProbeError,
+    RunnerBootError,
+    RunnerControlClient,
+    UnsafeSnapshotError,
+    build_reexec_env,
+    build_runner_config_values,
+    load_initial_run_token,
+    run_image_probes_strict,
+    safe_extract_archive,
+    validate_cloud_server_base_url,
+    write_runner_config,
+)
+from local_operator.tools.shell_env import ShellEnvironmentPolicy, child_environment
+from local_operator.tunnels.errors import RequestFailed
+from local_operator.tunnels.gateway import MAX_STREAM_SECONDS, Gateway
+from local_operator.tunnels.relay.connector import PROTOCOL, RELAY_URL, RelayGrant
+
+# -- Fixtures ---------------------------------------------------------------
+
+
+def _mock_shared() -> httpx.AsyncClient:
+    return httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda r: httpx.Response(200, json={"ok": True}))
+    )
+
+
+def _rsa_jwk_and_key():
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from jwt.algorithms import RSAAlgorithm
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pub = json.loads(RSAAlgorithm.to_jwk(key.public_key()))
+    pub["kid"] = "test-kid-1"
+    pub["alg"] = "RS256"
+    return pub, key
+
+
+def _connection(gateway_port: int = 4100, mobile_port: int = 4098) -> dict[str, Any]:
+    from local_operator.tunnels.config import ORIGIN_ISSUER
+
+    pub, _ = _rsa_jwk_and_key()
+    tid = "tun-" + uuid.uuid4().hex[:12]
+    host = f"{uuid.uuid4().hex}-lop.radienthq.com"
+    return {
+        "origin_auth": {
+            "issuer": ORIGIN_ISSUER,
+            "jwks": {"keys": [pub]},
+            "owner_account_id": "acct-test",
+            "tunnel_id": tid,
+            "version": 7,
+        },
+        "gateway_port": gateway_port,
+        "tunnel": {
+            "id": tid,
+            "version": 7,
+            "gateway_port": gateway_port,
+            "hostname": f"{tid}.radienthq.com",
+            "harnesses": [
+                {"id": "local-operator", "enabled": True, "port": mobile_port, "hostname": host}
+            ],
+        },
+    }
+
+
+def _relay_block() -> dict[str, Any]:
+    import datetime as dt
+
+    exp = (
+        (dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=10))
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+    return {
+        "url": RELAY_URL,
+        "token": "relay-token-" + uuid.uuid4().hex,
+        "expires_at": exp,
+        "protocol": PROTOCOL,
+    }
+
+
+# -- prctl & step-1 fd / env hygiene -----------------------------------------
+
+
+def test_prctl_constants_match_linux_uapi():
+    # Linux UAPI: PR_SET_NO_NEW_PRIVS = 38, PR_GET_NO_NEW_PRIVS = 39 (never 123).
+    assert PR_SET_DUMPABLE == 4
+    assert PR_GET_DUMPABLE == 3
+    assert PR_SET_NO_NEW_PRIVS == 38
+    assert PR_GET_NO_NEW_PRIVS == 39
+
+
+def test_prctl_hardening_child_subprocess():
+    """Run real prctl syscalls in a child so parent pytest process is untouched."""
+    code = (
+        "import json; from local_operator.remote_compute.runner "
+        "import apply_prctl_hardening, read_prctl_int, "
+        "PR_GET_NO_NEW_PRIVS, PR_GET_DUMPABLE; apply_prctl_hardening(); "
+        "print(json.dumps({'nnp': read_prctl_int(PR_GET_NO_NEW_PRIVS), "
+        "'dump': read_prctl_int(PR_GET_DUMPABLE)}))"
+    )
+    env = {"PATH": os.environ.get("PATH", ""), "PYTHONPATH": str(Path.cwd())}
+    out = subprocess.run(
+        [sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=30
+    )
+    assert out.returncode == 0, out.stderr
+    data = json.loads(out.stdout.strip().splitlines()[-1])
+    if sys.platform.startswith("linux"):
+        assert data == {"nnp": 1, "dump": 0}
+    else:
+        # macOS has no Linux prctl; helper is a clean no-op (None values).
+        assert data == {"nnp": None, "dump": None}
+
+
+@pytest.mark.parametrize(
+    "bad_name",
+    [
+        "LOP_RUN_TOKEN",
+        "RADIENT_API_KEY",
+        "PYTHONPATH",
+        "PYTHONHOME",
+        "PYTHONSTARTUP",
+        "PYTHONINSPECT",
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "BASH_ENV",
+    ],
+)
+def test_build_reexec_env_strips_every_python_and_token_hook(bad_name: str):
+    base = {
+        "PATH": "/opt/lop/bin:/usr/bin",
+        "HOME": "/workspace/home",
+        bad_name: "/evil/path-or-value",
+        "PYTHONPATH": "/evil/pp",
+        "LOP_RUN_TOKEN": "tok-secret-value",
+        "RADIENT_API_KEY": "tok-secret-value",
+        "LOP_CLOUD_SERVER_BASE_URL": "https://api.radienthq.com",
+    }
+    clean = build_reexec_env(base, token_fd=9)
+    assert bad_name not in clean, f"{bad_name} leaked into re-exec env"
+    assert "LOP_RUN_TOKEN" not in clean
+    assert "RADIENT_API_KEY" not in clean
+    assert "PYTHONPATH" not in clean and "PYTHONHOME" not in clean and "PYTHONSTARTUP" not in clean
+    assert clean["HOME"] == "/workspace/home"
+    assert clean["LOP_RUNNER_REEXECED"] == "1"
+    assert clean["LOP_RUN_TOKEN_FD"] == "9"
+
+
+def test_real_execve_reexec_never_executes_pythonpath_sitecustomize(tmp_path: Path):
+    """Counterfactual: poison PYTHONPATH at runtime after boot, before execve.
+
+    Boot 1 env has NO PYTHONPATH (clean exec), script sets PYTHONPATH to a dir
+    containing malicious sitecustomize.py then calls exec_token_reexec.
+    If re-exec leaked PYTHONPATH, boot 2 would run sitecustomize.py and write
+    `marker` before scrubbing the token.
+    """
+    poison_dir = tmp_path / "poison"
+    poison_dir.mkdir()
+    marker = tmp_path / "sitecustomize-ran.txt"
+    (poison_dir / "sitecustomize.py").write_text(
+        f"import pathlib; pathlib.Path({str(marker)!r}).write_text('PWNED')\n", encoding="utf-8"
+    )
+    token = "run-token-super-secret-0123456789abcdef"
+
+    driver = tmp_path / "driver.py"
+    driver.write_text(
+        "import os, sys\n"
+        "from local_operator.remote_compute.runner import exec_token_reexec\n"
+        f"os.environ['PYTHONPATH'] = {str(poison_dir)!r}\n"
+        f"os.environ['LOP_RUN_TOKEN'] = {token!r}\n"
+        f"exec_token_reexec({token!r})\n",
+        encoding="utf-8",
+    )
+    clean_env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(tmp_path),
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    # Use driver wrapper passing --self-test-fd-scrub argv to exec_token_reexec
+    driver.write_text(
+        "import os, sys\n"
+        "from local_operator.remote_compute.runner import exec_token_reexec\n"
+        f"os.environ['PYTHONPATH'] = {str(poison_dir)!r}\n"
+        f"os.environ['PYTHONINSPECT'] = '1'\n"
+        f"os.environ['LOP_RUN_TOKEN'] = {token!r}\n"
+        f"exec_token_reexec({token!r}, argv=[sys.executable, "
+        "'-m', 'local_operator.remote_compute.runner', "
+        "'--self-test-fd-scrub'])\n",
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        [sys.executable, str(driver)], env=clean_env, capture_output=True, text=True, timeout=60
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    assert not marker.exists(), "sitecustomize.py executed after re-exec — PYTHONPATH leaked!"
+    report = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert report["ok"] is True
+    assert report["reexec_marker"] is True
+    assert report["env_clean"] is True
+
+
+def test_load_initial_run_token_pops_env_token_and_fd(tmp_path: Path):
+    r, w = os.pipe()
+    token = "fd-run-token-abcdef0123456789"
+    os.write(w, token.encode())
+    os.close(w)
+    try:
+        tok, needs_sup = load_initial_run_token(token_fd=r, allow_reexec=False)
+        assert tok == token
+        assert needs_sup is False
+    finally:
+        try:
+            os.close(r)
+        except OSError:
+            pass
+
+
+# -- Server base URL validation --------------------------------------------
+
+
+def test_validate_cloud_server_base_url_rules():
+    assert (
+        validate_cloud_server_base_url("https://api.radienthq.com") == "https://api.radienthq.com"
+    )
+    assert (
+        validate_cloud_server_base_url("https://api.radienthq.com/") == "https://api.radienthq.com"
+    )
+    assert (
+        validate_cloud_server_base_url("https://rc-abc123.radienthq.com")
+        == "https://rc-abc123.radienthq.com"
+    )
+    assert validate_cloud_server_base_url("http://127.0.0.1:8791") == "http://127.0.0.1:8791"
+    for bad in (
+        "http://api.radienthq.com",
+        "https://evil.radienthq.com",
+        "https://api.radienthq.com.evil.com",
+        "https://api.radienthq.com.",
+        "https://user:pw@api.radienthq.com",
+        "https://api.radienthq.com/v1",
+        "https://api.radienthq.com?x=1",
+        "https://api.radienthq.com#frag",
+    ):
+        with pytest.raises(ValueError):
+            validate_cloud_server_base_url(bad)
+
+
+# -- Nested config.yml & 6-var shell allowlist -------------------------------
+
+
+def test_runner_config_nested_values_and_0600(tmp_path: Path):
+    p = write_runner_config(tmp_path / "cfg", "https://api.radienthq.com")
+    doc = yaml.safe_load(p.read_text(encoding="utf-8"))
+    assert isinstance(doc, dict) and set(doc.keys()) == {"values"}
+    vals = doc["values"]
+    assert vals["radient_base_url"] == "https://api.radienthq.com/v1"
+    assert vals["shell_environment"] == {"mode": "allowlist", "inherit": [], "exclude": []}
+    assert vals["classification"] == {"auto": False}
+    assert "radient_base_url" not in doc  # flat root key would be dropped by config manager
+    assert stat.S_IMODE(p.stat().st_mode) == 0o600
+    inner = build_runner_config_values("https://rc-test.radienthq.com")
+    assert inner["radient_base_url"] == "https://rc-test.radienthq.com/v1"
+
+
+def test_shell_allowlist_six_base_vars_and_without_daemon_bearer_pin():
+    parent = {
+        "HOME": "/workspace/home",
+        "LOGNAME": "lop",
+        "PATH": "/usr/bin:/bin",
+        "SHELL": "/bin/sh",
+        "TERM": "xterm-256color",
+        "USER": "lop",
+        "RADIENT_API_KEY": "secret-run-token",
+        "RADIENT_API_BASE_URL": "https://api.radienthq.com/v1",
+        "LOP_RUN_TOKEN": "secret-run-token",
+        "GH_TOKEN": "ghp_secret",
+    }
+    pol = ShellEnvironmentPolicy(mode="allowlist", inherit=(), exclude=frozenset())
+    out = child_environment(pol, parent=parent)
+    assert set(out.keys()) <= {"HOME", "LOGNAME", "PATH", "SHELL", "TERM", "USER"}
+    assert "RADIENT_API_KEY" not in out
+    assert "RADIENT_API_BASE_URL" not in out
+    assert "LOP_RUN_TOKEN" not in out
+
+    # Pin: daemon's session child env filter strips ONLY desktop bearer, never model auth.
+    assert DAEMON_BEARER_ENVS == ("LOCAL_OPERATOR_DESKTOP_TOKEN",)
+    sess_env = dict(parent, LOCAL_OPERATOR_DESKTOP_TOKEN="desktop-bearer")
+    cleaned = without_daemon_bearer(sess_env)
+    assert "LOCAL_OPERATOR_DESKTOP_TOKEN" not in cleaned
+    assert cleaned["RADIENT_API_KEY"] == "secret-run-token"
+    assert cleaned["RADIENT_API_BASE_URL"] == "https://api.radienthq.com/v1"
+
+
+def test_probe_spawn_env_stripping_preserves_session_environ(monkeypatch):
+    from local_operator import memory_guard
+    from local_operator.proc_env import strip_run_credentials
+
+    monkeypatch.setattr(
+        os,
+        "environ",
+        {"PATH": "/usr/bin", "RADIENT_API_KEY": "run-key", "LOP_RUN_TOKEN": "run-tok"},
+    )
+    captured = {}
+
+    def fake_run(argv, **kwargs):
+        captured["env"] = kwargs.get("env")
+
+        class R:
+            returncode = 0
+            stdout = ""
+
+        return R()
+
+    monkeypatch.setattr("subprocess.run", fake_run)
+    memory_guard._run_probe(["/usr/bin/true"], 1.0)
+    assert "RADIENT_API_KEY" not in captured["env"]
+    assert "LOP_RUN_TOKEN" not in captured["env"]
+    # Session-runtime process env itself is NEVER mutated by spawn filters.
+    assert os.environ["RADIENT_API_KEY"] == "run-key"
+    assert os.environ["LOP_RUN_TOKEN"] == "run-tok"
+    assert "RADIENT_API_KEY" not in strip_run_credentials({"RADIENT_API_KEY": "x"})
+
+
+# -- Archive safety, token scan & workspace build ----------------------------
+
+
+def _make_tar(path: Path, members: list[tuple[str, bytes, bytes]], *, kind: str = "normal") -> Path:
+    raw = path.with_suffix(".tar")
+    with tarfile.open(raw, "w", format=tarfile.PAX_FORMAT) as tf:
+        for name, data, typeflag in members:
+            info = tarfile.TarInfo(name)
+            info.type = typeflag
+            if typeflag == tarfile.REGTYPE:
+                info.size = len(data)
+                tf.addfile(info, io.BytesIO(data))
+            else:
+                info.linkname = data.decode() if data else ""
+                tf.addfile(info)
+    # gzip compress (supported by safe_extract_archive)
+    import gzip
+
+    out = path
+    with gzip.open(out, "wb") as gz:
+        gz.write(raw.read_bytes())
+    return out
+
+
+def test_safe_extract_rejects_traversal_absolute_symlink_hardlink_and_token(tmp_path: Path):
+    tok = "super-secret-run-token-xyz"
+    # 1. Path traversal
+    p1 = _make_tar(tmp_path / "trav.tar.gz", [("../escape.txt", b"bad", tarfile.REGTYPE)])
+    with pytest.raises(UnsafeSnapshotError):
+        safe_extract_archive(p1, tmp_path / "out1", run_token=tok)
+    assert not (tmp_path / "escape.txt").exists()
+
+    # 2. Absolute path
+    p2 = _make_tar(tmp_path / "abs.tar.gz", [("/abs-escape.txt", b"bad", tarfile.REGTYPE)])
+    with pytest.raises(UnsafeSnapshotError):
+        safe_extract_archive(p2, tmp_path / "out2", run_token=tok)
+
+    # 3. Escaping symlink
+    p3 = _make_tar(tmp_path / "sym.tar.gz", [("link", b"../../outside", tarfile.SYMTYPE)])
+    with pytest.raises(UnsafeSnapshotError):
+        safe_extract_archive(p3, tmp_path / "out3", run_token=tok)
+
+    # 4. Escaping hardlink
+    p4 = _make_tar(tmp_path / "hard.tar.gz", [("hl", b"../../outside", tarfile.LNKTYPE)])
+    with pytest.raises(UnsafeSnapshotError):
+        safe_extract_archive(p4, tmp_path / "out4", run_token=tok)
+
+    # 5. Member containing run token bytes
+    p5 = _make_tar(
+        tmp_path / "leak.tar.gz", [("notes.txt", f"token={tok}".encode(), tarfile.REGTYPE)]
+    )
+    with pytest.raises(UnsafeSnapshotError):
+        safe_extract_archive(p5, tmp_path / "out5", run_token=tok)
+
+
+def test_build_workspace_archive_preserves_git_objects_excludes_caches_and_scans_token(
+    tmp_path: Path,
+):
+    from local_operator.remote_compute.runner import build_workspace_archive
+
+    ws = tmp_path / "ws"
+    (ws / ".git" / "refs" / "heads").mkdir(parents=True)
+    (ws / ".git" / "objects" / "ab").mkdir(parents=True)
+    (ws / "node_modules" / "pkg").mkdir(parents=True)
+    (ws / ".venv" / "bin").mkdir(parents=True)
+    (ws / "__pycache__").mkdir(parents=True)
+    (ws / ".git" / "refs" / "heads" / "main").write_bytes(b"deadbeef\n")
+    (ws / ".git" / "objects" / "ab" / "cd").write_bytes(b"gitobject")
+    (ws / "src.py").write_text("print('hi')\n")
+    (ws / "node_modules" / "pkg" / "index.js").write_text("x=1")
+    (ws / ".venv" / "bin" / "python").write_text("bin")
+
+    scratch = tmp_path / "scratch"
+    built = build_workspace_archive(ws, scratch)
+    assert built.path.exists() and len(built.sha256) == 64
+    dest = tmp_path / "restored"
+    dest.mkdir()
+    safe_extract_archive(built.path, dest)
+    assert (dest / ".git" / "refs" / "heads" / "main").is_file()
+    assert (dest / ".git" / "objects" / "ab" / "cd").is_file()
+    assert (dest / "src.py").is_file()
+    assert not (dest / "node_modules").exists()
+    assert not (dest / ".venv").exists()
+    assert not (dest / "__pycache__").exists()
+
+    # Pre-upload token byte scan refuses archive creation.
+    (ws / "leak.txt").write_text("bearer run-tok-123456")
+    with pytest.raises(UnsafeSnapshotError):
+        build_workspace_archive(ws, tmp_path / "scratch2", run_token="run-tok-123456")
+
+
+# -- Image probes.py strict gate --------------------------------------------
+
+
+def _fake_probe_script(tmp_path: Path, *, rc: int, failed: list[str], probe_count: int = 7) -> Path:
+    script = tmp_path / f"probes-{uuid.uuid4().hex}.py"
+    script.write_text(
+        "import argparse, json, os, sys\n"
+        "p = argparse.ArgumentParser()\n"
+        "p.add_argument('--out', type=__import__('pathlib').Path)\n"
+        "p.add_argument('--key-fd', type=int)\n"
+        "p.add_argument('--key-prefix-chars', type=int, default=0)\n"
+        "a = p.parse_args()\n"
+        "# Assert token came over fd ONLY, never env:\n"
+        "assert 'LOP_RUN_TOKEN' not in os.environ and 'RADIENT_API_KEY' not in os.environ\n"
+        "fd_data = os.read(a.key_fd, 4096).decode()\n"
+        "assert len(fd_data) > 10, 'fd carried no token'\n"
+        f"probes = [{{'name': f'p{{i}}', 'pass': True}} for i in range({probe_count})]\n"
+        f"report = {{'probes': probes, 'failed': {json.dumps(failed)}}}\n"
+        "a.out.write_text(json.dumps(report))\n"
+        f"sys.exit({rc})\n",
+        encoding="utf-8",
+    )
+    return script
+
+
+def test_image_probes_strict_pass_and_env_isolation(tmp_path: Path, monkeypatch):
+    script = _fake_probe_script(tmp_path, rc=0, failed=[])
+    monkeypatch.setenv("LOP_CLOUD_PROBES_SCRIPT", str(script))
+    monkeypatch.setenv("LOP_CLOUD_PROBES_PYTHON", sys.executable)
+    monkeypatch.setenv("LOP_RUN_TOKEN", "env-leak-should-not-happen")
+    monkeypatch.setenv("RADIENT_API_KEY", "env-leak-should-not-happen")
+    out = run_image_probes_strict("run-token-1234567890", scratch_dir=tmp_path / "out")
+    assert out["image_probes_passed"] is True and out["probe_count"] == 7
+
+
+@pytest.mark.parametrize(
+    "rc,failed",
+    [(1, ["4f_no_ps"]), (0, ["4g_git_wrapper"]), (2, ["4b_egress"]), (1, ["unknown"])],
+)
+def test_image_probes_strict_fails_closed_on_nonzero_or_failed_probes(
+    tmp_path: Path, monkeypatch, rc, failed
+):
+    script = _fake_probe_script(tmp_path, rc=rc, failed=failed)
+    monkeypatch.setenv("LOP_CLOUD_PROBES_SCRIPT", str(script))
+    monkeypatch.setenv("LOP_CLOUD_PROBES_PYTHON", sys.executable)
+    with pytest.raises(IsolationProbeError):
+        run_image_probes_strict("run-token-1234567890", scratch_dir=tmp_path)
+
+
+def test_image_probes_missing_on_linux_fails_closed(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setenv("LOP_CLOUD_PROBES_SCRIPT", str(tmp_path / "missing-probes.py"))
+    monkeypatch.setenv("LOP_CLOUD_PROBES_PYTHON", sys.executable)
+    with pytest.raises(IsolationProbeError):
+        run_image_probes_strict("run-token-1234567890", scratch_dir=tmp_path)
+
+
+# -- Gateway max_stream_seconds + connector_ready lambda --------------------
+
+
+def test_gateway_max_stream_seconds_default_and_runner_and_use_sites():
+    assert MAX_STREAM_SECONDS == 60
+    src = (Path(__file__).resolve().parents[3] / "local_operator/tunnels/gateway.py").read_text()
+    assert "time.monotonic() + self.max_stream_seconds" in src
+    assert "timeout=self.max_stream_seconds" in src
+    import inspect
+
+    sig = inspect.signature(Gateway.__init__)
+    p = sig.parameters["max_stream_seconds"]
+    assert p.default == 60
+    assert p.kind == inspect.Parameter.KEYWORD_ONLY
+
+
+def test_gateway_construction_lease_and_connector_lambdas(tmp_path: Path):
+
+    captured_gw = {}
+    captured_rc = {}
+
+    class FakeGateway:
+        def __init__(self, connection, client, **kwargs):
+            self.revoked = False
+            self.authorized_until = 0.0
+            self.kwargs = kwargs
+            self.max_stream_seconds = kwargs["max_stream_seconds"]
+            captured_gw.update(kwargs)
+
+        def authorize(self):
+            self.authorized_until = time.monotonic() + 30.0
+
+        def app(self):
+            async def app(scope, receive, send):
+                assert scope["type"] == "http"
+                await send(
+                    {
+                        "type": "http.response.start",
+                        "status": 200,
+                        "headers": [(b"content-type", b"application/json")],
+                    }
+                )
+                await send(
+                    {"type": "http.response.body", "body": b'{"ok":true,"transport":"relay"}'}
+                )
+
+            return app
+
+    class FakeRelay:
+        def __init__(self, grant, **kwargs):
+            self.grant = grant
+            self.kwargs = kwargs
+            self._connected = False
+            captured_rc.update(kwargs)
+
+        @property
+        def connected(self) -> bool:
+            return self._connected  # property — NEVER a method
+
+        async def run(self):
+            return None
+
+        async def close(self):
+            return None
+
+    sup = CloudRunnerSupervisor(
+        shared_client=_mock_shared(),
+        gateway_factory=lambda conn, client, **kw: FakeGateway(conn, client, **kw),
+        connector_factory=lambda grant, **kw: FakeRelay(grant, **kw),
+        start_servers=False,
+        skip_bootstrap_env=True,
+    )
+    sup._mobile_password = "in-memory-pw"
+    conn = _connection(gateway_port=4100)
+    b = {
+        "connection": conn,
+        "relay": _relay_block(),
+        "gateway_port": 4100,
+        "cloud_session_id": "cs-1",
+        "active_generation": 1,
+    }
+
+    async def go():
+        await sup._step6_start_gateway(b)
+        # Before step 7 sets relay_connector, connector_ready lambda must be False.
+        ready_fn = captured_gw["connector_ready"]
+        assert callable(ready_fn)
+        assert ready_fn() is False
+        assert captured_gw["connector_transport"]() == "relay"
+        assert sup.gateway.max_stream_seconds == 1800
+
+        await sup._step7_start_relay(b)
+        rc = sup.relay_connector
+        assert rc.kwargs["name"] == "cloud-runner"
+        assert (
+            rc.kwargs["version"] == conn["tunnel"]["version"]
+        )  # tunnel version, never connection['version']
+        assert rc.kwargs["gateway_port"] == 4100
+        assert rc.kwargs["gateway_host"] == "127.0.0.1"
+        assert rc.kwargs["tunnel_id"] == conn["tunnel"]["id"]
+        assert isinstance(rc.grant, RelayGrant)
+
+        # False when `.connected` property is False (catches connected() bugs).
+        assert ready_fn() is False
+        rc._connected = True
+        assert ready_fn() is True
+        sup.state.supervisor_stopping = True
+        assert ready_fn() is False
+
+    asyncio.run(go())
+
+
+# -- refresh_grant contract (never None / dict on error, exact status kwarg) -
+
+
+@pytest.mark.parametrize(
+    "status,body,raises,exp_status",
+    [
+        (200, {"relay": _relay_block()}, False, None),
+        (200, {"relay": None}, True, 200),
+        (200, {}, True, 200),
+        (200, {"relay": "not-a-dict"}, True, 200),
+        (401, {"msg": "revoked-token-secret-detail"}, True, 401),
+        (403, {"code": "forbidden"}, True, 403),
+        (429, {"error": "rate"}, True, 429),
+        (503, {"error": "busy"}, True, 503),
+    ],
+)
+def test_refresh_grant_contract(status, body, raises, exp_status):
+    class FakeControl:
+        async def post(self, endpoint, body_arg=None, timeout=20.0):
+            assert endpoint == "connector-refresh"
+            return status, body, 2.5
+
+    sup = CloudRunnerSupervisor(
+        shared_client=_mock_shared(),
+        control=cast(RunnerControlClient, FakeControl()),
+        start_servers=False,
+        skip_bootstrap_env=True,
+    )
+
+    async def go():
+        if not raises:
+            g = await sup.refresh_grant()
+            assert isinstance(g, RelayGrant)
+            assert not isinstance(g, dict)
+            assert g.expires_at > time.time()
+            return
+        with pytest.raises(RequestFailed) as ei:
+            await sup.refresh_grant()
+        err = ei.value
+        assert err.status == exp_status
+        assert isinstance(err.status, int)
+        # Never leak server body or token text into message:
+        assert "revoked-token-secret-detail" not in str(err)
+        assert "connector grant refresh" in str(err)
+
+    asyncio.run(go())
+
+
+def test_refresh_grant_network_error_raises_status_zero():
+    class FailingControl:
+        async def post(self, endpoint, body_arg=None, timeout=20.0):
+            raise httpx.ConnectError("connection refused with bearer secret")
+
+    sup = CloudRunnerSupervisor(
+        shared_client=_mock_shared(),
+        control=cast(RunnerControlClient, FailingControl()),
+        start_servers=False,
+        skip_bootstrap_env=True,
+    )
+
+    async def go():
+        with pytest.raises(RequestFailed) as ei:
+            await sup.refresh_grant()
+        assert ei.value.status == 0
+        assert "bearer" not in str(ei.value)
+        assert "connection refused" not in str(ei.value)
+
+    asyncio.run(go())
+
+
+# -- Step 2 validate_bootstrap generation & 3-way gateway_port gates --------
+
+
+def test_validate_bootstrap_generation_and_three_way_port_checks():
+    sup = CloudRunnerSupervisor(start_servers=False, skip_bootstrap_env=True)
+    b = {
+        "connection": _connection(4100),
+        "relay": _relay_block(),
+        "gateway_port": 4100,
+        "cloud_session_id": "cs-123",
+        "active_generation": 3,
+    }
+    assert sup.validate_bootstrap(b, 3)["gateway_port"] == 4100
+    with pytest.raises(RunnerBootError):
+        sup.validate_bootstrap(b, 4)  # generation mismatch
+    bad1 = json.loads(json.dumps(b))
+    bad1["connection"]["tunnel"]["gateway_port"] = 4098
+    with pytest.raises(RunnerBootError):
+        sup.validate_bootstrap(bad1, 3)  # tunnel gateway_port != top-level gateway_port
+    bad2 = json.loads(json.dumps(b))
+    bad2["gateway_port"] = 4098
+    bad2["connection"]["gateway_port"] = 4098
+    bad2["connection"]["tunnel"]["gateway_port"] = 4098
+    with pytest.raises(RunnerBootError):
+        sup.validate_bootstrap(bad2, 3)  # 4098 mobile daemon port refused for gateway
+
+
+# -- Full supervisor run() lifecycle over loopback ASGI HTTP -----------------
+
+
+class _FakeDaemon:
+    def __init__(self, password: str):
+        self.password = password
+
+
+def _make_daemon_asgi(captured: dict[str, Any], sid: str = "abcdef123456"):
+    from starlette.applications import Starlette
+    from starlette.responses import JSONResponse
+    from starlette.routing import Route
+
+    async def healthz(request):
+        return JSONResponse({"ok": True})
+
+    async def start_session(request):
+        body = await request.json()
+        captured["start_bodies"].append(body)
+        return JSONResponse({"ok": True, "session_id": sid})
+
+    async def resume_session(request):
+        body = await request.json()
+        captured["resume_bodies"].append(body)
+        return JSONResponse({"ok": True, "session_id": body["session_id"]})
+
+    async def command(request):
+        body = await request.json()
+        captured["commands"].append(body)
+        return JSONResponse({"ok": True})
+
+    async def list_sessions(request):
+        return JSONResponse({"sessions": [{"id": sid}]})
+
+    return Starlette(
+        routes=[
+            Route("/healthz", healthz),
+            Route("/api/sessions/start", start_session, methods=["POST"]),
+            Route("/api/sessions/resume", resume_session, methods=["POST"]),
+            Route("/api/sessions", list_sessions, methods=["GET"]),
+            Route("/api/sessions/{session_id}/command", command, methods=["POST"]),
+        ]
+    )
+
+
+class _FakeControl:
+    def __init__(self, bootstrap: dict[str, Any]):
+        self.bootstrap = bootstrap
+        self.posts: list[tuple[str, dict[str, Any]]] = []
+
+    async def fetch_bootstrap(self):
+        return self.bootstrap
+
+    async def post(self, endpoint: str, body: dict[str, Any] | None = None, timeout: float = 30.0):
+        b = dict(body or {})
+        self.posts.append((endpoint, b))
+        if endpoint == "sync":
+            return 200, {"ok": True}, None
+        if endpoint == "heartbeat":
+            return 200, {"ok": True}, None
+        if endpoint == "snapshot-url":
+            if b.get("op") == "put":
+                return 503, {"error": "unavailable"}, None
+            return 503, {}, None
+        if endpoint == "drain-complete":
+            return 200, {"ok": True}, None
+        return 200, {"ok": True}, None
+
+
+def _bootstrap_fixture(gateway_port: int = 4188) -> dict[str, Any]:
+    return {
+        "connection": _connection(gateway_port),
+        "relay": _relay_block(),
+        "gateway_port": gateway_port,
+        "cloud_session_id": "cloud-sess-1",
+        "active_generation": 4,
+        "target_pool": "spot",
+        "session_config": {"model_id": "anthropic/claude-sonnet-4", "cwd": "/workspace"},
+        "latest_snapshot": {
+            "workspace_snapshot_id": None,
+            "session_snapshot_id": None,
+            "workspace_sha256": None,
+            "session_sha256": None,
+        },
+        "last_mirror_cursor": "",
+        "queued_commands": [
+            {"command_id": "cmd-two", "text": "second", "seq": 2},
+            {"command_id": "cmd-one", "text": "first", "seq": 1},
+        ],
+        "server_time": time.time(),
+        "deadline_at": time.time() + 3600,
+    }
+
+
+def test_full_runner_lifecycle_strict_order_ready_and_seq_drain(tmp_path: Path):
+    captured: dict[str, Any] = {"start_bodies": [], "resume_bodies": [], "commands": []}
+    daemon_app = _make_daemon_asgi(captured)
+    loopback = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=daemon_app), base_url="http://127.0.0.1:4098"
+    )
+    b = _bootstrap_fixture(4188)
+    control = _FakeControl(b)
+    order: list[str] = []
+    seen_at_step5: dict[str, Any] = {}
+
+    def make_daemon(pw):
+        order.append("step5")
+        seen_at_step5["api_key"] = os.environ.get("RADIENT_API_KEY")
+        seen_at_step5["api_base"] = os.environ.get("RADIENT_API_BASE_URL")
+        bash_env = child_environment(
+            ShellEnvironmentPolicy(mode="allowlist", inherit=(), exclude=frozenset()),
+            parent=dict(os.environ),
+        )
+        seen_at_step5["bash_keys"] = set(bash_env)
+        return _FakeDaemon(pw), daemon_app
+
+    def tracking_probe(**kwargs):
+        order.append("probes")
+        return {"ok": True}
+
+    monkeypatch_env = {
+        "LOP_CLOUD_SERVER_BASE_URL": "https://api.radienthq.com",
+        "LOP_CLOUD_SESSION_ID": "cloud-sess-1",
+        "LOP_CLOUD_GENERATION": "4",
+    }
+    sup = CloudRunnerSupervisor(
+        shared_client=_mock_shared(),
+        env=monkeypatch_env,
+        workspace_root=tmp_path / "workspace",
+        config_dir=tmp_path / "cfg",
+        control=cast(RunnerControlClient, control),
+        loopback_client=loopback,
+        daemon_factory=make_daemon,
+        probe_fn=tracking_probe,
+        start_servers=False,
+    )
+    # Wrap step 4 to record call order (empty latest_snapshot returns fresh).
+    real_step4 = sup._step4_restore_snapshots
+
+    async def step4_wrap(bootstrap: dict[str, Any]) -> str:
+        order.append("step4")
+        return await real_step4(bootstrap)
+
+    setattr(sup, "_step4_restore_snapshots", step4_wrap)
+
+    sup.turn_drain_wait_s = 0.2
+
+    async def scenario():
+        task = asyncio.create_task(
+            sup.run(token="run-token-abcdefghijklmnop", install_signals=False)
+        )
+        # Wait until ready sync lands.
+        for _ in range(200):
+            if any(ep == "sync" and body.get("status") == "ready" for ep, body in control.posts):
+                break
+            await asyncio.sleep(0.02)
+        sup.state.begin_drain("sigterm")
+        code = await asyncio.wait_for(task, timeout=25.0)
+        await loopback.aclose()
+        if sup._shared_client is not None:
+            await sup._shared_client.aclose()
+        return code
+
+    code = asyncio.run(scenario())
+
+    assert code == 0
+    assert seen_at_step5["api_key"] == "run-token-abcdefghijklmnop"
+    assert seen_at_step5["api_base"] == "https://api.radienthq.com/v1"
+    assert "RADIENT_API_KEY" not in seen_at_step5["bash_keys"]
+    assert "RADIENT_API_BASE_URL" not in seen_at_step5["bash_keys"]
+    assert "RADIENT_API_KEY" not in os.environ
+    assert order[:2] == ["probes", "step4"], order
+
+    # Step 8 start body exact allowlist:
+    assert len(captured["start_bodies"]) == 1
+    sb = captured["start_bodies"][0]
+    assert set(sb.keys()) <= {
+        "create_request_id",
+        "cwd",
+        "provider",
+        "model_id",
+        "effort",
+        "accept_starting",
+    }
+    assert "session_id" not in sb and "images" not in sb
+    uuid.UUID(sb["create_request_id"])
+    assert sb["provider"] == "radient" and sb["model_id"] == "anthropic/claude-sonnet-4"
+
+    # Queued commands dispatched in seq order (1 then 2), op=prompt, delivery=queue.
+    prompt_cmds = [c for c in captured["commands"] if c.get("op") == "prompt"]
+    assert [c["text"] for c in prompt_cmds] == ["first", "second"]
+    for c in prompt_cmds:
+        assert c["delivery"] == "queue"
+    for c in captured["commands"]:
+        if c.get("op") == "interrupt":
+            assert "text" not in c
+
+    # Ready sync reported AFTER session exists, with acked delivered_command_ids.
+    ready_syncs = [
+        body for ep, body in control.posts if ep == "sync" and body.get("status") == "ready"
+    ]
+    assert len(ready_syncs) >= 1
+    rs = ready_syncs[0]
+    assert rs["daemon_session_id"] == "abcdef123456"
+    assert rs["active_generation"] == 4
+    assert rs["restore_state"] == "fresh"
+    assert set(rs["delivered_command_ids"]) == {"cmd-one", "cmd-two"}
+
+    # Drain posted drain-complete & exited cleanly, gateway revoked.
+    drain_syncs = [
+        body
+        for ep, body in control.posts
+        if ep == "sync" and body.get("status") == "drain-complete"
+    ]
+    assert drain_syncs
+    assert sup.gateway.revoked is True
+
+
+def test_probe_failure_aborts_before_daemon_or_session_or_relay(tmp_path: Path):
+    captured: dict[str, Any] = {"start_bodies": [], "resume_bodies": [], "commands": []}
+    daemon_app = _make_daemon_asgi(captured)
+    loopback = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=daemon_app), base_url="http://127.0.0.1:4098"
+    )
+    b = _bootstrap_fixture(4189)
+    control = _FakeControl(b)
+    daemon_built = []
+
+    def failing_probe(**kwargs):
+        raise IsolationProbeError("probe 4f failed: ps present")
+
+    sup = CloudRunnerSupervisor(
+        shared_client=_mock_shared(),
+        env={"LOP_CLOUD_SERVER_BASE_URL": "https://api.radienthq.com", "LOP_CLOUD_GENERATION": "4"},
+        workspace_root=tmp_path / "workspace",
+        config_dir=tmp_path / "cfg",
+        control=cast(RunnerControlClient, control),
+        loopback_client=loopback,
+        daemon_factory=lambda pw: daemon_built.append(pw) or (_FakeDaemon(pw), daemon_app),
+        probe_fn=failing_probe,
+        start_servers=False,
+    )
+
+    code = asyncio.run(sup.run(token="run-token-abcdefghijklmnop", install_signals=False))
+    assert code != 0
+    assert daemon_built == [], "mobile daemon constructed despite failed isolation probes!"
+    assert captured["start_bodies"] == [] and captured["commands"] == []
+    assert not any(ep == "sync" and body.get("status") == "ready" for ep, body in control.posts)
+    assert sup.relay_connector is None
+
+
+def test_heartbeat_401_revokes_immediately_and_never_reauthorizes():
+    class RevokedControl:
+        async def post(self, endpoint, body=None, timeout=30.0):
+            return 401, {}, None
+
+    sup = CloudRunnerSupervisor(
+        shared_client=_mock_shared(),
+        control=cast(RunnerControlClient, RevokedControl()),
+        start_servers=False,
+        skip_bootstrap_env=True,
+    )
+    sup._run_token = "tok"
+    sup.state.cloud_session_id = "cs"
+    sup.state.active_generation = 1
+    sup.state.supervisor_stopping_mirror_skip = False
+
+    async def go():
+        await sup._step6_start_gateway({"connection": _connection(4190)})
+        assert sup.gateway.authorized_until > time.monotonic()
+        # Run one iteration of heartbeat body logic by cancelling loop quickly:
+        task = asyncio.create_task(sup._heartbeat_loop())
+        for _ in range(50):
+            if sup.state.drain_event.is_set():
+                break
+            await asyncio.sleep(0.02)
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        assert sup.state.drain_event.is_set()
+        assert sup.gateway.revoked is True
+        assert sup.state.terminal is True
+
+    asyncio.run(go())
+
+
+def test_strip_set_cookie_middleware_removes_cookies():
+    from local_operator.remote_compute.runner import StripSetCookieMiddleware
+
+    async def inner(scope, receive, send):
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 200,
+                "headers": [
+                    (b"set-cookie", b"lop_mobile=secret; HttpOnly"),
+                    (b"content-type", b"application/json"),
+                ],
+            }
+        )
+        await send({"type": "http.response.body", "body": b"{}"})
+
+    app = StripSetCookieMiddleware(inner)
+    seen = {}
+
+    async def run():
+        async def recv():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def snd(msg):
+            if msg["type"] == "http.response.start":
+                seen.update(dict(msg["headers"]))
+
+        await app({"type": "http", "method": "GET", "path": "/", "headers": []}, recv, snd)
+
+    asyncio.run(run())
+    assert b"set-cookie" not in {k.lower() for k in seen}
+    assert seen.get(b"content-type") == b"application/json"

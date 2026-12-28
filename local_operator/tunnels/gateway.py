@@ -854,7 +854,12 @@ class Gateway:
         connector_ready: Callable[[], bool] | None = None,
         connector_transport: Callable[[], str] | None = None,
         cloudflared_running: Callable[[], bool] | None = None,
+        max_stream_seconds: float = MAX_STREAM_SECONDS,
     ) -> None:
+        # Keyword-only per-stream lifetime cap. Default stays MAX_STREAM_SECONDS
+        # (60 s) so existing device tunnels are byte-identical; Radient Cloud
+        # runners pass 1800 s to outlive the server's 1200 s SSE window (§3.2).
+        self.max_stream_seconds = float(max_stream_seconds)
         self.connection = validate_connection(connection)
         self.client = client
         self.verifier = OriginVerifier(connection["origin_auth"], client)
@@ -1222,7 +1227,7 @@ class Gateway:
             # deadline gets no terminator with the old shape and a complete
             # body with this one. The deadline is unchanged; it is checked
             # before every read and bounds each wait.
-            deadline = time.monotonic() + MAX_STREAM_SECONDS
+            deadline = time.monotonic() + self.max_stream_seconds
             chunks = upstream.aiter_raw()
             try:
                 while True:
@@ -1318,7 +1323,9 @@ class Gateway:
                 tasks = [asyncio.create_task(to_origin()), asyncio.create_task(to_browser())]
                 try:
                     await asyncio.wait(
-                        tasks, timeout=MAX_STREAM_SECONDS, return_when=asyncio.FIRST_COMPLETED
+                        tasks,
+                        timeout=self.max_stream_seconds,
+                        return_when=asyncio.FIRST_COMPLETED,
                     )
                 finally:
                     for task in tasks:
