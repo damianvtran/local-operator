@@ -1,4 +1,4 @@
-"""Bulk held-message batch release over the shared 15-minute Touch ID window.
+"""Bulk batch release and single Deliver/Discard over the shared 15-minute Touch ID window.
 
 Real ECDSA P-256 keys stand in for the Secure Enclave main anchor key and the
 non-presence window key (same seam pattern as ``test_presence_window.py``):
@@ -31,6 +31,7 @@ from local_operator.operator import sign as sign_mod
 from local_operator.operator import trust
 from local_operator.operator.verify import (
     PRESENCE_WINDOW_S,
+    RELEASE_DOMAIN,
     WINDOW_DOMAIN,
     WindowGrant,
     key_id_for,
@@ -1053,6 +1054,7 @@ def test_pre_sign_negatives_never_prompt_or_partial_write(se_api, case: str) -> 
         expected_status, expected_code = 401, ""
 
     before_releases = _count(root, "owner_releases")
+    before_batches = _count(root, "owner_release_batches")
     main_before, win_before = len(env.main_messages), len(env.window_messages)
     body = {**_batch_body(owner, items, word=word), **top_extra}
     response = call("POST", BATCH_PATH, params=params, auth=auth, json=body)
@@ -1061,10 +1063,12 @@ def test_pre_sign_negatives_never_prompt_or_partial_write(se_api, case: str) -> 
         assert response.json()["detail"]["code"] == expected_code, response.text
     assert len(env.main_messages) == main_before and len(env.window_messages) == win_before, case
     assert _count(root, "owner_releases") == before_releases, case
-    assert _count(root, "owner_release_batches") == 0, case
+    assert _count(root, "owner_release_batches") == before_batches, case
     if case in ("already_decided_opposite", "partial_overlap_same_word"):
-        # Only the single pre-decided v1 item is recorded; batch members stayed untouched.
+        # The pre-decided single item is now a 1-item batch proof on this window
+        # host; batch members stayed untouched.
         assert before_releases == 1
+        assert before_batches == 1
         for untouched in items[1:]:
             assert store.owner_release(owner, untouched["message_id"]) is None
 
@@ -1703,3 +1707,327 @@ def test_purged_window_key_on_sign_re_mints_cold_and_commits_verified_batch(
         row = store.owner_release(owner, item["message_id"])
         assert row is not None and hr.verify_row(row, env.anchor_spki) is True
         assert row["batch_window_cert"] != first_grant[0]  # fresh window_cert from re-mint
+
+
+# ---------------------------------------------------------------------------
+# 12. Single held-message Deliver/Discard rides the SAME shared window proof
+# ---------------------------------------------------------------------------
+
+
+def _single_path(mid: str, word: str) -> str:
+    return f"{HOLDS_PATH}/{mid}/{word}"
+
+
+def _single_body(owner: Any, frozen: dict[str, Any]) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "expected_account_id": owner.account_id,
+        "conversation_id": frozen["conversation_id"],
+    }
+    if "hold_receipt" in frozen:
+        body["hold_receipt"] = frozen["hold_receipt"]
+    else:
+        body["body_sha256"] = frozen["body_sha256"]
+    return body
+
+
+def _single_frozen(call: Any, store: Store, owner: Any) -> dict[str, dict[str, Any]]:
+    listed = _listed_items(call, owner)
+    return {item["message_id"]: item for item in _frozen_items(listed, store, owner)}
+
+
+_SINGLE_RECEIPT_KEYS = {
+    "message_id",
+    "state",
+    "decided_at",
+    "key_id",
+    "record_digest",
+    "outcome",
+}
+
+
+def test_single_deliver_and_discard_ride_shared_window_zero_extra_touch_id(se_api) -> None:
+    root, store, owner, call, env = se_api
+    bodies = _seed_holds(root, owner, 5)
+    ids = sorted(bodies)
+    frozen = _single_frozen(call, store, owner)
+
+    # Cold single Deliver: ONE main-key Touch ID mints the shared WindowGrant;
+    # the row is a normal 1-item batch-v1 proof signed by the window key.
+    first = call("POST", _single_path(ids[0], "deliver"), json=_single_body(owner, frozen[ids[0]]))
+    assert first.status_code == 200, first.text
+    receipt = first.json()["result"]
+    assert set(receipt) == _SINGLE_RECEIPT_KEYS
+    assert receipt["message_id"] == ids[0] and receipt["state"] == "released"
+    assert receipt["outcome"] == "pending" and receipt["key_id"] == env.window_key_id
+    assert len(env.main_messages) == 1 and env.main_messages[0].startswith(WINDOW_DOMAIN)
+    assert len(env.window_messages) == 1
+    assert env.window_messages[0].startswith(hr.BATCH_RELEASE_DOMAIN)
+
+    row = store.owner_release(owner, ids[0])
+    assert row is not None and hr.is_batch_release(row)
+    assert row["key_id"] == env.window_key_id
+    assert hr.verify_row(row, env.anchor_spki) is True
+    grant = env.grant_for(row["batch_window_cert"])
+    assert float(grant.issued_at) <= float(row["decided_at"]) <= float(grant.not_after)
+    decision = store.work_scope_decision(owner, ids[0])
+    assert decision is not None and hr.release_matches_decision(row, decision)
+
+    # Connector-side tamper negatives on the single-produced row all fail closed.
+    assert hr.verify_row({**row, "key_id": env.anchor_key_id}, env.anchor_spki) is False
+    out_of_grant = {**row, "decided_at": float(grant.not_after) + 1}
+    assert hr.verify_row(out_of_grant, env.anchor_spki) is False
+    for edge in (float(grant.issued_at) - 0.5, float(grant.not_after) + 0.5):
+        resigned = _resign_member_for_test(env, row, decided_at=edge)
+        assert hr.verify_row(resigned, env.anchor_spki) is False
+    assert hr.verify_row({**row, "body_sha256": "0" * 64}, env.anchor_spki) is False
+
+    # Subsequent singles inside the fixed 15-minute window: ZERO extra Touch ID.
+    env.clock["now"] += 60.0
+    second = call("POST", _single_path(ids[1], "discard"), json=_single_body(owner, frozen[ids[1]]))
+    assert second.status_code == 200, second.text
+    assert second.json()["result"]["state"] == "discarded"
+    env.clock["now"] += 120.0
+    third = call("POST", _single_path(ids[2], "deliver"), json=_single_body(owner, frozen[ids[2]]))
+    assert third.status_code == 200, third.text
+    assert len(env.main_messages) == 1  # still ONE main-key Touch ID total
+    assert len(env.window_messages) == 3  # one window-key signature per decision
+    for mid in ids[:3]:
+        settled = store.owner_release(owner, mid)
+        assert settled is not None and hr.is_batch_release(settled)
+        assert settled["batch_window_cert"] == row["batch_window_cert"]
+        assert hr.verify_row(settled, env.anchor_spki) is True
+
+    # A batch inside the same window rides the SAME grant: still ONE Touch ID.
+    remaining = [i for i in _listed_items(call, owner) if i["message_id"] in set(ids[3:])]
+    batch_resp = call(
+        "POST", BATCH_PATH, json=_batch_body(owner, _frozen_items(remaining, store, owner))
+    )
+    assert batch_resp.status_code == 200, batch_resp.text
+    assert len(env.main_messages) == 1
+    assert len(env.window_messages) == 4
+    assert _count(root, "owner_release_batches") == 4
+    after = {i["message_id"]: i for i in _listed_items(call, owner)}
+    assert all(after[mid]["actionable"] is False for mid in ids)
+
+
+def test_single_window_expiry_prompts_once_and_reopens_fresh_window(se_api) -> None:
+    root, store, owner, call, env = se_api
+    bodies = _seed_holds(root, owner, 4)
+    ids = sorted(bodies)
+    frozen = _single_frozen(call, store, owner)
+
+    r1 = call("POST", _single_path(ids[0], "discard"), json=_single_body(owner, frozen[ids[0]]))
+    assert r1.status_code == 200, r1.text
+    assert len(env.main_messages) == 1 and len(env.window_messages) == 1
+    row1 = store.owner_release(owner, ids[0])
+    assert row1 is not None
+    grant1 = env.grant_for(row1["batch_window_cert"])
+    assert grant1.not_after - grant1.issued_at == 900
+
+    # Minute 14: same fixed window, zero prompts.
+    env.clock["now"] = float(grant1.not_after - 60)
+    r2 = call("POST", _single_path(ids[1], "discard"), json=_single_body(owner, frozen[ids[1]]))
+    assert r2.status_code == 200, r2.text
+    assert len(env.main_messages) == 1
+
+    # Past expiry: the next single prompts ONCE and opens a fresh fixed window.
+    env.clock["now"] = float(grant1.not_after + 5)
+    r3 = call("POST", _single_path(ids[2], "discard"), json=_single_body(owner, frozen[ids[2]]))
+    assert r3.status_code == 200, r3.text
+    assert len(env.main_messages) == 2 and len(env.window_messages) == 3
+    row3 = store.owner_release(owner, ids[2])
+    assert row3 is not None
+    grant2 = env.grant_for(row3["batch_window_cert"])
+    assert grant2.issued_at > grant1.issued_at and grant2.not_after > grant1.not_after
+    assert row3["batch_window_cert"] != row1["batch_window_cert"]
+    assert hr.verify_row(row1, env.anchor_spki) is True  # pre-expiry row still verifies
+    assert hr.verify_row(row3, env.anchor_spki) is True
+
+    # Warm inside the fresh window: zero prompts, rides grant2.
+    env.clock["now"] = float(grant1.not_after + 15)
+    r4 = call("POST", _single_path(ids[3], "discard"), json=_single_body(owner, frozen[ids[3]]))
+    assert r4.status_code == 200, r4.text
+    assert len(env.main_messages) == 2 and len(env.window_messages) == 4
+    row4 = store.owner_release(owner, ids[3])
+    assert row4 is not None and row4["batch_window_cert"] == row3["batch_window_cert"]
+
+
+def test_single_release_and_approval_share_one_window_both_directions(se_api) -> None:
+    root, store, owner, call, env = se_api
+    bodies = _seed_holds(root, owner, 2)
+    ids = sorted(bodies)
+    frozen = _single_frozen(call, store, owner)
+
+    # Approval warms the shared window first...
+    approval = sign_mod.sign_challenge(
+        challenge="ab" * 32,
+        purpose="approve",
+        config_root=root,
+        session_id="sess-1",
+        request_id="card-1",
+    )
+    assert approval.window_cert and len(env.main_messages) == 1
+
+    # ...and the single rides it with ZERO Touch ID.
+    resp = call("POST", _single_path(ids[0], "deliver"), json=_single_body(owner, frozen[ids[0]]))
+    assert resp.status_code == 200, resp.text
+    assert len(env.main_messages) == 1
+    assert len(env.window_messages) == 2  # approval challenge + single manifest
+    row = store.owner_release(owner, ids[0])
+    assert row is not None and row["batch_window_cert"] == approval.window_cert
+    assert hr.verify_row(row, env.anchor_spki) is True
+
+    # Converse: a fresh window minted by a single warms approvals too.
+    env.clock["now"] = float(env.grant_for(approval.window_cert).not_after + 5)
+    resp2 = call("POST", _single_path(ids[1], "deliver"), json=_single_body(owner, frozen[ids[1]]))
+    assert resp2.status_code == 200, resp2.text
+    assert len(env.main_messages) == 2
+    assert len(env.window_messages) == 3
+    approval2 = sign_mod.sign_challenge(
+        challenge="cd" * 32,
+        purpose="approve",
+        config_root=root,
+        session_id="sess-1",
+        request_id="card-2",
+    )
+    assert approval2.window_cert and len(env.main_messages) == 2  # 0 new Touch ID
+    assert len(env.window_messages) == 4
+    second_row = store.owner_release(owner, ids[1])
+    assert second_row is not None and approval2.window_cert == second_row["batch_window_cert"]
+
+
+def test_single_window_path_preserves_refusal_codes_despite_idempotency(se_api) -> None:
+    root, store, owner, call, env = se_api
+    bodies = _seed_holds(root, owner, 2)
+    ids = sorted(bodies)
+    frozen = _single_frozen(call, store, owner)
+
+    # Wrong binding: refused BEFORE any prompt or window mint.
+    bad = call(
+        "POST",
+        _single_path(ids[0], "deliver"),
+        json={**_single_body(owner, frozen[ids[0]]), "body_sha256": "0" * 64},
+    )
+    assert bad.status_code == 409 and bad.json()["detail"]["code"] == "snapshot_stale"
+    assert env.main_messages == [] and env.window_messages == []
+    assert _count(root, "owner_releases") == 0 and _count(root, "owner_release_batches") == 0
+
+    # Cold single: 1 Touch ID, 1 row.
+    first = call("POST", _single_path(ids[0], "deliver"), json=_single_body(owner, frozen[ids[0]]))
+    assert first.status_code == 200, first.text
+    assert len(env.main_messages) == 1 and len(env.window_messages) == 1
+
+    # Same word again: exact same receipt, ZERO new signatures (idempotent).
+    again = call("POST", _single_path(ids[0], "deliver"), json=_single_body(owner, frozen[ids[0]]))
+    assert again.status_code == 200 and again.json()["result"] == first.json()["result"]
+    assert len(env.main_messages) == 1 and len(env.window_messages) == 1
+
+    # Other word: closed already_decided, still zero new signatures.
+    flipped = call(
+        "POST", _single_path(ids[0], "discard"), json=_single_body(owner, frozen[ids[0]])
+    )
+    assert flipped.status_code == 409 and flipped.json()["detail"]["code"] == "already_decided"
+    assert len(env.main_messages) == 1 and len(env.window_messages) == 1
+
+    # Closed grammar refusal still answers 422 invalid_request before any signer.
+    legacy = call(
+        "POST",
+        _single_path("bmsg_legacy1", "deliver"),
+        json=_single_body(owner, frozen[ids[1]]),
+    )
+    assert legacy.status_code == 422
+    assert legacy.json()["detail"]["code"] == "invalid_request"
+
+    # Disabled hold release refuses hold_release_off with zero signing.
+    _setting(root, False)
+    off = call("POST", _single_path(ids[1], "deliver"), json=_single_body(owner, frozen[ids[1]]))
+    assert off.status_code == 409 and off.json()["detail"]["code"] == "hold_release_off"
+    assert len(env.main_messages) == 1 and len(env.window_messages) == 1
+    assert _count(root, "owner_releases") == 1
+
+
+@pytest.mark.parametrize("case", ["window_s_zero", "non_window_host", "old_live_connector"])
+def test_single_keeps_legacy_v1_row_when_window_unavailable_or_old_connector(
+    se_api, monkeypatch, case: str
+) -> None:
+    root, store, owner, call, env = se_api
+    bodies = _seed_holds(root, owner, 2)
+    ids = sorted(bodies)
+    frozen = _single_frozen(call, store, owner)
+    if case == "window_s_zero":
+        env.set_presence_window_s(0)
+    elif case == "non_window_host":
+        # Simulates non-darwin / non-SE / file-only: the window probe is None.
+        monkeypatch.setattr(
+            sign_mod, "_window_se_anchor", lambda *, config_root, backend_name: None
+        )
+    else:
+        rec_path = rr.record_path(root)
+        rec_path.parent.mkdir(parents=True, exist_ok=True)
+        rec_path.write_text(
+            json.dumps(
+                {"pid": 4242, "started_at": 1.0, "singleton": "held", "version": "0.118.25"}
+            ),
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(rr, "_receiver_alive", lambda pid, path: True)
+        assert hr.batch_writer_ready(root) is False
+
+    resp = call("POST", _single_path(ids[0], "deliver"), json=_single_body(owner, frozen[ids[0]]))
+    assert resp.status_code == 200, resp.text
+    assert set(resp.json()["result"]) == _SINGLE_RECEIPT_KEYS
+    row = store.owner_release(owner, ids[0])
+    assert row is not None
+    # Unchanged legacy v1 row: plain signature, main anchor key id, no batch proof.
+    assert not hr.is_batch_release(row) and "batch_manifest" not in row
+    assert row["key_id"] == env.anchor_key_id
+    assert hr.verify_row(row, env.anchor_spki) is True
+    assert len(env.main_messages) == 1
+    assert env.main_messages[0] == hr.payload_for_row(row)
+    assert env.main_messages[0].startswith(RELEASE_DOMAIN)
+    assert env.window_messages == []
+    assert _count(root, "owner_release_batches") == 0
+
+
+def test_single_window_local_terminal_and_real_connector_consume(se_api) -> None:
+    root, store, owner, call, env = se_api
+    bodies = _seed_holds(root, owner, 2, start=920)
+    ids = sorted(bodies)
+    aged, pending = ids
+    _age_decision(root, hr.DELIVER_WINDOW_S + 120, message_id=aged)
+    listed = {i["message_id"]: i for i in _listed_items(call, owner)}
+    assert listed[aged]["can_discard"] is True and listed[aged]["can_deliver"] is False
+    receipt_frozen = _frozen_items([listed[aged]], store, owner, receipt_ids={aged})[0]
+
+    local = call("POST", _single_path(aged, "discard"), json=_single_body(owner, receipt_frozen))
+    assert local.status_code == 200, local.text
+    assert local.json()["result"]["state"] == "discarded"
+    assert local.json()["result"]["outcome"] == OWNER_RELEASE_LOCAL_TERMINAL
+    audit = store.owner_release_local_terminal(owner, aged)
+    assert audit is not None and audit["outcome"] == OWNER_RELEASE_LOCAL_TERMINAL
+    assert audit["reason"] == "hub_unconfirmed_after_deliver_window"
+    assert _count(root, "owner_release_local_terminals") == 1
+    with closing(sqlite3.connect(state_db_path(root))) as conn, conn:
+        parked = conn.execute(
+            "SELECT COALESCE(parked, 0) FROM screening_holds WHERE message_id = ?", (aged,)
+        ).fetchone()[0]
+    assert parked == 1
+
+    # A second single (body-bound Discard) in the same window: 0 extra Touch ID;
+    # the real connector spine consumes its window-delegated batch-v1 proof.
+    pending_frozen = _frozen_items([listed[pending]], store, owner)[0]
+    second = call(
+        "POST", _single_path(pending, "discard"), json=_single_body(owner, pending_frozen)
+    )
+    assert second.status_code == 200, second.text
+    assert len(env.main_messages) == 1 and len(env.window_messages) == 2
+    for mid in (aged, pending):
+        row = store.owner_release(owner, mid)
+        assert row is not None and hr.is_batch_release(row)
+        assert hr.verify_row(row, env.anchor_spki) is True
+        decision = store.work_scope_decision(owner, mid)
+        assert decision is not None and hr.release_matches_decision(row, decision)
+    consumed = _screen(root, owner, Runner(NEW_WORK), item=_item_for(pending))
+    assert consumed.receipt is not None
+    assert consumed.receipt.template_sha256 == hr.OWNER_RELEASE_SHA256
+    assert consumed.receipt.verdict == "reject"
