@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+from collections.abc import Mapping
 from types import SimpleNamespace
 from typing import Any
 
@@ -79,7 +80,7 @@ def _u16_slice(text: str, start: int, end: int) -> str:
     return text.encode("utf-16-le")[start * 2 : end * 2].decode("utf-16-le")
 
 
-def _envelope(projection: dict[str, Any], message_id: str = "m1") -> dict[str, Any]:
+def _envelope(projection: Mapping[str, Any], message_id: str = "m1") -> dict[str, Any]:
     return {
         "version": 1,
         "messages": {
@@ -379,7 +380,8 @@ def test_source_lowering_keeps_timeline_in_prose_with_image_grid_and_bar() -> No
 
     segs = extract_terminal_image_grid_segments(source, streaming=False)
     assert [s[0] for s in segs].count("grid") == 1
-    assert segs[[s[0] for s in segs].index("grid")][1]["title"] == "GridTitleUnique"
+    grid_titles = [v["title"] for k, v in segs if k == "grid" and isinstance(v, dict)]
+    assert grid_titles == ["GridTitleUnique"]
     prose_only = "\n\n".join(v for k, v in segs if k == "prose" and isinstance(v, str))
     assert "lop-ui" not in prose_only
     assert "TimelineOneUnique" in prose_only and "TimelineTwoUnique" in prose_only
@@ -584,7 +586,9 @@ def test_history_window_transcript_and_journal_paths_keep_F_and_pass_timeline_sp
     assert "lop-ui" not in payload["content"][0]["text"]
 
     # history_window prose message and display page inline_ui attachment.
-    hist_text = _history_prose_message(msg).text
+    hist_msg = _history_prose_message(msg)
+    assert isinstance(hist_msg, Message)
+    hist_text = hist_msg.text
     assert hist_text == plain_f
     page = DisplayHistoryWindow(
         owner_epoch="epoch1",
