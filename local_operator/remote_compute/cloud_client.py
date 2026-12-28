@@ -124,10 +124,24 @@ def _session_path(session_id: str) -> str:
     return "/" + urllib.parse.quote(session_id, safe="")
 
 
+def _validate_idle_timeout(value: int) -> None:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or value not in ALLOWED_IDLE_TIMEOUT_SECONDS
+    ):
+        raise InvalidRequest(
+            "idle_timeout_seconds is not an allowed value.",
+            code="invalid_request",
+            status=400,
+        )
+
+
 def _validate_base_url(raw: str) -> str:
     """Validate a bare API origin (https, or http on loopback for local tests)."""
     try:
         u = urllib.parse.urlsplit(raw)
+        port = u.port  # raises ValueError on non-numeric or out-of-range ports
     except ValueError:
         raise InvalidApiOriginError() from None
     if (
@@ -137,7 +151,8 @@ def _validate_base_url(raw: str) -> str:
         or u.fragment != ""
         or u.path not in ("", "/")
         or not u.hostname
-        or any(ord(c) <= 32 or c == "%" for c in raw)
+        or any(ord(c) <= 32 or c in "%\\" for c in raw)
+        or (port is not None and not 1 <= port <= 65535)
     ):
         raise InvalidApiOriginError()
     if u.scheme == "http":
@@ -459,15 +474,25 @@ class StreamEpochTracker:
         etype = str(event.data.get("type") or event.event or "")
         if etype == "snapshot":
             epoch = event.data.get("epoch")
-            self.epoch = str(epoch) if isinstance(epoch, str) and epoch else None
+            if isinstance(epoch, str) and epoch:
+                self.epoch = epoch
+            elif isinstance(epoch, int) and not isinstance(epoch, bool):
+                self.epoch = str(epoch)
+            else:
+                self.epoch = None
             v = event.data.get("version", 1)
             self.last_version = int(v) if isinstance(v, int) and not isinstance(v, bool) else 1
             return "snapshot"
         epoch = event.data.get("epoch")
-        if self.epoch is not None and isinstance(epoch, str) and epoch != self.epoch:
+        if self.epoch is not None and (
+            (isinstance(epoch, str) and epoch and epoch != self.epoch)
+            or (isinstance(epoch, int) and not isinstance(epoch, bool) and str(epoch) != self.epoch)
+        ):
             return "stale"
         v = event.data.get("version")
         if isinstance(v, int) and not isinstance(v, bool):
+            if v <= self.last_version:
+                return "stale"
             if v != self.last_version + 1:
                 raise CloudStreamGap(f"expected version {self.last_version + 1}, got {v}")
             self.last_version = v
@@ -500,6 +525,39 @@ def _decode_sse_block(block_lines: list[str]) -> CloudStreamEvent | None:
     data = parsed if isinstance(parsed, dict) else {"value": parsed}
     kind = event_name or (str(data.get("type")) if isinstance(data.get("type"), str) else "message")
     return CloudStreamEvent(event=kind, data=data, event_id=event_id)
+
+
+def _cloud_failed(response: httpx.Response) -> RemoteComputeError | LoginRequired:
+    """Typed refusal via `_failed` plus structured numeric `limit` / JSON `retry_after`.
+
+    Only bounded numeric fields cross onto the exception — never server prose — so
+    `{limit}` interpolation and `Retry-After` hints work without leaking body text.
+    """
+    err = _failed(response)
+    try:
+        body = response.json()
+    except ValueError:
+        body = None
+    if isinstance(body, dict):
+        candidates = [
+            body.get("limit"),
+            body.get("max_active"),
+            (
+                (body.get("details") or {}).get("limit")
+                if isinstance(body.get("details"), dict)
+                else None
+            ),
+            (body.get("error") or {}).get("limit") if isinstance(body.get("error"), dict) else None,
+        ]
+        for c in candidates:
+            if isinstance(c, int) and not isinstance(c, bool) and 0 < c < 1_000_000:
+                setattr(err, "limit", c)
+                break
+        if getattr(err, "retry_after", None) is None:
+            body_ra = body.get("retry_after")
+            if isinstance(body_ra, (int, float)) and not isinstance(body_ra, bool) and body_ra >= 0:
+                setattr(err, "retry_after", float(min(body_ra, 7200)))
+    return err
 
 
 class CloudComputeClient:
@@ -571,7 +629,7 @@ class CloudComputeClient:
         if response is None:
             raise Unreachable("Radient could not be reached for this cloud request.")
         if response.status_code >= 400:
-            raise _failed(response)
+            raise _cloud_failed(response)
         if not response.content.strip():
             return {}
         return _decoded(response)
@@ -589,9 +647,9 @@ class CloudComputeClient:
         limit: int = 100,
         include_archived: bool = False,
     ) -> CloudSessionPage:
-        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 500:
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 200:
             raise InvalidRequest(
-                "limit must be between 1 and 500.", code="invalid_request", status=400
+                "limit must be between 1 and 200.", code="invalid_request", status=400
             )
         params: dict[str, Any] = {"limit": limit}
         if cursor:
@@ -658,12 +716,67 @@ class CloudComputeClient:
         )
         return payload if isinstance(payload, dict) else {}
 
+    async def upload_file(
+        self,
+        session_id: str,
+        *,
+        path: str | None = None,
+        content_base64: str | None = None,
+        data: bytes | None = None,
+        filename: str | None = None,
+        content_type: str | None = None,
+    ) -> dict[str, Any]:
+        """Upload one workspace file via canonical JSON `{path, content_base64}`.
+
+        Cross-lane refusal addendum §3 binds P4 → P3 (and P3 → runner) to JSON so a
+        single wire shape traverses every proxy without multipart re-encoding.
+        """
+        import base64 as _b64
+
+        max_bytes = 25 * 1024 * 1024
+        if content_base64 is None and data is not None:
+            raw = bytes(data)
+            if len(raw) > max_bytes:
+                raise InvalidRequest("File exceeds 25 MB limit.", code="file_too_large", status=413)
+            content_base64 = _b64.b64encode(raw).decode("ascii")
+        if not isinstance(content_base64, str) or not content_base64:
+            raise InvalidRequest(
+                "content_base64 must be a non-empty base64 string.",
+                code="invalid_request",
+                status=400,
+            )
+        if len(content_base64) > (max_bytes * 4 // 3) + 16:
+            raise InvalidRequest("File exceeds 25 MB limit.", code="file_too_large", status=413)
+        try:
+            decoded_len = len(_b64.b64decode(content_base64, validate=True))
+        except (ValueError, TypeError):
+            raise InvalidRequest(
+                "content_base64 is not valid base64.", code="invalid_request", status=400
+            ) from None
+        if decoded_len > max_bytes:
+            raise InvalidRequest("File exceeds 25 MB limit.", code="file_too_large", status=413)
+        clean_path = path
+        if not clean_path and filename:
+            leaf = str(filename).replace("\\", "/").rsplit("/", 1)[-1].strip()
+            if leaf and leaf not in (".", ".."):
+                clean_path = f"uploads/{leaf}"
+        body: dict[str, Any] = {"content_base64": content_base64}
+        if clean_path:
+            body["path"] = clean_path
+        payload = await self._request(
+            "POST",
+            f"/sessions{_session_path(session_id)}/files/upload",
+            body=body,
+            timeout=60.0,
+        )
+        return payload if isinstance(payload, dict) else {}
+
     # -- write paths --------------------------------------------------------
 
     async def create_session(
         self,
         *,
-        model: str,
+        model: str | None = None,
         compute_mode: str = "cheap",
         prompt: str | None = None,
         client_request_id: str | None = None,
@@ -672,6 +785,8 @@ class CloudComputeClient:
         repo_url: str | None = None,
         repo_sha: str | None = None,
         budget_usd: float | None = None,
+        idle_timeout_seconds: int | None = None,
+        allow_on_demand_fallback: bool | None = None,
     ) -> dict[str, Any]:
         if not is_valid_compute_mode(compute_mode):
             raise InvalidRequest(
@@ -683,13 +798,14 @@ class CloudComputeClient:
                 code="cloud_images_unsupported",
                 status=400,
             )
-        if not isinstance(model, str) or not model.strip():
-            raise InvalidRequest("model is required.", code="invalid_request", status=400)
         body: dict[str, Any] = {
             "client_request_id": client_request_id or str(uuid.uuid4()),
-            "model": model,
             "compute_mode": compute_mode,
         }
+        # Contract v1 §1: `model` optional on wire; P3 resolves "" / "default" to the
+        # concrete cloud default model, so forward `"default"` or a real ID and omit None.
+        if isinstance(model, str) and model.strip():
+            body["model"] = model.strip()
         if prompt is not None and prompt != "":
             body["prompt"] = prompt
         if repo_url:
@@ -704,6 +820,17 @@ class CloudComputeClient:
             if not math.isfinite(budget_usd) or budget_usd < 0:
                 raise InvalidRequest("budget_usd must be >= 0.", code="invalid_request", status=400)
             body["budget_usd"] = budget_usd
+        if idle_timeout_seconds is not None:
+            _validate_idle_timeout(idle_timeout_seconds)
+            body["idle_timeout_seconds"] = idle_timeout_seconds
+        if allow_on_demand_fallback is not None:
+            if not isinstance(allow_on_demand_fallback, bool):
+                raise InvalidRequest(
+                    "allow_on_demand_fallback must be a boolean.",
+                    code="invalid_request",
+                    status=400,
+                )
+            body["allow_on_demand_fallback"] = allow_on_demand_fallback
         key = check_idempotency_key(idempotency_key or new_idempotency_key())
         payload = await self._request("POST", "/sessions", body=body, idempotency_key=key)
         if not isinstance(payload, dict) or not isinstance(payload.get("session_id"), str):
@@ -780,6 +907,7 @@ class CloudComputeClient:
         title: str | None = None,
         compute_mode: str | None = None,
         idle_timeout_seconds: int | None = None,
+        allow_on_demand_fallback: bool | None = None,
     ) -> dict[str, Any]:
         body: dict[str, Any] = {}
         if pinned is not None:
@@ -799,17 +927,16 @@ class CloudComputeClient:
                 )
             body["compute_mode"] = compute_mode
         if idle_timeout_seconds is not None:
-            if (
-                isinstance(idle_timeout_seconds, bool)
-                or not isinstance(idle_timeout_seconds, int)
-                or idle_timeout_seconds not in ALLOWED_IDLE_TIMEOUT_SECONDS
-            ):
+            _validate_idle_timeout(idle_timeout_seconds)
+            body["idle_timeout_seconds"] = idle_timeout_seconds
+        if allow_on_demand_fallback is not None:
+            if not isinstance(allow_on_demand_fallback, bool):
                 raise InvalidRequest(
-                    "idle_timeout_seconds is not an allowed value.",
+                    "allow_on_demand_fallback must be a boolean.",
                     code="invalid_request",
                     status=400,
                 )
-            body["idle_timeout_seconds"] = idle_timeout_seconds
+            body["allow_on_demand_fallback"] = allow_on_demand_fallback
         payload = await self._request(
             "PATCH", f"/sessions{_session_path(session_id)}", body=body, timeout=30.0
         )
@@ -825,23 +952,30 @@ class CloudComputeClient:
 
     # -- SSE stream ---------------------------------------------------------
 
-    async def stream(self, session_id: str) -> AsyncIterator[CloudStreamEvent]:
+    async def stream(
+        self, session_id: str, *, cursor: str | None = None
+    ) -> AsyncIterator[CloudStreamEvent]:
         """Yield SSE frames from `/cloud/sessions/:sid/stream` (no cookie exposure)."""
         headers = await self._headers()
         headers["Accept"] = "text/event-stream"
         headers["Cache-Control"] = "no-cache"
-        timeout = httpx.Timeout(connect=10.0, read=None, write=30.0, pool=10.0)
+        if cursor:
+            headers["Last-Event-ID"] = cursor
+        timeout = httpx.Timeout(connect=10.0, read=65.0, write=30.0, pool=10.0)
         url = self.api_url + CLOUD_BASE_PATH + f"/sessions{_session_path(session_id)}/stream"
 
         # Keep `httpx` exceptions out of `__context__` on failure (bearer hygiene).
+        # `read=65s` is an IDLE socket timeout (P3 sends `: heartbeat` every 15s),
+        # never a 30s wall-clock cap on healthy streams.
         failure: BaseException | None = None
         try:
+            params = {"cursor": cursor} if cursor else None
             async with self.client.stream(
-                "GET", url, headers=headers, timeout=timeout, follow_redirects=False
+                "GET", url, headers=headers, params=params, timeout=timeout, follow_redirects=False
             ) as response:
                 if response.status_code >= 400:
                     await response.aread()
-                    raise _failed(response)
+                    raise _cloud_failed(response)
                 block: list[str] = []
                 async for raw_line in response.aiter_lines():
                     line = (

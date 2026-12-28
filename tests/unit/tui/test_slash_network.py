@@ -743,8 +743,14 @@ async def test_the_picker_arm_offers_the_vocabulary_through_the_real_editor() ->
         await pilot.pause()
         assert editor._picker.is_open(), "a space after /network must open its list"
         painted = "\n".join(row.plain for row in editor._picker.render_rows(70))
-        for word in NETWORK_SUBCOMMANDS:
-            assert word in painted, word
+        # The popup paints one bounded visible window (`visible_window`); with the
+        # `cloud` destination added there are more words than fit one screen, so
+        # assert the FULL offered choice list (read off the real editor picker)
+        # equals NETWORK_SUBCOMMANDS and the first painted window shows real rows.
+        offered = [name for name, _item in editor._picker._matches]
+        assert set(offered) == set(NETWORK_SUBCOMMANDS), (offered, list(NETWORK_SUBCOMMANDS))
+        assert len(offered) == len(NETWORK_SUBCOMMANDS), "duplicate rows in /network picker"
+        assert "cloud" in painted, painted
         # And the help line travels with the row: a picker of bare words teaches
         # nothing about which one to press.
         assert "Networks this device is in" in painted

@@ -15121,6 +15121,7 @@ class DesktopSessions:
 
         shutdown_selection_lane()
 
+
 async def cloud_facade_for_session(
     session_id: str,
     *,

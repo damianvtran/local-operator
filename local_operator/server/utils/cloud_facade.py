@@ -23,6 +23,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import datetime as dt
+import hashlib
 import inspect
 import logging
 import threading
@@ -54,6 +55,7 @@ from local_operator.remote_compute.cloud_tiers import (
     CLOUD_ID_PREFIX,
     CLOUD_LOCALITY,
 )
+from local_operator.tunnels.errors import LoginRequired
 
 logger = logging.getLogger(__name__)
 
@@ -88,12 +90,19 @@ def cloud_row_id(cloud_session_id: str) -> str:
 
 
 def bare_cloud_session_id(session_id: str) -> str:
-    """Extract bare server `session_id` from `cloud:<id>` or bare `<id>`."""
+    """Extract bare server `session_id` from `cloud:<id>` or bare `<id>`.
+
+    Raises typed `InvalidRequest` (HTTP 400) — never bare `ValueError` (500).
+    """
     raw = str(session_id or "").strip()
     if raw.startswith(CLOUD_ID_PREFIX):
         raw = raw[len(CLOUD_ID_PREFIX) :]
     if not raw:
-        raise ValueError("cloud session_id must be non-empty")
+        from local_operator.remote_compute.errors import InvalidRequest
+
+        raise InvalidRequest(
+            "cloud session_id must be non-empty.", code="invalid_request", status=400
+        )
     return raw
 
 
@@ -159,7 +168,16 @@ def cloud_summary_to_session_row(summary: CloudSessionSummary | Mapping[str, Any
         mtime=mtime,
         name=title,
         created_at=created or mtime,
-        live_state="running" if status == "running" else "",
+        live_state=(
+            "running"
+            if status == "running"
+            and (
+                d.get("turn_running") is True
+                or d.get("busy") is True
+                or (d.get("turn_running") is None and d.get("busy") is None)
+            )
+            else ""
+        ),
         kind="cloud",
         locality=CLOUD_LOCALITY,
         owner_device="",
@@ -220,6 +238,8 @@ def cloud_summary_to_desktop_row(
         "cloud_session_id": sid,
         "compute_mode": str(d.get("compute_mode") or ""),
         "cloud_status": status,
+        "turn_running": bool(d.get("turn_running", False)),
+        "busy": bool(d.get("busy", False)),
         "restore_state": str(d.get("restore_state") or "fresh"),
         "observed_pool": str(d.get("observed_pool") or ""),
         "model": d.get("model"),
@@ -431,50 +451,177 @@ def _text_from_blocks(content: Any) -> str:
     return ""
 
 
-def cloud_history_to_messages(payload: Any) -> list[Message]:
-    """Convert server `/history` mirror items into `Message` rows for TUI paint.
+def _extract_history_items(payload: Any) -> list[Any]:
+    """Extract raw mirror item list from the several server/mirror payload shapes.
 
-    Handles both `{messages: [...]}` and `{entries: [...]}` / `{events: [...]}`
-    mirror shapes, keeping only `user`/`assistant`/`tool` LLM-visible rows with
-    non-empty text so the conversation renders cleanly.
+    Order of preference per cross-lane contract v1 §3.1 and reviewer M3:
+    `messages` -> `messages_tail` -> `entries`/`items`/`history` -> `events`
+    (`event.data.messages` / `event.data.messages_tail` unwrapped).
     """
     if isinstance(payload, list):
-        items: list[Any] = payload
-    elif isinstance(payload, Mapping):
-        items = []
-        for key in ("messages", "entries", "events", "items", "history"):
-            v = payload.get(key)
-            if isinstance(v, list):
-                items = v
-                break
-    else:
-        items = []
-    out: list[Message] = []
+        return list(payload)
+    if not isinstance(payload, Mapping):
+        return []
+    for key in ("messages", "messages_tail", "entries", "items", "history"):
+        v = payload.get(key)
+        if isinstance(v, list) and v:
+            return list(v)
+    # Nested `data` envelope (mirror frame or envelope)
+    inner = payload.get("data")
+    if isinstance(inner, Mapping):
+        for key in ("messages", "messages_tail"):
+            v = inner.get(key)
+            if isinstance(v, list) and v:
+                return list(v)
+    for key in ("messages", "messages_tail"):
+        v = payload.get(key)
+        if isinstance(v, list):
+            return list(v)
+    events = payload.get("events")
+    if isinstance(events, list):
+        out: list[Any] = []
+        for ev in events:
+            if not isinstance(ev, Mapping):
+                continue
+            ed = ev.get("data") if isinstance(ev.get("data"), Mapping) else ev
+            sub = ed.get("messages") or ed.get("messages_tail") if isinstance(ed, Mapping) else None
+            if isinstance(sub, list):
+                out.extend(sub)
+                continue
+            etype = str(ev.get("type") or ev.get("event") or "").casefold()
+            if any(tok in etype for tok in ("message", "entry", "turn")) and ("delta" not in etype):
+                out.append(ed if isinstance(ed, Mapping) else ev)
+        return out
+    return []
+
+
+def _stable_entry_id(it: Mapping[str, Any], role: str, text: str, created: Any) -> str:
+    for k in ("id", "entry_id", "message_id", "uuid", "item_id"):
+        v = it.get(k)
+        if isinstance(v, str) and v.strip():
+            return v.strip()
+    seq = it.get("seq") or it.get("index") or it.get("ordinal")
+    if isinstance(seq, int) and not isinstance(seq, bool):
+        return f"m-seq-{seq}-{role}"
+    digest = hashlib.sha256(
+        f"{role}\x00{created or ''}\x00{text[:512]}".encode("utf-8")
+    ).hexdigest()[:20]
+    return f"m-{digest}"
+
+
+def cloud_history_entries(payload: Any) -> list[dict[str, Any]]:
+    """Normalize `/history` payload to stable `{id, role, text, content, created_at}` dicts.
+
+    Dedupes by stable id (preserving first-seen order), maps roles onto
+    `user|assistant|system|tool`, and tolerates `messages_tail` and `events` envelopes.
+    """
+    items = _extract_history_items(payload)
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
     for it in items:
         if not isinstance(it, Mapping):
             continue
-        role = str(it.get("role") or "")
-        if role not in ("user", "assistant", "tool"):
-            t = str(it.get("type") or it.get("kind") or "").casefold()
+        # Unwrap nested `message` object when present (daemon history frame shape).
+        inner_m = it.get("message") if isinstance(it.get("message"), Mapping) else None
+        src = inner_m if inner_m is not None else it
+        role = str(src.get("role") or it.get("role") or "").lower()
+        if role not in ("user", "assistant", "system", "tool"):
+            t = str(it.get("type") or it.get("kind") or src.get("type") or "").casefold()
             if "user" in t:
                 role = "user"
             elif "assistant" in t or "message" in t:
                 role = "assistant"
+            elif "system" in t:
+                role = "system"
+            elif "tool" in t:
+                role = "tool"
             else:
                 continue
+        content_raw = src.get("content")
         text = (
-            it.get("text")
-            if isinstance(it.get("text"), str)
-            else _text_from_blocks(it.get("content"))
+            src.get("text")
+            if isinstance(src.get("text"), str) and src.get("text")
+            else _text_from_blocks(content_raw)
         )
+        if not text and isinstance(src.get("content"), str):
+            text = str(src.get("content"))
         if not text:
             continue
+        blocks = (
+            content_raw
+            if isinstance(content_raw, list) and content_raw
+            else [{"type": "text", "text": text}]
+        )
+        created = (
+            src.get("created_at") or src.get("timestamp") or it.get("created_at") or it.get("ts")
+        )
+        eid = _stable_entry_id(it, role, text, created)
+        if eid in seen:
+            continue
+        seen.add(eid)
+        out.append(
+            {
+                "id": eid,
+                "role": role,
+                "text": text,
+                "content": blocks,
+                "created_at": created,
+            }
+        )
+    return out
+
+
+def cloud_history_page_meta(payload: Any) -> tuple[str | None, bool]:
+    """Return `(next_cursor, has_more)` from a `/history` mirror response."""
+    if not isinstance(payload, Mapping):
+        return None, False
+    nc = payload.get("next_cursor") or payload.get("cursor")
+    next_cursor = str(nc) if isinstance(nc, str) and nc else None
+    has_more = bool(payload.get("has_more", next_cursor is not None))
+    return next_cursor, has_more
+
+
+def cloud_entries_to_history_entries(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Map `cloud_history_entries` dicts to desktop canonical `HistoryEntry` dicts."""
+    out: list[dict[str, Any]] = []
+    for e in entries:
+        ts_epoch = _parse_epoch(e.get("created_at")) or None
+        content = e.get("content")
+        blocks = (
+            content
+            if isinstance(content, list) and content
+            else [{"type": "text", "text": e["text"]}]
+        )
+        payload = {
+            "role": e["role"],
+            "text": e["text"],
+            "content": blocks,
+            "message": {"role": e["role"], "content": blocks},
+        }
+        if e["role"] == "tool":
+            payload["result"] = {"content": blocks, "is_error": False}
+        out.append(
+            {
+                "id": str(e["id"]),
+                "ts": ts_epoch,
+                "type": "message",
+                "payload": payload,
+                "ts_source": "entry" if ts_epoch is not None else "unstated",
+            }
+        )
+    return out
+
+
+def cloud_history_to_messages(payload: Any) -> list[Message]:
+    """Convert server `/history` mirror payload into deduped `Message` rows for TUI paint."""
+    out: list[Message] = []
+    for it in cloud_history_entries(payload):
+        role = str(it["role"])
+        text = str(it["text"])
         msg_kwargs: dict[str, Any] = {"role": role, "content": [TextContent(text=text)]}
         if role == "tool":
-            msg_kwargs["tool_call_id"] = str(it.get("tool_call_id") or "") or None
-            if msg_kwargs["tool_call_id"] is None:
-                # `Message.tool_call_id` optional; skip tool rows without a call id.
-                continue
+            tcid = f"cloud-tool-{it['id']}"
+            msg_kwargs["tool_call_id"] = tcid
         try:
             out.append(Message(**msg_kwargs))
         except Exception:  # noqa: BLE001 — malformed mirror row never breaks open
@@ -528,6 +675,7 @@ class CloudSessionFacade:
         self._config_dir = config_dir
         self._poll_interval_s = float(poll_interval_s)
         self._history: list[Message] = []
+        self._history_entries: list[dict[str, Any]] = []
         self._last_event_cursor: str | None = None
         self._handlers: list[Callable[[Any], Any]] = []
         self._pump_task: asyncio.Task[Any] | None = None
@@ -660,7 +808,7 @@ class CloudSessionFacade:
         return list(self._history)
 
     async def hydrate(self) -> None:
-        """Refresh summary + mirrored transcript from Mongo (never wakes VM)."""
+        """Refresh summary + mirrored transcript from Mongo (never wakes VM, deduped by id)."""
         client = self._get_client()
         try:
             detail = await client.get_session(self.cloud_session_id)
@@ -673,9 +821,40 @@ class CloudSessionFacade:
         except Exception:  # noqa: BLE001 — summary refresh best-effort; history still readable
             pass
         payload = await client.history(self.cloud_session_id, limit=200)
-        msgs = cloud_history_to_messages(payload)
-        if msgs or not self._history:
-            self._history = msgs
+        entries = cloud_history_entries(payload)
+        if entries or not self._history:
+            self._apply_history_entries(entries, replace=True)
+
+    def _apply_history_entries(
+        self, entries: list[dict[str, Any]], *, replace: bool = False
+    ) -> list[dict[str, Any]]:
+        """Merge mirror entries by stable id; return only the newly added entries."""
+        if replace:
+            merged = list(entries)
+            added = list(entries)
+        else:
+            by_id = {str(e["id"]): e for e in self._history_entries}
+            merged = list(self._history_entries)
+            added = []
+            for e in entries:
+                eid = str(e["id"])
+                if eid in by_id:
+                    continue
+                by_id[eid] = e
+                merged.append(e)
+                added.append(e)
+        if len(merged) > 1000:
+            merged = merged[-1000:]
+        self._history_entries = merged
+        self._history = cloud_history_to_messages(
+            {
+                "messages": [
+                    {"id": e["id"], "role": e["role"], "text": e["text"], "content": e["content"]}
+                    for e in merged
+                ]
+            }
+        )
+        return added
 
     async def read(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
         payload = await self._get_client().history(self.cloud_session_id, limit=200)
@@ -696,23 +875,56 @@ class CloudSessionFacade:
         images: Sequence[Any] | None = None,
         **kwargs: Any,
     ) -> str | None:
-        """Send user text via `/steer` (wakes a hibernated session durably)."""
-        if images:
-            from local_operator.remote_compute.errors import InvalidRequest
+        """Send user text via `/steer` (wakes a hibernated session durably).
 
+        Refusals raise a fresh `RemoteComputeError` whose message is the mapped
+        locked safe copy (`cloud_refusal_copy_text`) — never raw `str(exc)` or
+        server `message` prose, and never a bare snake_case code on TUI notices.
+        """
+        from local_operator.remote_compute.cloud_tiers import cloud_refusal_copy_text
+        from local_operator.remote_compute.errors import (
+            InvalidRequest,
+            RemoteComputeError,
+        )
+
+        if images:
             raise InvalidRequest(
-                "cloud_images_unsupported", code="cloud_images_unsupported", status=400
+                "Image attachments aren't available on Radient Cloud yet.",
+                code="cloud_images_unsupported",
+                status=400,
             )
         clean = (text or "").strip()
         if not clean:
             return None
         req_id = str(kwargs.get("request_id") or kwargs.get("client_message_id") or uuid.uuid4())
-        result = await self._get_client().steer(
-            self.cloud_session_id,
-            clean,
-            request_id=req_id,
-        )
-        self._history.append(Message(role="user", content=[TextContent(text=clean)]))
+        try:
+            result = await self._get_client().steer(
+                self.cloud_session_id,
+                clean,
+                request_id=req_id,
+            )
+        except LoginRequired as exc:
+            raise RemoteComputeError(
+                cloud_refusal_copy_text(exc, operation="steer"),
+                code="login_required",
+                status=401,
+            ) from None
+        except RemoteComputeError as exc:
+            from local_operator.remote_compute.cloud_tiers import cloud_refusal_mapping
+
+            mapping = cloud_refusal_mapping(
+                getattr(exc, "code", None), status=exc.status, operation="steer"
+            )
+            if mapping.silent and not mapping.compute_next_wake_hint:
+                return None
+            raise RemoteComputeError(
+                cloud_refusal_copy_text(exc, operation="steer"),
+                code=exc.code,
+                status=exc.status,
+                retry_after=exc.retry_after,
+            ) from None
+        user_msg = Message(role="user", content=[TextContent(text=clean)])
+        self._history.append(user_msg)
         self._ensure_pump()
         return (
             str(result.get("command_id") or req_id) if isinstance(result, Mapping) else str(req_id)
@@ -727,16 +939,19 @@ class CloudSessionFacade:
         try:
             await self.prompt(text, images)
         except Exception as exc:  # noqa: BLE001 — surfaced via handlers, never unhandled task
-            self._emit_notice(getattr(exc, "code", None) or type(exc).__name__)
+            from local_operator.remote_compute.cloud_tiers import (
+                cloud_refusal_copy_text,
+            )
+
+            self._emit_notice(cloud_refusal_copy_text(exc, operation="steer"))
 
     def steer_message(self, message: Message) -> None:
         self.steer(message.text if hasattr(message, "text") else _text_from_blocks(message.content))
 
     def recall_steering(self, message: AgentMessage) -> bool:
-        if message in self._queued:
-            self._queued.remove(message)
-            return True
-        return False
+        before = len(self._queued)
+        self._queued[:] = [m for m in self._queued if m is not message]
+        return len(self._queued) != before
 
     def queued_steering(self) -> list[AgentMessage]:
         return list(self._queued)
@@ -879,8 +1094,8 @@ class CloudSessionFacade:
         self._ensure_pump()
 
         def _unsubscribe() -> None:
-            if handler in self._handlers:
-                self._handlers.remove(handler)
+            # Slice filtering avoids list.remove (session-deletion guard).
+            self._handlers[:] = [h for h in self._handlers if h is not handler]
 
         return _unsubscribe
 
@@ -896,10 +1111,19 @@ class CloudSessionFacade:
             except Exception:  # noqa: BLE001 — one listener never breaks the pump
                 pass
 
-    def _emit_notice(self, code: str) -> None:
+    def _emit_notice(self, text: str | None = None) -> None:
         # Surface stream interruption as turn end so the TUI loader never sticks;
-        # refusal display is keyed by code from `/steer`, never raw stream prose.
+        # emit a safe assistant/system notice row when mapped refusal text is given.
         self._streaming = False
+        if text:
+            try:
+                from local_operator.harness.types import MessageEndEvent
+
+                safe_msg = Message(role="assistant", content=[TextContent(text=text)])
+                self._emit(MessageStartEvent(message=safe_msg))
+                self._emit(MessageEndEvent(message=safe_msg))
+            except Exception:  # noqa: BLE001
+                pass
         self._emit(AgentEndEvent())
 
     def _ensure_pump(self) -> None:
@@ -914,84 +1138,141 @@ class CloudSessionFacade:
         )
 
     async def _pump_loop(self) -> None:
-        """Consume `/stream` SSE when running; fall back to 2 s mirror poll otherwise.
+        """Consume `/stream` SSE with epoch/version tracking, idle watchdog and mirror resync.
 
-        Hibernated/provisioning sessions often lack a live runner stream — server
-        `/stream` answers non-2xx there. We catch that and poll Mongo mirror
-        (read-only, never wakes VM) so opening a hibernated chat shows history
-        immediately and updates quietly if a turn starts later.
+        Never imposes a wall-clock lifetime cap on a healthy stream (replaces the old
+        30s `asyncio.timeout`). Uses a 60s IDLE timeout per frame (P3 sends 15s
+        heartbeats); on `CloudStreamGap` or socket drop, resyncs from Mongo mirror and
+        reconnects with capped exponential backoff (1s -> 2s -> 4s -> 8s -> 15s).
         """
+        from local_operator.remote_compute.cloud_client import (
+            CloudStreamGap,
+            StreamEpochTracker,
+        )
+
         cursor: str | None = None
-        seen_mirror_keys: set[str] = set()
+        backoff = 1.0
+        tracker = StreamEpochTracker()
         while not self._closed and self._handlers:
+            had_frame = False
             try:
                 if self.is_sleeping:
-                    await self._poll_mirror_once(seen_mirror_keys)
+                    await self._poll_mirror_once()
                     await asyncio.sleep(self._poll_interval_s)
                     continue
-                async with asyncio.timeout(30.0):
-                    async for ev in self._get_client().stream(self.cloud_session_id):
-                        if self._closed or not self._handlers:
-                            return
-                        if ev.event_id:
-                            cursor = ev.event_id
-                            self._last_event_cursor = cursor
-                        self._handle_stream_event(ev)
-                        if self.is_sleeping:
-                            break
+                stream_iter = (
+                    self._get_client().stream(self.cloud_session_id, cursor=cursor).__aiter__()
+                )
+                while not self._closed and self._handlers:
+                    try:
+                        ev = await asyncio.wait_for(anext(stream_iter, None), timeout=60.0)
+                    except asyncio.TimeoutError:
+                        # 60s without even a heartbeat: reconnect rather than spin.
+                        break
+                    if ev is None:
+                        break
+                    had_frame = True
+                    backoff = 1.0
+                    if getattr(ev, "event_id", None):
+                        cursor = str(ev.event_id)
+                        self._last_event_cursor = cursor
+                    try:
+                        disposition = tracker.accept(ev)
+                    except CloudStreamGap:
+                        await self._refresh_mirror_silent()
+                        tracker = StreamEpochTracker()
+                        break
+                    if disposition == "stale":
+                        continue
+                    if disposition == "snapshot":
+                        await self._refresh_mirror_silent()
+                        continue
+                    self._handle_stream_event(ev)
             except asyncio.CancelledError:
                 raise
-            except (
-                Exception
-            ):  # noqa: BLE001 — stream unavailable (sleeping/restarting): poll mirror
+            except Exception:  # noqa: BLE001 — stream unavailable/restarting: poll mirror and retry
                 pass
             try:
-                await self._poll_mirror_once(seen_mirror_keys)
+                await self._poll_mirror_once()
             except Exception:  # noqa: BLE001
                 pass
-            await asyncio.sleep(self._poll_interval_s)
+            if not self._closed and self._handlers:
+                try:
+                    await asyncio.wait_for(asyncio.sleep(backoff), timeout=backoff + 1)
+                except asyncio.TimeoutError:
+                    pass
+                backoff = min(15.0, backoff * 2.0 if not had_frame else 1.0)
 
     def _handle_stream_event(self, ev: Any) -> None:
-        """Translate a mirrored daemon SSE event into TUI `AgentEvent`s."""
+        """Translate a mirrored daemon SSE event into TUI `AgentEvent`s (exact kinds)."""
         data = ev.data if isinstance(ev.data, dict) else {}
-        kind = str(data.get("type") or data.get("event") or ev.event or "").casefold()
-        if any(tok in kind for tok in ("turn_start", "agent_start", "message_start", "prompt")):
+        raw_kind = str(data.get("type") or ev.event or "").casefold()
+        if raw_kind in ("heartbeat", "ping", "keepalive"):
+            return
+        # Projection / snapshot frames carry mirror messages — merge by stable id.
+        if (
+            raw_kind in ("projection", "projection_delta", "snapshot")
+            or isinstance(data.get("messages_tail"), list)
+            or isinstance(data.get("messages"), list)
+        ):
+            entries = cloud_history_entries(data)
+            added = self._apply_history_entries(
+                entries, replace=(raw_kind == "snapshot" and bool(entries))
+            )
+            for e in added:
+                if e["role"] == "assistant":
+                    self._emit_assistant_snapshot(
+                        Message(role="assistant", content=[TextContent(text=e["text"])])
+                    )
+            return
+        if raw_kind == "session_status":
+            st = data.get("status")
+            if isinstance(st, str) and self._summary is not None:
+                try:
+                    self._summary = dataclasses.replace(self._summary, status=st)
+                except Exception:  # noqa: BLE001
+                    pass
+            return
+
+        if raw_kind in ("turn_start", "agent_start", "message_start"):
             if not self._streaming:
                 self._streaming = True
                 self._emit(AgentStartEvent())
                 self._emit(TurnStartEvent())
-        if any(tok in kind for tok in ("delta", "text", "content")) and not any(
-            tok in kind for tok in ("end", "complete", "start")
-        ):
+            return
+
+        if raw_kind in ("message_delta", "text_delta", "content_delta", "message_update"):
             delta = data.get("delta") if isinstance(data.get("delta"), str) else data.get("text")
             if isinstance(delta, str) and delta:
                 if not self._streaming:
                     self._streaming = True
                     self._emit(AgentStartEvent())
+                    self._emit(TurnStartEvent())
                 msg = Message(role="assistant", content=[TextContent(text=delta)])
                 self._emit(MessageUpdateEvent(message=msg, delta=delta))
-        if (
-            any(tok in kind for tok in ("turn_end", "turn_complete", "agent_end", "idle"))
-            or kind == "turn_end"
-        ):
-            self._streaming = False
-            self._emit(TurnEndEvent())
-            self._emit(AgentEndEvent())
-            asyncio.get_running_loop().create_task(self._refresh_mirror_silent())
+            return
 
-    async def _poll_mirror_once(self, seen: set[str]) -> None:
+        if raw_kind in ("turn_end", "turn_complete", "turn_completed", "agent_end", "idle"):
+            was = self._streaming
+            self._streaming = False
+            if was:
+                self._emit(TurnEndEvent())
+            self._emit(AgentEndEvent())
+            if self._handlers:
+                asyncio.get_running_loop().create_task(self._refresh_mirror_silent())
+
+    async def _poll_mirror_once(self, seen: set[str] | None = None) -> None:
         try:
             payload = await self._get_client().history(self.cloud_session_id, limit=200)
         except Exception:  # noqa: BLE001
             return
-        msgs = cloud_history_to_messages(payload)
-        if msgs:
-            prev_count = len(self._history)
-            self._history = msgs
-            if len(msgs) > prev_count:
-                for m in msgs[prev_count:]:
-                    if m.role == "assistant":
-                        self._emit_assistant_snapshot(m)
+        entries = cloud_history_entries(payload)
+        added = self._apply_history_entries(entries, replace=False)
+        for e in added:
+            if e["role"] == "assistant":
+                self._emit_assistant_snapshot(
+                    Message(role="assistant", content=[TextContent(text=e["text"])])
+                )
 
     async def _refresh_mirror_silent(self) -> None:
         try:

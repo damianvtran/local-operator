@@ -142,9 +142,7 @@ def test_open_remote_viewer_cloud_prefix_uses_cloud_facade(
 
     monkeypatch.setattr(cf, "open_cloud_facade", fake_open)
     got = asyncio.run(
-        remote_open.open_remote_viewer(
-            "cloud:cs-real-9", config_dir=tmp_path, takeover=_takeover
-        )
+        remote_open.open_remote_viewer("cloud:cs-real-9", config_dir=tmp_path, takeover=_takeover)
     )
     assert got is sentinel
     assert called and called[0][0] == "cloud:cs-real-9"

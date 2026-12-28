@@ -13271,6 +13271,16 @@ def build_app(daemon: MobileDaemon):
             return denied
         return await _command(request, binary=False)
 
+    async def api_cloud_workspace_upload_endpoint(request: Request) -> Response:
+        # Cloud runner upload (contract v1 §5.1): same cookie + exact Origin gate
+        # as /command, so Gateway-forwarded and loopback calls both authenticate.
+        denied = gate(request)
+        if denied is not None:
+            return denied
+        from local_operator.remote_compute.upload import api_cloud_workspace_upload
+
+        return await api_cloud_workspace_upload(request)
+
     async def _command(request: Request, *, binary: bool) -> Response:
         """Shared mutation endpoint: {op, ...} → control frame."""
         session_id = str(request.path_params["session_id"])
@@ -17625,6 +17635,11 @@ def build_app(daemon: MobileDaemon):
             api_session_supplement_file,
         ),
         Route("/api/sessions/{session_id:str}/command", api_command, methods=["POST"]),
+        Route(
+            "/api/cloud-workspace/upload",
+            api_cloud_workspace_upload_endpoint,
+            methods=["POST"],
+        ),
         Route("/api/location-consent", api_location_consent_get, methods=["GET"]),
         Route("/api/location-consent", api_location_consent_post, methods=["POST"]),
         Route(

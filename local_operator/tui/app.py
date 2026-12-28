@@ -12410,6 +12410,12 @@ class OperatorApp(App[None]):
         user aimed at.
         """
         sidebar = self._session_sidebar
+        if isinstance(target, str) and target.startswith("cloud:"):
+            self.run_worker(
+                self._toggle_cloud_pin(target, sidebar),
+                group="sidebar-pin",
+            )
+            return
 
         async def pin() -> None:
             # Repeats can overlap. Count only workers that actually start, so
@@ -19402,6 +19408,14 @@ class OperatorApp(App[None]):
 
         # Rejections go through ``_system_notice`` (see `_cmd_usage`): nothing
         # ran, so the boot composition must survive them.
+        arg_clean = (arg or "").strip()
+        if arg_clean.startswith("cloud:") and len(arg_clean) > len("cloud:"):
+            # Explicit `/resume cloud:<id>` opens the cloud viewer directly.
+            self._resume_session(arg_clean, notice)
+            return
+        if arg_clean.casefold() in ("cloud:", "cloud"):
+            self._run_session_transition(self._open_cloud_resume_picker(notice))
+            return
         if self._resume_factory is None:
             self._system_notice("resume requires a resume-capable launcher — see CLI", "warning")
             return
@@ -19589,6 +19603,9 @@ class OperatorApp(App[None]):
         SAME composer the desktop backend answers the same state with, so one
         situation is described one way on both surfaces.
         """
+        if isinstance(session_id, str) and session_id.startswith("cloud:"):
+            self._run_session_transition(self._open_cloud_session_viewer(session_id, root))
+            return True
         from local_operator.session.remote_open import (
             PeerSessionAmbiguous,
             remote_row_for,
@@ -19607,6 +19624,99 @@ class OperatorApp(App[None]):
             return True
         self._run_session_transition(self._open_remote_session(session_id, row, root))
         return True
+
+    async def _open_cloud_session_viewer(self, session_id: str, root: Path) -> None:
+        """Open a `cloud:<id>` conversation through `CloudSessionFacade` (mirror read only).
+
+        Never calls mesh `open_remote_viewer` and never wakes the VM on open.
+        """
+        from local_operator.remote_compute.cloud_tiers import (
+            CLOUD_TUI_NOTICES,
+            cloud_refusal_copy_text,
+        )
+        from local_operator.server.utils.cloud_facade import open_cloud_facade
+
+        try:
+            facade = await open_cloud_facade(session_id, client=None, config_dir=root)
+            await self._adopt_built_viewer(facade)
+            self._system_notice(CLOUD_TUI_NOTICES["opened"], "info")
+        except Exception as exc:  # noqa: BLE001 — report mapped safe refusal, never raw error
+            logger.debug("cloud viewer open failed: %s", type(exc).__name__)
+            self._system_notice(cloud_refusal_copy_text(exc), "warning")
+
+    async def _open_cloud_resume_picker(self, notice: NoticeFn) -> None:
+        """Open `/resume cloud:` picker scoped to Radient Cloud rows only."""
+        from local_operator.remote_compute.cloud_tiers import cloud_listing_error_text
+        from local_operator.server.utils.cloud_facade import (
+            cloud_listing_cache,
+            cloud_summary_to_session_row,
+        )
+
+        try:
+            summaries, _ = await cloud_listing_cache().alist(force=True)
+        except Exception as exc:  # noqa: BLE001
+            self._system_notice(cloud_listing_error_text(exc), "warning")
+            return
+        cloud_rows = [cloud_summary_to_session_row(s) for s in summaries]
+        rows = self._pinned_first(cloud_rows)
+        if not rows:
+            from local_operator.remote_compute.cloud_tiers import CLOUD_TUI_NOTICES
+
+            self._system_notice(CLOUD_TUI_NOTICES["empty"], "info")
+            return
+
+        def _choose(session_id: str | None) -> None:
+            if session_id:
+                self._resume_session(session_id, notice)
+
+        picker = SessionPickerScreen(rows, time.time(), {})
+        self.push_screen(picker, _choose)
+
+    async def _toggle_cloud_pin(self, target: str, sidebar: Any) -> None:
+        """Optimistically flip a cloud pin via PATCH, reverting on refusal."""
+        from local_operator.paths import config_dir as _cfg_dir
+        from local_operator.remote_compute.cloud_client import CloudComputeClient
+        from local_operator.remote_compute.cloud_tiers import cloud_refusal_copy_text
+        from local_operator.server.utils.cloud_facade import cloud_listing_cache
+        from local_operator.tui.sidebar_pins import read_pins
+
+        root = _cfg_dir()
+        orig_pins = await asyncio.to_thread(read_pins, root)
+        was_pinned = target in orig_pins
+        new_pinned = not was_pinned
+        if new_pinned and target not in orig_pins:
+            optimistic = [target, *orig_pins]
+        else:
+            optimistic = [p for p in orig_pins if p != target]
+        try:
+            sidebar.set_pins(optimistic, toggled_id=target)
+        except Exception:  # noqa: BLE001
+            pass
+        client = CloudComputeClient()
+        try:
+            bare = target.split(":", 1)[1] if target.startswith("cloud:") else target
+            await client.patch_session(bare, pinned=new_pinned)
+            # Refresh cached cloud summaries so sidebar/sidebar_pins server-backed list agrees.
+            try:
+                import dataclasses as _dc
+
+                cache_obj = cloud_listing_cache()
+                cur_rows = cache_obj.snapshot()[0]
+                cache_obj._summaries = [
+                    _dc.replace(s, pinned=new_pinned) if getattr(s, "session_id", "") == bare else s
+                    for s in cur_rows
+                ]
+            except Exception:  # noqa: BLE001
+                pass
+            sidebar.set_pins(optimistic, toggled_id=target)
+        except Exception as exc:  # noqa: BLE001 — revert optimistic UI on server refusal
+            try:
+                sidebar.set_pins(orig_pins, toggled_id=target)
+            except Exception:  # noqa: BLE001
+                pass
+            self._system_notice(cloud_refusal_copy_text(exc, operation="patch"), "warning")
+        finally:
+            await client.aclose()
 
     async def _open_remote_session(self, session_id: str, row: Any, root: Path) -> None:
         """Build the peer's viewer and adopt it as the current session.
@@ -19653,6 +19763,11 @@ class OperatorApp(App[None]):
         AgentEvents and sends mutations over the authenticated loopback socket.
         There is no attach screen or visible mode.
         """
+        if isinstance(resume_id, str) and resume_id.startswith("cloud:"):
+            from local_operator.paths import config_dir
+
+            self._open_session_or_refuse(resume_id, config_dir())
+            return
         if self._resume_factory is None:
             self._system_notice("resume unavailable: no resume-capable launcher", "warning")
             return
@@ -19662,10 +19777,6 @@ class OperatorApp(App[None]):
             live_runtime_pid,
             resolve_resume_id,
         )
-
-        if isinstance(resume_id, str) and resume_id.startswith("cloud:"):
-            self._open_session_or_refuse(resume_id, config_dir())
-            return
 
         async def _resolve_and_resume() -> None:
             cfg = config_dir()
@@ -21160,15 +21271,32 @@ class OperatorApp(App[None]):
         """
         tail = arg.strip()[len("cloud") :].strip()
         pieces = tail.split(maxsplit=2)
+        if tail in ("--help", "-h"):
+            help_text = (
+                "Use /network cloud to list cloud sessions, or /network cloud "
+                "[new] [cheap|fast] [prompt] to start one."
+            )
+            self._system_notice(help_text, "info")
+            return
         if not tail:
 
             async def _list_cloud() -> None:
                 from local_operator.remote_compute.cloud_tiers import (
+                    cloud_listing_error_text,
+                    cloud_refusal_copy_text,
                     tui_cloud_listing_summary,
                 )
                 from local_operator.server.utils.cloud_facade import cloud_listing_cache
+                from local_operator.tunnels.errors import LoginRequired
 
-                summaries, degraded = await cloud_listing_cache().alist(force=True)
+                try:
+                    summaries, degraded = await cloud_listing_cache().alist(force=True)
+                except LoginRequired as exc:
+                    self._system_notice(cloud_refusal_copy_text(exc), "warning")
+                    return
+                except Exception as exc:  # noqa: BLE001 — never leak raw code/str(exc) in TUI
+                    self._system_notice(cloud_listing_error_text(exc), "warning")
+                    return
                 text = tui_cloud_listing_summary(summaries)
                 if degraded:
                     from local_operator.remote_compute.cloud_tiers import CLOUD_COPY_EN
@@ -21197,7 +21325,6 @@ class OperatorApp(App[None]):
         from local_operator.remote_compute.cloud_tiers import (
             CLOUD_COPY_EN,
             CLOUD_TUI_NOTICES,
-            cloud_refusal_mapping,
         )
         from local_operator.remote_compute.errors import RemoteComputeError
         from local_operator.server.utils.cloud_facade import open_cloud_facade
@@ -21243,19 +21370,19 @@ class OperatorApp(App[None]):
         except LoginRequired:
             self._system_notice(CLOUD_TUI_NOTICES["sign_in"], "warning")
         except RemoteComputeError as exc:
-            mapping = cloud_refusal_mapping(
-                getattr(exc, "code", None),
-                status=getattr(exc, "status", None),
-                operation="create",
+            from local_operator.remote_compute.cloud_tiers import (
+                cloud_refusal_copy_text,
             )
-            text = CLOUD_COPY_EN.get(mapping.refusal_key, CLOUD_COPY_EN["refusal.generic"])
+
+            text = cloud_refusal_copy_text(exc, operation="create")
             self._system_notice(text, "warning")
         except Exception as exc:  # noqa: BLE001 — network errors never crash TUI loop
             logger.debug("cloud create failed: %s", type(exc).__name__)
-            self._system_notice(
-                CLOUD_TUI_NOTICES["sign_in"] if not prompt else CLOUD_COPY_EN["refusal.generic"],
-                "warning",
+            from local_operator.remote_compute.cloud_tiers import (
+                cloud_refusal_copy_text,
             )
+
+            self._system_notice(cloud_refusal_copy_text(exc, operation="create"), "warning")
         finally:
             await client.aclose()
 
@@ -57167,6 +57294,29 @@ class OperatorApp(App[None]):
             picker.set_notice("")
             return
         if message.command == "network":
+            try:
+                _typed = editor.text if editor is not None else ""
+            except Exception:  # noqa: BLE001
+                _typed = ""
+            _parts = _typed.split()
+            if (
+                len(_parts) >= 2
+                and _parts[1].casefold() == "cloud"
+                and _typed.endswith(" ")
+                or (len(_parts) >= 3 and _parts[1].casefold() == "cloud")
+            ):
+                from local_operator.remote_compute.cloud_tiers import (
+                    CLOUD_NETWORK_CHOICES,
+                )
+
+                picker.set_choices(
+                    [
+                        ArgumentChoice(name=word, description=desc)
+                        for word, desc in CLOUD_NETWORK_CHOICES
+                    ]
+                )
+                picker.set_notice("")
+                return
             # THE ROWS COME FROM THE VOCABULARY, not from a second list here: a
             # word the picker offers that the handler refuses (or the reverse) is
             # the drift ``NETWORK_SUBCOMMANDS`` exists to prevent, and the test

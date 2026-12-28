@@ -40,6 +40,8 @@ from local_operator.tunnels.config import validate_connection
 from local_operator.tunnels.request_log import RequestLog, note_reason
 
 MAX_BODY_BYTES = 10 * 1024 * 1024
+# Cloud workspace uploads carry base64 JSON up to 25 MiB decoded (~33.4 MiB wire).
+MAX_CLOUD_UPLOAD_BODY_BYTES = 36 * 1024 * 1024
 MAX_STREAM_SECONDS = 60
 AUTHORIZATION_LEASE_SECONDS = 30
 #: Clock-skew leeway (seconds) for the Radient-signed origin assertion
@@ -1092,12 +1094,17 @@ class Gateway:
         ):
             note_reason(request.scope, "cross_origin")
             return JSONResponse({"error": "same-origin request required"}, status_code=403)
+        body_limit = (
+            MAX_CLOUD_UPLOAD_BODY_BYTES
+            if request.method == "POST" and request.url.path == "/api/cloud-workspace/upload"
+            else MAX_BODY_BYTES
+        )
         body = bytearray()
         async for chunk in request.stream():
             body.extend(chunk)
-            if len(body) > MAX_BODY_BYTES:
+            if len(body) > body_limit:
                 note_reason(request.scope, "body_too_large")
-                return JSONResponse({"error": "request exceeds 10 MiB"}, status_code=413)
+                return JSONResponse({"error": "request body too large"}, status_code=413)
         if request.method in {"GET", "HEAD"} and body:
             note_reason(request.scope, "unexpected_body")
             return JSONResponse({"error": "GET/HEAD bodies are not supported"}, status_code=400)

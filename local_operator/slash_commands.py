@@ -130,6 +130,7 @@ NETWORK_SUBCOMMANDS: tuple[str, ...] = (
     # agent's path (long, credentialed work), and the handler's usage line
     # names what this surface carries.
     "approvals",
+    "cloud",
     "disconnect",
     "doctor",
     "invite",
@@ -176,6 +177,7 @@ NETWORK_SUBCOMMANDS: tuple[str, ...] = (
 #: help says so, because the vocabulary is one token per entry and the row is the
 #: only place the fuller spelling can live.
 NETWORK_SUBCOMMAND_HELP: dict[str, str] = {
+    "cloud": "Radient Cloud sessions (no mesh network needed)",
     # The fuller spelling lives here because the vocabulary is one token per
     # entry (`member rm` above states the same rule).
     "approvals": "Onboarding cards: list, show, approve, deny",
@@ -2693,7 +2695,12 @@ def _is_remote_peer(args: str) -> bool:
     refused it would answer a question it has no sentence for.
     """
     parts = args.split()
-    if not parts or len(parts) > 2:
+    if not parts:
+        return False
+    if parts[0].casefold() == "cloud":
+        # `/new cloud [cheap|fast] [prompt]` — trailing prompt is free text.
+        return True
+    if len(parts) > 2:
         return False
     if len(parts) == 1:
         return True

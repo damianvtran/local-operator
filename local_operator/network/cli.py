@@ -329,6 +329,13 @@ def add_parser(
     )
     join.add_argument("--json", action="store_true")
 
+    cloud_p = actions.add_parser(
+        "cloud",
+        help="List or start Radient Cloud sessions (no mesh network needed)",
+    )
+    cloud_p.add_argument("cloud_args", nargs="*", help="[new] [cheap|fast] [prompt]")
+    cloud_p.add_argument("--json", action="store_true", help="Print JSON")
+
     ls = actions.add_parser("ls", help="Networks this device is in")
     ls.add_argument("--json", action="store_true")
 
@@ -16844,7 +16851,65 @@ def _render_mcp_credential_row(row: Mapping[str, Any]) -> str:
     return f"{name} ({transport}, {shape}): granted {granted}; {skipped} skipped{tail}"
 
 
+def _cmd_cloud_sessions(args: argparse.Namespace) -> int:
+    """`lop network cloud [new] [cheap|fast] [prompt]` — account cloud sessions without mesh."""
+    import asyncio
+
+    from local_operator.remote_compute.cloud_client import CloudComputeClient
+    from local_operator.remote_compute.cloud_tiers import (
+        cloud_refusal_copy_text,
+        tui_cloud_listing_summary,
+    )
+    from local_operator.remote_compute.errors import RemoteComputeError
+    from local_operator.tunnels.errors import LoginRequired
+
+    raw_tail = [t for t in (list(getattr(args, "cloud_args", None) or [])) if t != "--json"]
+    json_mode = bool(getattr(args, "json", False))
+    mode = "cheap"
+    is_create = False
+    if raw_tail and raw_tail[0].casefold() == "new":
+        is_create = True
+        raw_tail = raw_tail[1:]
+    if raw_tail and raw_tail[0].casefold() in ("cheap", "cheaper", "fast", "faster"):
+        is_create = True
+        mode = "fast" if raw_tail[0].casefold() in ("fast", "faster") else "cheap"
+        raw_tail = raw_tail[1:]
+    prompt = " ".join(raw_tail).strip() if raw_tail else None
+
+    async def _run() -> int:
+        client = CloudComputeClient()
+        try:
+            if not is_create:
+                page = await client.list_sessions(limit=100)
+                items = list(page.sessions)
+                if json_mode:
+                    print(json.dumps({"sessions": [x.to_dict() for x in items]}))
+                else:
+                    print(tui_cloud_listing_summary(items))
+                return 0
+            res = await client.create_session(model="default", compute_mode=mode, prompt=prompt)
+            sid = str(res.get("session_id") or (res.get("session") or {}).get("session_id") or "")
+            label = "Faster" if mode == "fast" else "Cheaper"
+            if json_mode:
+                print(json.dumps({**res, "cloud_id": f"cloud:{sid}", "compute_mode": mode}))
+            else:
+                print(f"Started on Radient Cloud ({label}): cloud:{sid}")
+                print(f"Open with /resume cloud:{sid}")
+            return 0
+        except LoginRequired:
+            print("Sign in with Radient. Run /login to sign in.", file=sys.stderr)
+            return 2
+        except RemoteComputeError as exc:
+            print(cloud_refusal_copy_text(exc, operation="create"), file=sys.stderr)
+            return 1
+        finally:
+            await client.aclose()
+
+    return asyncio.run(_run())
+
+
 _HANDLERS: dict[str, Callable[[argparse.Namespace], int]] = {
+    "cloud": _cmd_cloud_sessions,
     "init": _cmd_init,
     "invite": _cmd_invite,
     "join": _cmd_join,

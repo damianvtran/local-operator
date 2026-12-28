@@ -1037,6 +1037,7 @@ def scroll_into_window(costs: Sequence[int], top: int, cursor: int, budget: int)
 # tiers, the exact-body-versus-soft split, the recency tie-break) live in that
 # one module; this import is what keeps the picker's call sites and its tests
 # pointed at exactly one implementation.
+from local_operator.remote_compute.cloud_tiers import is_cloud_session_row  # noqa: E402
 from local_operator.session.session_search import (  # noqa: E402  (kept beside its callers)
     filter_rows,
     matched_in_body,
@@ -1598,7 +1599,10 @@ def render_rows(
             line.append(age.rjust(age_col), style=row_bg + Style(color=dim))
         if id_col:
             line.append("  ", style=row_bg)
-            line.append(row.id, style=row_bg + Style(color=dim))
+            if is_cloud_session_row(row):
+                line.append(" " * id_col, style=row_bg)
+            else:
+                line.append(row.id, style=row_bg + Style(color=dim))
         if soft_col:
             # A soft/fuzzy hit has no literal substring to locate, so it gets
             # this mark and no context line. Keyed to the row being a body
@@ -2872,7 +2876,7 @@ class SessionPickerScreen(ModalScreen[str | None]):
 
     def _selected_checkpoint(self) -> dict[str, object]:
         row = self._selected_row()
-        if row is None:
+        if row is None or is_cloud_session_row(row):
             return {}
         try:
             return self._previews().checkpoint(row.id)
@@ -2882,7 +2886,7 @@ class SessionPickerScreen(ModalScreen[str | None]):
     def _preview_lines(self) -> list[tuple[str, str]]:
         """``(kind, line)`` for the selected row's conversation."""
         row = self._selected_row()
-        if row is None:
+        if row is None or is_cloud_session_row(row):
             return []
         try:
             previews = self._previews()
@@ -2913,6 +2917,8 @@ class SessionPickerScreen(ModalScreen[str | None]):
             return []
 
     def _raw_context(self, row: SessionRow) -> str | None:
+        if is_cloud_session_row(row):
+            return None
         """The grep context for ``row``, or ``None`` when it would add nothing.
 
         D17 — requested at the width it will actually be DRAWN at. Asking for a
@@ -3582,6 +3588,32 @@ class SessionPickerScreen(ModalScreen[str | None]):
                 return Text(candidate, style=Style(color=theme_mod.semantic_color("dim")))
         return Text("⋮", style=Style(color=theme_mod.semantic_color("dim")))
 
+    def _cloud_preview_text(self, row: SessionRow) -> Text:
+        """Metadata-only preview for cloud rows (never touches local SessionPreviews store)."""
+        from local_operator.remote_compute.cloud_tiers import (
+            cloud_picker_preview_strings,
+        )
+
+        info = cloud_picker_preview_strings(row)
+        width = max(1, self._pane_width())
+        fg_colour = theme_mod.semantic_color("fg")
+        muted = Style(color=theme_mod.semantic_color("muted"))
+        dim = Style(color=theme_mod.semantic_color("dim"))
+        out = Text()
+        title_line = truncate_cells(str(info["title"]), width)
+        out.append(title_line, style=Style(color=fg_colour, bold=True))
+        out.append("\n")
+        lines = list(info["lines"])
+        budget = max(1, self._content_rows() - 1)
+        for idx, txt in enumerate(lines):
+            if idx >= budget:
+                break
+            styled = truncate_cells(str(txt), width)
+            out.append(styled, style=muted if idx == 0 else dim)
+            if idx < budget - 1:
+                out.append("\n")
+        return out
+
     def _preview_text(self) -> Text:
         """The conversation preview for the row under the cursor."""
         muted = Style(color=theme_mod.semantic_color("muted"))
@@ -3590,6 +3622,8 @@ class SessionPickerScreen(ModalScreen[str | None]):
         fg_colour = theme_mod.semantic_color("fg")
 
         row = self._selected_row()
+        if row is not None and is_cloud_session_row(row):
+            return self._cloud_preview_text(row)
         if row is None:
             # NAMES THE FILTER rather than the store. `no session` is the
             # ``row is None`` fallback and reads as "there are no sessions" —

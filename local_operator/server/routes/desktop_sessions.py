@@ -2174,6 +2174,33 @@ def _image_grid_read_capable(inline_ui: int, viewer: int, bridge: Any) -> bool:
     return bool(inline_ui and viewer and getattr(bridge, "inline_ui_image_grid_capable", False))
 
 
+def _search_error_response(request: Request, exc: BaseException) -> JSONResponse:
+    from fastapi import HTTPException
+
+    from local_operator.remote_compute.errors import RemoteComputeError
+    from local_operator.tunnels.errors import LoginRequired
+
+    if isinstance(exc, HTTPException):
+        status = int(exc.status_code)
+    elif isinstance(exc, LoginRequired):
+        status = 401
+    elif (
+        isinstance(exc, RemoteComputeError)
+        and isinstance(exc.status, int)
+        and not isinstance(exc.status, bool)
+    ):
+        status = max(400, min(599, exc.status))
+    else:
+        status = 503
+    headers: dict[str, str] = {}
+    ra = getattr(exc, "retry_after", None)
+    if isinstance(ra, (int, float)) and not isinstance(ra, bool) and ra >= 0:
+        headers["Retry-After"] = str(max(0, int(ra)))
+    return JSONResponse(
+        status_code=status, content={"detail": "Session search unavailable."}, headers=headers
+    )
+
+
 def reply(result: Any) -> CRUDResponse[Any]:
     return CRUDResponse(status=200, message="Desktop session result.", result=result)
 
@@ -3899,13 +3926,17 @@ async def search_sessions(
 
     watcher = asyncio.create_task(_watch_disconnect())
     try:
-        _rows_s = await host(request).search(
-            q,
-            limit,
-            include_archived=include_archived,
-            include_peers=include_peers,
-            cancel=cancel,
-        )
+        try:
+            _rows_s = await host(request).search(
+                q,
+                limit,
+                include_archived=include_archived,
+                include_peers=include_peers,
+                cancel=cancel,
+            )
+        except Exception as exc:
+            cancel.set()
+            return _search_error_response(request, exc)
         if include_cloud and q and await asyncio.to_thread(_has_radient_login):
             _cs, _cdeg = await asyncio.to_thread(_cloud_cache().list_sync, query=q, limit=limit)
             _existing = {
@@ -3930,7 +3961,33 @@ async def search_sessions(
                         "reachable": True,
                     },
                 ]
-        return reply({"sessions": _rows_s, "query": q, "limit": limit})
+        _merged = list(_rows_s)
+        if include_cloud and q and await asyncio.to_thread(_has_radient_login):
+            _cs, _cdeg = await asyncio.to_thread(_cloud_cache().list_sync, query=q, limit=limit)
+            _existing = {
+                (r.get("id") if isinstance(r, dict) else getattr(r, "id", None)) for r in _merged
+            }
+            for _s in _cs:
+                _cd = cloud_summary_to_desktop_row(_s)
+                _cid = _cd.get("id")
+                if _cid not in _existing:
+                    _merged.append(
+                        {
+                            "id": _cid,
+                            "name": _s.title or "Radient Cloud",
+                            "mtime": float(_cd.get("mtime") or time.time()),
+                            "rank": -1,
+                            "pinned": bool(_cd.get("pinned", False)),
+                            "archived": False,
+                            "locality": "cloud",
+                            "owner_device": "",
+                            "owner_device_name": "Radient Cloud",
+                            "reachable": True,
+                        }
+                    )
+                    _existing.add(_cid)
+        _capped = _merged[:limit]
+        return reply({"sessions": _capped, "query": q, "limit": limit})
     except asyncio.CancelledError:
         # Client/connection teardown cancelled the handler: signal cooperative
         # cancellation to search_store and exit without a noisy 500 traceback.
@@ -3941,6 +3998,7 @@ async def search_sessions(
         watcher.cancel()
         with suppress(asyncio.CancelledError):
             await watcher
+
 
 def _config_run_directory(pool: Any) -> str:
     """The working directory a CONFIGURATION RUN is created in: the config root.
@@ -8070,6 +8128,10 @@ async def pin(session_id: str, body: Pin, request: Request):
     difference between the two, and inventing a code for it would be a
     distinction with no remedy behind it.
     """
+    if session_id.startswith("cloud:"):
+        from local_operator.server.routes.desktop_cloud_sessions import proxy_cloud_pin
+
+        return await proxy_cloud_pin(session_id, body.pinned)
     async with errors(request):
         await _refuse_remote_write(request, session_id, noun="pin")
         return reply(await host(request).set_pin(session_id, body.pinned))
@@ -8205,6 +8267,15 @@ async def delete_session_route(session_id: str, body: ConfirmDeletion, request: 
     ``confirmed`` flag, which is what makes a delete without one a dry run rather
     than a deletion.
     """
+    if session_id.startswith("cloud:"):
+        from local_operator.server.routes.desktop_cloud_sessions import (
+            proxy_cloud_delete,
+        )
+
+        res = await proxy_cloud_delete(session_id)
+        if hasattr(res, "result"):
+            _bump_list_epoch(host(request))
+        return res
     async with errors(request):
         remote = await _remote_lifecycle(
             request, session_id, action="delete", confirm=bool(body.confirmed)
@@ -8316,6 +8387,8 @@ async def warm(session_id: str, body: Warm, request: Request):
     accept any JSON at all, which is the opposite of what the empty model is
     for.
     """
+    if session_id.startswith("cloud:"):
+        return reply({"lease_seconds": 45})
     del body
     # ``allow_draft``: THIS is the engage for a new-chat pane — the warm that
     # must fire once ``/events`` holds the bridge, and the one lifetime the
@@ -9226,6 +9299,12 @@ async def events(
     # instead of receiving a truthy ``Query`` sentinel.
     delta_resume: Annotated[bool, Query()] = False,
 ):
+    if session_id.startswith("cloud:"):
+        from local_operator.server.routes.desktop_cloud_sessions import (
+            cloud_session_stream,
+        )
+
+        return await cloud_session_stream(session_id)
     scope = getattr(request, "scope", None)
     ingress_trace = (
         scope.get(early_paint_hold.TRACE_SCOPE_KEY)

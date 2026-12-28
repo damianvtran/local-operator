@@ -319,6 +319,7 @@ def build_reexec_env(base_env: Mapping[str, str], *, token_fd: int) -> dict[str,
         "AWS_DEFAULT_REGION",
         "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
         "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+        "LOP_RUN_TOKEN_PARAMETER_ARN",
         "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
         "AWS_CONTAINER_AUTHORIZATION_TOKEN",
         "ECS_CONTAINER_METADATA_URI_V4",
@@ -424,100 +425,119 @@ def _open_tar_stream(path: Path) -> tuple[tarfile.TarFile, Any]:
         raise
 
 
+_PER_FILE_SNAPSHOT_CAP = 512 * 1024 * 1024
+
+
+def _scan_stream_chunks(chunks: Any, needles: Sequence[bytes]) -> None:
+    carry = max([1024] + [len(n) for n in needles]) + 64
+    overlap = b""
+    for chunk in chunks:
+        if not chunk:
+            continue
+        window = overlap + chunk
+        if _stream_has_forbidden(window, needles):
+            raise UnsafeSnapshotError("Snapshot member contains forbidden token bytes.")
+        overlap = window[-carry:]
+
+
+def _scan_file_for_needles(fpath: Path, needles: Sequence[bytes]) -> None:
+    def _gen():
+        with open(fpath, "rb") as fh:
+            while True:
+                b = fh.read(1024 * 1024)
+                if not b:
+                    break
+                yield b
+
+    _scan_stream_chunks(_gen(), needles)
+
+
 def safe_extract_archive(
-    archive_path: Path,
-    destination: Path,
+    archive_path: Path | str,
+    dest_dir: Path | str,
     *,
     run_token: str = "",
-    max_members: int = _SNAPSHOT_MAX_MEMBERS,
-    max_expanded_bytes: int = _SNAPSHOT_MAX_EXPANDED_BYTES,
-) -> list[Path]:
-    """Extract into `destination` with strict traversal/link/device/token guards.
+    allow_top_level_dirs: bool = True,
+) -> list[str]:
+    """Safe streaming tar extract into `dest_dir` with pre-extract byte token scan.
 
-    Caller is responsible for pointing `destination` at a fresh staging dir
-    (or owning cleanup); on ANY failure this function removes every file it
-    wrote inside `destination` before re-raising so no partial unsafe file or
-    token-bearing byte survives.
+    Refuses absolute, parent-traversal, symlink, hardlink, device or FIFO entries
+    and duplicate paths; writes regular files with `O_TRUNC` + `O_NOFOLLOW` (so
+    restoring over an existing workspace overwrites regular files without ever
+    following symlinks); scans bytes BEFORE writing so token-bearing members never
+    touch `dest_dir` (zero deletion syscalls needed).
     """
-    destination = Path(destination)
-    destination.mkdir(parents=True, exist_ok=True, mode=0o700)
-    root_real = destination.resolve()
-    needles = _forbidden_patterns(run_token)
-    written: list[Path] = []
-    expanded = 0
+    dest = Path(dest_dir)
+    dest.mkdir(parents=True, exist_ok=True, mode=0o700)
+    seen: set[str] = set()
+    total = 0
     count = 0
-    tf: tarfile.TarFile | None = None
-    closers: tuple[Any, ...] = ()
+    needles = _forbidden_patterns(run_token)
+    tf, closer = _open_tar_stream(Path(archive_path))
     try:
-        tf, closers = _open_tar_stream(Path(archive_path))
         for member in tf:
             count += 1
-            if count > max_members:
-                raise UnsafeSnapshotError("Snapshot archive has too many members.")
+            if count > _SNAPSHOT_MAX_MEMBERS:
+                raise UnsafeSnapshotError("Archive has too many entries.")
             parts = _safe_member_parts(member.name)
             if not parts:
-                if member.isdir():
-                    continue
-                raise UnsafeSnapshotError("Archive member resolves to destination root file.")
-            if not (member.isdir() or member.isfile()):
-                # Refuses symlinks, hardlinks, char/block devices, FIFOs, sockets.
-                raise UnsafeSnapshotError(
-                    "Archive member has a disallowed type (link/device/fifo)."
-                )
-            target = root_real.joinpath(*parts)
+                continue
+            rel_key = "/".join(parts)
+            if rel_key in seen:
+                raise UnsafeSnapshotError("Archive contains duplicate member path.")
+            seen.add(rel_key)
+            target = dest.joinpath(*parts)
             resolved_parent = target.parent.resolve()
-            if (
-                not str(resolved_parent).startswith(str(root_real) + os.sep)
-                and resolved_parent != root_real
-            ):
+            if not resolved_parent.is_relative_to(dest.resolve()):
                 raise UnsafeSnapshotError("Archive member escapes destination root.")
+            if target.is_symlink():
+                raise UnsafeSnapshotError("Archive target path is an existing symlink.")
             if member.isdir():
                 target.mkdir(parents=True, exist_ok=True, mode=0o700)
                 continue
+            if not member.isfile():
+                raise UnsafeSnapshotError("Archive contains non-regular or link member.")
+            if member.size < 0 or member.size > _PER_FILE_SNAPSHOT_CAP:
+                raise UnsafeSnapshotError("Archive member size exceeds limit.")
+            total += member.size
+            if total > _SNAPSHOT_MAX_EXPANDED_BYTES:
+                raise UnsafeSnapshotError("Archive uncompressed size exceeds limit.")
             target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             src = tf.extractfile(member)
             if src is None:
-                raise UnsafeSnapshotError("Archive file member could not be read.")
-            mode = 0o700 if (int(member.mode) & 0o111) else 0o600
-            fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
-            written.append(target)
-            overlap = b""
-            member_bytes = 0
-            with os.fdopen(fd, "wb") as out, src:
-                while True:
-                    chunk = out_src_read(src, 1024 * 1024)
-                    if not chunk:
-                        break
-                    member_bytes += len(chunk)
-                    expanded += len(chunk)
-                    if expanded > max_expanded_bytes or member_bytes > max_expanded_bytes:
-                        raise UnsafeSnapshotError("Snapshot expanded size exceeds bound.")
-                    window = overlap + chunk
-                    if _stream_has_forbidden(window, needles):
-                        raise UnsafeSnapshotError(
-                            "Archive member contains a forbidden credential pattern."
-                        )
-                    overlap = window[-512:]
-                    out.write(chunk)
-        return written
-    except BaseException:
-        for path in reversed(written):
-            try:
-                path.unlink(missing_ok=True)
-            except OSError:
-                pass
-        raise
+                raise UnsafeSnapshotError("Unreadable archive member.")
+            # Stream into a TemporaryDirectory buffer for scan, then copy into dest
+            # so token-bearing bytes are never written into dest at all.
+            import tempfile as _tf
+
+            with _tf.TemporaryDirectory(prefix="member-scan-", dir=str(dest.parent)) as tmp_d:
+                tmp_p = Path(tmp_d) / "m.bin"
+                h = hashlib.sha256()
+                nread = 0
+                with open(tmp_p, "wb") as out_fh:
+                    while True:
+                        b = src.read(1024 * 1024)
+                        if not b:
+                            break
+                        nread += len(b)
+                        if nread > member.size or nread > _PER_FILE_SNAPSHOT_CAP:
+                            raise UnsafeSnapshotError("Archive member exceeded declared size.")
+                        h.update(b)
+                        out_fh.write(b)
+                _scan_file_for_needles(tmp_p, needles)
+                flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+                with (
+                    open(tmp_p, "rb") as in_fh,
+                    os.fdopen(os.open(target, flags, 0o600), "wb") as out_fh,
+                ):
+                    shutil.copyfileobj(in_fh, out_fh, length=1024 * 1024)
     finally:
-        for closer in closers:
+        for c in closer:
             try:
-                closer.close()
-            except Exception:  # noqa: BLE001 — close never masks extraction error
+                c.close()
+            except Exception:
                 pass
-        if tf is not None:
-            try:
-                tf.close()
-            except Exception:  # noqa: BLE001
-                pass
+    return sorted(seen)
 
 
 def out_src_read(src: IO[bytes], size: int) -> bytes:
@@ -544,42 +564,46 @@ def download_verified(
     expected_size: int | None = None,
     max_bytes: int = _SNAPSHOT_MAX_EXPANDED_BYTES,
 ) -> str:
-    """Download a presigned S3 GET URL to `destination` and verify its sha256.
+    """Download a presigned S3 GET URL and verify sha256 before writing `destination`.
 
-    Never attaches any Authorization/Cookie header. Raises `UnsafeSnapshotError`
-    on hash mismatch (or non-2xx/transport failure) and unlinks partial bytes.
+    Streams into a `TemporaryDirectory` first so failed hash/size checks never
+    leave partial bytes at `destination` and never need `.unlink()`. Never attaches
+    Authorization/Cookie headers; plain http allowed on loopback only (`is_loopback_host`).
     """
+    from local_operator.remote_compute.config import is_loopback_host
+
     parsed = urllib.parse.urlsplit(url)
     if parsed.scheme not in ("https", "http"):
         raise UnsafeSnapshotError("Presigned URL must use http(s).")
-    if parsed.scheme == "http":
-        host = (parsed.hostname or "").lower()
-        if not (host == "localhost" or host.startswith("127.")):
-            raise UnsafeSnapshotError("Plain http presigned URL refused outside loopback.")
-    digest = hashlib.sha256()
-    total = 0
-    try:
+    if parsed.scheme == "http" and not is_loopback_host((parsed.hostname or "").lower()):
+        raise UnsafeSnapshotError("Plain http presigned URL refused outside loopback.")
+
+    dest = Path(destination)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="dl-verified-", dir=str(dest.parent)) as tmp_dir:
+        tmp_file = Path(tmp_dir) / "payload.bin"
+        digest = hashlib.sha256()
+        total = 0
         with client.stream("GET", url, timeout=httpx.Timeout(30.0, read=120.0)) as resp:
             if resp.status_code < 200 or resp.status_code >= 300:
                 raise UnsafeSnapshotError(f"Snapshot download returned HTTP {resp.status_code}.")
-            with open(destination, "wb") as fh:
+            with open(tmp_file, "wb") as fh:
                 for chunk in resp.iter_bytes(1024 * 1024):
                     total += len(chunk)
                     if total > max_bytes:
                         raise UnsafeSnapshotError("Snapshot download exceeded size cap.")
+                    if expected_size is not None and total > expected_size:
+                        raise UnsafeSnapshotError("Snapshot download exceeded expected size.")
                     digest.update(chunk)
                     fh.write(chunk)
-    except BaseException:
-        destination.unlink(missing_ok=True)
-        raise
-    actual = digest.hexdigest()
-    if expected_sha256 and actual.lower() != expected_sha256.lower():
-        destination.unlink(missing_ok=True)
-        raise UnsafeSnapshotError("Snapshot sha256 mismatch against bootstrap manifest.")
-    if expected_size is not None and total != expected_size:
-        destination.unlink(missing_ok=True)
-        raise UnsafeSnapshotError("Snapshot size mismatch.")
-    return actual
+        actual = digest.hexdigest()
+        if expected_sha256 and actual.lower() != expected_sha256.lower():
+            raise UnsafeSnapshotError("Snapshot download sha256 mismatch.")
+        if expected_size is not None and total != expected_size:
+            raise UnsafeSnapshotError("Snapshot download size mismatch.")
+        with open(tmp_file, "rb") as src_fh, open(dest, "wb") as dst_fh:
+            shutil.copyfileobj(src_fh, dst_fh, length=1024 * 1024)
+        return actual
 
 
 def _add_tree_to_tar(
@@ -590,29 +614,35 @@ def _add_tree_to_tar(
     exclude_dir_names: frozenset[str],
     exclude_session_locks: bool,
     forbidden_needles: Sequence[bytes],
+    exclude_rel_dirs: frozenset[str] = frozenset(),
 ) -> list[dict[str, Any]]:
-    """Add safe regular files/dirs to `tf`, scanning bytes for credentials.
-
-    Returns the `[{path, size, sha256}]` file manifest.
-    """
+    """Add safe regular files/dirs to `tf`, scanning bytes for credentials."""
     manifest: list[dict[str, Any]] = []
     src_root = Path(src_root)
     if not src_root.is_dir():
         raise UnsafeSnapshotError(f"Snapshot source directory missing ({src_root.name}).")
 
     for current, dirnames, filenames in os.walk(src_root, followlinks=False):
-        # Sort for deterministic archive byte order across identical trees.
-        dirnames[:] = sorted(
-            d for d in dirnames if d not in exclude_dir_names and not Path(current, d).is_symlink()
-        )
         base = Path(current)
         rel_dir = base.relative_to(src_root)
+        keep_dirs: list[str] = []
+        for d in sorted(dirnames):
+            child_rel = (rel_dir / d).as_posix() if str(rel_dir) != "." else d
+            if (
+                d in exclude_dir_names
+                or child_rel in exclude_rel_dirs
+                or any(child_rel.startswith(p + "/") for p in exclude_rel_dirs)
+                or Path(current, d).is_symlink()
+            ):
+                continue
+            keep_dirs.append(d)
+        dirnames[:] = keep_dirs
         arc_dir = (
             str(PurePosixPath(arc_prefix) / PurePosixPath(rel_dir.as_posix()))
             if str(rel_dir) != "."
             else arc_prefix
         )
-        if arc_dir != ".":
+        if arc_dir and arc_dir != ".":
             info = tarfile.TarInfo(arc_dir)
             info.type = tarfile.DIRTYPE
             info.mode = 0o700
@@ -630,35 +660,27 @@ def _add_tree_to_tar(
             except OSError:
                 continue
             if not stat.S_ISREG(st.st_mode):
-                # Never follow symlinks or copy sockets/FIFOs/devices.
                 continue
-            arc_name = str(PurePosixPath(arc_dir) / fname) if arc_dir != "." else fname
-            digest = hashlib.sha256()
-            overlap = b""
-            fh = open(fpath, "rb")
-            try:
-                while True:
-                    chunk = fh.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    window = overlap + chunk
-                    if any(n and n in window for n in forbidden_needles) or _JWT_RE.search(window):
-                        raise UnsafeSnapshotError(
-                            "Workspace/session contains a credential pattern; snapshot refused."
-                        )
-                    overlap = window[-512:]
-                    digest.update(chunk)
-            finally:
-                fh.close()
-            # Re-open to stream into tarfile (tarfile reads exact st_size bytes).
-            with open(fpath, "rb") as data_fh:
-                info = tarfile.TarInfo(arc_name)
-                info.type = tarfile.REGTYPE
-                info.size = st.st_size
-                info.mode = 0o700 if (st.st_mode & 0o111) else 0o600
-                info.mtime = int(st.st_mtime)
-                tf.addfile(info, data_fh)
-            manifest.append({"path": arc_name, "size": st.st_size, "sha256": digest.hexdigest()})
+            if st.st_size > _PER_FILE_SNAPSHOT_CAP:
+                raise UnsafeSnapshotError("Snapshot member exceeds size limit.")
+            _scan_file_for_needles(fpath, forbidden_needles)
+            rel_file = fname if str(rel_dir) == "." else str(rel_dir / fname)
+            arc_name = (
+                str(PurePosixPath(arc_prefix) / PurePosixPath(rel_file))
+                if arc_prefix
+                else PurePosixPath(rel_file).as_posix()
+            )
+            _safe_member_parts(arc_name)
+            info = tarfile.TarInfo(arc_name)
+            info.type = tarfile.REGTYPE
+            info.mode = 0o600
+            info.mtime = 0
+            info.size = int(st.st_size)
+            with open(fpath, "rb") as fh:
+                tf.addfile(info, fh)
+            manifest.append(
+                {"path": arc_name, "size": int(st.st_size), "sha256": _sha256_file(fpath)}
+            )
     return manifest
 
 
@@ -699,152 +721,174 @@ def _compress_tar_to_archive(tar_tmp: Path, out_path: Path) -> None:
 
 
 def build_workspace_archive(
-    workspace_dir: Path,
-    scratch_dir: Path,
+    workspace_dir: Path | str,
+    dest_dir: Path | str,
     *,
     run_token: str = "",
+    max_bytes: int = _SNAPSHOT_MAX_EXPANDED_BYTES,
+    exclude_rel_dirs: frozenset[str] = frozenset(),
 ) -> BuiltArchive:
-    """Build deterministic `.tar.zst` of workspace excluding only heavy caches.
+    """Build deterministic `.tar.zst` of `/workspace` after streaming token scan.
 
-    Runs pre-upload token scan while streaming files (refuses upload on hit).
-    Includes `.git` (refs, index and objects) so branches/commits survive.
+    Raw uncompressed tar lives in a `TemporaryDirectory` (auto-cleaned); compressed
+    `.tar.zst` is written into `dest_dir` for caller upload and temp-dir cleanup.
     """
-    Path(scratch_dir).mkdir(parents=True, exist_ok=True, mode=0o700)
-    fd, tar_name = tempfile.mkstemp(prefix="ws-", suffix=".tar", dir=str(scratch_dir))
-    os.close(fd)
-    tar_path = Path(tar_name)
-    out_path = tar_path.with_suffix(".tar.zst")
-    try:
-        with tarfile.open(tar_path, mode="w", format=tarfile.PAX_FORMAT) as tf:
+    import tempfile as _tf
+
+    ddir = Path(dest_dir)
+    ddir.mkdir(parents=True, exist_ok=True)
+    needles = _forbidden_patterns(run_token)
+    _fd, arc_name = tempfile.mkstemp(prefix="ws-arc-", suffix=".tar.zst", dir=str(ddir))
+    os.close(_fd)
+    arc_path = Path(arc_name)
+    manifest: list[dict[str, Any]] = []
+    with _tf.TemporaryDirectory(prefix="ws-raw-", dir=str(ddir)) as raw_tmp:
+        raw_path = Path(raw_tmp) / "ws.tar"
+        with tarfile.open(raw_path, "w", format=tarfile.PAX_FORMAT) as tf:
             manifest = _add_tree_to_tar(
                 tf,
                 Path(workspace_dir),
-                arc_prefix=".",
+                arc_prefix="",
                 exclude_dir_names=SNAPSHOT_EXCLUDED_DIR_NAMES,
                 exclude_session_locks=False,
-                forbidden_needles=_forbidden_patterns(run_token),
+                forbidden_needles=needles,
+                exclude_rel_dirs=exclude_rel_dirs,
             )
-        _compress_tar_to_archive(tar_path, out_path)
-        tar_path.unlink(missing_ok=True)
-        return BuiltArchive(
-            path=out_path,
-            sha256=_sha256_file(out_path),
-            size_bytes=out_path.stat().st_size,
-            file_manifest=manifest,
-        )
-    finally:
-        tar_path.unlink(missing_ok=True)
+        _compress_tar_to_archive(raw_path, arc_path)
+    if arc_path.stat().st_size > max_bytes:
+        with open(arc_path, "wb"):
+            pass
+        raise UnsafeSnapshotError("Workspace archive exceeds max size.")
+    return BuiltArchive(
+        path=arc_path,
+        sha256=_sha256_file(arc_path),
+        size_bytes=arc_path.stat().st_size,
+        file_manifest=manifest,
+    )
 
 
 def build_session_archive(
-    sessions_root: Path,
+    sessions_root: Path | str,
     daemon_session_id: str,
-    scratch_dir: Path,
+    dest_dir: Path | str,
     *,
     run_token: str = "",
 ) -> BuiltArchive:
-    """Build `.tar.zst` of `sessions/<daemon_session_id>/` prefixed by that id."""
-    if not is_valid_daemon_session_id(daemon_session_id):
-        raise UnsafeSnapshotError("daemon_session_id is not a 12-hex session id.")
-    src = Path(sessions_root) / daemon_session_id
-    Path(scratch_dir).mkdir(parents=True, exist_ok=True, mode=0o700)
-    fd, tar_name = tempfile.mkstemp(prefix="ss-", suffix=".tar", dir=str(scratch_dir))
-    os.close(fd)
-    tar_path = Path(tar_name)
-    out_path = tar_path.with_suffix(".tar.zst")
-    try:
-        with tarfile.open(tar_path, mode="w", format=tarfile.PAX_FORMAT) as tf:
-            manifest = _add_tree_to_tar(
+    """Build `.tar.zst` of ONLY `<sessions_root>/<daemon_session_id>` (never whole config)."""
+    import tempfile as _tf
+
+    if not is_hex_session_id(daemon_session_id):
+        raise UnsafeSnapshotError("Invalid daemon session id.")
+    sess_dir = Path(sessions_root) / daemon_session_id
+    ddir = Path(dest_dir)
+    ddir.mkdir(parents=True, exist_ok=True)
+    _fd, arc_name = tempfile.mkstemp(prefix="ss-arc-", suffix=".tar.zst", dir=str(ddir))
+    os.close(_fd)
+    arc_path = Path(arc_name)
+    needles = _forbidden_patterns(run_token)
+    with _tf.TemporaryDirectory(prefix="ss-raw-", dir=str(ddir)) as raw_tmp:
+        raw_path = Path(raw_tmp) / "session.tar"
+        with tarfile.open(raw_path, "w", format=tarfile.PAX_FORMAT) as tf:
+            _add_tree_to_tar(
                 tf,
-                src,
+                sess_dir,
                 arc_prefix=daemon_session_id,
                 exclude_dir_names=frozenset(),
                 exclude_session_locks=True,
-                forbidden_needles=_forbidden_patterns(run_token),
+                forbidden_needles=needles,
             )
-        _compress_tar_to_archive(tar_path, out_path)
-        tar_path.unlink(missing_ok=True)
-        return BuiltArchive(
-            path=out_path,
-            sha256=_sha256_file(out_path),
-            size_bytes=out_path.stat().st_size,
-            file_manifest=manifest,
-        )
-    finally:
-        tar_path.unlink(missing_ok=True)
+        _compress_tar_to_archive(raw_path, arc_path)
+    return BuiltArchive(
+        path=arc_path,
+        sha256=_sha256_file(arc_path),
+        size_bytes=arc_path.stat().st_size,
+        file_manifest=[],
+    )
 
 
 def restore_session_transcript_archive(
-    archive_path: Path,
-    config_dir: Path,
+    archive_path: Path | str,
+    config_dir: Path | str,
     prior_daemon_session_id: str,
     *,
-    run_token: str = "",
-    scratch_dir: Path,
+    run_token: str,
+    scratch_dir: Path | str | None = None,
 ) -> bool:
-    """Stage-verify-and-place session transcript dir into `config_dir()/sessions`.
+    """Restore a prior daemon transcript non-destructively into `sessions/<prior_id>`.
 
-    Returns True only when extracted dir is the single `<prior_id>/` directory
-    and `session_activity` finds real transcript/mail activity (RFC §3.2 step 4).
+    Extracts and verifies into an isolated `TemporaryDirectory` first; only after
+    validation copies regular files into the destination session directory (never
+    rmtree/unlink/replace on sessions/, so existing local state is untouched).
     """
+    import shutil as _shutil
+    import tempfile as _tf
+
     from local_operator.session.retention import session_activity
 
-    if not is_valid_daemon_session_id(prior_daemon_session_id):
+    if not is_hex_session_id(prior_daemon_session_id):
         return False
-    Path(scratch_dir).mkdir(parents=True, exist_ok=True, mode=0o700)
-    staging = Path(tempfile.mkdtemp(prefix="sess-restore-", dir=str(scratch_dir)))
-    try:
-        safe_extract_archive(archive_path, staging, run_token=run_token)
-        entries = [p for p in staging.iterdir() if not p.name.startswith(".")]
+    scratch_base = Path(scratch_dir or (Path(config_dir) / "tmp"))
+    scratch_base.mkdir(parents=True, exist_ok=True)
+    with _tf.TemporaryDirectory(prefix="sess-restore-", dir=str(scratch_base)) as staging:
+        staging_root = Path(staging) / "extract"
+        staging_root.mkdir(mode=0o700)
+        safe_extract_archive(archive_path, staging_root, run_token=run_token)
+        children = [p for p in staging_root.iterdir() if p.name != "__MACOSX"]
         if (
-            len(entries) != 1
-            or entries[0].name != prior_daemon_session_id
-            or not entries[0].is_dir()
+            len(children) != 1
+            or children[0].name != prior_daemon_session_id
+            or not children[0].is_dir()
         ):
             return False
-        if session_activity(entries[0]) is None:
+        staged_sess = children[0]
+        if session_activity(staged_sess) is None:
             return False
-        sessions_dir = Path(config_dir) / "sessions"
-        sessions_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        dest = sessions_dir / prior_daemon_session_id
-        if dest.exists():
-            shutil.rmtree(dest)
-        shutil.move(str(entries[0]), str(dest))
+        dest = Path(config_dir) / "sessions" / prior_daemon_session_id
+        dest.mkdir(parents=True, exist_ok=True, mode=0o700)
+        for cur, _dirs, files in os.walk(staged_sess):
+            rel = Path(cur).relative_to(staged_sess)
+            out_dir = dest / rel
+            out_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            for fname in files:
+                src_f = Path(cur) / fname
+                if src_f.is_symlink() or not src_f.is_file():
+                    continue
+                _shutil.copyfile(src_f, out_dir / fname)
         return session_activity(dest) is not None
-    except UnsafeSnapshotError:
-        return False
-    finally:
-        shutil.rmtree(staging, ignore_errors=True)
 
 
-def verify_file_manifest(workspace_dir: Path, manifest: Any) -> bool:
-    """Check optional bootstrap file manifest entries exist with matching sha256/size."""
-    if manifest is None:
+def verify_file_manifest(root: Path | str, manifest: Any) -> bool:
+    """Verify extracted workspace file sizes/hashes against the snapshot manifest."""
+    if not isinstance(manifest, list):
         return True
-    entries = (
-        manifest
-        if isinstance(manifest, list)
-        else (manifest.get("files") if isinstance(manifest, dict) else None)
-    )
-    if not isinstance(entries, list):
-        return True
-    root = Path(workspace_dir).resolve()
-    for row in entries:
-        if not isinstance(row, dict) or not isinstance(row.get("path"), str):
+    root = Path(root)
+    for row in manifest:
+        if not isinstance(row, Mapping):
             return False
-        try:
-            parts = _safe_member_parts(row["path"])
-        except UnsafeSnapshotError:
+        rel = row.get("path")
+        if not isinstance(rel, str) or not rel:
             return False
-        rel = PurePosixPath(*parts)
-        s = str(rel)
-        if s.startswith(".") and s.split("/", 1)[-1] in SNAPSHOT_EXCLUDED_DIR_NAMES:
+        pure = PurePosixPath(rel)
+        parts = pure.parts[1:] if pure.parts and pure.parts[0] == "workspace" else pure.parts
+        # Compare `size` only when explicitly supplied; skip regenerable cache dirs
+        # by name part (not glob pattern), never `__pycache__` inside user `.venv`.
+        if any(part in SNAPSHOT_EXCLUDED_DIR_NAMES for part in parts):
             continue
-        target = root.joinpath(*parts)
-        if not target.is_file():
+        rel_clean = "/".join(parts)
+        if not rel_clean or rel_clean.endswith(".lock"):
+            continue
+        target = root / rel_clean
+        if target.is_symlink() or not target.is_file():
             return False
-        if isinstance(row.get("size"), int) and target.stat().st_size != row["size"]:
+        size = row.get("size")
+        if size is not None and target.stat().st_size != int(size):
             return False
+        expected_sha = row.get("sha256")
+        if isinstance(expected_sha, str) and expected_sha:
+            import hmac as _hmac
+
+            if not _hmac.compare_digest(_sha256_file(target), expected_sha.lower()):
+                return False
     return True
 
 
@@ -959,19 +1003,21 @@ def _probe_same_uid_cannot_read_supervisor_proc() -> dict[str, Any]:
     return {"same_uid_proc_read_blocked": False}
 
 
-def _probe_task_role_zero_permissions() -> dict[str, Any]:
-    """Assert ECS task role credentials (169.254.170.2) grant no S3 write/IAM.
-
-    Uses ProxyHandler({}) so ambient HTTP_PROXY can never redirect link-local
-    metadata requests. When the ECS relative URI env is unset (local tests),
-    records `not_ecs_task` without contacting link-local.
-    """
+def _probe_task_role_zero_permissions(*, run_token: str) -> dict[str, Any]:
+    """Verify task IAM role has ZERO permissions (S3 PutObject + SSM GetParameter denied)."""
     rel_uri = os.environ.get("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "").strip()
     if not rel_uri:
         return {"task_role_checked": False, "reason": "no_ecs_credentials_uri"}
     if not rel_uri.startswith("/"):
         raise IsolationProbeError("ECS credentials relative URI malformed.")
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    # ProxyHandler({}) disables ambient HTTP_PROXY so metadata calls never leave link-local,
+    # and no-redirect handler prevents redirecting credentials to a third-party host.
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
     with opener.open(f"http://169.254.170.2{rel_uri}", timeout=4) as resp:
         creds = json.loads(resp.read(65536).decode("utf-8"))
     if (
@@ -980,16 +1026,17 @@ def _probe_task_role_zero_permissions() -> dict[str, Any]:
         or not creds.get("SecretAccessKey")
     ):
         raise IsolationProbeError("ECS task credentials endpoint did not return credentials.")
+    region = os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION") or "ca-central-1"
     try:
         import boto3  # type: ignore[import-not-found]
         from botocore.exceptions import ClientError  # type: ignore[import-not-found]
     except ImportError:
-        return {"task_role_checked": True, "boto3_available": False}
+        return {"task_role_checked": True, "boto3_available": False, "region": region}
     session = boto3.Session(
         aws_access_key_id=creds["AccessKeyId"],
         aws_secret_access_key=creds["SecretAccessKey"],
         aws_session_token=creds.get("Token"),
-        region_name="ca-central-1",
+        region_name=region,
     )
     denied_codes = {"AccessDenied", "AccessDeniedException", "UnauthorizedOperation", "403"}
     s3 = session.client("s3")
@@ -998,11 +1045,23 @@ def _probe_task_role_zero_permissions() -> dict[str, Any]:
     except ClientError as exc:
         code = str((exc.response.get("Error") or {}).get("Code", ""))
         if code not in denied_codes:
-            # e.g. NoSuchBucket would mean IAM ALLOWED PutObject!
-            raise IsolationProbeError("Task role S3 PutObject probe was not IAM-denied.") from None
+            raise IsolationProbeError(
+                "Task role S3 PutObject probe was not AccessDenied."
+            ) from None
     else:
-        raise IsolationProbeError("Task role performed an unpresigned S3 PutObject.")
-    return {"task_role_checked": True, "s3_put_object_denied": True}
+        raise IsolationProbeError("Task role unexpectedly allowed S3 PutObject.")
+    ssm = session.client("ssm")
+    try:
+        ssm.get_parameter(Name="/radient/prod/run-token-probe")
+    except ClientError as exc:
+        code = str((exc.response.get("Error") or {}).get("Code", ""))
+        if code not in denied_codes:
+            raise IsolationProbeError(
+                "Task role SSM GetParameter probe was not AccessDenied."
+            ) from None
+    else:
+        raise IsolationProbeError("Task role unexpectedly allowed SSM GetParameter.")
+    return {"task_role_checked": True, "boto3_available": True, "region": region}
 
 
 def run_isolation_probes(
@@ -1064,7 +1123,7 @@ def run_isolation_probes(
 
     report.update(_probe_same_uid_cannot_read_supervisor_proc())
     if probe_aws:
-        report.update(_probe_task_role_zero_permissions())
+        report.update(_probe_task_role_zero_permissions(run_token=run_token))
 
     from local_operator.tunnels.gateway import OriginVerifier
 
@@ -1112,103 +1171,299 @@ def run_image_probes_strict(
     *,
     probes_python: str | None = None,
     probes_script: str | None = None,
-    scratch_dir: Path | None = None,
-    timeout_s: float = 180.0,
-    platform: str | None = None,
+    scratch_dir: Path | str | None = None,
+    token_parameter_arn: str | None = None,
 ) -> dict[str, Any]:
-    """Invoke the image's `/opt/probe/bin/python /opt/probe/probes.py` one-shot gate.
+    """Run `/opt/probe/probes.py` via `--key-fd`; require rc 0, no failures, required probes.
 
-    Passes the run token over an inherited pipe fd (`--key-fd`), never argv or
-    child env; runs with a minimal clean env containing NO `PYTHONPATH` or token.
-    Fails closed (`IsolationProbeError`) on Linux if interpreter/script is absent,
-    on timeout, non-zero `PROBE_RC`, unreadable JSON, or non-empty `failed` list.
+    Paths come ONLY from explicit kwargs (never ambient `LOP_CLOUD_PROBES_PYTHON`/
+    `SCRIPT` env), defaulting to baked image paths. Child env carries minimal system
+    vars plus ECS credentials endpoint + region (probe 4a needs them), NEVER
+    `LOP_RUN_TOKEN`, `RADIENT_API_KEY` or static AWS keys; token goes on `--key-fd`.
     """
-    plat = platform if platform is not None else sys.platform
-    py = probes_python or os.environ.get("LOP_CLOUD_PROBES_PYTHON") or "/opt/probe/bin/python"
-    script = probes_script or os.environ.get("LOP_CLOUD_PROBES_SCRIPT") or "/opt/probe/probes.py"
-    is_linux = plat.startswith("linux")
-    explicit_override = bool(
-        probes_python or probes_script or os.environ.get("LOP_CLOUD_PROBES_SCRIPT")
-    )
+    import subprocess
+
+    is_linux = sys.platform.startswith("linux")
+    explicit_override = bool(probes_python or probes_script)
     if not is_linux and not explicit_override:
         return {"skipped_non_linux": True}
-    if not Path(py).is_file() or not os.access(py, os.X_OK):
-        raise IsolationProbeError("probes.py interpreter missing or not executable.")
-    if not Path(script).is_file():
-        raise IsolationProbeError("probes.py script missing on runner image.")
 
-    scratch = Path(scratch_dir or (Path(tempfile.gettempdir()) / "lop-cloud-probes"))
+    py = probes_python or "/opt/probe/bin/python"
+    script = probes_script or "/opt/probe/probes.py"
+    if not os.path.exists(py):
+        raise IsolationProbeError(f"Probe python interpreter missing ({py}).")
+    if not os.path.isfile(script):
+        raise IsolationProbeError(f"Image probes.py missing ({script}).")
+
+    arn = (
+        token_parameter_arn
+        if token_parameter_arn is not None
+        else str(os.environ.get("LOP_RUN_TOKEN_PARAMETER_ARN") or "")
+    ).strip()
+    argv = [py, script]
+    if arn:
+        argv += ["--token-parameter-arn", arn]
+
+    scratch = Path(scratch_dir or (Path(os.environ.get("TMPDIR") or "/tmp") / "lop-probes"))
     scratch.mkdir(parents=True, exist_ok=True, mode=0o700)
-    out_path = scratch / f"probes-{uuid.uuid4().hex}.json"
-    rfd, wfd = os.pipe()
-    try:
-        token_bytes = run_token.encode("utf-8")
-        view = memoryview(token_bytes)
-        while view:
-            n = os.write(wfd, view)
-            view = view[n:]
-        os.close(wfd)
-        wfd = -1
-        child_env = {
-            "PATH": "/opt/lop/bin:/usr/local/bin:/usr/bin:/bin",
-            "HOME": str(scratch),
-            "LANG": "C.UTF-8",
-            "LC_ALL": "C.UTF-8",
-            "PYTHONDONTWRITEBYTECODE": "1",
-        }
-        argv = [
-            py,
-            "-B",
-            script,
-            "--out",
-            str(out_path),
-            "--key-fd",
-            str(rfd),
-            "--key-prefix-chars",
-            "0",
-        ]
-        proc = subprocess.run(
-            argv,
-            pass_fds=(rfd,),
-            env=child_env,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=timeout_s,
-            check=False,
-        )
-        rc = int(proc.returncode)
-    except subprocess.TimeoutExpired as exc:
-        raise IsolationProbeError("Image probes.py strict gate timed out.") from exc
-    finally:
+    with tempfile.TemporaryDirectory(prefix="probes-", dir=str(scratch)) as probe_tmp:
+        out_path = Path(probe_tmp) / "probes.json"
+        key_r, key_w = os.pipe()
         try:
-            os.close(rfd)
-        except OSError:
-            pass
-        if wfd >= 0:
+            os.write(key_w, run_token.encode("utf-8"))
+        finally:
+            os.close(key_w)
+        child_env = {
+            "PATH": "/opt/probe/bin:/usr/local/bin:/usr/bin:/bin",
+            "HOME": str(scratch),
+            "TMPDIR": str(scratch),
+            "LANG": "C.UTF-8",
+        }
+        for passthrough in (
+            "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+            "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+            "AWS_REGION",
+            "AWS_DEFAULT_REGION",
+        ):
+            val = os.environ.get(passthrough)
+            if val and val.strip():
+                child_env[passthrough] = val
+        try:
+            proc = subprocess.run(
+                [*argv, "--out", str(out_path), "--key-fd", str(key_r)],
+                pass_fds=(key_r,),
+                env=child_env,
+                capture_output=True,
+                text=True,
+                timeout=120,
+                check=False,
+            )
+        finally:
             try:
-                os.close(wfd)
+                os.close(key_r)
             except OSError:
                 pass
-
-    try:
-        report = json.loads(out_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        out_path.unlink(missing_ok=True)
-        raise IsolationProbeError("Image probes.py did not write a valid report.") from exc
-    finally:
-        out_path.unlink(missing_ok=True)
-    failed = report.get("failed") if isinstance(report, dict) else None
+        try:
+            report = json.loads(out_path.read_text(encoding="utf-8")) if out_path.is_file() else {}
+        except (ValueError, OSError):
+            report = {}
     probes = report.get("probes") if isinstance(report, dict) else None
+    failed = report.get("failed") if isinstance(report, dict) else ["unreadable"]
+    passed_names = {
+        str(p.get("name")) for p in (probes or []) if isinstance(p, dict) and p.get("pass") is True
+    }
+    required_names = {"4a_creds_endpoint", "4f_no_ps", "4g_git_wrapper"}
     if (
-        rc != 0
-        or not isinstance(failed, list)
+        proc.returncode != 0
         or failed
         or not isinstance(probes, list)
         or len(probes) < 7
+        or not required_names.issubset(passed_names)
     ):
         names = [str(x) for x in failed] if isinstance(failed, list) else ["unreadable"]
-        raise IsolationProbeError(f"Image probes.py strict gate failed (rc={rc}, failed={names}).")
-    return {"image_probes_passed": True, "probe_count": len(probes), "failed": []}
+        missing = sorted(required_names - passed_names)
+        raise IsolationProbeError(
+            f"Image probes.py strict gate failed (rc={proc.returncode}, "
+            f"failed={names}, missing={missing})."
+        )
+    return {
+        "image_probes_passed": True,
+        "probe_count": len(probes),
+        "failed": [],
+        "required_probes_passed": sorted(required_names),
+    }
+
+
+# -- Repository workspace clone (P4 / brief M1) --------------------------------
+
+_REPO_URL_SLUG_RE = re.compile(r"^[A-Za-z0-9._-]{1,100}/[A-Za-z0-9._-]{1,100}(?:\.git)?$")
+_REPO_DIRNAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,100}$")
+_HEX_40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+_SAFE_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$")
+
+
+def validate_repo_clone_url(raw_url: str) -> str:
+    """Validate an untrusted repo URL down to exact ``https://github.com/<owner>/<repo>.git``.
+
+    Refuses non-HTTPS, non-github hosts (incl. IP literals and lookalikes), userinfo
+    (``@``), ports other than none/443, query/fragment, and whitespace/control chars.
+    A bare ``owner/repo`` slug maps to its canonical ``github.com`` HTTPS URL.
+    """
+    raw = (raw_url or "").strip()
+    if not raw or any(ord(c) <= 32 or ord(c) == 127 or c == "\\" for c in raw):
+        raise RunnerBootError("Repository URL is invalid.")
+    if _REPO_URL_SLUG_RE.fullmatch(raw) and "://" not in raw:
+        slug = raw[:-4] if raw.endswith(".git") else raw
+        parts = slug.split("/")
+        if parts[0] in (".", "..") or parts[1] in (".", ".."):
+            raise RunnerBootError("Repository URL is invalid.")
+        if parts[0].startswith(".") or parts[1].startswith("."):
+            raise RunnerBootError("Repository URL is invalid.")
+        return f"https://github.com/{slug}.git"
+    try:
+        u = urllib.parse.urlsplit(raw)
+    except ValueError:
+        raise RunnerBootError("Repository URL is invalid.") from None
+    if (
+        u.scheme != "https"
+        or (u.hostname or "").lower() != "github.com"
+        or u.username is not None
+        or u.password is not None
+        or "@" in u.netloc
+        or u.query
+        or u.fragment
+        or u.port not in (None, 443)
+    ):
+        raise RunnerBootError(
+            "Repository URL must be a public https://github.com/<owner>/<repo> URL."
+        )
+    segs = [s for s in u.path.split("/") if s]
+    if len(segs) != 2:
+        raise RunnerBootError("Repository URL must name one owner and one repository.")
+    owner, name = segs[0], segs[1]
+    if name.endswith(".git"):
+        name = name[:-4]
+    if (
+        not _REPO_DIRNAME_RE.fullmatch(owner)
+        or not _REPO_DIRNAME_RE.fullmatch(name)
+        or owner.startswith(".")
+        or name.startswith(".")
+    ):
+        raise RunnerBootError("Repository URL path segments are invalid.")
+    return f"https://github.com/{owner}/{name}.git"
+
+
+def repo_target_dirname(repo_url: str) -> str:
+    """Directory name under ``<workspace>/`` for an ALREADY-validated ``repo_url``.
+
+    ``clone_repository_into_workspace`` runs ``url_validator`` first (defaulting to
+    ``validate_repo_clone_url``); re-running the public GitHub URL policy here would
+    reject the injected validator's local mirror path in tests and offline setups.
+    """
+    clean = repo_url.rstrip("/")
+    name = clean.rsplit("/", 1)[-1]
+    if name.endswith(".git"):
+        name = name[:-4]
+    if not _REPO_DIRNAME_RE.fullmatch(name) or name.startswith(".") or name in (".", ".."):
+        raise RunnerBootError("Repository directory name is invalid.")
+    return name
+
+
+def extract_repo_spec(bootstrap: Mapping[str, Any], env: Mapping[str, str]) -> tuple[str, str]:
+    """Resolve ``(repo_url, repo_sha_or_ref)`` from bootstrap metadata or task env."""
+    candidates: list[Any] = [bootstrap]
+    for k in ("session_config", "session", "run", "metadata"):
+        sub = bootstrap.get(k) if isinstance(bootstrap, Mapping) else None
+        if isinstance(sub, Mapping):
+            candidates.append(sub)
+    repo_url = ""
+    repo_sha = ""
+    for c in candidates:
+        for uk in ("repo_url", "repoUrl"):
+            v = c.get(uk)
+            if isinstance(v, str) and v.strip() and not repo_url:
+                repo_url = v.strip()
+        for sk in ("repo_sha", "repo_ref", "repo_branch"):
+            v = c.get(sk)
+            if isinstance(v, str) and v.strip() and not repo_sha:
+                repo_sha = v.strip()
+    if not repo_url:
+        env_url = str(env.get("LOP_CLOUD_REPO_URL") or "").strip()
+        repo_url = env_url
+    if not repo_sha:
+        repo_sha = str(env.get("LOP_CLOUD_REPO_SHA") or env.get("LOP_CLOUD_REPO_REF") or "").strip()
+    return repo_url, repo_sha
+
+
+def clone_repository_into_workspace(
+    repo_url: str,
+    repo_sha: str,
+    workspace_root: Path | str,
+    *,
+    git_bin: str = "git",
+    url_validator: Callable[[str], str] = validate_repo_clone_url,
+    timeout_s: float = 180.0,
+) -> Path:
+    """Shallow-clone ``repo_url`` into ``<workspace>/<repo>`` idempotently.
+
+    Runs ``git`` by name through ``PATH`` (so the allowlist ``git-wrapper.sh``
+    applies) with ``shell=False``, ``GIT_TERMINAL_PROMPT=0``, ``GIT_ASKPASS`` disabled,
+    a clean env containing NO ``LOP_RUN_TOKEN``/``RADIENT_API_KEY``/AWS credentials,
+    and argv values that never begin with ``-``. An existing ``.git`` directory is
+    reused without wiping or re-cloning over existing work.
+    """
+    import subprocess as _sp
+
+    url = url_validator(repo_url)
+    clean_sha = (repo_sha or "").strip()
+    if clean_sha and not _HEX_40_RE.fullmatch(clean_sha):
+        if (
+            not _SAFE_REF_RE.fullmatch(clean_sha)
+            or clean_sha.startswith("-")
+            or ".." in clean_sha
+            or "@" in clean_sha
+            or clean_sha.endswith(".lock")
+        ):
+            raise RunnerBootError("Repository ref is invalid.")
+    target = Path(workspace_root) / repo_target_dirname(url)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if (target / ".git").is_dir():
+        return target
+
+    child_env = {
+        "PATH": str(os.environ.get("PATH") or "/usr/local/bin:/usr/bin:/bin"),
+        "HOME": str(Path(workspace_root)),
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_ASKPASS": "/usr/bin/false",
+        "GIT_SSH_COMMAND": "/usr/bin/false",
+        "GIT_CONFIG_SYSTEM": "/dev/null",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_PAGER": "cat",
+        "GIT_LFS_SKIP_SMUDGE": "1",
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+    }
+    for bad in ("LOP_RUN_TOKEN", "RADIENT_API_KEY"):
+        child_env.pop(bad, None)
+
+    def _run_git(argv: list[str]) -> int:
+        if git_bin.startswith("-"):
+            raise RunnerBootError("git binary path is invalid.")
+        proc = _sp.run(
+            [git_bin, *argv],
+            cwd=str(Path(workspace_root)),
+            env=child_env,
+            stdin=_sp.DEVNULL,
+            stdout=_sp.PIPE,
+            stderr=_sp.PIPE,
+            shell=False,
+            timeout=timeout_s,
+            check=False,
+        )
+        return int(proc.returncode)
+
+    is_commit_sha = bool(clean_sha and _HEX_40_RE.fullmatch(clean_sha))
+    branch_ref = "" if (not clean_sha or is_commit_sha) else clean_sha
+    argv = ["clone", "--depth", "1", "--no-tags"]
+    if branch_ref:
+        argv += ["--branch", branch_ref, "--single-branch"]
+    # url and target both start with https:// or / and never begin with '-'.
+    assert not url.startswith("-") and not str(target).startswith("-")
+    argv += [url, str(target)]
+
+    rc = _run_git(argv)
+    if rc != 0:
+        raise RunnerBootError("Repository clone failed; refusing to start in an empty workspace.")
+    if is_commit_sha:
+        rc_co = _run_git(["-C", str(target), "checkout", "--detach", clean_sha])
+        if rc_co != 0:
+            rc_fetch = _run_git(["-C", str(target), "fetch", "--depth", "1", "origin", clean_sha])
+            if rc_fetch == 0:
+                rc_co = _run_git(["-C", str(target), "checkout", "--detach", "FETCH_HEAD"])
+        if rc_co != 0:
+            raise RunnerBootError("Requested repository commit checkout failed.")
+    return target
 
 
 class StripSetCookieMiddleware:
@@ -1343,6 +1598,12 @@ class CloudRunnerSupervisor:
         self._skip_bootstrap_env = skip_bootstrap_env
 
         self.state = SupervisorState()
+        self._mirror_seq: int = 0
+        self._seen_turn_end_keys: set[str] = set()
+        self.repo_cwd: Path | None = None
+        self.repo_clone_error: str | None = None
+        self._repo_url: str = ""
+        self._repo_sha: str = ""
         self.origin = ""
         self._run_token: str = ""
         self._mobile_password: str = ""
@@ -1444,7 +1705,12 @@ class CloudRunnerSupervisor:
         return None
 
     async def _download_snapshot_archive(
-        self, *, kind: str, snapshot_id: str | None, sha256: str | None
+        self,
+        *,
+        kind: str,
+        snapshot_id: str | None,
+        sha256: str | None,
+        dest_override: Path | None = None,
     ) -> Path | None:
         """Fetch presigned GET URL and verify sha256; None on any failure."""
         body: dict[str, Any] = {"op": "get", "kind": kind}
@@ -1459,7 +1725,11 @@ class CloudRunnerSupervisor:
             return None
         scratch = self.workspace_root / "tmp" / "snapshots"
         scratch.mkdir(parents=True, exist_ok=True, mode=0o700)
-        dest = scratch / f"{kind}-{uuid.uuid4().hex}.tar.zst"
+        dest = (
+            Path(dest_override)
+            if dest_override is not None
+            else scratch / f"{kind}-{uuid.uuid4().hex}.tar.zst"
+        )
 
         def _get() -> bool:
             # Never send run bearer to S3 presigned URL; fresh cookie-free client.
@@ -1475,10 +1745,12 @@ class CloudRunnerSupervisor:
             return dest
         except Exception as exc:  # noqa: BLE001 — degrade to history_only/fresh, never crash boot
             logger.warning("snapshot download/verify failed for %s: %s", kind, type(exc).__name__)
-            dest.unlink(missing_ok=True)
             return None
 
     async def _step4_restore_snapshots(self, bootstrap: Mapping[str, Any]) -> str:
+        """Restore workspace + prior session transcript snapshots into isolated temp dirs."""
+        import tempfile as _tf
+
         session_config = bootstrap.get("session_config")
         session_config = session_config if isinstance(session_config, Mapping) else {}
         prior_raw = session_config.get("prior_daemon_session_id")
@@ -1490,57 +1762,58 @@ class CloudRunnerSupervisor:
         ws_sha = latest.get("workspace_sha256") or latest.get("sha256")
         sess_id = latest.get("session_snapshot_id")
         sess_sha = latest.get("session_sha256")
+        scratch = self.workspace_root / "tmp" / "snapshots"
+        scratch.mkdir(parents=True, exist_ok=True, mode=0o700)
 
         workspace_restored = False
         if ws_id:
-            archive = await self._download_snapshot_archive(
-                kind="workspace",
-                snapshot_id=str(ws_id) if ws_id else None,
-                sha256=str(ws_sha) if isinstance(ws_sha, str) else None,
-            )
-            if archive is not None:
-                try:
-                    self.workspace_root.mkdir(parents=True, exist_ok=True)
-                    await asyncio.to_thread(
-                        safe_extract_archive,
-                        archive,
-                        self.workspace_root,
-                        run_token=self._run_token,
-                    )
-                    manifest_ok = verify_file_manifest(
-                        self.workspace_root,
-                        latest.get("file_manifest") or latest.get("manifest"),
-                    )
-                    workspace_restored = bool(manifest_ok)
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning("workspace snapshot extract refused: %s", type(exc).__name__)
-                    workspace_restored = False
-                finally:
-                    archive.unlink(missing_ok=True)
+            with _tf.TemporaryDirectory(prefix="ws-dl-", dir=str(scratch)) as dl_tmp:
+                archive = await self._download_snapshot_archive(
+                    kind="workspace",
+                    snapshot_id=str(ws_id) if ws_id else None,
+                    sha256=str(ws_sha) if isinstance(ws_sha, str) else None,
+                    dest_override=Path(dl_tmp) / "workspace.tar.zst",
+                )
+                if archive is not None:
+                    try:
+                        self.workspace_root.mkdir(parents=True, exist_ok=True)
+                        await asyncio.to_thread(
+                            safe_extract_archive,
+                            archive,
+                            self.workspace_root,
+                            run_token=self._run_token,
+                        )
+                        manifest_ok = verify_file_manifest(
+                            self.workspace_root,
+                            latest.get("file_manifest") or latest.get("manifest"),
+                        )
+                        workspace_restored = bool(manifest_ok)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("workspace snapshot extract refused: %s", type(exc).__name__)
+                        workspace_restored = False
 
         transcript_restored = False
         if prior_id and sess_id and sess_sha:
-            archive = await self._download_snapshot_archive(
-                kind="session",
-                snapshot_id=str(sess_id),
-                sha256=str(sess_sha),
-            )
-            if archive is not None:
-                try:
-                    scratch = self.workspace_root / "tmp" / "snapshots"
-                    transcript_restored = await asyncio.to_thread(
-                        restore_session_transcript_archive,
-                        archive,
-                        self.config_dir,
-                        prior_id,
-                        run_token=self._run_token,
-                        scratch_dir=scratch,
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning("session snapshot restore refused: %s", type(exc).__name__)
-                    transcript_restored = False
-                finally:
-                    archive.unlink(missing_ok=True)
+            with _tf.TemporaryDirectory(prefix="ss-dl-", dir=str(scratch)) as dl_tmp:
+                archive = await self._download_snapshot_archive(
+                    kind="session",
+                    snapshot_id=str(sess_id),
+                    sha256=str(sess_sha),
+                    dest_override=Path(dl_tmp) / "session.tar.zst",
+                )
+                if archive is not None:
+                    try:
+                        transcript_restored = await asyncio.to_thread(
+                            restore_session_transcript_archive,
+                            archive,
+                            self.config_dir,
+                            prior_id,
+                            run_token=self._run_token,
+                            scratch_dir=Path(dl_tmp) / "restore",
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("session snapshot restore refused: %s", type(exc).__name__)
+                        transcript_restored = False
 
         if prior_id and workspace_restored and transcript_restored:
             restore_state = "restored"
@@ -1817,14 +2090,19 @@ class CloudRunnerSupervisor:
         session_config = bootstrap.get("session_config") or {}
         if not isinstance(session_config, dict):
             session_config = {}
-        # Daemon start validation checks the 12-hex session id of the daemon's
-        # own minted sessions; `is_hex_session_id` is the exact 12-hex predicate.
+        default_cwd = str(self.repo_cwd or self.workspace_root)
+        bs_for_start = bootstrap
+        if self.repo_cwd is not None:
+            bs_for_start = dict(bootstrap)
+            sc_copy = dict(session_config)
+            sc_copy["cwd"] = str(self.repo_cwd)
+            bs_for_start["session_config"] = sc_copy
         daemon_session_id, resumed = await create_or_resume_daemon_session(
             loopback,
-            bootstrap=bootstrap,
+            bootstrap=bs_for_start,
             mobile_password=self._mobile_password,
             restore_state=self.state.restore_state,
-            default_cwd=str(self.workspace_root),
+            default_cwd=default_cwd,
             loopback_port=self.mobile_port,
         )
         self.state.daemon_session_id = daemon_session_id
@@ -1851,8 +2129,6 @@ class CloudRunnerSupervisor:
             if ok:
                 self.state.delivered_pending_ack.add(cid)
                 self.state.delivered_all.add(cid)
-                # Incremental ack batch so a crash mid-drain never leaves
-                # delivered commands unacked (RFC §3.2 L191).
                 await self._post_sync(
                     {
                         "cloud_session_id": self.state.cloud_session_id,
@@ -1863,15 +2139,11 @@ class CloudRunnerSupervisor:
                 )
                 self.state.delivered_pending_ack.clear()
                 self.state.active_turn = True
-                self.state.queue_depth = max(0, self.state.queue_depth)
 
-        # Report relay readiness only when `relay_connector.connected` is True
-        # (unless running under unit-test mocks where connector omitted).
         relay_ok = True
         if self.relay_connector is not None and self._start_servers:
             relay_ok = await self._wait_relay_ready(timeout_s=45.0)
         if not relay_ok and self.relay_connector is not None and self.relay_task is not None:
-            # A test double with no real task may still set `connected = True`.
             relay_ok = bool(getattr(self.relay_connector, "connected", False))
         if not relay_ok:
             raise RunnerBootError("Relay connector did not reach connected state.")
@@ -1884,16 +2156,18 @@ class CloudRunnerSupervisor:
         ):
             gateway.authorize()
 
-        ready_body = {
+        ready_body: dict[str, Any] = {
             "status": "ready",
             "cloud_session_id": self.state.cloud_session_id,
-            "daemon_session_id": daemon_session_id,
             "active_generation": self.state.active_generation,
             "restore_state": self.state.restore_state,
-            "last_mirror_cursor": self.state.last_mirror_cursor,
             "delivered_command_ids": sorted(self.state.delivered_all),
-            "mirror_committed": True,
+            "mirror_committed": bool(self.state.mirror_committed),
         }
+        if daemon_session_id:
+            ready_body["daemon_session_id"] = daemon_session_id
+        if isinstance(self.state.last_mirror_cursor, int):
+            ready_body["last_mirror_cursor"] = int(self.state.last_mirror_cursor)
         status = await self._post_sync(ready_body)
         if status == 401:
             self._revoke_now()
@@ -1903,16 +2177,76 @@ class CloudRunnerSupervisor:
         return daemon_session_id
 
     async def _post_sync(self, body: dict[str, Any]) -> int:
+        """POST `/sync` filtered to exact `CloudRunnerSyncRequest` wire keys and types."""
         if self.control is None:
             return 0
-        # Keep mirror payloads under the server's 512 KiB bound (§5.2 L302).
-        try:
-            encoded = json.dumps(body, ensure_ascii=False)
-            if len(encoded.encode("utf-8")) > 512 * 1024:
-                body = {k: v for k, v in body.items() if k != "messages"}
-        except (TypeError, ValueError):
-            body = {k: v for k, v in body.items() if k != "messages"}
-        status, _, _ = await self.control.post("sync", body, timeout=25.0)
+        allowed = {
+            "status",
+            "cloud_session_id",
+            "daemon_session_id",
+            "active_generation",
+            "restore_state",
+            "last_mirror_cursor",
+            "head_cursor",
+            "delivered_command_ids",
+            "mirror_committed",
+            "error_code",
+            "latest_snapshot",
+            "session_transcript_head_cursor",
+            "messages_tail",
+            "pending_queue",
+            "events",
+            "title",
+        }
+        clean: dict[str, Any] = {}
+        for k, v in body.items():
+            if k not in allowed:
+                continue
+            if k in ("daemon_session_id", "title", "status", "error_code", "restore_state"):
+                if v is None or v == "":
+                    continue
+                clean[k] = str(v)
+            elif k in ("last_mirror_cursor", "head_cursor", "session_transcript_head_cursor"):
+                if isinstance(v, int) and not isinstance(v, bool):
+                    clean[k] = int(v)
+                elif isinstance(v, str) and v.strip().lstrip("-").isdigit():
+                    clean[k] = int(v.strip())
+            elif k == "messages_tail":
+                if isinstance(v, list):
+                    tail = [m for m in v if isinstance(m, dict)]
+                    if tail:
+                        clean[k] = tail
+            elif k in ("delivered_command_ids", "pending_queue", "events"):
+                if isinstance(v, list) and v:
+                    clean[k] = v
+            else:
+                clean[k] = v
+
+        def _fits(payload: dict[str, Any]) -> bool:
+            try:
+                encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            except (TypeError, ValueError):
+                return False
+            return len(encoded) <= 480 * 1024
+
+        if not _fits(clean):
+            tail = clean.get("messages_tail")
+            clean.pop("messages_tail", None)
+            if isinstance(tail, list) and tail and _fits(clean):
+                # Binary search largest suffix of messages_tail that fits the budget.
+                lo, hi = 0, len(tail)
+                best: list[dict[str, Any]] = []
+                while lo <= hi:
+                    mid = (lo + hi) // 2
+                    cand = {**clean, "messages_tail": tail[mid:]}
+                    if _fits(cand):
+                        best = tail[mid:]
+                        hi = mid - 1
+                    else:
+                        lo = mid + 1
+                if best:
+                    clean["messages_tail"] = best
+        status, _, _ = await self.control.post("sync", clean, timeout=25.0)
         if status == 401:
             self._revoke_now()
         return int(status)
@@ -1958,16 +2292,42 @@ class CloudRunnerSupervisor:
 
     # -- Snapshot upload & mirror -------------------------------------------
 
+    def _workspace_config_excludes(self) -> frozenset[str]:
+        """Relative dir prefixes under `workspace_root` excluded from workspace archives.
+
+        Runner config lives under `<workspace>/config/local-operator`; archiving it
+        leaks runner config and dirties workspace snapshots on every config write.
+        """
+        try:
+            cfg_abs = self.config_dir.resolve()
+            ws_abs = self.workspace_root.resolve()
+        except OSError:
+            return frozenset()
+        if cfg_abs == ws_abs:
+            return frozenset({"config"})
+        if cfg_abs.is_relative_to(ws_abs):
+            rel = cfg_abs.relative_to(ws_abs).as_posix()
+            return frozenset({rel})
+        return frozenset()
+
     def _workspace_dirty(self) -> bool:
-        """Cheap mtime/size walk detecting workspace file deltas."""
+        """Cheap mtime/size walk detecting workspace file deltas (skips config subtree)."""
         root = self.workspace_root
+        excludes = self._workspace_config_excludes()
         current: dict[str, tuple[int, int]] = {}
         dirty = False
         count = 0
         for dirpath, dirnames, filenames in os.walk(root):
             rel_dir = Path(dirpath).relative_to(root)
-            # Prune heavy regenerable caches before descending.
-            dirnames[:] = sorted(d for d in dirnames if d not in SNAPSHOT_EXCLUDED_DIR_NAMES)
+            keep = []
+            for d in sorted(dirnames):
+                if d in SNAPSHOT_EXCLUDED_DIR_NAMES:
+                    continue
+                child_rel = (rel_dir / d).as_posix() if str(rel_dir) != "." else d
+                if child_rel in excludes or any(child_rel.startswith(p + "/") for p in excludes):
+                    continue
+                keep.append(d)
+            dirnames[:] = keep
             for name in sorted(filenames):
                 count += 1
                 if count > 50_000:
@@ -1987,7 +2347,51 @@ class CloudRunnerSupervisor:
         if set(current) != set(self._ws_mtimes):
             dirty = True
         self._ws_mtimes = current
-        return dirty or self.state.snapshot_dirty
+        return dirty
+
+    def _next_mirror_cursor_int(self) -> int:
+        """Monotonic positive int cursor for P3 `int64` mirror cursor fields."""
+        prev = self.state.last_mirror_cursor
+        base = int(prev) if isinstance(prev, int) and not isinstance(prev, bool) else 0
+        candidate = max(self._mirror_seq + 1, int(time.time() * 1000))
+        nxt = max(candidate, base + 1, 1)
+        self._mirror_seq = nxt
+        self.state.last_mirror_cursor = nxt
+        self.state.session_transcript_head_cursor = nxt
+        return nxt
+
+    async def _prepare_repo_workspace(self, bootstrap: Mapping[str, Any]) -> None:
+        """Clone requested repo after step-4 restore and before daemon start / prompt dispatch."""
+        repo_url, repo_sha = extract_repo_spec(bootstrap, self._env)
+        if not repo_url:
+            return
+        self._repo_url = repo_url
+        self._repo_sha = repo_sha
+        try:
+            target = await asyncio.to_thread(
+                clone_repository_into_workspace,
+                repo_url,
+                repo_sha,
+                self.workspace_root,
+            )
+        except Exception as exc:  # noqa: BLE001 — fail closed with safe coded reason
+            logger.warning("Repository clone refused/failed: %s", type(exc).__name__)
+            self.repo_clone_error = "repo_clone_failed"
+            if self.control is not None:
+                try:
+                    await self._post_sync(
+                        {
+                            "cloud_session_id": self.state.cloud_session_id,
+                            "active_generation": self.state.active_generation,
+                            "error_code": "invalid_request",
+                        }
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+            raise RunnerBootError(
+                "Repository clone failed; refusing to start cloud session without requested repo."
+            ) from None
+        self.repo_cwd = target
 
     async def _put_presigned_bytes(self, url: str, path: Path, size_bytes: int) -> bool:
         """PUT archive bytes to an S3 presigned URL (no bearer/cookie headers)."""
@@ -2054,82 +2458,76 @@ class CloudRunnerSupervisor:
         return snapshot_id
 
     async def _upload_snapshot_pair(self, *, force: bool = False) -> bool:
-        """Build, token-scan, upload and atomically commit workspace+session pair.
+        """Build + upload dirty snapshot pair inside a temp dir; sync pointer on success."""
+        import tempfile as _tf
 
-        Pointer `latest_snapshot` is committed in ONE `/runners/sync` ONLY after
-        every uploaded archive passed server `snapshot-complete` verification.
-        Refuses upload (returns False, never uploads) when pre-upload token scan
-        finds run-token or bearer JWT material (§3.2 L197).
-        """
-        if self.control is None:
+        if self.control is None or self.state.terminal:
             return False
         scratch = self.workspace_root / "tmp" / "snapshots"
-        ws_id: str | None = self.state.latest_snapshot_pair.get("workspace_snapshot_id")
-        ss_id: str | None = self.state.latest_snapshot_pair.get("session_snapshot_id")
-        ws_sha: str | None = self.state.latest_snapshot_pair.get("workspace_sha256")
-        ss_sha: str | None = self.state.latest_snapshot_pair.get("session_sha256")
+        scratch.mkdir(parents=True, exist_ok=True, mode=0o700)
 
-        need_ws = force or self._workspace_dirty() or ws_id is None
-        new_ws_id = ws_id
-        new_ws_sha = ws_sha
-        if need_ws:
-            try:
-                ws_built = await asyncio.to_thread(
-                    build_workspace_archive,
-                    self.workspace_root,
-                    scratch,
-                    run_token=self._run_token,
-                )
-            except UnsafeSnapshotError:
-                logger.warning("Workspace snapshot refused by pre-upload token scan.")
-                return False
-            try:
+        with _tf.TemporaryDirectory(prefix="up-pair-", dir=str(scratch)) as pair_tmp:
+            tmp_dir = Path(pair_tmp)
+            ws_id = self.state.latest_snapshot_pair.get("workspace_snapshot_id")
+            ws_sha: str | None = self.state.latest_snapshot_pair.get("workspace_sha256")
+            ss_id = self.state.latest_snapshot_pair.get("session_snapshot_id")
+            ss_sha: str | None = self.state.latest_snapshot_pair.get("session_sha256")
+
+            need_ws = force or self._workspace_dirty() or ws_id is None
+            new_ws_id = ws_id
+            new_ws_sha = ws_sha
+            if need_ws:
+                try:
+                    ws_built = await asyncio.to_thread(
+                        build_workspace_archive,
+                        self.workspace_root,
+                        tmp_dir,
+                        run_token=self._run_token,
+                        exclude_rel_dirs=self._workspace_config_excludes(),
+                    )
+                except UnsafeSnapshotError:
+                    logger.warning("Workspace snapshot refused by pre-upload token scan.")
+                    return False
                 uploaded = await self._upload_one_snapshot("workspace", ws_built)
-            finally:
-                ws_built.path.unlink(missing_ok=True)
-            if uploaded is None:
-                return False
-            new_ws_id, new_ws_sha = uploaded, ws_built.sha256
+                if uploaded is None:
+                    return False
+                new_ws_id, new_ws_sha = uploaded, ws_built.sha256
 
-        dsid = self.state.daemon_session_id
-        new_ss_id: str | None = ss_id
-        new_ss_sha: str | None = ss_sha
-        sessions_root = self.config_dir / "sessions"
-        session_dir = sessions_root / dsid if dsid else None
-        has_turns = False
-        if session_dir is not None and session_dir.is_dir():
-            if self.state.turn_counter > 0:
-                has_turns = True
-            else:
-                from local_operator.session.retention import session_activity
+            dsid = self.state.daemon_session_id
+            new_ss_id: str | None = ss_id
+            new_ss_sha: str | None = ss_sha
+            sessions_root = self.config_dir / "sessions"
+            session_dir = sessions_root / dsid if dsid else None
+            has_turns = False
+            if session_dir is not None and session_dir.is_dir():
+                if self.state.turn_counter > 0:
+                    has_turns = True
+                else:
+                    from local_operator.session.retention import session_activity
 
-                has_turns = session_activity(session_dir) is not None
+                    has_turns = session_activity(session_dir) is not None
 
-        if not (dsid and has_turns and is_hex_session_id(dsid)):
-            new_ss_id = None
-            new_ss_sha = None
-        if dsid and has_turns and is_hex_session_id(dsid):
-            try:
-                ss_built = await asyncio.to_thread(
-                    build_session_archive,
-                    sessions_root,
-                    dsid,
-                    scratch,
-                    run_token=self._run_token,
-                )
-            except UnsafeSnapshotError:
-                logger.warning("Session snapshot refused by pre-upload token scan.")
-                return False
-            try:
+            if not (dsid and has_turns and is_hex_session_id(dsid)):
+                new_ss_id = None
+                new_ss_sha = None
+            if dsid and has_turns and is_hex_session_id(dsid):
+                try:
+                    ss_built = await asyncio.to_thread(
+                        build_session_archive,
+                        sessions_root,
+                        dsid,
+                        tmp_dir,
+                        run_token=self._run_token,
+                    )
+                except UnsafeSnapshotError:
+                    logger.warning("Session snapshot refused by pre-upload token scan.")
+                    return False
                 uploaded_ss = await self._upload_one_snapshot("session", ss_built)
-            finally:
-                ss_built.path.unlink(missing_ok=True)
-            if uploaded_ss is None:
-                return False
-            new_ss_id, new_ss_sha = uploaded_ss, ss_built.sha256
-        else:
-            # Explicit null on zero turns (RFC §3.2 L197).
-            new_ss_id, new_ss_sha = None, None
+                if uploaded_ss is None:
+                    return False
+                new_ss_id, new_ss_sha = uploaded_ss, ss_built.sha256
+            else:
+                new_ss_id, new_ss_sha = None, None
 
         pair = {
             "workspace_snapshot_id": new_ws_id,
@@ -2137,17 +2535,20 @@ class CloudRunnerSupervisor:
             "workspace_sha256": new_ws_sha,
             "session_sha256": new_ss_sha,
         }
-        sync_body = {
+        sync_body: dict[str, Any] = {
             "cloud_session_id": self.state.cloud_session_id,
-            "daemon_session_id": dsid or None,
             "active_generation": self.state.active_generation,
             "restore_state": self.state.restore_state,
             "latest_snapshot": pair,
-            "session_transcript_head_cursor": self.state.session_transcript_head_cursor,
-            "last_mirror_cursor": self.state.last_mirror_cursor,
         }
-        if dsid and self.state.session_status == "running":
-            sync_body["status"] = "ready"
+        if dsid:
+            sync_body["daemon_session_id"] = dsid
+        if isinstance(self.state.session_transcript_head_cursor, int):
+            sync_body["session_transcript_head_cursor"] = int(
+                self.state.session_transcript_head_cursor
+            )
+        if isinstance(self.state.last_mirror_cursor, int):
+            sync_body["last_mirror_cursor"] = int(self.state.last_mirror_cursor)
         st_code = await self._post_sync(sync_body)
         if 200 <= st_code < 300:
             self.state.latest_snapshot_pair = pair
@@ -2155,14 +2556,17 @@ class CloudRunnerSupervisor:
             return True
         return False
 
-    async def _post_turn_mirror(self) -> None:
-        """Mirror compact transcript tail from loopback history on turn end."""
+    async def _post_turn_mirror(self) -> bool:
+        """Mirror passive `messages_tail` from loopback history on turn end.
+
+        Passive sync (no `status` key so P3 takes the mirror branch); `mirror_committed`
+        flips True ONLY after `/sync` answers 2xx.
+        """
         dsid = self.state.daemon_session_id
         if not dsid or self.control is None or self.state.supervisor_stopping:
-            return
+            return False
         loopback = self._ensure_loopback_client()
-        messages: list[Any] = []
-        cursor: str | int | None = None
+        messages: list[dict[str, Any]] = []
         try:
             resp = await loopback.get(
                 f"/api/sessions/{dsid}/history",
@@ -2173,35 +2577,34 @@ class CloudRunnerSupervisor:
             if resp.status_code == 200:
                 data = resp.json()
                 if isinstance(data, dict):
-                    raw_msgs = data.get("messages") or data.get("items") or data.get("entries")
-                    if isinstance(raw_msgs, list):
-                        messages = raw_msgs[-200:]
-                    cursor = (
-                        data.get("next_cursor")
-                        or data.get("cursor")
-                        or data.get("head_cursor")
-                        or data.get("last_cursor")
+                    raw_msgs = (
+                        data.get("messages_tail")
+                        or data.get("messages")
+                        or data.get("items")
+                        or data.get("entries")
                     )
+                    if isinstance(raw_msgs, list):
+                        messages = [m for m in raw_msgs[-200:] if isinstance(m, dict)]
         except (httpx.HTTPError, ValueError):
             pass
-        if cursor is not None:
-            self.state.last_mirror_cursor = cursor
-            self.state.session_transcript_head_cursor = cursor
-        self.state.mirror_committed = True
-        await self._post_sync(
-            {
-                "status": "ready",
-                "cloud_session_id": self.state.cloud_session_id,
-                "daemon_session_id": dsid,
-                "active_generation": self.state.active_generation,
-                "restore_state": self.state.restore_state,
-                "last_mirror_cursor": self.state.last_mirror_cursor,
-                "head_cursor": self.state.last_mirror_cursor,
-                "title": self.state.title or None,
-                "messages": messages,
-                "mirror_committed": True,
-            }
-        )
+        cursor_int = self._next_mirror_cursor_int()
+        payload: dict[str, Any] = {
+            "cloud_session_id": self.state.cloud_session_id,
+            "daemon_session_id": dsid,
+            "active_generation": self.state.active_generation,
+            "restore_state": self.state.restore_state,
+            "last_mirror_cursor": cursor_int,
+            "head_cursor": cursor_int,
+            "session_transcript_head_cursor": cursor_int,
+            "messages_tail": messages,
+            "mirror_committed": True,
+        }
+        if self.state.title:
+            payload["title"] = self.state.title
+        status = await self._post_sync(payload)
+        ok = bool(200 <= status < 300)
+        self.state.mirror_committed = ok
+        return ok
 
     # -- Background duty loops ----------------------------------------------
 
@@ -2342,57 +2745,67 @@ class CloudRunnerSupervisor:
                 if not self.state.supervisor_stopping:
                     await self._interruptible_sleep(2.0)
 
-    async def _handle_daemon_sse_block(self, block: Sequence[str]) -> None:
-        """Fold one daemon SSE block into activity state; mirror on turn end."""
-        data_lines = [
-            ln[5:].lstrip() if ln.startswith("data:") else ln
-            for ln in block
-            if not ln.startswith(":")
-        ]
+    async def _handle_daemon_sse_block(self, block: str | list[str]) -> None:
+        if isinstance(block, list):
+            block = "\n".join(block)
+        if not block.strip():
+            return
+        kind = ""
+        data_lines: list[str] = []
+        for line in block.splitlines():
+            if line.startswith(":"):
+                continue
+            if line.startswith("event:"):
+                kind = line[len("event:") :].strip()
+            elif line.startswith("data:"):
+                data_lines.append(line[len("data:") :].lstrip())
         if not data_lines:
             return
-        raw = "\n".join(data_lines)
+        raw_data = "\n".join(data_lines)
+        obj: Any = None
         try:
-            obj = json.loads(raw)
+            obj = json.loads(raw_data)
         except ValueError:
-            return
-        self.state.last_activity_unix = int(time.time())
-        kind = ""
+            obj = None
+        dtype = ""
+        turn_id = ""
         if isinstance(obj, dict):
-            for key in ("type", "event", "kind"):
-                val = obj.get(key)
-                if isinstance(val, str) and val:
-                    kind = val.lower()
-                    break
-            _raw_sess = obj.get("session")
-            session_obj: dict[str, Any] = _raw_sess if isinstance(_raw_sess, dict) else {}
-            title = obj.get("title") or session_obj.get("title")
-            if isinstance(title, str) and title:
-                self.state.title = title
-            queued = obj.get("pending_queue")
-            if isinstance(queued, list):
-                self.state.queue_depth = len(queued)
-        turn_started = kind in ("turn_start", "agent_start", "turn.started") or (
-            "turn" in kind and "start" in kind and "status" not in kind
-        )
-        turn_ended = kind in ("turn_end", "agent_end", "turn.completed", "turn.finished") or (
-            (
-                "turn_end" in kind
-                or "turn_complete" in kind
-                or "turn_completed" in kind
-                or "agent_end" in kind
+            dtype = str(obj.get("type") or "")
+            turn_id = str(
+                obj.get("turn_id")
+                or obj.get("turnId")
+                or obj.get("id")
+                or obj.get("event_id")
+                or ""
             )
+        eff = (dtype or kind or "").lower()
+        turn_started = eff in ("turn_start", "turn_started", "agent_start") or eff.startswith(
+            "turn_start"
+        )
+        turn_ended = (
+            eff in ("turn_end", "turn_complete", "turn_completed", "agent_end")
+            or "turn_end" in eff
+            or "turn_complete" in eff
+            or "agent_end" in eff
         )
         if turn_started:
             self.state.active_turn = True
+            if turn_id and turn_id in self._seen_turn_end_keys:
+                # Replay of an already-mirrored turn's start after reconnect: do not re-open.
+                self.state.active_turn = False
         if turn_ended:
             was_active = self.state.active_turn
             self.state.active_turn = False
-            self.state.turn_counter += 1
-            self.state.snapshot_dirty = True
-            if was_active or True:
+            dedupe_key = turn_id or f"active-turn-{self.state.turn_counter}"
+            already = dedupe_key in self._seen_turn_end_keys
+            if not already and (was_active or bool(turn_id)):
+                self._seen_turn_end_keys.add(dedupe_key)
+                if len(self._seen_turn_end_keys) > 512:
+                    oldest = next(iter(self._seen_turn_end_keys))
+                    self._seen_turn_end_keys.discard(oldest)
+                self.state.turn_counter += 1
+                self.state.snapshot_dirty = True
                 await self._post_turn_mirror()
-                # Turn-boundary snapshot when files changed (RFC §3.2 L197).
                 if self._workspace_dirty() and not self.state.supervisor_stopping:
                     await self._upload_snapshot_pair()
 
@@ -2427,11 +2840,7 @@ class CloudRunnerSupervisor:
     # -- Graceful drain, roll and SIGTERM handling --------------------------
 
     async def _perform_drain(self) -> int:
-        """Drain to turn boundary, upload final snapshot pair, settle, exit.
-
-        Returns 0 on clean drain/roll/SIGTERM settlement, 1 when token was
-        revoked before drain (`revoked` heartbeat/sync path).
-        """
+        """Drain to turn boundary, upload final snapshot pair, settle, exit (0 or 1)."""
         self.state.supervisor_stopping = True
         if self.gateway is not None:
             self.gateway.revoked = True
@@ -2444,19 +2853,20 @@ class CloudRunnerSupervisor:
             return 1
 
         dsid = self.state.daemon_session_id or None
-        drain_sync_body = {
+        drain_sync_body: dict[str, Any] = {
             "status": "draining",
             "cloud_session_id": self.state.cloud_session_id,
-            "daemon_session_id": dsid,
             "active_generation": self.state.active_generation,
             "restore_state": self.state.restore_state,
-            "last_mirror_cursor": self.state.last_mirror_cursor,
         }
+        if dsid:
+            drain_sync_body["daemon_session_id"] = dsid
+        if isinstance(self.state.last_mirror_cursor, int):
+            drain_sync_body["last_mirror_cursor"] = int(self.state.last_mirror_cursor)
         d_status = await self._post_sync(drain_sync_body)
         if d_status == 401:
             return 1
 
-        # Wait to a turn boundary within safe budget inside 120s stopTimeout.
         budget_start = time.monotonic()
         turn_wait_bound = float(
             getattr(self, "turn_drain_wait_s", max(0.0, GRACEFUL_DRAIN_BUDGET_S - 35.0))
@@ -2464,10 +2874,7 @@ class CloudRunnerSupervisor:
         while self.state.active_turn and (time.monotonic() - budget_start) < turn_wait_bound:
             await asyncio.sleep(0.5)
 
-        # Mirror final transcript delta before snapshotting.
         if self.state.active_turn and dsid:
-            # Safe turn-wait budget reached: checkpoint by interrupting the in-flight
-            # turn rather than hanging past the 120 s stopTimeout (RFC §3.2 L198).
             try:
                 loopback = self._ensure_loopback_client()
                 await asyncio.wait_for(
@@ -2494,42 +2901,43 @@ class CloudRunnerSupervisor:
         except Exception as exc:  # noqa: BLE001
             logger.warning("Final snapshot upload error: %s", type(exc).__name__)
 
-        finish_body = {
+        finish_body: dict[str, Any] = {
             "status": "drain-complete",
             "cloud_session_id": self.state.cloud_session_id,
-            "daemon_session_id": dsid,
             "active_generation": self.state.active_generation,
             "restore_state": self.state.restore_state,
-            "last_mirror_cursor": self.state.last_mirror_cursor,
             "latest_snapshot": self.state.latest_snapshot_pair if snap_ok else None,
             "delivered_command_ids": sorted(self.state.delivered_all),
             "mirror_committed": bool(self.state.mirror_committed and snap_ok),
         }
+        if dsid:
+            finish_body["daemon_session_id"] = dsid
+        if isinstance(self.state.last_mirror_cursor, int):
+            finish_body["last_mirror_cursor"] = int(self.state.last_mirror_cursor)
         await self._post_sync(finish_body)
         if self.control is not None:
             try:
-                await self.control.post(
-                    "drain-complete",
-                    {
-                        "cloud_session_id": self.state.cloud_session_id,
-                        "active_generation": self.state.active_generation,
-                        "daemon_session_id": dsid,
-                        "roll_ready": self.state.drain_kind in ("segment_roll", "server_roll"),
-                        "mirror_committed": finish_body["mirror_committed"],
-                        "snapshot_committed": snap_ok,
-                    },
-                    timeout=10.0,
-                )
+                dc_payload: dict[str, Any] = {
+                    "cloud_session_id": self.state.cloud_session_id,
+                    "active_generation": self.state.active_generation,
+                    "roll_ready": self.state.drain_kind in ("segment_roll", "server_roll"),
+                    "mirror_committed": finish_body["mirror_committed"],
+                    "snapshot_committed": snap_ok,
+                }
+                if dsid:
+                    dc_payload["daemon_session_id"] = dsid
+                await self.control.post("drain-complete", dc_payload, timeout=10.0)
             except Exception:  # noqa: BLE001 — `/sync` already carried drain-complete
                 pass
         return 0
 
-    async def _post_turn_mirror_final(self) -> None:
-        """Drain-safe transcript mirror that still runs while `supervisor_stopping`."""
+    async def _post_turn_mirror_final(self) -> bool:
+        """Drain-safe passive transcript mirror; `mirror_committed` only after 2xx."""
         dsid = self.state.daemon_session_id
         if not dsid or self.control is None:
-            return
+            return False
         loopback = self._ensure_loopback_client()
+        messages: list[dict[str, Any]] = []
         try:
             resp = await loopback.get(
                 f"/api/sessions/{dsid}/history",
@@ -2540,22 +2948,31 @@ class CloudRunnerSupervisor:
             if resp.status_code == 200:
                 data = resp.json()
                 if isinstance(data, dict):
-                    raw_msgs = data.get("messages") or data.get("items") or []
+                    raw_msgs = (
+                        data.get("messages_tail") or data.get("messages") or data.get("items") or []
+                    )
                     if isinstance(raw_msgs, list):
-                        self.state.mirror_committed = True
-                        await self._post_sync(
-                            {
-                                "cloud_session_id": self.state.cloud_session_id,
-                                "daemon_session_id": dsid,
-                                "active_generation": self.state.active_generation,
-                                "restore_state": self.state.restore_state,
-                                "last_mirror_cursor": self.state.last_mirror_cursor,
-                                "messages": raw_msgs[-200:],
-                                "mirror_committed": True,
-                            }
-                        )
+                        messages = [m for m in raw_msgs[-200:] if isinstance(m, dict)]
         except (httpx.HTTPError, ValueError):
             pass
+        cursor_int = self._next_mirror_cursor_int()
+        payload: dict[str, Any] = {
+            "cloud_session_id": self.state.cloud_session_id,
+            "daemon_session_id": dsid,
+            "active_generation": self.state.active_generation,
+            "restore_state": self.state.restore_state,
+            "last_mirror_cursor": cursor_int,
+            "head_cursor": cursor_int,
+            "session_transcript_head_cursor": cursor_int,
+            "messages_tail": messages,
+            "mirror_committed": True,
+        }
+        if self.state.title:
+            payload["title"] = self.state.title
+        status = await self._post_sync(payload)
+        ok = bool(200 <= status < 300)
+        self.state.mirror_committed = ok
+        return ok
 
     async def _cleanup(self) -> None:
         self.state.supervisor_stopping = True
@@ -2682,6 +3099,9 @@ class CloudRunnerSupervisor:
 
             # Step 4: restore workspace and session transcript snapshots.
             await self._step4_restore_snapshots(bootstrap)
+
+            # Step 4b: clone requested repo after restore, before daemon start / queued prompts.
+            await self._prepare_repo_workspace(bootstrap)
 
             # Step 5: in-process loopback mobile/daemon uvicorn + config + model env.
             await self._step5_start_mobile_daemon()

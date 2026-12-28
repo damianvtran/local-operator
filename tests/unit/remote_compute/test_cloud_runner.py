@@ -443,20 +443,33 @@ def test_build_workspace_archive_preserves_git_objects_excludes_caches_and_scans
 # -- Image probes.py strict gate --------------------------------------------
 
 
-def _fake_probe_script(tmp_path: Path, *, rc: int, failed: list[str], probe_count: int = 7) -> Path:
+def _fake_probe_script(
+    tmp_path: Path,
+    *,
+    rc: int,
+    failed: list[str],
+    probe_count: int = 7,
+    omit_required: bool = False,
+) -> Path:
     script = tmp_path / f"probes-{uuid.uuid4().hex}.py"
+    names = (
+        ["4b_egress", "4c_egress2", "4d_proc", "4e_ptrace"]
+        if omit_required
+        else ["4a_creds_endpoint", "4f_no_ps", "4g_git_wrapper"]
+    )
+    names = names + [f"p{i}" for i in range(max(0, probe_count - len(names)))]
     script.write_text(
         "import argparse, json, os, sys\n"
         "p = argparse.ArgumentParser()\n"
         "p.add_argument('--out', type=__import__('pathlib').Path)\n"
         "p.add_argument('--key-fd', type=int)\n"
         "p.add_argument('--key-prefix-chars', type=int, default=0)\n"
+        "p.add_argument('--token-parameter-arn', default='')\n"
         "a = p.parse_args()\n"
-        "# Assert token came over fd ONLY, never env:\n"
         "assert 'LOP_RUN_TOKEN' not in os.environ and 'RADIENT_API_KEY' not in os.environ\n"
         "fd_data = os.read(a.key_fd, 4096).decode()\n"
         "assert len(fd_data) > 10, 'fd carried no token'\n"
-        f"probes = [{{'name': f'p{{i}}', 'pass': True}} for i in range({probe_count})]\n"
+        f"probes = [{{'name': n, 'pass': True}} for n in {names!r}]\n"
         f"report = {{'probes': probes, 'failed': {json.dumps(failed)}}}\n"
         "a.out.write_text(json.dumps(report))\n"
         f"sys.exit({rc})\n",
@@ -467,34 +480,53 @@ def _fake_probe_script(tmp_path: Path, *, rc: int, failed: list[str], probe_coun
 
 def test_image_probes_strict_pass_and_env_isolation(tmp_path: Path, monkeypatch):
     script = _fake_probe_script(tmp_path, rc=0, failed=[])
-    monkeypatch.setenv("LOP_CLOUD_PROBES_SCRIPT", str(script))
-    monkeypatch.setenv("LOP_CLOUD_PROBES_PYTHON", sys.executable)
+    # Ambient LOP_CLOUD_PROBES_* env overrides are NOT honored (explicit kwargs only).
+    monkeypatch.setenv("LOP_CLOUD_PROBES_SCRIPT", "/nonexistent/must-not-be-used.py")
+    monkeypatch.setenv("LOP_CLOUD_PROBES_PYTHON", "/nonexistent/python")
     monkeypatch.setenv("LOP_RUN_TOKEN", "env-leak-should-not-happen")
     monkeypatch.setenv("RADIENT_API_KEY", "env-leak-should-not-happen")
-    out = run_image_probes_strict("run-token-1234567890", scratch_dir=tmp_path / "out")
+    out = run_image_probes_strict(
+        "run-token-1234567890",
+        probes_python=sys.executable,
+        probes_script=str(script),
+        token_parameter_arn="arn:aws:ssm:ca-central-1:123456789012:parameter/radient/prod/probe",
+        scratch_dir=tmp_path / "out",
+    )
     assert out["image_probes_passed"] is True and out["probe_count"] == 7
 
 
 @pytest.mark.parametrize(
-    "rc,failed",
-    [(1, ["4f_no_ps"]), (0, ["4g_git_wrapper"]), (2, ["4b_egress"]), (1, ["unknown"])],
+    "rc,failed,omit",
+    [
+        (1, ["4f_no_ps"], False),
+        (0, ["4g_git_wrapper"], False),
+        (2, ["4b_egress"], False),
+        (1, ["unknown"], False),
+        (0, [], True),  # exit 0, empty failed[], but required probes missing -> refuse
+    ],
 )
 def test_image_probes_strict_fails_closed_on_nonzero_or_failed_probes(
-    tmp_path: Path, monkeypatch, rc, failed
+    tmp_path: Path, monkeypatch, rc, failed, omit
 ):
-    script = _fake_probe_script(tmp_path, rc=rc, failed=failed)
-    monkeypatch.setenv("LOP_CLOUD_PROBES_SCRIPT", str(script))
-    monkeypatch.setenv("LOP_CLOUD_PROBES_PYTHON", sys.executable)
+    script = _fake_probe_script(tmp_path, rc=rc, failed=failed, omit_required=omit)
     with pytest.raises(IsolationProbeError):
-        run_image_probes_strict("run-token-1234567890", scratch_dir=tmp_path)
+        run_image_probes_strict(
+            "run-token-1234567890",
+            probes_python=sys.executable,
+            probes_script=str(script),
+            scratch_dir=tmp_path,
+        )
 
 
 def test_image_probes_missing_on_linux_fails_closed(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(sys, "platform", "linux")
-    monkeypatch.setenv("LOP_CLOUD_PROBES_SCRIPT", str(tmp_path / "missing-probes.py"))
-    monkeypatch.setenv("LOP_CLOUD_PROBES_PYTHON", sys.executable)
     with pytest.raises(IsolationProbeError):
-        run_image_probes_strict("run-token-1234567890", scratch_dir=tmp_path)
+        run_image_probes_strict(
+            "run-token-1234567890",
+            probes_python=sys.executable,
+            probes_script=str(tmp_path / "missing-probes.py"),
+            scratch_dir=tmp_path,
+        )
 
 
 # -- Gateway max_stream_seconds + connector_ready lambda --------------------

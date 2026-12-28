@@ -74,6 +74,19 @@ _FS_MODULES = frozenset({"os", "shutil", "pathlib"})
 #: count with a reason, and a removed one fails as stale.
 _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
     (
+        "local_operator/remote_compute/runner.py::write_runner_config",
+        "os.replace",
+        "Atomically publishes config.yml in runner config_dir (config/local-operator, never "
+        "under sessions/) from this call's mkstemp .config-*.tmp regular file; os.replace "
+        "refuses a directory target and never touches session directories or transcripts.",
+    ),
+    (
+        "local_operator/remote_compute/runner.py::write_runner_config",
+        "os.unlink",
+        "Removes only the O_EXCL mkstemp .config-*.tmp regular file this call created inside "
+        "runner config_dir on atomic-replace failure; os.unlink rejects directories.",
+    ),
+    (
         "local_operator/session/search_store_index.py::_unlink_sidecar_files",
         "<path>.unlink",
         "Unlinks only the derived FTS cache DB cache/chat-search/store-index-v1.sqlite3 "

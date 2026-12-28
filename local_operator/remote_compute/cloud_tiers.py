@@ -107,6 +107,27 @@ _CLOUD_REFUSAL_BY_CODE: dict[str, CloudRefusalMapping] = {
     "session_deleting": CloudRefusalMapping("refusal.generic", None, silent=True),
 }
 
+# Safe non-enum user-facing status words for compact TUI/CLI listings (RFC §7.4 3a/3j):
+_CLOUD_STATUS_LABELS: dict[str, str] = {
+    "provisioning": "Starting…",
+    "reclaiming": "Starting…",
+    "running": "Running",
+    "hibernating": "Asleep",
+    "hibernated": "Asleep",
+    "capacity_unavailable": "Unavailable right now",
+    "failed": "Stopped",
+    "deleting": "Deleting…",
+    "deleted": "Deleting…",
+}
+
+_RUN_LIMIT_NO_NUMBER = (
+    "You have reached the limit of active cloud sessions. "
+    "Stop one you no longer need, then try again."
+)
+
+_CLOUD_SIGN_IN_TUI = "Sign in with Radient to run on Radient Cloud. Run /login to sign in."
+_CLOUD_LISTING_FAILED_TUI = "We could not load your Radient Cloud sessions. Try again in a moment."
+
 _CLOUD_GENERIC = CloudRefusalMapping("refusal.generic", "remedy.try_again")
 
 
@@ -233,6 +254,12 @@ CLOUD_COPY_EN: dict[str, str] = {
         """to the latest version, then try again."""
     ),
     "refusal.generic": "We could not start your session on Radient Cloud. Try again in a moment.",
+    "images.unsupported": (
+        "Image attachments aren't available on Radient Cloud yet. "
+        "Remove the image or choose a computer."
+    ),
+    "compute.next_wake": "Compute speed on next wake",
+    "refusal.session_running": "Compute speed on next wake",
 }
 
 
@@ -247,21 +274,167 @@ CLOUD_TUI_NOTICES: dict[str, str] = {
 }
 
 
+def run_limit_message(limit: Any = None) -> str:
+    """Locked `refusal.run_limit` text with server `{limit}`, or the number-free form.
+
+    Never falls back to `refusal.generic` ("try again in a moment") for a run limit and
+    never renders a literal `{limit}` brace token.
+    """
+    if isinstance(limit, int) and not isinstance(limit, bool) and 0 < limit < 1_000_000:
+        return CLOUD_COPY_EN["refusal.run_limit"].replace("{limit}", str(limit))
+    return _RUN_LIMIT_NO_NUMBER
+
+
+def cloud_status_label(status: Any) -> str:
+    """Map wire lifecycle status to a short user-facing label (never raw enum/snake_case)."""
+    raw = getattr(status, "value", status)
+    key = str(raw or "").strip()
+    return _CLOUD_STATUS_LABELS.get(key, "Starting…" if not key else "Running")
+
+
+def cloud_listing_error_text(exc: BaseException) -> str:
+    """Safe listing-failure sentence for TUI/CLI stderr (never raw `code`)."""
+    code = getattr(exc, "code", None)
+    status = getattr(exc, "status", None)
+    mapping = cloud_refusal_mapping(code if isinstance(code, str) else None, status=status)
+    if mapping.refusal_key in ("refusal.try_again_later", "refusal.capacity_unavailable"):
+        return CLOUD_COPY_EN["refusal.try_again_later"]
+    return _CLOUD_LISTING_FAILED_TUI
+
+
+def cloud_refusal_copy_text(exc: BaseException, *, operation: str | None = None) -> str:
+    """Safe mapped English fallback for TUI surfaces that render text notices.
+
+    Maps `code`/`status` through `cloud_refusal_mapping` so viewers never print
+    `str(exc)` (HTTP status plumbing) or raw snake_case `exc.code`. Never emits
+    `{limit}` braces and never renders server `message` prose.
+    """
+    from local_operator.tunnels.errors import LoginRequired
+
+    if isinstance(exc, LoginRequired):
+        return _CLOUD_SIGN_IN_TUI
+    code = getattr(exc, "code", None)
+    if code == "cloud_images_unsupported":
+        return CLOUD_COPY_EN["images.unsupported"]
+    status = getattr(exc, "status", None)
+    mapping = cloud_refusal_mapping(
+        code if isinstance(code, str) else None,
+        status=status if isinstance(status, int) and not isinstance(status, bool) else None,
+        operation=operation,
+    )
+    if mapping.refusal_key == "refusal.run_limit":
+        text = run_limit_message(getattr(exc, "limit", None))
+    else:
+        text = CLOUD_COPY_EN.get(mapping.refusal_key, CLOUD_COPY_EN["refusal.generic"])
+    if (
+        mapping.remedy_key == "remedy.add_credits"
+        and mapping.refusal_key != "refusal.billing_inactive"
+    ):
+        text = f"{text} Add credits at https://console.radienthq.com"
+    ra = getattr(exc, "retry_after", None)
+    if (
+        mapping.honor_retry_after
+        and isinstance(ra, (int, float))
+        and not isinstance(ra, bool)
+        and ra > 0
+    ):
+        import math as _math
+
+        text = f"{text} Retry after {int(_math.ceil(min(ra, 7200)))} s."
+    return text
+
+
 def tui_cloud_listing_summary(items: list[Any], *, prefix: str | None = None) -> str:
-    """Render compact multi-line summary of account cloud sessions for `/network cloud`."""
-    lines: list[str] = []
-    if prefix:
-        lines.append(prefix)
-    lines.append(f"Radient Cloud ({len(items)}):")
+    """Render aligned account cloud sessions with resumable `cloud:<id>` tokens."""
+    rows: list[tuple[str, str, str, str]] = []
     for it in items[:20]:
-        sid = getattr(it, "session_id", "") or ""
-        title = getattr(it, "title", "") or "Radient Cloud"
-        status = getattr(it, "status", "")
-        st = getattr(status, "value", status) or "provisioning"
-        mode = getattr(it, "compute_mode", "") or "cheap"
-        label = (
-            CLOUD_TUI_NOTICES["cheaper_default"] if mode == "cheap" else CLOUD_TUI_NOTICES["faster"]
+        d = it.to_dict() if hasattr(it, "to_dict") else (it if isinstance(it, dict) else {})
+        sid = str(d.get("session_id") or getattr(it, "session_id", "") or "")
+        cid = sid if sid.startswith("cloud:") else f"cloud:{sid}"
+        title = (
+            str(d.get("title") or getattr(it, "title", "") or "").strip() or "Untitled conversation"
         )
-        lines.append(f"  {sid}  {st}  {label}  {title}")
-    lines.append("Use /resume <id> or /new cloud [cheap|fast] [prompt] to continue.")
-    return "\n".join(lines)
+        st = cloud_status_label(d.get("status") or getattr(it, "status", ""))
+        mode = str(d.get("compute_mode") or getattr(it, "compute_mode", "") or "cheap")
+        label = tier_label(mode) if mode in CLOUD_TIER_LABELS else tier_label("cheap")
+        rows.append((cid, st, label, title))
+    id_w = max([len("ID")] + [len(r[0]) for r in rows])
+    st_w = max([len("STATUS")] + [len(r[1]) for r in rows])
+    md_w = max([len("MODE")] + [len(r[2]) for r in rows])
+    out: list[str] = []
+    if prefix:
+        out.append(prefix)
+    header = f"Radient Cloud ({len(items)}):"
+    out.append(header)
+    out.append(f"  {'ID':<{id_w}}  {'STATUS':<{st_w}}  {'MODE':<{md_w}}  TITLE")
+    for cid, st, label, title in rows:
+        out.append(f"  {cid:<{id_w}}  {st:<{st_w}}  {label:<{md_w}}  {title}")
+    if not rows:
+        out.append("  No Radient Cloud sessions yet. Start one with /new cloud [prompt].")
+    out.append(
+        "Use /resume cloud:<session_id> to open one, "
+        "or /new cloud [cheap|fast] [prompt] to start one."
+    )
+    return "\n".join(out)
+
+
+def is_cloud_session_row(row: Any) -> bool:
+    """True for a canonical cloud row (`cloud:<id>` id, `kind="cloud"` or `locality="cloud"`)."""
+    if row is None:
+        return False
+    d = row if isinstance(row, dict) else None
+    rid = str((d.get("id") if d else getattr(row, "id", "")) or "")
+    kind = str((d.get("kind") if d else getattr(row, "kind", "")) or "")
+    loc = str((d.get("locality") if d else getattr(row, "locality", "")) or "")
+    return rid.startswith("cloud:") or kind == "cloud" or loc == "cloud"
+
+
+CLOUD_MARK = "☁"
+
+CLOUD_NETWORK_CHOICES: tuple[tuple[str, str], ...] = (
+    ("new", "Start a Radient Cloud session"),
+    ("cheap", "Start on Radient Cloud (Cheaper)"),
+    ("fast", "Start on Radient Cloud (Faster)"),
+)
+
+
+def cloud_picker_preview_strings(row: Any) -> dict[str, Any]:
+    """Build cloud preview header/fact lines with NO raw hex session id and NO local store read."""
+    title = str(getattr(row, "name", "") or "").strip() or "Untitled conversation"
+    brand = str(getattr(row, "owner_device_name", "") or "").strip() or CLOUD_BRAND
+    tier = ""
+    status_word = "Running" if getattr(row, "live_state", "") == "running" else "Cloud session"
+    try:
+        from local_operator.server.utils.cloud_facade import cloud_listing_cache
+
+        sid = str(getattr(row, "id", "") or "")
+        bare = sid[len("cloud:") :] if sid.startswith("cloud:") else sid
+        cached, _ = cloud_listing_cache().snapshot()
+        for s in cached:
+            if str(getattr(s, "session_id", "")) == bare:
+                mode = str(getattr(s, "compute_mode", "") or "cheap")
+                tier = tier_label(mode) if mode in CLOUD_TIER_LABELS else ""
+                status_word = cloud_status_label(getattr(s, "status", ""))
+                break
+    except Exception:  # noqa: BLE001 — cached metadata is decoration only
+        pass
+    parts = [p for p in (brand, tier, status_word) if p]
+    status_line = " · ".join(parts)
+    return {
+        "title": title,
+        "status_line": status_line,
+        "lines": [
+            status_line,
+            "Runs on Radient Cloud (your computer stays off)",
+            "Press Enter to open and continue this conversation",
+            "Change compute speed or add files once open",
+        ],
+    }
+
+
+def cloud_toggle_pin_notice(ok: bool) -> str:
+    return "Updated pin on Radient Cloud." if ok else "Could not update cloud pin."
+
+
+def cloud_network_rows_line(width: int) -> str:
+    return "  /network cloud: list or start Radient Cloud sessions"[: max(10, width)]

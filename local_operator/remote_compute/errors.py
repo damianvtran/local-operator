@@ -57,6 +57,7 @@ class RemoteComputeError(ValueError):
     status: int | None = None
     #: Seconds the server asked the caller to wait, parsed from ``Retry-After``.
     retry_after: float | None = None
+    limit: int | None = None
 
     def __init__(
         self,
@@ -65,11 +66,14 @@ class RemoteComputeError(ValueError):
         code: str | None = None,
         status: int | None = None,
         retry_after: float | None = None,
+        limit: int | None = None,
     ) -> None:
         super().__init__(message)
         self.code = code
         self.status = status
         self.retry_after = retry_after
+        # Structured server limit (e.g. `run_limit`) for `{limit}` copy interpolation.
+        self.limit = limit
 
 
 class InvalidRequest(RemoteComputeError):
@@ -470,6 +474,7 @@ REFUSAL_CODES: frozenset[str] = frozenset(
         "invalid_compute_mode",
         "invalid_size",
         "relay_not_ready",
+        "file_too_large",
     }
 )
 
@@ -540,6 +545,7 @@ ERROR_BY_CODE: dict[str, type[RemoteComputeError] | _LoginRequiredSentinel] = {
     "cloud_images_unsupported": InvalidRequest,
     "invalid_compute_mode": InvalidRequest,
     "invalid_size": InvalidRequest,
+    "file_too_large": InvalidRequest,
     "relay_not_ready": CapacityUnavailable,
 }
 
@@ -712,6 +718,7 @@ def refusal_for(
     message: str | None = None,
     retry_after: float | None = None,
     org_name: str | None = None,
+    limit: int | None = None,
 ) -> RemoteComputeError | LoginRequired:
     """The typed failure for an HTTP answer, by CODE first and status second.
 
@@ -763,9 +770,19 @@ def refusal_for(
         )
     if error_type is None:
         return RemoteComputeError(
-            _sentence(status), code=code, status=status, retry_after=retry_after
+            _sentence(status),
+            code=code,
+            status=status,
+            retry_after=retry_after,
+            limit=limit,
         )
-    return error_type(_sentence(status), code=code, status=status, retry_after=retry_after)
+    return error_type(
+        _sentence(status),
+        code=code,
+        status=status,
+        retry_after=retry_after,
+        limit=limit,
+    )
 
 
 def _error_for(

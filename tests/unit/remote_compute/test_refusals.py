@@ -69,6 +69,7 @@ EXPECTED_BY_CODE: dict[str, type[RemoteComputeError] | object] = {
     "cloud_images_unsupported": InvalidRequest,
     "invalid_compute_mode": InvalidRequest,
     "invalid_size": InvalidRequest,
+    "file_too_large": InvalidRequest,
     "relay_not_ready": CapacityUnavailable,
 }
 

@@ -1212,6 +1212,12 @@ class NetworkScreen(ModalScreen[None]):
                 _hanging_row("  ", "then /network invite; join on the peer", width) + "\n",
                 style="dim",
             )
+            from local_operator.remote_compute.cloud_tiers import (
+                cloud_network_rows_line as _crl,
+            )
+
+            _cline = _crl(max(20, width - 2))
+            body.append(_cline + "\n", style="dim")
             return
         for index, entry in enumerate(entries):
             cursor = "›" if index == self.selected else " "
@@ -1235,6 +1241,11 @@ class NetworkScreen(ModalScreen[None]):
             if entry.stale:
                 fields.append(_t(_x.network_panel_stale_tag()))
             self._row(body, fields, width, lead=f"{cursor} ")
+        from local_operator.remote_compute.cloud_tiers import (
+            cloud_network_rows_line as _crl,
+        )
+
+        body.append(_crl(max(20, width - 2)) + "\n", style="dim")
 
     def _detail_section(self, body: Text, width: int) -> None:
         label = self._detail_label()
