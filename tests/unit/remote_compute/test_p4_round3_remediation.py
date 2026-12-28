@@ -50,9 +50,7 @@ from local_operator.server.desktop import require_desktop
 from local_operator.server.routes import desktop_cloud_sessions as bff
 from local_operator.tunnels.errors import LoginRequired
 
-CLI_SIGN_IN_COPY = (
-    "Sign in with Radient to run on Radient Cloud. Run lop login radient to sign in."
-)
+CLI_SIGN_IN_COPY = "Sign in with Radient to run on Radient Cloud. Run lop login radient to sign in."
 SESSIONS_LIST_SIGN_IN_COPY = "Sign in with Radient to list Radient Cloud sessions."
 
 
@@ -88,9 +86,7 @@ def _bff_client(monkeypatch: pytest.MonkeyPatch, exc: BaseException) -> TestClie
 @pytest.mark.parametrize("code", [None, "conflict", "session_running", "other_409"])
 def test_c11_uncoded_and_coded_409_patch_compute_mode_mapping(code: str | None) -> None:
     got = cloud_refusal_mapping(code, status=409, operation="patch_compute_mode")
-    control = cloud_refusal_mapping(
-        "session_running", status=409, operation="patch_compute_mode"
-    )
+    control = cloud_refusal_mapping("session_running", status=409, operation="patch_compute_mode")
     assert got == control
     assert got == CloudRefusalMapping(
         "compute.next_wake", None, silent=True, compute_next_wake_hint=True
@@ -196,12 +192,14 @@ class _SteerFakeClient:
 
     async def steer(self, bare: str, text: str, **kw: Any) -> dict[str, Any]:
         type(self).bare_seen.append(bare)
-        assert type(self).fail_with is not None
-        raise type(self).fail_with
+        exc = type(self).fail_with
+        assert isinstance(exc, BaseException)
+        raise exc
 
     async def list_sessions(self, **kw: Any) -> Any:
-        assert type(self).fail_with is not None
-        raise type(self).fail_with
+        exc = type(self).fail_with
+        assert isinstance(exc, BaseException)
+        raise exc
 
     async def aclose(self) -> None:
         return None
@@ -312,9 +310,7 @@ def test_c12_real_subprocess_cli_main_resume_401(
         "from local_operator.cli import main\n"
         "sys.exit(main())\n"
     )
-    res = _run_cli_subprocess(
-        boot, ["cloud", "resume", session_id, "hi"], wt, tmp_path
-    )
+    res = _run_cli_subprocess(boot, ["cloud", "resume", session_id, "hi"], wt, tmp_path)
     assert res.returncode == 1, (res.returncode, res.stdout, res.stderr)
     assert res.stdout == ""
     assert res.stderr.strip() == CLI_SIGN_IN_COPY
@@ -379,9 +375,7 @@ def test_c13_cloud_resume_empty_bare_id_names_input_problem(
 ) -> None:
     monkeypatch.setattr(cc, "has_radient_login", lambda: True)
     rc = cli.cloud_command(
-        argparse.Namespace(
-            cloud_command="resume", session_id="cloud:", prompt="hi", json=False
-        )
+        argparse.Namespace(cloud_command="resume", session_id="cloud:", prompt="hi", json=False)
     )
     cap = capsys.readouterr()
     assert rc == 1
@@ -532,9 +526,7 @@ def test_fd_scrub_child_linux_proc_environ_permission_denied_does_not_fail(
 def test_fd_scrub_child_linux_reads_proc_environ_before_prctl(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    rc, report, events = _run_fd_scrub_unit(
-        monkeypatch, capsys, b"PATH=/usr/bin\0HOME=/tmp\0"
-    )
+    rc, report, events = _run_fd_scrub_unit(monkeypatch, capsys, b"PATH=/usr/bin\0HOME=/tmp\0")
     assert events == ["load_token", "read_proc", "prctl"]
     assert rc == 0
     assert report["ok"] is True
