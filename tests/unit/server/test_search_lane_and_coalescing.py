@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 from starlette.requests import Request
 
+from local_operator.server.models.schemas import CRUDResponse
 from local_operator.server.routes.desktop_sessions import search_sessions
 from local_operator.server.utils import desktop_sessions as ds_mod
 from local_operator.server.utils.desktop_sessions import DesktopSessions
@@ -299,7 +300,8 @@ async def test_route_connected_search_merges_cloud_cache_exactly_once(
     )
     assert len(login_calls) == 1, login_calls
     assert list_calls == [{"query": "mfa", "limit": 10}], list_calls
-    payload = resp.result
+    assert isinstance(resp, CRUDResponse)
+    payload = resp.model_dump(mode="json")["result"]
     assert isinstance(payload, dict)
     # Validate the real FastAPI response_model contract on the merged rows too.
     validated = SessionSearch.model_validate(payload)
@@ -347,5 +349,6 @@ async def test_route_include_cloud_false_never_touches_cloud(
         ),
         timeout=5.0,
     )
+    assert isinstance(resp, CRUDResponse)
     assert isinstance(resp.result, dict)
     assert [row["id"] for row in resp.result["sessions"]] == ["local-1"]
