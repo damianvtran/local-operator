@@ -74,12 +74,14 @@ import {
 	markPendingEchoWaking,
 	failedWakeFor,
 	forgetFailedWake,
+	pendingEchoAttachment,
 	pendingEchoFor,
 	projectionCarriesCommand,
 	recordFailedWake,
 	registerPendingEcho,
 	transcriptTailId,
 	withdrawPendingEcho,
+	type PendingEchoAttachment,
 } from "../pending-echo";
 import { Sheet } from "./ui/sheet";
 import { useComposerReplies } from "./inline-replies";
@@ -3462,6 +3464,12 @@ export function Composer({
 							commandId: envelope.command_id,
 							text: envelope.text,
 							imageCount: envelope.images?.length ?? 0,
+							/* Previews from the ENVELOPE's own bytes, so the row paints what the
+							   session will write on its first frame — and a retried envelope with no
+							   composer thumbnail any more previews the same. */
+							attachments: envelope.images
+								?.map(pendingEchoAttachment)
+								.filter((item): item is PendingEchoAttachment => item !== null),
 							/* The envelope's op, not the local `chosen`: they agree today, and the
 							   envelope is the immutable identity the row is painted for. */
 							op: envelope.op,
