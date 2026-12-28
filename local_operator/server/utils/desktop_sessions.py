@@ -3079,12 +3079,18 @@ class DesktopSessionBridge:
         ownerless = self._read_attach_ownerless_task is task
         if ownerless:
             self._read_attach_ownerless_task = None
-            if remote.is_cold:
-                # A skipped ownerless read attach: the frame already carries the
-                # default ``no-runtime`` verdict and no dial was in flight, so
-                # there is nothing to correct (no extra ``frontend.replace`` for
-                # an unchanged cold). If an owner appeared and the attach did
-                # land, fall through to the normal rollover below.
+            attached = task.exception() is None and bool(task.result())
+            # A skipped ownerless read attach (no claim mirror at acquire) did
+            # not bind the facade. A LIVE facade at settle time is therefore a
+            # rollover this attempt did not cause, which the owner's own update
+            # already carries; treating it as "this attempt landed" published a
+            # redundant cold frontend.replace and bumped the bridge cursor
+            # (test_single_phase_live_open.py::test_m2_...). An unchanged
+            # default cold verdict is already what the frame carried; only a
+            # classified cold reason that arrived meanwhile, or an attempt that
+            # actually attached (an owner appeared in between), falls through
+            # to the normal rollover/correction below.
+            if not attached and (not remote.is_cold or remote.cold_reason == "no-runtime"):
                 return
         if self.remote is not remote or not outran:
             if self.remote is remote and not remote.is_cold and self._cold_snapshot_cut is not None:

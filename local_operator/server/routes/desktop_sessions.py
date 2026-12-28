@@ -9504,6 +9504,11 @@ async def events(
 
     async def stream():
         wire_open_id = open_id
+        # True until the open's first authoritative snapshot is encoded, or the
+        # open frame declares a snapshot-free delta resume: a later in-band
+        # resync snapshot is not this open's first frame and must not log the
+        # slow-open line against this open's route-entry clock.
+        first_snapshot_pending = True
         try:
             # THE GENERATOR IS CLOSED BEFORE THE RELEASE, AND THAT ORDER IS THE
             # FIX (F-A). On a CANCELLED teardown -- which is what an SSE client's
@@ -9556,15 +9561,23 @@ async def events(
                         ser_at = time.monotonic() if open_trace.enabled() else 0.0
                         kind = frame.get("type") if isinstance(frame, dict) else ""
                         is_snapshot = kind == "snapshot"
+                        delta_resumed_open = (
+                            kind == "open"
+                            and isinstance(frame, dict)
+                            and bool((frame.get("payload") or {}).get("delta_resumed"))
+                        )
+                        if delta_resumed_open:
+                            first_snapshot_pending = False
                         if is_snapshot:
                             # The one frame proportional to the session (bounded
                             # state + a history page): encode it in a thread so a
                             # large session's open does not spend loop time here
                             # (serve stall, 2026-11-15). Sequential with the
                             # other yields, so frame order is unchanged.
-                            if open_timing.chars is None:
+                            if first_snapshot_pending:
                                 # The first snapshot is the open's critical path:
                                 # time its encode and emit the slow-open line.
+                                first_snapshot_pending = False
                                 encode_at = time.monotonic()
                                 text = await run_snapshot(request.app, _sse_data, frame)
                                 open_timing.encode_s = time.monotonic() - encode_at
@@ -9591,11 +9604,7 @@ async def events(
                                 **fields,
                             )
                         yield text
-                        if is_snapshot or (
-                            kind == "open"
-                            and isinstance(frame, dict)
-                            and bool((frame.get("payload") or {}).get("delta_resumed"))
-                        ):
+                        if is_snapshot or delta_resumed_open:
                             # Written: the first paint (or snapshot-free delta
                             # resume) no longer needs the GIL to itself, so a
                             # deferred scan may start now.

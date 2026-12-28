@@ -18,7 +18,9 @@ import logging
 import re
 import threading
 import time
+from collections.abc import AsyncIterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -59,19 +61,20 @@ def _app(tmp_path: Path) -> FastAPI:
 
 async def _first_snapshot(app: FastAPI, session_id: str) -> str:
     """One real ``GET /events`` response, consumed through its snapshot frame."""
-    response = await routes.events(
+    response: Any = await routes.events(
         session_id,
         cast(Any, SimpleNamespace(app=app)),
         epoch=None,
         after_seq=0,
     )
     iterator = response.body_iterator
+    chunk: Any = ""
     try:
         for _ in range(2):
             chunk = await anext(iterator)
     finally:
         await iterator.aclose()
-    return chunk
+    return cast(str, chunk)
 
 
 def _open_slow_lines(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
@@ -196,3 +199,74 @@ async def test_snapshot_pool_queue_wait_is_measured(
         pool.shutdown(wait=True)
     assert "snapshot" in state
     assert timing.pool_queue_s is not None and timing.pool_queue_s >= 0.02
+
+
+@pytest.mark.asyncio
+async def test_a_delta_resume_open_does_not_log_a_later_resync_snapshot(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """M1: a snapshot-free delta resume resolves the open; a later resync is not it."""
+    frame_open = {
+        "session_id": "sess",
+        "epoch": "e1",
+        "seq": 1,
+        "type": "open",
+        "payload": {"delta_resumed": True},
+    }
+    frame_snapshot = {
+        "session_id": "sess",
+        "epoch": "e1",
+        "seq": 2,
+        "type": "snapshot",
+        "payload": {},
+    }
+
+    class StubBridge:
+        awaits_owner = False
+
+        def subscribe(self, **kwargs: Any) -> Any:
+            return SimpleNamespace(
+                inline_ui=False, frontend_replace=bool(kwargs.get("frontend_replace"))
+            )
+
+        async def events(self, sub: Any, **kwargs: Any) -> AsyncIterator[dict[str, Any]]:
+            yield frame_open
+            # Slow enough that an open_ms since route entry would cross 300 ms.
+            await asyncio.sleep(0.35)
+            yield frame_snapshot
+
+        def _sub_provider_login_capable(self, sub: Any) -> bool:
+            return False
+
+        def _sub_image_grid_capable(self, sub: Any) -> bool:
+            return False
+
+        def note_stream_ended(self, sub: Any) -> None:
+            return None
+
+    bridge = StubBridge()
+
+    @asynccontextmanager
+    async def session(_session_id: str, **_kwargs: Any) -> AsyncIterator[Any]:
+        yield bridge
+
+    pool = SimpleNamespace(
+        root=tmp_path,
+        session=session,
+        hold_interactive_open=lambda: (lambda: None),
+    )
+    app = FastAPI()
+    app.state.config_manager = SimpleNamespace(config_dir=tmp_path)
+    app.state.desktop_sessions = pool
+    with caplog.at_level(logging.WARNING, logger=routes.logger.name):
+        response: Any = await routes.events(
+            "sess",
+            cast(Any, SimpleNamespace(app=app)),
+            epoch="e1",
+            after_seq=1,
+            delta_resume=True,
+        )
+        chunks = [chunk async for chunk in response.body_iterator]
+    kinds = [json.loads(chunk.removeprefix("data: ").strip())["type"] for chunk in chunks]
+    assert kinds == ["open", "snapshot"]
+    assert _open_slow_lines(caplog) == []

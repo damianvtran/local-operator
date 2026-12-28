@@ -205,3 +205,76 @@ async def test_a_pre_existing_cold_facade_keeps_the_grace(make_bridge, monkeypat
     assert task is not None
     await asyncio.wait_for(task, timeout=5.0)
     await bridge.release()
+
+
+@pytest.mark.asyncio
+async def test_ownerless_settle_after_live_rollover_publishes_nothing(
+    make_bridge, monkeypatch
+) -> None:
+    """B2: a live facade at settle time is not "this ownerless attempt landed"."""
+    gate = asyncio.Event()
+
+    async def attach(**_: Any) -> bool:
+        await gate.wait()
+        return False
+
+    bridge, remote = make_bridge(attach=attach)
+    waits: list[float] = []
+    monkeypatch.setattr(module, "asyncio", _AsyncioProxy(asyncio.wait, waits))
+    scheduled: list[Any] = []
+    monkeypatch.setattr(
+        bridge, "_schedule_settle_publish", lambda *a, **k: scheduled.append((a, k))
+    )
+    bridge.subscribe(frontend_replace=True)
+
+    await asyncio.wait_for(bridge.acquire(read=True), timeout=5.0)
+    task = bridge.read_attach_task
+    assert task is not None and not task.done()
+    # The facade goes live through a rollover this attempt did not cause (the
+    # attempt's locate answers False: no owner mirror).
+    remote.is_cold = False
+    gate.set()
+    await asyncio.wait_for(task, timeout=5.0)
+    for _ in range(5):
+        await asyncio.sleep(0)
+
+    assert scheduled == [], "ownerless settle treated another rollover as its own attach"
+    assert task not in bridge.read_attach_outran
+    assert bridge._read_attach_ownerless_task is None
+    await bridge.release()
+    assert bridge.users == 0
+
+
+@pytest.mark.asyncio
+async def test_ownerless_settle_with_a_classified_cold_reason_still_corrects(
+    make_bridge, monkeypatch
+) -> None:
+    """M3: only the unchanged default cold verdict needs no correcting frame."""
+    gate = asyncio.Event()
+
+    async def attach(**_: Any) -> bool:
+        await gate.wait()
+        return False
+
+    bridge, remote = make_bridge(attach=attach)
+    waits: list[float] = []
+    monkeypatch.setattr(module, "asyncio", _AsyncioProxy(asyncio.wait, waits))
+    scheduled: list[Any] = []
+    monkeypatch.setattr(
+        bridge, "_schedule_settle_publish", lambda *a, **k: scheduled.append((a, k))
+    )
+    bridge.subscribe(frontend_replace=True)
+
+    await asyncio.wait_for(bridge.acquire(read=True), timeout=5.0)
+    task = bridge.read_attach_task
+    assert task is not None and not task.done()
+    remote.cold_reason = "owner-silent"
+    gate.set()
+    await asyncio.wait_for(task, timeout=5.0)
+    for _ in range(5):
+        await asyncio.sleep(0)
+
+    assert scheduled, "a classified cold reason that arrived meanwhile owes a replace"
+    _args, kwargs = scheduled[0]
+    assert kwargs.get("emit_replace") is True
+    await bridge.release()
