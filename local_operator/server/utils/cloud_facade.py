@@ -31,7 +31,7 @@ import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from local_operator.harness.types import (
     AgentEndEvent,
@@ -45,10 +45,6 @@ from local_operator.harness.types import (
     TurnEndEvent,
     TurnStartEvent,
 )
-from local_operator.remote_compute.cloud_client import (
-    CloudComputeClient,
-    CloudSessionSummary,
-)
 from local_operator.remote_compute.cloud_tiers import (
     CLOUD_BRAND,
     CLOUD_HOST_KIND,
@@ -56,6 +52,15 @@ from local_operator.remote_compute.cloud_tiers import (
     CLOUD_LOCALITY,
 )
 from local_operator.tunnels.errors import LoginRequired
+
+if TYPE_CHECKING:
+    # Type-only: `cloud_client` imports `httpx` at module scope, and `lop serve`
+    # imports every router (and this facade) at boot. Runtime call sites import
+    # the client types lazily so pure row projections stay HTTP-stack free.
+    from local_operator.remote_compute.cloud_client import (
+        CloudComputeClient,
+        CloudSessionSummary,
+    )
 
 logger = logging.getLogger(__name__)
 
@@ -107,6 +112,10 @@ def bare_cloud_session_id(session_id: str) -> str:
 
 
 def _summary_dict(summary: CloudSessionSummary | Mapping[str, Any]) -> dict[str, Any]:
+    if isinstance(summary, Mapping):
+        return dict(summary)
+    from local_operator.remote_compute.cloud_client import CloudSessionSummary
+
     if isinstance(summary, CloudSessionSummary):
         return summary.to_dict()
     return dict(summary)
@@ -384,6 +393,8 @@ class CloudListingCache:
     async def _fetch_all(
         self, *, client_factory: Callable[[], CloudComputeClient] | None = None
     ) -> list[CloudSessionSummary]:
+        from local_operator.remote_compute.cloud_client import CloudComputeClient
+
         client = (client_factory or (lambda: CloudComputeClient()))()
         rows: list[CloudSessionSummary] = []
         cursor: str | None = None
@@ -702,6 +713,8 @@ class CloudSessionFacade:
         config_dir: Path | None = None,
         poll_interval_s: float = 2.0,
     ) -> None:
+        from local_operator.remote_compute.cloud_client import CloudSessionSummary
+
         self.cloud_session_id = bare_cloud_session_id(cloud_session_id)
         self.session_id = cloud_row_id(self.cloud_session_id)
         self._client = client
@@ -732,6 +745,8 @@ class CloudSessionFacade:
 
     def _get_client(self) -> CloudComputeClient:
         if self._client is None:
+            from local_operator.remote_compute.cloud_client import CloudComputeClient
+
             self._client = CloudComputeClient()
         return self._client
 
@@ -849,6 +864,8 @@ class CloudSessionFacade:
 
     async def hydrate(self) -> None:
         """Refresh summary + mirrored transcript from Mongo (never wakes VM, deduped by id)."""
+        from local_operator.remote_compute.cloud_client import CloudSessionSummary
+
         client = self._get_client()
         try:
             detail = await client.get_session(self.cloud_session_id)
@@ -1399,6 +1416,8 @@ class CloudSessionFacade:
         if not isinstance(patch, Mapping) or not patch:
             return
         if self._summary is None:
+            from local_operator.remote_compute.cloud_client import CloudSessionSummary
+
             try:
                 data = dict(patch)
                 data.setdefault("session_id", self.cloud_session_id)

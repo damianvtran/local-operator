@@ -25,16 +25,12 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from local_operator.remote_compute.cloud_client import (
-    CloudComputeClient,
-    CloudSessionSummary,
-)
 from local_operator.remote_compute.cloud_tiers import (
     CLOUD_COPY_EN,
     cloud_refusal_mapping,
@@ -47,6 +43,13 @@ from local_operator.server.utils.cloud_facade import (
     cloud_summary_to_desktop_row,
 )
 from local_operator.tunnels.errors import LoginRequired
+
+if TYPE_CHECKING:
+    # Type-only: keep `cloud_client` (and its top-level `httpx` import) off server boot.
+    from local_operator.remote_compute.cloud_client import (
+        CloudComputeClient,
+        CloudSessionSummary,
+    )
 
 logger = logging.getLogger("local_operator.server.routes.desktop_cloud_sessions")
 
@@ -62,6 +65,8 @@ _NO_STORE_HEADERS: dict[str, str] = {
 
 def _client_factory() -> CloudComputeClient:
     """Overridable per-test factory hook (default constructs `CloudComputeClient`)."""
+    from local_operator.remote_compute.cloud_client import CloudComputeClient
+
     return CloudComputeClient()
 
 
@@ -297,7 +302,12 @@ class PrepareCloudSessionBody(BaseModel):
 
 
 def _row_dict(summary: CloudSessionSummary | dict[str, Any]) -> dict[str, Any]:
-    raw = summary.to_dict() if isinstance(summary, CloudSessionSummary) else dict(summary)
+    if isinstance(summary, Mapping):
+        raw = dict(summary)
+    else:
+        from local_operator.remote_compute.cloud_client import CloudSessionSummary
+
+        raw = summary.to_dict() if isinstance(summary, CloudSessionSummary) else dict(summary)
     row = cloud_summary_to_desktop_row(raw)
     # Carry the untouched summary fields alongside canonical row fields so both
     # cloud-aware clients and generic sidebar consumers read what they expect.
@@ -328,6 +338,8 @@ async def list_cloud_sessions(
     q: str | None = Query(default=None, max_length=200),
 ) -> JSONResponse:
     async def _do(client: CloudComputeClient) -> JSONResponse:
+        from local_operator.remote_compute.cloud_client import CloudSessionSummary
+
         page = await client.list_sessions(
             cursor=cursor, limit=limit, include_archived=include_archived
         )

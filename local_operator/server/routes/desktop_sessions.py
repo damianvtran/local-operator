@@ -104,7 +104,6 @@ from local_operator.server.utils.browser_owner_status import (
     BrowserOwnerStatus,
     read_browser_owner_status,
 )
-from local_operator.server.utils.cloud_facade import cloud_summary_to_desktop_row
 from local_operator.server.utils.desktop_commands import OWNER_COMMANDS, native_action
 from local_operator.server.utils.desktop_feed import DesktopFeed
 from local_operator.server.utils.desktop_receipts import (
@@ -3842,6 +3841,10 @@ async def list_sessions(
         # produced it" — a listing can be fully stamped and still be degraded.
         degraded = sorted({source for row in sessions for source in row.get("degraded") or ()})
         if include_cloud and await asyncio.to_thread(_has_radient_login):
+            from local_operator.server.utils.cloud_facade import (
+                cloud_summary_to_desktop_row,
+            )
+
             _cs, _cdeg = await asyncio.to_thread(_cloud_cache().list_sync, limit=100)
             _existing = {
                 (r.get("id") if isinstance(r, dict) else getattr(r, "id", None)) for r in sessions
@@ -3964,6 +3967,10 @@ async def search_sessions(
                 ]
         _merged = list(_rows_s)
         if include_cloud and q and await asyncio.to_thread(_has_radient_login):
+            from local_operator.server.utils.cloud_facade import (
+                cloud_summary_to_desktop_row,
+            )
+
             _cs, _cdeg = await asyncio.to_thread(_cloud_cache().list_sync, query=q, limit=limit)
             _existing = {
                 (r.get("id") if isinstance(r, dict) else getattr(r, "id", None)) for r in _merged

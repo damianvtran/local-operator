@@ -356,6 +356,32 @@ def test_tui_session_sidebar_two_keys_in_exact_12_locales_and_lengths():
     assert en[k_inl] == "on Radient Cloud" and len(en[k_inl]) == 16
 
 
+def test_cloud_facade_and_bff_keep_httpx_off_boot_and_pure_row_path(tmp_path: Path) -> None:
+    """Importing the facade/cloud BFF routers and projecting a dict row must not load httpx."""
+    import os
+    import subprocess
+    import sys
+
+    script = (
+        "import sys; "
+        "from local_operator.server.utils.cloud_facade import cloud_summary_to_desktop_row; "
+        "from local_operator.server.routes import desktop_cloud_sessions, desktop_sessions; "
+        "assert 'httpx' not in sys.modules, 'cloud import put httpx on the boot path'; "
+        "row = cloud_summary_to_desktop_row({'session_id': 'cs-1', 'status': 'running'}); "
+        "assert row['id'] == 'cloud:cs-1'; "
+        "assert 'httpx' not in sys.modules, 'dict row projection imported httpx'"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        cwd=tmp_path,
+        env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[3])},
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def test_i18n_typed_key_functions_render_english_and_fallback():
     from local_operator.i18n.keys import tui_session_sidebar as ss
     from local_operator.i18n.text import tr

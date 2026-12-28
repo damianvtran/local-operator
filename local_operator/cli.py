@@ -9520,7 +9520,9 @@ def sessions_cloud_command(args: argparse.Namespace) -> int:
     cols = _shutil.get_terminal_size((100, 24)).columns
     fixed = w_id + w_st + w_md + w_cost + 4
     title_budget = max(10, min(60, cols - fixed - 2))
-    print(f"{'ID':<{w_id}} {'STATUS':<{w_st}} {'MODE':<{w_md}} {'COST':<{w_cost}} TITLE")
+    print(
+        f"{'ID':<{w_id}} {'STATUS':<{w_st}} {'MODE':<{w_md}} {'COST':<{w_cost}} TITLE"
+    )  # i18n: ignore CLI status line
     for cid, st, mode_s, cost_s, title in table:
         tcell = (
             title
