@@ -299,20 +299,13 @@ def build_questions(
             # intent from the message rather than needing a keyword denylist.
             instructions = (
                 f"Which {kind_label}, if any, would actually help with the request above? "
-                "A team is a coordinated multi-agent roster (manager + specialist members + "
-                "domain briefs). Match product, repository, app, or domain names in the user's "
-                "request (and any workspace directory context) against each team's name, label, "
-                "aliases, and summary: a team that owns that product, codebase, or domain helps "
-                "with both substantial multi-step builds and smaller features or bug fixes in it "
-                "(including UI, mobile, desktop, or TUI surface work in the product the team "
-                "develops — do not dismiss a team just because its summary lists those surfaces "
-                "among others). Prefer a specific product/domain team over a generic one when "
-                "its label, alias, or summary matches the named product. "
-                f"Choose '{NONE_OPTION}' for simple "
-                "Q&A, casual chat, one-off tasks outside every listed team's domain, or whenever "
-                "the user asked NOT to attach or use a team (any direct or indirect request to "
-                "work solo or without a team is a refusal: always choose 'none' then), and do "
-                "not pick one merely because it exists."
+                "A team is a coordinated multi-agent roster (manager + specialists). Choose a "
+                "team owning the named product, repo, app, or domain (match its name, label, "
+                "aliases, summary, and any workspace directory) for builds and bug fixes there, "
+                "including its UI, mobile, desktop, or TUI surfaces. Prefer a specific product "
+                f"team over a generic one. Choose '{NONE_OPTION}' for simple Q&A, casual chat, "
+                "out-of-domain tasks, or any request to work solo or without a team "
+                f"(direct or indirect: always '{NONE_OPTION}' on refusal); never pick for existing."
             )
         else:
             instructions = (

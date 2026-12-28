@@ -1176,3 +1176,112 @@ def test_team_summary_no_alias_lead_duplication_when_label_redundant() -> None:
     line = candidate_line(cand)
     assert line.count("growth") == 1, line
     assert "(aka growth, paid-social)" in line, line
+
+
+# ---------------------------------------------------------------------------
+# 7. Fork (`fork_session`) carries durable latches (MAJOR-4)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_fork_after_attach_then_team_clear_preserves_opt_out(tmp_path: Path) -> None:
+    from local_operator.fork import fork_session
+    from local_operator.resume import (
+        TEAM_SUGGESTION_LATCH_SIDECAR_NAME,
+        read_team_suggestion_latches,
+    )
+
+    registries = _registries(tmp_path)
+    s1 = _make_seam_session(
+        tmp_path,
+        registries,
+        classifier=_EagerLopClassifier(),
+        auto_attach=False,
+        wait_s=0.4,
+        directory="sessions/p-fork-clear",
+    )
+    try:
+        await asyncio.wait_for(s1.prompt("Start looking at the model switch badge"), timeout=20)
+        res = s1._team_control("attach", name="lopdev")
+        assert res.get("ok") is True, res
+        assert s1.active_team_name == "lopdev"
+        # `/team clear` ends in `attach_team(None)`; test both the direct method and
+        # verify explicit user clear sets the declined latch synchronously on disk.
+        s1.attach_team(None)
+        assert s1._team_suggestions_declined is True
+        assert read_team_suggestion_latches(tmp_path / "sessions" / "p-fork-clear") == (True, True)
+    finally:
+        await s1.dispose()
+
+    fork_id = fork_session(tmp_path, "p-fork-clear")
+    fork_dir = tmp_path / "sessions" / fork_id
+    assert (fork_dir / TEAM_SUGGESTION_LATCH_SIDECAR_NAME).is_file()
+
+    clf = _EagerLopClassifier()
+    s_fork = _make_seam_session(
+        tmp_path,
+        registries,
+        classifier=clf,
+        auto_attach=True,
+        auto_attach_timeout_s=0.8,
+        wait_s=0.4,
+        directory=f"sessions/{fork_id}",
+    )
+    try:
+        # Within early-window user-message count (so only the latch blocks auto-attach).
+        assert len(s_fork._user_messages) <= 4
+        assert s_fork._team_suggestions_declined is True
+        assert s_fork._team_ever_attached is True
+        assert s_fork._team_suggestions_eligible() is False
+        await asyncio.wait_for(
+            s_fork.prompt("Now fix the local operator mobile model badge"), timeout=20
+        )
+        _assert_zero_team_surface_after_resume(s_fork, clf)
+    finally:
+        await s_fork.dispose()
+
+
+@pytest.mark.asyncio
+async def test_fork_after_team_tool_detach_preserves_opt_out(tmp_path: Path) -> None:
+    from local_operator.fork import fork_session
+
+    registries = _registries(tmp_path)
+    s1 = _make_seam_session(
+        tmp_path,
+        registries,
+        classifier=_EagerLopClassifier(),
+        auto_attach=False,
+        wait_s=0.4,
+        directory="sessions/p-fork-detach",
+    )
+    try:
+        await asyncio.wait_for(s1.prompt("Start looking at the mobile app UI"), timeout=20)
+        assert s1._team_control("attach", name="lopdev").get("ok") is True
+        # Real agent `team(op='detach')` control handler path.
+        res = s1._team_control("detach")
+        assert res.get("ok") is True, res
+        assert s1.active_team is None
+        assert s1._team_suggestions_declined is True
+        assert s1._team_ever_attached is True
+    finally:
+        await s1.dispose()
+
+    fork_id = fork_session(tmp_path, "p-fork-detach")
+    clf = _EagerLopClassifier()
+    s_fork = _make_seam_session(
+        tmp_path,
+        registries,
+        classifier=clf,
+        auto_attach=True,
+        auto_attach_timeout_s=0.8,
+        wait_s=0.4,
+        directory=f"sessions/{fork_id}",
+    )
+    try:
+        assert len(s_fork._user_messages) <= 4
+        assert s_fork._team_suggestions_declined is True
+        assert s_fork._team_suggestions_eligible() is False
+        await asyncio.wait_for(s_fork.prompt("Now update the local operator app UI"), timeout=20)
+        _assert_zero_team_surface_after_resume(s_fork, clf)
+    finally:
+        await s_fork.dispose()

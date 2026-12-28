@@ -2664,6 +2664,98 @@ def _temporary_mark_present(path: str) -> bool:
     return is_marked_path(path)
 
 
+# Design notes:
+# The one store scan: ``(rows, hidden_names, unlisted_names)``.
+#
+# ``unlisted_names`` holds every non-hidden directory whose activity check
+# returned ``None`` (for example, desktop-created drafts that carry
+# ``desktop.json`` before their first transcript line). Collecting them during
+# the single ``os.scandir(sessions)`` pass eliminates the second full-store
+# ``os.scandir`` that ``session.catalog._ranked_candidates`` previously paid
+# to probe for ``desktop.json``.
+#
+# ``revalidate=True`` forces this scan to re-read every marker instead of
+# serving the armed fast path — the caller declaring that a stale verdict is
+# not acceptable to IT, whatever the epoch says. Only a caller that ACTS on
+# the listing rather than displaying it should ask for this; see
+# ``session.cleanup._picker_rows``, which is a deletion authority and must
+# never decide from a speculatively-stale answer.
+#
+# A caller that does NOT pass ``revalidate`` still gets a first scan whose
+# cost follows the STORE rather than this process merely being new: a
+# process-first scan arms the fast path when the store's verdicts were fully
+# re-derived — by anyone — within :data:`REVALIDATE_WINDOW_S`, and
+# revalidates when they were not. That is the window that keeps a one-shot
+# caller (``lop sessions``, a script) from paying the revalidating pass on
+# every invocation; in-process epoch scans and ``revalidate=True`` are
+# unchanged.
+#
+# ``strict=True`` makes a store that exists but cannot be WALKED an error
+# (:class:`~local_operator.session.errors.SessionStoreUnavailable`) instead
+# of an empty listing, and the caller declaring it is one whose answer a UI
+# adopts as MEMBERSHIP -- ``session.catalog.load_catalog``, which feeds the
+# desktop sidebar and the TUI's, and ``recent_session_rows(strict=True)``,
+# which feeds the phone's conversation list. A missing store is an empty
+# answer in both modes; see the ``FileNotFoundError`` boundary below. Left
+# off by default because the OTHER callers document the opposite contract for
+# good reason (search, the ``/resume`` picker and the retention policy all
+# answer display-only questions, where an error is worse than an empty
+# answer) and because flipping it for them is a behaviour change to eight
+# surfaces this change has no evidence about. The phone's listing is
+# deliberately NOT in that list any more: it publishes rows the client
+# replaces wholesale, so an empty answer there is the same membership lie
+# this parameter exists to stop, and its own caller declares that.
+#
+# ``hidden_names`` is every directory this scan established is NOT the user's
+# own session — whether it was skipped from cache or re-read. It exists for
+# ``load_catalog``, which otherwise stats a ``desktop.json`` in every
+# directory the listing did not return. That probe is answerable without the
+# filesystem here: ``desktop.json`` has exactly one writer
+# (``server/utils/desktop_sessions.py``'s ``DesktopSessions.create``), which
+# mints a fresh ``uuid4`` directory and never writes an origin marker into it,
+# so a directory carrying an origin marker cannot also carry a desktop one.
+# Skipping the probe for these names is HALF the total saving of this design.
+#
+# Split from :func:`_recent_sessions_with_origin` rather than widening its
+# return type because that shape is pinned by the CLI's recovery listing and
+# by every other caller, none of which has any use for the second value.
+#
+# ``include_temporary`` is the same kind of predicate for TEMPORARY chats
+# (``session/temporary.py``), checked beside the archive gate: off by
+# default, so a temporary chat is left out of every history listing, and the
+# row's fifth element is the scan's own verdict. A temporary chat is the
+# user's own, so like an archived one it never lands in ``hidden_names``.
+# ``session.cleanup._picker_rows`` passes ``True``: its view of the store is
+# a deletion authority and must not change because of this feature.
+#
+# ``include_archived`` is THE archive predicate for every listing in this
+# codebase, and that is the whole design: the picker, the sidebar catalogue,
+# the desktop catalogue and the search digests all reach their rows through
+# this function, so ONE filter here is what makes those four surfaces agree
+# about which conversations exist to be offered. A second filter at a second
+# call site is exactly how the sidebar and the phone came to disagree about
+# subagent visibility before this scan owned that question too.
+#
+# With it off (the default) an archived directory is dropped from ``rows``
+# and NOT added to ``hidden_names``: hidden means "not the user's own
+# session" and carries a second meaning at ``load_catalog``, where a hidden
+# name is one the desktop-marker probe may skip. An archived session is the
+# user's own; it is simply not being OFFERED.
+#
+# The flag therefore NARROWS WHAT IS OFFERED AND NEVER WHAT EXISTS. An
+# archived session still resolves by explicit id (``lop resume <id>``, the
+# desktop's ``GET /v1/desktop/sessions/{id}``), exactly as a subagent run
+# stays resolvable while the listing hides it — the rule
+# ``_recent_sessions_with_origin``'s docstring already states for the other
+# axis of visibility.
+#
+# The archive index is read AT MOST once per scan and LAZILY: only a
+# candidate that has already passed the hidden-origin gate and the
+# directory checks reaches the archive decision, so a store whose entries
+# are all hidden pays no stat and no read for an answer none of them can
+# use, and a store with nothing archived pays one stat and no read (the
+# index is stat-ed before it is opened — see ``session.archived``).
+#
 def _scan_sessions_with_unlisted(
     config_dir: Path,
     limit: int | None = None,
@@ -2674,97 +2766,7 @@ def _scan_sessions_with_unlisted(
     include_archived: bool = False,
     include_temporary: bool = False,
 ) -> tuple[list[tuple[str, float, str, bool, bool]], set[str], list[str]]:
-    """The one store scan: ``(rows, hidden_names, unlisted_names)``.
-
-    ``unlisted_names`` holds every non-hidden directory whose activity check
-    returned ``None`` (for example, desktop-created drafts that carry
-    ``desktop.json`` before their first transcript line). Collecting them during
-    the single ``os.scandir(sessions)`` pass eliminates the second full-store
-    ``os.scandir`` that ``session.catalog._ranked_candidates`` previously paid
-    to probe for ``desktop.json``.
-
-    ``revalidate=True`` forces this scan to re-read every marker instead of
-    serving the armed fast path — the caller declaring that a stale verdict is
-    not acceptable to IT, whatever the epoch says. Only a caller that ACTS on
-    the listing rather than displaying it should ask for this; see
-    ``session.cleanup._picker_rows``, which is a deletion authority and must
-    never decide from a speculatively-stale answer.
-
-    A caller that does NOT pass ``revalidate`` still gets a first scan whose
-    cost follows the STORE rather than this process merely being new: a
-    process-first scan arms the fast path when the store's verdicts were fully
-    re-derived — by anyone — within :data:`REVALIDATE_WINDOW_S`, and
-    revalidates when they were not. That is the window that keeps a one-shot
-    caller (``lop sessions``, a script) from paying the revalidating pass on
-    every invocation; in-process epoch scans and ``revalidate=True`` are
-    unchanged.
-
-    ``strict=True`` makes a store that exists but cannot be WALKED an error
-    (:class:`~local_operator.session.errors.SessionStoreUnavailable`) instead
-    of an empty listing, and the caller declaring it is one whose answer a UI
-    adopts as MEMBERSHIP -- ``session.catalog.load_catalog``, which feeds the
-    desktop sidebar and the TUI's, and ``recent_session_rows(strict=True)``,
-    which feeds the phone's conversation list. A missing store is an empty
-    answer in both modes; see the ``FileNotFoundError`` boundary below. Left
-    off by default because the OTHER callers document the opposite contract for
-    good reason (search, the ``/resume`` picker and the retention policy all
-    answer display-only questions, where an error is worse than an empty
-    answer) and because flipping it for them is a behaviour change to eight
-    surfaces this change has no evidence about. The phone's listing is
-    deliberately NOT in that list any more: it publishes rows the client
-    replaces wholesale, so an empty answer there is the same membership lie
-    this parameter exists to stop, and its own caller declares that.
-
-    ``hidden_names`` is every directory this scan established is NOT the user's
-    own session — whether it was skipped from cache or re-read. It exists for
-    ``load_catalog``, which otherwise stats a ``desktop.json`` in every
-    directory the listing did not return. That probe is answerable without the
-    filesystem here: ``desktop.json`` has exactly one writer
-    (``server/utils/desktop_sessions.py``'s ``DesktopSessions.create``), which
-    mints a fresh ``uuid4`` directory and never writes an origin marker into it,
-    so a directory carrying an origin marker cannot also carry a desktop one.
-    Skipping the probe for these names is HALF the total saving of this design.
-
-    Split from :func:`_recent_sessions_with_origin` rather than widening its
-    return type because that shape is pinned by the CLI's recovery listing and
-    by every other caller, none of which has any use for the second value.
-
-    ``include_temporary`` is the same kind of predicate for TEMPORARY chats
-    (``session/temporary.py``), checked beside the archive gate: off by
-    default, so a temporary chat is left out of every history listing, and the
-    row's fifth element is the scan's own verdict. A temporary chat is the
-    user's own, so like an archived one it never lands in ``hidden_names``.
-    ``session.cleanup._picker_rows`` passes ``True``: its view of the store is
-    a deletion authority and must not change because of this feature.
-
-    ``include_archived`` is THE archive predicate for every listing in this
-    codebase, and that is the whole design: the picker, the sidebar catalogue,
-    the desktop catalogue and the search digests all reach their rows through
-    this function, so ONE filter here is what makes those four surfaces agree
-    about which conversations exist to be offered. A second filter at a second
-    call site is exactly how the sidebar and the phone came to disagree about
-    subagent visibility before this scan owned that question too.
-
-    With it off (the default) an archived directory is dropped from ``rows``
-    and NOT added to ``hidden_names``: hidden means "not the user's own
-    session" and carries a second meaning at ``load_catalog``, where a hidden
-    name is one the desktop-marker probe may skip. An archived session is the
-    user's own; it is simply not being OFFERED.
-
-    The flag therefore NARROWS WHAT IS OFFERED AND NEVER WHAT EXISTS. An
-    archived session still resolves by explicit id (``lop resume <id>``, the
-    desktop's ``GET /v1/desktop/sessions/{id}``), exactly as a subagent run
-    stays resolvable while the listing hides it — the rule
-    ``_recent_sessions_with_origin``'s docstring already states for the other
-    axis of visibility.
-
-    The archive index is read AT MOST once per scan and LAZILY: only a
-    candidate that has already passed the hidden-origin gate and the
-    directory checks reaches the archive decision, so a store whose entries
-    are all hidden pays no stat and no read for an answer none of them can
-    use, and a store with nothing archived pays one stat and no read (the
-    index is stat-ed before it is opened — see ``session.archived``).
-    """
+    """The one store scan: ``(rows, hidden_names, unlisted_names)``."""
     # Lazy and stdlib-only on the other side: ``retention`` imports nothing
     # heavier than ``logging``, and the CLI startup guard measures this
     # module's import, not this function's.

@@ -1494,38 +1494,41 @@ def _latest_compaction_id(transcript: Any) -> str | None:
     return None
 
 
+# Design notes:
+# Volatile environment facts for the env block (date rides there too,
+# added by ``build_system_blocks``). Kept tiny and byte-stable within a
+# run: no timestamps, no process ids. ``cwd`` comes from the session's
+# working directory, never the process-global value at call time.
+#
+# ``session_id`` is the session's own directory name, and it rides HERE for
+# one reason: it is byte-stable for the life of the run, so an agent can
+# recognise its own row in ``sessions(op='list')`` output instead of reading
+# that row as another session working the same topic. It is the same id the
+# listing prints, so the comparison is exact string equality.
+#
+# The session NAME is deliberately NOT here. Auto-naming runs mid-session and
+# a user rename can land at any time, so a name in the prefix would either
+# anchor a stale name for the whole run or force a stable-prefix rebuild on
+# every rename — both reprice the cached prompt for something the model does
+# not need to act on. The id is stable; the name is not.
+#
+# Empty ``session_id`` renders the original three-line shape, which is what a
+# caller with no transcript directory to name gets. The benchmark harness is
+# NOT such a caller: ``scripts/bench_context_budget.py`` hand-builds its own
+# env text rather than calling here, which is why the ratchet does not price
+# the extra line.
+#
+# ``tool_names`` is the session's tool membership; when given, each line
+# ships only where a held tool can use it (``prompts_api.env_detail_flags``),
+# so an MCP-only run's env block is the date and model alone. ``None`` keeps
+# every line.
+#
 def _env_details(
     cwd: str | None = None,
     session_id: str = "",
     tool_names: Collection[str] | None = None,
 ) -> str:
-    """Volatile environment facts for the env block (date rides there too,
-    added by ``build_system_blocks``). Kept tiny and byte-stable within a
-    run: no timestamps, no process ids. ``cwd`` comes from the session's
-    working directory, never the process-global value at call time.
-
-    ``session_id`` is the session's own directory name, and it rides HERE for
-    one reason: it is byte-stable for the life of the run, so an agent can
-    recognise its own row in ``sessions(op='list')`` output instead of reading
-    that row as another session working the same topic. It is the same id the
-    listing prints, so the comparison is exact string equality.
-
-    The session NAME is deliberately NOT here. Auto-naming runs mid-session and
-    a user rename can land at any time, so a name in the prefix would either
-    anchor a stale name for the whole run or force a stable-prefix rebuild on
-    every rename — both reprice the cached prompt for something the model does
-    not need to act on. The id is stable; the name is not.
-
-    Empty ``session_id`` renders the original three-line shape, which is what a
-    caller with no transcript directory to name gets. The benchmark harness is
-    NOT such a caller: ``scripts/bench_context_budget.py`` hand-builds its own
-    env text rather than calling here, which is why the ratchet does not price
-    the extra line.
-
-    ``tool_names`` is the session's tool membership; when given, each line
-    ships only where a held tool can use it (``prompts_api.env_detail_flags``),
-    so an MCP-only run's env block is the date and model alone. ``None`` keeps
-    every line."""
+    """Volatile environment facts for the env block (date rides there too."""
     import platform
 
     from local_operator.prompts_api import env_detail_flags
@@ -2950,28 +2953,30 @@ def _classification_values(config_manager: ConfigManager) -> dict[str, Any]:
     return dict(values) if isinstance(values, Mapping) else {}
 
 
+# Design notes:
+# Whether ``values.classification.auto`` turns the layer on.
+#
+# THE ONE decision the wiring makes for itself, and it is read WITHOUT
+# importing the package: this runs at session build, and ``auto: false`` must
+# leave the process's import graph exactly as it was before the layer existed.
+# With the key ABSENT the answer is the default — ON since 2026-09-18, so the
+# package IS imported on the default path — which is why the absent case is
+# still answered here, without the ``settings_io`` import, rather than by
+# importing the constant it mirrors. The two values it can return are pinned by
+# ``tests/unit/test_session_factory_classification.py`` to the package's
+# ``DEFAULT_AUTO`` and the registry row's default, so a flip in either place
+# fails a test instead of silently disagreeing with this one.
+#
+# Read through ``settings_io.strict_bool``, the same reading the service's own
+# ``enabled`` property applies, so a hand-edited ``auto: "false"`` is off here
+# and there — two readings of one toggle is how a switch ends up honoured by
+# one path and ignored by another. The FALLBACK for an unreadable value is the
+# default for the same reason: ``DEFAULT_AUTO`` is what the service would read
+# from the same garbage, so a typo cannot leave the page painting "on" for a
+# layer the wiring skipped.
+#
 def _classification_enabled(section: Mapping[str, Any]) -> bool:
-    """Whether ``values.classification.auto`` turns the layer on.
-
-    THE ONE decision the wiring makes for itself, and it is read WITHOUT
-    importing the package: this runs at session build, and ``auto: false`` must
-    leave the process's import graph exactly as it was before the layer existed.
-    With the key ABSENT the answer is the default — ON since 2026-09-18, so the
-    package IS imported on the default path — which is why the absent case is
-    still answered here, without the ``settings_io`` import, rather than by
-    importing the constant it mirrors. The two values it can return are pinned by
-    ``tests/unit/test_session_factory_classification.py`` to the package's
-    ``DEFAULT_AUTO`` and the registry row's default, so a flip in either place
-    fails a test instead of silently disagreeing with this one.
-
-    Read through ``settings_io.strict_bool``, the same reading the service's own
-    ``enabled`` property applies, so a hand-edited ``auto: "false"`` is off here
-    and there — two readings of one toggle is how a switch ends up honoured by
-    one path and ignored by another. The FALLBACK for an unreadable value is the
-    default for the same reason: ``DEFAULT_AUTO`` is what the service would read
-    from the same garbage, so a typo cannot leave the page painting "on" for a
-    layer the wiring skipped.
-    """
+    """Whether ``values.classification.auto`` turns the layer on."""
     raw = section.get("auto")
     if raw is None:
         # The absent case is answered without the settings_io import, which is
@@ -2982,34 +2987,36 @@ def _classification_enabled(section: Mapping[str, Any]) -> bool:
     return strict_bool(raw, True)
 
 
+# Design notes:
+# Build the classification seam when the layer is switched on (§7, §9).
+#
+# Built HERE, at session construction, rather than lazily on the first user
+# message — and that ordering is a latency decision, not a style one: the
+# package's cold import measured ~1.8 s of cumulative import time
+# (``python -X importtime`` over ``local_operator.classification``), which must
+# not land inside a turn's prompt build. Session construction already spends
+# seconds on skill discovery and embeddings, so the one-off cost sits where the
+# operator is already waiting. That cost is now on the DEFAULT path: ``auto``
+# absent means ON, so a stock install pays this import once per session build.
+# Only an explicit ``auto: false`` skips it — the knob is still a real off, and
+# the reason the default is worth its price is on ``DEFAULT_AUTO``.
+#
+# The seam's keep-alive CLIENT is warmed here too, for the same reason and with a
+# number: see ``ClassificationService.warm_up`` (tens of milliseconds of SSL-context
+# setup — 19-81 ms across six fresh-process runs — once per process, otherwise paid by
+# a session's first call; the same docstring records that the first message did not
+# measurably get faster in paired runs).
+#
+# Degrades rather than failing the boot, exactly as the sibling knowledge
+# wiring does: a layer that cannot be built is a line in ``warnings_out`` and a
+# ``classifier`` of ``None``, which is byte-for-byte today's prompt.
+#
 def _attach_classification(
     hooks: _KnowledgeHooks,
     config_manager: ConfigManager,
     warnings_out: list[str],
 ) -> None:
-    """Build the classification seam when the layer is switched on (§7, §9).
-
-    Built HERE, at session construction, rather than lazily on the first user
-    message — and that ordering is a latency decision, not a style one: the
-    package's cold import measured ~1.8 s of cumulative import time
-    (``python -X importtime`` over ``local_operator.classification``), which must
-    not land inside a turn's prompt build. Session construction already spends
-    seconds on skill discovery and embeddings, so the one-off cost sits where the
-    operator is already waiting. That cost is now on the DEFAULT path: ``auto``
-    absent means ON, so a stock install pays this import once per session build.
-    Only an explicit ``auto: false`` skips it — the knob is still a real off, and
-    the reason the default is worth its price is on ``DEFAULT_AUTO``.
-
-    The seam's keep-alive CLIENT is warmed here too, for the same reason and with a
-    number: see ``ClassificationService.warm_up`` (tens of milliseconds of SSL-context
-    setup — 19-81 ms across six fresh-process runs — once per process, otherwise paid by
-    a session's first call; the same docstring records that the first message did not
-    measurably get faster in paired runs).
-
-    Degrades rather than failing the boot, exactly as the sibling knowledge
-    wiring does: a layer that cannot be built is a line in ``warnings_out`` and a
-    ``classifier`` of ``None``, which is byte-for-byte today's prompt.
-    """
+    """Build the classification seam when the layer is switched on (§7, §9)."""
     section = _classification_section(config_manager)
     if not _classification_enabled(section):
         return
@@ -3288,45 +3295,47 @@ def _refresh_knowledge_freshness(
     return fingerprint
 
 
+# Design notes:
+# The candidate roster, cached against the inputs it was derived from.
+#
+# ONCE PER ROSTER, never once per user message. The walk below and the row it
+# allocates per resource are session-shaped work; re-deriving them on every
+# turn is exactly the per-message overhead the latency budget forbids. A warm
+# turn therefore serializes the user message and nothing else.
+#
+# THE FOURTH INPUT IS THE SKILL TREE. The index object and the server names
+# catch a rebuild and a fan-out, but neither moves when a skill is installed or
+# edited underneath a running session — and the roster is the surface whose
+# whole job is to make the operator's installed resources reachable. A
+# fingerprint of the tree (``_skills_fingerprint``, ~0.3 ms, no scan) is the
+# "that changed" signal, so a skill authored mid-conversation is a candidate on
+# the very next message, in the parent session and in any child started
+# afterwards.
+#
+# THE FIFTH IS THE PROJECTS STORE (§8 of the projects design). Projects are
+# written from OUTSIDE this session's turn — the ``project`` tool, the desktop,
+# a sibling session — so the same rule applies: ``(count, max(updated_at))``
+# over the store (``_projects_fingerprint``, one stat when warm) is the signal
+# that makes a create/update/delete a roster change on the very next message,
+# without a session restart. A hooks object with no registry carries a stable
+# ``None`` term, so nothing here fires for a host without a store.
+#
+# THE SIXTH IS THE TOOL ROSTER (agent review round 1, PR #1863). The ``tool``
+# kind's rows are re-derived from the session's live inventory on every write
+# (``Session.set_knowledge_hooks`` / ``_refresh_tool_roster``), so the tuple
+# itself is the change signal: a tool that appears or disappears between
+# messages — MCP discovery landing, ``ask`` rescued by its handler — compares
+# unequal here and the cached roster is rebuilt. The rows are a handful of
+# small frozen objects, so the comparison stays per-message cheap.
+#
+# THE LAST TWO ARE TEAMS. Team rows exist in the cached roster only while the
+# session's team-suggestion probe is True AND teams exist in its registry;
+# the metadata ``(name, summary)`` signature catches team create/edit/delete,
+# and the eligibility term catches attach/detach or leaving the opening
+# prompt window. Both are prefetched off-loop on the async path.
+#
 def _classification_roster(hooks: _KnowledgeHooks) -> tuple[_ClassificationCandidate, ...]:
-    """The candidate roster, cached against the inputs it was derived from.
-
-    ONCE PER ROSTER, never once per user message. The walk below and the row it
-    allocates per resource are session-shaped work; re-deriving them on every
-    turn is exactly the per-message overhead the latency budget forbids. A warm
-    turn therefore serializes the user message and nothing else.
-
-    THE FOURTH INPUT IS THE SKILL TREE. The index object and the server names
-    catch a rebuild and a fan-out, but neither moves when a skill is installed or
-    edited underneath a running session — and the roster is the surface whose
-    whole job is to make the operator's installed resources reachable. A
-    fingerprint of the tree (``_skills_fingerprint``, ~0.3 ms, no scan) is the
-    "that changed" signal, so a skill authored mid-conversation is a candidate on
-    the very next message, in the parent session and in any child started
-    afterwards.
-
-    THE FIFTH IS THE PROJECTS STORE (§8 of the projects design). Projects are
-    written from OUTSIDE this session's turn — the ``project`` tool, the desktop,
-    a sibling session — so the same rule applies: ``(count, max(updated_at))``
-    over the store (``_projects_fingerprint``, one stat when warm) is the signal
-    that makes a create/update/delete a roster change on the very next message,
-    without a session restart. A hooks object with no registry carries a stable
-    ``None`` term, so nothing here fires for a host without a store.
-
-    THE SIXTH IS THE TOOL ROSTER (agent review round 1, PR #1863). The ``tool``
-    kind's rows are re-derived from the session's live inventory on every write
-    (``Session.set_knowledge_hooks`` / ``_refresh_tool_roster``), so the tuple
-    itself is the change signal: a tool that appears or disappears between
-    messages — MCP discovery landing, ``ask`` rescued by its handler — compares
-    unequal here and the cached roster is rebuilt. The rows are a handful of
-    small frozen objects, so the comparison stays per-message cheap.
-
-    THE LAST TWO ARE TEAMS. Team rows exist in the cached roster only while the
-    session's team-suggestion probe is True AND teams exist in its registry;
-    the metadata ``(name, summary)`` signature catches team create/edit/delete,
-    and the eligibility term catches attach/detach or leaving the opening
-    prompt window. Both are prefetched off-loop on the async path.
-    """
+    """The candidate roster, cached against the inputs it was derived from."""
     index = hooks.index
     fingerprint = _skills_fingerprint(hooks)
     team_eligible = hooks.team_registry is not None and _probe_team_suggestions_eligible(
@@ -4306,62 +4315,64 @@ def _harvest_classification(hooks: _KnowledgeHooks, *, task_id: str | None = Non
     return arrived_in_turn
 
 
+# Design notes:
+# One classification pass for one user message, waited on for ``waitMs``. NEVER raises.
+#
+# Runs INSIDE the gather that also runs the embedder selection (see
+# :func:`_select_knowledge_block`), so everything synchronous in it — the
+# roster lookup, the service's state build and its serialization — is paid
+# CONCURRENTLY with the selection rather than before or after it. That is what
+# keeps the added wall-clock to the difference instead of the sum, and it is
+# why the request is built here rather than by the caller.
+#
+# THE TURN'S PATIENCE IS NOT THE CALL'S DEADLINE. The turn waits
+# ``values.classification.waitMs`` (50 ms by default); the call is bounded by
+# ``values.classification.timeoutMs``. For the shipped classifier the native probe
+# and either recommendation route share the deadline set at admission. When
+# the answer misses the wait, the turn does NOT pay the difference: the call is
+# left running (``shield``, so the wait's own cancellation cannot reach it),
+# kept in ``classification_outstanding``, and delivered if this task renders its
+# knowledge block again before a different task takes over. Two properties follow:
+#
+# - the added wall-clock per user message is bounded by the wait, whatever the
+#   vendor does — measured against a real roster the vendor takes ~250 ms, and
+#   the budget explicitly excludes that model time;
+# - the breaker keeps counting the VENDOR's deadline, once per call, inside the
+#   service. The outer deadline this replaced started microseconds before the
+#   service's own, so when it won, the service's ``_record_failure`` landed
+#   after the turn had already been handed its empty block, and the warm-up
+#   reported three failures across four messages (QA round 1, Q1).
+#
+# A cancelled WAIT is deliberately not a cancelled call: "this turn has waited
+# enough" and "throw that work away" are different statements, and only the
+# second is a user's cancel.
+#
+# When ``classification_team_auto_attach`` is on with
+# ``classification_team_auto_attach_timeout_s > 0`` (default 1000 ms),
+# ``team_suggestions_eligible`` holds (early-unteamed window, never attached or
+# declined), no attach has succeeded yet, and this ``task_id`` has not already
+# spent a window (at most ``_MAX_TEAM_AUTO_ATTACH_ATTEMPTS`` windows per
+# session), the pre-call wait is widened up to
+# ``classification_team_auto_attach_timeout_s`` (capped by ``timeoutMs`` and
+# measured from admission) and raced against the run's ``AbortSignal`` so
+# Esc/Stop never waits out the budget. A timeout/cancel/no-pick does NOT
+# permanently burn later early clarification turns. An in-budget team pick is
+# attached synchronously right here — before this coroutine returns to
+# ``_select_knowledge_block``'s gather and before model call #1's
+# ``system_blocks`` freeze. ``teamAutoAttachTimeoutMs: 0`` or
+# ``teamAutoAttach: false`` keeps the stock ``wait_s`` wait and pure advisory
+# ``team:`` lines.
+#
+# Preflight (roster build + native availability probe) is bounded by the
+# admission-anchored ``deadline`` and NEVER consumes the foreground vendor
+# call's ``timeoutMs``: ``service.recommend_resources`` gets a fresh
+# ``call_timeout_s`` budget starting when preflight has finished and the vendor
+# call actually starts (late-harvestable even if the pre-call wait missed).
+#
 async def _classification_recommendation(
     hooks: _KnowledgeHooks, query: str, *, task_id: str | None = None
 ) -> Any | None:
-    """One classification pass for one user message, waited on for ``waitMs``. NEVER raises.
-
-    Runs INSIDE the gather that also runs the embedder selection (see
-    :func:`_select_knowledge_block`), so everything synchronous in it — the
-    roster lookup, the service's state build and its serialization — is paid
-    CONCURRENTLY with the selection rather than before or after it. That is what
-    keeps the added wall-clock to the difference instead of the sum, and it is
-    why the request is built here rather than by the caller.
-
-    THE TURN'S PATIENCE IS NOT THE CALL'S DEADLINE. The turn waits
-    ``values.classification.waitMs`` (50 ms by default); the call is bounded by
-    ``values.classification.timeoutMs``. For the shipped classifier the native probe
-    and either recommendation route share the deadline set at admission. When
-    the answer misses the wait, the turn does NOT pay the difference: the call is
-    left running (``shield``, so the wait's own cancellation cannot reach it),
-    kept in ``classification_outstanding``, and delivered if this task renders its
-    knowledge block again before a different task takes over. Two properties follow:
-
-    - the added wall-clock per user message is bounded by the wait, whatever the
-      vendor does — measured against a real roster the vendor takes ~250 ms, and
-      the budget explicitly excludes that model time;
-    - the breaker keeps counting the VENDOR's deadline, once per call, inside the
-      service. The outer deadline this replaced started microseconds before the
-      service's own, so when it won, the service's ``_record_failure`` landed
-      after the turn had already been handed its empty block, and the warm-up
-      reported three failures across four messages (QA round 1, Q1).
-
-    A cancelled WAIT is deliberately not a cancelled call: "this turn has waited
-    enough" and "throw that work away" are different statements, and only the
-    second is a user's cancel.
-
-    When ``classification_team_auto_attach`` is on with
-    ``classification_team_auto_attach_timeout_s > 0`` (default 1000 ms),
-    ``team_suggestions_eligible`` holds (early-unteamed window, never attached or
-    declined), no attach has succeeded yet, and this ``task_id`` has not already
-    spent a window (at most ``_MAX_TEAM_AUTO_ATTACH_ATTEMPTS`` windows per
-    session), the pre-call wait is widened up to
-    ``classification_team_auto_attach_timeout_s`` (capped by ``timeoutMs`` and
-    measured from admission) and raced against the run's ``AbortSignal`` so
-    Esc/Stop never waits out the budget. A timeout/cancel/no-pick does NOT
-    permanently burn later early clarification turns. An in-budget team pick is
-    attached synchronously right here — before this coroutine returns to
-    ``_select_knowledge_block``'s gather and before model call #1's
-    ``system_blocks`` freeze. ``teamAutoAttachTimeoutMs: 0`` or
-    ``teamAutoAttach: false`` keeps the stock ``wait_s`` wait and pure advisory
-    ``team:`` lines.
-
-    Preflight (roster build + native availability probe) is bounded by the
-    admission-anchored ``deadline`` and NEVER consumes the foreground vendor
-    call's ``timeoutMs``: ``service.recommend_resources`` gets a fresh
-    ``call_timeout_s`` budget starting when preflight has finished and the vendor
-    call actually starts (late-harvestable even if the pre-call wait missed).
-    """
+    """One classification pass for one user message, waited on for ``waitMs``. NEVER."""
     service = hooks.classifier
     if service is None:
         return None
@@ -5452,6 +5463,33 @@ def _select_accepts_eligible(select_fn: Any) -> bool:
     return any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values())
 
 
+# Design notes:
+# Render §7's advisory block for ONE recommendation, or ``""``.
+#
+# THE WIRING RENDERS THIS, not the package's ``render_block``, and dedupe is
+# the whole reason: dropping what the prompt already contains needs to know
+# what the embedder selected and what the MCP catalogue already advertises, and
+# the wiring is the only layer that knows either. The package keeps its own
+# renderer for callers with nothing to dedupe against.
+#
+# Anything already selected is dropped rather than demoted: a line telling the
+# model to read what the skills block has just told it to read immediately is
+# noise that costs context and teaches nothing.
+#
+# ``already`` is the SAME test one step further out: resources an earlier
+# section of THIS prompt already carries. A render can combine earlier advice
+# for this task (or legacy unknown ownership) with newly arrived advice. The
+# shared ``limit`` — the cap minus what has already been spent — keeps the
+# combined output inside ``maxRecommendations`` instead of doubling it.
+#
+# ``rendered_urls`` comes back through an OUT-LIST rather than a tuple return, and
+# the reason is outside this module: ``tests/unit/classification/test_block_parity.py``
+# compares this function's return value against the package's ``render_block`` line
+# for line, and that comparison is worth more than a tidier signature. The caller
+# needs the difference between what the recommendation CARRIED and what survived the
+# dedupe or the cap — that is what feeds ``carried`` for the next answer in the same
+# prompt — and this is how it learns it.
+#
 def _classification_block(
     hooks: _KnowledgeHooks,
     recommendation: Any,
@@ -5463,32 +5501,7 @@ def _classification_block(
     rendered_urls: list[str] | None = None,
     query: str = "",
 ) -> str:
-    """Render §7's advisory block for ONE recommendation, or ``""``.
-
-    THE WIRING RENDERS THIS, not the package's ``render_block``, and dedupe is
-    the whole reason: dropping what the prompt already contains needs to know
-    what the embedder selected and what the MCP catalogue already advertises, and
-    the wiring is the only layer that knows either. The package keeps its own
-    renderer for callers with nothing to dedupe against.
-
-    Anything already selected is dropped rather than demoted: a line telling the
-    model to read what the skills block has just told it to read immediately is
-    noise that costs context and teaches nothing.
-
-    ``already`` is the SAME test one step further out: resources an earlier
-    section of THIS prompt already carries. A render can combine earlier advice
-    for this task (or legacy unknown ownership) with newly arrived advice. The
-    shared ``limit`` — the cap minus what has already been spent — keeps the
-    combined output inside ``maxRecommendations`` instead of doubling it.
-
-    ``rendered_urls`` comes back through an OUT-LIST rather than a tuple return, and
-    the reason is outside this module: ``tests/unit/classification/test_block_parity.py``
-    compares this function's return value against the package's ``render_block`` line
-    for line, and that comparison is worth more than a tidier signature. The caller
-    needs the difference between what the recommendation CARRIED and what survived the
-    dedupe or the cap — that is what feeds ``carried`` for the next answer in the same
-    prompt — and this is how it learns it.
-    """
+    """Render §7's advisory block for ONE recommendation, or ``""``."""
     from local_operator.skills.protocol import resource_url
 
     rendered: set[str] = set(already or ())
@@ -5688,6 +5701,29 @@ async def _peer_recommendation(
     return _DeterministicRecommendation(resources=resources)
 
 
+# Design notes:
+# Reuse routing within a task, refresh for a new task or compaction row.
+#
+# ``task_id`` is an admitted user or peer row identity, never a tool-step ID, so
+# long tool loops pay one selection while a new task can discover different
+# guidance. Production Session appends changes after history instead of
+# changing the system prefix. Legacy callers omitting task_id retain their
+# compaction-only selection contract. ``cwd`` supports skill globs.
+#
+# The classification layer rides the SAME cadence (docs/design/
+# classification-layer.md §7): this function already runs once per admitted
+# user message per ``task_id`` + ``compaction_id``, which is exactly the
+# once-per-message cadence the layer wants, so it needs no freeze machinery of
+# its own. Its call is gathered with the selection below, its block is appended
+# after the catalogue, and when it is off, unavailable, unanswered or empty the
+# joined block is byte-identical to what this function returned before the
+# layer existed (asserted in ``tests/unit/test_session_factory_classification.py``).
+#
+# The turn only WAITS ``values.classification.waitMs`` for the answer. An answer
+# that arrives later can re-render this block for its own task, not a new user
+# task. The harness journals the change as a ``[session-state]`` update without
+# rewriting the cached prefix.
+#
 async def _select_knowledge_block(
     hooks: _KnowledgeHooks,
     query: str,
@@ -5698,28 +5734,7 @@ async def _select_knowledge_block(
     peer_query: str | None = None,
     skills_read: tuple[tuple[object, ...] | None] | None = None,
 ) -> str:
-    """Reuse routing within a task, refresh for a new task or compaction row.
-
-    ``task_id`` is an admitted user or peer row identity, never a tool-step ID, so
-    long tool loops pay one selection while a new task can discover different
-    guidance. Production Session appends changes after history instead of
-    changing the system prefix. Legacy callers omitting task_id retain their
-    compaction-only selection contract. ``cwd`` supports skill globs.
-
-    The classification layer rides the SAME cadence (docs/design/
-    classification-layer.md §7): this function already runs once per admitted
-    user message per ``task_id`` + ``compaction_id``, which is exactly the
-    once-per-message cadence the layer wants, so it needs no freeze machinery of
-    its own. Its call is gathered with the selection below, its block is appended
-    after the catalogue, and when it is off, unavailable, unanswered or empty the
-    joined block is byte-identical to what this function returned before the
-    layer existed (asserted in ``tests/unit/test_session_factory_classification.py``).
-
-    The turn only WAITS ``values.classification.waitMs`` for the answer. An answer
-    that arrives later can re-render this block for its own task, not a new user
-    task. The harness journals the change as a ``[session-state]`` update without
-    rewriting the cached prefix.
-    """
+    """Reuse routing within a task, refresh for a new task or compaction row."""
     # A SKILL THE TREE GAINED SINCE THE LAST RENDER, checked BEFORE the freeze below:
     # the freeze is exactly what would hide it, and the fingerprint is the only
     # signal that the snapshot is no longer the truth. Called here as well as in the
@@ -6095,6 +6110,50 @@ class _SessionPlan:
     session_lease: Any | None = None
 
 
+# Design notes:
+# Build the per-turn system-prompt closure.
+#
+# Semantic routing refreshes only at admitted user/compaction boundaries.
+# Unchanged desired blocks reuse a small immutable snapshot. Session persists
+# its initial prefix and journals later state changes at the conversation
+# tail; inspecting this closure directly remains read-only.
+#
+# ``goal_state`` is the SAME holder the session facade exposes through
+# ``set_goal``, which is how a ``/goal`` edit reaches the next model step's
+# prompt without rebuilding the session. ``variable_store`` is the same
+# store the session injects into every tool context, so a ``/credential``
+# store reaches the next turn's ``<session-credentials>`` block the same
+# way.
+#
+# ``user_instructions`` is captured once by the caller and closed over
+# rather than re-read here: it lands in the byte-stable head block, so
+# re-reading the file per turn would let a mid-session edit silently
+# invalidate the whole cached prefix. Editing the file takes effect on
+# the next session, which is also what makes a session's prompt reproducible.
+#
+# ``language_line`` (SYS1) obeys the same capture-once contract, and for the
+# same reason: it rides the stable head block, so the language resolved at
+# session start is the session's language for its lifetime. A `language`
+# settings change takes effect at the next session (or the next stable-prefix
+# rebuild), never mid-session — rewriting it mid-session would reprice the
+# cached prefix from a settings edit nobody asked to be prompt-interrupting.
+#
+# ``session_id`` is captured ONCE, like the two strings above and for the
+# same reason: it rides the env block, so re-reading it per turn could not
+# produce a different answer anyway.
+#
+# A FORK passes its own id here like any other session — ``_prepare`` has no
+# fork branch. What differs is the INHERITED prefix: a fork loads the
+# parent's frozen ``system_prefix`` byte-for-byte (``session/session.py``),
+# so the wire block keeps the PARENT's ``Session ID`` line (and the parent's
+# provider cache still hits), while the fork's own id reaches the same
+# request as a ``[session-state] ## Environment`` delta. That residual is
+# deliberate and pinned by
+# ``test_a_fork_keeps_the_parent_id_in_its_prefix_and_journals_its_own``:
+# until the next prefix epoch the authoritative block names the parent while
+# ``sessions`` marks the fork's own row, and the state record is the newer
+# authority — it is in context before the first model call.
+#
 def _make_system_blocks_provider(
     tools: list[AgentTool],
     transcript: Any,
@@ -6107,49 +6166,7 @@ def _make_system_blocks_provider(
     variable_store: "VariableStore | None" = None,
     session_id: str = "",
 ) -> Callable[..., Awaitable[list[str]]]:
-    """Build the per-turn system-prompt closure.
-
-    Semantic routing refreshes only at admitted user/compaction boundaries.
-    Unchanged desired blocks reuse a small immutable snapshot. Session persists
-    its initial prefix and journals later state changes at the conversation
-    tail; inspecting this closure directly remains read-only.
-
-    ``goal_state`` is the SAME holder the session facade exposes through
-    ``set_goal``, which is how a ``/goal`` edit reaches the next model step's
-    prompt without rebuilding the session. ``variable_store`` is the same
-    store the session injects into every tool context, so a ``/credential``
-    store reaches the next turn's ``<session-credentials>`` block the same
-    way.
-
-    ``user_instructions`` is captured once by the caller and closed over
-    rather than re-read here: it lands in the byte-stable head block, so
-    re-reading the file per turn would let a mid-session edit silently
-    invalidate the whole cached prefix. Editing the file takes effect on
-    the next session, which is also what makes a session's prompt reproducible.
-
-    ``language_line`` (SYS1) obeys the same capture-once contract, and for the
-    same reason: it rides the stable head block, so the language resolved at
-    session start is the session's language for its lifetime. A `language`
-    settings change takes effect at the next session (or the next stable-prefix
-    rebuild), never mid-session — rewriting it mid-session would reprice the
-    cached prefix from a settings edit nobody asked to be prompt-interrupting.
-
-    ``session_id`` is captured ONCE, like the two strings above and for the
-    same reason: it rides the env block, so re-reading it per turn could not
-    produce a different answer anyway.
-
-    A FORK passes its own id here like any other session — ``_prepare`` has no
-    fork branch. What differs is the INHERITED prefix: a fork loads the
-    parent's frozen ``system_prefix`` byte-for-byte (``session/session.py``),
-    so the wire block keeps the PARENT's ``Session ID`` line (and the parent's
-    provider cache still hits), while the fork's own id reaches the same
-    request as a ``[session-state] ## Environment`` delta. That residual is
-    deliberate and pinned by
-    ``test_a_fork_keeps_the_parent_id_in_its_prefix_and_journals_its_own``:
-    until the next prefix epoch the authoritative block names the parent while
-    ``sessions`` marks the fork's own row, and the state record is the newer
-    authority — it is in context before the first model call.
-    """
+    """Build the per-turn system-prompt closure."""
 
     # The env block's lines follow tool MEMBERSHIP (``_env_details``), so it is
     # rendered per provider call from ``current_tools`` below, never once here:
@@ -6471,37 +6488,39 @@ def _make_system_blocks_provider(
     return provider
 
 
+# Design notes:
+# Pick where this session's JSONL transcript lives (CL-02).
+#
+# ``--resume <id>`` wins over every rule below: it names an existing session
+# directory, and reusing it is what makes the transcript replay (the same
+# mechanism ``--train`` uses for an agent directory).
+#
+# The THIRD element is ``is_new``: this call brings a SESSION directory into
+# existence — a conversation the operator has not been using. It is returned
+# rather than recomputed by the caller because only this frame sees the directory
+# at the moment before anything creates it — the adopt branch below creates it
+# itself, and the lease the caller takes creates it too, so a `not path.exists()`
+# read one frame later answers "no" for every session (review round 3, F1: that is
+# exactly how the escape stamp silently never fired on the phone's first message
+# and the desktop draft). `False` for an ``agents/`` directory, which is not a
+# session at all and which the branch below may well create itself (review round
+# 4, F4: the wording is "a session directory", not "any directory").
+#
+# Legacy ``--train`` semantics:
+#
+# - named agent + ``--train`` -> the agent's own directory, so history is
+#   replayed at startup and appended after each turn;
+# - named agent WITHOUT ``--train`` -> an ephemeral per-session directory:
+#   history is neither replayed from nor appended to the agent dir;
+# - no agent but ``--train`` -> the registry's autosave agent (legacy
+#   ``create_autosave_agent`` semantics);
+# - otherwise an ephemeral per-session directory under ``sessions/``: the
+#   default agent must not persist its session.
+#
 def _transcript_dir_and_agent_id(
     agent: AgentData | None, args: argparse.Namespace, agent_registry: AgentRegistry
 ) -> tuple[Path, str, bool]:
-    """Pick where this session's JSONL transcript lives (CL-02).
-
-    ``--resume <id>`` wins over every rule below: it names an existing session
-    directory, and reusing it is what makes the transcript replay (the same
-    mechanism ``--train`` uses for an agent directory).
-
-    The THIRD element is ``is_new``: this call brings a SESSION directory into
-    existence — a conversation the operator has not been using. It is returned
-    rather than recomputed by the caller because only this frame sees the directory
-    at the moment before anything creates it — the adopt branch below creates it
-    itself, and the lease the caller takes creates it too, so a `not path.exists()`
-    read one frame later answers "no" for every session (review round 3, F1: that is
-    exactly how the escape stamp silently never fired on the phone's first message
-    and the desktop draft). `False` for an ``agents/`` directory, which is not a
-    session at all and which the branch below may well create itself (review round
-    4, F4: the wording is "a session directory", not "any directory").
-
-    Legacy ``--train`` semantics:
-
-    - named agent + ``--train`` -> the agent's own directory, so history is
-      replayed at startup and appended after each turn;
-    - named agent WITHOUT ``--train`` -> an ephemeral per-session directory:
-      history is neither replayed from nor appended to the agent dir;
-    - no agent but ``--train`` -> the registry's autosave agent (legacy
-      ``create_autosave_agent`` semantics);
-    - otherwise an ephemeral per-session directory under ``sessions/``: the
-      default agent must not persist its session.
-    """
+    """Pick where this session's JSONL transcript lives (CL-02)."""
     config_dir = Path(agent_registry.config_dir)
     resume = getattr(args, "resume", None)
     # `is not None`, not truthiness: `--resume ""` is a user error and must be
@@ -6795,6 +6814,31 @@ def _write_store_maintenance_stamp(config_dir: Path, pass_names: list[str]) -> N
         raise
 
 
+# Design notes:
+# Run the eight idempotent store passes under one daemon-owned lock.
+#
+# Separate runtime processes can start more than the 0.75-second idle delay
+# apart, so mutual exclusion alone does not suppress their duplicate walks.
+# A versioned 60-second completion stamp coalesces a launch burst; cleanup
+# and orphan-group reaping may consequently wait up to 60 seconds after a
+# completed sweep. A crash or any failed pass writes no fresh stamp, so the
+# next launch retries — and so does a pass that STOOD DOWN mid-walk because
+# this process is leaving: the five store-walking passes check the stop once
+# per directory and RETURN their partial count rather than raising, so what
+# refuses the stamp is the guard on the sequence below
+# (``all_passes_succeeded and not stop.is_set()``). That is the same event
+# read at the end, which is why a walk that left early can never publish a
+# completed sequence, and why no separate "was this pass partial" state is
+# needed here. The sidecar backfills use atomic/idempotent
+# writes and the analytics rollup advances only over committed days, making an
+# interrupted sequence safe to resume.
+#
+# The lock is acquired after the idle window and before reading the stamp,
+# then held through all serial passes and the atomic stamp replace. No
+# ``to_thread`` call is used: this function runs in one dedicated daemon
+# thread so a blocked filesystem callback cannot become a default-executor
+# worker that ``Runner.close`` waits to join for up to five minutes.
+#
 def _run_store_maintenance(
     config_manager: ConfigManager,
     config_dir: Path,
@@ -6802,30 +6846,7 @@ def _run_store_maintenance(
     *,
     stop_event: threading.Event | None = None,
 ) -> bool:
-    """Run the eight idempotent store passes under one daemon-owned lock.
-
-    Separate runtime processes can start more than the 0.75-second idle delay
-    apart, so mutual exclusion alone does not suppress their duplicate walks.
-    A versioned 60-second completion stamp coalesces a launch burst; cleanup
-    and orphan-group reaping may consequently wait up to 60 seconds after a
-    completed sweep. A crash or any failed pass writes no fresh stamp, so the
-    next launch retries — and so does a pass that STOOD DOWN mid-walk because
-    this process is leaving: the five store-walking passes check the stop once
-    per directory and RETURN their partial count rather than raising, so what
-    refuses the stamp is the guard on the sequence below
-    (``all_passes_succeeded and not stop.is_set()``). That is the same event
-    read at the end, which is why a walk that left early can never publish a
-    completed sequence, and why no separate "was this pass partial" state is
-    needed here. The sidecar backfills use atomic/idempotent
-    writes and the analytics rollup advances only over committed days, making an
-    interrupted sequence safe to resume.
-
-    The lock is acquired after the idle window and before reading the stamp,
-    then held through all serial passes and the atomic stamp replace. No
-    ``to_thread`` call is used: this function runs in one dedicated daemon
-    thread so a blocked filesystem callback cannot become a default-executor
-    worker that ``Runner.close`` waits to join for up to five minutes.
-    """
+    """Run the eight idempotent store passes under one daemon-owned lock."""
     stop = stop_event or threading.Event()
     if stop.is_set():
         return True
@@ -8063,31 +8084,33 @@ def _collapse_sdk_missing_failures(
     return failures
 
 
+# Design notes:
+# Tell the front end that ``mcp_startup`` moved.
+#
+# Shared by the wiring's three completion points — the two degradation
+# arms (no MCP layer; discovery raised) and the gate snapshot — because a
+# deferred-boot TUI learns about ALL of them the same way: it installed
+# its sink while the manager was still absent and needs exactly one
+# nudge per outcome to re-run its wiring and report.
+#
+# A VIEWER is a front end too, and it is told through the frontend-state
+# push rather than through a sink: a runtime child has no in-process app to
+# call (``_on_mcp_startup_settled`` is None there), so this is the only hop
+# the outcome has toward the screen. It has to happen in the arms WITHOUT a
+# manager as well — when discovery raises or the MCP layer cannot import, the
+# function returns before ``attach_mcp_dispose`` (which is what normally
+# refreshes the store for the manager arm), so a viewer bound before the
+# wiring keeps the empty outcome it was seeded with and never learns a round
+# ran at all. Measured on the deferred path with discovery raising: 0 pushes
+# carrying ``mcp_startup`` in the 3 s after the wiring, against a viewer told
+# correctly by the same code on the eager path.
+#
+# Guarded like the settle path's own lookup: a session without a sink
+# (headless, an unadopted session) is the normal case, and a sink that raises
+# must never take the wiring down with it.
+#
 def _fire_mcp_sink(session: Session) -> None:
-    """Tell the front end that ``mcp_startup`` moved.
-
-    Shared by the wiring's three completion points — the two degradation
-    arms (no MCP layer; discovery raised) and the gate snapshot — because a
-    deferred-boot TUI learns about ALL of them the same way: it installed
-    its sink while the manager was still absent and needs exactly one
-    nudge per outcome to re-run its wiring and report.
-
-    A VIEWER is a front end too, and it is told through the frontend-state
-    push rather than through a sink: a runtime child has no in-process app to
-    call (``_on_mcp_startup_settled`` is None there), so this is the only hop
-    the outcome has toward the screen. It has to happen in the arms WITHOUT a
-    manager as well — when discovery raises or the MCP layer cannot import, the
-    function returns before ``attach_mcp_dispose`` (which is what normally
-    refreshes the store for the manager arm), so a viewer bound before the
-    wiring keeps the empty outcome it was seeded with and never learns a round
-    ran at all. Measured on the deferred path with discovery raising: 0 pushes
-    carrying ``mcp_startup`` in the 3 s after the wiring, against a viewer told
-    correctly by the same code on the eager path.
-
-    Guarded like the settle path's own lookup: a session without a sink
-    (headless, an unadopted session) is the normal case, and a sink that raises
-    must never take the wiring down with it.
-    """
+    """Tell the front end that ``mcp_startup`` moved."""
     sink = getattr(session, "_on_mcp_startup_settled", None)
     if sink is not None:
         try:
@@ -8112,28 +8135,30 @@ def _fire_mcp_sink(session: Session) -> None:
             logger.warning("MCP outcome refresh of the frontend store failed", exc_info=True)
 
 
+# Design notes:
+# ``candidates`` narrowed to the keyword arguments ``callee`` accepts.
+#
+# **Why narrow rather than pass.** ``discover_and_load_mcp_tools`` grew the
+# additive ``secret_base``/``register_secret`` seam, and this repo patches
+# discovery with the pre-seam signature (``(cwd, auth_store=None)``) in about
+# twenty places: passing the keywords unconditionally turned every one of those
+# doubles into a ``TypeError``, which ``wire_mcp_into_session``'s degradation
+# handler then reported as "no MCP tools" — silent, and 22 tests red on the PR
+# head (QA Q3). The same shape reaches any embedder's own discovery wrapper, so
+# the seam tolerates a callee that predates it instead of demanding it grow two
+# parameters: a callee declaring both names (the real function) gets both, a
+# callee taking ``**kwargs`` gets both, and a pre-seam callee gets exactly the
+# call it was written for.
+#
+# What that costs is stated rather than implied: for such a callee the seam is
+# NOT applied, so its manager resolves against the process config dir and
+# registers no redaction sink. That is correct for a double (which returns its
+# own canned result and builds no manager) and is why the fallback is a
+# signature probe rather than a ``try``/``except TypeError`` retry — a retry
+# would also swallow a ``TypeError`` raised from inside the real discovery.
+#
 def _accepted_kwargs(callee: Callable[..., Any], **candidates: Any) -> dict[str, Any]:
-    """``candidates`` narrowed to the keyword arguments ``callee`` accepts.
-
-    **Why narrow rather than pass.** ``discover_and_load_mcp_tools`` grew the
-    additive ``secret_base``/``register_secret`` seam, and this repo patches
-    discovery with the pre-seam signature (``(cwd, auth_store=None)``) in about
-    twenty places: passing the keywords unconditionally turned every one of those
-    doubles into a ``TypeError``, which ``wire_mcp_into_session``'s degradation
-    handler then reported as "no MCP tools" — silent, and 22 tests red on the PR
-    head (QA Q3). The same shape reaches any embedder's own discovery wrapper, so
-    the seam tolerates a callee that predates it instead of demanding it grow two
-    parameters: a callee declaring both names (the real function) gets both, a
-    callee taking ``**kwargs`` gets both, and a pre-seam callee gets exactly the
-    call it was written for.
-
-    What that costs is stated rather than implied: for such a callee the seam is
-    NOT applied, so its manager resolves against the process config dir and
-    registers no redaction sink. That is correct for a double (which returns its
-    own canned result and builds no manager) and is why the fallback is a
-    signature probe rather than a ``try``/``except TypeError`` retry — a retry
-    would also swallow a ``TypeError`` raised from inside the real discovery.
-    """
+    """``candidates`` narrowed to the keyword arguments ``callee`` accepts."""
     try:
         parameters = inspect.signature(callee).parameters
     except (TypeError, ValueError):  # a C callable: assume it takes the seam
