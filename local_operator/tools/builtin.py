@@ -35705,6 +35705,17 @@ _TYPE_QUOTED_PREVIEW_CHARS = 120
 # Pre-typing typed refusals carry no partial keystrokes; preserve their exact
 # typed error receipts. `internal` (stall / per-call deadline / bridge timeout)
 # and disconnect errors on a keys slice go through the read-first partial path.
+# `owner_refused` is also 0-key here: desktop `typeInto` throws it for
+# `assertKeyNotIntoAuthPrompt` (`reason="auth_request_pending"`) ONLY with 0 keys
+# typed (pre-replace guard runs before select-all; batch-loop catch rethrows only
+# when `charsTyped === 0` and returns normal `interrupted: "auth_prompt"` partial
+# when `charsTyped > 0`), and desktop's other `owner_refused` gates (ownership
+# proof/tab checks, extension/internal page guards) all run before actuation and
+# attach no `chars_typed`. Even if a future error carried positive `chars_typed`,
+# `typed_on_error == 0` below excludes it. Extension pre-typing refusals use
+# `element_not_found` (`not_editable` / `not_focused`) already listed here; its
+# `probe_timeout` (`internal`) is intentionally NOT listed because the combined
+# setter call can time out after the setter ran.
 _TYPE_PRE_TYPING_REFUSAL_CODES = frozenset(
     {
         "element_not_found",
@@ -35716,6 +35727,7 @@ _TYPE_PRE_TYPING_REFUSAL_CODES = frozenset(
         "tab_closed",
         "debugger_conflict",
         "attach_refused",
+        "owner_refused",
     }
 )
 
@@ -35967,6 +35979,9 @@ async def _bridge_type_action(
             pd = problem.details or {}
             code = str(pd.get("error_code") or "")
             typed_on_error = _clamp_int(pd.get("chars_typed"), 0, len(sent_text))
+            # `owner_refused` is pre-typing ONLY when zero keys were typed in
+            # this error (`typed_on_error == 0`, `cursor == 0`); positive
+            # `chars_typed` drops straight into the read-first partial path.
             if (
                 cursor == 0
                 and typed_on_error == 0

@@ -652,6 +652,124 @@ async def test_f2_pretyping_typed_refusals_preserve_exact_error(
     assert "slice_interrupted" not in details
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "err_data, needle",
+    [
+        (
+            {
+                "reason": "auth_request_pending",
+                "action": "key",
+                "requestId": None,
+            },
+            "inline password-manager autofill menu",
+        ),
+        (
+            {
+                "reason": "auth_request_pending",
+                "action": "input",
+                "requestId": "req-123",
+            },
+            "password manager's prompt",
+        ),
+        ({}, "browser scope ended"),
+    ],
+)
+async def test_cpr1_owner_refused_pretyping_preserves_exact_typed_refusal(
+    bridge_host: Callable[[FakeHost], FakeHost],
+    err_data: dict[str, Any],
+    needle: str,
+) -> None:
+    """Desktop pre-key `owner_refused` (auth prompt / ownership) is a 0-key typed refusal.
+
+    Runs public `execute_browser` against `FakeHost` raising a real `BridgeError`
+    through the real `_bridge_call` `except BridgeError` mapper (not a hand-built
+    problem dict)."""
+    msg = f"{needle}, so nothing was dispatched; no keys were sent"
+
+    def refuse(method: str, wire: dict[str, Any]) -> dict[str, Any]:
+        raise BridgeError(ErrorCode.OWNER_REFUSED, msg, dict(err_data))
+
+    host = bridge_host(FakeHost(host="ui", responder=refuse))
+    result = await builtin.execute_browser(
+        "t",
+        {"action": "type", "selector": "#ed", "text": "R" * 300},
+        None,
+        None,
+        ToolContext(browser=_surface()),
+    )
+    assert result.is_error is True
+    assert len(host.sent) == 1
+    details = result.details or {}
+    assert details.get("error_code") == "owner_refused"
+    if "reason" in err_data:
+        assert details.get("reason") == err_data["reason"]
+    assert needle in result.text
+    assert "may still be arriving" not in result.text
+    assert "interrupted after confirming" not in result.text
+    assert "slice_interrupted" not in details
+    assert "chars_typed" not in details
+
+
+@pytest.mark.asyncio
+async def test_cpr1_owner_refused_with_progress_takes_partial_not_typed_refusal(
+    bridge_host: Callable[[FakeHost], FakeHost],
+) -> None:
+    # 1) Error path carrying chars_typed=50 -> never the 0-key pre-typing branch,
+    #    never blind-resends, never bare retry copy.
+    def refuse_after_50(method: str, wire: dict[str, Any]) -> dict[str, Any]:
+        raise BridgeError(
+            ErrorCode.OWNER_REFUSED,
+            "auth prompt interrupted batch after keys",
+            {"chars_typed": 50, "reason": "auth_request_pending"},
+        )
+
+    host = bridge_host(FakeHost(host="ui", responder=refuse_after_50))
+    r_err = await builtin.execute_browser(
+        "t",
+        {"action": "type", "selector": "#ed", "text": "R" * 300},
+        None,
+        None,
+        ToolContext(browser=_surface()),
+    )
+    assert len(host.sent) == 1
+    d_err = r_err.details or {}
+    assert d_err.get("complete") is False
+    assert d_err.get("chars_typed") == 50
+    assert d_err.get("slice_interrupted") is True
+    assert "Retry once" not in r_err.text
+
+    # 2) Desktop's real mid-loop shape (charsTyped > 0 returns a normal keys
+    #    partial with `interrupted: "auth_prompt"`): also stops without resend.
+    def desktop_midloop_partial(method: str, wire: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "via": "keys",
+            "chars_typed": 50,
+            "complete": False,
+            "interrupted": "auth_prompt",
+            "value": "R" * 50,
+            "url": "https://example.test/",
+            "title": "T",
+        }
+
+    host2 = bridge_host(FakeHost(host="ui", responder=desktop_midloop_partial))
+    r_part = await builtin.execute_browser(
+        "t",
+        {"action": "type", "selector": "#ed", "text": "R" * 300},
+        None,
+        None,
+        ToolContext(browser=_surface()),
+    )
+    assert len(host2.sent) == 1
+    assert r_part.is_error is False
+    d_part = r_part.details or {}
+    assert d_part.get("complete") is False
+    assert d_part.get("chars_typed") == 50
+    assert d_part.get("remaining_chars") == 250
+    assert d_part.get("slice_interrupted") is True
+    assert "Retry once" not in r_part.text
+
+
 # ---------------------------------------------------------------------------
 # F4: focus loss stops client loop immediately, never refocuses editor
 # ---------------------------------------------------------------------------
