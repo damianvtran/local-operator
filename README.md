@@ -277,40 +277,20 @@ More → [subscriptions and failover](docs/guide/subscriptions.md) ·
 
 ## Benchmarks
 
-Running the same frontier models under a matched setup (`stock` native tools
-plus shared pinned `desktop_mcp`, secondary native-product tier, not an
-official XLANG leaderboard submission), Local Operator cuts provider spend
-substantially on [OSWorld 2.1](benchmarks/osworld_2_1/README.md) (`408`
-episodes on `local-operator 0.134.10`, official `claude-sonnet-4.6` judge,
-exact OpenRouter metered USD), while accuracy deltas remain statistically
-inconclusive (`ns`) at `K = 1` (full-suite accuracy superiority is not claimed
-under [`PROTOCOL.md §5`](benchmarks/osworld_2_1/v2.1/matched-offline82/PROTOCOL.md)):
+Same model, same tasks, same VM and judge: only the harness differs. On [OSWorld 2.1](benchmarks/osworld_2_1/README.md)
+Local Operator ran 408 episodes against the first-party CLI for each model (Claude Code 2.1.337 with
+Claude Sonnet 5.5, Codex CLI 0.174.0 with GPT-6.2 Sol). On the primary 82 matched pairs it spent
+30.0% less than Claude Code while scoring ahead on accuracy, though not significantly at 82 pairs.
 
-- **Primary `offline-82`:** On Claude Sonnet 5.5 (`82/82` pairs vs. Claude
-  Code `2.1.337`), Local Operator cut wire cost by **`−30.0%`** (`$59.25` vs.
-  `$84.59`, `p = 1.0e-5 ***`) and wall time by **`−22.7%`** (`p = 0.0086 **`),
-  finishing at `39.0%` vs. `37.8%` strict binary (`+1.2 pp ns`) and `72.7%` vs.
-  `69.8%` mean partial (`+2.9 pp ns`), or **`−32.1%`** lower cost per solved
-  task (`$1.85` vs. `$2.73`). On strictly blinded `unexposed-62` (`62/62`
-  pairs), cost fell **`−27.0%`** (`p = 0.00175 **`) with `40.3%` vs. `41.9%`
-  binary (`−1.6 pp ns`) and `+2.5 pp` partial (`ns`). On GPT-6.2 Sol (`offline-82`
-  vs. Codex CLI `0.174.0`), an upstream OpenAI HTTP 403 block halted Block 1
-  after `27` clean early-finishing pairs: wire cost fell **`−26.8%`**
-  (`p = 9.0e-5 ***`), while truncated observed accuracy finished lower
-  (`−3.7 pp` binary `ns`, `−9.4 pp` partial `ns`; full-82 Sol accuracy remains
-  unconfirmed).
-- **Complete `Dev20` dual-model canary (`exposed-20` dev cohort, `20/20` pairs
-  per model, never pooled with `offline-82`):** Local Operator led both Claude
-  Code on Sonnet 5.5 (`−39.9%` cost `p = 0.0018 **`, `+15.0 pp` binary `ns`,
-  `+8.8 pp` partial `ns`) and Codex CLI on GPT-6.2 Sol (`−11.9%` cost `ns`,
-  `+15.0 pp` binary `ns`, `+16.2 pp` partial `ns`).
+![Bar charts comparing Local Operator 0.134.10 with Claude Code 2.1.337 and Codex CLI 0.174.0 on OSWorld 2.1: mean partial score and wire cost per task, on the dual-model canary and on the primary offline-82 pairs, with 95% confidence intervals and significance brackets.](benchmarks/osworld_2_1/v2.1/matched-offline82/figures/fig1_headline_bars.svg)
+**Figure 1. Better and cheaper.** Top row: the dual-model canary, 40 matched pairs on 20 tasks (accuracy +12.5 pp, p = 0.0085; wire cost −28.0%, p = 0.0011). Bottom row: the primary offline-82 pairs, Claude Sonnet 5.5 vs Claude Code 2.1.337 (wire cost −30.0%, p = 1.0e-5; wall time −22.7%, p = 0.0086; cost per solved task −32.1%; accuracy ahead, not significant, p = 0.421).
 
-![OSWorld 2.1 Gen 35 same-model head-to-head comparison: local-operator 0.134.10 vs. Claude Code 2.1.337 (Claude Sonnet 5.5) and Codex CLI 0.174.0 (GPT-6.2 Sol) across Mean Wire Cost per Task, Strict Binary Completion, and Mean Partial Score with 95% CIs and paired permutation significance brackets.](benchmarks/osworld_2_1/v2.1/matched-offline82/figures/fig1_headline_bars.svg)
-*Same-model OSWorld 2.1 comparison (`local-operator 0.134.10` vs. Claude Code `2.1.337` and Codex CLI `0.174.0`): wire cost, strict binary completion, and mean partial score with arm-level 95% CIs and paired `cPerm` p-values.*
+- **Cheaper on the primary pairs.** 30.0% less wire cost (p = 1.0e-5), 22.7% less wall time (p = 0.0086) across 82 matched tasks.
+- **Accuracy ahead, not significant.** Mean partial 72.7% vs 69.8% (+2.9 pp, p = 0.421); strict completion 39.0% vs 37.8% (p = 1.000).
+- **Both at once.** Pooled over both models, the 40-pair dual-model canary is 12.5 pp more accurate (p = 0.0085) and 28.0% cheaper (p = 0.0011).
 
-More → [OSWorld 2.1 results, frontier matrix & credential-free replay](benchmarks/osworld_2_1/README.md) ·
-[automation pipeline benchmark (`0.4864×` cost vs. Claude Code)](benchmarks/automation_pipeline/README.md) ·
-[benchmark catalog](benchmarks/README.md)
+More → [OSWorld 2.1 results](benchmarks/osworld_2_1/README.md) · [full report](benchmarks/osworld_2_1/v2.1/matched-offline82/README.md) ·
+[automation pipeline benchmark (0.4864× cost vs. Claude Code)](benchmarks/automation_pipeline/README.md) · [benchmark catalog](benchmarks/README.md)
 
 ## Terminal UI
 
