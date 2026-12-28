@@ -122,6 +122,10 @@ from local_operator.session.catalog import (
 )
 from local_operator.session.cleanup import delete_session
 from local_operator.session.cold_model import resolve_birth_effort
+from local_operator.session.condensed_page_cache import (
+    condensed_page_cache,
+    size_condensed_page,
+)
 from local_operator.session.condensed_reader import (
     CONDENSED_DEFAULT_LIMIT,
     CONDENSED_HISTORY_MAX_WIRE_BYTES,
@@ -618,6 +622,20 @@ class _ColdSnapshotCut:
     # viewer's cold snapshot removes any ID no longer common to all waiting
     # cold viewers without touching IDs emitted by live events.
     seeded_ids: set[str] = field(default_factory=set)
+
+
+def _read_condensed_sized(
+    directory: Any, *, want_size: bool, **kwargs: Any
+) -> tuple[Any, int | None]:
+    """Read one condensed page in a worker and size it there for the page cache.
+
+    Sizing a page walks its reachable objects (milliseconds on a large page), so
+    keep it off the event loop just like ``page_cache._read_and_publish``.
+    ``read_condensed_page`` is resolved from this module's globals so a test spy
+    patching it still observes the real call.
+    """
+    result = read_condensed_page(directory, **kwargs)
+    return result, size_condensed_page(result) if want_size else None
 
 
 @dataclass(slots=True)
@@ -6203,26 +6221,87 @@ class DesktopSessionBridge:
                 else CONDENSED_HISTORY_MAX_WIRE_BYTES
             )
             budget = cap - (_row_clip.wire_size(origin) - 1)
-        result = await open_io.offload(
-            read_condensed_page,
-            self.root / "sessions" / self.session_id,
-            before_id=before_id,
-            around_id=around_id,
-            limit_turns=min(limit, CONDENSED_MAX_LIMIT),
-            display_mode=display_mode,
-            hide_cross_session=hide_cross_session,
-            live=tail_live,
-            session_id=self.session_id,
-            journal_order=journal_order,
-            order_ids=order_ids,
-            supplements=self._can_paint_supplements(supplements),
-            diff_bindings=diff_bindings,
-            inline_ui=inline_ui,
-            inline_ui_provider_login=inline_ui_provider_login,
-            inline_ui_image_grid=inline_ui_image_grid,
-            snapshot_budget=snapshot_budget,
-            max_wire_bytes=budget,
-        )
+        effective_supplements = self._can_paint_supplements(supplements)
+        limit_turns = min(limit, CONDENSED_MAX_LIMIT)
+        # A QUIET RE-OPEN COSTS A DICT LOOKUP: the same request over the same
+        # journal + publication identity (the cache key's own witness, see
+        # ``condensed_page_cache``) returns the assembled page instead of
+        # decoding/stripping/bounding it again. Any append, compaction or new
+        # companion changes the witness and misses, so the cache never needs a
+        # writer callback.
+        cache = condensed_page_cache()
+        cache_key: tuple[Any, ...] | None = None
+        publication_signature: tuple[int, int, float] | None = None
+        head = index_read_model.header(self.root, self.session_id)
+        if head.state == "ready":
+            pub = head.value
+            publication_signature = pub.signature
+            try:
+                companion = os.stat(pub.path)
+            except OSError:
+                companion = None
+            if companion is not None:
+                cache_key = (
+                    str(self.root),
+                    self.session_id,
+                    before_id,
+                    around_id,
+                    limit_turns,
+                    display_mode,
+                    hide_cross_session,
+                    tail_live,
+                    journal_order,
+                    tuple(order_ids) if order_ids is not None else None,
+                    effective_supplements,
+                    diff_bindings,
+                    inline_ui,
+                    inline_ui_provider_login,
+                    inline_ui_image_grid,
+                    snapshot_budget,
+                    budget,
+                    pub.signature,
+                    pub.token_id,
+                    pub.identity,
+                    (
+                        companion.st_dev,
+                        companion.st_ino,
+                        companion.st_size,
+                        companion.st_mtime_ns,
+                    ),
+                )
+        result = cache.get(cache_key) if cache_key is not None else None
+        if result is None:
+            result, result_size = await open_io.offload(
+                _read_condensed_sized,
+                self.root / "sessions" / self.session_id,
+                want_size=cache_key is not None,
+                before_id=before_id,
+                around_id=around_id,
+                limit_turns=limit_turns,
+                display_mode=display_mode,
+                hide_cross_session=hide_cross_session,
+                live=tail_live,
+                session_id=self.session_id,
+                journal_order=journal_order,
+                order_ids=order_ids,
+                supplements=effective_supplements,
+                diff_bindings=diff_bindings,
+                inline_ui=inline_ui,
+                inline_ui_provider_login=inline_ui_provider_login,
+                inline_ui_image_grid=inline_ui_image_grid,
+                snapshot_budget=snapshot_budget,
+                max_wire_bytes=budget,
+            )
+            if (
+                cache_key is not None
+                and result_size is not None
+                and result.condensed_state == "indexed"
+                and not result.needs_index_refresh
+                and result.source_is_plain is True
+                and publication_signature is not None
+                and result.source_signature == publication_signature
+            ):
+                cache.put_sized(cache_key, result, result_size)
         if opening_cut is not None:
             opening_cut.attempted = True
             opening_cut.absent = result.source_absent
