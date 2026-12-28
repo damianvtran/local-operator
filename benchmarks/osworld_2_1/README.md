@@ -11,7 +11,7 @@ Local Operator and the first-party CLI for the same model were run on the same O
 - **Accuracy ahead, not significant.** Mean partial score 72.7% vs 69.8% (+2.9 pp, p = 0.421) and strict completion 39.0% vs 37.8%: ahead, not significant at 82 pairs.
 - **Both at once.** Pooled across both models, the 40-pair dual-model canary is 12.5 pp more accurate (p = 0.0085) and 28.0% cheaper (p = 0.0011).
 - **Cheaper per solved task.** $1.85 vs $2.73 (−32.1%) on the primary pairs; $2.16 vs $5.24 (−58.9%) on the dual-model canary.
-- **Held out.** On 62 tasks never inspected during development, cost fell 27.0% (p = 0.0017) and accuracy was ahead, not significant (+2.5 pp, p = 0.589).
+- **Held out.** On 62 tasks never inspected during development, cost fell 27.0% (p = 0.0017). Mean partial score was ahead, not significant (+2.5 pp, p = 0.589); strict binary was 40.3% vs 41.9%.
 
 ### Headline results
 
@@ -24,7 +24,7 @@ Local Operator and the first-party CLI for the same model were run on the same O
 | Held-out unexposed-62 | 62 | $0.71 vs $0.97 | −27.0% ** | 0.0017 | 71.6% vs 69.1% | +2.5 pp | 0.589 | 40.3% vs 41.9% |
 | GPT-6.2 Sol offline-82 · pre-403 clean † | 27 | $0.44 vs $0.60 | −26.8% *** | 9.0e-5 | 65.3% vs 74.7% | −9.4 pp | 0.276 | 40.7% vs 44.4% |
 
-Cost is metered OpenRouter wire spend per task. Stars: * p < 0.05, ** p < 0.01, *** p < 0.001 (two-sided paired permutation test over task pairs); no strict-binary difference is significant in any row (p ≥ 0.11).
+Cost is metered OpenRouter wire spend per task. Stars: * p < 0.05, ** p < 0.01, *** p < 0.001 (two-sided paired permutation test over task pairs); no strict-binary difference is significant in any row (p > 0.10).
 Rows 1–3 are the exposed-20 dev canary (secondary analysis, never pooled with offline-82). Row 4 is the pre-registered primary endpoint. † Early-finishing subset truncated by the upstream 403 block.
 
 Column meanings: LO = Local Operator; Saving = percentage change in wire cost versus the peer harness.
@@ -35,6 +35,7 @@ All four OpenRouter billing components are lower on offline-82 (Claude Sonnet 5.
 
 ### What we do not claim
 
+- The offline-82 accuracy difference is not statistically significant (+1.2 pp strict, p = 1.000; +2.9 pp partial, p = 0.421). No significant loss is not equivalence.
 - The strict PROTOCOL.md §5 conjunction gate (binary lower bound above zero and cost upper bound below one on offline-82) is not claimed. One block (K = 1) was run.
 - The pooled dual-model canary is a secondary analysis on the exposed-20 dev tasks (20 clusters, 40 pairs). It is never pooled with offline-82 and is not the pre-registered primary endpoint.
 - The GPT-6.2 Sol offline-82 wave was truncated by an upstream OpenAI/OpenRouter HTTP 403 terms-of-service block at 2026-12-27T14:54:04Z. Only the 27 clean pairs completed before the block are scored, they are an early-finishing subset, and Sol's full-82 accuracy is unconfirmed.
@@ -46,17 +47,17 @@ The full list, with the claim-gate detail, is in the [full report](v2.1/matched-
 <details>
 <summary>Supporting figures</summary>
 
+![Paired cost × performance trajectories from each peer CLI to Local Operator for strict binary completion (A) and mean partial score (B); up and to the left is better.](v2.1/matched-offline82/figures/fig2_cost_vs_performance_frontier.svg)
+**Figure 2. Cost × performance.** Each arrow moves one cohort from the peer harness (open circle) to Local Operator (filled circle) on identical tasks: lower cost, equal or higher score, in every plotted cohort.
+
 ![Forest plot of pooled wire-spend ratios with 95% Fieller intervals across eight cohorts (A), and wire spend per strictly solved task across five cohorts (B).](v2.1/matched-offline82/figures/fig3_spend_ratio_and_cost_per_pass.svg)
 **Figure 3. Spend ratios.** Panel A: pooled spend ratio R (Local Operator ÷ peer) with 95% Fieller intervals; R < 1 means Local Operator spent less. Panel B: wire spend per strict binary pass.
 
 ![Paired episode cost scatter, OpenRouter billing components for every arm, and the offline-82 efficiency profile.](v2.1/matched-offline82/figures/fig4_paired_cost_and_efficiency.svg)
-**Figure 4. Where the money went.** Paired per-episode cost (A, B), the four OpenRouter billing components (C), and the offline-82 efficiency profile against Claude Code 2.1.337 (D).
+**Figure 4. Where the money went.** Paired per-episode cost (A, B), the OpenRouter billing components (C; fresh input is the thin unlabelled band at the end of each bar), and the offline-82 efficiency profile against Claude Code 2.1.337 (D).
 
 ![Paired strict-binary and mean-partial delta forest plots across eight cohorts, a per-task partial-score count summary, and the 408-episode execution audit.](v2.1/matched-offline82/figures/fig5_accuracy_cohorts_and_waterfalls.svg)
 **Figure 5. Accuracy and execution audit.** Paired accuracy deltas per cohort (A, B), per-task partial-score outcomes on offline-82 (C), and the status of all 408 episodes (D).
-
-![Paired cost × performance trajectories from each peer CLI to Local Operator for strict binary completion (A) and mean partial score (B); up and to the left is better.](v2.1/matched-offline82/figures/fig2_cost_vs_performance_frontier.svg)
-**Figure 2. Cost × performance.** Each arrow moves one cohort from the peer harness (open circle) to Local Operator (filled circle) on identical tasks: lower cost, equal or higher score, in every cohort.
 
 </details>
 
@@ -69,7 +70,7 @@ The full list, with the claim-gate detail, is in the [full report](v2.1/matched-
 </details>
 
 <details>
-<summary>Full results matrix, all 12 splits</summary>
+<summary>Full results matrix, all 9 splits</summary>
 
 | Model · comparator | Split / Cohort (`pairs / clusters`) | Strict binary (`exact 1.0`) · Δ (`cPerm p`) | Mean partial · Δ (`cPerm p` / `cWilc p`) | Wire spend (`lop` vs. peer) | Pooled ratio `R` (`95% Fieller CI`) | Cost `cPerm p` / `cWilc p` | Cheaper | USD / solved |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |

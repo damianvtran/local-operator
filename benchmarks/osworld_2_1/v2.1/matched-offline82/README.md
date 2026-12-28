@@ -15,7 +15,7 @@ Local Operator and the first-party CLI for the same model were run on the same O
 - **Accuracy ahead, not significant.** Mean partial score 72.7% vs 69.8% (+2.9 pp, p = 0.421) and strict completion 39.0% vs 37.8%: ahead, not significant at 82 pairs.
 - **Both at once.** Pooled across both models, the 40-pair dual-model canary is 12.5 pp more accurate (p = 0.0085) and 28.0% cheaper (p = 0.0011).
 - **Cheaper per solved task.** $1.85 vs $2.73 (−32.1%) on the primary pairs; $2.16 vs $5.24 (−58.9%) on the dual-model canary.
-- **Held out.** On 62 tasks never inspected during development, cost fell 27.0% (p = 0.0017) and accuracy was ahead, not significant (+2.5 pp, p = 0.589).
+- **Held out.** On 62 tasks never inspected during development, cost fell 27.0% (p = 0.0017). Mean partial score was ahead, not significant (+2.5 pp, p = 0.589); strict binary was 40.3% vs 41.9%.
 
 ## Headline results
 
@@ -28,7 +28,7 @@ Local Operator and the first-party CLI for the same model were run on the same O
 | Held-out unexposed-62 | 62 | $0.71 vs $0.97 | −27.0% ** | 0.0017 | 71.6% vs 69.1% | +2.5 pp | 0.589 | 40.3% vs 41.9% |
 | GPT-6.2 Sol offline-82 · pre-403 clean † | 27 | $0.44 vs $0.60 | −26.8% *** | 9.0e-5 | 65.3% vs 74.7% | −9.4 pp | 0.276 | 40.7% vs 44.4% |
 
-Cost is metered OpenRouter wire spend per task. Stars: * p < 0.05, ** p < 0.01, *** p < 0.001 (two-sided paired permutation test over task pairs); no strict-binary difference is significant in any row (p ≥ 0.11).
+Cost is metered OpenRouter wire spend per task. Stars: * p < 0.05, ** p < 0.01, *** p < 0.001 (two-sided paired permutation test over task pairs); no strict-binary difference is significant in any row (p > 0.10).
 Rows 1–3 are the exposed-20 dev canary (secondary analysis, never pooled with offline-82). Row 4 is the pre-registered primary endpoint. † Early-finishing subset truncated by the upstream 403 block.
 
 Column meanings: LO = Local Operator; Saving = percentage change in wire cost versus the peer harness.
@@ -37,7 +37,14 @@ Column meanings: LO = Local Operator; Saving = percentage change in wire cost ve
 
 The canary runs the 20 exposed dev tasks on both models, 20 matched pairs each. It is a secondary analysis on tasks seen during development and is never pooled with offline-82.
 
-Pooled across both models (40 pairs on 20 task clusters) Local Operator is both more accurate and cheaper: mean partial score 78.5% vs 66.0% (+12.5 pp, p = 0.0085) and wire cost 28.0% lower (p = 0.0011), with $2.16 vs $5.24 per solved task. Per model the two effects split. On Claude Sonnet 5.5 the cost is 39.9% lower (p = 0.0018) with a +8.8 pp partial score (p = 0.067). On GPT-6.2 Sol the partial score is +16.2 pp higher (p = 0.089) with cost 11.9% lower (not significant). Strict binary completion is ahead on both models (+15.0 pp each) and not significant at 20 pairs per model (p = 0.251 and p = 0.375).
+Pooled across both models (40 pairs on 20 task clusters) Local Operator is both more accurate and cheaper. Mean partial score is 78.5% vs 66.0% (+12.5 pp, p = 0.0085) and wire cost 28.0% lower (p = 0.0011), with $2.16 vs $5.24 per solved task. Per model the two effects split. On Claude Sonnet 5.5 the cost is 39.9% lower (p = 0.0018) with a +8.8 pp partial score (p = 0.067). On GPT-6.2 Sol the partial score is +16.2 pp higher (p = 0.089) with cost 11.9% lower (not significant). Strict binary completion is ahead on both models (+15.0 pp each) and not significant at 20 pairs per model (p = 0.251 and p = 0.375).
+
+## Cost and accuracy together
+
+All three plotted cohorts move up and to the left: lower wire cost per task and an equal or higher score on the same tasks, for strict binary completion (A) and for mean partial score (B).
+
+![Paired cost × performance trajectories from each peer CLI to Local Operator for strict binary completion (A) and mean partial score (B); up and to the left is better.](figures/fig2_cost_vs_performance_frontier.svg)
+**Figure 2. Cost × performance.** Each arrow moves one cohort from the peer harness (open circle) to Local Operator (filled circle) on identical tasks: lower cost, equal or higher score, in every plotted cohort.
 
 ## Cost
 
@@ -47,7 +54,7 @@ All four OpenRouter billing components are lower on offline-82 (Claude Sonnet 5.
 **Figure 3. Spend ratios.** Panel A: pooled spend ratio R (Local Operator ÷ peer) with 95% Fieller intervals; R < 1 means Local Operator spent less. Panel B: wire spend per strict binary pass.
 
 ![Paired episode cost scatter, OpenRouter billing components for every arm, and the offline-82 efficiency profile.](figures/fig4_paired_cost_and_efficiency.svg)
-**Figure 4. Where the money went.** Paired per-episode cost (A, B), the four OpenRouter billing components (C), and the offline-82 efficiency profile against Claude Code 2.1.337 (D).
+**Figure 4. Where the money went.** Paired per-episode cost (A, B), the OpenRouter billing components (C; fresh input is the thin unlabelled band at the end of each bar), and the offline-82 efficiency profile against Claude Code 2.1.337 (D).
 
 ## Accuracy
 
@@ -57,13 +64,6 @@ Per task, Local Operator solved 8 tasks that the peer did not and the peer solve
 
 ![Paired strict-binary and mean-partial delta forest plots across eight cohorts, a per-task partial-score count summary, and the 408-episode execution audit.](figures/fig5_accuracy_cohorts_and_waterfalls.svg)
 **Figure 5. Accuracy and execution audit.** Paired accuracy deltas per cohort (A, B), per-task partial-score outcomes on offline-82 (C), and the status of all 408 episodes (D).
-
-## Cost and accuracy together
-
-Every cohort moves up and to the left: lower wire cost per task and an equal or higher score on the same tasks, for strict binary completion (A) and for mean partial score (B).
-
-![Paired cost × performance trajectories from each peer CLI to Local Operator for strict binary completion (A) and mean partial score (B); up and to the left is better.](figures/fig2_cost_vs_performance_frontier.svg)
-**Figure 2. Cost × performance.** Each arrow moves one cohort from the peer harness (open circle) to Local Operator (filled circle) on identical tasks: lower cost, equal or higher score, in every cohort.
 
 ## What we do not claim
 
@@ -107,7 +107,7 @@ Add `--also-png` for 200-DPI raster inspection copies inside `$out/figures`. The
 Gated upstream OSWorld 2.1 task modules and assets remain excluded from this repository; follow [`../../../osworld_v2_adapter/README.md`](../../../osworld_v2_adapter/README.md) and [`../../../../docs/benchmarks/osworld_2/README.md`](../../../../docs/benchmarks/osworld_2/README.md) for licensed Hugging Face retrieval.
 
 <details>
-<summary>Full sensitivity matrix (all 12 splits)</summary>
+<summary>Full sensitivity matrix (all 9 splits)</summary>
 
 ### 2.1 Primary `offline-82` Confirmation (`confirm82g35b1-sonnet55`, Claude Sonnet 5.5 vs. Claude Code `2.1.337`)
 

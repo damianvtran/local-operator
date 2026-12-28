@@ -3133,8 +3133,8 @@ z
       </g>
      </g>
      <g id="text_47">
-      <!-- Level (within ±0.01) -->
-      <g style="fill: #334155" transform="translate(42.133875 217.387406) scale(0.076 -0.076)">
+      <!-- Level (within ±0.01 pp) -->
+      <g style="fill: #334155" transform="translate(30.068875 217.387406) scale(0.076 -0.076)">
        <defs>
         <path id="DejaVuSans-5a" d="M 269 3500 
 L 844 3500 
@@ -3193,7 +3193,10 @@ z
        <use xlink:href="#DejaVuSans-11" transform="translate(817.296875 0)"/>
        <use xlink:href="#DejaVuSans-13" transform="translate(849.078125 0)"/>
        <use xlink:href="#DejaVuSans-14" transform="translate(912.703125 0)"/>
-       <use xlink:href="#DejaVuSans-c" transform="translate(976.328125 0)"/>
+       <use xlink:href="#DejaVuSans-3" transform="translate(976.328125 0)"/>
+       <use xlink:href="#DejaVuSans-53" transform="translate(1008.109375 0)"/>
+       <use xlink:href="#DejaVuSans-53" transform="translate(1071.59375 0)"/>
+       <use xlink:href="#DejaVuSans-c" transform="translate(1135.078125 0)"/>
       </g>
      </g>
     </g>
@@ -4609,9 +4612,17 @@ z
     </g>
    </g>
    <g id="text_73">
-    <!-- 1 -->
-    <g style="fill: #0f172a" transform="translate(469.320875 341.068607) scale(0.074 -0.074)">
+    <!-- 1 timeout -->
+    <g style="fill: #475569" transform="translate(486.66 341.068896) scale(0.074 -0.074)">
      <use xlink:href="#DejaVuSans-14"/>
+     <use xlink:href="#DejaVuSans-3" transform="translate(63.625 0)"/>
+     <use xlink:href="#DejaVuSans-57" transform="translate(95.40625 0)"/>
+     <use xlink:href="#DejaVuSans-4c" transform="translate(134.609375 0)"/>
+     <use xlink:href="#DejaVuSans-50" transform="translate(162.390625 0)"/>
+     <use xlink:href="#DejaVuSans-48" transform="translate(259.796875 0)"/>
+     <use xlink:href="#DejaVuSans-52" transform="translate(321.328125 0)"/>
+     <use xlink:href="#DejaVuSans-58" transform="translate(382.515625 0)"/>
+     <use xlink:href="#DejaVuSans-57" transform="translate(445.890625 0)"/>
     </g>
    </g>
    <g id="text_74">
@@ -4649,9 +4660,17 @@ z
     </g>
    </g>
    <g id="text_76">
-    <!-- 1 -->
-    <g style="fill: #0f172a" transform="translate(469.320875 364.483241) scale(0.074 -0.074)">
+    <!-- 1 timeout -->
+    <g style="fill: #475569" transform="translate(486.66 364.48353) scale(0.074 -0.074)">
      <use xlink:href="#DejaVuSans-14"/>
+     <use xlink:href="#DejaVuSans-3" transform="translate(63.625 0)"/>
+     <use xlink:href="#DejaVuSans-57" transform="translate(95.40625 0)"/>
+     <use xlink:href="#DejaVuSans-4c" transform="translate(134.609375 0)"/>
+     <use xlink:href="#DejaVuSans-50" transform="translate(162.390625 0)"/>
+     <use xlink:href="#DejaVuSans-48" transform="translate(259.796875 0)"/>
+     <use xlink:href="#DejaVuSans-52" transform="translate(321.328125 0)"/>
+     <use xlink:href="#DejaVuSans-58" transform="translate(382.515625 0)"/>
+     <use xlink:href="#DejaVuSans-57" transform="translate(445.890625 0)"/>
     </g>
    </g>
    <g id="text_77">

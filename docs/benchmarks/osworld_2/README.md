@@ -29,13 +29,13 @@ Gen 35 ran `local-operator` 0.134.10 (commit `3ebe46ae7fe`) on 408 episodes in f
 <summary>Supporting Gen 35 figures</summary>
 
 ![Paired cost × performance trajectories from each peer CLI to Local Operator for strict binary completion (A) and mean partial score (B); up and to the left is better.](../../../benchmarks/osworld_2_1/v2.1/matched-offline82/figures/fig2_cost_vs_performance_frontier.svg)
-**Figure 2. Cost × performance.** Each arrow moves one cohort from the peer harness (open circle) to Local Operator (filled circle) on identical tasks: lower cost, equal or higher score, in every cohort.
+**Figure 2. Cost × performance.** Each arrow moves one cohort from the peer harness (open circle) to Local Operator (filled circle) on identical tasks: lower cost, equal or higher score, in every plotted cohort.
 
 ![Forest plot of pooled wire-spend ratios with 95% Fieller intervals across eight cohorts (A), and wire spend per strictly solved task across five cohorts (B).](../../../benchmarks/osworld_2_1/v2.1/matched-offline82/figures/fig3_spend_ratio_and_cost_per_pass.svg)
 **Figure 3. Spend ratios.** Panel A: pooled spend ratio R (Local Operator ÷ peer) with 95% Fieller intervals; R < 1 means Local Operator spent less. Panel B: wire spend per strict binary pass.
 
 ![Paired episode cost scatter, OpenRouter billing components for every arm, and the offline-82 efficiency profile.](../../../benchmarks/osworld_2_1/v2.1/matched-offline82/figures/fig4_paired_cost_and_efficiency.svg)
-**Figure 4. Where the money went.** Paired per-episode cost (A, B), the four OpenRouter billing components (C), and the offline-82 efficiency profile against Claude Code 2.1.337 (D).
+**Figure 4. Where the money went.** Paired per-episode cost (A, B), the OpenRouter billing components (C; fresh input is the thin unlabelled band at the end of each bar), and the offline-82 efficiency profile against Claude Code 2.1.337 (D).
 
 ![Paired strict-binary and mean-partial delta forest plots across eight cohorts, a per-task partial-score count summary, and the 408-episode execution audit.](../../../benchmarks/osworld_2_1/v2.1/matched-offline82/figures/fig5_accuracy_cohorts_and_waterfalls.svg)
 **Figure 5. Accuracy and execution audit.** Paired accuracy deltas per cohort (A, B), per-task partial-score outcomes on offline-82 (C), and the status of all 408 episodes (D).

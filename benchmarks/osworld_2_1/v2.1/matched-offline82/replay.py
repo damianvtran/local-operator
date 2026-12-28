@@ -1642,7 +1642,7 @@ def build_fig2_frontier(
         H,
         14.0,
         12.0,
-        "Cost \u00d7 performance: every cohort moves up and to the left",
+        "Cost \u00d7 performance: all three cohorts move up and to the left",
         fontsize=FS_FIG,
         fontweight="bold",
         color=C_INK,
@@ -1685,7 +1685,7 @@ def build_fig2_frontier(
     # that tracks the trajectory's peer endpoint (x, y in data units).
     label_at = {
         "binary": [(1.18, 42.0), (1.18, 18.0), (1.18, 26.0)],
-        "partial": [(1.18, 72.0), (1.18, 61.5), (1.18, 68.0)],
+        "partial": [(1.18, 72.0), (1.18, 63.6), (1.18, 67.6)],
     }
 
     def frontier(
@@ -2482,7 +2482,7 @@ def build_fig5_accuracy_and_audit(
     n_low = sum(1 for d, _ in deltas if d < -0.01)
     count_rows = [
         ("Local Operator higher", n_high, C_LOP),
-        ("Level (within \u00b10.01)", n_level, C_RULE),
+        ("Level (within \u00b10.01 pp)", n_level, C_RULE),
         ("Peer higher", n_low, C_PEER),
     ]
     y_counts = np.arange(len(count_rows))[::-1]
@@ -2582,7 +2582,6 @@ def build_fig5_accuracy_and_audit(
             segment_px = axis_px * pct / 100.0
             noun = name if count == 1 else plural
             full_text = f"{count} {noun}"
-            short_text = f"{count}"
             if _text_width(fig, full_text, FS_TICK) + 8.0 <= segment_px:
                 centre = left_pct + pct / 2.0
                 ax_d.text(
@@ -2595,20 +2594,10 @@ def build_fig5_accuracy_and_audit(
                     color=ink,
                     zorder=4,
                 )
-            elif _text_width(fig, short_text, FS_TICK) + 6.0 <= segment_px:
-                centre = left_pct + pct / 2.0
-                ax_d.text(
-                    centre,
-                    y,
-                    short_text,
-                    ha="center",
-                    va="center",
-                    fontsize=FS_TICK,
-                    color=ink,
-                    zorder=4,
-                )
             elif key != "completed":
-                small.append(f"{count} {noun}")
+                # Too narrow for a full label: name it in the right-hand column,
+                # never as a bare count the reader cannot attribute.
+                small.append(full_text)
             left_pct += pct
         if small:
             ax_d.text(
