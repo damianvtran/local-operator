@@ -164,8 +164,17 @@ async def test_desktop_search_runs_real_store_on_search_lane_thread(
 
 
 @pytest.mark.asyncio
-async def test_route_disconnect_event_reaches_desktop_search() -> None:
+async def test_route_disconnect_event_reaches_desktop_search(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """When the HTTP client disconnects, the route's cancel Event reaches ``search``."""
+    from local_operator.server.routes import desktop_sessions as routes_mod
+
+    def _no_cloud_after_disconnect():
+        raise AssertionError("cloud work ran after client disconnect")
+
+    monkeypatch.setattr(routes_mod, "_has_radient_login", _no_cloud_after_disconnect)
+    monkeypatch.setattr(routes_mod, "_cloud_cache", _no_cloud_after_disconnect)
     seen_cancel: list[threading.Event] = []
     worker_finished = threading.Event()
 
@@ -175,8 +184,10 @@ async def test_route_disconnect_event_reaches_desktop_search() -> None:
         ):
             assert isinstance(cancel, threading.Event)
             seen_cancel.append(cancel)
-            # Block on the cancel Event in a thread; never sleeps or spins.
-            cancel.wait(timeout=5.0)
+            # Block on the cancel Event in a worker thread, as the real search lane
+            # does: blocking the loop thread here would starve _watch_disconnect
+            # so it could never observe the disconnect and set this Event.
+            await asyncio.to_thread(cancel.wait, 5.0)
             worker_finished.set()
             return []
 
@@ -210,3 +221,131 @@ async def test_route_disconnect_event_reaches_desktop_search() -> None:
     assert result is not None
     assert seen_cancel and seen_cancel[0].is_set()
     assert worker_finished.is_set()
+
+
+def _route_request(host: object, monkeypatch: pytest.MonkeyPatch) -> Request:
+    from unittest.mock import AsyncMock
+
+    scope = {
+        "type": "http",
+        "method": "GET",
+        "path": "/v1/desktop/sessions/search",
+        "headers": [],
+        "query_string": b"",
+        "app": SimpleNamespace(state=SimpleNamespace(desktop_sessions=host)),
+    }
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    req = Request(scope, receive=receive)
+    monkeypatch.setattr(req, "is_disconnected", AsyncMock(return_value=False))
+    return req
+
+
+@pytest.mark.asyncio
+async def test_route_connected_search_merges_cloud_cache_exactly_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from local_operator.remote_compute.cloud_client import CloudSessionSummary
+    from local_operator.server.models.desktop_sessions import SessionSearch
+    from local_operator.server.routes import desktop_sessions as routes_mod
+
+    class FakeHost:
+        async def search(
+            self, q, limit, *, include_archived=False, include_peers=False, cancel=None
+        ):
+            return [
+                {
+                    "id": "local-1",
+                    "name": "mfa local",
+                    "mtime": 1_700_000_000.0,
+                    "rank": 0,
+                    "pinned": False,
+                    "archived": False,
+                }
+            ]
+
+    summary = CloudSessionSummary.from_dict(
+        {
+            "session_id": "cs-9",
+            "title": "Cloud mfa",
+            "compute_mode": "cheap",
+            "status": "running",
+            "pinned": True,
+            "last_activity_at": "2026-12-28T00:00:00Z",
+        }
+    )
+    list_calls: list[dict[str, object]] = []
+
+    class FakeCache:
+        def list_sync(self, *, query: str, limit: int):
+            list_calls.append({"query": query, "limit": limit})
+            return [summary], False
+
+    login_calls: list[int] = []
+
+    def fake_has_login() -> bool:
+        login_calls.append(1)
+        return True
+
+    monkeypatch.setattr(routes_mod, "_has_radient_login", fake_has_login)
+    monkeypatch.setattr(routes_mod, "_cloud_cache", lambda: FakeCache())
+
+    req = _route_request(FakeHost(), monkeypatch)
+    resp = await asyncio.wait_for(
+        search_sessions(req, q="mfa", limit=10, include_archived=False, include_peers=False),
+        timeout=5.0,
+    )
+    assert len(login_calls) == 1, login_calls
+    assert list_calls == [{"query": "mfa", "limit": 10}], list_calls
+    payload = resp.result
+    assert isinstance(payload, dict)
+    # Validate the real FastAPI response_model contract on the merged rows too.
+    validated = SessionSearch.model_validate(payload)
+    assert [row.id for row in validated.sessions] == ["local-1", "cloud:cs-9"]
+    cloud_row = validated.sessions[1]
+    assert cloud_row.name == "Cloud mfa" and cloud_row.locality == "cloud"
+    assert cloud_row.pinned is True and cloud_row.archived is False
+
+
+@pytest.mark.asyncio
+async def test_route_include_cloud_false_never_touches_cloud(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from local_operator.server.routes import desktop_sessions as routes_mod
+
+    def _forbid_cloud():
+        raise AssertionError("cloud lookup ran with include_cloud=False")
+
+    class FakeHost:
+        async def search(
+            self, q, limit, *, include_archived=False, include_peers=False, cancel=None
+        ):
+            return [
+                {
+                    "id": "local-1",
+                    "name": "mfa local",
+                    "mtime": 1_700_000_000.0,
+                    "rank": 0,
+                    "pinned": False,
+                    "archived": False,
+                }
+            ]
+
+    monkeypatch.setattr(routes_mod, "_has_radient_login", _forbid_cloud)
+    monkeypatch.setattr(routes_mod, "_cloud_cache", _forbid_cloud)
+    req = _route_request(FakeHost(), monkeypatch)
+    resp = await asyncio.wait_for(
+        search_sessions(
+            req,
+            q="mfa",
+            limit=10,
+            include_archived=False,
+            include_peers=False,
+            include_cloud=False,
+        ),
+        timeout=5.0,
+    )
+    assert isinstance(resp.result, dict)
+    assert [row["id"] for row in resp.result["sessions"]] == ["local-1"]

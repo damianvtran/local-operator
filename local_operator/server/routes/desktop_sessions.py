@@ -3941,59 +3941,53 @@ async def search_sessions(
         except Exception as exc:
             cancel.set()
             return _search_error_response(request, exc)
-        if include_cloud and q and await asyncio.to_thread(_has_radient_login):
-            _cs, _cdeg = await asyncio.to_thread(_cloud_cache().list_sync, query=q, limit=limit)
-            _existing = {
-                (r.get("id") if isinstance(r, dict) else getattr(r, "id", None)) for r in _rows_s
-            }
-            for _s in _cs:
-                _cid = "cloud:" + _s.session_id
-                if _cid in _existing or _s.session_id in _existing:
-                    continue
-                _rows_s = [
-                    *list(_rows_s),
-                    {
-                        "id": _cid,
-                        "name": _s.title or "Radient Cloud",
-                        "mtime": _s.activity_epoch() or time.time(),
-                        "rank": -1,
-                        "pinned": bool(_s.pinned),
-                        "archived": False,
-                        "locality": "cloud",
-                        "owner_device": "",
-                        "owner_device_name": "Radient Cloud",
-                        "reachable": True,
-                    },
-                ]
+        # Never start cloud login/listing once the caller cancelled or disconnected:
+        # local rows are already in hand and a departed client is not served cloud
+        # work. Bound each step so a slow keyring or upstream read cannot stall search.
         _merged = list(_rows_s)
-        if include_cloud and q and await asyncio.to_thread(_has_radient_login):
-            from local_operator.server.utils.cloud_facade import (
-                cloud_summary_to_desktop_row,
-            )
-
-            _cs, _cdeg = await asyncio.to_thread(_cloud_cache().list_sync, query=q, limit=limit)
-            _existing = {
-                (r.get("id") if isinstance(r, dict) else getattr(r, "id", None)) for r in _merged
-            }
-            for _s in _cs:
-                _cd = cloud_summary_to_desktop_row(_s)
-                _cid = _cd.get("id")
-                if _cid not in _existing:
-                    _merged.append(
-                        {
-                            "id": _cid,
-                            "name": _s.title or "Radient Cloud",
-                            "mtime": float(_cd.get("mtime") or time.time()),
-                            "rank": -1,
-                            "pinned": bool(_cd.get("pinned", False)),
-                            "archived": False,
-                            "locality": "cloud",
-                            "owner_device": "",
-                            "owner_device_name": "Radient Cloud",
-                            "reachable": True,
-                        }
+        if include_cloud and q and not cancel.is_set():
+            try:
+                _logged_in = await asyncio.wait_for(
+                    asyncio.to_thread(_has_radient_login), timeout=2.0
+                )
+            except Exception:  # noqa: BLE001 — cloud merge degrades to local rows
+                _logged_in = False
+            if _logged_in and not cancel.is_set():
+                try:
+                    _cs, _cdeg = await asyncio.wait_for(
+                        asyncio.to_thread(_cloud_cache().list_sync, query=q, limit=limit),
+                        timeout=3.0,
                     )
-                    _existing.add(_cid)
+                except Exception:  # noqa: BLE001 — cloud merge degrades to local rows
+                    _cs = []
+                if not cancel.is_set():
+                    from local_operator.server.utils.cloud_facade import (
+                        cloud_summary_to_desktop_row,
+                    )
+
+                    _existing = {
+                        (r.get("id") if isinstance(r, dict) else getattr(r, "id", None))
+                        for r in _merged
+                    }
+                    for _s in _cs:
+                        _cd = cloud_summary_to_desktop_row(_s)
+                        _cid = _cd.get("id")
+                        if _cid not in _existing:
+                            _merged.append(
+                                {
+                                    "id": _cid,
+                                    "name": _s.title or "Radient Cloud",
+                                    "mtime": float(_cd.get("mtime") or time.time()),
+                                    "rank": -1,
+                                    "pinned": bool(_cd.get("pinned", False)),
+                                    "archived": False,
+                                    "locality": "cloud",
+                                    "owner_device": "",
+                                    "owner_device_name": "Radient Cloud",
+                                    "reachable": True,
+                                }
+                            )
+                            _existing.add(_cid)
         _capped = _merged[:limit]
         return reply({"sessions": _capped, "query": q, "limit": limit})
     except asyncio.CancelledError:
