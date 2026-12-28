@@ -39,6 +39,7 @@ import math
 import re
 import unicodedata
 from bisect import bisect_left, bisect_right
+
 # ``Mapping``/``Sequence``/``Iterable`` come from ``collections.abc``, not
 # ``typing``: every ``isinstance(..., Mapping)`` check below then takes the C
 # ABC path instead of ``typing``'s Python-level ``__instancecheck__`` shim,

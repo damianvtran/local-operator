@@ -189,9 +189,7 @@ def test_first_request_dispatch_warm_is_inert_without_a_lazy_route_cache() -> No
 
 def test_cold_open_import_warm_loads_the_first_open_graph() -> None:
     """The first cold desktop open must find its lazy modules already imported."""
-    assert first_request_warm.warm_cold_open_imports() == len(
-        first_request_warm._COLD_OPEN_IMPORTS
-    )
+    assert first_request_warm.warm_cold_open_imports() == len(first_request_warm._COLD_OPEN_IMPORTS)
     for name in first_request_warm._COLD_OPEN_IMPORTS:
         assert name in sys.modules
 

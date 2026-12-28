@@ -2286,9 +2286,7 @@ def _start_index_refresh(root: Path, session_id: str, *, snapshot_budget: bool =
     from local_operator.session import transcript_index
 
     if snapshot_budget or transcript_index.paint_hold_live(root, session_id):
-        return transcript_index.start_refresh(
-            root, session_id, wait_s=OPEN_FRAME_SNAPSHOT_BUDGET_S
-        )
+        return transcript_index.start_refresh(root, session_id, wait_s=OPEN_FRAME_SNAPSHOT_BUDGET_S)
     return transcript_index.start_refresh(root, session_id)
 
 
@@ -7362,9 +7360,7 @@ class DesktopSessionBridge:
             # or scan cannot land inside 120 ms must not start its GIL-heavy
             # decode beside the frame being built; it waits for the paint hold
             # like any other unpayable refresh.
-            task, _started = _start_index_refresh(
-                self.root, self.session_id, snapshot_budget=True
-            )
+            task, _started = _start_index_refresh(self.root, self.session_id, snapshot_budget=True)
         except Exception:  # noqa: BLE001 — a refresh is an optimisation, not the answer
             logger.debug("open frame: refresh start failed", exc_info=True)
             return None
@@ -8029,7 +8025,10 @@ class DesktopSessionBridge:
             # the records. The build is single-flight, so concurrent opens share
             # one scan.
             try:
-                task, _started = transcript_index.start_refresh(self.root, self.session_id)
+                # Same budget rule as the other open-path starts: if this read
+                # is an open frame under its paint hold, price the refresh
+                # against the snapshot budget, not the manifest's wait.
+                task, _started = _start_index_refresh(self.root, self.session_id)
                 # Retrieve a failed build's exception: this caller owns no await on
                 # the task (the whole point is not to wait), and an unobserved
                 # failure would surface as a second, misleading traceback at GC.

@@ -2378,16 +2378,10 @@ async def test_refresh_is_priced_against_the_callers_own_first_paint_budget(tmp_
     try:
         assert ti._defer_for_paint(tmp_path, SID) is None
         # ...while the snapshot's own budget defers it and says awaiting is futile.
-        assert ti._defer_for_paint(
-            tmp_path, SID, wait_s=OPEN_FRAME_SNAPSHOT_BUDGET_S
-        ) is not None
-        task, started = ti.start_refresh(
-            tmp_path, SID, wait_s=OPEN_FRAME_SNAPSHOT_BUDGET_S
-        )
+        assert ti._defer_for_paint(tmp_path, SID, wait_s=OPEN_FRAME_SNAPSHOT_BUDGET_S) is not None
+        task, started = ti.start_refresh(tmp_path, SID, wait_s=OPEN_FRAME_SNAPSHOT_BUDGET_S)
         assert started and ti.refresh_deferred(tmp_path, SID)
-        assert ti.refresh_paused_for_paint(
-            tmp_path, SID, wait_s=OPEN_FRAME_SNAPSHOT_BUDGET_S
-        )
+        assert ti.refresh_paused_for_paint(tmp_path, SID, wait_s=OPEN_FRAME_SNAPSHOT_BUDGET_S)
     finally:
         release()
     assert await asyncio.wait_for(task, 30) is not None
