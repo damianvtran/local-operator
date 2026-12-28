@@ -881,11 +881,11 @@ async def test_the_setup_runner_is_resolved_off_the_event_loop(desktop, monkeypa
     from local_operator.server.utils.lazy_import import import_off_loop as real_import
 
     client, _app, _tmp = desktop
-    calls: list[str] = []
+    calls: list[tuple[str, bool]] = []
 
-    async def spy(name: str):
-        calls.append(name)
-        return await real_import(name)
+    async def spy(name: str, target: object = None):
+        calls.append((name, target is not None))
+        return await real_import(name, target)
 
     plan = {
         "step": "stopped",
@@ -903,12 +903,14 @@ async def test_the_setup_runner_is_resolved_off_the_event_loop(desktop, monkeypa
     response = await client.get(PATH)
     assert response.status_code == 200, response.text
     assert response.json()["result"]["remedy"]["kind"] == "run"
-    assert calls == ["local_operator.tunnels.setup"]
+    # The request is handed through so a cold import rides the foreground lane.
+    assert calls == [("local_operator.tunnels.setup", True)]
 
 
 def test_the_route_imports_tunnels_setup_on_a_worker_thread_not_the_loop():
-    """Fresh interpreter: the module stays off the route's import graph, the
-    warm imports it, and ``_setup()`` resolves it on a worker thread."""
+    """Fresh interpreter: the module stays off the route's import graph, and
+    ``_setup()`` resolves the cold module on a worker thread; ``warm_import``
+    is the boot thread's shortcut for the same import."""
     import subprocess
     import sys
     from pathlib import Path
@@ -921,8 +923,6 @@ from local_operator.server.routes import desktop_tunnel_setup as routes
 assert "local_operator.tunnels.setup" not in sys.modules, (
     "importing the route module pulled tunnels.setup onto the boot path"
 )
-routes.warm_import()
-assert "local_operator.tunnels.setup" in sys.modules, "warm_import did not import it"
 
 import local_operator.server.utils.lazy_import as lazy_import
 
@@ -941,8 +941,10 @@ lazy_import.importlib = _Recorder
 main_thread = threading.get_ident()
 module = asyncio.run(routes._setup())
 assert module is sys.modules["local_operator.tunnels.setup"]
-assert seen["name"] == "local_operator.tunnels.setup"
-assert seen["thread"] != main_thread, "tunnels.setup was imported on the event-loop thread"
+assert seen.get("name") == "local_operator.tunnels.setup"
+assert seen.get("thread") != main_thread, "tunnels.setup was imported on the event-loop thread"
+routes.warm_import()
+assert "local_operator.tunnels.setup" in sys.modules
 print("ok")
 """
     proc = subprocess.run(

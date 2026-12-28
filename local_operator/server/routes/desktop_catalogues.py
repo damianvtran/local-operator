@@ -1445,6 +1445,7 @@ async def _read_skills(
     roots: list[pathlib.Path],
     name: str | None,
     *,
+    skills_mod: Any,
     config_dir: pathlib.Path | None = None,
     target: Any = None,
 ) -> dict[str, Any]:
@@ -1458,11 +1459,10 @@ async def _read_skills(
     ``name`` resolves through the runtime's closed ``skill://`` resolver, never
     through a caller-supplied path.
     """
-    # Both imports are deferred onto a worker thread: `local_operator.skills`
-    # is not on the boot import graph and its first import is ~2 s under load,
-    # and this read is on the composer's new-chat path.
-    skills_mod = await import_off_loop("local_operator.skills")
-    skills_api = await import_off_loop("local_operator.skills.api")
+    # ``skills_mod`` is resolved once by the caller (``import_off_loop``): the
+    # package ``__init__`` already imports ``skills.api``, so one cold import
+    # covers both names and a resident request pays no thread hop at all.
+    skills_api = skills_mod.api
     discover_skills = skills_mod.discover_skills
     resolve_skill_url = skills_api.resolve_skill_url
     roots_fingerprint = skills_api.roots_fingerprint
@@ -1635,7 +1635,7 @@ async def skills(
     """
     # Deferred import, resolved off the event loop: the composer asks for this
     # vocabulary before a session exists, and the first import is ~2 s under load.
-    skills_mod = await import_off_loop("local_operator.skills")
+    skills_mod = await import_off_loop("local_operator.skills", request)
 
     # READ: every row here comes from a folder on DISK (the roots are discovered
     # locally and resolved by the in-process resolver), so a silent owner must
@@ -1667,6 +1667,7 @@ async def skills(
                 "data": await _read_skills(
                     roots,
                     name,
+                    skills_mod=skills_mod,
                     config_dir=request.app.state.config_manager.config_dir,
                     target=request.app,
                 )
@@ -1683,6 +1684,7 @@ async def skills(
                 "data": await _read_skills(
                     roots,
                     name,
+                    skills_mod=skills_mod,
                     config_dir=request.app.state.config_manager.config_dir,
                     target=request.app,
                 )

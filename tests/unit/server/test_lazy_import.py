@@ -11,9 +11,12 @@ a SIGUSR2 dump (2026-12-27) caught the loop in ``importlib._bootstrap`` for
 from __future__ import annotations
 
 import asyncio
+import importlib.machinery
 import sys
 import threading
+import types
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -87,19 +90,69 @@ async def test_a_missing_module_raises_the_import_error_like_an_inline_import() 
 
 
 @pytest.mark.asyncio
-async def test_resident_module_of_a_real_package_keeps_identity(
+async def test_resident_module_is_a_sys_modules_hit_with_no_thread_hop(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The fast path is still one importlib call: resident modules are not re-run."""
-    calls: list[str] = []
-    real = lazy_import.importlib.import_module
+    """A resident, finished module costs one dict lookup — no import call, no worker."""
 
-    def recording(name: str, *args: object, **kwargs: object):
-        calls.append(name)
-        return real(name, *args, **kwargs)
+    def forbidden(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("a resident module went through importlib")
 
-    monkeypatch.setattr(lazy_import, "importlib", SimpleNamespace(import_module=recording))
+    monkeypatch.setattr(lazy_import, "importlib", SimpleNamespace(import_module=forbidden))
     module = await import_off_loop("local_operator.server.utils.lazy_import")
 
     assert module is lazy_import
-    assert calls == ["local_operator.server.utils.lazy_import"]
+
+
+@pytest.mark.asyncio
+async def test_a_module_still_initialising_is_never_returned_from_the_fast_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A module another thread is importing (`spec._initializing`) is waited for
+    on a worker thread via importlib, never handed out half-initialised."""
+    name = "lop_lazy_import_initializing_probe"
+    partial_spec = importlib.machinery.ModuleSpec(name, None)
+    object.__setattr__(partial_spec, "_initializing", True)
+    partial = types.ModuleType(name)
+    partial.__spec__ = partial_spec
+    finished = types.ModuleType(name)
+    finished.__spec__ = importlib.machinery.ModuleSpec(name, None)
+    seen: dict[str, Any] = {}
+
+    def fake_import(module_name: str, *args: Any, **kwargs: Any) -> Any:
+        seen["name"] = module_name
+        seen["thread"] = threading.get_ident()
+        return finished
+
+    monkeypatch.setitem(sys.modules, name, partial)
+    monkeypatch.setattr(lazy_import, "importlib", SimpleNamespace(import_module=fake_import))
+    module = await import_off_loop(name)
+
+    assert module is finished
+    assert seen["name"] == name
+    assert seen["thread"] != threading.get_ident()
+
+
+@pytest.mark.asyncio
+async def test_cold_import_rides_the_interactive_lane_when_given_a_request(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cold import with a request (``request.app.state.executors``) runs on
+    the foreground ``lop-io-fast`` pool, not the loop's default executor."""
+    from local_operator.server.utils.executors import ServerExecutors
+
+    name = "lop_lazy_import_lane_probe"
+    (tmp_path / f"{name}.py").write_text(
+        "import threading\nTHREAD_NAME = threading.current_thread().name\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    sys.modules.pop(name, None)
+    executors = ServerExecutors(interactive_workers=1)
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(executors=executors)))
+    try:
+        module = await import_off_loop(name, request)
+    finally:
+        sys.modules.pop(name, None)
+        executors.shutdown(wait=True, cancel_futures=True)
+
+    assert module.THREAD_NAME.startswith("lop-io-fast")

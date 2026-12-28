@@ -57,9 +57,9 @@ def warm_import() -> None:
     importlib.import_module(_SETUP_MODULE)
 
 
-async def _setup() -> ModuleType:
+async def _setup(target: Any = None) -> ModuleType:
     """The ``tunnels.setup`` module, imported off the event loop when cold."""
-    return await import_off_loop(_SETUP_MODULE)
+    return await import_off_loop(_SETUP_MODULE, target)
 
 
 class SetupRequest(BaseModel):
@@ -234,8 +234,10 @@ def _contract(plan: dict[str, Any], *, local: bool, setup: ModuleType) -> dict[s
     # Which connector carries this device's tunnel, for the desktop's setup
     # copy (local-operator-ui C2). The live gateway answer wins; without one,
     # the marker the service leaves after a /connect that offered the relay.
-    # `tunnels.config` is resident: ``server.app`` imports it on the boot path.
-    from local_operator.tunnels import config as tunnel_config
+    # ``tunnels.config`` rides the setup module passed in (``setup.py`` imports
+    # it at module scope), so a ``_contract`` caller cannot reach it without
+    # having awaited ``_setup`` first.
+    tunnel_config = setup.config
 
     live = connector.get("transport") if isinstance(connector, dict) else None
     if live in (tunnel_config.TRANSPORT_RELAY, tunnel_config.TRANSPORT_CLOUDFLARE):
@@ -260,7 +262,7 @@ def _identity_fields(plan: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-async def _reconnecting_reply(credential_id: int | None) -> CRUDResponse[Any]:
+async def _reconnecting_reply(credential_id: int | None, target: Any = None) -> CRUDResponse[Any]:
     """The POST's answer while the background reconnect holds `setup.lock`.
 
     The identity comes from this machine's own local plan, never from the
@@ -269,7 +271,7 @@ async def _reconnecting_reply(credential_id: int | None) -> CRUDResponse[Any]:
     route gives it without the lock — `observe`'s `owner_choice` — with nothing
     echoed back.
     """
-    setup = await _setup()
+    setup = await _setup(target)
 
     local = await setup.observe_local(credential_id)
     known = {c["id"] for c in local.get("credential_choices", [])}
@@ -296,7 +298,7 @@ async def drain(app: Any) -> None:
 async def local_plan(
     request: Request, credential_id: int | None = Query(default=None, ge=1)
 ) -> CRUDResponse[Any]:
-    setup = await _setup()
+    setup = await _setup(request)
 
     try:
         plan = await setup.observe_local(credential_id)
@@ -337,7 +339,7 @@ async def local_plan(
 
 @router.post("/v1/desktop/tunnel/setup", response_model=CRUDResponse[Any])
 async def setup_action(body: SetupRequest, request: Request) -> CRUDResponse[Any]:
-    setup = await _setup()
+    setup = await _setup(request)
 
     # App-scoped, not per-account: one record/service belongs to this backend.
     # Assignment happens without an await, so admission is atomic on its loop.
@@ -349,7 +351,7 @@ async def setup_action(body: SetupRequest, request: Request) -> CRUDResponse[Any
         # not a 409: the person pressed a button to get phone access back, and
         # that is exactly what is already happening (U10). Nothing is started,
         # so the lock's single-owner guarantee is untouched.
-        return await _reconnecting_reply(body.credential_id)
+        return await _reconnecting_reply(body.credential_id, request)
 
     deadline = PLAN_DEADLINE_S if body.action == "plan" else RUN_DEADLINE_S
     # Ephemeral, fixed-copy progress only—not another persisted setup journal.
@@ -395,7 +397,7 @@ async def setup_action(body: SetupRequest, request: Request) -> CRUDResponse[Any
         if await asyncio.to_thread(setup.auto_reconnecting):
             # Lost the race to the background run between the check above and
             # the claim: same answer as if it had been seen first.
-            return await _reconnecting_reply(body.credential_id)
+            return await _reconnecting_reply(body.credential_id, request)
         raise _refusal(409, "setup_in_progress") from None
     except setup.CorruptSetupIntent:
         raise _refusal(503, "setup_intent_corrupt") from None

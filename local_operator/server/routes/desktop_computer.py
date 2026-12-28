@@ -864,7 +864,9 @@ async def prewarm_computer_context(
     # The session engine stays off the boot import graph; a cold resolve costs
     # seconds (22 s measured on a loaded host) so it runs on a worker thread,
     # never on the event loop this speech-onset route must not stall.
-    find_live_session = (await import_off_loop("local_operator.session.session")).find_live_session
+    find_live_session = (
+        await import_off_loop("local_operator.session.session", request)
+    ).find_live_session
 
     root = _config_root(request)
     canonical_root = session_registry.canonical_root(root)
