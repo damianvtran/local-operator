@@ -1,16 +1,16 @@
 {
   "referrers": [
     {
-      "count": 21,
+      "count": 23,
       "referrer": "Google",
-      "uniques": 19,
-      "views": 21
+      "uniques": 21,
+      "views": 23
     },
     {
-      "count": 14,
+      "count": 15,
       "referrer": "github.com",
-      "uniques": 11,
-      "views": 14
+      "uniques": 12,
+      "views": 15
     },
     {
       "count": 2,
@@ -21,6 +21,12 @@
     {
       "count": 1,
       "referrer": "Bing",
+      "uniques": 1,
+      "views": 1
+    },
+    {
+      "count": 1,
+      "referrer": "heyompatil.me",
       "uniques": 1,
       "views": 1
     },
@@ -124,6 +130,11 @@
       "count": 4439,
       "date": "2026-12-26",
       "uniques": 480
+    },
+    {
+      "count": 5298,
+      "date": "2026-12-27",
+      "uniques": 483
     }
   ],
   "traffic_views": [
@@ -206,7 +217,12 @@
       "count": 34,
       "date": "2026-12-26",
       "uniques": 28
+    },
+    {
+      "count": 46,
+      "date": "2026-12-27",
+      "uniques": 11
     }
   ],
-  "updated_at": "2026-12-28T09:31:34Z"
+  "updated_at": "2026-12-28T10:02:01Z"
 }
