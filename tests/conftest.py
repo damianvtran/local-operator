@@ -317,6 +317,15 @@ _AMBIENT_VARS = (
     # permit unintended direct_ui RPCs; tests supply a synthetic control key
     # via ``app.state.computer_control_key`` or ``monkeypatch`` explicitly.
     "LOCAL_OPERATOR_COMPUTER_CONTROL_KEY",
+    # Explicit companion-binary override (``computer_use.backend.COMPANION_BIN_ENV``).
+    # An inherited path would steer companion discovery -- and, on Linux, which
+    # binary ``lop computer start``/auto-start verifies and launches -- in every
+    # cell; tests that exercise the override set it through ``monkeypatch``.
+    "LOCAL_OPERATOR_COMPUTER_BIN",
+    # Electron AppImage mount root (``computer_use.backend.companion_path_candidates``).
+    # An inherited value from a shell launched by an AppImage would add that
+    # mount as a companion candidate in tests that assume the staged path only.
+    "APPDIR",
     "LOCAL_OPERATOR_HOME",
     "LOCAL_OPERATOR_DEBUG",
     # Names the session a `lop secret` retrieval is attributed to in the audit

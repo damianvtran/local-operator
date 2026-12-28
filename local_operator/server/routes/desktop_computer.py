@@ -57,7 +57,8 @@ from local_operator.computer_use.backend import (
     ComputerHostClient,
     ComputerHostError,
     ComputerHostUnreachable,
-    default_staged_companion_path,
+    companion_path_candidates,
+    discover_companion_path,
     verify_staged_companion,
 )
 from local_operator.computer_use.policy import (
@@ -973,7 +974,12 @@ async def get_computer_status(request: Request) -> CRUDResponse[dict[str, Any]]:
     """Strictly read-only status of the native Local Operator Computer host."""
     root = _config_root(request)
     liv, record = state_store.liveness(root)
-    staged_path = default_staged_companion_path()
+    candidates = companion_path_candidates()
+    staged_path = await asyncio.to_thread(discover_companion_path)
+    staged_source = next(
+        (candidate.source for candidate in candidates if candidate.path == staged_path),
+        "staged",
+    )
     staged_exists = await asyncio.to_thread(staged_path.exists)
     probe = await asyncio.to_thread(verify_staged_companion, staged_path) if staged_exists else None
     host_dict = record.model_dump(mode="json") if record is not None else None
@@ -1000,6 +1006,8 @@ async def get_computer_status(request: Request) -> CRUDResponse[dict[str, Any]]:
             "staged": {
                 "path": str(staged_path),
                 "exists": staged_exists,
+                "source": staged_source,
+                "searched": [str(candidate.path) for candidate in candidates],
                 "verified": probe.ok if probe is not None else False,
                 "version": probe.version if probe is not None else "",
                 "bundle_id": probe.bundle_id if probe is not None else "",

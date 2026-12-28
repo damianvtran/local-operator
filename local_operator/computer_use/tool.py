@@ -6184,13 +6184,13 @@ def _computer_host_unavailable_result(
     The tool stays advertised even without a staged binary, so the call carries
     the setup guidance instead of vanishing from the inventory.
     """
-    from local_operator.computer_use.backend import default_staged_companion_path
+    from local_operator.computer_use.backend import discover_companion_path
 
     setup: dict[str, Any] = {
         "kind": "computer_companion_unavailable",
         "operation": params.op,
         "error": message,
-        "staged_path": str(default_staged_companion_path()),
+        "staged_path": str(discover_companion_path()),
         "start_command": "lop computer start",
         "status_command": "lop computer status",
         "install_hint": (
