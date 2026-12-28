@@ -878,3 +878,46 @@ async def test_minor1_unknown_ids_skipped_for_apply_and_withdraw(stores, monkeyp
     finally:
         await handle.dispose()
         await session.dispose()
+
+
+async def test_reconcile_hooks_noop_on_partial_init_handle_without_session(monkeypatch):
+    """Unattached/partial-init handles (no ``_session``) never raise on ask hooks.
+
+    Host ask hooks (``_ask_state_changed``) run on handles built before session
+    attach in tests or lifecycle edges; reconcile must be a general no-op when
+    there is no live session, a closed loop, or disposal in progress.
+    """
+    import asyncio
+    from types import SimpleNamespace
+
+    from local_operator.session.runtime.serving import ServingSessionHandle
+
+    loop = asyncio.get_running_loop()
+    handle = ServingSessionHandle.__new__(ServingSessionHandle)
+    assert not hasattr(handle, "_session")
+    handle._loop = loop  # real running loop: schedule must still no-op
+    handle._on_projection = None
+    monkeypatch.setattr(handle, "_sync_queued_ask_pending", lambda *a, **k: None, raising=False)
+    monkeypatch.setattr(handle, "_publish_pending_gate", lambda: None, raising=False)
+    tasks_before = set(asyncio.all_tasks(loop))
+
+    handle._request_profile_reconcile_schedule(immediate=False)
+    handle._request_profile_reconcile_schedule(immediate=True)
+    assert handle._proposal_reconcile_has_targets() is False
+    assert handle._proposal_open_asks() == []
+    assert handle._proposal_root() is None
+    assert getattr(handle, "_proposal_reconcile_task", None) is None
+
+    # The real host ask-sink hook path that failed in CI (test_parked_gates).
+    handle._ask_state_changed([{"ask_id": "a1", "status": "open"}], 1)
+    assert getattr(handle, "_proposal_reconcile_task", None) is None
+    assert set(asyncio.all_tasks(loop)) == tasks_before, "no poller task may be scheduled"
+
+    # Attached session but loop already closed -> still a safe no-op.
+    handle2 = ServingSessionHandle.__new__(ServingSessionHandle)
+    handle2._session = SimpleNamespace(_disposed=False, _config_dir=None)
+    closed_loop = asyncio.new_event_loop()
+    closed_loop.close()
+    handle2._loop = closed_loop
+    handle2._request_profile_reconcile_schedule(immediate=True)
+    assert getattr(handle2, "_proposal_reconcile_task", None) is None

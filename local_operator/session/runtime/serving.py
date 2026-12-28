@@ -2373,7 +2373,11 @@ class ServingSessionHandle(SessionHandle):
         # A closed owner gate stays closed even to a previously granted purpose.
         setattr(approval_gate, "guard_friction_allowed", lambda: not self._gates_closed_for_exit)
         self._session.set_approval_handler(approval_gate)
-        self._session._profile_proposal_reconcile_hook = self._request_profile_reconcile_schedule
+        session_for_hook = getattr(self, "_session", None)
+        if session_for_hook is not None:
+            session_for_hook._profile_proposal_reconcile_hook = (
+                self._request_profile_reconcile_schedule
+            )
         self._request_profile_reconcile_schedule(immediate=False)
         self._watch_bridge_latch()
         self._install_ask_surface(ask_gate)
@@ -4642,12 +4646,13 @@ class ServingSessionHandle(SessionHandle):
     # -- profile proposal cross-surface reconcile -------------------------------
 
     def _proposal_root(self) -> Path | None:
-        cfg = getattr(self._session, "_config_dir", None)
+        session = getattr(self, "_session", None)
+        if session is None:
+            return None
+        cfg = getattr(session, "_config_dir", None)
         if cfg:
             return Path(cfg)
-        reg = getattr(self._session, "agent_registry", None) or getattr(
-            self._session, "team_registry", None
-        )
+        reg = getattr(session, "agent_registry", None) or getattr(session, "team_registry", None)
         return Path(reg.config_dir) if reg is not None else None
 
     def _bound_proposal_gates(self) -> list[tuple[str, tuple[str, ...]]]:
@@ -4697,7 +4702,10 @@ class ServingSessionHandle(SessionHandle):
 
     def _proposal_open_asks(self) -> list[tuple[str, tuple[str, ...]]]:
         """(ask_id, mentioned proposal ids) for OPEN queued asks mentioning pp_ ids."""
-        factory = getattr(self._session, "ask_queue", None)
+        session = getattr(self, "_session", None)
+        if session is None:
+            return []
+        factory = getattr(session, "ask_queue", None)
         if not callable(factory):
             return []
         try:
@@ -4749,7 +4757,8 @@ class ServingSessionHandle(SessionHandle):
         cache = getattr(self, "_origin_records_cache", None)
         if cache is not None and cache[0] == mtime:
             return cache[1]
-        sid = str(getattr(self._session, "_session_id", "") or "")
+        session = getattr(self, "_session", None)
+        sid = str(getattr(session, "_session_id", "") or "")
         rows = _scan_origin_proposals(root, sid)
         self._origin_records_cache = (mtime, rows)
         return rows
@@ -4766,7 +4775,8 @@ class ServingSessionHandle(SessionHandle):
         from local_operator import profile_proposals as P
 
         out: dict[str, tuple[dict[str, Any], tuple[str, str, float]]] = {}
-        sid = str(getattr(self._session, "_session_id", "") or "")
+        session = getattr(self, "_session", None)
+        sid = str(getattr(session, "_session_id", "") or "")
         own_actors = {f"conversation:{sid}", f"agent:{sid}"}
         seen_keys = getattr(self, "_proposal_notice_seen", {}) or {}
         gate_answered = getattr(self, "_gate_answered_proposal_ids", {}) or {}
@@ -4842,13 +4852,20 @@ class ServingSessionHandle(SessionHandle):
 
     def _request_profile_reconcile_schedule(self, *, immediate: bool = True) -> None:
         """Thread-safe non-blocking schedule of proposal reconcile on session loop."""
-        if getattr(self, "_disposing", False) or getattr(self._session, "_disposed", False):
-            return
+        session = getattr(self, "_session", None)
         loop = getattr(self, "_loop", None)
-        if loop is None or loop.is_closed():
+        if (
+            session is None
+            or getattr(self, "_disposing", False)
+            or getattr(session, "_disposed", False)
+            or loop is None
+            or loop.is_closed()
+        ):
             return
 
         def _arm() -> None:
+            if loop.is_closed():
+                return
             self._proposal_reconcile_forced = (
                 bool(getattr(self, "_proposal_reconcile_forced", False)) or immediate
             )
@@ -4892,7 +4909,12 @@ class ServingSessionHandle(SessionHandle):
 
         try:
             while True:
-                if getattr(self, "_disposing", False) or getattr(self._session, "_disposed", False):
+                session = getattr(self, "_session", None)
+                if (
+                    session is None
+                    or getattr(self, "_disposing", False)
+                    or getattr(session, "_disposed", False)
+                ):
                     return
                 if not self._proposal_reconcile_has_targets():
                     return
@@ -4956,7 +4978,8 @@ class ServingSessionHandle(SessionHandle):
 
         settled = {"gates": 0, "asks": 0}
         root = self._proposal_root()
-        if root is None or getattr(self._session, "_disposed", False):
+        session = getattr(self, "_session", None)
+        if root is None or session is None or getattr(session, "_disposed", False):
             return settled
         gate_entries = self._bound_proposal_gates()
         ask_entries = self._proposal_open_asks()
@@ -5033,7 +5056,7 @@ class ServingSessionHandle(SessionHandle):
             seen[ask_id] = None
             while len(seen) > 512:
                 seen.pop(next(iter(seen)))
-            withdraw = getattr(self._session, "withdraw_ask", None)
+            withdraw = getattr(session, "withdraw_ask", None)
             closed = False
             if callable(withdraw):
                 try:
@@ -5080,7 +5103,7 @@ class ServingSessionHandle(SessionHandle):
                 "call profile_proposal again to apply them. Acknowledge the outcome "
                 "briefly to the user."
             )
-            deliver: Any = getattr(self._session, "deliver_profile_proposal_notice", None)
+            deliver: Any = getattr(session, "deliver_profile_proposal_notice", None)
             if deliver is not None:
                 try:
                     await deliver(text, proposal_ids=list(notice_records))
