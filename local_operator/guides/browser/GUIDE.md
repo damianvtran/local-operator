@@ -720,21 +720,45 @@ Same `browser` tool. Actions:
   the result is a receipt, never the text; use it for a value the page shows
   once. See "Copying a value the page shows once" below)
 - `screenshot` (writes a PNG; works on the background tab — `read` the file to show it in the session, or embed `![caption](/abs/path.png)` with the absolute path in your reply to show it inline on desktop)
-- `click` / `type` (by CSS selector or a snapshot ref; trusted input events)
-- `press key="Control+K"` (ONE key chord to the owned page; desktop app only).
-  `key` = optional modifiers (`Shift`, `Control`, `Alt`, `Meta`; `Ctrl`, `Cmd`,
-  `Command`, `Option` accepted) joined by `+`, then one base key: a single
-  printable ASCII character, or `Enter`, `Escape`, `Tab`, `Backspace`, `Delete`, `Space`, arrows,
-  `Home`, `End`, `PageUp`, `PageDown`, `F1`–`F12`. Optional `selector` focuses
-  that element first. No repeat count, no sequences, and not a way to enter text
-  (use `type`; credentials via `secret_ref`) — anything else is `unsupported_key`.
-  An app that predates chords/`selector` still serves `Tab`, `Shift+Tab`, `Enter`,
-  `Escape` and the arrows; a wider press gets `capability_unsupported` with an
-  update instruction. The extension cannot do either: it holds no foreground tab,
-  and Chrome drops synthetic CDP `Input.*` on the intentionally-inactive one (the
-  recorded constraint behind click/type/scroll's in-page dispatch), so a "press"
-  or "hover" there would be an untrusted lookalike that skips `:hover` and
-  default key actions.
+- `click` (by CSS selector, snapshot ref, or a11y locator; in-page pointer sequence)
+- `type` (insert text at the caret on rich editors, or fill `<input>`/`<textarea>`;
+  `secret_ref` for credentials) — see **Typing text into fields and rich
+  editors** below.
+- `press key="Control+K"` (ONE key chord to the owned page; desktop and
+  extension ≥0.1.30). `key` = optional modifiers (`Shift`, `Control`, `Alt`,
+  `Meta`; `Ctrl`, `Cmd`, `Command`, `Option` accepted) joined by `+`, then one base
+  key: a single printable ASCII character, or `Enter`, `Escape`, `Tab`,
+  `Backspace`, `Delete`, `Space`, arrows, `Home`, `End`, `PageUp`, `PageDown`,
+  `F1`–`F12`. Optional `selector` focuses that element first (without selecting
+  all). Both hosts send real CDP `Input.dispatchKeyEvent` keyboard events to
+  the focused DOM element on the background tab — keyboard input is not
+  compositor hit-tested, so it works with the tab kept `active: false` and never
+  steals focus. No repeat count, no sequences, and not a way to enter text (use
+  `type`; credentials via `secret_ref`) — anything outside the closed grammar is
+  `unsupported_key`. An older host that advertises `press` without the
+  `press_chord` capability still serves `Tab`, `Shift+Tab`, `Enter`, `Escape` and
+  the arrows; a wider press gets `capability_unsupported` with an update
+  instruction. An extension older than 0.1.30 does not advertise `press` and
+  gets a typed `capability_unsupported` telling you to update the extension (to
+  0.1.30+); cmux refuses `press` as unsupported. `hover` remains desktop-only
+  (pointer movement needs compositor hit-testing for `:hover`).
+- `paste selector="#editor" text="..."` (and optional `html="<p>...</p>"`) —
+  paste at the caret on desktop and extension ≥0.1.30 (cmux unsupported).
+  Requires `text` or `html` (or both); `secret_ref` is NEVER allowed on `paste`.
+  - Desktop uses its main-process clipboard plus a trusted paste command
+    (`via="paste"`, `trusted: true`, restoring prior clipboard where possible).
+  - Extension NEVER touches the OS clipboard and adds NO Chrome permissions:
+    on a rich `contenteditable` host it dispatches a page-level `ClipboardEvent`
+    with a `DataTransfer` (`via="paste_event"`, `trusted: false`), and on native
+    `<input>`/`<textarea>` it inserts via `setRangeText` (`via="input_range"`,
+    `trusted: false`). ProseMirror/TipTap/Draft accept `paste_event` with HTML
+    formatting preserved; a page that requires `ev.isTrusted` rejects it and
+    returns `handled: false` (never fake success).
+  - When `handled` is `false` the tool returns an error telling you to fall back
+    to `type` (trusted per-character keyboard events). An older host that does
+    not advertise `paste` gets `capability_unsupported` before any command is
+    sent. Never paste secrets: `secret_ref` on `type` is the only credential
+    entry path.
 - `hover` (`selector` or `x`+`y`, not both; desktop app only): scrolls the target
   into view without activating the tab, moves the pointer to its centre and
   reports the element under it (and `hovered`: false means the page showed no
@@ -849,7 +873,7 @@ How a value is matched and what comes back:
   value, or names a password without redacting, is not trusted to have done it
   for us, so a page-held secret cannot reach the transcript either way.
 - **Refused**: a target that is not a form control (use `select` for a
-  page-owned ARIA listbox, or `type` for a `contenteditable`), a checkbox or
+  page-owned ARIA listbox, or `type`/`paste` for a `contenteditable`), a checkbox or
   radio (`not_a_value_control` — its `value` is what it would SUBMIT and its
   state is `checked`, so toggle it with `click`; writing the value would report
   success on an unticked box), a disabled, inert or read-only control, a file
@@ -884,9 +908,66 @@ When the control is not a form control, the tool you want is a different one.
 the trigger and then the option in the page's own DOM, so a page-owned ARIA
 listbox with no input behind it is its job, not this verb's. `type` owns the
 editors, where the "value" is a document rather than a value: `contenteditable`
-regions and rich-text fields take trusted keystrokes, and `secret_ref` lives on
-that action too. `setvalue` is for a control that already holds a value in the
-DOM — which is the whole difference, and the reason it can read it back.
+regions and rich-text fields take trusted per-character keystrokes at the caret
+(`mode="insert"` or default `mode=""`), and `paste` can paste rich HTML there on
+editors that accept untrusted paste events. `secret_ref` lives on `type` too.
+`setvalue` is for a control that already holds a value in the DOM — which is the
+whole difference, and the reason it can read it back.
+
+### Typing text into fields and rich editors (`type`, `paste`)
+
+- **Native `<input>`/`<textarea>`**: default `type` (or `mode="replace"`) replaces
+  the field's value and verifies the read-back (`via="value_setter"` or setter
+  result — exact value match). `mode="insert"` on an input/textarea inserts via
+  trusted keystrokes at the caret (never select-all unless replacing).
+- **Rich `contenteditable` editors** (ProseMirror, TipTap, Lexical, Draft,
+  Medium-style editors) on hosts advertising `rich_text_input` (extension
+  ≥0.1.30, and desktop builds shipping the matching host support): `type`
+  inserts **at the caret** by default (`mode=""` or `mode="insert"`), using
+  trusted per-code-point CDP keyboard events (`keyDown`/`keyUp` with real
+  `keydown`/`beforeinput`/`input`/`keyup`). It NEVER runs `selectAll` and NEVER
+  writes `textContent`, so existing `<h1>`/`<p>` block structure and surrounding
+  text are preserved and Enter/markdown keymaps run. Focus/caret rules: if the
+  selection is already anchored inside the editor, the caret/selection is left
+  where it is; otherwise the caret collapses to the end of the editor. Typing
+  targets the editing host itself — a `<button>` or `<a>` inside an editor is
+  refused as non-editable rather than having its label rewritten.
+- **`mode="replace"`** on a rich editor is explicit: it sends trusted select-all
+  + Backspace key chords and then types, keeping valid block structure (never a
+  DOM text write). `mode` must be `''`, `'insert'` or `'replace'` (exact
+  lowercase), and is refused with `secret_ref`.
+- **Old hosts and the capability gate**: `rich_text_input` is a capability
+  token, not a method. An older host ignores unknown params and would
+  `selectAll`-wipe a contenteditable, so `builtin.py` NEVER sends `mode` or
+  `budget_s` to a host lacking `rich_text_input`. An explicit non-empty `mode`
+  on such a host fails locally with `capability_unsupported` and zero wire
+  calls (update the desktop app or extension); plain `mode=""` on an older
+  desktop host keeps its legacy replace behavior.
+- **Large text and partial-progress continuation**: one `type` call can type
+  multi-paragraph, multi-thousand-character Unicode text (emoji, ZWJ sequences,
+  accents, flags) in one go. The tool slices the normalized text client-side
+  into ≤8,000-code-point wire frames with a per-slice `budget_s` (≤20 s) bounded
+  by the overall `timeout_s` budget (default 90 s for rich `type` when unset;
+  `timeout_s` up to 240 s is honoured). Only the first slice carries an
+  explicit `mode`. Results from the keys path (`via="keys"`) report
+  `chars_typed` (code points), `chars_total`, `complete`, `remaining_chars` and
+  a short ≤80-char `tail` preview — never a full-document dump and never a
+  whole-field equality check (editors legitimately apply smart quotes and
+  input rules). On budget exhaustion after typing some text the tool returns a
+  **normal (non-error)** partial result: caret is left at the insertion point;
+  **call `type` again with ONLY the remaining text to continue** (never resend
+  the already-typed prefix). Zero-progress loops stop immediately.
+- **`paste` vs `type` on rich editors**: prefer `type` when fidelity is
+  guaranteed (trusted keys) and `paste` when inserting large preformatted text
+  or HTML at once into an editor that accepts paste events. Extension
+  `paste_event` has `trusted: false` and never touches the OS clipboard (verify
+  with `pbpaste` hash before/after — it stays unchanged); desktop `paste` uses
+  trusted main-process clipboard paste (`trusted: true`). A page rejecting
+  untrusted paste (`handled: false`) is your cue to switch to `type`.
+- **Targets that refuse cleanly**: non-editable `<div>`s, interactive
+  descendants inside a contenteditable (`<button>`, `<a>`), targets that cannot
+  hold focus (`not_focused`), unknown selectors (`element_not_found`) are
+  refused before any text is sent to them.
 
 ### Network capture: what the tab actually sent and received
 
@@ -1170,6 +1251,12 @@ type selector="input[name=password]" secret_ref="SUDO_PASSWORD"
 - Nothing stored under that name? Ask the user to sign in by hand in the tab
   (the browser drives their real session), or hand the value over with the
   `secret` tool, then retry. Never fall back to putting the value in `text`.
+- `type` with `secret_ref` is the ONLY way a stored secret reaches a field:
+  `paste` refuses `secret_ref` outright (never put credentials through the OS
+  clipboard or synthetic paste events), `mode` cannot be combined with
+  `secret_ref` (it always replaces an `<input>` value cleanly and never echoes
+  it back), and `press` refuses anything longer than one character so a
+  password cannot be typed chord-by-chord.
 
 ### Downloading a file the page offers
 
@@ -1346,7 +1433,7 @@ Every failure is one actionable string; act on it rather than retrying blindly:
      matters especially when the paired browser is NOT the user's primary one
      — a user who lives in Arc but paired Chrome will forget Chrome exists.
      If it isn't running, ask the user for permission to start it, then
-     launch it BACKGROUNDED so it never steals focus:
+     launch it BACKGROUNDED so it never activates the tab:
      `open -g -a "Google Chrome"` (macOS) or
      `setsid google-chrome >/dev/null 2>&1 </dev/null &` (Linux — there is no
      `open -a`, and `xdg-open` takes neither `-a` nor `-g`).

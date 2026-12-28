@@ -82,6 +82,21 @@ test("manifest requests tabGroups exactly once", async () => {
   assert.equal(manifest.version, VERSION, "manifest.json and package.json must carry the same version");
   assert.match(manifest.version, /^\d+\.\d+\.\d+$/, "the manifest version must be a plain semver triple");
   assert.equal(manifest.permissions.filter((permission) => permission === "tabGroups").length, 1);
+  // Exact permission set pin: adding `clipboardWrite` (or `clipboardRead`/`offscreen`)
+  // for paste/type triggers Chrome's "will be disabled until you re-enable it"
+  // permission warning on auto-update, locking out existing installs until a
+  // human clicks. Extension paste uses a page-level ClipboardEvent and key
+  // events instead, which need ZERO new permissions.
+  assert.deepEqual(manifest.permissions, [
+    "debugger",
+    "tabs",
+    "tabGroups",
+    "scripting",
+    "storage",
+    "alarms",
+    "webNavigation",
+    "notifications",
+  ]);
 });
 
 test("store zip is allowlisted, source-map-free, and version-aligned", async () => {
