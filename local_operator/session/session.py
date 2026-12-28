@@ -25911,7 +25911,12 @@ class Session:
         return getattr(root, "_request_admission", None) is not None
 
     def _install_completion_check_budget(
-        self, max_requests: int, *, scope: str, enforce: bool = False
+        self,
+        max_requests: int,
+        *,
+        scope: str,
+        enforce: bool = False,
+        inheritable: bool = True,
     ) -> tuple[ScopedRequestBudget, Callable[[], None]]:
         """Install one automatic completion check's request budget on the live turn.
 
@@ -25933,6 +25938,11 @@ class Session:
         ``_finalize_active_warm_evidence_verify`` at the next gate yield or turn
         end — so it bounds the gate, not the operator's own work.
 
+        ``inheritable=False`` keeps that same enforced gate budget out of child
+        sessions: ``SessionStreamFn.fork()`` copies enforced budgets for life,
+        so a subagent spawned during the gate would inherit the gate's
+        already-spent count and be refused on its first request.
+
         Without the cap, each check's once-per-turn latch is what prevents a
         nudge loop, so callers must set that latch before calling this.
         """
@@ -25940,6 +25950,7 @@ class Session:
             max_requests,
             scope=scope,
             enforced=enforce or self._run_explicitly_capped(),
+            inheritable=inheritable,
         )
         return budget, self.install_scoped_request_budget(budget)
 
@@ -29466,6 +29477,36 @@ class Session:
         self._pending_held_job_stops.update(self._tracked_held_job_results)
         self._cut_off_cause = ""
         self._cut_off_detail = ""
+
+    def _classify_gate_budget_stop(self, event: AgentEndEvent) -> AgentEndEvent:
+        """Re-label a completion-gate budget refusal as a normal completion.
+
+        S2 enforces Step 2.35 warm evidence verification's request budget on
+        ordinary interactive turns. When the gate spends its last request and
+        the model asks for another, the stream's pre-dispatch admission refuses
+        (``ScopedRequestBudgetExceeded``) and the loop's ``RequestAdmissionRefused``
+        arm ends the run with ``aborted=True`` and no error — the same shape a
+        DELIBERATE stop produces. Every surface would then label the turn
+        "Interrupted — the session was stopped by the user" (``kind=interrupted``,
+        ``cause=user-stop``, ``notify=True``), though nothing was stopped by the
+        user: the gate simply ran out of budget.
+
+        A refusal by the active WEV budget (``exhausted`` is set only when
+        ``ScopedRequestBudget.admit`` refuses a request) with no aborted signal
+        is therefore rewritten to a plain completion: ``aborted=False``, no
+        error. The gate is still finalized by
+        ``_finalize_completion_verification_turn`` and telemetry still records
+        ``warm_verify_budget_hit``.
+        """
+        if not event.aborted or event.error or event.cut_off_cause:
+            return event
+        if self._signal is not None and self._signal.aborted:
+            # A real operator stop outranks the gate's budget.
+            return event
+        budget = getattr(self, "_turn_warm_evidence_verify_budget", None)
+        if budget is None or not bool(getattr(budget, "exhausted", False)):
+            return event
+        return event.model_copy(update={"aborted": False})
 
     def _classify_cut_off(self, event: AgentEndEvent) -> AgentEndEvent:
         """Re-label an involuntary abort as a CUT-OFF error before it is emitted.
@@ -33457,6 +33498,9 @@ class Session:
             # publish) does the right thing without being taught a new field. A
             # deliberate stop is left exactly as it was.
             event = self._classify_cut_off(event)
+            # S2: an enforced completion-gate budget refusal ends the GATE, not
+            # the turn — never let it wear the deliberate-stop label.
+            event = self._classify_gate_budget_stop(event)
             if event.error or event.aborted or event.cut_off_cause:
                 event = event.model_copy(update={"quiet_accepted": False})
             # A held item banner decides whether this run's completion banner
@@ -47385,7 +47429,12 @@ class Session:
             return []
         # Allowed to run after Step 2.25 or Step 2.30 resolved cleanly without
         # hitting budget; mutually exclusive with Step 2.45/2.5/2.75/3, any
-        # prior budget hit, or any active scoped request budget.
+        # prior budget hit, or any active scoped request budget. NOT excluded
+        # by the in-session WEV gate having spent its own budget
+        # (``_warm_verify_budget_hit``): that flag says the gate's enforced
+        # 4-request cap was reached — the normal, healthy end of a gate that
+        # did real work — and a background turn-end audit must still run on
+        # those turns rather than be conflated with "audit not allowed".
         if (
             self._turn_skipped_verification_attempted
             or self._turn_self_confession_fix_attempted
@@ -47396,7 +47445,6 @@ class Session:
             or self._integrity_gate_budget_hit
             or self._visual_gate_budget_hit
             or self._skipped_verification_budget_hit
-            or self._warm_verify_budget_hit
             or self._has_active_scoped_request_budget()
         ):
             return []
@@ -47696,6 +47744,15 @@ class Session:
                     max_tokens=EVIDENCE_AUDIT_MAX_TOKENS,
                     allow_tool_fallback_retry=False,
                     capture_usage=captured_usage,
+                    # The turn's own tool_choice, exactly what compaction_advisor
+                    # and contract_verify_warm send. With "none" DeepSeek drops
+                    # the tools block from prompt tokenization, so the request is
+                    # no longer a prefix-extension of the turn's cached prompt:
+                    # measured on one identical audit prompt (same prompt_hash),
+                    # "none" read 0 of 25,012 tokens from cache ($0.00997) while
+                    # "auto" read 28,928 of 29,410 (98.4%, $0.00171). Nothing is
+                    # executed from a tool-call delta here either way.
+                    tool_choice="auto",
                 ),
                 timeout=EVIDENCE_AUDIT_FORK_TIMEOUT_S,
             )
@@ -49412,6 +49469,7 @@ class Session:
             wev_initial_budget,
             scope="warm-evidence-verify",
             enforce=True,
+            inheritable=False,
         )
         self._turn_warm_evidence_verify_budget = wev_budget
         self._turn_warm_evidence_verify_uninstall = uninstall
@@ -58150,6 +58208,7 @@ class Session:
         max_tokens: int | None = None,
         allow_tool_fallback_retry: bool = True,
         capture_usage: list[Usage] | None = None,
+        tool_choice: str = "none",
     ) -> str:
         """One off-the-record read-only fork on the live turn's warm cache prefix.
 
@@ -58160,8 +58219,15 @@ class Session:
         path including failure.
 
         Preserves the provider cache prefix by sending
-        ``tools=self._side_channel_tools()`` with ``tool_choice="none"``,
-        ``effort_override=None``, ``isolated=False``, and ``replayable=True``.
+        ``tools=self._side_channel_tools()`` with ``tool_choice`` (default
+        ``"none"``), ``effort_override=None``, ``isolated=False``, and
+        ``replayable=True``. The no-tool contract does not depend on
+        ``tool_choice``: tool-call deltas are never executed here, and a bare
+        tool call with no text returns ``""``. A caller that measured the
+        turn's prefix failing to read under ``"none"`` may pass the turn's own
+        ``"auto"`` (DeepSeek: identical prompt, 0% cache read under ``none`` vs
+        98.4% under ``auto`` — the provider drops the tools block from prompt
+        tokenization when tool choice is none).
         When ``allow_tool_fallback_retry=True``, retries once with
         ``tools=[]``, ``isolated=True``, and ``tool_call_refusal`` if the model
         replies with a bare tool call and no text; when ``False``, returns
@@ -58188,7 +58254,7 @@ class Session:
             # at length — the tools block leads the prefix, so an empty array
             # would change position 0 and force a full re-process.
             "tools": self._side_channel_tools(),
-            "tool_choice": "none",
+            "tool_choice": tool_choice,
             # Never throttle reasoning_effort below the live turn's matched level.
             "effort_override": None,
             # Same prefix as the turn, so the same size — the session stamps its

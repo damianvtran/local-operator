@@ -401,7 +401,7 @@ async def test_stage1_pass_adds_zero_messages_and_records_telemetry_for_both_usa
         assert step == 11
         assert len(audit_requests) == 1
         req = audit_requests[0]
-        assert req.tool_choice == "none"
+        assert req.tool_choice == "auto"
         assert req.effort_override is None
         assert req.max_tokens == EVIDENCE_AUDIT_MAX_TOKENS
         assert len(req.tools) == len(sess._side_channel_tools())

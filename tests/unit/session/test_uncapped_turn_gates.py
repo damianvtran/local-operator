@@ -613,3 +613,39 @@ def test_warm_evidence_verify_gate_stops_after_max_rounds(
     assert session._turn_in_warm_evidence_verify is False
     assert uninstalled == [True]
     assert session._turn_warm_evidence_verify_rounds == 0
+
+
+@pytest.mark.asyncio
+async def test_child_forked_during_the_wev_gate_does_not_inherit_its_budget(
+    tmp_path: Path, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MAJOR-3: the enforced WEV gate budget caps the PARENT turn's gate only —
+    a child forked during the gate must start clean; other enforced budgets
+    (the subagent budget below) still travel to it."""
+    del config_dir
+    subagent_budget = ScopedRequestBudget(50, scope="subagent")
+    children: list[SessionStreamFn] = []
+
+    def fork_child(run: GateRun, step: int) -> None:
+        if step == 1:
+            assert run.active is not None
+            assert run.active.scope == "warm-evidence-verify"
+            assert run.active.enforced is True
+            assert run.active.inheritable is False
+            uninstall = run.stream.install_scoped_request_budget(subagent_budget)
+            children.append(run.stream.fork("child"))
+            uninstall()
+
+    run = GateRun(_WEV_GATE, tmp_path, monkeypatch, work=2, on_work=fork_child)
+    await run.run()
+
+    child = children[0]
+    assert child._scoped_request_budgets == [subagent_budget]
+    # The child's own first request is admitted (the parent's spent gate budget
+    # would have refused it immediately had it been inherited).
+    request = ChatRequest(model=MODEL, messages=[Message.user("child work")])
+    for _ in range(3):
+        async for _event in child(request, None):
+            pass
+    assert subagent_budget.used == 3
+    assert run.budget.used > 0

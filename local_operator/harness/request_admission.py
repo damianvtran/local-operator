@@ -52,12 +52,27 @@ class ScopedRequestBudget:
     session uses it for automatic completion checks on runs nobody capped.
     """
 
-    def __init__(self, max_requests: int, *, scope: str, enforced: bool = True) -> None:
+    def __init__(
+        self,
+        max_requests: int,
+        *,
+        scope: str,
+        enforced: bool = True,
+        inheritable: bool = True,
+    ) -> None:
         if isinstance(max_requests, bool) or not isinstance(max_requests, int) or max_requests < 1:
             raise ValueError("max_requests must be a positive integer")
         self.max_requests = max_requests
         self.scope = scope
         self.enforced = enforced
+        #: Whether a stream ``fork()``'d while this budget is active inherits
+        #: it. Enforced budgets normally do (a bounded repair turn or budgeted
+        #: subagent shares one atomic cap with its descendants), and a child
+        #: keeps the list for life. The warm-evidence-verify gate's budget is
+        #: the exception: it caps the parent turn's own gate rounds, so a
+        #: subagent spawned during the gate would start with the gate's
+        #: already-spent ``used`` and be refused on its first request.
+        self.inheritable = inheritable
         self.used = 0
         self.in_flight = 0
         self.exhausted = False

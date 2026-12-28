@@ -63,10 +63,24 @@ _PASS_JSON = '{"verdict": "PASS", "gaps": []}'
 _AUDIT_MARKS = ("Read-only evidence audit", "EVIDENCE", "[CONTRADICTED]", "BEFORE editing")
 
 
-@pytest.fixture(autouse=True)
+@pytest.fixture
 def _wev_off(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Isolate S3: the in-session WEV gate would otherwise prompt first (S5 retires it)."""
+    """Isolate S3 from the in-session WEV gate (S5 retires it for interactive turns).
+
+    Only the tests that drive a full ``prompt()`` request it; the default-path
+    tests below leave WEV enabled on purpose (a stub here hid MAJOR-1).
+    """
     monkeypatch.setattr(Session, "_can_run_warm_evidence_verify", lambda _self: False)
+
+
+def _has_wev_prompt(req: ChatRequest) -> bool:
+    """Whether this request carries the in-session WEV gate's injected prompt.
+
+    Checked over the whole request, not just the last user message: the gate's
+    budget notices (e.g. "1 tool request remaining") arrive as later user
+    messages while the gate prompt stays in context.
+    """
+    return any(_WEV_PROMPT_MARK in (getattr(m, "text", "") or "") for m in req.messages)
 
 
 def _build_session(tmp_path: Path, reply: Any, *, name: str = "audit") -> Session:
@@ -103,7 +117,7 @@ def _mark_texts(sess: Session) -> list[str]:
 
 
 @pytest.mark.asyncio
-async def test_pass_writes_nothing_and_injects_nothing(tmp_path: Path) -> None:
+async def test_pass_writes_nothing_and_injects_nothing(tmp_path: Path, _wev_off: None) -> None:
     step = 0
     audit_requests: list[ChatRequest] = []
 
@@ -121,7 +135,7 @@ async def test_pass_writes_nothing_and_injects_nothing(tmp_path: Path) -> None:
         # One no-tools warm request, and NOTHING else: no extra main-loop turn.
         assert step == 11
         assert len(audit_requests) == 1
-        assert audit_requests[0].tool_choice == "none"
+        assert audit_requests[0].tool_choice == "auto"
         assert audit_requests[0].purpose == "completion_audit"
         # No injection, no transcript row.
         assert _mark_texts(sess) == []
@@ -144,7 +158,9 @@ async def test_pass_writes_nothing_and_injects_nothing(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_proven_gap_injects_harness_followup_and_repair_budget(tmp_path: Path) -> None:
+async def test_proven_gap_injects_harness_followup_and_repair_budget(
+    tmp_path: Path, _wev_off: None
+) -> None:
     step = 0
     audit_requests: list[ChatRequest] = []
     handoff_text = ""
@@ -195,7 +211,7 @@ async def test_proven_gap_injects_harness_followup_and_repair_budget(tmp_path: P
 
 
 @pytest.mark.asyncio
-async def test_operator_steer_during_fork_drops_the_verdict(tmp_path: Path) -> None:
+async def test_operator_steer_during_fork_drops_the_verdict(tmp_path: Path, _wev_off: None) -> None:
     step = 0
     audit_requests: list[ChatRequest] = []
     installed: list[Any] = []
@@ -293,7 +309,9 @@ async def test_moved_epoch_and_moved_prefix_drop_the_verdict(
 
 
 @pytest.mark.asyncio
-async def test_background_audit_keeps_the_existing_repair_budget_size(tmp_path: Path) -> None:
+async def test_background_audit_keeps_the_existing_repair_budget_size(
+    tmp_path: Path, _wev_off: None
+) -> None:
     """The installed repair budget is the existing 8-request post-mutation gate budget."""
     step = 0
     budgets: list[Any] = []
@@ -336,5 +354,96 @@ async def test_digest_changes_with_the_wire_snapshot(tmp_path: Path) -> None:
         assert before == sess._completion_audit_prefix_digest()
         sess._context.messages.append(Message.user("late"))
         assert sess._completion_audit_prefix_digest() != before
+    finally:
+        await sess.dispose()
+
+
+# -- default path: WEV enabled (no stub) ------------------------------------
+
+#: Header of the Step 2.35 warm evidence verification prompt.
+_WEV_PROMPT_MARK = "FINAL EVIDENCE-GROUNDED VERIFICATION"
+
+
+@pytest.mark.asyncio
+async def test_default_path_audit_still_forks_after_a_budget_hitting_wev_gate(
+    tmp_path: Path,
+) -> None:
+    """MAJOR-1 regression (no WEV stub): the in-session gate spends its enforced
+    4-request budget, latches ``warm_verify_budget_hit``, and the background
+    audit must still fork once at clean turn end."""
+    step = 0
+    gate_requests = 0
+    audit_requests: list[ChatRequest] = []
+
+    def reply(req: ChatRequest) -> list[Any]:
+        nonlocal step, gate_requests
+        if req.purpose == "completion_audit":
+            audit_requests.append(req)
+            return _text_turn(_PASS_JSON)
+        if _has_wev_prompt(req):
+            gate_requests += 1
+            if gate_requests <= 3:
+                # Three tool requests: the third hits the 3-of-4 tool gate.
+                return _tool_turn("read", {"path": "out.txt"}, call_id=f"gate-{gate_requests}")
+            return _text_turn("Verified: out.txt holds v1.")
+        step += 1
+        return _setup_reply(step)
+
+    sess = _build_session(tmp_path, reply, name="wev_budget")
+    try:
+        await sess.prompt("Sync out.txt with src.txt.")
+        assert gate_requests == 4
+        tel = sess.completion_verification_telemetry
+        assert tel["warm_evidence_verify_ran"] is True
+        assert tel["warm_verify_budget_hit"] is True
+        # The audit is NOT disqualified by the in-session gate's own budget.
+        assert tel["evidence_audit_ran"] is True
+        assert len(audit_requests) == 1
+        assert audit_requests[0].purpose == "completion_audit"
+        assert audit_requests[0].tool_choice == "auto"
+    finally:
+        await sess.dispose()
+
+
+@pytest.mark.asyncio
+async def test_wev_budget_refusal_ends_the_gate_not_the_turn(tmp_path: Path) -> None:
+    """MAJOR-2 regression (no WEV stub): a runaway gate past its enforced
+    4-request budget must end as a normal completion — never aborted, never
+    ``interrupted`` / ``user-stop``."""
+    from local_operator.harness.types import AgentEndEvent
+
+    step = 0
+    gate_requests = 0
+    ends: list[Any] = []
+
+    def reply(req: ChatRequest) -> list[Any]:
+        nonlocal step, gate_requests
+        if req.purpose == "completion_audit":
+            return _text_turn(_PASS_JSON)
+        if _has_wev_prompt(req):
+            gate_requests += 1
+            # Runaway gate: keeps asking for tools past the budget.
+            return _tool_turn("read", {"path": "out.txt"}, call_id=f"gate-{gate_requests}")
+        step += 1
+        return _setup_reply(step)
+
+    sess = _build_session(tmp_path, reply, name="wev_runaway")
+    sess.subscribe(lambda ev: ends.append(ev) if isinstance(ev, AgentEndEvent) else None)
+    try:
+        await sess.prompt("Sync out.txt with src.txt.")
+        # 4 admitted gate requests; the 5th is refused at pre-dispatch.
+        assert gate_requests == 4
+        assert len(ends) == 1
+        assert ends[0].error is None
+        assert ends[0].aborted is False
+        assert sess._last_turn_outcome == "completed"
+        tel = sess.completion_verification_telemetry
+        assert tel["warm_verify_budget_hit"] is True
+        attention = sess._transcript.latest_custom("completion_attention")
+        assert attention is None or attention.get("kind") == "complete"
+        assert attention is None or not attention.get("cause")
+        assert not any(
+            "stopped by the user" in e.to_json() for e in sess._transcript.live_entries()
+        )
     finally:
         await sess.dispose()
