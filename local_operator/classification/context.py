@@ -471,11 +471,7 @@ def shortlist(
 
 
 def candidate_line(candidate: CandidateLike, limit: int | None = None) -> str:
-    """``"name: description"``, trimmed to ``limit`` chars when one is given.
-
-    Team rows also carry bounded addressing ``aliases`` in the option/state line
-    (``(aka …)``) so the classifier sees them in both criteria and ``state``.
-    """
+    """``"name: description"``, trimmed to ``limit`` chars when one is given."""
     desc = candidate.description
     aliases = tuple(getattr(candidate, "aliases", ()) or ())
     if aliases and getattr(candidate, "kind", "") == "team":

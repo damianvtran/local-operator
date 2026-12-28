@@ -4373,7 +4373,64 @@ def _assemble_aside_tool_calls(state: dict[int, dict[str, Any]]) -> list[ToolCal
 # carries both.
 #
 def _pair_spliced_tool_results(messages: list[Message]) -> list[Message]:
-    """``messages`` with any message spliced INTO a tool batch moved after it."""
+    """``messages`` with any message spliced INTO a tool batch moved after it.
+
+    The last line of defence for the invariant Layer 1 (``_append_or_park_journal``)
+    enforces at the source: the rendered history must never carry a non-tool
+    message between an assistant's ``tool_calls`` and the ``tool_result``s
+    answering them. A session already bricked IN MEMORY predates that guard and
+    cannot be helped by it, and a future writer appending straight to
+    ``_context.messages`` would reintroduce the same 400. This runs at request
+    assembly so neither case reaches a provider.
+
+    The constraint is POSITIONAL, not set membership. Verified against the live
+    Anthropic API (claude-sonnet-4-5, 2026-08-25), because
+    ``AnthropicClient._build_body`` coalesces tool results onto a preceding user
+    message and the difference decides what a repair has to do::
+
+        [tool_result, tool_result]            -> 200
+        [tool_result, tool_result, text]      -> 200
+        [text, tool_result, tool_result]      -> 400
+        interloper as its own message between -> 400
+
+    So results must be the LEADING run of the message that follows the calls,
+    and the repair is to MOVE the interloper after them. Synthesizing
+    placeholder results instead is wrong and was tested as such: it draws a
+    different 400 (``unexpected tool_use_id found in tool_result blocks``)
+    because the genuine results still arrive behind the placeholders.
+    Synthesis is only correct for a genuinely UNANSWERED tail, which is
+    :meth:`Session._wire_legal_snapshot`'s job — an unanswered batch is left
+    untouched here.
+
+    Relative order among several interlopers is preserved, and moving them is
+    safe ONLY because everything that can land in that window is a
+    harness-authored notice (``session_model_switch``, ``session_incident``,
+    ``session_credential_redaction``, ``session_mcp_unavailable``): reordering
+    advisory chrome against a tool
+    batch changes nothing the user wrote. **If a custom type is ever added that
+    carries user-authored text, this assumption needs revisiting** — moving a
+    user's words past a tool batch would silently reorder the conversation they
+    see.
+
+    ``session_credential_redaction`` is in that list and is the newest member:
+    it is appended to the LIVE context (``journal_shape_incident`` -
+    ``_append_or_park_journal``) exactly like the others, and it belongs on the
+    safe side of the assumption for the same reason — its text is the harness's
+    own sentence about a value the guard masked, and it carries nothing the
+    operator typed.
+
+    Linear in ``len(messages)``, and that has to stay true because this sits on
+    every provider call. Each batch's inner scan stops at the next assistant
+    carrying ``tool_calls``, so the scanned windows are disjoint and no message
+    is examined by more than one of them. An earlier version let an UNANSWERED
+    batch rescan to the end of the list, which made a history of open batches
+    quadratic (3.7s at 4000 messages against 2.3ms answered); see
+    ``test_pair_spliced_tool_results_scans_each_message_once`` for the speed
+    property and
+    ``test_pair_spliced_tool_results_does_not_pull_the_next_batch_into_an_open_one``
+    for the correctness property, which are pinned separately because the bound
+    carries both.
+    """
     # Hot path: ``_render_history`` runs on every provider call, and the
     # overwhelming majority of histories have no tool batch to violate.
     if not any(message.role == "assistant" and message.tool_calls for message in messages):
@@ -4840,7 +4897,65 @@ _BASE64_ALPHABET = frozenset(string.ascii_letters + string.digits + "+/=")
 # only on blocks that carry something.
 #
 def _has_no_image_media(block: ImageContent) -> bool:
-    """Whether ``block`` carries no image bytes AT ALL — nothing to send, ever."""
+    """Whether ``block`` carries no image bytes AT ALL — nothing to send, ever.
+
+    Deliberately the NARROWEST possible question, and the docstring is the
+    boundary: this function answers ONLY "did any of the decodes below pull a
+    byte out of this payload", and refuses the block when NONE did — it does
+    NOT and cannot decide that the payload is corrupt, malformed, or
+    unrecognised, and it must not be read as saying so. Empty, whitespace-only
+    and padding-only payloads are the shapes that fall out of that test, and
+    so does anything else no decoder can recover; anything that yields bytes
+    under ANY of the three decodes is left alone, whether or not those bytes
+    are an image at all.
+
+    The KEPT side is deliberately WIDER than "looks like base64", and it is
+    worth knowing how wide: the tolerant decode recovers bytes from short
+    non-canonical payloads that are not images at all (``"qw"``),
+    so this function does not and must not be read as a format or validity
+    check. It answers one question — did any decode yield a byte — and the
+    tolerance it applies is bounded to the ALPHABET and the PADDING, nowhere
+    else: prose, markup, a bare ``data:`` URL prefix and anything else carrying
+    a character outside base64 is still refused (QA round 2, Q-2).
+    THREE decodes, not two, and the third is the one that matters most. The
+    strict/lenient pair are the SAME decoder parameterised on character
+    validation, and they enforce the same padding and quantum rules — so a
+    payload that is URL-safe-alphabet base64 (``qw``, ``El_8``, ``-_8=``) or
+    standard base64 with its padding stripped or truncated (``6sg``) raises
+    under BOTH while holding real bytes (review round 1, MAJOR 1). Refusing
+    readable bytes is the one error this function exists to avoid, so the
+    both-raise case asks a THIRD question: would a padding-tolerant,
+    alphabet-tolerant decode recover anything? If yes, the block is kept.
+
+    Nothing about the FORMAT is asked. A block whose header
+    :func:`~local_operator.media.sniff_image` cannot name is NOT refused:
+    :func:`_rebound_history_images` documents that such a block "may be
+    perfectly acceptable to the provider" (a HEIF, or a host without Pillow to
+    read the header), and dropping it would destroy context on a guess.
+
+    A block that DOES carry bytes is left to the two mechanisms that own it:
+    :func:`_rebound_history_images` for size, and the sticky provider degrade
+    (:func:`~local_operator.providers.failover.is_image_rejection`) for bytes a
+    provider refuses. This pass must not pre-empt either.
+
+    COST, stated because the seam is hot: this decodes each image payload up to
+    three times, where :func:`_rebound_history_images` decodes once and stops at
+    a header sniff. It is NOT free, and it runs on EVERY render, including the
+    ones below this call that deliberately do not decode (the ``_images_rejected``
+    strip and the text-only strip, which skip :func:`_rebound_history_images`
+    precisely to avoid it). That is accepted rather than avoided: a payload-less
+    block is UNSENDABLE on every one of those paths too, so a pass that skipped a
+    path would leave the original 400 live on it, which is the bug.
+
+    The figure is LOAD-DEPENDENT, so it is given as a range rather than as one
+    authoritative number (QA round 2, Q-1): ~540-950 ms for a 20-frame render at
+    2-4 MB of base64 per frame, on this host beside ~25 concurrent sessions
+    (review round 1 measured 694 ms at ~2.1 MB/frame; QA round 2 measured 544 ms
+    for 20 frames at ~3.0 MB each at load 124; the author measured 945 ms at
+    ~4.2 MB/frame). Against that, a render whose 20 payloads are empty costs
+    ~0.04 ms — the empty case short-circuits before any decode, so the cost falls
+    only on blocks that carry something.
+    """
     data = block.data
     if not isinstance(data, str) or not data.strip():
         return True
@@ -5634,7 +5749,57 @@ def _fit_frames_to_image_count(
 # so the caller can announce the loss once per session.
 #
 def _without_unresolvable_frames(messages: list[Message]) -> tuple[list[Message], int]:
-    """Replace every payload-less image block with a one-line notice."""
+    """Replace every payload-less image block with a one-line notice.
+
+    One of the render degrades, and the one for a block that is not
+    unacceptable to anybody — it is EMPTY. A transcript references its media by
+    digest (:data:`~local_operator.session.transcript.ATTACHMENT_KEY`) rather
+    than carrying it inline, and the store behind that reference is not
+    guaranteed to still hold the bytes: a cleaner the user ran pruned them, or
+    the transcript was copied without the store. ``_resolve_attachments``
+    re-hydrates what it can and leaves ``data`` empty for what it cannot (see
+    :data:`~local_operator.session.transcript.ATTACHMENT_MISSING`), which is
+    correct — the archive degrades rather than raising — and the empty block
+    then reproduced a permanent 400 at the wire:
+
+        .messages[4].image[0]: You have uploaded an unsupported image. …
+
+    Every turn failed the same way, INCLUDING ``/compact``, which has to send
+    the history in order to summarise it, and the session's own in-memory
+    image degrade did not help a restarted process (that flag is not persisted).
+    The media is gone and nothing can restore it, so the only fix is to stop
+    sending a block that has no content to lose.
+
+    Applied to the RENDERED history and NEVER to the transcript, exactly like
+    :func:`_rebound_history_images` and :func:`_without_images`: this pass
+    cannot itself lose information, because it only ever replaces a block that
+    carries no bytes.
+
+    BUT the "the archive keeps its reference" premise has a shelf life, and the
+    docstrings here say so rather than assuming it forever (round 1 review,
+    MAJOR 3). ``_resolve_attachments`` replaces the digest with the empty
+    placeholder IN PLACE on the stored entry's payload — the same dict object
+    inside ``TranscriptEntry.payload`` — and :meth:`Transcript.compact_file`
+    re-serializes those entries, so as soon as a prune fold runs the digest is
+    gone from disk too (reproduced: ``"attachment" in file`` is ``True`` before
+    the fold and ``False`` after, the row left carrying the empty placeholder).
+    The fold is routine (``COMPACT_FILE_THRESHOLD_BYTES``) and is reached from a
+    journal prune. So the honest statement is: **the reference survives until
+    the next fold** — a restored store re-sends the image on a session that has
+    not folded since, and cannot on one that has. That is pre-existing and out
+    of scope here; the claim is scoped, not fixed. (No docstring can fix it —
+    the mutation is in ``transcript.py``.)
+
+    ``_has_no_image_media`` is the whole discriminator and is deliberately
+    narrow — see its docstring for why asking about the format here would cost
+    the user real context.
+
+    Consecutive drops collapse to ONE notice, like :func:`_without_images` and
+    for the same reason: a snapcompact archive replays as dozens of frames
+    between two text edges, and dozens of identical apology lines cost more
+    context than the summary they stand in for. Returns ``(messages, dropped)``
+    so the caller can announce the loss once per session.
+    """
     out: list[Message] = []
     dropped = 0
     for message in messages:
@@ -9904,7 +10069,64 @@ class Session:
         read_only: bool = False,
         apply_image_count_cap: bool = True,
     ) -> list[Message]:
-        """The configured transcript→LLM conversion, minus anything the active."""
+        """The configured transcript→LLM conversion, minus anything the active
+        model cannot be sent.
+
+        Every path that builds wire history goes through here rather than
+        calling ``_convert_to_llm`` directly, because ALL of the degrades have
+        to hold for ALL of them. Compaction is the one that matters most: it has
+        to send the history to summarise it, so a poisoned block makes even the
+        escape hatch fail (anthropics/claude-code#50708) — and the same goes for
+        a text-only model, whose refusal would otherwise brick the session
+        exactly the way a provider refusal did.
+
+        FOUR independent reasons strip an image, and the ORDER is not the order
+        they were written in (round 1 review, MAJOR 2). The pass that runs FIRST
+        is the payload-less one, which is not about acceptability at all:
+
+        - ``_without_unresolvable_frames`` — the block carries NO BYTES, so it
+          is unsendable on every model, under every flag, and on every path
+          (a provider refusal, a text-only model, a compaction rebuild). It
+          runs first, ahead of the two early returns below, because there is no
+          state it could key on: an empty block never becomes sendable, so
+          leaving it to a later branch would leave the 400 live on every branch
+          that returns early. See ``_has_no_image_media`` for the boundary.
+
+        Then the two acceptability strips, checked in order of stickiness:
+
+        - ``_images_rejected``: a provider REFUSED an image block, so the
+          session never sends one again, whatever model it is on now.
+        - the active spec's ``supports_images``: the model is KNOWN not to
+          accept images (registry/discovery metadata), so the blocks are
+          omitted instead of spending a request on a guaranteed refusal — the
+          failure behind a session switched onto a text-only model while the
+          history still carries screenshots. This one is NOT sticky: it reads
+          the CURRENT spec, so switching back to a vision model restores the
+          images on the very next render. ``keep_images=True`` suspends ONLY
+          this strip; it does NOT suspend the payload-less pass above, which has
+          nothing to restore.
+
+          RECORDINGS GET THE SAME TREATMENT through
+          :func:`_without_uncarryable_audio`, applied in the same band for the
+          same two reasons (a model switched onto one that takes no audio, or a
+          wire that cannot carry the recorded container — OQ-3), and suspended
+          by ``keep_images`` the same way. It runs ABOVE the image early returns
+          because every return below feeds a request the recording would wedge.
+
+        A FOURTH degrade runs LAST, and it is not about images being
+        unacceptable either: the aggregate request can outgrow the provider's
+        size cap even when every block in it is individually fine
+        (``_fit_frames_to_budget``). It downscales older frames first —
+        keeping every one of them in context — and replaces any with notices
+        only when no rung fits. It belongs here for the same reason the
+        acceptability strips do — a 34 MB history makes ``/compact`` fail too,
+        so the escape hatch has to be covered — and it is ordered after the
+        rebound so it measures the real bytes.
+
+        Expired continuation reminders (todo and project) are dropped here for
+        the same reason: every path that reaches a provider has to be free of
+        them.
+        """
         rendered = self._live_messages_for_llm(messages)
         # Immediately after the conversion and before any other pass, so EVERY
         # caller of this method is covered by one application: the turn path,
@@ -11217,7 +11439,98 @@ class Session:
     # not a measurement of what any particular session's marker contains.
     #
     def _render_for_compaction(self, *, keep_images: bool = False) -> list[Message]:
-        """The rendered history a compaction pass plans and commits against."""
+        """The rendered history a compaction pass plans and commits against.
+
+        :meth:`_render_history` minus every LIVE-CONTEXT-ONLY injection — a
+        ``CustomMessage`` the transcript does not hold, which is one a resume
+        cannot replay. A todo reminder is the original member of that class:
+        ``_todo_continuation`` hands the reminder to the loop as a follow-up,
+        which emits no event and reaches no transcript. Compaction is built on
+        the rendered history being persisted history, and rendered into it one
+        ephemeral injection broke the pass at both ends:
+
+        - ``_plan_compaction``'s replayability guard matches ``kept[0].id``
+          against the transcript's entry ids, and a reminder's id is in no
+          transcript. A reminder AT the cut therefore refused the entire pass as
+          ``cut_not_replayable`` — measured at 30/30 refusals on a session with
+          one open todo against 25/30 committed with none — and it recurred
+          rather than self-healing, because the next turn puts a new reminder at
+          the same structural offset. The automatic gate has nobody to tell, so
+          the symptom was a session that silently stopped compacting.
+        - ``_run_compaction`` rebuilds the context from THIS history, so a
+          reminder inside the kept window came back as a plain
+          ``Message(role="user")``. Both guards that expire a nudge
+          (:meth:`_live_todo_reminders` and the newest-only rule in
+          :func:`_default_convert_to_llm`) match ``CustomMessage`` only, so the
+          baked copy was invisible to both and went on asserting "these todo
+          items are still open" for the rest of the session — after the items
+          were done, and beside a newer live reminder.
+
+        Excluded rather than rescued (advancing the cut past it, or re-attaching
+        it after the commit) because the reminder is EPHEMERAL by design, and
+        both rescues ask a transient message to be something it never was — a
+        replayable anchor, or a message that survives a rebuild it is not
+        persisted for. Nothing is lost by dropping it: no compaction pass can
+        run before the model has already read the nudge (``on_turn_end`` fires
+        only when the loop will CONTINUE, i.e. after the model answered it with
+        tool calls; the post-turn gate and ``/compact`` run later still), a
+        resume drops it anyway, and the guardrail re-arms on the next list
+        movement or user turn.
+
+        A ``session_credential`` record is filtered for the SAME reason (review
+        round 1, R2): it is not persisted (see
+        :data:`_PERSISTABLE_CUSTOM_TYPES`), but unlike a reminder it sits at
+        the RECENT end of the context — exactly where the kept window is — so
+        the default render would bake it into ``kept`` as a plain
+        ``Message(role="user")`` carrying the same id, and the turn-end
+        persist pass (which persists every plain Message) would then write it
+        to the transcript after all, resurrecting the stale-on-resume replay
+        the allow-list removal closed. Excluding it here keeps the live
+        announcement in the REQUEST render (``_render_history``, untouched)
+        while the rebuild the compaction commit owns stays persisted-only.
+
+        Those two are special cases of ONE class, and the enumeration was
+        itself the defect: an ephemeral injection type added later is filtered
+        only if someone remembers to list it here. The TRANSIENT model-switch
+        notice was the third member and went unlisted —
+        ``journal_model_switch(transient=True)`` appends a live-only failover
+        record, and the render baked it into the rebuilt context as a plain
+        ``Message(role="user")`` which the turn-end pass then persisted, so a
+        failover notice landed in a real session's transcript as a genuine
+        user row (four consecutive such rows in session ``835fbcafdc27``) and
+        every front end painted it as the user's own words. The predicate is
+        therefore STRUCTURAL rather than a list: a ``CustomMessage`` the
+        transcript does not hold is one a resume cannot replay, because the
+        only thing that puts a custom message back into a replayed context is
+        its own persisted entry. Filtering it here is what makes the rebuilt
+        context equal what a resume replays — the live/resume equivalence this
+        render exists to protect.
+
+        The price is stated rather than glossed, because it is a real one: a
+        live-only record is now absent from the rebuilt context, so a transient
+        notice reaches the model through the untouched request render only
+        UNTIL the next pass. After a commit the model is no longer told it is
+        on a fallback — it reads the authoritative ``Model:`` line in the
+        prompt tail instead, which is the same thing a resume gives it. The
+        alternative is the reported defect: re-seating the notice as user text
+        it can never take back.
+
+        The test is :meth:`Transcript.has_entry` (a constant-time id-set
+        check), NEVER :func:`_is_persistable_message`. That predicate answers a
+        different question — may the turn-end flush write this? — and returns
+        False for ``hub_message``, ``peer_message`` and ``wake_prompt``, whose
+        PRODUCERS persist them. Borrowing it here would drop persisted history
+        out of the rebuild and make a live context diverge from its own
+        resume.
+
+        The compaction marker is exempted because its entry IS persisted — as a
+        compaction entry, written by ``append_compaction`` under its own type
+        and its own id — so the message id ``build_compaction_marker`` mints is
+        in no entry set while a resume still replays the summary from that
+        payload. Without the exemption the structural rule would drop it from
+        the render it plans against; this is a statement about the predicate,
+        not a measurement of what any particular session's marker contains.
+        """
 
         def _is_ephemeral_for_compaction(message: AgentMessage) -> bool:
             """Whether ``message`` must stay out of the compaction render.
@@ -11372,7 +11685,76 @@ class Session:
     # image degrade for a failure that is about size, not about a block.
     #
     async def _recover_if_request_too_large(self, error: BaseException | str) -> bool:
-        """Graduated recovery from ``HTTP 413: Request exceeds the maximum size``."""
+        """Graduated recovery from ``HTTP 413: Request exceeds the maximum size``.
+
+        Deliberately NOT the sticky ``_images_rejected`` degrade, and this is
+        the whole point of the separate predicate. That degrade drops every
+        image for the rest of the session, forever, on the theory that a
+        provider refusing a block "is not a preventable condition on our
+        side". A 413 IS preventable on our side, mechanically, by sending
+        fewer bytes: on the session that motivated this, shedding the 14
+        oldest of 42 screenshots restores it and keeps 28. Degrading would
+        keep zero. So size gets its own, far cheaper remedy.
+
+        The ladder, in order of how much the user loses:
+
+        1. The render seam already fits the rendered history to
+           ``wire_bytes_budget`` on every render — downscaling older
+           screenshots before it ever drops one (``_fit_frames_to_budget``).
+           Reaching HERE therefore proves the budget was too loose
+           for this provider — a proxy in front of the API can refuse below
+           the documented cap — so the budget is RATCHETED DOWN for this
+           session to below what was just rejected. That is a measurement we
+           only get by being refused, which is why it is reactive rather than
+           a per-provider cap table (a constant that rots).
+        2. The next render fits to the tightened budget, and the byte
+           trigger fires a real compaction pass — snapcompact archives
+           LOCALLY with no provider call, so it works while every request is
+           still being refused.
+        3. When there is nothing left to buy — the budget cannot tighten any
+           further, or shedding cannot move the payload at all — the ladder
+           applies the sticky image degrade ITSELF and stops.
+
+        **THE INVARIANT, and why it is spelled out.** Every path through this
+        method must either MAKE PROGRESS (tighten the budget to a value that
+        will shed something on the next render) or REACH A TERMINAL STATE that
+        does (the sticky degrade, which drops every image at once). Returning
+        ``True`` without doing one of those is a permanent wedge — the session
+        answers every later turn with the same 413, which is the exact bug
+        this whole change exists to delete.
+
+        Round 1 review got this wrong in TWO ways at once, so a future reader
+        should treat both as traps:
+
+        - The handover was gated on ``tightened >= budget and frames_left ==
+          0``. At the floor the budget cannot move, but any surviving frame
+          short-circuits the ``and``, so this returned "handled" forever while
+          changing nothing. Measured: 15 consecutive 413s pinned at 4 MB.
+        - The terminal rung DELEGATED to ``_degrade_if_image_rejected`` by
+          returning ``False``. That method is guarded by ``is_image_rejection``,
+          which is ``False`` for a 413 **by construction** — deliberately, since
+          a size refusal is not a poisoned block and must not inherit that
+          predicate's sticky whole-session meaning. Two correct predicates that
+          cannot hand off to each other: the documented terminal rung was
+          structurally unreachable. Measured at a 2 MB cap: rendered 3,224,059
+          bytes where the degrade would have produced 8,767 and fit.
+
+        So the degrade is applied HERE, directly, rather than delegated. Do not
+        "simplify" this by returning ``False`` and letting the caller's
+        ``_degrade_if_image_rejected`` handle it, and do not fix it by teaching
+        ``is_image_rejection`` about 413 — that would give every size refusal
+        the sticky degrade this ladder exists to avoid.
+
+        The failing turn is NOT retried here. ``_degrade_if_image_rejected``
+        declines to for a documented reason — retrying from inside the loop's
+        own end event re-enters past boundary bookkeeping this branch has had
+        to repair twice — and that constraint is honoured rather than
+        overturned: the shed applies at the render seam, so the NEXT turn and
+        ``/reload`` are already correct without any re-entry.
+
+        Returns whether this handled the error, so the caller can skip the
+        image degrade for a failure that is about size, not about a block.
+        """
         # Imported HERE for the reason the sibling degrade documents: this
         # module is the CLI's composition root and module-level provider
         # imports are what make importing a session expensive (and cyclic).
@@ -12200,7 +12582,60 @@ class Session:
     # having block 1 overwritten with a section it never had.
     #
     def _reconcile_tool_inventory(self, blocks: list[str]) -> list[str]:
-        """Re-render the inventory block against the tools being advertised."""
+        """Re-render the inventory block against the tools being advertised.
+
+        THE INVARIANT: the prompt's "## Available tools" section describes
+        exactly the tools in the request's ``tools`` array. A tool offered to
+        the provider but absent from the prompt is a schema the model has no
+        narrative reason to reach for; one named but not offered is a promise
+        it cannot keep.
+
+        RELAXED FOR THE REST OF A TURN, deliberately, by the array's one-publish
+        latch (``_wire_tools``): once this turn's array is on the wire, a tool
+        enabled mid-turn reaches this block immediately and the array only at
+        the next turn. Within the turn the DELTA IS AUTHORITATIVE — it names what
+        the session can actually resolve, and resolution reads the live
+        inventory — while the array lags by one turn because moving it costs the
+        whole conversation's cached prefix.
+
+        WHAT THE LAG COSTS, in both directions, because this paragraph is the
+        only place the trade is recorded. A GROW: during that window the delta
+        names a tool whose input schema is in neither the array nor this block
+        (the schema rides the array; the detail read carries the description
+        only), so a model that acts on the delta is guessing its arguments and
+        the validator answers with the problem. A REMOVAL: the inventory drops
+        the tool at once, so a call the model emitted against the schema it can
+        still see answers ``Tool not found: <name>`` — a typed refusal from
+        ``_plan_call``, not the tool's own, because the approval gate runs only
+        after a tool RESOLVES and nothing here resolves. That is the narrower of
+        the two available policies rather than an oversight:
+        ``_reconcile_web_tools`` defers the whole INVENTORY change for the same
+        class of edit, because a web tool that is still resolvable answers for
+        itself through its own per-call gate ("disabled"), and an MCP server
+        that dropped away has no transport left to answer with.
+
+        This lives here, and not in the block providers, because the session is
+        the only object that knows what the array will contain. Providers close
+        over the inventory they were BUILT with, which is never the final one:
+        ``__init__`` copies that list and the capability merge,
+        ``set_ask_handler``, the MCP refresh and the role prune each REBIND the
+        copy (they must — ``_context_breakdown`` snapshots the list from a
+        worker thread). Nothing mutated the shared object, so a provider that
+        closed over it stayed frozen at the factory's inventory for the life of
+        the session, and ``ask``/``task``/``wait``/``jobs``/``wake``/``hub``
+        were advertised while being described to nobody. Measured across 1056
+        local transcripts: ``ask`` appeared in 0 of 880 rendered inventories.
+
+        Fixing the two known providers would have left the NEXT provider free
+        to reintroduce the same bug, so the guarantee is enforced at the one
+        point every request passes through instead.
+
+        Identified by heading prefix rather than by index: the block layout is
+        ``build_system_blocks``'s contract, and a provider that emits some
+        other shape (a benchmark's single fixed block, a host's ``lambda``) has
+        no inventory to reconcile and is passed through untouched rather than
+        having block 1 overwritten with a section it never had.
+        """
         raw_include_absence_notes = getattr(
             self._system_blocks_provider, "include_absence_notes", None
         )
@@ -13483,7 +13918,67 @@ class Session:
     def _journal_knobs_if_selection_changed(
         self, previous: ModelSpec, model: ModelSpec, previous_choice: str | None
     ) -> None:
-        """Re-journal the selection when an EFFORT or FAST decision moved it."""
+        """Re-journal the selection when an EFFORT or FAST decision moved it.
+
+        Both dials are SAME-PAIR knob changes (``model_copy(update=...)``), so
+        both take ``set_model``'s same-pair early return and never reach the
+        switch's own journal write. Whatever this method does not re-write, a
+        resume silently reverts — which is the defect each half of the row
+        exists to prevent: an ``/effort max`` decaying to the seed (``#240``,
+        ``#797``) and the fast toggle coming back OFF after a reopen
+        (``damianvtran/local-operator-ui#1266``).
+
+        "Decision" covers both halves the EFFORT stores: the level the selected
+        model now expresses, and the level the CONVERSATION chose
+        (``effort_choice``). ``/effort auto`` can change only the second one
+        when the spec already sits on its seed, and the row must still be
+        rewritten — otherwise the withdrawn level comes back on the next
+        restart (review round 1, M3).
+
+        The ``selected_model`` row carries an effort field, and ``/effort``
+        takes ``set_model``'s same-pair early return and never reaches the
+        switch's own journal write. Without this, EVERY model — not only a
+        model the user switched to — would come back from ``--resume`` at the
+        level its spec happens to seed, silently dropping the level the user
+        chose and, on a reasoning model, quietly changing cost.
+
+        THE BIRTH MODEL IS NOT EXEMPT, and it used to be. ``#240`` returned
+        early when the model's selector equalled ``self._boot_selector``, on
+        the stated ground that ``_restore_selected_model`` skipped a row whose
+        selector was the boot selector. That skip was removed in ``#797`` when
+        version-2 rows became authoritative for the initial selection too: the
+        restore now honours a boot-selector row, so the guard no longer
+        prevented an inert write — it prevented the ONE write that makes a
+        chosen level survive a restart on the model the conversation booted on.
+        That is the reported defect: a session on its boot model (an agent
+        conversation whose configured model has not been switched, and which
+        restarts most often) took ``/effort max`` in memory, never journalled
+        it, and resumed on the seed ``high`` with nothing on screen having
+        changed. The guard's other half — "effort changes alone do not create
+        model-switch records" — is unaffected: this method appends a
+        ``selected_model`` SNAPSHOT and emits no ``ModelChangeEvent``, so a
+        knob change still never reads as a switch.
+
+        Bounded twice, and each bound is load-bearing:
+
+        - **Only an actual effort or fast decision.** A sampling-only override
+          (temperature / top_p, the server's ``ChatRequest.options`` path)
+          rides ``set_model`` on the same pair too, and the journal stores no
+          sampling — so re-journalling on those would append identical rows for
+          a change the row cannot even express. The spec level, the CHOSEN
+          level and the speed dial are compared SEPARATELY; a settled call that
+          moved none of them is still skipped. That is what keeps the write
+          one-per-change rather than one-per-keystroke: the request path calls
+          ``set_model`` for every message, and ``/fast`` cycling re-writes
+          nothing until a toggle settles.
+        - **Coalesced, not one append per keystroke.** ``/effort`` cycling
+          (``shift+tab``) lands one write per SETTLED level: the writer
+          snapshots the spec at write time, and a second change while a write
+          is in flight is covered by the dirty flag (see
+          ``_spawn_selected_model_write``). The cost is one small custom row
+          per level change, which is the price of the durability this row
+          exists to provide.
+        """
         # BOTH HALVES MOVE THE ROW: the level a model can express, and the
         # level the CONVERSATION chose. ``/effort auto`` on a spec that is
         # already at its seed changes only the second one, and an early return
@@ -14285,15 +14780,13 @@ class Session:
         """System 1 team-suggestion gate (never raises; in-memory after memoization).
 
         Safe to invoke from the off-loop prefetch worker thread: reads only
-        in-memory scalar flags, bounded ``deque``/queue lengths (copied via C-level
-        ``len``/``tuple``), ``_declared_tool_ops`` and ``self._tools``, plus the
+        immutable/loop-maintained scalar flags, the bounded operator-message
+        ring's length, ``_declared_tool_ops`` and ``self._tools``, plus the
         memoized subagent and non-chat-shape bits (warmed on the loop in
-        ``_refresh_tool_roster``). Requires ``team`` ``attach`` in the declared
-        ``ops`` scope so System 1 never bypasses a read-only scope.
-
-        Window: never attached, never detached/declined, no admitted or queued
-        team refusal, ``active_team is None``, and at most
-        ``_TEAM_SUGGESTIONS_WINDOW_USER_MESSAGES`` admitted operator messages.
+        ``_refresh_tool_roster``; first ``_team_is_subagent()``/
+        ``_team_non_chat_shape()`` on an unrefreshed host may read sidecars once).
+        Requires ``team`` ``attach`` in the declared ``ops`` scope so System 1
+        auto-attach never bypasses a scope that admits read-only ``team`` ops.
         """
         try:
             if (
@@ -14334,12 +14827,7 @@ class Session:
             return False
 
     def _persist_team_suggestion_latches(self) -> None:
-        """Write ever-attached / declined latches to a synchronous sidecar.
-
-        Sidecar write is atomic and change-only (and preserves directory mtime),
-        so an immediate ``dispose()`` right after a refusal or ``/team clear``
-        never loses the opt-out to a background task race.
-        """
+        """Write ever-attached / declined latches to a synchronous sidecar."""
         try:
             directory = getattr(self._transcript, "directory", None)
             if directory is None:
@@ -14355,12 +14843,7 @@ class Session:
             logger.debug("could not persist team suggestion latches", exc_info=True)
 
     def _seed_team_suggestion_latches(self) -> None:
-        """Restore ever-attached / declined latches once from durable history.
-
-        ORs the synchronous sidecar with replayed operator refusals (covers
-        sessions refused before the sidecar existed, or if a sidecar write
-        failed). Monotonic only — never resets a True latch to False.
-        """
+        """Restore ever-attached / declined latches once from durable history."""
         try:
             directory = getattr(self._transcript, "directory", None)
             if directory is not None:
@@ -14403,12 +14886,7 @@ class Session:
             self._persist_team_suggestion_latches()
 
     def _team_auto_attach_boundary_ready(self) -> bool:
-        """True only at a clean pre-model-call boundary for THIS turn.
-
-        Single shared source for the classification arming probe
-        (``hooks.team_auto_attach_pre_call_ready``) and mutation-time attach
-        guards so they cannot drift. Pure in-memory, never raises.
-        """
+        """True only at a clean pre-model-call boundary for THIS turn."""
         try:
             if self._disposed or self._abort_requested:
                 return False
@@ -14438,19 +14916,20 @@ class Session:
             return False
 
     def _auto_attach_team_from_classification(self, team_name: str, admitted_query: str) -> bool:
-        """Attach System 1's team pick pre-call on an eligible early-unteamed turn.
+        """Attach System 1's team pick on turn 1 before model call #1, or decline.
 
         Called synchronously on the session loop thread from ``session_factory``'s
-        pre-call classification leg BEFORE ``_select_knowledge_block`` finishes
-        its gather and BEFORE this turn's first model call builds its request, so
+        opening classification leg BEFORE ``_select_knowledge_block`` finishes its
+        gather and BEFORE model call #1's ``system_blocks`` freeze, so
         ``attach_team`` updates ``goal_state.team_brief`` and the team manager
-        speaker in time to land in that model call's own request (prefix `<team>`
-        before prefix freeze, or `[session-state]` `<team>` delta when prefix is
-        already frozen, with wire tools/deferral pins not yet published this turn).
-        NEVER attaches mid-turn after this turn's first model call has published
-        tools or after assistant output for this prompt — late/mid-turn matches
-        surface as advisory `team:` lines for ``team(op='attach')`` self-attach.
-        NEVER raises; rolls back best-effort on partial attach failure.
+        speaker in time to land in model call #1's own ``request.system_blocks``.
+        NEVER raises; rolls back best-effort (``attach_team(None)`` plus arming
+        ``_team_ever_attached`` so it never retries) if ``attach_team`` fails
+        partway. Every guard is re-checked here at mutation time rather than
+        trusting the classification's arrival-time snapshot: pending queued
+        steers (not yet in ``_context.messages``), a closed/non-operator turn,
+        a turn past opening eligibility, an assistant reply, or a superseding
+        user query all decline.
         """
         try:
             if not self._team_auto_attach_boundary_ready():
@@ -18116,7 +18595,57 @@ class Session:
     # when that taker finds nothing.
     #
     def _ensure_steering_wake(self) -> None:
-        """Open a turn for queued steering when no live turn will drain it."""
+        """Open a turn for queued steering when no live turn will drain it.
+
+        THE HOLE THIS CLOSES (operator report, 2026-10-09; probe-measured on
+        this base): every other delivery path re-checks ``_is_streaming`` and
+        has an idle arm that opens a turn (``receive_peer_message``, wakes,
+        monitors), but the composer STEER path had none — it only queued. A
+        steer admitted while the session was idle (running subagents, a parked
+        job, nothing streaming) therefore sat on the steering queue until an
+        unrelated wake happened to open a turn and its boundary drain took it:
+        the operator's steer "didn't respond until a subagent completed".
+
+        TWO RACES DECIDE WHETHER TO SPAWN, and both must leave the item to a
+        live consumer rather than open a rival one:
+
+        * ``_is_streaming`` True means a live turn will take the queue at its
+          next boundary (the established busy fold); the turn-end flush covers
+          the tail where that boundary never comes (see
+          ``_flush_parked_deliveries``). Spawning here too would be a second
+          consumer racing the first.
+        * The spawned run's ``guard`` re-checks the queue under ``_turn_lock``,
+          so a wake that loses the race to a turn which drained the row first
+          retires silently: no turn, no events, no provider call. The same
+          silent retirement covers the narrower window INSIDE the wake: its
+          opening drain (``drain_steering_on_open``) can also find the queue
+          already emptied (an in-flight drain that suspended mid-append took
+          the row), and a run with nothing to deliver returns before its first
+          event instead of spending a paid empty call (see ``harness/loop.py``'s
+          opening-drain comment).
+
+        The leaving arms are skipped exactly as the flush skips them: a turn
+        opened under ``_leaving_deliveries``/``_one_shot_exit`` could only ever
+        be aborted by the disposal that follows, so no wake opens and the row
+        stays where it is. THE SKIP IS NOT PRESERVATION — a plain typed steer
+        left queue-resident is destroyed when the session ends: ``dispose()``
+        consumes the steering queue and rejects what it finds without
+        persisting (the destruction ``_drop_pre_aborted_turn`` documents), so
+        it reaches neither the transcript nor a later turn. That is the known
+        price of the skip (agent review round 1, NIT-2), not a claim the row
+        is safe.
+
+        WHY A SPAWNED RUN AND NOT A DIRECT HAND-OFF: ``_drain_steering`` is
+        the queue's ONLY consumer — it persists what it takes, emits the
+        ``SteeringDeliveredEvent``/``MessageStartEvent`` pair, and the loop
+        folds its return into the request — and a second consumer (draining
+        here, or handing the taken messages into ``_prompt_messages`` as
+        ``initial``) would double-inject against whichever boundary drain also
+        saw them. So the wake keeps the queue intact and lets the spawned
+        run's OPENING drain (``drain_steering_on_open``) be the only taker,
+        before its first provider request — retiring before its first event
+        when that taker finds nothing.
+        """
         if self._leaving_deliveries or self._one_shot_exit:
             return
         if self._is_streaming:
@@ -30131,7 +30660,58 @@ class Session:
     #   consumers' kind filters whatever this value says.
     #
     def _finalize_attention_notify(self, event: AgentEndEvent) -> bool:
-        """Finalize §14.2's notify rule for the run this end closes."""
+        """Finalize §14.2's notify rule for the run this end closes.
+
+        COMPUTED EXACTLY ONCE, at the moment the end is emitted (``_emit``),
+        from the run's recorded triggers; the value is then stamped on the end
+        and read back by ``_publish_attention_outcome`` — no consumer, and no
+        later code path, re-derives it. The rule (R15/R15a):
+
+        * user semantics win: a consumed real human user message, or a
+          queued-but-unconsumed one (``awaiting_user``), notifies, and a mixed
+          run keeps that behaviour with EXACTLY one publication (one row per
+          turn);
+        * harness-injected turns (``TRIGGER_INJECTED``: goal-judge / goal-loop
+          continuations, spooled owner chrome) represent routine autonomous
+          progress rather than a person's request and stay SILENT by default —
+          alone or alongside quiet wake/monitor deliveries and quiet
+          peer/routine internal inputs — unless a real user joins (consumed or
+          queued), a delivery requested notification, an unknown internal input
+          joins, or the run errors. Explicit ``notify(...)`` inbox items and
+          open ``ask(...)`` prompts (``needs_user``) keep their independent
+          surfacing paths;
+        * routine ask answers, background-job results and known system notices
+          stay silent on EVERY surface. The operator's decision (ask a-91bd,
+          2026-11-16) was "No, stay quiet everywhere unless it errors or needs
+          me": bookkeeping completion is not worth another interruption.
+          Errors and awaiting-user inputs still override this default; explicit
+          high-priority attention items keep their independent delivery path;
+        * other non-user inputs keep their existing loud default; unknown types
+          are never silently classified as routine;
+        * EXCEPT a PEER-ONLY run: a run whose non-user inputs are exclusively
+          peer-family — a ``peer_message`` from another local session, or a
+          defensive ``hub_message`` (``PEER_FAMILY_INPUT_TYPES``) — optionally
+          alongside quiet wake/monitor/injected inputs, stays SILENT by
+          default: a peer is another session's agent (or a person at the other
+          end of ``lop send``), not the operator this session's notifications
+          belong to, and the sender reads the reply as the turn's own outcome.
+          It notifies again the moment a typed or queued user joins the run, a
+          delivery asked to be told, or the run errors; peer mixed with any
+          other internal input keeps that input's semantics — fail loud for
+          every class the policy has not explicitly quieted;
+        * wake/monitor-only runs notify iff one of their deliveries asked to
+          (``notify_requested``, the OR of their ``notify`` parameters);
+        * AIDA'S CHECK-IN QUIETING VETO, applied after the rule above and only
+          ever turning a True into a False: a run of HER session woken only by
+          cadence-family rows stays silent when the reply is the quiet
+          sentinel, a tip, or empty, when her greeting ledger is not settled,
+          or when her 24 h banner budget is spent (see
+          :meth:`_aida_cadence_banner_veto` for each condition and why);
+        * ``kind == "error"`` — a provider/tool failure or a classified cut-off
+          — always notifies, whatever the origins were, and is EXEMPT from the
+          veto. A deliberate stop (``interrupted``) stays suppressed by the
+          consumers' kind filters whatever this value says.
+        """
         kind = (
             "error"
             if (event.error or event.cut_off_cause)
@@ -31850,7 +32430,64 @@ class Session:
     # ``Session.refresh_attention``).
     #
     async def _settle_run_without_an_outcome(self) -> None:
-        """Settle a run this exit ended WITHOUT publishing a verdict for it."""
+        """Settle a run this exit ended WITHOUT publishing a verdict for it.
+
+        THE THIRD DISPOSITION, and the one the operator's report needed. A
+        disposal can meet a run that never published an outcome and that this
+        exit did NOT cut: the latch that commits a runtime to leaving
+        (``serving.ServingSessionHandle.begin_retire``) refuses while any work
+        would be lost, so a retirement exit cannot be the party that ended a
+        turn, and the disposal's own cut records a cause
+        (:meth:`disposal_cuts_a_turn`). What is left is a run that stopped
+        without an outcome being recorded — this host's shape, where a run's
+        last turn row preceded its ``error`` row by hours and the conversation
+        then continued normally.
+
+        THE SECOND ARRIVAL IS THE DISPOSAL'S OWN ZERO-EVIDENCE CUT (session
+        664a234ec561, 2026-09-28): when :meth:`dispose` finds a live run with
+        no provider round-trip dispatched and no person's/peer's prompt behind
+        it (see ``_attention_run_has_evidence``), it arms
+        ``_attention_run_settle_intent`` BEFORE aborting and routes the run
+        here, so the turn its abort ends publishes nothing. The disposal is the
+        party that knows nothing was spent, and it must not let the abort's
+        tail brand an unasked, zero-work turn with "Stopped with an error".
+        The intent is what refuses that late publish
+        (``_publish_attention_outcome``); this method closes the token under
+        the same lock the publish uses.
+
+        WHY NOTHING IS PUBLISHED, rather than one of the three kinds:
+
+        * ``error`` is what the disposal used to write (``runtime-retired`` from
+          the build rungs, then ``runtime-shutdown``), and it is a claim this
+          exit cannot support. It is the operator's exact complaint — "an
+          update that catches nothing must produce no error trace" — whose
+          receipt is the durable rows in ``~/.local-operator/attention.db``.
+        * ``interrupted`` is the taxonomy's DELIBERATE verdict, whose one cause
+          is ``user-stop``: publishing it either names the user for a stop
+          nobody recorded (the quiet rung's false claim, agent review round 1
+          MAJOR-2) or coins a second meaning for the kind every surface paints
+          as "Interrupted".
+        * ``complete`` is the opposite claim again, and this run did not report
+          it. (On this host the run had in fact finished, which is exactly why
+          the exit must not choose between the three.)
+
+        SO THE SETTLEMENT ASSERTS NOTHING, and closing the run's TOKEN is the
+        point rather than tidiness. Leaving the marker open for the successor —
+        the alternative agent review round 1 offered — is not neutral here:
+        ``attention._classify_orphaned_run`` answers from the run record and
+        the turn journal, and for this shape the process has exited cleanly, so
+        there is no dead record and no open row, which drops it to its last rung
+        and publishes ``error`` with ``CUT_OFF_UNKNOWN`` — the same mystery
+        cut-off the six ``idle-exit`` rows already render from. The exit is the
+        only party that ever knew nothing was in flight, so it is the party that
+        must close the question.
+
+        The marker is the one a completed run with nothing to show already
+        writes (``eligible: False``), so no reader is taught a new shape, and a
+        LATER real outcome for the same token still supersedes it: every reader
+        takes the LAST marker of this type (``_import_transcript_outcome``,
+        ``Session.refresh_attention``).
+        """
         from local_operator.session.attention import conversation_identity
 
         token = self._attention_run_token
@@ -36352,7 +36989,81 @@ class Session:
     # next reader does not re-derive the mismatch as a bug.
     #
     async def _flush_parked_deliveries(self) -> None:
-        """Hand over what a busy latch parked, now that the turn has ended."""
+        """Hand over what a busy latch parked, now that the turn has ended.
+
+        THE HOLE THIS CLOSES, measured on CI (run 37980552652, macos e2e).
+        The busy arms of the delivery paths (``deliver_ask_messages``,
+        ``_deliver_wake``, ``_deliver_monitor``) park their message on the
+        steering queue to ride "the next successful tool boundary" whenever
+        ``_is_streaming`` reads True. That latch is a SNAPSHOT: a turn already
+        past its LAST boundary drain -- the tail after
+        ``_persist_new_messages``, which a thread hop such as
+        ``_mark_code_requests_dirty`` can hold open long enough for a
+        reconcile to land inside it -- ends without ever draining again, and
+        the parked delivery then has no reader at all: nothing re-checks the
+        steering queue when a turn ends. The hand-off had reported success
+        (``deliver_ask_messages`` returned), the row never arrived, and
+        ``test_an_answer_racing_a_withdrawal_wins_in_both_orders`` timed out
+        with the ask folded ``answered``, NOT delivered, and no delivery task
+        pending.
+
+        The flush is the arrival-side twin of ``_deliver_deferred_job_results``
+        just above: what arrived while the turn was LIVE and could not ride it
+        is handed over the moment the turn stops being live, through the same
+        idle arm a delivery arriving one instant later would take. Only
+        ``CustomMessage`` deliveries are taken -- their receipt events are
+        emitted at hand-off, BEFORE the park, so opening a turn for them needs
+        no drain bookkeeping. A plain ``Message`` (a typed or spooled steer)
+        keeps its place: its ``SteeringDeliveredEvent`` and the UI's
+        recall-the-held-steer affordance live in ``_drain_steering``, which
+        stays its one consumer.
+
+        KEEPING ITS PLACE IS NOT ENOUGH WHEN THE TURN THAT PARKED IT IS THE
+        ONE NOW ENDING (the tail-parked plain steer; probe-measured on this
+        base: after turn end, calls=1, qsize=1, and the row sat until the next
+        unrelated turn). Every other busy-parked message leaves this method
+        with a live reader -- the CMs get their spawned run, which also drains
+        plain items at its own first boundary -- but a plain steer parked in a
+        turn's tail had NO reader, precisely because the turn was past its last
+        boundary when the steer arrived. So when the re-queue above leaves a
+        plain item on the queue, the flush opens it a consumer of its own
+        (``_ensure_steering_wake``: the same guard shape the idle steer
+        admission uses). The two consumers cannot double-take: whichever run
+        reaches ``_drain_steering`` first removes the item, and the wake's
+        under-lock guard finds the queue empty and retires silently.
+
+        The leaving arms are skipped on purpose: a turn opened under
+        ``_leaving_deliveries`` or a one-shot exit could only ever be aborted
+        by the disposal that follows (see ``_deliver_job_results``' leaving
+        arm), and an ask is not lost to the skip -- its answer is durable in
+        the log and the next runtime's boot reconcile re-delivers it.
+
+        A DISMISSAL-ONLY BATCH IS HELD, NOT SPAWNED (SA-D4; agent review round 1,
+        R1-1). ``deliver_ask_messages``' idle arm already refuses to buy a turn for
+        the operator tidying a card, and this flush is the OTHER way such a row
+        reaches a turn: a dismissal parked for a boundary the turn never reached
+        would otherwise be handed to ``_prompt_messages`` -- one paid turn to say
+        "noted". It takes the same idle arm instead, through the same
+        ``_is_dismissal_batch`` predicate, so the two doors cannot disagree. A
+        batch with a plain steer in it is NOT dismissal-only: the steer needs the
+        run, and the dismissal rides beside it.
+
+        AWAITED rather than spawned, for the reason ``_deliver_deferred_job_results``
+        above is: the durability write of a held batch must land before the turn
+        releases its lock, and a spawned write is exactly what ``dispose`` cancels
+        in flight.
+
+        One baked-in premise rides a flushed row (agent review round 1,
+        MINOR-2): the busy-resume note some busy arms attach at hand-off
+        (``_append_busy_resume_note`` -- the wake, monitor and resume-catch-up
+        paths) tells the model the delivery "was held for a tool boundary" and
+        to resume the interrupted work. At a turn-end flush the turn it was
+        held from has ENDED, so that premise is past -- kept anyway, not
+        un-baked: the note stays conservative ("unless this [delivery] makes
+        it obsolete") and the model can see the finished turn, while un-baking
+        would cost the busy arms one shared sentence. Recorded here so the
+        next reader does not re-derive the mismatch as a bug.
+        """
         if self._leaving_deliveries and not self._disposed and not self._one_shot_exit:
             # A DRAINING RUNTIME NOW PARKS PEER MESSAGES AND WAKES HERE: they are
             # delivered into its live turn rather than spooled
@@ -39364,7 +40075,76 @@ class Session:
         slot_kind: str = "agent",
         slot_role: str | None = None,
     ) -> ModelSpec | None:
-        """Effort tier -> ModelSpec via config; None keeps the parent's model."""
+        """Effort tier -> ModelSpec via config; None keeps the parent's model.
+
+        Precedence: an explicit per-run ``model`` bypasses role defaults (inherit
+        returns no pin; direct selectors validate before launch). Otherwise an
+        explicit ``effort`` on the launch beats the role's own
+        default, which beats the session model. That order is what lets a role
+        say "this job is usually cheap" while a caller who knows this instance
+        is hard can still pay for the better model. No role hardcodes a tier
+        here: the packaged seeds deliberately pin none, so a delegated child
+        inherits the session's model unless the OPERATOR chose a tier — a
+        shipped default that silently downgraded review quality could not be
+        traced to anything the operator decided.
+
+        ONE exception to that order, and it is the only absolute one: a role
+        whose own pin IS the inherit sentinel (``effort: default``) states
+        "always run on the launching session's model", and nothing a delegating
+        model can pass moves it — not a launch tier, not a roster slot's tier
+        (the ``team`` tool lets a model author one), not an explicit
+        ``model=`` pick. The role's own pin being a TIER is still the role's
+        DEFAULT and keeps being overridable; only the sentinel is absolute,
+        because only the sentinel claims the session's model rather than naming
+        a tier. The launch receipt names the deciding layer (``role_inherit``)
+        so a caller whose tier was not applied is told, rather than left to
+        assume its pick took effect.
+
+        A tier whose VALUE is the inherit sentinel (``default``, matched by
+        :func:`~local_operator.harness.subagent.is_inherit_tier_sentinel`)
+        resolves to the session's own model (``self.model``) instead of being
+        refused. It is
+        the explicit opt-in to "this tier runs on whatever this session is on":
+        absent and empty still remove the tier and still refuse under
+        ``strict``, so nothing an operator already has configured changes
+        behaviour, while a tier they deliberately set to the sentinel is
+        honoured rather than read as an unset one. ``None`` keeps its separate
+        meaning ("no tier was asked for") — the two used to be the same
+        spelling and are now distinguishable, which is the point of the
+        sentinel.
+
+        The resolved SPEC is what makes the sentinel cheap to disclose: every
+        surface downstream (:attr:`AsyncJob.model_label`,
+        ``requested_model_label``, the child stream's launch pin,
+        :class:`SubagentStartEvent`, :func:`_describe_child_failure`) is fed
+        the model this method returned, so all of them name a real
+        ``provider/model`` without a single edit of their own.
+
+        ``strict`` (the launch path) turns "tier named but unresolvable" from a
+        warning-and-inherit into :class:`SubagentModelUnavailable`. The
+        lenient default stays for callers that merely PREFER a tier and have
+        a sound fallback of their own — session naming on ``lo`` is one — and
+        for whom failing would be worse than inheriting. See
+        :meth:`_launch_subagent` for the incident that made the launch strict.
+
+        ``apply_tier_effort=False`` returns the tier's MODEL at that model's own
+        default effort, ignoring the reasoning effort a ``{model, effort}`` tier
+        carries (#2428). For a caller that borrows a tier's model without being
+        a delegated role: the supplement renderer reads ``hi`` only to pick a
+        model, and its per-turn token cap counts reasoning, so inheriting the
+        tier's ``max`` would spend the cap on thinking.
+
+        ``roster`` is the team whose ``team.yml`` NAMES this slot -- the
+        PARENT's active team (``LaunchTarget.roster``) -- and NOT the team the
+        child carries: a ``team:pod`` launch runs as pod's manager while the
+        ``TeamMember`` override that moved it lives on the ``team:pod`` slot of
+        the parent's roster. ``slot_kind`` picks that slot's kind, and
+        ``slot_role`` names it when it differs from ``agent`` (see
+        ``harness.subagent.team_slot_name``); the lookup casefolds and takes
+        the first match. All three default to "no roster", which is every
+        caller that has no launch behind it (session naming, the supplement
+        renderer) and keeps their behaviour byte-identical.
+        """
         spec, _source = self._resolve_subagent_selection(
             agent,
             effort,
@@ -43328,7 +44108,10 @@ class Session:
         same pipeline (compaction) do not rescan. Fail-closed exactly as the
         in-pipeline capture was: an error anywhere leaves
         ``_turn_passive_discovery_allowed`` at its reset value and the gate
-        closes for the turn.
+        closes for the turn. ``generation`` fences this capture out of a
+        later turn's fields: a reset (``_reset_completion_verification_turn_state``)
+        or a new arm bumps it while a thread hop is still in flight, and the
+        resumed coroutine then drops its result instead of writing it.
         """
         if not self._turn_baseline_armed:
             return
@@ -54390,7 +55173,78 @@ class Session:
         wide_cut: int,
         keep_recent_tokens: int,
     ) -> int | None:
-        """The plain-recency cut to use INSTEAD of the task floor's, or ``None``."""
+        """The plain-recency cut to use INSTEAD of the task floor's, or ``None``.
+
+        WHY. The task floor keeps the whole live task raw (up to its cap)
+        because a recency-shaped cut used to land inside the task the agent
+        was still executing. That protection is right and the carrier was
+        expensive. Replaying 25 real compaction points through
+        :meth:`compact_now` (``docs/design/compaction-dense-tail.md``),
+        the passes the floor widened landed at 82k / 108k / 134k local tokens
+        (task spans of 20-50k / 50-100k / over the 100k cap) against 57k where
+        it did not bind -- and a local token is roughly 1.4-1.7 provider tokens
+        on an Anthropic model, so those are the passes that leave a 400k
+        context above 250k.
+
+        Narrowing the raw window is not the fix, and that was measured on the
+        same points rather than assumed. Cutting back to plain recency kept
+        49% of the live task's steps and 55% of its result heads in the
+        rebuilt context; capping the floor at 50k kept 77% of each. The
+        archive's fixed-size middle cannot absorb the history a narrower
+        window hands it.
+
+        WHAT. Keep the protection, change the carrier. The pass cuts at plain
+        recency and the span the floor would have kept raw --
+        ``llm_history[wide_cut:returned]`` -- rides the archive's verbatim
+        tail edge as serialized text (``compact_to_archive``'s
+        ``protected_tail_messages``). On those 25 points the passes land at
+        54k / 69k / 87k for the same three groups (median 99k -> 64k overall,
+        worst case 155k -> 108k, none larger), with 1343 of the task's 1345
+        steps, every assistant message, 99% of its result first lines and 97%
+        of its long-result ends still present, at the same CPU cost per pass.
+
+        ACROSS PASSES. This cut archives the task's opening request with the
+        task, so the NEXT pass's floor has nothing to measure from. The
+        archive records what is still live (``Archive.live_tail_chars``) and
+        ``_plan_compaction`` continues it while no operator turn arrives,
+        bounded by :meth:`_dense_tail_cap`, on the horizon the raw floor has
+        (see ``compact_to_archive``). Without that the protection lasted one
+        pass: 127 of 415 steps after a second pass of two real tasks, against
+        279 with it and 284 for today's raw floor.
+
+        WHAT IS GIVEN UP, stated because it is the whole trade: inside the
+        moved span the serializer keeps the first 1,500 and up to the last
+        500 characters of a tool result longer than ``TOOL_RESULT_MAX_CHARS``
+        and cuts the middle, cuts a tool call's arguments past
+        ``TOOL_ARGS_MAX_CHARS``, drops results flagged useless with their
+        calls, turns image and document blocks into placeholders (the raw
+        window kept them as images), and carries no provider reasoning
+        blocks. So the model still sees every step, every assistant message
+        and both ends of every output, but not the middle of a long output,
+        the body of a long write, or a screenshot older than the recent
+        window: it re-reads the file, re-runs the command or looks again if
+        it needs those. The operator's own
+        turns are unaffected (preserved verbatim outside the archive), and
+        the newest ``keep_recent_tokens`` stay raw as they always have.
+
+        ``None`` -- keep the floor's raw window, exactly the pre-existing
+        behaviour -- whenever the change would not be a clean win:
+
+        * recency finds no cut, or none later than the floor's (nothing to
+          move);
+        * the recency cut's first kept message is not a transcript entry: the
+          floor's cut may be replayable where this one is not, and a pass must
+          never be refused as ``cut_not_replayable`` because of an
+          optimisation;
+        * the span is not smaller serialized than raw
+          (``snapcompact.dense_tail_saves``) -- the invariant that makes this
+          change unable to enlarge a pass.
+
+        Runs only once a pass is already going to happen, so the second
+        ``find_cut_point`` and one tokenization of the span are paid per PASS,
+        never per turn; both go off the event loop for the reason
+        :meth:`_offloaded` gives.
+        """
         narrow = await self._offloaded(
             compaction_api, "find_cut_point", llm_history, keep_recent_tokens
         )
@@ -57732,7 +58586,99 @@ class Session:
     # which is narrower than either, deliberately.
     #
     def _advisor_floor_cap(self, settings: Any) -> int:
-        """Cap for ``task_boundary_floor`` — the preserve window may not eat."""
+        """Cap for ``task_boundary_floor`` — the preserve window may not eat
+        the whole context.
+
+        Above the cap a "preserved" window leaves the pass nothing to
+        summarize, so ``find_cut_point`` answers ``None`` and the protection
+        turns into "never compact" — the failure the trigger exists to prevent.
+
+        Two terms, and the cap is the SMALLER of them:
+
+        1. ``keep_recent_tokens * _TASK_FLOOR_KEEP_MULTIPLE`` — a task-shaped
+           bound, on the same local ruler as the span being capped.
+        2. ``threshold // 2`` — a capacity-shaped CEILING, so the cap can
+           never approach the model's own context window.
+
+        Term 1 is the fix. The cap used to be term 2 alone, which mixed two
+        rulers exactly the way the receipt did: ``task_boundary_floor`` sums a
+        span with the local cl100k estimator (``cutpoint.py``), while
+        ``resolve_threshold_tokens`` returns a PROVIDER-scale number, and the
+        two diverge by ~1.6-1.7x on Anthropic (see the slope measurement at the
+        receipt in :meth:`_run_compaction`). On a 1M window that made the cap
+        300,000 local tokens, and a pass whose last genuine user turn sat
+        131,376 tokens back widened ``keep_recent`` 20k → 131k and retained
+        41.3% of history where seven other passes of the same session retained
+        4-19%.
+
+        **Term 2 is retained deliberately, and dropping it was a bug caught in
+        agent review round 1 (blocker-1).** A cap expressed only in
+        ``keep_recent`` multiples is independent of the model's capacity, which
+        is worse than being on the wrong ruler: at the 20,000 default a flat
+        100,000 EXCEEDS the entire context window of a 32k or 64k model, and
+        65% of the shipped registry's 118 ``context_window`` entries sit below
+        the ~250k crossover where the flat term stops being the tighter of the
+        two (median model: 131,072). Measured on the real
+        ``task_boundary_floor`` → ``find_cut_point`` path, the flat-only cap
+        made a 64k model refuse EVERY over-threshold pass (47/47 samples, where
+        the capacity cap refused none) and dropped a 128k model's reclaim from
+        52% to 7% — under ``_ADVISOR_MIN_RECLAIM_FRACTION``, which permanently
+        disables the advisor for that session. That is precisely the
+        "never compact" failure named above, reached through the guard meant
+        to prevent it.
+
+        Term 2 is a provider-scale number bounding a local-scale span, so it is
+        a ruler mix — but as a one-sided CEILING it is a conservative one: it
+        can only ever make the preserve window SMALLER, and a too-small
+        preserve window costs task context while a too-large one costs the
+        ability to compact at all. The proportional receipt eliminated a ruler
+        mix that decided a REPORTED NUMBER; this one only bounds a safety
+        margin, and no figure shown to the user or used in an equality test
+        derives from it.
+
+        ``_TASK_FLOOR_KEEP_MULTIPLE`` is 5, sized against every active-task
+        span measured on real sessions: the seven recorded at
+        ``cutpoint.task_boundary_floor`` plus the ten in
+        ``docs/evidence/compaction-ruler/retention_real2.txt``. Pooled, those
+        17 spans run p50 47.4k, p75 53.7k, p90 125.9k, max 131.4k. The
+        distribution is bimodal — thirteen spans under 54k, four between 113k
+        and 132k — so the choice is really "where between the two clusters
+        does the bound sit".
+
+        5x the 20,000 default puts it at 100,000: comfortably above the entire
+        lower cluster (the longest ordinary task is 53,732, so the cap has
+        roughly 2x headroom over it) and below the upper cluster, which is
+        exactly the set of passes that retained 35-41% of history where every
+        other pass retained 4-19%. Clipping those four is the bound doing its
+        job, not a regression.
+
+        **Honest limit of the evidence for this exact value.** Because the gap
+        between the clusters is wide, every multiple from 3x to 5x clips the
+        same four spans — no measurement here separates them, and the reason to
+        prefer 5 is margin over the observed ordinary maximum rather than a
+        different outcome. What the data DOES settle is the upper bound: 6x
+        (120,000) lets the 113,835 span through, and 7x lets all four through,
+        so the multiple must not be raised without new evidence. The full table
+        is ``docs/evidence/compaction-ruler/span_percentiles.txt``.
+
+        The outer ``max(keep_recent_tokens, ...)`` is kept, and with term 2
+        back it is a real guard again rather than the tautology a
+        multiple-only cap made of it: on a small window ``threshold // 2`` can
+        fall BELOW ``keep_recent_tokens`` (13,107 against a 20,000 default on a
+        32k model), and a cap under the verbatim window the user configured
+        would silently narrow what they asked to keep.
+
+        THREE call sites read this cap, not two:
+        ``task_boundary_floor`` in :meth:`_plan_compaction`, the advisor-hint
+        clamp beside it, and ``validate_hint``'s ``floor_cap``
+        (``compaction/advisor.py``) — see the note in :meth:`_run_advisor` for
+        the acceptance-boundary shift the third one implies. On a 1M window all
+        three tighten from 300,000 to 100,000; below the ~250k crossover all
+        three are unchanged from today, because term 2 binds there and term 2
+        is what shipped. Both statements describe the HEALTHY path — the two
+        ``except`` branches below answer 0 and ``keep_recent`` respectively,
+        which is narrower than either, deliberately.
+        """
         try:
             # ``max(0, ...)``: the field is not constrained positive by
             # pydantic, and a negative would otherwise be returned unchanged —
@@ -57829,7 +58775,59 @@ class Session:
     # the shipped default.
     #
     def _preserved_turns_cap(self, settings: Any) -> int:
-        """Token bound on the block of verbatim user turns compaction carries."""
+        """Token bound on the block of verbatim user turns compaction carries.
+
+        Separate from :meth:`_advisor_floor_cap` despite bounding a
+        superficially similar window, because the two quantities are shaped
+        differently and sharing the formula produced a real regression.
+
+        ``_advisor_floor_cap``'s tight term is ``keep_recent_tokens *
+        _TASK_FLOOR_KEEP_MULTIPLE``, which is right for the TASK FLOOR: that
+        floor widens the recency window, so expressing it as a multiple of that
+        same window is a like-for-like comparison. The preserved block is not a
+        recency window. It is an accumulation across the whole SESSION, and its
+        natural scale is the context the session runs in, not the user's
+        verbatim-keep preference. Reusing the task multiple made the cap 200
+        tokens whenever ``keep_recent_tokens`` was 40 — smaller than a single
+        user turn — so the newest constraint became the only survivor and every
+        older one was evicted. Two existing advisor tests caught exactly that.
+
+        ``threshold // 4`` instead: a capacity-shaped bound, one step tighter
+        than the ``threshold // 2`` ceiling ``_advisor_floor_cap`` uses, since
+        the preserved block and the task floor can both be live at once and
+        together they must still leave a pass something to summarize. On the
+        session this fixes (a ~640k trigger) it resolves to 160,000 against the
+        362,780 the block actually reached, so the runaway is bounded to well
+        under half; on the shipped 1M-window default it is 150,000, and on a
+        128k model 25,600.
+
+        The ``max(keep_recent, ...)`` tail mirrors ``_advisor_floor_cap``'s for
+        the same reason: on a small window the capacity term can fall below the
+        verbatim window the user configured, and a preserved block narrower
+        than that would discard constraints inside the region they asked to
+        keep whole.
+
+        **Consequence: the bound is inert below ~32k, and that is accepted.**
+        On the shipped ``keep_recent_tokens`` of 20,000 the tail dominates
+        wherever ``threshold // 4`` is smaller, so the cap sits at or above the
+        whole trigger on small windows (8k window: trigger 6,553, cap 20,000 =
+        305%; 16k: 153%; 32k: 76%; 64k: 38%; 128k: 25%). The block is therefore
+        effectively unbounded on exactly the windows least able to absorb it.
+        Tightening it there is the worse trade: the cap would fall below the
+        verbatim window the operator configured and start evicting constraints
+        inside the region they explicitly asked to keep, and the runaway this
+        guards against is a LONG-SESSION accumulation that a small-window model
+        cannot reach in the first place (it compacts away long before the block
+        can grow). The write-path provenance filter, which is what actually
+        removes the injections, is unaffected by window size and still applies.
+
+        Failure degrades OPEN, the opposite of ``_advisor_floor_cap``. There a
+        missing capacity term means "do not widen"; here it would mean "evict
+        the user's constraints on a guess", so a settings or registry failure
+        returns :data:`~local_operator.compaction.cutpoint.DEFAULT_PRESERVED_TURN_CAP`
+        — still bounded, so the runaway cannot return, but never tighter than
+        the shipped default.
+        """
         from local_operator.compaction.cutpoint import DEFAULT_PRESERVED_TURN_CAP
 
         try:
@@ -60419,7 +61417,64 @@ class Session:
     #   never the conversation, which is already on disk.
     #
     async def _write_closing_checkpoint(self) -> None:
-        """Leave the tail anchor that bounds the NEXT cold open of this session."""
+        """Leave the tail anchor that bounds the NEXT cold open of this session.
+
+        WHY IT EXISTS. Without a checkpoint row, ``read_replay_suffix`` has no
+        compaction boundary to stop at and scans the journal to BOF on every
+        request: 200 ms per snapshot/``/history``/``/events`` on a 35.5 MB
+        journal, paid three times per open and again on every reconnect. 15 of
+        the 40 largest real journals carry no checkpoint, and the reason is this
+        method's absence rather than a bug: the only writer runs at turn end and
+        only "for any session with a UI or an attach subscriber"
+        (``FrontendStateStore.checkpoint``), so a session driven headlessly —
+        ``lop exec``, a scheduled job, a scripted run — was never anchored at
+        all. One row per RUNTIME LIFE is the whole cost, against a per-turn row
+        for a session a user is watching.
+
+        AND IT IS WRITTEN BY EVERY RUNTIME, not once per session (review round 1,
+        F1). The first revision skipped a journal that already carried a row its
+        session recognised, which fixed the N1 lowering but froze the row: after
+        one headless runtime the newest checkpoint stayed at that runtime's
+        reading — a cold open painted ``context_tokens: 51000`` while the journal's
+        own receipts said 121000 — and, because the reader must reach the newest
+        checkpoint row, the C3(b) bound decayed with every later runtime and was
+        gone entirely after a compaction (measured: 100% of a 5.08 MB journal read
+        again). The row is therefore written every time and MERGED over the row it
+        read (``frontend_state.closing_state_overrides``), so nothing is lowered
+        while what this runtime observed is current.
+
+        WHY THE CLOCK IS HELD STILL. The row is appended with
+        ``preserve_mtime=True``, so it does not move
+        ``retention.session_activity`` — the one ranking clock the picker and
+        ``session.cleanup`` share. A runtime closing hours after the user's last
+        turn must not rank the conversation as freshly worked; the transcript
+        layer validates the request against ``BOOKKEEPING_CUSTOM_TYPES`` (which
+        this type is now a member of) rather than taking the caller's word for
+        it.
+
+        FOUR GATES, each of which is a case that must not write:
+
+        * **A child session is skipped.** Subagent transcripts are read through
+          page reads (the child panel, ``subagent_view``), never through the
+          cold replay this row would bound, and a wide roster would pay one
+          checkpoint per child per run for nothing.
+        * **A read-only runtime is skipped.** A session a user merely opened
+          must not gain a row for it. Journaling a live STT charge is work
+          even if the user never sends the words: cold viewers read their
+          money from this checkpoint, not the channel journal.
+        * **Nothing the durable row already holds richer is lowered.** Readers
+          take the NEWEST row, so this write is replacement state: the row it read
+          is merged UNDER this runtime's view field by field
+          (``frontend_state.closing_state_overrides`` — money and tokens take the
+          larger, a blank title or todo list never overwrites a set one, the
+          attached operator's ``active_duration_s`` survives a headless turn, and
+          identity fields stay this runtime's so a fork cannot inherit a parent's
+          children back).
+        * **The write is bounded and best-effort**, like every other teardown
+          transcript write: a wedged mount must not hang disposal, and a lost
+          closing row costs one open the cost this method exists to remove —
+          never the conversation, which is already on disk.
+        """
         if self._job_id is not None or not (
             self._turn_ended_since_engage or self._stt_journaled_since_engage
         ):
@@ -61935,7 +62990,57 @@ class Session:
     # carry.
     #
     def _mcp_discovery_incomplete(self) -> bool:
-        """Whether this session's MCP discovery is recorded as NOT completed."""
+        """Whether this session's MCP discovery is recorded as NOT completed.
+
+        This is the DISCRIMINATOR, not a second source of truth:
+        ``session.mcp_startup`` is what the composition root writes on every
+        path that wires MCP into a session (``session_factory``'s
+        ``wire_mcp_into_session``, gate snapshot and settle re-report alike),
+        so "the round did not run to completion" is already on the session.
+
+        The shape that needs it: discovery RAISING inside the wrapper
+        (``local_operator/mcp/__init__.py``) builds the manager first, so the
+        session ends up with an ATTACHED manager whose ``_configs`` were never
+        populated — a roster of ``[]`` that says "nothing is configured" about
+        a machine whose config was simply never read, and that used to charge
+        five strikes and disable a watch over a server that was still there.
+        The same wiring records that raise under ``MCP_DISCOVERY_KEY``.
+
+        Two conditions, both required, because both are evidence rather than
+        convenience:
+
+        - the discovery key is PRESENT in ``failures``. No record at all
+          (``mcp_startup is None``: a bare embedder, a reduced test host) is
+          not proof the round failed, and an outcome without that failure is a
+          COMPLETED round that found nothing configured — a real removal that
+          must keep walking the ladder.
+        - ``configured`` is EMPTY. The discovery key is also the collapse
+          target when every configured server failed for one setup reason (the
+          MCP SDK missing), and there the round DID complete with the roster
+          known: a name that roster does not name is a stale name, not a
+          failed round. An empty roster can only arrive with an empty
+          ``configured`` (both read the same manager state), so this narrows
+          that corner without touching the raise shape above.
+
+        KNOWN LIMIT, as narrow as the code makes it: after the gate snapshot,
+        the record is rewritten only by the settle re-report
+        (``_on_startup_settled``), which the manager fires when the last server
+        a round deferred past its 250 ms gate settles (``_settle_deferred``,
+        from ``_finish_pending``). The wiring installs that sink on this shape
+        too — the wrapper returns the manager, so it runs to completion — and
+        ``reload()`` runs a fresh round, so a reload that defers at least one
+        server refreshes the record and this answers False from then on (QA
+        round 1 on #3510 measured ``configured ["datadog"], failures {}``). A
+        round that defers NOTHING never fires the sink and leaves the boot
+        failure in place, as does ``connect_configured_server``, which fills
+        ``_configs`` without a round. Even then a name the refreshed roster
+        mints never reaches this question (it resolves, or its server's status
+        answers); only a name it does NOT mint still reads as "the boot round
+        failed" and waits out the 24 h bound instead of walking the ladder in
+        five ticks. That can never disable a watch over a server that was
+        there, and narrowing it further needs a signal the record does not
+        carry.
+        """
         outcome = self.mcp_startup
         failures = getattr(outcome, "failures", None) or {}
         if MCP_DISCOVERY_KEY not in failures:
@@ -62021,7 +63126,56 @@ class Session:
     # cache-built form.
     #
     def _monitor_mcp_liveness(self, name: str) -> tuple[str, str] | None:
-        """Whether an ``mcp__`` tick may reach the read-only gate and ``execute``."""
+        """Whether an ``mcp__`` tick may reach the read-only gate and ``execute``.
+
+        ``None`` = the tool was built from THIS connection's ``tools/list`` on
+        a connected server: run the gate, then the call, as before.
+        ``("unavailable", detail)`` = wait without a strike; ``("strike",
+        reason)`` = the probe could not answer, so the tick fails closed.
+
+        WHY a tick must not run a cache-built tool. A just-booted runtime
+        registers MCP tools from the tool cache ahead of the live connect
+        (``deferred``). Their annotations are the CACHED ones, i.e. what the
+        server declared last time, and a deferred ``execute`` parks until the
+        connect lands and then calls the server WITHOUT consulting the new live
+        ``tools/list``. So a cached ``readOnlyHint: true`` would let an
+        unattended monitor invoke a tool whose live definition has since
+        dropped the hint (QA round 1 on #3546, Q-1: invocations 1→2). The
+        read-only rule is only honest against the live answer, so until the
+        live tool is in the registry nothing runs, whatever the cache says.
+
+        WHY it waits rather than strikes. The opposite failure is the one this
+        PR was opened for (v0.101.7, 2026-11-05 23:43: a restart registered
+        hint-less cached tools and monitor m4's first tick was refused and
+        struck, 1→2; five strikes disable the watch). A server that has not
+        connected yet is the same no-strike class ``_monitor_availability``
+        already waits on, and it uses that ladder's sentences
+        (``_mcp_server_wait_detail``), so an ``auth-required`` server names
+        ``/mcp reauth`` rather than reading as "still connecting". It does NOT
+        sit on the ordinary strike ladder: re-authentication is an operator
+        action, and striking would disable the watch before the operator acts;
+        the scheduler's unavailable ladder already disables after 24 h.
+
+        Once the live tool is registered the gate runs unchanged: a live tool
+        without the hint is refused and struck exactly as before, and arm
+        time never consults this.
+
+        Side effect beyond the cache case: a LIVE-built tool whose server is
+        not connected (dropped, re-auth, breaker open) also waits instead of
+        running. With the hint it previously ran, hit the dead transport and
+        was classified ``unavailable`` after the fact (``_mcp_call_lost_its_
+        server``); now nothing is attempted. Without the hint (lost via
+        ``tools/list_changed`` before the drop) it previously struck at once;
+        now it waits, bounded by the 24 h unavailable ladder, and strikes on
+        the first tick after the reconnect. Nothing executes either way.
+
+        Fail closed: a manager that cannot report status or tool origin
+        produces a STRIKE, never a wait (which would suspend the ladder
+        forever) and never a pass (which would run an unproven tool). Names
+        this method cannot attribute to a manager server (no manager, a tool
+        from the session's own inventory) keep the old path; they have no
+        cache-built form.
+        """
         if not name.startswith("mcp__"):
             return None
         manager = self.mcp_manager
@@ -62865,7 +64019,77 @@ class Session:
     # logs it, and a coercion failure here already degrades to defaults.
     #
     def _apply_config_change(self, change: Any) -> None:
-        """Apply a ``config.yml`` change to this running session."""
+        """Apply a ``config.yml`` change to this running session.
+
+        The listener the composition root subscribes to the process's
+        :class:`~local_operator.config_watch.ConfigWatcher` (``create_session``
+        for top-level sessions, ``_build_child_session`` for subagents). One
+        listener per session that fans out to the session's own consumers, so
+        the order in which they see a change is deterministic.
+
+        These groups are live, each for a reason that makes the apply trivial:
+
+        * ``compaction.*`` — re-coerced into a fresh ``CompactionSettings``.
+          All three trigger checks read ``self._compaction_settings`` at check
+          time, so rebinding it IS the change. A compaction pass already in
+          flight keeps the object it captured — a threshold edit does not
+          retarget a summary mid-write — and the next check sees the new one.
+        * ``retry.*``, ``providers.openai.api``, ``effort.*`` — handed to the
+          stream fn's ``apply_settings``, which rebinds the mapping its
+          per-call ``RetrySettings.from_settings`` reads. A subagent shares
+          only the parent's transport pool; its routing state belongs to its
+          own stream fn. Each child's watcher therefore applies the same live
+          settings to that independent stream fn. Legacy stream functions without
+          ``apply_settings`` retain their existing behavior.
+        * ``subagents.max_running`` — pushed into the live job manager with
+          the same validation the constructor applied; an unset or invalid
+          value restores the manager's built-in default rather than freezing
+          the last explicit one, so "reset to default" on the page means it.
+        * ``tools.defer`` — the deferred-schema kill switch; re-read into the
+          publish filter, so it applies at the next turn's publish.
+        * ``hosting`` / ``model_name`` — announce that NEW conversations use
+          the default; never mutate this conversation's selection. Explicit
+          /model commands select on their owning session, not through a watcher.
+        * ``web_search.enabled`` / ``web_fetch.enabled`` — marked dirty here
+          and reconciled into the inventory at the next TURN boundary
+          (:meth:`_reconcile_web_tools`), top-level sessions only. The tools
+          themselves re-check ``enabled`` per call, so a disable refuses at
+          once; the inventory catching up a turn later is cosmetic. A child
+          keeps its spawn inventory: re-adding would mean re-running the
+          role allowlist and network-floor filtering for a short-lived run,
+          and the per-call gate already makes "disabled" true for it.
+        * ``subagents.models.*`` / ``subagents.model_choice`` — the launch path
+          reads the tiers per spawn, but the ``task``/``agent`` tool SCHEMAS
+          bake the configured tiers in at build time (the enum the model picks
+          from, and the description naming what each tier resolves to) AND
+          bake in whether a delegating model may pick one at all
+          (``subagents.model_choice``, which decides whether the field exists).
+          Rebuilt here so an operator who configures a tier mid-session gets a
+          tool that offers it, one who removes a tier gets a tool that stops
+          offering it, and one who hands the choice back to themselves gets a
+          tool with no tier field on it at all. ``model_choice`` is named
+          explicitly rather than covered by the ``models.`` prefix: the watcher
+          diffs REGISTRY keys, so a key that is not in ``settings_io.SETTINGS``
+          never appears in ``changed`` and its edits would be unreachable until
+          the next session — the same boundary the comment on
+          :data:`~local_operator.harness.subagent.CANONICAL_EFFORT_TIERS`
+          documents for a hand-added tier.
+        * ``asks.lapsed_visible_for`` — republishes the ask state, because the
+          window is applied when the wire is built; also replaces the deadline
+          timer task so it wakes at the new ``expires_at + window``.
+
+        Everything else the registry calls LIVE is already read per use
+        (``fork.*``, ``web_*`` knobs, ``bash.shell``) and needs no apply here.
+        ``tool_approval_mode`` is LIVE but owned by the HOST's gate
+        (``ServingSessionHandle`` / ``OperatorApp``), not the session.
+        Everything the registry calls NEW_LAUNCH or NEW_SESSIONS is
+        deliberately ignored.
+
+        Guards on ``_disposed`` because the unsubscribe runs as a dispose
+        HOOK, after the session's own teardown, and a tick can land between.
+        Swallows nothing else: the watcher isolates a raising listener and
+        logs it, and a coercion failure here already degrades to defaults.
+        """
         if self._disposed:
             return
         changed = getattr(change, "changed_keys", frozenset())
@@ -63128,7 +64352,87 @@ class Session:
     def _on_configured_model_changed(
         self, values: Mapping[str, Any], *, local: bool, changed: frozenset[str]
     ) -> None:
-        """Defaults seed NEW conversations; reloading them never selects a model."""
+        """Defaults seed NEW conversations; reloading them never selects a model.
+
+        A watcher cannot identify which pane authored an edit. Local commands
+        that promise a switch call set_model explicitly on their own session.
+        Treating a config-sourced birth as a subscription moved every sibling
+        at the next provider call, invalidating its cache and conversation.
+
+        ``local`` writes print NOTHING, and that is a correctness fix rather
+        than a volume one (#785). The model default is TWO registry keys, and
+        ``settings_io`` notifies once per FACADE call — so ``/model default
+        p/m``, which loops over ``("hosting", provider)`` and ``("model_name",
+        model_id)``, delivers two synchronous changes to this listener. The
+        first carries a TORN pair: the new provider beside the OLD model name,
+        a combination the user never asked for and that was never on disk as a
+        unit. It differs from the session's model, so the check below fired and
+        printed ``keeping <model>; default changed for new sessions`` — for a
+        save whose whole point was to make that model the default. The receipt
+        the command had already written said the opposite one line above.
+
+        Suppressing on ``source`` rather than coalescing the notices is what
+        matches the watcher's own contract: ``ConfigChange.source`` exists to
+        say "this process wrote it, and the surface that wrote it already told
+        the user" (see :class:`~local_operator.config_watch.ConfigChange` and
+        the TUI's ``_on_config_change``, which has honoured it since it was
+        added). ``local`` covers exactly the writers that go through the
+        ``settings_io`` facade, because only ``settings_io._store`` calls
+        ``notify_local``: the ``/model`` forms, which print their own receipt
+        naming the pair they saved, and the ``/settings`` Model section, which
+        reports scope on its own surface — its rows repaint to the values just
+        typed, under a ``takes effect: new sessions`` label. Each is its own
+        receipt, so staying quiet here loses nothing the user needed.
+
+        Writers that reach ``ConfigManager.set_config_value`` directly are NOT
+        covered, since that call has no ``notify_local`` hook: ``/login``
+        (``OperatorApp._save_login_defaults``), the missing-model setup
+        recovery and the CLI ``login`` all write this pair and arrive here as
+        ``disk``, so they still print. Pre-existing, and unchanged by #785 —
+        but it means anyone extending this gate has to route the write through
+        the facade rather than add another source check.
+
+        What is verified about the disk path is narrower than "it cannot
+        tear". A config write is one atomic ``os.replace`` of the whole file,
+        so a two-key external save that a SINGLE tick observes delivers one
+        change carrying the matched pair; that is what
+        ``test_another_process_changing_the_default_still_says_so_once`` pins,
+        and it is why the notice a user actually needs — someone else changed
+        the default under me — prints once with a real pair. Two separate
+        replaces are NOT seen as one. External edits that straddle a tick (the
+        poll interval, or a per-write kqueue wake on macOS) arrive as two
+        ``disk`` deliveries, the first carrying a torn pair, and print twice.
+        That is pre-existing on the disk path, is not the contradiction #785
+        describes, and is deliberately not addressed here: closing it needs
+        per-tick coalescing of the notice, which a source flag cannot express.
+        The fix is scoped to ``local`` because ``source`` identifies that
+        writer set exactly, not because tearing is impossible elsewhere.
+
+        ``model_effort`` is part of the SAME predicate, for the reason the pair
+        is: it is the third key of the same ``model`` section, it governs the
+        same birth defaults, and the TUI's own listener skips the whole
+        ``model`` section (a local write is the author's own receipt). Without
+        it an effort-only edit from ANOTHER process would change new sessions'
+        default with no signal anywhere — the one member of the section that
+        moved silently. The notice's advice is now literally true: ``/model
+        saved`` adopts the configured effort here, so naming the change is
+        naming the thing the user can act on.
+
+        The third member is detected as a CHANGE rather than inferred from values
+        (round-3 ruling). ``ConfigChange.changed_keys`` states which registry key
+        actually moved, so the rule is: the pair still matches this session's
+        model AND ``model_effort`` is one of the keys that moved. That is the
+        form that satisfies every case at once. A value comparison cannot: it has
+        to decide what the session's "own" level is, and each such rule
+        mis-fires in one direction — comparing against the raw spec field made
+        an unrelated delivery announce for every seed-carrying model (M2);
+        normalising a seed to ``""`` made an unrelated same-value write announce
+        for a session holding a DELIBERATE level (Q2); and it made a genuine
+        move to ``""`` (the user clearing the key) silent for a session on the
+        seeded level (Q3) — the one member of this section the effort term
+        exists to keep audible. A key that moved is a fact about the writer, not
+        a guess about the reader.
+        """
         if self._job_id is not None:
             return
         if local:
