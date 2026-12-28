@@ -157,10 +157,9 @@ def _cmd_start(args: argparse.Namespace) -> int:
     from local_operator.computer_use.backend import (
         ComputerHostClient,
         ComputerHostUnreachable,
-        discover_companion_path,
     )
 
-    companion_path = Path(args.path) if getattr(args, "path", None) else discover_companion_path()
+    companion_path = Path(args.path) if getattr(args, "path", None) else None
 
     async def _launch() -> Any:
         async with ComputerHostClient(staged_path=companion_path) as client:

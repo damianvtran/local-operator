@@ -296,8 +296,9 @@ def companion_path_candidates(home: Path | None = None) -> tuple[CompanionPathCa
 
     The user-local staged path the desktop app installs into is always first and
     is the only candidate on macOS (there the staged artifact is a signed
-    ``.app`` bundle). Elsewhere the staged path stays primary and is followed by
-    fallbacks for an install whose desktop app has not staged anything yet:
+    ``.app`` bundle and code-signing verification covers ``.app`` targets only).
+    Elsewhere the staged path stays primary and is followed by fallbacks for an
+    install whose desktop app has not staged anything yet:
 
     * ``env`` -- ``LOCAL_OPERATOR_COMPUTER_BIN`` (local/dev builds),
     * ``appimage`` -- the Electron AppImage mount (``$APPDIR/resources/computer``),
@@ -307,12 +308,16 @@ def companion_path_candidates(home: Path | None = None) -> tuple[CompanionPathCa
     every location that was searched.
     """
     candidates = [CompanionPathCandidate(default_staged_companion_path(home), "staged")]
-    raw_override = os.environ.get(COMPANION_BIN_ENV, "").strip()
-    if raw_override:
-        try:
-            candidates.append(CompanionPathCandidate(Path(raw_override).expanduser(), "env"))
-        except RuntimeError:
-            pass  # unresolvable ``~`` in the override -- ignore it, never guess
+    if sys.platform != "darwin":
+        # macOS verifies only a staged ``.app`` bundle (codesign + staged-only
+        # TCC identity), so an override path is never a macOS candidate: it
+        # would launch an unverified binary beside the documented staged path.
+        raw_override = os.environ.get(COMPANION_BIN_ENV, "").strip()
+        if raw_override:
+            try:
+                candidates.append(CompanionPathCandidate(Path(raw_override).expanduser(), "env"))
+            except RuntimeError:
+                pass  # unresolvable ``~`` in the override -- ignore it, never guess
     if sys.platform.startswith("linux"):
         bundled_rel = Path("resources") / "computer" / _companion_binary_name()
         appdir = os.environ.get("APPDIR", "").strip()

@@ -1264,6 +1264,31 @@ def test_linux_companion_path_candidates_staged_first_then_fallbacks(
     assert backend_mod.discover_companion_path() == appimage_bin
 
 
+def test_macos_companion_discovery_ignores_env_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """macOS only ever discovers the staged .app bundle; an env override is not a candidate."""
+    import local_operator.computer_use.backend as backend_mod
+
+    monkeypatch.setattr(backend_mod.sys, "platform", "darwin")
+    home = (tmp_path / "home").resolve()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("APPDIR", raising=False)
+    override = tmp_path / "dev-build" / "LocalOperatorComputer"
+    override.parent.mkdir(parents=True)
+    override.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    monkeypatch.setenv("LOCAL_OPERATOR_COMPUTER_BIN", str(override))
+
+    candidates = backend_mod.companion_path_candidates()
+    assert [(c.source, c.path) for c in candidates] == [
+        (
+            "staged",
+            home / ".local" / "share" / "lop" / "computer" / "Local Operator Computer.app",
+        )
+    ]
+    assert backend_mod.discover_companion_path() == candidates[0].path
+
+
 def test_linux_missing_companion_error_names_searched_paths_and_remedy(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1422,6 +1447,16 @@ def test_linux_cli_status_and_start_use_discovered_binary(
     assert f"Also searched: {bundled}" in text
     assert "LOCAL_OPERATOR_COMPUTER_BIN" in text
 
+    # `start` without --path goes through discovery and reports the searched paths,
+    # not a bare "staged companion not found".
+    assert (
+        computer_cli.main(argparse.Namespace(computer_command="start", path=None, json=False)) == 1
+    )
+    err = capsys.readouterr().err
+    assert "staged companion not found (searched: " in err
+    assert str(bundled) in err
+    assert "LOCAL_OPERATOR_COMPUTER_BIN" in err
+
     # 2) A probe-capable binary at the install prefix is discovered, verified, and started.
     probe_json = json.dumps(
         {
@@ -1455,12 +1490,15 @@ def test_linux_cli_status_and_start_use_discovered_binary(
 
     verified_paths: list[Path] = []
 
-    def fake_verify(path: Path, **kw: Any) -> CompanionProbeResult:
+    def fake_verify(path: Path | None, **kw: Any) -> CompanionProbeResult:
         del kw
-        verified_paths.append(path)
+        # `lop computer start` without --path passes staged_path=None; the real
+        # verify_staged_companion resolves it through companion discovery.
+        resolved = path if path is not None else backend_mod.discover_companion_path()
+        verified_paths.append(resolved)
         return CompanionProbeResult(
             ok=True,
-            path=path,
+            path=resolved,
             proto=1,
             platform="linux",
             arch="x64",
@@ -1515,6 +1553,7 @@ def test_linux_host_unavailable_setup_reports_discovered_binary(
         ComputerParams,
         _computer_host_unavailable_result,
     )
+    from local_operator.harness.types import TextContent
 
     monkeypatch.setattr(backend_mod.sys, "platform", "linux")
     home = (tmp_path / "home").resolve()
@@ -1533,11 +1572,12 @@ def test_linux_host_unavailable_setup_reports_discovered_binary(
         params=ComputerParams(op="status"),
         config_dir=None,
     )
-    setup = result.details["details"]["setup"]
+    setup = (result.details or {}).get("details", {}).get("setup", {})
     assert setup["staged_path"] == str(bundled)
     assert setup["start_command"] == "lop computer start"
     assert setup["status_command"] == "lop computer status"
-    assert "lop computer status" in result.content[0].text
+    texts = [block.text for block in result.content if isinstance(block, TextContent)]
+    assert any("lop computer status" in text for text in texts)
 
 
 def test_linux_permissions_wizard_refuses_truthfully_without_spawning(

@@ -1799,12 +1799,6 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "on its ToolResults and sent as Gemini's ``functionResponse.name``; it names no "
         "file and is never an entry of a session directory",
     ),
-    "local_operator/computer_use/backend.py": (
-        1,
-        "``_COMPANION_EXE_NAME`` ('LocalOperatorComputer') is the native companion "
-        "process binary name matched against ``ps`` output for PID scoping and "
-        "ownership checks; it names no file in a session directory",
-    ),
     "local_operator/ui_browser/backend.py": (
         1,
         "``HEALTH_FAILURE_LOG_NAME`` ('browser-health.log') is the per-DEVICE record of "
