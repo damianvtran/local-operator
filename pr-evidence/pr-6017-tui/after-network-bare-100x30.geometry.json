@@ -1,0 +1,247 @@
+{
+  "grid": [
+    100,
+    30
+  ],
+  "native_pixels": [
+    800.0,
+    510.0
+  ],
+  "profile": {
+    "cell_width": 8.0,
+    "cell_height": 17.0,
+    "font_size": 13.0,
+    "font_family": "Menlo, DejaVu Sans Mono, monospace"
+  },
+  "font": {
+    "requested": "Menlo, DejaVu Sans Mono, monospace",
+    "scope": "fontconfig/librsvg",
+    "status": "resolved",
+    "faces": [
+      {
+        "requested_style": "Regular",
+        "family": "Menlo",
+        "style": "Regular",
+        "file": "/System/Library/Fonts/Menlo.ttc",
+        "index": "0",
+        "ascii_advances": {
+          "i": 8.0,
+          "W": 8.0,
+          "0": 8.0,
+          "1": 8.0
+        },
+        "ascent_descent": [
+          13,
+          4
+        ],
+        "monospace_ascii": true,
+        "measurement": "Pillow/FreeType; rasterizer hinting may differ"
+      },
+      {
+        "requested_style": "Bold",
+        "family": "Menlo",
+        "style": "Bold",
+        "file": "/System/Library/Fonts/Menlo.ttc",
+        "index": "1",
+        "ascii_advances": {
+          "i": 8.0,
+          "W": 8.0,
+          "0": 8.0,
+          "1": 8.0
+        },
+        "ascent_descent": [
+          13,
+          4
+        ],
+        "monospace_ascii": true,
+        "measurement": "Pillow/FreeType; rasterizer hinting may differ"
+      },
+      {
+        "requested_style": "Italic",
+        "family": "Menlo",
+        "style": "Italic",
+        "file": "/System/Library/Fonts/Menlo.ttc",
+        "index": "2",
+        "ascii_advances": {
+          "i": 8.0,
+          "W": 8.0,
+          "0": 8.0,
+          "1": 8.0
+        },
+        "ascent_descent": [
+          13,
+          4
+        ],
+        "monospace_ascii": true,
+        "measurement": "Pillow/FreeType; rasterizer hinting may differ"
+      }
+    ]
+  },
+  "font_note": "Local fallback; rasterizer/font versions affect glyphs, not cells",
+  "css_path": [
+    "local_operator.tcss"
+  ],
+  "screen": {
+    "class": "NetworkScreen",
+    "size": [
+      98,
+      28
+    ],
+    "virtual_size": [
+      98,
+      28
+    ],
+    "region": [
+      0,
+      0,
+      100,
+      30
+    ],
+    "scrollbar": [
+      false,
+      false
+    ]
+  },
+  "widgets": [
+    {
+      "widget": "Container",
+      "id": null,
+      "region": [
+        6,
+        3,
+        88,
+        23
+      ],
+      "content_region": [
+        8,
+        4,
+        84,
+        21
+      ],
+      "size": [
+        84,
+        21
+      ],
+      "virtual_size": [
+        84,
+        21
+      ],
+      "scrollbar": [
+        false,
+        false
+      ]
+    },
+    {
+      "widget": "Static",
+      "id": "network-title",
+      "region": [
+        8,
+        4,
+        84,
+        3
+      ],
+      "content_region": [
+        8,
+        4,
+        84,
+        2
+      ],
+      "size": [
+        84,
+        2
+      ],
+      "virtual_size": [
+        84,
+        3
+      ],
+      "scrollbar": [
+        false,
+        false
+      ]
+    },
+    {
+      "widget": "VerticalScroll",
+      "id": "network-scroll",
+      "region": [
+        8,
+        7,
+        84,
+        16
+      ],
+      "content_region": [
+        8,
+        7,
+        84,
+        16
+      ],
+      "size": [
+        84,
+        16
+      ],
+      "virtual_size": [
+        83,
+        16
+      ],
+      "scrollbar": [
+        false,
+        false
+      ]
+    },
+    {
+      "widget": "Static",
+      "id": "network-body",
+      "region": [
+        8,
+        7,
+        83,
+        12
+      ],
+      "content_region": [
+        8,
+        7,
+        83,
+        12
+      ],
+      "size": [
+        83,
+        12
+      ],
+      "virtual_size": [
+        83,
+        12
+      ],
+      "scrollbar": [
+        false,
+        false
+      ]
+    },
+    {
+      "widget": "Static",
+      "id": "network-hint",
+      "region": [
+        8,
+        23,
+        84,
+        2
+      ],
+      "content_region": [
+        8,
+        24,
+        84,
+        1
+      ],
+      "size": [
+        84,
+        1
+      ],
+      "virtual_size": [
+        84,
+        2
+      ],
+      "scrollbar": [
+        false,
+        false
+      ]
+    }
+  ]
+}

@@ -1,0 +1,247 @@
+{
+  "grid": [
+    140,
+    40
+  ],
+  "native_pixels": [
+    1120.0,
+    680.0
+  ],
+  "profile": {
+    "cell_width": 8.0,
+    "cell_height": 17.0,
+    "font_size": 13.0,
+    "font_family": "Menlo, DejaVu Sans Mono, monospace"
+  },
+  "font": {
+    "requested": "Menlo, DejaVu Sans Mono, monospace",
+    "scope": "fontconfig/librsvg",
+    "status": "resolved",
+    "faces": [
+      {
+        "requested_style": "Regular",
+        "family": "Menlo",
+        "style": "Regular",
+        "file": "/System/Library/Fonts/Menlo.ttc",
+        "index": "0",
+        "ascii_advances": {
+          "i": 8.0,
+          "W": 8.0,
+          "0": 8.0,
+          "1": 8.0
+        },
+        "ascent_descent": [
+          13,
+          4
+        ],
+        "monospace_ascii": true,
+        "measurement": "Pillow/FreeType; rasterizer hinting may differ"
+      },
+      {
+        "requested_style": "Bold",
+        "family": "Menlo",
+        "style": "Bold",
+        "file": "/System/Library/Fonts/Menlo.ttc",
+        "index": "1",
+        "ascii_advances": {
+          "i": 8.0,
+          "W": 8.0,
+          "0": 8.0,
+          "1": 8.0
+        },
+        "ascent_descent": [
+          13,
+          4
+        ],
+        "monospace_ascii": true,
+        "measurement": "Pillow/FreeType; rasterizer hinting may differ"
+      },
+      {
+        "requested_style": "Italic",
+        "family": "Menlo",
+        "style": "Italic",
+        "file": "/System/Library/Fonts/Menlo.ttc",
+        "index": "2",
+        "ascii_advances": {
+          "i": 8.0,
+          "W": 8.0,
+          "0": 8.0,
+          "1": 8.0
+        },
+        "ascent_descent": [
+          13,
+          4
+        ],
+        "monospace_ascii": true,
+        "measurement": "Pillow/FreeType; rasterizer hinting may differ"
+      }
+    ]
+  },
+  "font_note": "Local fallback; rasterizer/font versions affect glyphs, not cells",
+  "css_path": [
+    "local_operator.tcss"
+  ],
+  "screen": {
+    "class": "SessionPickerScreen",
+    "size": [
+      138,
+      38
+    ],
+    "virtual_size": [
+      138,
+      38
+    ],
+    "region": [
+      0,
+      0,
+      140,
+      40
+    ],
+    "scrollbar": [
+      false,
+      false
+    ]
+  },
+  "widgets": [
+    {
+      "widget": "Container",
+      "id": null,
+      "region": [
+        1,
+        1,
+        138,
+        38
+      ],
+      "content_region": [
+        3,
+        2,
+        134,
+        36
+      ],
+      "size": [
+        134,
+        36
+      ],
+      "virtual_size": [
+        134,
+        36
+      ],
+      "scrollbar": [
+        false,
+        false
+      ]
+    },
+    {
+      "widget": "Horizontal",
+      "id": "session-picker-cols",
+      "region": [
+        3,
+        2,
+        134,
+        35
+      ],
+      "content_region": [
+        3,
+        2,
+        134,
+        35
+      ],
+      "size": [
+        134,
+        35
+      ],
+      "virtual_size": [
+        134,
+        35
+      ],
+      "scrollbar": [
+        false,
+        false
+      ]
+    },
+    {
+      "widget": "Static",
+      "id": "session-picker-results",
+      "region": [
+        3,
+        2,
+        134,
+        11
+      ],
+      "content_region": [
+        4,
+        2,
+        132,
+        11
+      ],
+      "size": [
+        132,
+        11
+      ],
+      "virtual_size": [
+        134,
+        11
+      ],
+      "scrollbar": [
+        false,
+        false
+      ]
+    },
+    {
+      "widget": "Static",
+      "id": "session-picker-preview",
+      "region": [
+        3,
+        13,
+        134,
+        24
+      ],
+      "content_region": [
+        4,
+        14,
+        132,
+        23
+      ],
+      "size": [
+        132,
+        23
+      ],
+      "virtual_size": [
+        134,
+        24
+      ],
+      "scrollbar": [
+        false,
+        false
+      ]
+    },
+    {
+      "widget": "Static",
+      "id": "session-picker-filter",
+      "region": [
+        3,
+        37,
+        134,
+        1
+      ],
+      "content_region": [
+        4,
+        37,
+        132,
+        1
+      ],
+      "size": [
+        132,
+        1
+      ],
+      "virtual_size": [
+        134,
+        1
+      ],
+      "scrollbar": [
+        false,
+        false
+      ]
+    }
+  ]
+}
