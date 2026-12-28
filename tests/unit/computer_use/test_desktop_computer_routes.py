@@ -256,6 +256,34 @@ def test_permissions_guide_returns_ready_true_when_permissions_already_granted(
     assert mock_host.guide_calls == []
 
 
+def test_permissions_guide_understands_device_control(
+    mock_host: MockComputerHostServer,
+) -> None:
+    """The macOS companion's new ``device_control`` permission flows through the route."""
+    mock_host.permissions["device_control"] = "denied"
+    app = _make_app(mock_host.config_root, control_key=mock_host.control_key)
+    with TestClient(app) as client:
+        resp = client.post(
+            "/v1/desktop/computer/permissions/guide",
+            json={"required_permissions": ["device_control"]},
+        )
+        assert resp.status_code == 200
+        result = resp.json()["result"]
+        assert result["permissions"]["device_control"] == "denied"
+        assert result["missing_permissions"] == ["device_control"]
+        assert result["guide_permission"] == "device_control"
+        assert result["ready"] is False
+        assert mock_host.guide_calls == [{"permission": "device_control", "open": True}]
+
+        mock_host.permissions["device_control"] = "granted"
+        ready = client.post(
+            "/v1/desktop/computer/permissions/guide",
+            json={"required_permissions": ["device_control"]},
+        )
+    assert ready.status_code == 200
+    assert ready.json()["result"]["ready"] is True
+
+
 @pytest.mark.parametrize(
     "denied_app",
     [

@@ -36,6 +36,7 @@ from local_operator.computer_use.protocol import (
     ObserveParams,
     OcrBlock,
     PasteTextAction,
+    Permissions,
     Point,
     Receipt,
     RecordStartResult,
@@ -51,11 +52,52 @@ from local_operator.computer_use.protocol import (
     WaitAction,
     WaitUntilAction,
     Window,
+    format_permissions,
     parse_response_bytes,
     validate_action_for_observation,
 )
 from local_operator.computer_use.system1 import NormalizedBox, map_normalized_box
-from local_operator.computer_use.tool import _strip_frame_b64
+from local_operator.computer_use.tool import ComputerParams, _strip_frame_b64
+
+
+def test_permissions_accept_device_control_and_tolerate_newer_companions() -> None:
+    """``/status.permissions`` may gain keys/states from a newer companion."""
+    # New companion (UI PR #2784): the added ``device_control`` key decodes and is shown.
+    status = HostStatusResult.model_validate(
+        {
+            "platform": "darwin",
+            "arch": "arm64",
+            "permissions": {
+                "accessibility": "granted",
+                "screen_recording": "granted",
+                "microphone": "not_determined",
+                "input": "granted",
+                "device_control": "denied",
+            },
+        }
+    )
+    assert status.permissions.device_control == "denied"
+    assert "device_control=denied" in format_permissions(status.permissions)
+
+    # Older companion (no ``device_control``): absent key reads as unknown.
+    legacy = Permissions.model_validate({"accessibility": "granted"})
+    assert legacy.device_control == "unknown"
+    assert "device_control=unknown" in format_permissions(legacy)
+
+    # A state this harness does not know yet degrades to unknown instead of
+    # failing the strict wire model (which would break the whole /status probe).
+    drifted = Permissions.model_validate({"device_control": "limited"})
+    assert drifted.device_control == "unknown"
+
+    # Raw /status mappings newer than PERMISSION_NAMES still surface their keys.
+    rendered = format_permissions({"device_control": "granted", "future_permission": "denied"})
+    assert "device_control=granted" in rendered
+    assert "future_permission=denied" in rendered
+
+    # The permissions_guide op accepts the new permission name.
+    assert ComputerParams(op="permissions_guide", permission="device_control").permission == (
+        "device_control"
+    )
 
 
 def _envelope_ok(result: dict[str, Any], *, req_id: str = "req-1") -> bytes:
