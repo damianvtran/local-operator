@@ -74,6 +74,16 @@
     "tone": "Terse label: state",
     "note": "The login check could not run (network). Must never read as an expired sign-in. 'Login:' is the row label."
   },
+  "tunnel.status.quote.complimentary": {
+    "role": "one line of the tunnel billing quote summary printed by the CLI and setup",
+    "tone": "Plain, factual",
+    "note": "Replaces the prepaid 'Radient balance: USD ...' line when the Radient account is on the complimentary (comp) billing mode, so tunnel usage costs nothing. 'Radient' is the product name and 'Complimentary' is the billing status shown elsewhere in the product; no balance figure follows."
+  },
+  "tunnel.status.quote.metered": {
+    "role": "one line of the tunnel billing quote summary printed by the CLI and setup",
+    "tone": "Plain, factual",
+    "note": "Replaces the prepaid 'Radient balance: USD ...' line when the Radient account is on the postpaid (metered) billing mode: usage is billed monthly instead of drawn from prepaid credit. Keep 'Radient' as the product name and the 'billed monthly' meaning; no balance figure follows."
+  },
   "tunnel.status.requests.heading": {
     "role": "Diagnostic heading in lop tunnel status / lop mobile status",
     "tone": "Terse",

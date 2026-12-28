@@ -14,6 +14,8 @@
   "tunnel.status.last_exit.plain": "Última saída do conector: {label}",
   "tunnel.status.login.deferred_retried": "Login: atualização adiada — nova tentativa automática.",
   "tunnel.status.login.unchecked": "Login: não foi possível verificar (uma atualização não conseguiu alcançar o Radient).",
+  "tunnel.status.quote.complimentary": "Radient: gratuito",
+  "tunnel.status.quote.metered": "Radient: uso medido — cobrança mensal",
   "tunnel.status.requests.heading": "Solicitações (últimas {window}): {tally}",
   "tunnel.status.requests.no_response": "sem resposta",
   "tunnel.status.server_unavailable.label": "erro do servidor Radient",

@@ -14,6 +14,8 @@
   "tunnel.status.last_exit.plain": "Last connector exit: {label}",
   "tunnel.status.login.deferred_retried": "Login: refresh deferred — retried automatically.",
   "tunnel.status.login.unchecked": "Login: could not be checked (a refresh could not reach Radient).",
+  "tunnel.status.quote.complimentary": "Radient: Complimentary",
+  "tunnel.status.quote.metered": "Radient: Metered — billed monthly",
   "tunnel.status.requests.heading": "Requests (last {window}): {tally}",
   "tunnel.status.requests.no_response": "no response",
   "tunnel.status.server_unavailable.label": "Radient server error",

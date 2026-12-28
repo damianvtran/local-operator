@@ -1,6 +1,10 @@
 {
+  "providers.radient.recovery.complimentary": "मुफ़्त उपयोग",
+  "providers.radient.recovery.metered": "उपयोग के अनुसार — आपके सहेजे गए Radient कार्ड पर हर माह बिल",
+  "providers.radient.usage.complimentary_label": "Radient — मुफ़्त",
   "providers.radient.usage.credit_balance": "क्रेडिट बैलेंस (USD)",
   "providers.radient.usage.key_spend": "कुंजी का खर्च",
+  "providers.radient.usage.metered_label": "Radient — उपयोग के अनुसार (मासिक बिल)",
   "providers.radient.usage.spend_periods": "{daily} पिछले 24 घंटे · {weekly} पिछले 7 दिन · {monthly} पिछले 30 दिन",
   "providers.radient.usage.user_spend": "आपका खर्च"
 }

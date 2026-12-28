@@ -14,6 +14,8 @@
   "tunnel.status.last_exit.plain": "آخر خروج للموصّل: {label}",
   "tunnel.status.login.deferred_retried": "تسجيل الدخول: تم تأجيل التجديد — تتم إعادة المحاولة تلقائيًا.",
   "tunnel.status.login.unchecked": "تسجيل الدخول: تعذّر التحقق منه (تعذّر على التجديد الوصول إلى Radient).",
+  "tunnel.status.quote.complimentary": "Radient: مجاني",
+  "tunnel.status.quote.metered": "Radient: استخدام مقيس — فوترة شهرية",
   "tunnel.status.requests.heading": "الطلبات (آخر {window}): {tally}",
   "tunnel.status.requests.no_response": "لا استجابة",
   "tunnel.status.server_unavailable.label": "خطأ في خادم Radient",
