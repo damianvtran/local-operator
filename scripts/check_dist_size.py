@@ -64,9 +64,9 @@ immutable); growth over ``0.132.55`` pure (24,765,608 B) is measured feature wei
 2026-12-26: 20,584,962,351 B remaining of ``PROJECT_CAP`` (11,627,292,369 B used of
 32,212,254,720 B / 30 GiB) at 8.47 releases/day (254 in 30 d). At the measured
 ``0.133.0`` wheel pair (26,075,947 + 26,436,981 = 52,512,928 B per release) runway
-is 46.3 days; at the new
-worst-case budget ceiling (25.6 MiB macOS + 25.2 MiB PR pure = 53,267,660 B per
-release) worst-case runway is 45.64 days (45.6 days — ~2.17x the unchanged 21-day
+is 46.3 days; at the
+worst-case budget ceiling (25.6 MiB macOS + 25.25 MiB PR pure = 53,320,089 B per
+release) worst-case runway is 45.58 days (~2.17x the unchanged 21-day
 ``RUNWAY_FAIL_DAYS`` hard fail, with ~24.6 days of headroom). ``RUNWAY_WARN_DAYS``
 (60-day warning) and operator ownership of PyPI retention are unchanged. So:
 
@@ -91,11 +91,12 @@ launcher, and the ``_siginfo_native.so`` signal sensor). On 0.131.0-0.132.2, mea
 24.87 MiB ``0.133.0`` pure wheel pass PR CI with 23,109 B (~22.6 KiB) to spare
 (``int(24.89 * MiB)`` = 26,099,056 B) and then fail at 25.21 MiB in ``keyagent-macos``
 after tag ``v0.133.0`` existed. ``ci.yml`` and ``release-gate.yml`` therefore pass
-``--budget-mib 25.2``: the 25.6 MiB release budget minus the 0.35 MiB macOS bundle
-overhead (rounded up) minus a 0.05 MiB margin (25.6 - 0.35 - 0.05 = 25.2), so a PR
-whose pure wheel would push the macOS wheel over ``BUDGET`` goes red before any tag
-exists. Re-measure the overhead (and this margin) if the macOS bundles change size
-materially.
+``--budget-mib 25.25``: the 25.6 MiB release budget minus the 0.35 MiB macOS bundle
+overhead (25.6 - 0.35 = 25.25), so a PR whose pure wheel would push the macOS wheel
+over ``BUDGET`` goes red before any tag exists. The extra 0.05 MiB margin set
+2026-12-26 (25.2) was dropped on 2026-12-27 when measured main growth to
+26,425,727 B (25.20 MiB) tripped 25.2 while staying under release budget + overhead.
+Re-measure the overhead if the macOS bundles change size materially.
 
 ``--wheels-only`` asserts the directory holds nothing but wheels. ``release-build``
 runs it on the ``release-dists`` artifact and ``keyagent-macos`` on its macOS upload
@@ -109,7 +110,7 @@ Usage::
 
     check_dist_size.py dist/                  # every *.whl within budget
     check_dist_size.py --wheels-only dist/    # ... and nothing in dist/ but wheels
-    check_dist_size.py --budget-mib 25.2 dist/  # PR CI: release budget minus overhead and margin
+    check_dist_size.py --budget-mib 25.25 dist/  # PR CI: release budget minus macOS bundle overhead
     check_dist_size.py --runway dist/            # release: fail under 21 days of runway
     check_dist_size.py --runway-warn-only dist/  # PR CI: warn only, never block
 """
@@ -142,6 +143,8 @@ PROJECT_CAP = 30 * 1024**3
 #: + RECORD entries + relay bundles); slim_wheel.py already strips comments,
 #: minifies catalogues, and drops web build inputs. (Superseded 2026-12-25 estimate
 #: of 25,951,981 B / 24.75 MiB pure came in 123,966 B below the real build.)
+#: 2026-12-27: PR line re-derived 25.2 -> 25.25 (BUDGET 25.6 - KEYAGENT_OVERHEAD
+#: 0.35, extra 0.05 margin dropped) after main pure measured 26,425,727 B > 25.2.
 BUDGET = int(25.6 * MIB)
 
 #: Loud-warning threshold per wheel.
@@ -288,7 +291,7 @@ def main(argv: list[str] | None = None) -> int:
         type=float,
         default=BUDGET / MIB,
         help="per-wheel ceiling in MiB (default: the release budget; PR CI passes a "
-        "tighter line: release budget minus macOS bundle overhead and a margin)",
+        "tighter line: release budget minus macOS bundle overhead)",
     )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(

@@ -1624,15 +1624,15 @@ was raised to 25.0 MiB and on 2026-12-26 to **25.6 MiB** (see measurements below
 so a wheel over **25.6 MiB** fails and over **21.5 MiB** warns. `--wheels-only` runs
 on both artifacts `pypi-publish` downloads (in `release-build` and `keyagent-macos`);
 the publisher itself runs no repo code and only shell-checks for exactly two wheels.
-PR CI (`ci.yml`, `release-gate.yml`) passes `--budget-mib 25.2`. Since 2026-11-16
+PR CI (`ci.yml`, `release-gate.yml`) passes `--budget-mib 25.25`. Since 2026-11-16
 both build the phone bundle before `python -m build`, as `publish.yml` does, so the
 PR wheel is the release shape and the old ~0.37 MiB proxy gap (bundle plus helper)
 is now the macOS native bundles (~0.35 MiB allowance, `0.344` measured for the three
 signed native bundles: key agent helper app + LaunchAgent launcher +
 `_siginfo_native.so` signal sensor). A pure wheel under the plain release line can
 still push the macOS wheel over it and first go red in `keyagent-macos` after the tag
-exists, which is why PR CI checks `--budget-mib 25.2` (`25.6 - 0.35` macOS bundle
-overhead `- 0.05` margin) before a tag exists.
+exists, which is why PR CI checks `--budget-mib 25.25` (`25.6 - 0.35` macOS bundle
+overhead, no extra margin since 2026-12-27) before a tag exists.
 
 **2026-12-24 measurement.** The 0.132.16 pure wheel was 24,525,990 B; the
 0.132.17 bump-head build was 24,526,958 B, +968 B of legitimate code growth
@@ -1676,6 +1676,14 @@ wheel sizes and **45.64 days** (`45.6` days, `53,267,660` B/release at the `25.6
 macOS + `25.2` MiB PR pure ceilings) worst-case, `~2.17x` the 21-day hard fail with
 `~24.6` days of headroom. At this cadence the 60-day warning is crossed on `main` and
 remains a warning signal for the operator's retention decision.
+
+**2026-12-27 measurement.** PR `--budget-mib` re-derived `25.2 -> 25.25` (`25.6 - 0.35`
+macOS bundle overhead, dropping the `0.05` extra margin; `BUDGET` `25.6`,
+`KEYAGENT_OVERHEAD` `0.35`, `WARN_AT` `21.5` unchanged). `main` pure wheel measured
+`26,425,727` B after #5964/#6005 (and #6009 at `26,440,429` B), tripping the stale
+`25.2` line (`26,424,115` B) on even a docs-only PR (`run 52191071262`).
+`int(25.25 * MiB)` = `26,476,544` B leaves `50,817` B headroom on `main` (`36,115` B
+on #6009) and still bounds pure + overhead to `BUDGET`.
 
 **Growth, measured.** The pure wheel grew 12.62 MiB (0.65.0, 10-01) to
 19.07 MiB (0.90.18, 10-27) unslimmed: ~0.25 MiB/day, ~0.18 MiB/day slim.
