@@ -104,11 +104,16 @@ CONDENSED_SNAPSHOT_BUDGET_S = 0.080
 CONDENSED_HISTORY_BUDGET_BYTES = 16 * 1024 * 1024
 CONDENSED_HISTORY_BUDGET_S = 0.150
 #: Total SSE wire-byte page budgets for condensed pages (compact ASCII JSON via
-#: ``row_clip.wire_size``). Snapshot opens stay at 1.5 MiB (matching
-#: ``OPEN_FRAME_MAX_BYTES``) so ``snapshot`` (``frontend <= 1 MiB`` +
-#: ``history <= 1.5 MiB``) stays comfortably under Electron's 8 MiB IPC record
-#: cap; explicit ``/history`` pages match bare ``/history`` (4 MiB).
-CONDENSED_SNAPSHOT_MAX_WIRE_BYTES: Final = OPEN_FRAME_MAX_BYTES
+#: ``row_clip.wire_size``). The SNAPSHOT (first-paint) page is capped at 256 KiB
+#: instead of the 1.5 MiB ``OPEN_FRAME_MAX_BYTES`` ceiling: this frame is what a
+#: click waits on, and a 12-turn condensed page on a tool-heavy journal measured
+#: 679 rows / 1.44 MB of wire bytes (145-192 ms CPU for the read alone, 0.6-1.5 s
+#: wall on a loaded host -- plus the renderer's parse and paint of the same
+#: 1.4 MB). Served newest-first, the page still admits the newest row (never
+#: empty), omits older items with ``has_more: true`` and anchors
+#: ``next_before_id`` on the earliest surviving item, so the rest arrives through
+#: ordinary ``/history`` paging, which keeps its own 4 MiB budget below.
+CONDENSED_SNAPSHOT_MAX_WIRE_BYTES: Final = 256 * 1024
 CONDENSED_HISTORY_MAX_WIRE_BYTES: Final = HISTORY_MAX_BYTES
 #: Maximum appended tail delta on the same inode handled by the append-prefix hybrid.
 CONDENSED_PREFIX_MAX_BYTES = 8 * 1024 * 1024
