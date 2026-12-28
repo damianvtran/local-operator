@@ -198,13 +198,7 @@ jobs:
     # Full-tree lint (flake8 + black + isort on 5,200+ files) took ~9-10m until
     # 2026-12-20. Since 2026-12-21 it passes 15m on the nightly run and on any PR
     # that edits this file, so the old 15m bound cancelled it mid-black.
-    # 2026-12-27/28: full-tree black's default pool (one worker per vCPU, 4 on
-    # ubuntu-latest, ~1 GiB each measured locally) died on hosted runners — "A
-    # process in the process pool was terminated abruptly" with 319 files reported
-    # to fail, and the run never completed since; nightlies failed the same way
-    # 12-23/24/25/27. Full-tree black is therefore capped at 2 workers
-    # (BLACK_NUM_WORKERS in "Run black"), which is slower: hence the 45m bound.
-    timeout-minutes: 45
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
         with:
@@ -460,11 +454,7 @@ jobs:
           if [ "$LINT_MODE" = "changed" ]; then
             xargs -0 black --check --diff -- < "$RUNNER_TEMP/lint_black_files.txt"
           else
-            # Whole-tree black: cap its process pool at 2 workers (black reads
-            # BLACK_NUM_WORKERS; default is one per CPU). The default 4-worker
-            # pool died on hosted runners — see the lint job's timeout comment.
-            # The changed branch above keeps the default: its file list is small.
-            BLACK_NUM_WORKERS=2 black --check --diff .
+            black --check --diff .
           fi
 
       - name: Run isort
