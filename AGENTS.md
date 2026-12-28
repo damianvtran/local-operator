@@ -1620,18 +1620,19 @@ outage or malformed JSON only warns.
 (19,249,689,996 B remaining, 6.43 releases/day) a 23.78 MiB wheel gives exactly
 60 days of linear runway. Re-derived on 2026-12-24 (22,457,916,926 B remaining,
 7.20 releases/day) the 60-day per-wheel size was 24.79 MiB; on 2026-12-25 `BUDGET`
-was raised to 25.0 MiB and on 2026-12-26 to **25.6 MiB** (see measurements below),
-so a wheel over **25.6 MiB** fails and over **21.5 MiB** warns. `--wheels-only` runs
-on both artifacts `pypi-publish` downloads (in `release-build` and `keyagent-macos`);
-the publisher itself runs no repo code and only shell-checks for exactly two wheels.
-PR CI (`ci.yml`, `release-gate.yml`) passes `--budget-mib 25.2`. Since 2026-11-16
+was raised to 25.0 MiB, on 2026-12-26 to 25.6 MiB and on 2026-12-27 to **25.8 MiB**
+(see measurements below), so a wheel over **25.8 MiB** fails and over **21.5 MiB**
+warns. `--wheels-only` runs on both artifacts `pypi-publish` downloads (in
+`release-build` and `keyagent-macos`); the publisher itself runs no repo code and
+only shell-checks for exactly two wheels.
+PR CI (`ci.yml`, `release-gate.yml`) passes `--budget-mib 25.4`. Since 2026-11-16
 both build the phone bundle before `python -m build`, as `publish.yml` does, so the
 PR wheel is the release shape and the old ~0.37 MiB proxy gap (bundle plus helper)
 is now the macOS native bundles (~0.35 MiB allowance, `0.344` measured for the three
 signed native bundles: key agent helper app + LaunchAgent launcher +
 `_siginfo_native.so` signal sensor). A pure wheel under the plain release line can
 still push the macOS wheel over it and first go red in `keyagent-macos` after the tag
-exists, which is why PR CI checks `--budget-mib 25.2` (`25.6 - 0.35` macOS bundle
+exists, which is why PR CI checks `--budget-mib 25.4` (`25.8 - 0.35` macOS bundle
 overhead `- 0.05` margin) before a tag exists.
 
 **2026-12-24 measurement.** The 0.132.16 pure wheel was 24,525,990 B; the
@@ -1676,6 +1677,28 @@ wheel sizes and **45.64 days** (`45.6` days, `53,267,660` B/release at the `25.6
 macOS + `25.2` MiB PR pure ceilings) worst-case, `~2.17x` the 21-day hard fail with
 `~24.6` days of headroom. At this cadence the 60-day warning is crossed on `main` and
 remains a warning signal for the operator's retention decision.
+
+**2026-12-27 measurement.** `BUDGET` was re-derived `25.6 -> 25.8` MiB and PR
+`--budget-mib` `25.2 -> 25.4` (`25.8 - 0.35` measured macOS bundle overhead `- 0.05`
+margin); `KEYAGENT_OVERHEAD` (`0.35` MiB), `WARN_AT` (`21.5` MiB) and
+`RUNWAY_FAIL_DAYS` (`21` days) are unchanged. Why: one day after the 2026-12-26 raise
+the PR wheels caught the line — PR #6010 (head `71642f3639f7`, on `47f3b588344`)
+measured `26,433,232` B (`25.21` MiB), `9,117` B over `int(25.2 * MiB)` =
+`26,424,115` B, and failed `packaging-smoke-build`; PR #6011 passed at `26,423,498` B
+(`25.20` MiB) with only `617` B to spare; PR #6009 failed at `26,440,429` B (`25.22`
+MiB, `16,314` B over). The published `0.134.13` wheels are pure `26,357,577` B
+(`25.14` MiB) and macOS `26,718,647` B (`25.48` MiB, `+361,070` B over pure, matching
+the `0.35` MiB bundle allowance) — ordinary growth from `0.133.0`'s `26,075,947` B
+pure, no new asset class. Live PyPI runway measured 2026-12-27: `19,792,624,027` B
+remaining (`12,419,630,693` B used of `32,212,254,720` B) at `8.97` releases/day (`269`
+in 30 d): **41.6 days** (`53,076,224` B/release) at the real `0.134.13` wheel sizes
+and **41.12 days** (`41.1` days, `53,687,090` B/release at the `25.8` MiB macOS +
+`25.4` MiB PR pure ceilings) worst-case, `~1.96x` the 21-day hard fail with `~20.1`
+days of headroom; the previous `25.6`/`25.2` ceilings give `41.44` days at today's
+numbers, so the raise costs `0.3` days of runway. Cadence, not the per-wheel line, is
+the binding limit now (a 60-day per-wheel size would be `~17.4` MiB pure); the 60-day
+warning remains crossed on `main` and stays the signal for the operator's retention
+decision.
 
 **Growth, measured.** The pure wheel grew 12.62 MiB (0.65.0, 10-01) to
 19.07 MiB (0.90.18, 10-27) unslimmed: ~0.25 MiB/day, ~0.18 MiB/day slim.

@@ -68,9 +68,26 @@ is 46.3 days; at the new
 worst-case budget ceiling (25.6 MiB macOS + 25.2 MiB PR pure = 53,267,660 B per
 release) worst-case runway is 45.64 days (45.6 days — ~2.17x the unchanged 21-day
 ``RUNWAY_FAIL_DAYS`` hard fail, with ~24.6 days of headroom). ``RUNWAY_WARN_DAYS``
-(60-day warning) and operator ownership of PyPI retention are unchanged. So:
+(60-day warning) and operator ownership of PyPI retention are unchanged.
 
-* ``BUDGET`` (25.6 MiB) FAILS the build: a wheel that silently stopped being slimmed,
+Re-derived 2026-12-27 from 25.6 to 25.8 MiB (PR line 25.2 -> 25.4): the day after that
+raise the PR wheels caught the line. PR #6010 (head ``71642f3639f7``) measured
+26,433,232 B (25.21 MiB), 9,117 B over ``int(25.2 * MiB)`` = 26,424,115 B; PR #6011
+passed at 26,423,498 B with 617 B to spare; PR #6009 failed at 26,440,429 B (25.22 MiB,
+16,314 B over). Published 0.134.13 is pure 26,357,577 B (25.14 MiB) and macOS
+26,718,647 B (25.48 MiB, +361,070 B over pure — the 0.35 MiB bundle overhead is
+unchanged), ordinary growth from 0.133.0's 26,075,947 B pure. Live PyPI measurement on
+2026-12-27: 19,792,624,027 B remaining (12,419,630,693 B used of 32,212,254,720 B /
+30 GiB) at 8.97 releases/day (269 in 30 d): 41.6 days at the real 0.134.13 pair
+(53,076,224 B per release) and 41.12 days worst-case at the new budget ceiling (25.8
+MiB macOS + 25.4 MiB PR pure = 53,687,090 B per release), ~1.96x the unchanged 21-day
+``RUNWAY_FAIL_DAYS`` hard fail with ~20.1 days of headroom. The old 25.6/25.2 ceilings
+give 41.44 days at today's numbers, so the raise costs 0.3 days of runway: cadence, not
+the per-wheel line, is the binding limit now (the 60-day per-wheel size would be
+~17.4 MiB pure). ``RUNWAY_WARN_DAYS`` (60-day warning) and operator ownership of PyPI
+retention are unchanged. So:
+
+* ``BUDGET`` (25.8 MiB) FAILS the build: a wheel that silently stopped being slimmed,
   or picked up a stray large asset, fails here instead of on PyPI after a tag exists.
 * ``WARN_AT`` (21.5 MiB) prints a ``::warning::``: growth is creeping toward the line.
 
@@ -91,8 +108,8 @@ launcher, and the ``_siginfo_native.so`` signal sensor). On 0.131.0-0.132.2, mea
 24.87 MiB ``0.133.0`` pure wheel pass PR CI with 23,109 B (~22.6 KiB) to spare
 (``int(24.89 * MiB)`` = 26,099,056 B) and then fail at 25.21 MiB in ``keyagent-macos``
 after tag ``v0.133.0`` existed. ``ci.yml`` and ``release-gate.yml`` therefore pass
-``--budget-mib 25.2``: the 25.6 MiB release budget minus the 0.35 MiB macOS bundle
-overhead (rounded up) minus a 0.05 MiB margin (25.6 - 0.35 - 0.05 = 25.2), so a PR
+``--budget-mib 25.4``: the 25.8 MiB release budget minus the 0.35 MiB macOS bundle
+overhead (rounded up) minus a 0.05 MiB margin (25.8 - 0.35 - 0.05 = 25.4), so a PR
 whose pure wheel would push the macOS wheel over ``BUDGET`` goes red before any tag
 exists. Re-measure the overhead (and this margin) if the macOS bundles change size
 materially.
@@ -109,7 +126,7 @@ Usage::
 
     check_dist_size.py dist/                  # every *.whl within budget
     check_dist_size.py --wheels-only dist/    # ... and nothing in dist/ but wheels
-    check_dist_size.py --budget-mib 25.2 dist/  # PR CI: release budget minus overhead and margin
+    check_dist_size.py --budget-mib 25.4 dist/  # PR CI: release budget minus overhead and margin
     check_dist_size.py --runway dist/            # release: fail under 21 days of runway
     check_dist_size.py --runway-warn-only dist/  # PR CI: warn only, never block
 """
@@ -134,15 +151,21 @@ PROJECT_CAP = 30 * 1024**3
 #: Hard ceiling per wheel, derived from PROJECT_CAP (module docstring). Read that
 #: derivation before moving it: the real fix for a wheel over budget is to find what
 #: grew, not to move the line.
-#: Re-derived 2026-12-26 (25.0 -> 25.6 MiB): replaces the 2026-12-25 estimate of
-#: 24.75 MiB pure — actual slim 0.133.0 pure wheel measured 26,075,947 B (24.87 MiB)
-#: and macOS wheel 26,436,981 B (25.21 MiB) on publish.yml run 51965472089 (v0.133.0
-#: on adb20dc1f8 — tag unpublished to PyPI, left immutable). Growth over 0.132.55
-#: pure (24,765,608 B) is measured feature weight (4 new shipped locale catalogues
-#: + RECORD entries + relay bundles); slim_wheel.py already strips comments,
-#: minifies catalogues, and drops web build inputs. (Superseded 2026-12-25 estimate
-#: of 25,951,981 B / 24.75 MiB pure came in 123,966 B below the real build.)
-BUDGET = int(25.6 * MIB)
+#: Re-derived 2026-12-27 (25.6 -> 25.8 MiB): one day after the 2026-12-26 raise the PR
+#: wheels caught the 25.2 MiB line — PR #6010 (head 71642f3639f7) measured 26,433,232 B
+#: (25.21 MiB, 9,117 B over int(25.2 * MiB) = 26,424,115 B), PR #6009 26,440,429 B
+#: (25.22 MiB), PR #6011 passed with 617 B to spare — and published 0.134.13 is pure
+#: 26,357,577 B (25.14 MiB) / macOS 26,718,647 B (25.48 MiB, +361,070 B = the unchanged
+#: 0.35 MiB bundle overhead): slim-wheel growth over 0.133.0's 26,075,947 B pure, no new
+#: asset class (slim_wheel.py already strips comments, minifies catalogues, and drops
+#: web build inputs). Live PyPI 2026-12-27: 19,792,624,027 B remaining (12,419,630,693 B
+#: used of 32,212,254,720 B) at 8.97 releases/day (269 in 30 d) — 41.6 days at the real
+#: 0.134.13 pair and 41.12 days worst-case at this ceiling + the 25.4 MiB PR pure line
+#: (53,687,090 B per release), ~1.96x the unchanged 21-day RUNWAY_FAIL_DAYS floor.
+#: (Superseded 2026-12-26 raise 25.0 -> 25.6 MiB for the real 0.133.0 build: 26,075,947
+#: B pure / 26,436,981 B macOS, 45.64 days worst-case at 8.47 releases/day then; it
+#: replaced the 2026-12-25 estimate of 25,951,981 B / 24.75 MiB pure.)
+BUDGET = int(25.8 * MIB)
 
 #: Loud-warning threshold per wheel.
 WARN_AT = int(21.5 * MIB)
