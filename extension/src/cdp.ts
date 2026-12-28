@@ -243,6 +243,38 @@ export async function cdp<T>(
   }
 }
 
+/**
+ * Dispatch a batch of keyboard events as ONE pipelined CDP round trip.
+ *
+ * Every `Input.dispatchKeyEvent` call is issued SYNCHRONOUSLY in array order
+ * before awaiting any reply, riding Chrome's ordered extension IPC channel, so
+ * strict key order is preserved while N keys cost one IPC round trip instead of
+ * N (measured on ProseMirror with history: serial await ~30.5 chars/s vs ~98.4
+ * chars/s pipelined). One `deadline(..., CDP_DEADLINE_MS, ...)` bounds the whole
+ * batch — per-key deadlines would each reset and never bound total batch time,
+ * which must stay inside the 25 s daemon `type` budget.
+ */
+export async function cdpInputBatch(
+  tabId: number,
+  events: Record<string, unknown>[],
+): Promise<void> {
+  if (events.length === 0) return;
+  await attach(tabId);
+  try {
+    const pending = events.map((params) =>
+      chrome.debugger.sendCommand({ tabId }, "Input.dispatchKeyEvent", params),
+    );
+    await deadline(
+      Promise.all(pending),
+      CDP_DEADLINE_MS,
+      `chrome.debugger.sendCommand(Input.dispatchKeyEvent batch x${events.length})`,
+    );
+  } catch (error) {
+    if (isStalled(error)) throw error;
+    throw new BridgeCommandError("internal", String(error));
+  }
+}
+
 chrome.debugger.onDetach.addListener((source) => {
   if (source.tabId !== undefined) attached.delete(source.tabId);
 });

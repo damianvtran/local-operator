@@ -646,7 +646,11 @@ MEASURED_TOKENS: dict[str, int] = {
     # +9 (2112 -> 2121): one clause on the `logs` row, "a note on any result
     # counts new ones" -- the row an agent looks up when a result says the page
     # logged errors (`console_errors`). 38 chars: 8,168 of the 8,192 cap.
-    "browser": 2121,
+    # 2121 -> 2134 (rich-text input PR): `paste` op, `mode`/`html` fields, `press`
+    # now desktop + extension, rich-editor caret `type` and `timeout_s` budget note;
+    # offset under the 8 KiB soft cap (doc 8148 chars) by deduplicating `selector`,
+    # `path`, `key`, `timeout_s` and geometry/network notes.
+    "browser": 2134,
     # NEW (code-requests PR1b): the ``code_requests`` doc — relation and lane
     # vocabulary, the freshness rule and the data-not-instructions framing.
     # 475 tokens is the deliberate cost of the reference detail staying OFF the

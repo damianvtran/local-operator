@@ -1000,6 +1000,8 @@ def test_every_action_degrades_without_cmux(monkeypatch) -> None:
         args: dict[str, Any] = {"action": action, "url": "https://x.y"}
         if action == "press":
             args["key"] = "Tab"
+        if action == "paste":
+            args.update(selector="#t", text="x")
         if action == "select":
             args.update(selector="#s", options=[0])
         if action == "hover":

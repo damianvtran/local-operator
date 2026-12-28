@@ -470,14 +470,21 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             ToolDocOp(op="click", blurb="Click a selector, snapshot ref, or a11y locator."),
             ToolDocOp(
                 op="type",
-                blurb="Type text, or a stored secret via 'secret_ref', into a field.",
+                blurb=(
+                    "Type text or a stored secret via 'secret_ref' into a field; "
+                    "inserts at caret in rich editors."
+                ),
             ),
             ToolDocOp(
                 op="press",
                 blurb=(
                     "One key chord (Control+K, e, Shift+Tab) to the owned page; "
-                    "selector= focuses first. Desktop app only."
+                    "selector= focuses first. Desktop and extension."
                 ),
+            ),
+            ToolDocOp(
+                op="paste",
+                blurb="Paste text= (and optional html=) at the caret into selector; rich editors.",
             ),
             ToolDocOp(
                 op="hover",
@@ -485,10 +492,7 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             ),
             ToolDocOp(
                 op="select",
-                blurb=(
-                    "Choose options by label/value or index in selector=; native or "
-                    "ARIA (desktop), extension native only. [] clears native multiples."
-                ),
+                blurb="Choose option(s) by label/value or index; ARIA on desktop only. [] clears native multiples.",
             ),
             ToolDocOp(
                 op="setvalue",
@@ -573,15 +577,11 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             "- 'download' saves what the page offers into this session's "
             "private dir; 'upload' attaches local files to a file input "
             "(both non-cmux).\n"
-            "- The geometry reads answer numbers, not pictures, bounded at the "
-            "source. A selector matching nothing is the typed element-not-found, "
-            "never an empty success.\n"
+            "- Geometry reads return bounded numbers; a selector miss is element_not_found, never empty success.\n"
             "- Tab ownership: 'tabs' lists every agent-driven tab including "
             "other sessions', and a redacted handle is "
             "not yours to drive.\n"
-            "- Network capture is the desktop app's host only: "
-            "'network_start', then 'network_read'. Bodies are opt-in per exact origin+path, into a "
-            "private file, never this transcript.\n"
+            "- Network capture (desktop host only): 'network_start', then 'network_read'. Bodies are opt-in per origin+path.\n"
             "- 'record_start'/'record_stop' make an MP4 (default AV1: QuickTime "
             "only); path= is approved first. width=/height= go together "
             "(area <= 3840x2160). A default clip over 64 MiB (32 in a scratchpad) "
