@@ -676,3 +676,55 @@ def test_the_mutating_tool_set_is_the_tool_cards_own_mutate_category() -> None:
         name for name, key in tool_card._TOOL_CATEGORY.items() if key == "tool.row.name_mutate"
     }
     assert mutate == set(MUTATING_TOOLS)
+
+
+def test_the_verify_clock_is_the_span_from_the_mark_to_the_closing_row() -> None:
+    """Persisted row times: the injected prompt's stamp to the closing summary's."""
+    rows = [
+        user("u"),
+        prose("a", "prose_final"),
+        tool("v1", "read"),
+        prose("n", "prose_narration"),
+        prose("c", "prose_final"),
+    ]
+    outline = outline_of(
+        rows,
+        marks=[VerificationMark("g", "a", 1000.0)],
+        row_times={"v1": 1002.0, "c": 1014.5},
+    )
+    verification = outline.turns[0].verification
+    assert verification is not None
+    assert verification.state == "verified"
+    assert verification.started_at == 1000.0
+    assert verification.ended_at == 1014.5, "the closing summary's own row time"
+
+
+def test_a_live_segment_has_no_end_stamp_yet() -> None:
+    """Live the span reads 'now' off the start: `ended_at` is unstated, not zero."""
+    rows = [user("u"), prose("a", "prose_final"), tool("v1", "read"), prose("w", "other_visible")]
+    outline = outline_of(
+        rows,
+        live_from="w",
+        marks=[VerificationMark("g", "a", 1000.0)],
+        row_times={"w": 1009.0},
+    )
+    verification = outline.turns[0].verification
+    assert verification is not None and verification.state == "live"
+    assert verification.started_at == 1000.0
+    assert verification.ended_at is None
+
+
+def test_a_stopped_segment_ends_at_the_last_row_it_got_out() -> None:
+    rows = [user("u"), prose("a", "prose_final"), tool("v1", "read"), user("u2")]
+    outline = outline_of(rows, marks=[VerificationMark("g", "a", 1000.0)], row_times={"v1": 1008.0})
+    verification = outline.turns[0].verification
+    assert verification is not None and verification.state == "stopped"
+    assert verification.ended_at == 1008.0
+
+
+def test_a_segment_with_no_row_times_states_no_span() -> None:
+    rows = [user("u"), prose("a", "prose_final"), tool("v1", "read"), prose("c", "prose_final")]
+    outline = outline_of(rows, marks=[VerificationMark("g", "a", 1000.0)])
+    verification = outline.turns[0].verification
+    assert verification is not None
+    assert verification.started_at == 1000.0 and verification.ended_at is None

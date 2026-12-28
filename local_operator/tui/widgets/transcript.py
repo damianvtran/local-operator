@@ -5687,15 +5687,31 @@ class FoldBarBlock(_SingleRowBarBlock):
         dim = bindings.style("fold.bar.time")
         facts = self._facts
         if self._kind == "verify":
-            # The gate's clock: the segment's summed call time, ticking on the
-            # running call while the host's check is still working (the same
-            # `_live_card` the run bars tick from). Live wears the accent and
-            # the partial glyph; settled is the dim column every bar's clock
-            # takes, so live and replay read the same number.
-            elapsed = facts.duration_s if facts is not None else None
-            live = getattr(self._verification, "state", "") == "live"
-            if self._live_card is not None and self._live_card.duration_s is not None:
-                elapsed = (elapsed or 0.0) + self._live_card.duration_s
+            # THE GATE'S CLOCK IS THE SPAN, not the calls it made: the injected
+            # prompt's own row stamp to the closing summary's. Summed call
+            # durations froze while the model thought, which is most of a check
+            # like this one, and a gate that made no call at all had no clock.
+            # Live the span has no end yet, so it reads "now" off the start
+            # stamp and ticks (1 Hz, the same timer the run bars use); settled
+            # it is the persisted end, so a replay shows the number the live
+            # view froze on. Live wears the accent and the partial glyph;
+            # settled is the dim column every bar's clock takes.
+            verification = self._verification
+            live = getattr(verification, "state", "") == "live"
+            started = getattr(verification, "started_at", None)
+            ended = getattr(verification, "ended_at", None)
+            elapsed: float | None = None
+            if started is not None:
+                if live:
+                    elapsed = max(0.0, time.time() - started)
+                elif ended is not None:
+                    elapsed = max(0.0, ended - started)
+            if elapsed is None:
+                # No row stamp to read (a host with no transcript to ask): the
+                # summed call time it always showed — truthful, just shorter.
+                elapsed = facts.duration_s if facts is not None else None
+                if self._live_card is not None and self._live_card.duration_s is not None:
+                    elapsed = (elapsed or 0.0) + self._live_card.duration_s
             clock = format_clock(elapsed) if elapsed is not None else ""
             if not clock:
                 return "", dim
@@ -5836,16 +5852,33 @@ class FoldBarBlock(_SingleRowBarBlock):
     # -- the live clock -------------------------------------------------------
 
     def _sync_clock(self) -> None:
-        """Run the 1 Hz repaint for as long as this bar reports a live call."""
-        if self._live_card is None or self._live_card.duration_s is None:
+        """Run the 1 Hz repaint for as long as this bar reads something live.
+
+        Two readings move on their own: a running call's clock (the run/sub
+        bars' ``◐ tool 12s``) and a live verify bar's span, which counts from
+        its injected prompt's stamp to NOW. The second needs no running call —
+        a gate between calls is still being worked on.
+        """
+        ticking = (
+            self._live_card is not None and self._live_card.duration_s is not None
+        ) or self._verify_ticks()
+        if not ticking:
             self._stop_clock()
             return
         if self._clock is None and self.is_running and self.is_mounted:
             self._clock = self.set_interval(LIVE_CLOCK_S, self._tick_clock)
 
+    def _verify_ticks(self) -> bool:
+        """Whether this is a live verify bar with a start stamp to count from."""
+        return (
+            self._kind == "verify"
+            and getattr(self._verification, "state", "") == "live"
+            and getattr(self._verification, "started_at", None) is not None
+        )
+
     def _tick_clock(self) -> None:
         """Repaint the ONE moving cell. No layout: the row is always one line."""
-        if self._live_card is None:
+        if self._live_card is None and not self._verify_ticks():
             self._stop_clock()
             return
         self._refresh_row()
@@ -9196,7 +9229,14 @@ class TranscriptView(ScrollableContainer):
         #: layer anchors the segment on the block it came after. Recorded by the
         #: live event path and by the replay projection alike, which is what
         #: makes the two derive the same segment.
-        self._verification_marks: list[tuple[str, TranscriptBlock | None]] = []
+        self._verification_marks: list[tuple[str, TranscriptBlock | None, float | None]] = []
+        #: Persisted epoch seconds for the rows in play, keyed by MESSAGE id
+        #: (what a transcript row is named). The verify clock is the span these
+        #: stamps give — the injected prompt's own row time to the closing
+        #: summary's — so a replay and the live view agree on it. Filled by the
+        #: resume/replay projection from the transcript, and by the live event
+        #: path with the wall-clock moment each row settled.
+        self._verification_times: dict[str, float] = {}
         #: The sticky-bottom state. A fresh transcript is at its own end.
         #: Named for the TAIL to keep it clear of ``_anchor_before``, which is
         #: about spacing neighbours and has nothing to do with scrolling.
@@ -10822,20 +10862,22 @@ class TranscriptView(ScrollableContainer):
         """Blocks in append order (live and finalized)."""
         return list(self._blocks)
 
-    def note_verification_marker(self, key: str) -> None:
+    def note_verification_marker(self, key: str, *, started_at: float | None = None) -> None:
         """Record a completion-gate injection that just landed in this view.
 
-        ``key`` is the injected row's own id (the segment's stable name). The
-        marker anchors on the block the prompt followed — the answer — because
-        the injected row itself is never painted. The careful walk skips the
-        pinned working line (it sits at the bottom, not where the prompt
-        arrived) and the spacing transients, so the anchor is the last row a
-        reader actually saw.
+        ``key`` is the injected row's own id (the segment's stable name).
+        ``started_at`` is the epoch second that row was written — its persisted
+        transcript time on a replay, the moment it was announced live — and is
+        what the verify clock counts from. The marker anchors on the block the
+        prompt followed — the answer — because the injected row itself is never
+        painted. The careful walk skips the pinned working line (it sits at the
+        bottom, not where the prompt arrived) and the spacing transients, so the
+        anchor is the last row a reader actually saw.
 
         Idempotent per ``key``: a reconnect that replays the same injection must
         not stack two segments into one turn.
         """
-        if any(existing == key for existing, _ in self._verification_marks):
+        if any(existing == key for existing, _, _ in self._verification_marks):
             return
         after: TranscriptBlock | None = None
         for block in reversed(self._blocks):
@@ -10843,14 +10885,37 @@ class TranscriptView(ScrollableContainer):
                 continue
             after = block
             break
-        self._verification_marks.append((key, after))
+        self._verification_marks.append((key, after, started_at))
         # The outline (and every bar cut from it) is derived, so a new marker
         # is a source change like any other.
         self._tool_fold.invalidate()
 
-    def verification_marks(self) -> tuple[tuple[str, TranscriptBlock | None], ...]:
+    def verification_marks(self) -> tuple[tuple[str, TranscriptBlock | None, float | None], ...]:
         """The completion-gate markers in arrival order (see above)."""
         return tuple(self._verification_marks)
+
+    def note_verification_times(self, times: Mapping[str, float]) -> None:
+        """Record persisted row stamps (message id -> epoch second) the clock reads.
+
+        Merged rather than replaced: a live turn stamps each row as it settles,
+        a replay hands over the transcript's own join for the whole window.
+        """
+        if not times:
+            return
+        changed = False
+        for key, value in times.items():
+            if not key or not isinstance(value, (int, float)):
+                continue
+            if self._verification_times.get(key) == float(value):
+                continue
+            self._verification_times[key] = float(value)
+            changed = True
+        if changed:
+            self._tool_fold.invalidate()
+
+    def verification_times(self) -> dict[str, float]:
+        """The persisted row stamps this view holds (see above)."""
+        return dict(self._verification_times)
 
     def conversation_started(self) -> bool:
         """Has this transcript any content that ENDS the empty state?
@@ -11067,8 +11132,10 @@ class TranscriptView(ScrollableContainer):
         # their ids; a cleared transcript resets both (a resumed session starts
         # folded the way a fresh one does).
         self._tool_fold.reset()
-        # The markers name blocks that were just removed: they go with them.
+        # The markers name blocks that were just removed: they go with them,
+        # and so do the row stamps they were timed against.
         self._verification_marks.clear()
+        self._verification_times.clear()
         # An insert settling into the transcript that just went away has no
         # reader to hold. `_reanchor_insert` would notice the anchor is
         # unparented and drop it anyway, but clearing at the source keeps the

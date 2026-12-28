@@ -6212,6 +6212,11 @@ class OperatorApp(App[None]):
         #: entries keep the historical by-text behaviour, limit included. Both
         #: in-tree sessions take the keyword, so no shipping path relies on it.
         self._pending_user_echoes = []
+        #: True from the moment a completion-gate injection is announced until
+        #: the operator types again or the turn retires: the host's check is
+        #: running inside this turn. Live-only state; a replay derives the same
+        #: segment from the marker itself.
+        self._verification_open = False
         #: Discovered skills by name, for the ``$skill`` composer prefix.
         #: ``None`` until the first submit or picker sync asks. Refreshed only
         #: when a cheap fingerprint says the skill tree changed -- see
@@ -8489,6 +8494,7 @@ class OperatorApp(App[None]):
     def _capture_sidebar_presentation(self) -> SessionPresentation:
         replay = PreparedReplay(
             view=self._transcript_view(),
+            entry_times=self._transcript_entry_times,
             _resume_results=self._resume_results,
             _resume_pending_head=self._resume_pending_head,
             _resume_pending_tail=self._resume_pending_tail,
@@ -8871,7 +8877,9 @@ class OperatorApp(App[None]):
                     )
                 succeeded = True
                 return source, cached
-            replay = PreparedReplay()
+            replay = PreparedReplay(
+                entry_times=lambda ids: OperatorApp._entry_times_from(session, ids)
+            )
             welcome: WelcomeView | None = None
             revision = source.presentation_revision
             if refresh and not source.draft.following_tail and source.draft.scroll_anchor_id:
@@ -38059,6 +38067,7 @@ class OperatorApp(App[None]):
         ``failed`` carries the outcome where the caller HAS it (the composer's
         worker does, in-process); `None` means "leave the mark alone".
         """
+        self._verification_open = False
         if self._status is None:
             return
         if not session.outcome_is_synchronous and bool(getattr(session, "is_streaming", False)):
@@ -65297,8 +65306,13 @@ class OperatorApp(App[None]):
             # explicit "unavailable" so the segment's absence reads as that,
             # not as "free".
             cost_text = "$—"
+        # The turn is over: whatever verification segment the completion gate
+        # opened inside it is closed for the band's word too (the fold settles
+        # the bar from its own rows).
+        self._verification_open = False
         self._status.update(
             streaming=False,
+            verifying=False,
             # ONE write carrying both the run state and the outcome — see the
             # note at the top of this handler, where `owes_outcome` is captured
             # and the R8 reasoning behind it is stated. `None` means "leave the
@@ -66944,6 +66958,7 @@ class OperatorApp(App[None]):
             return
         # A real prompt (a steer included) ends any verification segment the
         # completion gate had open: the band is back to the operator's turn.
+        self._verification_open = False
         if self._status is not None:
             self._status.update(verifying=False)
         block = UserBlock(message.prompt, message.image_count)
@@ -66962,9 +66977,62 @@ class OperatorApp(App[None]):
         runs instead of the generic "working".
         """
         if key:
-            self._transcript_view().note_verification_marker(key)
+            # `started_at` is the live side of the verify clock: the persisted
+            # row stamp a replay reads does not exist yet (the transcript writes
+            # the row when the turn's messages are persisted), so the moment the
+            # row was announced is the stamp — the same instant, to the second.
+            self._transcript_view().note_verification_marker(key, started_at=time.time())
+        self._verification_open = True
         if self._status is not None:
             self._status.update(verifying=True)
+
+    def _transcript_entry_times(self, ids: Iterable[str]) -> dict[str, float]:
+        """``{row id: epoch second}`` for transcript rows of the CURRENT session."""
+        return self._entry_times_from(self._session, ids)
+
+    @staticmethod
+    def _entry_times_from(session: Any, ids: Iterable[str]) -> dict[str, float]:
+        """``{row id: epoch second}`` for transcript rows, from the session's own record.
+
+        The verify clock is the span the transcript recorded — the injected
+        prompt's row time to the closing summary's — so a replay shows the
+        number the live view watched. Two sources, one answer: an attached
+        viewer is served the owner's ``{entry id: ts}`` join, and an in-process
+        session hands over its transcript's own lookup. A host with neither (a
+        reduced embedder, a pilot fake) answers ``{}`` — the clock then reads
+        "unstated" rather than a number nobody recorded.
+        """
+        if session is None:
+            return {}
+        wanted = [str(row_id) for row_id in ids if row_id]
+        if not wanted:
+            return {}
+        accessor = getattr(session, "history_entry_times", None)
+        if callable(accessor):
+            try:
+                served = accessor()
+            except Exception:  # noqa: BLE001 — an old owner is an unstated clock
+                served = None
+            if isinstance(served, dict) and served:
+                return {
+                    str(key): float(value)
+                    for key, value in served.items()
+                    if isinstance(value, (int, float)) and str(key) in set(wanted)
+                }
+        store = getattr(session, "transcript", None)
+        lookup = getattr(store, "entry_times_for", None)
+        if callable(lookup):
+            try:
+                found = lookup(wanted)
+            except Exception:  # noqa: BLE001 — the transcript is a side channel here
+                found = None
+            if isinstance(found, dict):
+                return {
+                    str(key): float(value)
+                    for key, value in found.items()
+                    if isinstance(value, (int, float))
+                }
+        return {}
 
     @staticmethod
     def _echo_message_id(prompt: Callable[..., Any]) -> str:
@@ -67312,6 +67380,13 @@ class OperatorApp(App[None]):
         # called a tool. Idempotent: a `reasoning_end` already retired it.
         self._retire_reasoning_block()
         view = self._transcript_view()
+        if self._verification_open and message.message_id:
+            # The verify clock's END stamp: the moment this row settled, kept
+            # under its message id. A replay reads the same number from the
+            # transcript's own row time; live there is no row yet (the turn's
+            # messages are written when they are persisted), so the wall clock
+            # at settle is the stamp. The outline picks the closing summary's.
+            view.note_verification_times({message.message_id: time.time()})
         if message.retract_inline_ui and not message.text.strip():
             self._clear_streaming_segments()
             self._refresh_working_activity()

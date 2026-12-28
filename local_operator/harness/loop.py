@@ -1158,6 +1158,31 @@ def _is_harness_wall_notice_message(msg: AgentMessage) -> bool:
     return text.startswith(_HARNESS_WALL_NOTICE_PREFIXES)
 
 
+def _announces_user_start(msg: AgentMessage) -> bool:
+    """Whether a drained follow-up must be announced as a user ``MessageStartEvent``.
+
+    The session announces the user rows IT drains — the opening prompt and each
+    steering message — but a follow-up supplied by ``get_follow_up_messages``
+    (the completion gate's continuations, a todo/project continuation) is
+    folded into the context here with no announcement at all. A front end that
+    reacts to an injected row STRUCTURALLY (the TUI's verification segment) then
+    never hears about it live, while a replay of the same transcript sees the
+    row: the two surfaces disagree about the same turn.
+
+    Only the harness-stamped rows are announced. An injected row is never
+    painted as the operator's words — every surface reads that from the stamp —
+    so announcing it adds no bubble and gives the surfaces the one signal they
+    cannot derive: the row arrived, and this is its family. A follow-up nobody
+    stamped (a composed continuation prompt) keeps the historical silence, which
+    is the live/replay tolerance the replay recognisers already cover.
+    """
+    if not isinstance(msg, Message) or msg.role != "user":
+        return False
+    from local_operator.harness.rows import is_harness_injection
+
+    return is_harness_injection(msg)
+
+
 _FILE_MUTATION_TOOL_NAMES = frozenset({"write", "write_file", "edit", "edit_file"})
 _COMPUTE_LOOP_TOOL_NAMES = frozenset({"bash", "shell", "eval"})
 #: Cumulative fruitless passive wait duration thresholds (seconds) for the
@@ -7672,6 +7697,16 @@ class AgentLoop:
                         return
                     source_photos.clear()
                     pending = [m for _, m in late]
+                    # A FOLLOW-UP the harness stamped is announced like the
+                    # user rows the session drains itself (a prompt, a steer):
+                    # one `MessageStartEvent`, no pair — an injected row is
+                    # never painted or streamed, and the end event is the
+                    # assistant's. The gate's continuations arrive this way, so
+                    # without this the live transcript never learns the host's
+                    # verification segment started.
+                    for tag, drained in late:
+                        if tag == "follow-up" and _announces_user_start(drained):
+                            yield MessageStartEvent(message=drained)
                     has_more_tool_calls = True
                     continue
                 if (

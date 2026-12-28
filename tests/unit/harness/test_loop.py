@@ -1435,6 +1435,67 @@ async def test_follow_up_reenters_outer_loop():
 
 
 @pytest.mark.asyncio
+async def test_an_injected_follow_up_is_announced_as_a_user_message_start():
+    """The stamped follow-up's arrival is announced; an unstamped one stays silent.
+
+    A follow-up supplied by ``get_follow_up_messages`` is folded into the
+    context with no announcement — which is right for a composed continuation
+    prompt nobody may paint, and was WRONG for the completion gate's stamped
+    continuation: the live TUI never learned the host's verification segment
+    started, while a replay of the same transcript saw the row (review
+    round 1, BLOCKER B1). Announced like the session's own steering rows: one
+    ``MessageStartEvent`` for the row, no end event (nothing streams).
+    """
+    from local_operator.compaction.cutpoint import (
+        COMPLETION_GATE_INJECTION_KIND,
+        INJECTION_KIND_KEY,
+        RENDERED_INJECTION_KEY,
+    )
+
+    gate = Message.user(
+        "=== FINAL EVIDENCE-GROUNDED VERIFICATION (HOST-COMPUTED GROUND TRUTH) ===",
+        provider_payload={
+            RENDERED_INJECTION_KEY: True,
+            INJECTION_KIND_KEY: COMPLETION_GATE_INJECTION_KIND,
+        },
+    )
+    plain = Message.user("one more thing")
+    follow_ups = [[gate, plain], []]
+    stream = ScriptedStream(
+        [
+            [StreamTextDelta(delta="first"), StreamEndEvent(stop_reason="stop")],
+            [StreamTextDelta(delta="second"), StreamEndEvent(stop_reason="stop")],
+        ]
+    )
+
+    async def get_follow_ups():
+        return follow_ups.pop(0) if follow_ups else []
+
+    context = LoopContext(tools=[])
+    config = make_config(stream, get_follow_up_messages=get_follow_ups)
+    events = [
+        event
+        for event in await _collect(AgentLoop().run([Message.user("go")], context, config, None))
+    ]
+
+    announced = [
+        event.message.id
+        for event in events
+        if isinstance(event, MessageStartEvent)
+        and isinstance(event.message, Message)
+        and event.message.role == "user"
+    ]
+    assert announced == [gate.id], "only the harness-stamped follow-up is announced"
+    assert plain.id not in announced
+    # Both rows still reached the context — the announcement is a signal, not a filter.
+    assert {m.id for m in context.messages if isinstance(m, Message)} >= {gate.id, plain.id}
+
+
+async def _collect(async_iter):
+    return [event async for event in async_iter]
+
+
+@pytest.mark.asyncio
 async def test_todo_reminder_follow_up_reenters_and_stays_invisible():
     """The todo continuation guardrail, at the loop's own boundary.
 

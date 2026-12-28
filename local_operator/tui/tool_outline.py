@@ -51,7 +51,7 @@ answer simply has not arrived yet.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal, NamedTuple
 
@@ -212,10 +212,16 @@ class VerificationMark:
     (the answer the gate followed); ``key`` is the injected row's own id, which
     names the segment in bar keys. The injected prompt itself is never a row —
     no surface paints it — so the segment is anchored on the row it followed.
+
+    ``started_at`` is the epoch second the injected row was written, when the
+    surface knows it: the persisted transcript row's own ``ts`` on a replay, the
+    moment the row was announced live. ``None`` when neither exists (a reduced
+    host with no transcript to ask), which reads as "unstated" — never as zero.
     """
 
     key: str
     after: str
+    started_at: float | None = None
 
 
 #: What the verify bar may hide: the gate's calls and EVERY prose row it
@@ -261,6 +267,12 @@ class Verification:
     state: VerifyState
     #: Stopped by the operator: their own message follows the segment.
     by_user: bool
+    #: Epoch second the injected prompt was written (see :class:`VerificationMark`).
+    started_at: float | None = None
+    #: Epoch second the segment's last row (the closing summary, when the gate
+    #: wrote one) was written. ``None`` while the turn is live, so the clock
+    #: reads "now" and ticks; fixed once the segment settles.
+    ended_at: float | None = None
 
     @property
     def coverable(self) -> tuple[str, ...]:
@@ -351,6 +363,7 @@ def outline_of(
     live_from: str | None = None,
     *,
     marks: Sequence[VerificationMark] = (),
+    row_times: Mapping[str, float] | None = None,
 ) -> Outline:
     """Derive the outline. Pure: the same rows always give the same outline.
 
@@ -363,12 +376,21 @@ def outline_of(
     anchor is not among ``records`` — a page seam above the loaded window — is
     skipped: the segment is then simply unknown and the turn renders the way it
     always did.
+
+    ``row_times`` is ``{row id: epoch second}`` for whichever rows the surface
+    can stamp with the PERSISTED transcript time (the transcript's own record of
+    when each row was written). The verify clock is the span those stamps give —
+    injected prompt to closing summary — so a replay and the live view that
+    watched the same turn agree on it, and a gate that made no call at all still
+    has a clock. A row absent from the map is unstated: the segment then has no
+    span (never a fabricated one).
     """
     rows = tuple(records)
     live_index = next((i for i, row in enumerate(rows) if row.id == live_from), None)
+    times = row_times or {}
     return Outline(
         turns=tuple(
-            _turn_of(rows, start, end, live_index, marks) for start, end in _turn_spans(rows)
+            _turn_of(rows, start, end, live_index, marks, times) for start, end in _turn_spans(rows)
         )
     )
 
@@ -524,6 +546,7 @@ def _verification_of(
     body_start: int,
     live: bool,
     marks: Sequence[VerificationMark],
+    row_times: Mapping[str, float],
 ) -> tuple[Verification | None, int | None]:
     """The turn's verification segment and where it starts in ``body``.
 
@@ -567,6 +590,16 @@ def _verification_of(
         for row in segment
         if row.kind == "tool" and row.state == "success" and row.tool_name in MUTATING_TOOLS
     )
+    # THE CLOCK IS THE SPAN THE TRANSCRIPT RECORDED. `started_at` is the injected
+    # row's own stamp; the end is the closing summary's (or, for a segment the
+    # operator cut short, the last row it got out). Live the end is not written
+    # yet, so it stays `None` and the bar reads "now" — ticking off the same start.
+    started_at = mark.started_at
+    ended_at: float | None = None
+    if state != "live":
+        closing = prose[-1] if state == "verified" else (segment[-1] if segment else None)
+        if closing is not None:
+            ended_at = row_times.get(closing.id)
     return (
         Verification(
             key=mark.key,
@@ -576,6 +609,8 @@ def _verification_of(
             edits=edits,
             state=state,
             by_user=by_user,
+            started_at=started_at,
+            ended_at=ended_at,
         ),
         segment_start - body_start,
     )
@@ -587,13 +622,16 @@ def _turn_of(
     end: int,
     live_index: int | None,
     marks: Sequence[VerificationMark] = (),
+    row_times: Mapping[str, float] | None = None,
 ) -> Turn:
     span = rows[start:end]
     anchor = span[0] if span[0].kind == "user" else None
     body = span[1:] if anchor is not None else span
     body_start = start + (1 if anchor is not None else 0)
     live = live_index is not None and start <= live_index < end
-    verification, segment_at = _verification_of(rows, start, end, body_start, live, marks)
+    verification, segment_at = _verification_of(
+        rows, start, end, body_start, live, marks, row_times or {}
+    )
     # The answer is the LAST final-prose row BEFORE a verification segment: an
     # earlier one is prose the turn went on after, so it is a node (and a run
     # splitter) like any other -- and once the host ran a gate, the gate's own

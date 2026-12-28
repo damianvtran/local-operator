@@ -665,12 +665,12 @@ class ToolFoldLayer:
         # holds (a page seam above the loaded window) is dropped here, which is
         # the fail-open direction: the turn then folds exactly as it always did.
         marks = [
-            VerificationMark(mark_key, anchor_id)
-            for mark_key, anchor_block in self._verification_marks()
+            VerificationMark(mark_key, anchor_id, started_at)
+            for mark_key, anchor_block, started_at in self._verification_marks()
             for anchor_id in [_row_id_of(anchor_block)]
             if anchor_id in by_id
         ]
-        outline = outline_of(rows, live_id, marks=marks)
+        outline = outline_of(rows, live_id, marks=marks, row_times=self._row_times(by_id))
         self._verify_rows = frozenset(
             row.id
             for turn in outline.turns
@@ -752,9 +752,27 @@ class ToolFoldLayer:
         self._row_depth = depths
         self._reconcile(plans, feet)
 
-    def _verification_marks(self) -> tuple[tuple[str, TranscriptBlock | None], ...]:
+    def _verification_marks(self) -> tuple[tuple[str, TranscriptBlock | None, float | None], ...]:
         """The completion-gate markers the view recorded, in arrival order."""
         return tuple(self._view.verification_marks())
+
+    def _row_times(self, by_id: dict[str, TranscriptBlock]) -> dict[str, float]:
+        """``{row id: epoch second}`` for the rows the view holds a stamp for.
+
+        The view keys its stamps by the MESSAGE id (what a transcript row is
+        named); an outline row is named ``<message id>:<part>``. The join is
+        made here, where both vocabularies are in hand (`by_id` is the outline's
+        own row map).
+        """
+        times = self._view.verification_times()
+        if not times:
+            return {}
+        stamped: dict[str, float] = {}
+        for row_id, block in by_id.items():
+            anchor = str(getattr(block, "navigation_anchor_id", "") or "")
+            if anchor and anchor in times:
+                stamped[row_id] = times[anchor]
+        return stamped
 
     def _receipt_members(self, blocks: list[TranscriptBlock]) -> set[int]:
         """The blocks a receipt bar stands for: their tools fold with it."""
@@ -903,7 +921,7 @@ class ToolFoldLayer:
                         default_open=False,
                         parent=None,
                         children=(),
-                        noanswer=False,
+                        noanswer=turn.died,
                         verification=verification,
                         seat_after=not verify_covered,
                     )

@@ -48,6 +48,20 @@ def _verify_bars(view: TranscriptView) -> list[FoldBarBlock]:
     return [bar for bar in _bars(view) if bar.kind == "verify"]
 
 
+def _bar_shape(bar: FoldBarBlock) -> tuple[str, bool, str]:
+    """A bar's kind, state and WORDS — the clock column excluded.
+
+    The clock is the one thing two live/replay derivations cannot agree on to
+    the millisecond (a live row is stamped at the moment it settled; a replay
+    reads the transcript's own stamp), and it has its own tests.
+    """
+    return (
+        bar.kind,
+        bar.expanded,
+        bar._row_name() + "|" + "".join(clause.text for clause in bar._clauses(80)),
+    )
+
+
 def _painted(block: AssistantBlock) -> list[str]:
     from textual.content import Content
 
@@ -277,7 +291,7 @@ async def test_live_and_replay_derive_the_same_verify_bar() -> None:
             AssistantMessageEnd(GATE_SUMMARY, stop_reason="stop", has_tool_calls=False)
         )
         await _settle(pilot)
-        live_bars = [(b.kind, b.expanded, b._build_row(120).plain) for b in _bars(view)]
+        live_bars = [_bar_shape(b) for b in _bars(view)]
         live_hidden = [
             b.display for b in view.blocks() if isinstance(b, (AssistantBlock, ToolCard))
         ]
@@ -287,7 +301,7 @@ async def test_live_and_replay_derive_the_same_verify_bar() -> None:
     async with app_replay.run_test(size=(120, 40)) as pilot:
         await _boot(pilot, app_replay)
         view = await _replay(pilot, app_replay, _gate_history())
-        replay_bars = [(b.kind, b.expanded, b._build_row(120).plain) for b in _bars(view)]
+        replay_bars = [_bar_shape(b) for b in _bars(view)]
         replay_hidden = [
             b.display for b in view.blocks() if isinstance(b, (AssistantBlock, ToolCard))
         ]
@@ -341,8 +355,10 @@ async def test_the_narration_toggle_never_hides_the_closing_summary(narration_hi
 
 
 @pytest.mark.asyncio
-async def test_a_live_verify_bar_ticks_the_running_call_in_the_accent_ink() -> None:
-    """The live clock is the accent reading `◐ 12s`, and the bar stays closed."""
+async def test_a_live_verify_bar_counts_the_span_in_the_accent_ink() -> None:
+    """The live clock is the accent reading `◐ 12s`: the span since the gate
+    prompt landed, ticking off the start stamp alone — no running call needed,
+    and a gate that made no call still has its clock."""
     import time as _time
 
     app = OperatorApp(lambda: _factory(FakeSession()))
@@ -357,13 +373,9 @@ async def test_a_live_verify_bar_ticks_the_running_call_in_the_accent_ink() -> N
         await pilot.pause()
         app.post_message(AssistantMessageEnd(ANSWER, stop_reason="stop", has_tool_calls=False))
         await _settle(pilot)
-        app.post_message(
-            UserMessageStart("gate prompt", 0, "g-live", injected=True, completion_gate=True)
-        )
-        await _settle(pilot)
-        card = ToolCard("call-live", "read", {"path": "x"})
-        view.append_block(card)
-        card._started = _time.monotonic() - 12.0
+        # The gate prompt landed twelve seconds ago (the view call the live
+        # announcer makes, with the same stamp).
+        view.note_verification_marker("g-live", started_at=_time.time() - 12.0)
         await _settle(pilot)
 
         (bar,) = _verify_bars(view)
@@ -389,3 +401,142 @@ async def test_the_verify_bar_stands_in_both_display_modes() -> None:
         assert [b.kind for b in bars] == ["verify"], bars
         assert bars[0].expanded is False
         assert bars[0]._build_row(120).plain.strip().startswith("▸ verified")
+
+
+class _TimedSession(FakeSession):
+    """A session that answers the transcript's own ``{entry id: ts}`` join."""
+
+    def __init__(self, times: dict[str, float]) -> None:
+        super().__init__()
+        self._entry_times = times
+
+    def history_entry_times(self) -> dict[str, float]:
+        return dict(self._entry_times)
+
+
+def _times(**pairs: float) -> dict[str, float]:
+    """Message id -> persisted row time; hyphens spelled as underscores."""
+    return {key.replace("_", "-"): value for key, value in pairs.items()}
+
+
+@pytest.mark.asyncio
+async def test_the_replayed_verify_clock_is_the_span_the_transcript_recorded() -> None:
+    """14.5 s from the gate row to the closing summary — not the 1.0 s of calls."""
+    session = _TimedSession(_times(g_1=1000.0, a_4=1014.5, a_1=990.0))
+    app = OperatorApp(lambda: _factory(session))
+    async with app.run_test(size=(120, 40)) as pilot:
+        await _boot(pilot, app)
+        view = await _replay(pilot, app, _gate_history())
+
+        (bar,) = _verify_bars(view)
+        text = bar._build_row(120).plain
+        assert "verified" in text
+        assert "14s" in text, text
+        assert "1.0s" not in text, "the clock is the span, not the summed call time"
+
+
+@pytest.mark.asyncio
+async def test_a_zero_call_gate_still_shows_its_clock() -> None:
+    """No call ran, so there is no call time — the span still times the check."""
+    history = [
+        _message("u-1", "user", "what does section 4 say?"),
+        _message("a-1", "assistant", ANSWER),
+        _message(
+            "g-1",
+            "user",
+            "=== FINAL EVIDENCE-GROUNDED VERIFICATION (HOST-COMPUTED GROUND TRUTH) ===",
+            provider_payload={
+                "harness_injected": True,
+                "harness_injection_kind": "completion_gate",
+            },
+        ),
+        _message("a-4", "assistant", GATE_SUMMARY),
+    ]
+    session = _TimedSession(_times(g_1=2000.0, a_4=2004.0))
+    app = OperatorApp(lambda: _factory(session))
+    async with app.run_test(size=(120, 40)) as pilot:
+        await _boot(pilot, app)
+        view = await _replay(pilot, app, history)
+
+        (bar,) = _verify_bars(view)
+        text = bar._build_row(120).plain
+        assert "verified" in text
+        assert "actions" not in text, "a gate that ran nothing states no count"
+        assert "4.0s" in text, text
+
+
+@pytest.mark.asyncio
+async def test_a_real_gate_follow_up_announces_itself_into_the_live_app() -> None:
+    """PRODUCER-LEVEL: the loop's own follow-up drain opens the live segment.
+
+    No hand-posted ``UserMessageStart``: a real ``AgentLoop`` runs two calls,
+    ``get_follow_up_messages`` hands back a gate-stamped ``Message.user`` at the
+    yield boundary, and the loop's events go through the real
+    ``EventController`` into a real ``OperatorApp``. The app must have noted the
+    marker and mounted the verify bar from that alone.
+    """
+    from local_operator.harness.loop import AgentLoop, LoopConfig, LoopContext
+    from local_operator.harness.types import Message as HarnessMessage
+    from local_operator.harness.types import ModelSpec, StreamEndEvent, StreamTextDelta
+    from local_operator.tui.events import EventController
+
+    gate = HarnessMessage.user(
+        "=== FINAL EVIDENCE-GROUNDED VERIFICATION (HOST-COMPUTED GROUND TRUTH) ===",
+        provider_payload={
+            "harness_injected": True,
+            "harness_injection_kind": "completion_gate",
+        },
+    )
+    queue: list[list[Any]] = [[gate]]
+
+    async def get_follow_ups() -> list[Any]:
+        return queue.pop(0) if queue else []
+
+    turns = [
+        [StreamTextDelta(delta=ANSWER), StreamEndEvent(stop_reason="stop")],
+        [StreamTextDelta(delta=GATE_SUMMARY), StreamEndEvent(stop_reason="stop")],
+    ]
+    seen: list[Any] = []
+
+    def stream_fn(request: Any, signal: Any) -> Any:
+        turn = turns[len(seen)]
+        seen.append(turn)
+
+        async def gen():
+            for event in turn:
+                yield event
+
+        return gen()
+
+    config = LoopConfig(
+        model=ModelSpec(provider="test", model_id="m"),
+        convert_to_llm=lambda messages: [m for m in messages if isinstance(m, HarnessMessage)],
+        stream_fn=stream_fn,
+        get_follow_up_messages=get_follow_ups,
+    )
+    session = FakeSession()
+    app = OperatorApp(lambda: _factory(session))
+    async with app.run_test(size=(120, 40)) as pilot:
+        await _boot(pilot, app)
+        controller = EventController(session, app)
+        app._controller = controller
+        context = LoopContext(tools=[])
+        async for event in AgentLoop().run(
+            [HarnessMessage.user("how long is the timeout?")], context, config, None
+        ):
+            controller._on_event(event)
+            await pilot.pause()
+        await _settle(pilot, 10)
+
+        view = app.query_one(TranscriptView)
+        (bar,) = _verify_bars(view)
+        assert bar.key == f"tf:verify:{gate.id}", "the loop's own row named the segment"
+        assert bar.expanded is False
+        assert "verified" in bar._build_row(120).plain
+        rows = view.blocks()
+        closing = next(
+            b for b in rows if isinstance(b, AssistantBlock) and b.text() == GATE_SUMMARY
+        )
+        assert closing.display is False, "the gate's closing paragraph is covered"
+        assert closing._fold_trace is True, "and painted as trace, not as an answer"
+        assert app._status is not None and app._status._verifying is False
