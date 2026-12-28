@@ -1,0 +1,147 @@
+"""Warm the HTTP dispatch state the first post-boot request would otherwise build.
+
+WHY THIS EXISTS. A fresh ``lop serve`` answers its first desktop-shape open with
+a one-off route stage (ASGI entry -> ``events()``) of 104-108 ms at host load
+30-37, against 0.8-8 ms for every later request (``LOP_OPEN_TRACE`` rows
+``desktop.events.route``; import-timing + stack probe on the same serve).
+The whole cost decomposed into exactly two cold firsts, both on the event loop:
+
+* ``fastapi`` builds an included router's dispatch cache lazily. On fastapi
+  0.143 (measured) the first request that walks past
+  ``desktop_sessions.router`` makes
+  ``fastapi.routing._IncludedRouter.effective_candidates`` construct an
+  ``_EffectiveRouteContext`` for every one of that router's 61 routes
+  (``_populate_api_route_state`` -> ``get_dependant`` -> ``analyze_param`` ->
+  one pydantic ``TypeAdapter`` per parameter), plus every included router the
+  matcher visits before it (routers 0..10, ~99 routes): ~78 ms measured.
+  fastapi 0.169 (what an unpinned ``pip``/``uv`` install resolves, and what the
+  installed ``lop`` tool runs) keeps the cheap candidate list in
+  ``effective_candidates()`` but defers each context to the first path match;
+  ``effective_route_contexts()`` is the generator that builds those contexts,
+  so the warm drains that (see ``warm_route_contexts``).
+* the first sync FastAPI dependency (every desktop router's ``require_desktop``)
+  runs through ``run_in_threadpool`` -> ``anyio.to_thread.run_sync`` ->
+  ``anyio._core._eventloop.get_async_backend()``, whose lazy
+  ``anyio._backends._asyncio`` import (plus its socket/stream closure) cost
+  31-45 ms on the loop.
+
+Both are pure ahead-of-time work with no request input. Warming them on the
+boot coordinator's background lane (never on the loop, never from a request)
+leaves the first request with cache hits only.
+
+GENERAL, NOT ROUTE-SPECIFIC. The route walk covers whatever routers the app
+has, in the order the matcher visits them, and duck-types fastapi's lazy cache
+methods (``effective_route_contexts()``, else ``effective_candidates()``); a
+router object without either is skipped, so the warm is a no-op on a FastAPI
+that builds eagerly. The anyio warm asks for the same backend name the loop
+sniffs (``asyncio``, which uvloop also reports).
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+from typing import Any
+
+logger = logging.getLogger(__name__)
+
+#: The anyio async-library name the server event loop resolves to: asyncio and
+#: uvloop both report ``"asyncio"`` to sniffio.
+_ASYNC_LIBRARY = "asyncio"
+
+
+def warm_threadpool_backend() -> None:
+    """Make anyio's asyncio worker-thread backend resident off the event loop.
+
+    Populates anyio's backend cache with the same module the first
+    ``anyio.to_thread.run_sync`` call (a FastAPI sync dependency's
+    ``run_in_threadpool``) would otherwise import on the loop.
+    """
+    from anyio._core._eventloop import get_async_backend
+
+    get_async_backend(_ASYNC_LIBRARY)
+
+
+def _app_routes(app: Any) -> tuple[Any, ...]:
+    router = getattr(app, "router", None)
+    routes = getattr(router, "routes", None)
+    return tuple(routes or ())
+
+
+def warm_route_contexts(app: Any, *, cancelled: threading.Event | None = None) -> int:
+    """Build fastapi's lazily built per-router dispatch cache for ``app``'s routers.
+
+    fastapi builds a route's ``_EffectiveRouteContext`` — its dependant and
+    parameter ``TypeAdapter``s — lazily, and which builder call performs that
+    work moved between releases: through 0.143 ``effective_candidates()`` itself
+    returns the built contexts; from 0.169 it returns cheap ``_RouteCandidate``
+    objects and defers each context to the first path match, while
+    ``effective_route_contexts()`` yields the built contexts on demand (both
+    generations expose it). Draining ``effective_route_contexts()``, and falling
+    back to ``effective_candidates()`` when that generator is absent, therefore
+    builds every route's context here instead of inside the first request on
+    either generation. Nested included routers found in the walk are built too.
+
+    Cooperative: ``cancelled`` is checked between routers so daemon shutdown is
+    not held up by the walk. A router whose build raises is left unbuilt — the
+    request path then builds it exactly as it did before.
+
+    Returns the number of router caches built.
+    """
+    built = 0
+    seen: set[int] = set()
+    pending: list[Any] = list(_app_routes(app))
+    while pending:
+        if cancelled is not None and cancelled.is_set():
+            break
+        node = pending.pop(0)
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        # 0.169+: force the per-candidate context build; 0.143: same cache as
+        # effective_candidates(), plus the nested routers it recurses into.
+        build_contexts = getattr(node, "effective_route_contexts", None)
+        build_candidates = getattr(node, "effective_candidates", None)
+        builder: Any = build_contexts if callable(build_contexts) else build_candidates
+        if not callable(builder):
+            continue
+        try:
+            built_state: Any = builder()
+            # effective_route_contexts() is a generator: draining it performs the
+            # per-route context build on fastapi 0.169+.
+            candidates: Any = list(built_state) if builder is build_contexts else built_state
+        except Exception:  # noqa: BLE001 — a warm-up must never be the failure
+            logger.debug("route-context warm skipped one router", exc_info=True)
+            continue
+        built += 1
+        # Same lazy cache family for the unmatched-path (404) lookup; empty on
+        # this app today, so the call is a list read.
+        build_low_priority = getattr(node, "effective_low_priority_routes", None)
+        if callable(build_low_priority):
+            try:
+                build_low_priority()
+            except Exception:  # noqa: BLE001 — a warm-up must never be the failure
+                logger.debug("route-context warm skipped low-priority routes", exc_info=True)
+        for candidate in candidates or ():
+            if callable(getattr(candidate, "effective_candidates", None)):
+                pending.append(candidate)
+    return built
+
+
+def warm_first_request_dispatch(app: Any, *, cancelled: threading.Event | None = None) -> None:
+    """Warm both first-request dispatch costs; called on a boot thread.
+
+    Each half is isolated: a failure in one never skips the other and never
+    raises, because a request that finds the warm incomplete simply builds the
+    same state itself.
+    """
+    try:
+        warm_threadpool_backend()
+    except Exception:  # noqa: BLE001 — a warm-up must never be the failure
+        logger.debug("threadpool backend warm unavailable at startup", exc_info=True)
+    if cancelled is not None and cancelled.is_set():
+        return
+    try:
+        warm_route_contexts(app, cancelled=cancelled)
+    except Exception:  # noqa: BLE001 — a warm-up must never be the failure
+        logger.debug("route-context warm unavailable at startup", exc_info=True)

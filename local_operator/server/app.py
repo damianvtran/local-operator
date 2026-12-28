@@ -308,7 +308,36 @@ async def _boot_warmup_coordinator(
         except Exception:  # noqa: BLE001 — a warm-up must never be the failure
             logger.debug("tunnel setup prewarm unavailable at startup", exc_info=True)
 
+    def _run_first_request_dispatch_warm() -> None:
+        if cancelled.is_set():
+            return
+        try:
+            from local_operator.server.utils.first_request_warm import (
+                warm_first_request_dispatch,
+            )
+
+            warm_first_request_dispatch(app, cancelled=cancelled)
+        except Exception:  # noqa: BLE001 — a warm-up must never be the failure
+            logger.debug("first-request dispatch warm unavailable at startup", exc_info=True)
+
     try:
+        # FIRST-REQUEST DISPATCH WARM, started NOW on its own background worker
+        # and not awaited ahead of any wave. The first desktop open after a
+        # daemon start pays fastapi's lazily built route contexts (~78 ms for
+        # routers 0..Desktop sessions) plus anyio's lazy worker-thread backend
+        # import (~31-45 ms) on the event loop; an immediate open beats the 0.25 s
+        # initial yield and the sidebar wait below, so only a job started here
+        # can land before it. One job on the 4-worker background lane alongside
+        # — never in front of — the serialized waves, so index prewarm, the
+        # library indexer and the desktop attach path are not delayed by it.
+        dispatch_warm: asyncio.Future[None] | None = None
+        if stagger_all:
+            try:
+                dispatch_warm = asyncio.get_running_loop().run_in_executor(
+                    executors.background, _run_first_request_dispatch_warm
+                )
+            except Exception:  # noqa: BLE001 — a warm-up must never be the failure
+                dispatch_warm = None
         # Initial yield + wait for any active first-paint hold to clear so
         # startup sidebar and `/events` opens get an uncontested GIL.
         if w1_delay > 0:
@@ -384,6 +413,8 @@ async def _boot_warmup_coordinator(
                 await _wait_for_paint_clear(paint_cap)
                 if not cancelled.is_set():
                     await run_background(executors, _run_tunnel_setup_warm)
+        if dispatch_warm is not None:
+            await dispatch_warm
     except asyncio.CancelledError:
         raise
     except Exception:  # noqa: BLE001 — boot warmups are strictly best-effort
