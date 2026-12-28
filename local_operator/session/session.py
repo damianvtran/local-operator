@@ -9365,6 +9365,7 @@ class Session:
         self._turn_warm_evidence_verify_has_admissions: bool = False
         self._turn_warm_evidence_verify_has_visual: bool = False
         self._turn_warm_evidence_verify_requests: int = 0
+        self._turn_warm_evidence_verify_rounds: int = 0
         self._turn_warm_evidence_verify_tool_calls: int = 0
         self._turn_skipped_verification_attempted: bool = False
         self._turn_in_skipped_verification: bool = False
@@ -25910,7 +25911,7 @@ class Session:
         return getattr(root, "_request_admission", None) is not None
 
     def _install_completion_check_budget(
-        self, max_requests: int, *, scope: str
+        self, max_requests: int, *, scope: str, enforce: bool = False
     ) -> tuple[ScopedRequestBudget, Callable[[], None]]:
         """Install one automatic completion check's request budget on the live turn.
 
@@ -25923,13 +25924,22 @@ class Session:
         (e.g. a benchmark worker with a deadline or spend limit, which must keep
         a check from eating the remaining allowance). Otherwise it only counts.
 
+        ``enforce=True`` is the ONE narrow exception, used by Step 2.35 warm
+        evidence verification (operator-approved 2026-12-28): that gate's own
+        prompt is a self-contained check that must stop on its own, and an
+        uncapped interactive gate ran 50-239 requests because its budget never
+        stopped anything. Its budget lives only while the gate is active —
+        installed at the clean-yield injection and uninstalled by
+        ``_finalize_active_warm_evidence_verify`` at the next gate yield or turn
+        end — so it bounds the gate, not the operator's own work.
+
         Without the cap, each check's once-per-turn latch is what prevents a
         nudge loop, so callers must set that latch before calling this.
         """
         budget = ScopedRequestBudget(
             max_requests,
             scope=scope,
-            enforced=self._run_explicitly_capped(),
+            enforced=enforce or self._run_explicitly_capped(),
         )
         return budget, self.install_scoped_request_budget(budget)
 
@@ -44771,6 +44781,7 @@ class Session:
         self._turn_warm_evidence_verify_has_admissions = False
         self._turn_warm_evidence_verify_has_visual = False
         self._turn_warm_evidence_verify_requests = 0
+        self._turn_warm_evidence_verify_rounds = 0
         self._turn_warm_evidence_verify_tool_calls = 0
         self._turn_skipped_verification_attempted = False
         self._turn_in_skipped_verification = False
@@ -45562,6 +45573,7 @@ class Session:
             self._warm_verify_completed_tool_calls += self._turn_warm_evidence_verify_tool_calls
         self._turn_in_warm_evidence_verify = False
         self._turn_warm_evidence_verify_requests = 0
+        self._turn_warm_evidence_verify_rounds = 0
         self._turn_warm_evidence_verify_tool_calls = 0
         return budget_hit
 
@@ -48848,12 +48860,26 @@ class Session:
 
     def _handle_active_warm_evidence_verify_yield(self) -> list[AgentMessage]:
         """Finalize Step 2.35 warm evidence verify or issue its 1-shot anti-rubber-stamp nudge."""
+        from local_operator.harness.completion_gate import (
+            WARM_EVIDENCE_VERIFY_MAX_ROUNDS,
+        )
+
         ledger = self._turn_artifact_ledger
         step_seq = int(getattr(ledger, "step_seq", 0) or 0) if ledger is not None else 0
         new_tool_calls = max(0, step_seq - self._turn_warm_evidence_verify_start_step_seq)
         self._turn_warm_evidence_verify_tool_calls = max(
             self._turn_warm_evidence_verify_tool_calls, new_tool_calls
         )
+
+        # Hard round bound (operator-approved 2026-12-28): the gate stops after
+        # WARM_EVIDENCE_VERIFY_MAX_ROUNDS clean-yield rounds whatever the nudge
+        # or the request budget would otherwise still allow. A round is one
+        # yield boundary the gate is active at: the reply to the gate prompt,
+        # then the optional 1-shot zero-tool nudge reply.
+        self._turn_warm_evidence_verify_rounds += 1
+        if self._turn_warm_evidence_verify_rounds >= WARM_EVIDENCE_VERIFY_MAX_ROUNDS:
+            self._finalize_active_warm_evidence_verify()
+            return []
 
         budget = self._turn_warm_evidence_verify_budget
         if budget is not None:
@@ -49310,7 +49336,9 @@ class Session:
 
         # Adaptive WEV budget: full 10 reqs on host anomalies; 4 reqs on clean
         # evidence (PLR < 2 only), auto-extending 4 -> 8 on a genuine mutation.
-        # Counting-only (enforced=False) on uncapped #5622 turns.
+        # ENFORCED on interactive turns too (operator-approved 2026-12-28): the
+        # gate's budget only counts while the gate is active, so it bounds the
+        # gate itself and stops the 50-239 request gates #5622 left uncapped.
         wev_initial_budget = (
             WARM_EVIDENCE_VERIFY_BUDGET_REQUESTS
             if has_host_anomaly
@@ -49319,6 +49347,7 @@ class Session:
         wev_budget, uninstall = self._install_completion_check_budget(
             wev_initial_budget,
             scope="warm-evidence-verify",
+            enforce=True,
         )
         self._turn_warm_evidence_verify_budget = wev_budget
         self._turn_warm_evidence_verify_uninstall = uninstall
@@ -49337,8 +49366,8 @@ class Session:
             attached_images or used_fallback_screen or any_visual_deliverable or gui_tool_calls > 0
         )
         self._turn_warm_evidence_verify_requests = 0
+        self._turn_warm_evidence_verify_rounds = 0
         self._turn_warm_evidence_verify_tool_calls = 0
-
         self._warm_evidence_verify_ran = True
         self._warm_verify_triggered = True
         self._warm_evidence_verify_images_attached += len(attached_images)

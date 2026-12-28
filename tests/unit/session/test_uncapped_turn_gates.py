@@ -6,6 +6,12 @@ calls refused a few requests later and gave up real work. These tests drive the
 real ``Session``, agent loop and ``SessionStreamFn`` admission path, with only
 the provider scripted, and pin both halves of the contract: an uncapped run is
 never limited, and a run its caller explicitly capped keeps the old limits.
+
+ONE operator-approved exception (S2, 2026-12-28): Step 2.35 warm evidence
+verification is a self-contained gate that must stop on its own — interactive
+gates had run 50-239 requests because their budget only counted — so its
+request budget is always enforced and it stops after ``WARM_EVIDENCE_VERIFY_MAX_ROUNDS``
+clean-yield rounds. The tests for that live at the end of this module.
 """
 
 from __future__ import annotations
@@ -71,14 +77,6 @@ _UNMET = "UNMET: a.txt must equal 42 -- holds 0\nUNMET: b.txt must equal 99 -- h
 GATES = [
     Gate("artifact-integrity-gate", 12, (("write", "broken.py"),)),
     Gate("visual-inspection-gate", 6, (("write", "chart.png"),)),
-    Gate(
-        "warm-evidence-verify",
-        10,
-        (("write", "notes.txt"), *_READS),
-        # Clean PLR>=2 turns clean-skip WEV with 0 LLM calls; an explicit
-        # skipped-verification admission trips the full 10-req anomaly gate.
-        draft="No tickets were booked, and no payment was submitted.",
-    ),
     Gate("contract-verify-repair", 12, (("write", "notes.txt"), *_READS), strategy="cold_critic"),
     Gate(
         "skipped-verification-gate",
@@ -539,3 +537,79 @@ def test_budgets_are_enforced_by_default() -> None:
     assert _scoped_budget_hit(budget) is True
     with pytest.raises(ScopedRequestBudgetExceeded):
         budget.admit("r2")
+
+
+# -- Step 2.35 warm evidence verify: the one bounded interactive gate (S2) -----
+
+#: Clean PLR>=2 turns clean-skip WEV with 0 LLM calls; an explicit
+#: skipped-verification admission trips the full 10-req anomaly gate.
+_WEV_GATE = Gate(
+    "warm-evidence-verify",
+    10,
+    (("write", "notes.txt"), *_READS),
+    draft="No tickets were booked, and no payment was submitted.",
+)
+
+
+@pytest.mark.asyncio
+async def test_interactive_warm_evidence_verify_gate_stops_at_its_budget(
+    tmp_path: Path, config_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Uncapped session or not, WEV's own request budget now HARD-STOPS the gate."""
+    del config_dir
+    run = GateRun(_WEV_GATE, tmp_path, monkeypatch)
+    await _assert_gate_still_enforced(run)
+    assert run.budget.enforced is True
+    # The enforced budget is bounded to the gate: uninstalled when it finalized.
+    assert run.session._scoped_request_budgets == []
+    assert run.session._turn_in_warm_evidence_verify is False
+
+
+def test_warm_evidence_verify_gate_stops_after_max_rounds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The gate never survives more than WARM_EVIDENCE_VERIFY_MAX_ROUNDS clean yields."""
+    from local_operator.harness.completion_gate import WARM_EVIDENCE_VERIFY_MAX_ROUNDS
+
+    assert WARM_EVIDENCE_VERIFY_MAX_ROUNDS >= 1
+    session = Session.__new__(Session)
+    uninstalled: list[bool] = []
+    session._turn_artifact_ledger = SimpleNamespace(step_seq=0)
+    session._turn_warm_evidence_verify_budget = ScopedRequestBudget(
+        4, scope="warm-evidence-verify", enforced=True
+    )
+    session._turn_warm_evidence_verify_uninstall = lambda: uninstalled.append(True)
+    session._turn_in_warm_evidence_verify = True
+    session._turn_warm_evidence_verify_start_step_seq = 0
+    session._turn_warm_evidence_verify_tool_calls = 0
+    session._turn_warm_evidence_verify_requests = 0
+    session._turn_warm_evidence_verify_rounds = 0
+    session._turn_warm_evidence_verify_nudge_sent = False
+    session._turn_warm_evidence_verify_allow_fast_exit = False
+    session._turn_warm_evidence_verify_has_visual = False
+    session._turn_warm_evidence_verify_has_struct_diff = False
+    session._turn_warm_evidence_verify_has_admissions = False
+    session._warm_verify_budget_hit = False
+    session._warm_verify_completed_requests = 0
+    session._warm_verify_completed_tool_calls = 0
+    session._has_queued_operator_steer = lambda: False  # type: ignore[method-assign]
+    session._completion_turn_ended_cleanly = lambda: True  # type: ignore[method-assign]
+    session._remaining_wall_s = lambda: 3600.0  # type: ignore[method-assign]
+    session._remaining_usd = lambda: 50.0  # type: ignore[method-assign]
+
+    # Round 1: a zero-tool reply earns the 1-shot anti-rubber-stamp nudge.
+    first = session._handle_active_warm_evidence_verify_yield()
+    assert len(first) == 1
+    assert session._turn_warm_evidence_verify_nudge_sent is True
+    assert session._turn_in_warm_evidence_verify is True
+    assert uninstalled == []
+
+    # Round 2 is the last: the gate finalizes and uninstalls its budget.
+    for _ in range(WARM_EVIDENCE_VERIFY_MAX_ROUNDS - 1):
+        later = session._handle_active_warm_evidence_verify_yield()
+        assert later == []
+        if not session._turn_in_warm_evidence_verify:
+            break
+    assert session._turn_in_warm_evidence_verify is False
+    assert uninstalled == [True]
+    assert session._turn_warm_evidence_verify_rounds == 0

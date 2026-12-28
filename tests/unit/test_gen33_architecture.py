@@ -567,8 +567,9 @@ async def test_gen33_p1_warm_evidence_verify_fast_exit_nudge_diff_images_and_ste
     assert len(installed_budgets) == 1
     assert installed_budgets[0].scope == "warm-evidence-verify"
     assert installed_budgets[0].max_requests == 10
-    # Uncapped #5622 session: budget MUST be counting-only (enforced=False)!
-    assert installed_budgets[0].enforced is False
+    # Uncapped #5622 session: WEV is the one gate whose budget is ENFORCED anyway
+    # (S2, operator-approved 2026-12-28) — it bounds the gate, not the turn's work.
+    assert installed_budgets[0].enforced is True
     tel_n = s_nudge.completion_verification_telemetry
     assert tel_n["warm_evidence_verify_ran"] is True
     assert tel_n["warm_evidence_verify_fast_exit"] is False

@@ -2945,6 +2945,14 @@ WARM_EVIDENCE_VERIFY_FAST_EXIT_READ_CHECKS = 2
 WARM_EVIDENCE_VERIFY_MAX_INITIAL_IMAGES = 2
 #: Maximum wall-clock seconds spent on host pre-render before Step 2.35 warm verify.
 WARM_EVIDENCE_VERIFY_PREFLIGHT_BUDGET_S = 25.0
+#: Hard cap on clean-yield gate rounds for Step 2.35 warm verify, ENFORCED for
+#: interactive turns too (operator-approved 2026-12-28). A "round" is one
+#: clean-yield boundary the gate is active at: the model's reply to the gate
+#: prompt (round 1) and its 1-shot zero-tool nudge reply (round 2). The gate
+#: never survives a third yield. Together with the enforced request budget this
+#: makes the gate strictly bounded — interactive gates previously ran 50-239
+#: requests because their budget only counted (``enforced=False``).
+WARM_EVIDENCE_VERIFY_MAX_ROUNDS = 2
 
 #: Minimum remaining wall-clock headroom (seconds) required for Early-Surrender detection.
 EARLY_SURRENDER_MIN_WALL_S = 600.0
