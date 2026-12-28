@@ -42,6 +42,7 @@ from local_operator.server.utils.desktop_auth import DesktopAuth
 from local_operator.server.utils.desktop_commands import command_catalogue
 from local_operator.server.utils.desktop_sessions import facade_of
 from local_operator.server.utils.executors import run_interactive
+from local_operator.server.utils.lazy_import import import_off_loop
 from local_operator.slash_commands import slash_command_for
 from local_operator.stat_cache import StatFileCache, StatSig, clone_json, stat_sig
 
@@ -1457,8 +1458,14 @@ async def _read_skills(
     ``name`` resolves through the runtime's closed ``skill://`` resolver, never
     through a caller-supplied path.
     """
-    from local_operator.skills import discover_skills
-    from local_operator.skills.api import resolve_skill_url, roots_fingerprint
+    # Both imports are deferred onto a worker thread: `local_operator.skills`
+    # is not on the boot import graph and its first import is ~2 s under load,
+    # and this read is on the composer's new-chat path.
+    skills_mod = await import_off_loop("local_operator.skills")
+    skills_api = await import_off_loop("local_operator.skills.api")
+    discover_skills = skills_mod.discover_skills
+    resolve_skill_url = skills_api.resolve_skill_url
+    roots_fingerprint = skills_api.roots_fingerprint
 
     roots_key = tuple(os.fspath(r) for r in roots)
     cfg_key = os.fspath(config_dir) if config_dir is not None else None
@@ -1485,10 +1492,9 @@ async def _read_skills(
             desktop_skills_mod: Any = None
             if config_dir is not None:
                 from local_operator.server.utils import desktop_skills as _ds
-                from local_operator.skills.api import ecosystem_skill_roots
 
                 desktop_skills_mod = _ds
-                eco_roots = tuple(ecosystem_skill_roots())
+                eco_roots = tuple(skills_api.ecosystem_skill_roots())
                 eco_key = tuple(os.fspath(r) for r in eco_roots)
             home_key = os.fspath(pathlib.Path.home())
             full_key = (roots_key, cfg_key, home_key, eco_key, fingerprint, links_sig)
@@ -1627,7 +1633,9 @@ async def skills(
     conversation folder. ``cwd`` WINS when both are sent: the explicit folder
     beats the one implied by a conversation.
     """
-    from local_operator.skills import default_skill_roots
+    # Deferred import, resolved off the event loop: the composer asks for this
+    # vocabulary before a session exists, and the first import is ~2 s under load.
+    skills_mod = await import_off_loop("local_operator.skills")
 
     # READ: every row here comes from a folder on DISK (the roots are discovered
     # locally and resolved by the in-process resolver), so a silent owner must
@@ -1653,7 +1661,7 @@ async def skills(
         # ``default_skill_roots``, so the call matches its current signature;
         # the owned-reader lock (``config_dir``) stays on the SCAN path, which
         # is ours.
-        roots = default_skill_roots(pathlib.Path(folder))
+        roots = skills_mod.default_skill_roots(pathlib.Path(folder))
         return reply(
             {
                 "data": await _read_skills(
@@ -1669,7 +1677,7 @@ async def skills(
         facade_of(bridge)
         assert bridge.remote is not None
         cwd = bridge.remote.frontend_state.cwd
-        roots = default_skill_roots(pathlib.Path(cwd))
+        roots = skills_mod.default_skill_roots(pathlib.Path(cwd))
         return reply(
             {
                 "data": await _read_skills(

@@ -514,10 +514,15 @@ async def test_boot_warmup_coordinator_respects_paint_holds_and_serializes_waves
         assert stop is cancelled
         events.append(("wave2:import_picker", threading.current_thread().name))
 
+    def fake_warm_tunnel_setup() -> None:
+        events.append(("wave2:tunnel_setup", threading.current_thread().name))
+
     from local_operator.harness_import.service import HarnessImportService
+    from local_operator.server.routes import desktop_tunnel_setup
 
     monkeypatch.setattr(app_module, "desktop_posture", lambda: SimpleNamespace(enabled=desktop))
     monkeypatch.setattr(HarnessImportService, "warm_browse", warm_imports)
+    monkeypatch.setattr(desktop_tunnel_setup, "warm_import", fake_warm_tunnel_setup)
     monkeypatch.setattr(inbox_items, "warm_shared_project_registry", fake_warm_projects)
     monkeypatch.setattr(tokens, "_ENCODING", None)
     monkeypatch.setattr(tokens, "_ENCODING_FAILED", False)
@@ -585,7 +590,7 @@ async def test_boot_warmup_coordinator_respects_paint_holds_and_serializes_waves
             "wave2:bytecode",
             "wave2:index_prewarm",
             "wave2:library_indexer",
-        ] + (["wave2:import_picker"] if desktop else [])
+        ] + (["wave2:import_picker", "wave2:tunnel_setup"] if desktop else [])
         for label, thread_name in events:
             if label != "wave2:index_prewarm":
                 assert thread_name.startswith("lop-io-bg"), (label, thread_name)

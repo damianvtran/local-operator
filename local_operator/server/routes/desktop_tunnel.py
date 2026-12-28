@@ -29,6 +29,7 @@ from fastapi import APIRouter, Depends
 from local_operator.server.desktop import require_desktop
 from local_operator.server.models.schemas import CRUDResponse
 from local_operator.server.routes.desktop_sessions import reply
+from local_operator.server.utils.lazy_import import import_off_loop
 
 router = APIRouter(tags=["Desktop tunnel"], dependencies=[Depends(require_desktop)])
 
@@ -45,7 +46,9 @@ async def tunnel_state() -> CRUDResponse[Any]:
     """
     # Imported per request, not at module scope, for the reason
     # ``routes/auth.py`` gives: the report pulls the tunnel gateway (PyJWT,
-    # httpx) onto every ``lop serve`` boot (backend load report B-F10).
-    from local_operator.tunnels import report
+    # httpx) onto every ``lop serve`` boot (backend load report B-F10). Off the
+    # event loop because the first such import is seconds under load (2.6 s
+    # measured) and this route is polled on open.
+    report = await import_off_loop("local_operator.tunnels.report")
 
     return reply(await report.local_payload())

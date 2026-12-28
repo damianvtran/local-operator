@@ -561,7 +561,7 @@ def test_a_repoint_plan_renders_the_primary_action(tmp_path, monkeypatch, local)
         "remedy": "A newer sign-in to the same Radient account is already on this device.",
     }
 
-    result = routes._contract(plan, local=local)
+    result = routes._contract(plan, local=local, setup=setup)
 
     assert result["blocked_on"] == "repoint"
     assert result["remedy"]["kind"] == "run"
@@ -659,7 +659,9 @@ async def test_the_desktop_poll_and_run_repoint_a_dead_pin(desktop, upstream, mo
 def test_each_new_step_maps_to_its_remedy_kind(monkeypatch, step, blocked_on, kind, has_url):
     monkeypatch.setattr(setup, "local_credential_choices", lambda: [])
     result = routes._contract(
-        {"step": step, "ready": False, "remedy": "sentence", "receipts": []}, local=True
+        {"step": step, "ready": False, "remedy": "sentence", "receipts": []},
+        local=True,
+        setup=setup,
     )
     assert result["blocked_on"] == blocked_on
     assert result["remedy"]["kind"] == kind
@@ -741,7 +743,9 @@ def test_setup_text_kinds_match_the_route(monkeypatch):
     monkeypatch.setattr(setup, "local_credential_choices", lambda: [])
     for step, kind in setup.STEP_REMEDY_KIND.items():
         result = routes._contract(
-            {"step": step, "ready": False, "remedy": "sentence", "receipts": []}, local=True
+            {"step": step, "ready": False, "remedy": "sentence", "receipts": []},
+            local=True,
+            setup=setup,
         )
         assert result["remedy"]["kind"] == kind, step
 
@@ -790,7 +794,7 @@ def test_no_remedy_text_on_a_graphical_surface_names_a_command(monkeypatch):
     kinds_seen = set()
     for plan in _plans():
         for local in (True, False):
-            result = routes._contract(dict(plan), local=local)
+            result = routes._contract(dict(plan), local=local, setup=setup)
             text = result["remedy"]["text"]
             kinds_seen.add(result["remedy"]["kind"])
             assert text and not _SHELL.search(text), (plan["step"], text)
@@ -824,7 +828,7 @@ def test_every_locale_keeps_the_plain_remedies_free_of_commands():
 def test_the_two_reported_steps_are_plain_and_actionable(monkeypatch, step):
     monkeypatch.setattr(setup, "local_credential_choices", lambda: [])
     plan = {"step": step, "ready": step == "stopped", "remedy": _POISON, "receipts": []}
-    result = routes._contract(plan, local=True)
+    result = routes._contract(plan, local=True, setup=setup)
     if step == "stopped":
         # The desktop's run button: `canRun` needs kind `run` and `ready`.
         assert result["remedy"]["kind"] == "run" and result["ready"] is True
@@ -864,3 +868,89 @@ async def test_a_posted_run_is_a_click_and_the_poll_never_applies(desktop, monke
     response = await client.post(PATH, json={"action": "run", "credential_id": 17})
     assert response.status_code == 200, response.text
     assert [call.get("resume_stopped") for call in seen] == [True]
+
+
+@pytest.mark.asyncio
+async def test_the_setup_runner_is_resolved_off_the_event_loop(desktop, monkeypatch):
+    """The setup routes resolve ``tunnels.setup`` via ``import_off_loop``.
+
+    The handler-level ``from local_operator.tunnels import setup`` this
+    replaces ran the whole closure (tunnel gateway, mobile daemon) on the event
+    loop on the first request (SIGUSR2 dump 2026-12-27: 10.2 s loop stall).
+    """
+    from local_operator.server.utils.lazy_import import import_off_loop as real_import
+
+    client, _app, _tmp = desktop
+    calls: list[str] = []
+
+    async def spy(name: str):
+        calls.append(name)
+        return await real_import(name)
+
+    plan = {
+        "step": "stopped",
+        "ready": True,
+        "verified": False,
+        "remedy": _POISON,
+        "receipts": [],
+        "credential_id": 17,
+    }
+    monkeypatch.setattr(routes, "import_off_loop", spy)
+    monkeypatch.setattr(setup, "observe_local", AsyncMock(return_value=plan))
+    monkeypatch.setattr(setup, "auto_reconnecting", lambda: False)
+    monkeypatch.setattr(setup, "local_credential_choices", lambda: [])
+
+    response = await client.get(PATH)
+    assert response.status_code == 200, response.text
+    assert response.json()["result"]["remedy"]["kind"] == "run"
+    assert calls == ["local_operator.tunnels.setup"]
+
+
+def test_the_route_imports_tunnels_setup_on_a_worker_thread_not_the_loop():
+    """Fresh interpreter: the module stays off the route's import graph, the
+    warm imports it, and ``_setup()`` resolves it on a worker thread."""
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    repo = Path(__file__).resolve().parents[3]
+    script = """
+import asyncio, sys, threading
+from local_operator.server.routes import desktop_tunnel_setup as routes
+
+assert "local_operator.tunnels.setup" not in sys.modules, (
+    "importing the route module pulled tunnels.setup onto the boot path"
+)
+routes.warm_import()
+assert "local_operator.tunnels.setup" in sys.modules, "warm_import did not import it"
+
+import local_operator.server.utils.lazy_import as lazy_import
+
+seen = {}
+real = lazy_import.importlib.import_module
+
+def recording_import(name, *args, **kwargs):
+    seen["thread"] = threading.get_ident()
+    seen["name"] = name
+    return real(name, *args, **kwargs)
+
+class _Recorder:
+    import_module = staticmethod(recording_import)
+
+lazy_import.importlib = _Recorder
+main_thread = threading.get_ident()
+module = asyncio.run(routes._setup())
+assert module is sys.modules["local_operator.tunnels.setup"]
+assert seen["name"] == "local_operator.tunnels.setup"
+assert seen["thread"] != main_thread, "tunnels.setup was imported on the event-loop thread"
+print("ok")
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        cwd=str(repo),
+        timeout=300,
+    )
+    assert proc.returncode == 0, proc.stderr[-3000:]
+    assert proc.stdout.strip().endswith("ok")

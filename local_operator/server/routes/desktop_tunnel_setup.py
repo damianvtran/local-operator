@@ -9,7 +9,9 @@ an explicit owner. Dropped responses must not abandon a blocking installation.
 from __future__ import annotations
 
 import asyncio
+import importlib
 from decimal import Decimal, InvalidOperation
+from types import ModuleType
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -28,6 +30,7 @@ from local_operator.owned_tasks import join_owned
 from local_operator.server.desktop import require_desktop
 from local_operator.server.models.schemas import CRUDResponse
 from local_operator.server.routes.desktop_sessions import reply
+from local_operator.server.utils.lazy_import import import_off_loop
 
 router = APIRouter(tags=["Desktop tunnel setup"], dependencies=[Depends(require_desktop)])
 # Client budgets include existing bounded upstream/probe/bundle/supervisor work,
@@ -39,6 +42,24 @@ RUN_DEADLINE_S = 900
 # off the tunnel gateway (the boot-time import graph is pinned in
 # `tests/unit/test_import_graph.py`). `test_desktop_tunnel_setup` holds them equal.
 _CONSOLE_URL = "https://console.radienthq.com/dashboard/tunnels"
+
+#: The setup runner's closure is heavy (``tunnels.report`` -> the tunnel gateway,
+#: PyJWT + Starlette; ``mobile.install`` -> the mobile daemon) and stays off the
+#: boot import graph. Resolved with ``import_off_loop`` so the first request
+#: never imports it on the event loop (SIGUSR2 dump 2026-12-27: 10.2 s watchdog
+#: stall inside ``importlib._bootstrap`` answering the GET below), and warmed by
+#: the boot coordinator's background wave so real requests find it resident.
+_SETUP_MODULE = "local_operator.tunnels.setup"
+
+
+def warm_import() -> None:
+    """Import the setup runner now; called on a boot thread by the coordinator."""
+    importlib.import_module(_SETUP_MODULE)
+
+
+async def _setup() -> ModuleType:
+    """The ``tunnels.setup`` module, imported off the event loop when cold."""
+    return await import_off_loop(_SETUP_MODULE)
 
 
 class SetupRequest(BaseModel):
@@ -151,7 +172,7 @@ _KINDS = {
 }
 
 
-def _contract(plan: dict[str, Any], *, local: bool) -> dict[str, Any]:
+def _contract(plan: dict[str, Any], *, local: bool, setup: ModuleType) -> dict[str, Any]:
     # Whitelist the transport. Neither connector park detail nor cached/cloud
     # records, token-bearing provider responses or exception text can leak here.
     step = str(plan["step"])
@@ -164,8 +185,6 @@ def _contract(plan: dict[str, Any], *, local: bool) -> dict[str, Any]:
             "eligible": plan.get("activation_required") is False,
             "account_valid": True,
         }
-    from local_operator.tunnels import setup
-
     choice_ids = {c if isinstance(c, int) else c["id"] for c in plan.get("credential_choices", [])}
     choices = [c for c in setup.local_credential_choices() if c["id"] in choice_ids]
     receipt_steps = plan.get("receipt_steps", [])
@@ -215,6 +234,7 @@ def _contract(plan: dict[str, Any], *, local: bool) -> dict[str, Any]:
     # Which connector carries this device's tunnel, for the desktop's setup
     # copy (local-operator-ui C2). The live gateway answer wins; without one,
     # the marker the service leaves after a /connect that offered the relay.
+    # `tunnels.config` is resident: ``server.app`` imports it on the boot path.
     from local_operator.tunnels import config as tunnel_config
 
     live = connector.get("transport") if isinstance(connector, dict) else None
@@ -249,14 +269,16 @@ async def _reconnecting_reply(credential_id: int | None) -> CRUDResponse[Any]:
     route gives it without the lock — `observe`'s `owner_choice` — with nothing
     echoed back.
     """
-    from local_operator.tunnels import setup
+    setup = await _setup()
 
     local = await setup.observe_local(credential_id)
     known = {c["id"] for c in local.get("credential_choices", [])}
     if credential_id is not None and credential_id not in known:
         refusal = setup.unknown_credential_plan(local.get("credential_choices", []))
-        return reply(_contract(refusal, local=True))
-    return reply(_contract(setup.reconnecting_plan(**_identity_fields(local)), local=True))
+        return reply(_contract(refusal, local=True, setup=setup))
+    return reply(
+        _contract(setup.reconnecting_plan(**_identity_fields(local)), local=True, setup=setup)
+    )
 
 
 async def drain(app: Any) -> None:
@@ -274,7 +296,7 @@ async def drain(app: Any) -> None:
 async def local_plan(
     request: Request, credential_id: int | None = Query(default=None, ge=1)
 ) -> CRUDResponse[Any]:
-    from local_operator.tunnels import setup
+    setup = await _setup()
 
     try:
         plan = await setup.observe_local(credential_id)
@@ -282,7 +304,7 @@ async def local_plan(
             # The background heal is visible as its own state (U10) rather than
             # as the stale "not active" plan it is busy clearing.
             plan = setup.reconnecting_plan(**_identity_fields(plan))
-        result = _contract(plan, local=True)
+        result = _contract(plan, local=True, setup=setup)
         active = getattr(request.app.state, "tunnel_setup_task", None)
         result["in_progress"] = active is not None and not active.done()
         result["progress"] = (
@@ -315,7 +337,7 @@ async def local_plan(
 
 @router.post("/v1/desktop/tunnel/setup", response_model=CRUDResponse[Any])
 async def setup_action(body: SetupRequest, request: Request) -> CRUDResponse[Any]:
-    from local_operator.tunnels import setup
+    setup = await _setup()
 
     # App-scoped, not per-account: one record/service belongs to this backend.
     # Assignment happens without an await, so admission is atomic on its loop.
@@ -356,7 +378,7 @@ async def setup_action(body: SetupRequest, request: Request) -> CRUDResponse[Any
                 progress=progress,
                 resume_stopped=True,
             )
-        result = _contract(plan, local=False)
+        result = _contract(plan, local=False, setup=setup)
         result["request_timeout_ms"] = deadline * 1000
         return result
 

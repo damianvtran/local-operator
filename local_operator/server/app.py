@@ -300,6 +300,14 @@ async def _boot_warmup_coordinator(
         except Exception:  # noqa: BLE001 — indexing must never be the failure
             logger.debug("library indexer unavailable at startup", exc_info=True)
 
+    def _run_tunnel_setup_warm() -> None:
+        if cancelled.is_set():
+            return
+        try:
+            desktop_tunnel_setup.warm_import()
+        except Exception:  # noqa: BLE001 — a warm-up must never be the failure
+            logger.debug("tunnel setup prewarm unavailable at startup", exc_info=True)
+
     try:
         # Initial yield + wait for any active first-paint hold to clear so
         # startup sidebar and `/events` opens get an uncontested GIL.
@@ -365,6 +373,17 @@ async def _boot_warmup_coordinator(
                 if not cancelled.is_set():
                     service = desktop_imports.service_for_app(app, config_dir)
                     await run_background(executors, service.warm_browse, cancelled)
+            # The tunnel setup routes import `tunnels.setup` lazily to keep the
+            # tunnel gateway off the boot import graph. Warm it here — LAST, so
+            # its multi-second closure never delays the index prewarm or the
+            # library indexer that conversation switches wait on — and only for
+            # a managed desktop, the one caller of those routes. A request that
+            # still beats this warm resolves the module off the loop
+            # (`import_off_loop`), never on it.
+            if not cancelled.is_set() and desktop_posture().enabled:
+                await _wait_for_paint_clear(paint_cap)
+                if not cancelled.is_set():
+                    await run_background(executors, _run_tunnel_setup_warm)
     except asyncio.CancelledError:
         raise
     except Exception:  # noqa: BLE001 — boot warmups are strictly best-effort
