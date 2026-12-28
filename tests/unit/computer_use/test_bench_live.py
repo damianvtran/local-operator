@@ -8,13 +8,19 @@ against stub environments — the real host run is the driver's own receipt.
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import importlib.util
+import json
+import os
 import sys
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import ModuleType
 from typing import Any, Mapping, Sequence, cast
 
+import httpx
 import pytest
 
 from local_operator.computer_use import bench_scenarios
@@ -29,6 +35,7 @@ from local_operator.computer_use.bench_scenarios import (
     AudioClip,
     ProbeResult,
     ScenarioEnv,
+    ScenarioFailed,
     StageMeter,
     ToolCallOutcome,
     VoiceTurnOutcome,
@@ -338,7 +345,7 @@ def test_stage_meter_keeps_unknown_stage_names() -> None:
 
 @pytest.mark.asyncio
 async def test_fake_driver_reports_the_live_scenarios_skipped_not_faked(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
     bench = _load(V2_SCRIPT, "bench_computer_v2_live_protocol_test")
     saved = {k: __import__("os").environ.get(k) for k in ("HOME", "LOCAL_OPERATOR_CONFIG_DIR")}
@@ -382,3 +389,180 @@ def test_live_driver_exposes_the_same_protocol_surface() -> None:
     )
     assert live.P0_SCENARIOS == P0
     assert "com.apple.TextEdit" in live.FIXTURE_APP_IDS
+
+
+# -- live-driver isolation helpers -------------------------------------------
+
+
+def _live_module() -> ModuleType:
+    return _load(LIVE_SCRIPT, "bench_computer_live_isolation_test")
+
+
+def _scratch_env(root: Path) -> Any:
+    """Just enough of LiveBenchEnv for the path-confinement guards."""
+
+    from types import SimpleNamespace
+
+    return SimpleNamespace(_roots=SimpleNamespace(root=root))
+
+
+@pytest.mark.asyncio
+async def test_file_probes_refuse_paths_outside_the_scratch_root(tmp_path: Path) -> None:
+    live = _live_module()
+    root = tmp_path / "scratch"
+    root.mkdir()
+    outside = tmp_path / "operator-document.txt"
+    outside.write_text("operator data", encoding="utf-8")
+    inside = root / "doc.txt"
+    inside.write_text("bench text", encoding="utf-8")
+    env = _scratch_env(root)
+
+    for probe in (live._probe_file_text, live._probe_file_exists, live._probe_file_sha):
+        ok, value, details, error = await probe(env, {"path": str(outside), "contains": "operator"})
+        assert ok is False
+        assert value is None
+        assert details == {}
+        assert error is not None and "outside the scratch root" in error
+
+    # A relative path is refused too (it would resolve against the process cwd).
+    ok, _, _, error = await live._probe_file_text(env, {"path": "relative.txt"})
+    assert ok is False and error is not None and "outside the scratch root" in error
+
+    # Inside the scratch root the same probes read the file.
+    ok, value, details, error = await live._probe_file_text(
+        env, {"path": str(inside), "contains": "bench"}
+    )
+    assert ok is True and error is None and value == "bench text"
+    assert details["bytes"] == len("bench text")
+    assert (await live._probe_file_exists(env, {"path": str(inside)}))[0] is True
+    assert (await live._probe_file_sha(env, {"path": str(inside)}))[0] is True
+
+
+def test_assert_fixture_app_refuses_undeclared_apps() -> None:
+    live = _live_module()
+    env = live.LiveBenchEnv.__new__(live.LiveBenchEnv)
+    # Declared fixture apps pass, whether named flat or inside a target map.
+    env._assert_fixture_app({"app_id": "com.apple.TextEdit"})
+    env._assert_fixture_app({"target": {"app_id": "com.apple.TextEdit"}})
+    env._assert_fixture_app({"op": "status"})
+    for bad in (
+        {"app_id": "com.apple.Safari"},
+        {"target": {"app_id": "com.tinyspeck.slackmacgap"}},
+        {"app_id": "com.apple.TextEdit2"},
+    ):
+        with pytest.raises(ScenarioFailed, match="undeclared app fixture"):
+            env._assert_fixture_app(bad)
+
+
+def test_multipart_file_part_extracts_only_the_file_part() -> None:
+    live = _live_module()
+    boundary = b"----benchboundary"
+    body = (
+        b"--" + boundary + b"\r\n"
+        b'Content-Disposition: form-data; name="session_id"\r\n\r\nsess-1\r\n'
+        b"--" + boundary + b"\r\n"
+        b'Content-Disposition: form-data; name="file"; filename="utt.wav"\r\n'
+        b"Content-Type: audio/wav\r\n\r\n"
+        b"RIFF-audio-bytes\r\n"
+        b"--" + boundary + b"--\r\n"
+    )
+    content_type = "multipart/form-data; boundary=" + boundary.decode()
+    assert live._multipart_file_part(content_type, body) == b"RIFF-audio-bytes"
+    # No boundary header, no file part, or a text-only form: nothing is invented.
+    assert live._multipart_file_part("application/json", body) is None
+    assert live._multipart_file_part(content_type, b"--" + boundary + b"--\r\n") is None
+    text_only = (
+        b"--" + boundary + b"\r\n"
+        b'Content-Disposition: form-data; name="text"\r\n\r\nhello\r\n'
+        b"--" + boundary + b"--\r\n"
+    )
+    assert live._multipart_file_part(content_type, text_only) is None
+
+
+def test_with_scratch_window_addresses_only_the_bench_window() -> None:
+    live = _live_module()
+    env = live.LiveBenchEnv.__new__(live.LiveBenchEnv)
+    env._shared = {"scratch_windows": [{"app_id": "com.apple.TextEdit", "window_id": "w-42"}]}
+    addressed = env._with_scratch_window({"op": "act", "app_id": "com.apple.TextEdit"})
+    assert addressed["window_id"] == "w-42"
+    # An explicit window_id wins; undeclared apps and other ops are untouched.
+    assert (
+        env._with_scratch_window({"op": "act", "app_id": "com.apple.TextEdit", "window_id": "w-7"})[
+            "window_id"
+        ]
+        == "w-7"
+    )
+    assert "window_id" not in env._with_scratch_window({"op": "apps", "app_id": "com.apple.Safari"})
+    assert "window_id" not in env._with_scratch_window({"op": "status"})
+
+
+def test_scripted_stt_rung_refuses_audio_that_is_not_the_synthesized_clip() -> None:
+    """The provider boundary answers the Radient STT rung only for the exact clip."""
+    live = _live_module()
+    provider = live.ScriptedProvider()
+    port = provider.start()
+    try:
+        clip = b"RIFF-synthesized-clip-bytes"
+        provider.expect_transcript("bench live check", hashlib.sha256(clip).hexdigest(), 1200.0)
+        url = f"http://127.0.0.1:{port}/v1/tools/transcriptions"
+        matched = httpx.post(
+            url, files={"file": ("utt.wav", clip, "audio/wav")}, data={"model": "stt"}, timeout=10
+        )
+        assert matched.status_code == 200, matched.text
+        assert matched.json()["result"]["text"] == "bench live check"
+        assert provider.transcriptions[-1]["matched_synthesized_clip"] is True
+        assert len(provider.transcription_times) == 1
+
+        # Different bytes: NO transcript, a refusal instead (never the expected text).
+        other = httpx.post(
+            url,
+            files={"file": ("utt.wav", b"RIFF-other-audio", "audio/wav")},
+            data={"model": "stt"},
+            timeout=10,
+        )
+        assert other.status_code == 422
+        assert other.json()["result"] is None
+        assert provider.transcriptions[-1]["matched_synthesized_clip"] is False
+        assert len(provider.transcription_times) == 1
+    finally:
+        provider.stop()
+
+
+def test_refused_preflight_writes_a_refusal_receipt_and_cleans_the_scratch_root(
+    tmp_path: Path,
+) -> None:
+    """A refused run is evidence too, and leaks neither a receipt gap nor its root."""
+    live = _live_module()
+    quiet = live._HostQuiet(
+        ok=False,
+        reasons=["Secure Event Input is ON on the live host"],
+        facts={"live_secure_input": True},
+    )
+
+    async def _refuse(_roots: Any) -> Any:
+        return quiet
+
+    original = getattr(live, "_host_preflight")
+    saved = {key: os.environ.get(key) for key in ("HOME", "LOCAL_OPERATOR_CONFIG_DIR")}
+    before = set(Path(tempfile.gettempdir()).glob("lop-bench-live-*"))
+    setattr(live, "_host_preflight", _refuse)
+    try:
+        with pytest.raises(RuntimeError, match="host is not quiet"):
+            asyncio.run(live.run_live_bench(receipts_dir=tmp_path / "receipts"))
+    finally:
+        setattr(live, "_host_preflight", original)
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+    receipt = json.loads((tmp_path / "receipts" / "live-latest.json").read_text(encoding="utf-8"))
+    assert receipt["tier"] == "live-p0-refused"
+    assert receipt["refused"] is True
+    assert receipt["refusal_reasons"] == ["Secure Event Input is ON on the live host"]
+    assert receipt["host"]["host_quiet"]["ok"] is False
+    assert receipt["totals"]["scenarios"] == 0
+    assert (tmp_path / "receipts" / "live-latest.md").exists()
+    after = set(Path(tempfile.gettempdir()).glob("lop-bench-live-*"))
+    assert after <= before, "the scratch root of a refused run must be removed"

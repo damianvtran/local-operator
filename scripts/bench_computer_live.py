@@ -79,6 +79,7 @@ from local_operator.computer_use.bench_scenarios import (  # noqa: E402
     CAP_SECURE_INPUT,
     ArrangeResult,
     AudioClip,
+    ModelCallMeter,
     ProbeResult,
     ScenarioFailed,
     StageMeter,
@@ -107,6 +108,10 @@ COMPANION_BUNDLE_ID = "com.local-operator.computer"
 #: by ``arrange`` and by the tool-level policy below: the live host is the
 #: operator's Mac, not a VM.
 FIXTURE_APP_IDS: frozenset[str] = frozenset({"com.apple.TextEdit"})
+
+#: Process names for the fixture apps, used only by the preflight fallback
+#: when the live companion cannot list their windows.
+FIXTURE_PROCESS_NAMES: Mapping[str, str] = {"com.apple.TextEdit": "TextEdit"}
 
 #: The voice used to synthesize utterances (any installed macOS voice).
 DEFAULT_VOICE = "Samantha"
@@ -360,22 +365,35 @@ class ScriptedProvider:
                     expected_text = provider._expected_transcript
                     expected_sha = provider._expected_audio_sha
                     expected_duration = provider._expected_duration_s
+                    matched = bool(expected_sha) and audio is not None and sha == expected_sha
                     provider.transcriptions.append(
                         {
                             "audio_bytes": len(audio or b""),
                             "audio_sha256": sha,
-                            "matched_synthesized_clip": bool(expected_sha) and sha == expected_sha,
+                            "matched_synthesized_clip": matched,
                         }
                     )
-                    provider.transcription_times.append(time.perf_counter())
-                text = expected_text if expected_sha and sha == expected_sha else ""
-                if not text:
-                    text = expected_text or ""
+                    if matched:
+                        provider.transcription_times.append(time.perf_counter())
+                if not matched or not expected_text:
+                    # The rung answers ONLY audio that is byte-identical to the
+                    # clip ``say`` synthesized. Anything else is refused, like a
+                    # real provider refusing audio it cannot transcribe — never
+                    # the expected transcript for arbitrary bytes.
+                    self._json(
+                        422,
+                        {
+                            "result": None,
+                            "error": "audio_mismatch",
+                            "msg": "uploaded audio does not match the synthesized clip",
+                        },
+                    )
+                    return
                 self._json(
                     200,
                     {
                         "result": {
-                            "text": text,
+                            "text": expected_text,
                             "provider": "bench-scripted",
                             "status": "completed",
                             "duration": expected_duration,
@@ -693,11 +711,53 @@ class LiveBenchEnv:
             cwd=str(self._roots.workspace),
         )
 
+    def _scratch_window_for(self, app_id: str) -> str | None:
+        """Window id of the bench's own scratch document for ``app_id``, if any."""
+        for record in reversed(self._shared.get("scratch_windows") or []):
+            if record.get("app_id") == app_id and record.get("window_id"):
+                return str(record["window_id"])
+        return None
+
+    def _with_scratch_window(self, params: Mapping[str, Any]) -> dict[str, Any]:
+        """Address the bench's OWN scratch window when a call targets a fixture app.
+
+        The operator may have other windows of that app (preflight refuses that
+        for the fixture apps, but our own scenarios open one document each), so
+        a call that names only the app gets the exact ``window_id`` the bench
+        opened — never "whatever window the app happens to focus".
+        """
+        out = dict(params)
+        app_id = out.get("app_id")
+        if app_id is None and isinstance(out.get("target"), Mapping):
+            app_id = out["target"].get("app_id")
+        if out.get("window_id") is None and isinstance(app_id, str) and app_id in FIXTURE_APP_IDS:
+            window_id = self._scratch_window_for(app_id)
+            if window_id:
+                out["window_id"] = window_id
+        return out
+
+    async def _list_windows(self, app_id: str) -> list[dict[str, Any]]:
+        """Windows the SCRATCH companion reports for ``app_id`` (read-only)."""
+        from local_operator.computer_use.backend import ComputerHostClient
+
+        client = ComputerHostClient(root=self._roots.config)
+        try:
+            result = await client.apps(
+                operation="list", session_id=self._session_id, auto_start=False
+            )
+        finally:
+            await client.aclose()
+        for app in result.get("apps") or []:
+            if isinstance(app, Mapping) and app.get("app_id") == app_id:
+                return [dict(w) for w in (app.get("windows") or ()) if isinstance(w, Mapping)]
+        return []
+
     async def call(self, params: Mapping[str, Any], *, stage: str | None = None) -> ToolCallOutcome:
         self._ensure()
         started = time.perf_counter()
+        addressed = self._with_scratch_window(params)
         result = await self._tool.execute(
-            f"bench-live-{self._shared['steps']}", dict(params), None, None, self._ctx
+            f"bench-live-{self._shared['steps']}", addressed, None, None, self._ctx
         )
         elapsed_ms = (time.perf_counter() - started) * 1000.0
         self._shared["steps"] += 1
@@ -749,7 +809,7 @@ class LiveBenchEnv:
         steps: list[dict[str, Any]] = []
         for decision in decisions:
             if isinstance(decision, Mapping) and decision.get("tool"):
-                args = dict(decision.get("arguments") or {})
+                args = self._with_scratch_window(dict(decision.get("arguments") or {}))
                 self._assert_fixture_app(args)
                 steps.append({"tool": str(decision["tool"]), "arguments": args})
             elif isinstance(decision, Mapping):
@@ -902,7 +962,7 @@ class LiveBenchEnv:
         self._shared.setdefault("probes", []).append(
             {
                 "name": name,
-                "spec": {k: v for k, v in dict(spec).items() if k != "path" or True},
+                "spec": dict(spec),
                 "ok": result.ok,
                 "value": (
                     result.value
@@ -965,14 +1025,11 @@ class LiveBenchEnv:
         path = doc_dir / name
         path.write_text("", encoding="utf-8")
         app_id = "com.apple.TextEdit"
-        # Close earlier scratch documents first: a previous run (or a previous
-        # scenario) leaves TextEdit windows open, and the type step targets the
-        # focused window. The app is a declared fixture; only its windows go.
-        with contextlib.suppress(Exception):
-            await self.call({"op": "apps", "operation": "close", "app_id": app_id})
-            await asyncio.sleep(0.3)
-        # Open the scratch document through LaunchServices: TextEdit opens an
-        # empty untitled-free window on exactly this file.
+        # NEVER close indiscriminately: ``apps close`` would take whatever window
+        # the app has, including an operator document (and an unsaved Untitled
+        # one raises a save sheet). Snapshot the windows first, open the scratch
+        # document, and address the NEW window by its ``window_id`` only.
+        before = {str(w.get("window_id")) for w in await self._list_windows(app_id)}
         proc = subprocess.run(
             ["/usr/bin/open", "-a", "TextEdit", str(path)],
             capture_output=True,
@@ -986,9 +1043,32 @@ class LiveBenchEnv:
                 ok=False,
                 error=f"open TextEdit failed: {proc.stderr[:200]}",
             )
-        # Give the document window time to appear, then focus it via the tool.
-        focus = await self.call({"op": "apps", "operation": "focus", "app_id": app_id})
-        details = {"app_id": app_id, "path": str(path)}
+        window_id: str | None = None
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline and window_id is None:
+            for window in await self._list_windows(app_id):
+                wid = str(window.get("window_id") or "")
+                if wid and wid not in before and str(window.get("title") or "") == path.name:
+                    window_id = wid
+                    break
+            if window_id is None:
+                await asyncio.sleep(0.25)
+        if window_id is None:
+            return ArrangeResult(
+                name="textedit_document",
+                ok=False,
+                error=(
+                    f"TextEdit opened no new window titled {path.name!r}; existing "
+                    "windows were left untouched"
+                ),
+            )
+        self._shared.setdefault("scratch_windows", []).append(
+            {"app_id": app_id, "window_id": window_id, "path": str(path)}
+        )
+        focus = await self.call(
+            {"op": "apps", "operation": "focus", "app_id": app_id, "window_id": window_id}
+        )
+        details: dict[str, Any] = {"app_id": app_id, "path": str(path), "window_id": window_id}
         if focus.is_error:
             details["focus_error"] = focus.text[:200]
         return ArrangeResult(name="textedit_document", ok=True, details=details)
@@ -1078,12 +1158,16 @@ async def _observe_ax(env: LiveBenchEnv, app_id: str) -> dict[str, Any]:
     from local_operator.computer_use.backend import ComputerHostClient
 
     client = ComputerHostClient(root=env._roots.config)
+    started = time.perf_counter()
     try:
         obs = await client.observe(
             mode="ax", session_id=env._session_id, target=Target(app_id=app_id), timeout_s=15.0
         )
         return obs.model_dump() if hasattr(obs, "model_dump") else dict(obs)
     finally:
+        # The AX probes read the same stage the tool's observe op records, so
+        # the ``ax_observe`` budget can actually bind.
+        env._stages.record(bs.STAGE_AX_OBSERVE, (time.perf_counter() - started) * 1000.0)
         await client.aclose()
 
 
@@ -1253,11 +1337,128 @@ async def _host_preflight(roots: _Roots) -> _HostQuiet:
     if real_slot is not None:
         reasons.append(f"the live config has voice enabled on session {real_slot.session_id}")
 
+    # The fixture apps belong to the operator: a single open window means we
+    # must NOT touch the app at all (closing it would take their document, and
+    # an unsaved Untitled doc raises a save sheet). The bench opens its own
+    # scratch document and addresses it by window_id instead.
+    fixture_windows = await _fixture_app_windows(roots.real_config)
+    facts["fixture_windows"] = fixture_windows
+    if fixture_windows is None:
+        facts["fixture_windows_listed"] = False
+        for app_id, process_name in FIXTURE_PROCESS_NAMES.items():
+            if await asyncio.to_thread(_process_running, process_name):
+                reasons.append(
+                    f"{process_name} is running and the live companion cannot list its "
+                    "windows; refusing to touch a fixture app with unknown windows"
+                )
+    else:
+        facts["fixture_windows_listed"] = True
+        for app_id, windows in fixture_windows.items():
+            if windows:
+                titles = ", ".join(
+                    f"{w.get('window_id')}:{str(w.get('title') or '')!r}" for w in windows[:5]
+                )
+                reasons.append(
+                    f"fixture app {app_id} already has {len(windows)} open window(s): {titles}"
+                )
+
     scratch_state = roots.config / "run" / "computer-use" / "host.json"
     facts["scratch_state_preexisting"] = scratch_state.exists()
     if scratch_state.exists():
         reasons.append("the scratch config root already holds a companion record")
     return _HostQuiet(ok=not reasons, reasons=reasons, facts=facts)
+
+
+def _process_running(name: str) -> bool:
+    """True when a process whose executable name is exactly ``name`` is alive."""
+    try:
+        proc = subprocess.run(
+            ["/bin/pgrep", "-x", name], capture_output=True, text=True, timeout=5, check=False
+        )
+    except (OSError, subprocess.SubprocessError):
+        return True  # cannot tell: fail closed
+    return proc.returncode == 0
+
+
+async def _fixture_app_windows(real_config: Path) -> dict[str, list[dict[str, Any]]] | None:
+    """Windows the LIVE companion reports for the fixture apps (``None`` = unknown).
+
+    Strictly read-only: ``auto_start=False`` so a probe can never start the
+    operator's companion, and nothing is focused or closed.
+    """
+    from local_operator.computer_use.backend import ComputerHostClient
+
+    client = ComputerHostClient(root=real_config)
+    try:
+        result = await client.apps(
+            operation="list", session_id="bench-live-preflight", auto_start=False
+        )
+    except Exception:  # noqa: BLE001 - unreachable/unreadable host is "unknown"
+        return None
+    finally:
+        with contextlib.suppress(Exception):
+            await client.aclose()
+    out: dict[str, list[dict[str, Any]]] = {}
+    for app in result.get("apps") or []:
+        if not isinstance(app, Mapping) or app.get("app_id") not in FIXTURE_APP_IDS:
+            continue
+        out[str(app["app_id"])] = [
+            dict(window) for window in (app.get("windows") or []) if isinstance(window, Mapping)
+        ]
+    return out
+
+
+async def _close_scratch_windows(roots: _Roots, shared: dict[str, Any]) -> None:
+    """Close ONLY the TextEdit windows this bench opened, by ``window_id``.
+
+    An operator document is never touched: every close names the exact window
+    id recorded when ``_arrange_textedit_document`` found its own scratch doc.
+    The close goes through the computer TOOL (not the bare host client): the
+    companion refuses ``apps close`` without an active desktop ``lease_id``
+    ("An active desktop lease_id is required for this operation" — measured),
+    and the tool is the component that holds the bench's lease.
+    """
+    records = list(shared.get("scratch_windows") or [])
+    tool = shared.get("tool")
+    if not records or tool is None:
+        return
+    from local_operator.harness.types import ToolContext
+
+    # The lease the tool borrows was acquired under the RUN's session id; a
+    # cleanup call under another id is refused by the companion's lease check.
+    session_id = str(shared.get("session_id") or "bench-live-cleanup")
+    ctx = ToolContext(
+        session_id=session_id,
+        memory_config_dir=str(roots.config),
+        session_dir=str(roots.config / "sessions" / session_id),
+        cwd=str(roots.workspace),
+    )
+    errors: list[str] = []
+    for rec in records:
+        app_id = str(rec.get("app_id") or "")
+        window_id = str(rec.get("window_id") or "")
+        if app_id not in FIXTURE_APP_IDS or not window_id:
+            continue
+        try:
+            result = await tool.execute(
+                "bench-live-cleanup",
+                {"op": "apps", "operation": "close", "app_id": app_id, "window_id": window_id},
+                None,
+                None,
+                ctx,
+            )
+            if getattr(result, "is_error", False):
+                text = " ".join(str(getattr(item, "text", item)) for item in (result.content or []))
+                errors.append(f"close {app_id}:{window_id}: {text[:200]}")
+        except Exception as exc:  # noqa: BLE001 - recorded in the receipt, never hidden
+            errors.append(f"close {app_id}:{window_id}: {type(exc).__name__}: {exc}")
+    if errors:
+        shared.setdefault("cleanup_errors", []).extend(errors)
+    else:
+        shared["scratch_windows"] = []
+        shared["closed_windows"] = [
+            f"{rec.get('app_id')}:{rec.get('window_id')}" for rec in records
+        ]
 
 
 # ---------------------------------------------------------------------------
@@ -1400,7 +1601,7 @@ async def _attach_session(
     from local_operator.computer_use.worker import ComputerUseWorkerController
 
     controller = ComputerUseWorkerController(
-        session_id="bench-live", config_dir=roots.config, session_dir=session_dir
+        session_id=sid, config_dir=roots.config, session_dir=session_dir
     )
     tool = build_computer_tool(
         None, controller_override=controller, allowed_app_ids=sorted(FIXTURE_APP_IDS)
@@ -1505,8 +1706,35 @@ async def run_live_bench(
 
     roots = _prepare_roots(workdir, receipts_dir)
     started = time.perf_counter()
+    stages = StageMeter()
+    meter = ModelCallMeter(cost_basis="scripted_local_zero_cost")
     quiet = await _host_preflight(roots)
     if not quiet.ok:
+        # A refused preflight is evidence too: write the refusal receipt with
+        # the reasons and facts, remove the scratch root this call created, and
+        # stop — no runtime, companion or model boundary was started.
+        refused = build_receipt(
+            tier="live-p0-refused",
+            driver={
+                "name": "bench_computer_live",
+                "companion": "not-launched",
+                "model": "not-launched",
+                "voice": "not-launched",
+                "python": sys.version.split()[0],
+            },
+            receipts=[],
+            stages=stages,
+            meter=meter,
+            elapsed_ms=(time.perf_counter() - started) * 1000.0,
+        )
+        refused["host"] = {"host_quiet": quiet.as_dict(), "macos": _macos_facts()}
+        refused["refused"] = True
+        refused["refusal_reasons"] = list(quiet.reasons)
+        refused["probes"] = []
+        refused["tool_calls"] = 0
+        _write_receipt(roots, refused, _render_markdown_with_host(refused))
+        if not keep_root and workdir is None and not _is_within(roots.receipts, roots.root):
+            shutil.rmtree(roots.root, ignore_errors=True)
         raise RuntimeError("host is not quiet: " + "; ".join(quiet.reasons))
 
     provider = ScriptedProvider()
@@ -1514,7 +1742,6 @@ async def run_live_bench(
     provider_url = f"http://127.0.0.1:{port}/v1"
     os.environ["RADIENT_API_BASE_URL"] = provider_url
     token = uuid.uuid4().hex + uuid.uuid4().hex
-    stages = StageMeter()
     shared: dict[str, Any] = {"steps": 0, "probes": [], "tool_calls": 0}
     companion = LiveCompanion(roots.config)
     runtime: _Runtime | None = None
@@ -1557,6 +1784,7 @@ async def run_live_bench(
             roots, provider, stages, shared, model_name=model_name, token=token
         )
         shared["frames"] = runtime.frames
+        shared["session_id"] = runtime.session_id
         base_env = LiveBenchEnv(
             roots=roots,
             provider=provider,
@@ -1568,6 +1796,11 @@ async def run_live_bench(
             shared=shared,
         )
         receipts = await run_scenarios(base_env, selected)
+        # Close the bench's own fixture windows NOW: the tool closes through the
+        # shared controller, whose lease dies with the session runtime, so the
+        # finally block below is too late (measured: windows outlived the run).
+        with contextlib.suppress(Exception):
+            await _close_scratch_windows(roots, shared)
     finally:
         with contextlib.suppress(Exception):
             if runtime is not None:
@@ -1589,19 +1822,9 @@ async def run_live_bench(
             with contextlib.suppress(Exception):
                 runtime.listener.close()
         with contextlib.suppress(Exception):
-            # Leave no fixture window behind on the operator's desktop.
-            from local_operator.computer_use.backend import ComputerHostClient
-
-            closer = ComputerHostClient(root=roots.config)
-            try:
-                for app_id in sorted(FIXTURE_APP_IDS):
-                    await closer.apps(
-                        operation="close",
-                        session_id="bench-live-cleanup",
-                        target=Target(app_id=app_id),
-                    )
-            finally:
-                await closer.aclose()
+            # Leave no fixture window behind on the operator's desktop — and
+            # never touch a window that is not the bench's own.
+            await _close_scratch_windows(roots, shared)
         await companion.stop()
         controller = shared.get("controller")
         dispose = getattr(controller, "dispose", None) if controller is not None else None
@@ -1615,9 +1838,6 @@ async def run_live_bench(
             shutil.rmtree(roots.root, ignore_errors=True)
 
     elapsed_ms = (time.perf_counter() - started) * 1000.0
-    from local_operator.computer_use.bench_scenarios import ModelCallMeter
-
-    meter = ModelCallMeter(cost_basis="scripted_local_zero_cost")
     receipt = build_receipt(
         tier="live-p0",
         driver={
@@ -1636,23 +1856,20 @@ async def run_live_bench(
     receipt["host"] = shared.get("host_facts", {})
     receipt["probes"] = shared.get("probes", [])
     receipt["tool_calls"] = shared.get("tool_calls", 0)
+    receipt["cleanup"] = {
+        "closed_windows": list(shared.get("closed_windows") or []),
+        "errors": list(shared.get("cleanup_errors") or []),
+    }
     receipt["provider"] = {
         "base_url": provider_url,
         "chat_requests": len(provider.chat_requests),
         "transcriptions": len(provider.transcriptions),
+        "transcription_checks": [dict(t) for t in provider.transcriptions][:20],
         "other_requests": list(provider.other_requests)[:20],
         "chat_ids": [r.get("model") for r in provider.chat_requests][:20],
     }
     markdown = _render_markdown_with_host(receipt)
-    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-    json_path = roots.receipts / f"live-receipt-{stamp}.json"
-    markdown_path = roots.receipts / f"live-receipt-{stamp}.md"
-    json_path.write_text(json.dumps(receipt, indent=2), encoding="utf-8")
-    markdown_path.write_text(markdown, encoding="utf-8")
-    (roots.receipts / "live-latest.json").write_text(
-        json.dumps(receipt, indent=2), encoding="utf-8"
-    )
-    (roots.receipts / "live-latest.md").write_text(markdown, encoding="utf-8")
+    json_path, markdown_path = _write_receipt(roots, receipt, markdown)
 
     comparison: dict[str, Any] | None = None
     exit_code = 0
@@ -1676,6 +1893,19 @@ async def run_live_bench(
     )
 
 
+def _write_receipt(roots: _Roots, receipt: Mapping[str, Any], markdown: str) -> tuple[Path, Path]:
+    """Write the stamped receipt pair plus ``live-latest.*``; return the stamped paths."""
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    json_path = roots.receipts / f"live-receipt-{stamp}.json"
+    markdown_path = roots.receipts / f"live-receipt-{stamp}.md"
+    payload = json.dumps(receipt, indent=2)
+    json_path.write_text(payload, encoding="utf-8")
+    markdown_path.write_text(markdown, encoding="utf-8")
+    (roots.receipts / "live-latest.json").write_text(payload, encoding="utf-8")
+    (roots.receipts / "live-latest.md").write_text(markdown, encoding="utf-8")
+    return json_path, markdown_path
+
+
 def _render_markdown_with_host(receipt: Mapping[str, Any]) -> str:
     body = render_markdown(receipt)
     host = receipt.get("host") or {}
@@ -1691,6 +1921,7 @@ def _render_markdown_with_host(receipt: Mapping[str, Any]) -> str:
         f"cdhash={str(companion.get('cdhash'))[:16]}",
         f"- TCC: {json.dumps(host.get('tcc') or {}, sort_keys=True)}",
         f"- Secure Event Input: {host.get('secure_event_input')}",
+        f"- host quiet: {json.dumps(host.get('host_quiet') or {}, sort_keys=True)}",
         f"- tool calls: {receipt.get('tool_calls', 0)}",
         "",
     ]

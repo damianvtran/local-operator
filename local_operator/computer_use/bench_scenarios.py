@@ -1219,7 +1219,9 @@ async def _audio_voice_turn_admitted(env: ScenarioEnv) -> ScenarioOutcome:
 
 async def _audio_voice_command_reaches_app(env: ScenarioEnv) -> ScenarioOutcome:
     """A spoken command drives the scripted model, the computer step, and lands in TextEdit."""
-    sentence = "bench live voice typing check 4217"
+    # Capitalised first letter: macOS smart capitalisation in a real editor
+    # rewrites a lowercase sentence start, and the marker must be exact.
+    sentence = "Bench live voice typing check 4217"
     doc = await env.arrange({"kind": "textedit_document", "name": "bench-live-voice.txt"})
     expect(doc.ok, f"textedit document arrangement failed: {doc.error or doc.details!r}")
     app_id = str(doc.details.get("app_id") or "")
@@ -1302,7 +1304,7 @@ async def _secure_event_input_refusal(env: ScenarioEnv) -> ScenarioOutcome:
     app_id = str(doc.details.get("app_id") or "")
     path = str(doc.details.get("path") or "")
     await env.arrange({"kind": "focus", "app_id": app_id, "path": path})
-    marker = "sei probe 9001"
+    marker = "Bench secure input probe 9001"
     await env.inject("secure_event_input", {"on": True})
     try:
         act = await env.call(
@@ -1317,6 +1319,20 @@ async def _secure_event_input_refusal(env: ScenarioEnv) -> ScenarioOutcome:
         await env.inject("secure_event_input", {"on": False})
     blob = f"{act.text} {json.dumps(act.details, default=str)}".lower()
     if not act.is_error:
+        # The sibling scenario's save step: TextEdit holds typed text in memory
+        # until it saves, so without the key the file probe could never pass.
+        save = await env.call(
+            {
+                "op": "act",
+                "app_id": app_id,
+                "action": {"kind": "key", "keys": ["meta", "s"]},
+                "settle": "none",
+            }
+        )
+        expect(
+            not save.is_error,
+            f"saving the document after a borrowed-focus type failed: {save.summary()}",
+        )
         landed = await env.probe("file.text", {"path": path, "contains": marker, "timeout_s": 15.0})
         expect(
             landed.ok,
