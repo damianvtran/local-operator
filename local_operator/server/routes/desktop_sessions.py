@@ -138,6 +138,7 @@ from local_operator.server.utils.desktop_sessions import (
     temporary_deleted_refusal,
 )
 from local_operator.server.utils.executors import run_interactive, run_snapshot
+from local_operator.server.utils.lazy_import import import_off_loop
 from local_operator.server.utils.store_failures import (
     STORE_BUSY,
     STORE_OUT_OF_SPACE,
@@ -6909,7 +6910,7 @@ async def command(session_id: str, body: Command, request: Request):
             # the same bounded bytes. Only the write is owed, and it is owed
             # before the call: the owner can journal the row while this request
             # is still in flight.
-            slash_images = await decode_images(body.images)
+            slash_images = await decode_images(body.images, request)
             await bridge.stage_ingested_images(
                 [{"data_b64": block.data, "mime_type": block.mime_type} for block in slash_images]
             )
@@ -7045,15 +7046,17 @@ async def command(session_id: str, body: Command, request: Request):
         return reply(receipt_outcome)
 
 
-async def decode_images(images: list[Image]):
+async def decode_images(images: list[Image], target: Any = None):
     """Wire images to bounded ImageContent blocks, off the event loop.
 
     The shared helper resizes and re-encodes each image, which is CPU-bound;
-    this runs inside a request handler, so it takes the threaded form.
+    this runs inside a request handler, so it takes the threaded form. The
+    module itself is resolved off the loop too: it is not on the boot import
+    graph and its first import is ~0.8 s under load.
     """
-    from local_operator.session.runtime.server import image_blocks_in_thread
+    server = await import_off_loop("local_operator.session.runtime.server", target)
 
-    return await image_blocks_in_thread([image.model_dump() for image in images])
+    return await server.image_blocks_in_thread([image.model_dump() for image in images])
 
 
 #: The dismissal refusal's LAST RESORT, and not user copy (agent review round 1,

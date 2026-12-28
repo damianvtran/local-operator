@@ -28,6 +28,7 @@ from local_operator.places.http_api import (
     validate_fix_submission_body,
 )
 from local_operator.server.desktop import require_desktop
+from local_operator.server.utils.lazy_import import import_off_loop
 
 logger = logging.getLogger(__name__)
 
@@ -60,13 +61,26 @@ def _oversized(request: Request) -> bool:
         return False
 
 
-def _live_inprocess_prompt(session_id: str | None) -> dict[str, Any] | None:
+async def _find_live_session(session_id: str, target: Any = None) -> Any | None:
+    """The live in-process session for ``session_id``, engine imported off-loop.
+
+    ``session.session`` is the heaviest module the server can pull (the whole
+    engine, 64 first-party modules; 22 s cold under fleet load) and a serve
+    process that has only served cold views has not imported it yet. Resolving
+    it on a worker thread keeps one location request from importing it on the
+    event loop.
+    """
+    session_session = await import_off_loop("local_operator.session.session", target)
+    return session_session.find_live_session(session_id)
+
+
+async def _live_inprocess_prompt(
+    session_id: str | None, target: Any = None
+) -> dict[str, Any] | None:
     if not session_id:
         return None
     try:
-        from local_operator.session.session import find_live_session
-
-        sess = find_live_session(session_id)
+        sess = await _find_live_session(session_id, target)
         broker = getattr(sess, "_places_broker", None) if sess is not None else None
         if broker is not None:
             return broker.current_prompt
@@ -82,7 +96,7 @@ async def get_location_consent(request: Request, session_id: str | None = None) 
         full_redacted_summary(
             cd,
             this_device_id=local_host_device_id(cd),
-            active_prompt=_live_inprocess_prompt(session_id),
+            active_prompt=await _live_inprocess_prompt(session_id, request),
         )
     )
 
@@ -157,9 +171,7 @@ async def _deliver_local_fix(request: Request, session_id: str, clean: dict[str,
     also fail closed here. Device ids in JSON bodies are never read. Non-local
     sessions refuse ``409 session_not_local`` (never ``local_authority``).
     """
-    from local_operator.session.session import find_live_session
-
-    sess = find_live_session(session_id)
+    sess = await _find_live_session(session_id, request)
     if sess is None:
         return JSONResponse(
             {"error": "session_not_local", "code": "session_not_local"}, status_code=409
@@ -205,10 +217,10 @@ async def post_location_provide(request: Request, body: Any = Body(default=None)
     return await _deliver_local_fix(request, clean["session_id"], clean)
 
 
-async def _run_cancel(session_id: str, request_id: str, reason: str) -> Response:
-    from local_operator.session.session import find_live_session
-
-    sess = find_live_session(session_id)
+async def _run_cancel(
+    session_id: str, request_id: str, reason: str, target: Any = None
+) -> Response:
+    sess = await _find_live_session(session_id, target)
     if sess is not None:
         try:
             await sess.cancel_location_request(request_id, reason=reason, by_local_operator=True)
@@ -225,7 +237,7 @@ async def post_location_cancel(request: Request, body: Any = Body(default=None))
     if err is not None:
         return err
     assert clean is not None
-    return await _run_cancel(clean["session_id"], clean["request_id"], clean["reason"])
+    return await _run_cancel(clean["session_id"], clean["request_id"], clean["reason"], request)
 
 
 @router.post("/v1/desktop/sessions/{session_id}/location-cancel")
@@ -238,4 +250,4 @@ async def post_session_location_cancel(
     if err is not None:
         return err
     assert clean is not None
-    return await _run_cancel(clean["session_id"], clean["request_id"], clean["reason"])
+    return await _run_cancel(clean["session_id"], clean["request_id"], clean["reason"], request)

@@ -126,7 +126,7 @@ async def test_http_426_is_actionable_permanent_and_body_safe(tmp_path, monkeypa
     assert upgrade.OVERRIDE in setup.plain_remedy(plan)
     from local_operator.server.routes.desktop_tunnel_setup import _contract
 
-    projected = _contract({**plan, "apply_command": "lop login radient"}, local=True)
+    projected = _contract({**plan, "apply_command": "lop login radient"}, local=True, setup=setup)
     assert projected["blocked_on"] == "client_update"
     assert projected["remedy"]["kind"] == upgrade.KIND
     assert projected["remedy"]["command"] is None
