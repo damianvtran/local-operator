@@ -55,12 +55,36 @@ read once per process). The operator's constraint is ZERO user-visible friction:
   skip with the warning rather than refuse everything.
 * ``off`` disables it, with one INFO line.
 * After a passing self-probe, a lookup ERROR or a genuine timeout (no sign of
-  progress for the whole budget, or the deadline ceiling) is retried once
-  immediately and then refuses THAT connection with 503 (manager decision 2):
-  a foreign user can induce errors (fd/CPU exhaustion), so fail-open per
-  connection would hand them the gate. A lookup that is visibly walking is not
+  progress for the whole budget, or the deadline ceiling) is retried
+  (``LOOKUP_ERROR_ATTEMPTS`` in all, a short pause between) and then refuses
+  THAT connection with 503 (manager decision 2): a foreign user can induce
+  errors (fd/CPU exhaustion), so fail-open per connection would hand them the
+  gate. Retrying only delays that fail-closed answer for a transient fault --
+  it never admits an unverified peer. A lookup that is visibly walking is not
   on the clock -- see ``LOOKUP_TIMEOUT_S``. Never auto-disabled at runtime; a
   restart re-decides.
+* The full scan is BATCHED, like the hint lane: every connection waiting for a
+  walk is answered from ONE walk of this uid's processes. A restarted daemon
+  has no saved hint pids, so the first connection from an old same-user client
+  (the desktop, hours old, past the middle of the ~490 same-uid pids) costs a
+  cold walk -- measured 10 ms on a quiet host and 150-1600 ms at load average
+  68-82 -- and a ~15-connection reconnect burst after a restart, one walk per
+  connection on two workers, put the tail seconds behind the desktop's 2 s
+  probe budget and timed it out (live, 2026-12-28). One pass answers the whole
+  burst and remembers the pids it matched, so the rest of the burst and every
+  later connection are hint-lane hits.
+* A connection whose client has already closed by the time the lookup answers
+  is closed quietly: a scan of live sockets can only say "not found" for a
+  socket that no longer exists, which is not evidence about an OS user, and
+  logging it as a refusal reads an aborted fetch as an intruder (20 of the 26
+  lines in the live log were exactly that). The gate asks the transport -- see
+  ``_peer_gone_probe`` -- and never admits on the answer.
+* The hint pids -- pids that owned an admitted connection -- are saved under
+  the config dir's ``cache/`` (``HINTS_STORE_FILENAME``) and loaded by the next
+  daemon, so a restart starts warm: the desktop and its helpers reconnect
+  within a second of the new process, and a cold walk of ~490 same-uid pids is
+  what their first connections would otherwise pay. They are scan candidates
+  only (a hit still requires that pid to own this exact four-tuple now).
 * Only connections ACCEPTED on a loopback address are checked. Anything else
   (an unsupported bare-uvicorn embed on a LAN address, a Unix socket) passes
   through untouched to the rooted-mode gate in ``static_roots``.
@@ -77,6 +101,7 @@ import asyncio
 import concurrent.futures
 import ctypes
 import ipaddress
+import json
 import logging
 import os
 import socket
@@ -88,7 +113,10 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Protocol
+from pathlib import Path
+from typing import Any, NamedTuple, Protocol
+
+from local_operator.atomic_files import atomic_write_text
 
 logger = logging.getLogger("local_operator.server.peer_check")
 
@@ -142,6 +170,23 @@ MAX_PENDING_LOOKUPS = 64
 # A not-found peer is rescanned once after this pause before refusing: covers
 # an fd being passed between processes or an exec in flight (design §4).
 NOT_FOUND_RESCAN_S = 0.02
+# A lookup ERROR (a fault, or no sign of progress within ``LOOKUP_TIMEOUT_S``)
+# says nothing about the peer, so it is retried before failing closed. Live on
+# 2026-12-28 (02:04:37, 2.7 s after a serve reload, load average ~90-120): the
+# one immediate retry landed inside the same starved window -- a 1 s quiet
+# budget each -- and the desktop's first connection after the restart was
+# refused 503 instead of being admitted. Three attempts outlast a few seconds
+# of startup starvation: when each attempt fails on the quiet budget the chain
+# is 3 x LOOKUP_TIMEOUT_S + 2 x ERROR_RETRY_PAUSE_S = 3.04 s. An attempt whose
+# lookup keeps ticking instead runs to its LOOKUP_DEADLINE_S ceiling, so that
+# 3.04 s is the starvation case, not the bound -- ``PeerGate.check`` states the
+# whole-call worst case. The connection is still REFUSED (503) once the
+# attempts are spent, so this delays a fail-closed answer for a transient
+# fault and never admits a peer the lookup did not attribute.
+LOOKUP_ERROR_ATTEMPTS = 3
+# Pause between those attempts: long enough to be a different moment than the
+# one that starved the previous attempt, short against a 2 s client budget.
+ERROR_RETRY_PAUSE_S = 0.02
 # Self-probe: the child interpreter gets this long to start and connect (Python
 # start-up, not the mechanism), and the lookup itself must answer within
 # SELF_PROBE_LOOKUP_BUDGET_S (design §3: 500 ms).
@@ -216,6 +261,13 @@ class PeerLookup(Protocol):
     # * ``hinted_progress = True`` -- ``hinted_owner_uids`` accepts
     #   ``on_progress=``, called the same way between units of work, so the
     #   gate's budget measures time without progress on the hint lane too.
+    # * ``owner_uids(pairs, should_stop=...) -> list[int | None]`` -- resolve a
+    #   BATCH of ``(client, server)`` pairs with ONE full walk (one answer per
+    #   pair, in order); ``None`` for a pair is "not found", never an error.
+    #   Answers a thread of connections arriving together (a reconnect burst
+    #   after a restart) for the cost of one walk instead of one each. Run on
+    #   the gate's scan lane, one pass at a time. Optional: without it the
+    #   gate asks ``owner_uid`` pair by pair from the same pass.
 
 
 class LookupAbandoned(Exception):
@@ -342,6 +394,26 @@ class LinuxProcNetLookup:
                 return uid
         return None
 
+    def owner_uids(
+        self,
+        pairs: Sequence[tuple[Endpoint, Endpoint]],
+        should_stop: Callable[[], bool] | None = None,
+    ) -> list[int | None]:
+        """Resolve many pairs from one read of each table (one pass, not one each)."""
+        pending = dict.fromkeys(pairs)
+        answers: dict[tuple[Endpoint, Endpoint], int] = {}
+        for fd, lock in self._tables:
+            if not pending:
+                break
+            with lock:
+                text = self._read_all(fd)
+            for pair in list(pending):
+                uid = find_uid_in_proc_net(text, pair[0], pair[1], should_stop)
+                if uid is not None:
+                    answers[pair] = uid
+                    del pending[pair]
+        return [answers.get(pair) for pair in pairs]
+
 
 # --------------------------------------------------------------------------
 # macOS: libproc
@@ -377,6 +449,15 @@ _OFF_LADDR = 312
 _SOCKINFO_TCP = 2
 _INI_IPV4 = 0x1
 _HINT_LRU_SIZE = 32
+# The hint pids one daemon hands the NEXT one (JSON, under the config dir's
+# cache/). A restart is when they are worth most: the new daemon knows no
+# owners yet, so an hours-old client (the desktop sits past the middle of ~490
+# same-uid pids) would pay a cold walk on its first reconnect -- measured
+# 10 ms on a quiet host, 150-1600 ms at load average 68-82. They are scan
+# CANDIDATES only: a hit still requires that pid to own this exact four-tuple
+# right now, so a stale or reused pid can only fail to match, or match the
+# process that really owns the client end.
+HINTS_STORE_FILENAME = "peer-check-hints.json"
 
 
 def _mac_addr(raw: bytes, offset: int, vflag: int) -> Address:
@@ -394,7 +475,7 @@ class MacLibprocLookup:
     stoppable = True
     hinted_progress = True
 
-    def __init__(self) -> None:
+    def __init__(self, hints_store: Path | None = None) -> None:
         lib = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
         self._listpids = lib.proc_listpids
         self._listpids.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_int]
@@ -425,7 +506,16 @@ class MacLibprocLookup:
         # Sound against pid reuse: a reused pid that now belongs to another uid
         # is uninspectable (EPERM), so it can never produce a match.
         self._hints: OrderedDict[int, None] = OrderedDict()
+        self._hints_store = hints_store
+        if hints_store is not None:
+            # What the previous daemon learned: those clients (the desktop, its
+            # helpers, a runtime) are the ones that reconnect right after a
+            # restart, when a cold walk of all ~490 same-uid pids is what a
+            # loopback connect would pay.
+            for pid in _load_hint_pids(hints_store, self._uid):
+                self._hints[pid] = None
         self._hints_lock = threading.Lock()
+        self._store_lock = threading.Lock()  # serialises the (rare) store writes
         self._local = threading.local()  # per-worker ctypes buffers
 
     def _buffers(self) -> tuple[Any, Any]:
@@ -507,22 +597,6 @@ class MacLibprocLookup:
         pairs = self._pid_tcp_pairs(pid, frozenset({(client[1], server[1])}), tick)
         return any(pair == want for pair in pairs)
 
-    def _scan_hints(
-        self,
-        client: Endpoint,
-        server: Endpoint,
-        tick: Callable[[], None] | None = None,
-    ) -> tuple[int | None, set[int]]:
-        with self._hints_lock:
-            hints = list(reversed(self._hints))
-        for pid in hints:
-            if tick is not None:
-                tick()
-            if self._pid_owns(pid, client, server, tick):
-                self._remember(pid)
-                return self._uid, set(hints)
-        return None, set(hints)
-
     def hinted_owner_uids(
         self,
         pairs: Sequence[tuple[Endpoint, Endpoint]],
@@ -572,31 +646,84 @@ class MacLibprocLookup:
         server: Endpoint,
         should_stop: Callable[[], bool] | None = None,
     ) -> int | None:
+        """One-pair form of :meth:`owner_uids`."""
+        return self.owner_uids([(client, server)], should_stop=should_stop)[0]
+
+    def owner_uids(
+        self,
+        pairs: Sequence[tuple[Endpoint, Endpoint]],
+        should_stop: Callable[[], bool] | None = None,
+    ) -> list[int | None]:
+        """Resolve many connections in ONE walk of this uid's processes.
+
+        The cold burst after a serve restart is the case this exists for: the
+        daemon has no saved hint pids yet, so the first connection from an OLD
+        same-user process (the desktop, hours old, sits past the middle of
+        ~490 same-uid pids) needs a full walk, and one walk per connection on
+        two workers put the tail of a ~15-connection reconnect burst seconds
+        behind the desktop's 2 s probe budget (measured 10 ms a walk on a quiet
+        host, 150-1600 ms at load average 68-82). A pass answers everything
+        queued from one walk, exactly as the hint lane does.
+
+        Saved hint pids are walked first (a warm gate answers a same-user pass
+        from the first few pids it inspects), every hit is remembered, and the
+        walk stops as soon as no pair is left. ``should_stop`` is polled like
+        ``owner_uid``'s -- per pid and every ``_FD_TICK_STRIDE`` descriptors --
+        and abandons the walk once it returns True.
+        """
+        unresolved = dict.fromkeys(pairs)
+        ports = frozenset((client[1], server[1]) for client, server in unresolved)
+        owners: dict[tuple[Endpoint, Endpoint], int] = {}
+
         def tick() -> None:
             # Every pid and descriptor walked is a sign of progress; a caller
             # that gave up (its budget ran out) says so here, so an abandoned
-            # scan frees its worker within one step's cost.
+            # walk frees its worker within one step's cost.
             if should_stop is not None and should_stop():
                 raise LookupAbandoned("peer lookup abandoned by its caller")
 
-        uid, tried = self._scan_hints(client, server, tick)
-        if uid is not None:
-            return uid
-        for pid in self._list_pids():
+        def walk(pid: int) -> None:
+            for pair in self._pid_tcp_pairs(pid, ports, tick):
+                if pair in unresolved:
+                    del unresolved[pair]
+                    owners[pair] = pid
+
+        with self._hints_lock:
+            hint_pids = list(reversed(self._hints))
+        for pid in hint_pids:
+            if not unresolved:
+                break
             tick()
-            if pid in tried:
-                continue
-            if self._pid_owns(pid, client, server, tick):
-                self._remember(pid)
-                return self._uid
-        return None
+            walk(pid)
+        if unresolved:
+            hinted = set(hint_pids)
+            for pid in self._list_pids():
+                if not unresolved:
+                    break
+                tick()
+                if pid in hinted:
+                    continue
+                walk(pid)
+        for pid in dict.fromkeys(owners.values()):
+            self._remember(pid)
+        return [self._uid if pair in owners else None for pair in pairs]
 
     def _remember(self, pid: int) -> None:
+        store, snapshot = self._hints_store, None
         with self._hints_lock:
+            new = pid not in self._hints
             self._hints.pop(pid, None)
             self._hints[pid] = None
             while len(self._hints) > _HINT_LRU_SIZE:
                 self._hints.popitem(last=False)
+            if new and store is not None:
+                # Only a pid the daemon had not learned yet rewrites the store
+                # (a hint hit reorders the same pids on every connection), and
+                # the write happens OUTSIDE the lock: the hint lane walks under it.
+                snapshot = list(self._hints)
+        if store is not None and snapshot is not None:
+            with self._store_lock:
+                _save_hint_pids(store, self._uid, snapshot)
 
 
 # --------------------------------------------------------------------------
@@ -653,11 +780,51 @@ def detect_environment_skip(
     return None
 
 
+def _default_hints_store() -> Path | None:
+    """Where the hint pids outlive one daemon process, or None to keep them in memory.
+
+    Under the config dir (``~/.local-operator`` unless overridden) so an
+    isolated HOME/config keeps its own file. Never a failure: an unwritable or
+    unreadable store costs a cold walk, nothing else.
+    """
+    try:
+        from local_operator.paths import config_dir
+
+        return config_dir() / "cache" / HINTS_STORE_FILENAME
+    except Exception:  # noqa: BLE001 -- best effort by design
+        return None
+
+
+def _load_hint_pids(path: Path, uid: int) -> list[int]:
+    """Hint pids a previous run remembered; [] when absent, corrupt or another uid's."""
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(payload, dict) or payload.get("uid") != uid:
+        return []
+    pids = payload.get("pids")
+    if not isinstance(pids, list):
+        return []
+    valid = [pid for pid in pids if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0]
+    return list(dict.fromkeys(valid))[-_HINT_LRU_SIZE:]
+
+
+def _save_hint_pids(path: Path, uid: int, pids: Sequence[int]) -> None:
+    """Replace the store with one house atomic write (private temp, O_EXCL, rename)."""
+    payload = json.dumps({"version": 1, "uid": uid, "pids": list(pids)})
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        atomic_write_text(path, payload, mode=0o600, hidden=True)
+    except OSError:
+        pass  # a cache that cannot be written costs a cold walk, never a failure
+
+
 def default_lookup_factory(platform: str = sys.platform) -> PeerLookup:
     """Build the native mechanism, or raise ``LookupError`` naming why not."""
     if platform == "darwin":
         try:
-            return MacLibprocLookup()
+            return MacLibprocLookup(hints_store=_default_hints_store())
         except (OSError, AttributeError) as exc:
             raise LookupError(f"unsupported: libproc unavailable ({exc})") from exc
     if platform.startswith("linux"):
@@ -758,39 +925,45 @@ class _Progress:
         return time.monotonic() - self._last
 
 
-class _AttemptProgress:
-    """One full-scan attempt's clock: its own ticks, or the lane's while queued.
+class _QueuedScan(NamedTuple):
+    """One pair queued for the next full-scan pass: its endpoints and its slot."""
 
-    Full scans run on a 2-worker executor while ``MAX_PENDING_LOOKUPS`` admits
-    far more connections, so an attempt has two phases (see ``LOOKUP_TIMEOUT_S``).
-    While its job is QUEUED, waiting for a worker is not "no progress": the
-    workers are walking other scans, whose ticks (``lane``) are the lane moving,
-    so the quiet time runs from the later of this attempt's submit and the
-    lane's last tick. Once its job has a worker (``start()``) only its own ticks
-    count: a scan that blocks in a syscall is abandoned on the budget even while
-    the other worker keeps walking.
+    pair: tuple[Endpoint, Endpoint]
+    future: asyncio.Future[Any]
+    progress: "_AttemptProgress"
+    slots: asyncio.Semaphore
+
+
+class _AttemptProgress:
+    """One full-scan attempt's clock: the lane's ticks while queued, its pass's once started.
+
+    A full-scan attempt is one pair queued for a scan PASS -- the batched walk
+    that answers every waiting connection from ONE walk of this uid's processes
+    (``PeerGate._start_scan_pass``). Its budget has two phases (see
+    ``LOOKUP_TIMEOUT_S``). While QUEUED for the next pass, waiting is not "no
+    progress": a running pass is walking, and its ticks (``lane``) are the lane
+    moving, so the quiet time runs from the later of this attempt's submit and
+    the lane's last tick. Once its pass starts (``start()``) it shares that
+    pass's own ticks: one walk, one clock -- a walk that blocks in a syscall is
+    abandoned on the budget, a walk that is visibly walking gets the time it
+    needs.
     """
 
-    __slots__ = ("_lane", "_last", "_started", "_submitted")
+    __slots__ = ("_lane", "_own", "_submitted")
 
     def __init__(self, lane: _Progress) -> None:
         self._lane = lane
+        self._own: _Progress | None = None
         self._submitted = time.monotonic()
-        self._last = self._submitted
-        self._started = False
 
-    def start(self) -> None:
-        """The job got a worker (first thing the worker runs): queued time is over."""
-        self._last = time.monotonic()
-        self._lane.tick()  # a scan started: the lane moved for jobs behind it
-        self._started = True
-
-    def tick(self) -> None:
-        self._last = time.monotonic()
+    def start(self, own: _Progress) -> None:
+        """The pair is in the pass that just began: queued time is over."""
+        self._own = own
+        self._lane.tick()  # a pass started: the lane moved for pairs behind it
 
     def quiet_s(self) -> float:
-        if self._started:
-            return time.monotonic() - self._last
+        if self._own is not None:
+            return self._own.quiet_s()
         # Queued: the lane walking is the sign of life, but never count time
         # from before this attempt was submitted (an idle lane is not a stall).
         return time.monotonic() - max(self._submitted, self._lane.last_tick())
@@ -830,13 +1003,20 @@ class PeerGate:
         # Ticked by the lane's passes, so a waiter's budget is time without a
         # walk rather than total time (one worker serves every pass).
         self._hint_progress = _Progress()
-        # Ticked by every running full scan as it walks, and by a job that just
-        # got a worker: the sign of life an attempt QUEUED behind the 2 workers
-        # waits on (``_AttemptProgress``).
+        # Full-scan lane, batched the same way: pairs waiting for the NEXT pass,
+        # and whether a pass is running. Touched only on the event loop thread,
+        # and re-bound when the loop changes (as the hint queue).
+        self._scan_queue: list[_QueuedScan] = []
+        self._scan_pass_running = False
+        self._scan_pass_scheduled = False
+        self._scan_loop: asyncio.AbstractEventLoop | None = None
+        # Ticked by every running pass as it walks and when it starts: the sign
+        # of life a pair QUEUED for the next pass waits on (``_AttemptProgress``).
         self._scan_progress = _Progress()
-        self._live_full_scans = 0  # queued or running, not abandoned-and-finished
+        self._live_full_scans = 0  # pairs queued in, or being answered by, a pass
         self._last_logged: dict[str, float] = {}
         self._last_error = ""
+        self._last_error_attempts = 0
 
     @property
     def enforcing(self) -> bool:
@@ -975,17 +1155,157 @@ class PeerGate:
         if self._hint_loop is loop:
             self._start_hint_pass(loop, batch)  # whatever queued during this pass
 
+    def _scan_batch(
+        self,
+        pairs: Sequence[tuple[Endpoint, Endpoint]],
+        should_stop: Callable[[], bool],
+    ) -> list[int | None]:
+        """One full-scan pass over ``pairs``, on the lane's worker thread.
+
+        A lookup that offers ``owner_uids`` walks its processes ONCE for the
+        whole batch. One that does not is asked pair by pair from this same
+        pass, and the pass still stops between pairs once every waiter has gone.
+        """
+        lookup = self.lookup
+        assert lookup is not None
+        batch = getattr(lookup, "owner_uids", None)
+        if batch is not None:
+            return list(batch(pairs, should_stop=should_stop))
+        stoppable = getattr(lookup, "stoppable", False)
+        # ``should_stop=`` is the documented kwarg of a ``stoppable`` lookup's
+        # ``owner_uid`` (see PeerLookup), not part of the two-arg protocol
+        # signature that non-stoppable lookups and test doubles implement.
+        owner_uid: Callable[..., int | None] = lookup.owner_uid
+        answers: list[int | None] = []
+        for client, server in pairs:
+            if should_stop():
+                raise LookupAbandoned("peer lookup abandoned by its caller")
+            if stoppable:
+                answers.append(owner_uid(client, server, should_stop=should_stop))
+            else:
+                answers.append(owner_uid(client, server))
+        return answers
+
+    def _schedule_scan_pass(self, loop: asyncio.AbstractEventLoop) -> None:
+        """Start a pass once the loop has drained the checks already awake for it.
+
+        ``call_soon`` matters: a reconnect burst's connections are accepted in
+        the same loop iteration, and every check that is already awake must
+        join the SAME pass (one walk) instead of each opening its own.
+        """
+        if self._scan_pass_running or self._scan_pass_scheduled:
+            return
+        self._scan_pass_scheduled = True
+        loop.call_soon(self._start_scan_pass, loop)
+
+    def _start_scan_pass(self, loop: asyncio.AbstractEventLoop) -> None:
+        """Hand every still-waiting queued pair to ONE full-scan pass (loop thread only).
+
+        A pass costs one walk of this uid's processes whatever it carries, so a
+        reconnect burst after a serve restart (cold hints: every connection from
+        an old process needs a walk) is answered by one walk instead of one per
+        connection on the two workers. A connection that arrives while a pass is
+        running waits for the NEXT pass -- whose walk the running pass's ticks
+        keep alive (``_AttemptProgress``).
+        """
+        self._scan_pass_scheduled = False
+        queued, self._scan_queue = self._scan_queue, []
+        live: list[_QueuedScan] = []
+        for scan in queued:
+            if scan.future.done():
+                # Gave up (timed out or cancelled) before any pass took it.
+                self._live_full_scans -= 1
+                scan.slots.release()
+            else:
+                live.append(scan)
+        if not live:
+            self._scan_pass_running = False
+            return
+        self._scan_pass_running = True
+        self._scan_progress.tick()  # handed to a worker: the lane is moving
+        pass_progress = _Progress()
+        for scan in live:
+            scan.progress.start(pass_progress)
+        pairs = [scan.pair for scan in live]
+
+        def should_stop() -> bool:
+            # Abandoned only once EVERY waiter has gone: a pass that some
+            # waiters left still walks for the rest, and its ticks are progress
+            # for the pairs queued for the next pass too.
+            if not any(not scan.future.done() for scan in live):
+                return True
+            self._scan_progress.tick()
+            pass_progress.tick()
+            return False
+
+        executor, _ = self._executors()
+        try:
+            cf = executor.submit(self._scan_batch, pairs, should_stop)
+        except BaseException:
+            # No worker (interpreter shutting down): fail closed, do not strand
+            # the pairs holding their slots.
+            self._live_full_scans -= len(live)
+            self._scan_pass_running = False
+            for scan in live:
+                if not scan.future.done():
+                    scan.future.set_result((False, None))
+                scan.slots.release()
+            raise
+
+        def _done(_cf: concurrent.futures.Future[Any]) -> None:
+            # Runs on the worker thread. Read the outcome: an abandoned pass
+            # raises LookupAbandoned and nobody else will look at this future,
+            # so leaving it unread logs "Future exception was never retrieved".
+            if not _cf.cancelled():
+                _cf.exception()
+            try:  # worker thread: hop back onto the loop
+                loop.call_soon_threadsafe(self._finish_scan_pass, loop, live, _cf)
+            except RuntimeError:
+                pass  # loop closed (shutdown): nobody left to admit
+
+        cf.add_done_callback(_done)
+
+    def _finish_scan_pass(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        live: list[_QueuedScan],
+        cf: concurrent.futures.Future[Any],
+    ) -> None:
+        try:
+            results: list[int | None] | None = list(cf.result())
+            if len(results) != len(live):
+                raise ValueError("full-scan batch answered the wrong number of pairs")
+        except LookupAbandoned:
+            # Our own stop: every waiter already gave up, and each recorded why
+            # (a timeout); overwriting that here would hide it.
+            results = None
+        except Exception as exc:  # noqa: BLE001 -- a faulty pass is ERROR for every pair in it
+            results = None
+            self._last_error = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+        for index, scan in enumerate(live):
+            if not scan.future.done():
+                scan.future.set_result(
+                    (True, results[index]) if results is not None else (False, None)
+                )
+            self._live_full_scans -= 1
+            scan.slots.release()  # a pair's slot returns when its pass has ended
+        if self._scan_loop is loop:
+            self._scan_pass_running = False  # this pass is over: the lane is free
+            self._schedule_scan_pass(loop)  # whatever queued during this pass
+
     async def _attempt(self, client: Endpoint, server: Endpoint) -> tuple[bool, int | None]:
         """One full lookup; ``(ok, uid)`` where ``ok`` is False on ERROR/timeout.
 
-        The slot wait is bounded by ``LOOKUP_TIMEOUT_S``. The scan itself is
-        bounded by the longest it may go without reporting progress
-        (``stoppable`` lookups tick through ``should_stop``), measured from its
-        own worker's ticks once it has one; while it is QUEUED behind the two
-        workers the lane's ticks keep it alive (``_AttemptProgress``), and
-        ``LOOKUP_DEADLINE_S`` caps the attempt in total. On timeout the job is
-        cancelled if still queued, or told to stop if running, and its slot
-        returns only when it has really ended.
+        The attempt JOINS the next full-scan pass: one walk answers every
+        connection waiting for one. A slot (``MAX_PENDING_LOOKUPS``) is held
+        from the join until the pass that carried the pair has ended, so a
+        burst wider than the cap waits for a slot inside ``LOOKUP_TIMEOUT_S``
+        rather than being refused. The wait is bounded by the time without a
+        sign of progress (``_AttemptProgress``: the lane's ticks while queued,
+        the pass's own once it started) with ``LOOKUP_DEADLINE_S`` as the total
+        ceiling. On timeout the pair is dropped from its pass (or its pass is
+        told to stop once no waiter is left) and its slot returns only when
+        that pass has really ended.
         """
         assert self.lookup is not None
         loop = asyncio.get_running_loop()
@@ -995,71 +1315,23 @@ class PeerGate:
         except TimeoutError:
             self._last_error = "timed out waiting for a peer lookup slot"
             return False, None
+        if self._scan_loop is not loop:
+            # A new loop (tests); a pass from a closed loop can never report.
+            self._scan_loop, self._scan_queue = loop, []
+            self._scan_pass_running = self._scan_pass_scheduled = False
         progress = _AttemptProgress(self._scan_progress)
-        stop = threading.Event()
-        executor, _ = self._executors()
-        lookup = self.lookup
-        if getattr(lookup, "stoppable", False):
-
-            def should_stop() -> bool:
-                if stop.is_set():
-                    return True
-                progress.tick()  # the scan walked another pid or descriptor
-                self._scan_progress.tick()  # ... and the lane moved for queued jobs
-                return False
-
-            def job() -> int | None:
-                progress.start()
-                owner_uid: Callable[..., int | None] = lookup.owner_uid
-                return owner_uid(client, server, should_stop=should_stop)
-
-        else:
-
-            def job() -> int | None:
-                progress.start()
-                return lookup.owner_uid(client, server)
-
-        try:
-            fut = executor.submit(job)
-        except BaseException:
-            slots.release()
-            raise
+        fut: asyncio.Future[Any] = loop.create_future()
+        self._scan_queue.append(_QueuedScan((client, server), fut, progress, slots))
         self._live_full_scans += 1
-
-        def _ended(_f: concurrent.futures.Future[int | None]) -> None:
-            # Runs on a worker thread (or here, if cancelled while queued).
-            # Read the outcome: an abandoned job raises LookupAbandoned and
-            # nobody else will look at this future, so leaving it unread logs
-            # "Future exception was never retrieved".
-            if not _f.cancelled():
-                _f.exception()
-
-            def _release() -> None:
-                self._live_full_scans -= 1
-                slots.release()
-
-            try:
-                loop.call_soon_threadsafe(_release)
-            except RuntimeError:
-                pass  # loop closed (shutdown): nothing left to admit
-
-        fut.add_done_callback(_ended)
-        wrapped = asyncio.wrap_future(fut)
+        self._schedule_scan_pass(loop)
         try:
-            uid = await self._await_lookup(wrapped, progress)
-            return True, uid
+            ok, uid = await self._await_lookup(fut, progress)
+            return bool(ok), uid
         except asyncio.CancelledError:
-            stop.set()
             fut.cancel()
-            wrapped.cancel()
             raise
         except Exception as exc:  # noqa: BLE001 -- a fault is ERROR, decided by the caller
-            stop.set()
             fut.cancel()
-            # Cancel the wrapper so the abandonment it would carry is never set
-            # on a future nobody awaits (no "Future exception was never
-            # retrieved"; ``_ended`` reads the job's own outcome).
-            wrapped.cancel()
             if isinstance(exc, TimeoutError):
                 self._last_error = "peer lookup timed out"
             else:
@@ -1069,7 +1341,9 @@ class PeerGate:
             return False, None
 
     def _refuse_on_error(self) -> Decision:
-        self._log_refusal("error", f"lookup error after one retry: {self._last_error}")
+        self._log_refusal(
+            "error", f"lookup error after {self._last_error_attempts} attempts: {self._last_error}"
+        )
         return Decision(False, _RESPONSE_503)
 
     def _admits(self, uid: int | None) -> bool:
@@ -1079,36 +1353,71 @@ class PeerGate:
             return True
         return uid == 0 and self.lookup is not None and self.lookup.admits_root
 
-    async def check(self, client: Endpoint, server: Endpoint) -> Decision:
+    async def _scan_with_retries(
+        self, client: Endpoint, server: Endpoint
+    ) -> tuple[bool, int | None]:
+        """One lookup, retried on ERROR (``LOOKUP_ERROR_ATTEMPTS``), fail-closed.
+
+        An error is not evidence about the peer: a fault or a starved budget is
+        retried after ``ERROR_RETRY_PAUSE_S``. Every attempt is still bounded
+        and the caller still refuses 503 when they are spent -- retrying never
+        admits a peer the lookup did not attribute.
+        """
+        attempts = 0
+        while True:
+            attempts += 1
+            ok, uid = await self._attempt(client, server)
+            if ok:
+                return True, uid
+            if attempts >= LOOKUP_ERROR_ATTEMPTS:
+                self._last_error_attempts = attempts
+                return False, None
+            await asyncio.sleep(ERROR_RETRY_PAUSE_S)
+
+    async def check(
+        self,
+        client: Endpoint,
+        server: Endpoint,
+        *,
+        peer_gone: Callable[[], bool] | None = None,
+    ) -> Decision:
         """Admit, refuse (403) or fail closed (503) one loopback connection.
 
-        ``LOOKUP_DEADLINE_S`` caps each lookup, not this whole call: a
-        connection can spend it in the hint lane, then in up to two full-scan
-        attempts (the immediate retry on error, or the not-found rescan), so
-        its worst case is ``3 * LOOKUP_DEADLINE_S`` (~90 s) on a mechanism that
-        keeps ticking without ever answering. It holds one of the
+        ``LOOKUP_DEADLINE_S`` caps each lookup, not this whole call. A
+        connection's worst case, for a mechanism that keeps ticking without
+        ever answering: the hint lane (up to 30 s) + ``LOOKUP_ERROR_ATTEMPTS``
+        attempts, each up to ``LOOKUP_TIMEOUT_S`` waiting for a slot plus the
+        30 s ceiling (3 x 31 s) + ``NOT_FOUND_RESCAN_S`` + as many attempts again
+        for the not-found rescan (3 x 31 s): ~216 s, and it holds one of the
         ``MAX_PENDING_LOOKUPS`` slots meanwhile (only a burst wider than that
-        cap waits on a slot).
+        cap waits on a slot). The ordinary error path -- every attempt dying on
+        the quiet budget -- is 3.04 s per chain.
+
+        ``peer_gone``, when given, answers "has the client's end of this
+        connection already closed?". A client that closed while the lookup was
+        waiting can only be "not found" -- a scan of live sockets has no row
+        for a socket that no longer exists -- and that is not evidence about an
+        OS user. The connection is then closed with no response, no rescan and
+        no refusal line; it is never admitted (``Decision.admit`` stays False).
         """
         if not self.enforcing:
             return Decision(True)
         if await self._hinted(client, server) is not None:
             return Decision(True)
-        ok, uid = await self._attempt(client, server)
-        if not ok:
-            # ONE immediate retry (manager decision 2), then fail closed.
-            ok, uid = await self._attempt(client, server)
-            if not ok:
-                return self._refuse_on_error()
-        if uid is None:
+        ok, uid = await self._scan_with_retries(client, server)
+        if ok and uid is None:
+            if peer_gone is not None and peer_gone():
+                return Decision(False)  # the client is gone: nobody to refuse
             # Not found: an fd being passed or an exec in flight; rescan once.
             await asyncio.sleep(NOT_FOUND_RESCAN_S)
-            ok, uid = await self._attempt(client, server)
-            if not ok:
-                return self._refuse_on_error()
+            ok, uid = await self._scan_with_retries(client, server)
+        if not ok:
+            return self._refuse_on_error()
         if self._admits(uid):
             return Decision(True)
         if uid is None:
+            if peer_gone is not None and peer_gone():
+                return Decision(False)  # it closed during the rescan pause
             self._log_refusal(
                 "unknown", f"client {client[0]}:{client[1]} is not owned by uid {self._uid}"
             )
@@ -1222,6 +1531,43 @@ def _is_loopback_sockname(sockname: object) -> bool:
         return False
 
 
+def _peer_gone_probe(transport: Any) -> Callable[[], bool] | None:
+    """A cheap "has the client already closed this connection?" probe, or ``None``.
+
+    Peeks the accepted socket without consuming a byte (the connection is paused
+    until the verdict, so nothing has been read): an empty read is the client's
+    FIN, ``BlockingIOError`` is a live, silent peer. Used ONLY to close a
+    connection quietly instead of answering it -- a client that has gone cannot
+    be served, and its "not found" says nothing about an OS user. It never
+    admits: ``None`` here just keeps the pre-existing behaviour.
+    """
+    try:
+        sock = transport.get_extra_info("socket")
+        fd = sock.fileno() if sock is not None else None
+    except Exception:  # noqa: BLE001 -- no probe is always safe
+        return None
+    if not isinstance(fd, int) or fd < 0 or not hasattr(socket, "fromfd"):
+        return None
+
+    def peer_gone() -> bool:
+        if transport.is_closing():
+            return True  # the connection is already gone on our side too
+        try:
+            probe = socket.fromfd(fd, socket.AF_INET, socket.SOCK_STREAM)
+        except OSError:
+            return False
+        try:
+            # MSG_DONTWAIT rather than setblocking(False): a dup shares its file
+            # description, so a blocking-flag change would hit the live transport.
+            return probe.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == b""
+        except OSError:  # BlockingIOError: alive and silent; anything else: no claim
+            return False
+        finally:
+            probe.close()
+
+    return peer_gone
+
+
 def make_gated_protocol(
     base: type[asyncio.Protocol],
     gate_source: Callable[[], concurrent.futures.Future[PeerGate]] = ensure_resolving,
@@ -1264,7 +1610,7 @@ def make_gated_protocol(
                 gate = await asyncio.wrap_future(fut)
                 client = normalize_endpoint(str(peername[0]), int(peername[1]))
                 server = normalize_endpoint(str(sockname[0]), int(sockname[1]))
-                decision = await gate.check(client, server)
+                decision = await gate.check(client, server, peer_gone=_peer_gone_probe(transport))
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 -- fail closed on a bug after enforcing
@@ -1276,7 +1622,8 @@ def make_gated_protocol(
                 flow = getattr(self, "flow", None)
                 (flow or transport).resume_reading()
                 return
-            transport.write(decision.response)
+            if decision.response:  # empty: the client had already gone (quiet close)
+                transport.write(decision.response)
             transport.close()
 
     PeerCheckedProtocol.__name__ = f"PeerChecked{base.__name__}"

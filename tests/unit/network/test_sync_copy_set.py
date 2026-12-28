@@ -316,6 +316,13 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "sidecar cache DB under <config_dir>/cache/chat-search/, never inside a session "
         "directory. It is rebuilt from transcripts and must never be copied with a session.",
     ),
+    "local_operator/server/peer_check.py": (
+        1,
+        "``HINTS_STORE_FILENAME`` ('peer-check-hints.json') names the hint-pid cache "
+        "FILE under <config_dir>/cache/ that a daemon writes for the next one to load "
+        "(scan candidates only); it lives beside the other caches, never in a session "
+        "directory.",
+    ),
     "local_operator/tools/plugins_tool.py": (
         1,
         "``_NAME`` is the public tool identifier, not a session directory entry.",
