@@ -957,5 +957,11 @@ MODEL_VISIBLE_INJECTED_TYPES = frozenset(
         TODO_REMINDER_MESSAGE_TYPE,
         PROJECT_REMINDER_MESSAGE_TYPE,
         OWED_REPLY_REMINDER_MESSAGE_TYPE,
+        # Host-authored non-consent proposal-decision notice delivered by the
+        # renderer as an injected user turn from ``details['text']`` (listed in
+        # ``_PROFILE_BENIGN_INPUTS`` in ``session/input_classifiers.py``, which
+        # is not imported here so ``message_types.py`` stays a leaf). Spelled
+        # out like ``wake_prompt`` above for the same leaf rule.
+        "profile_proposal_result",
     }
 )
