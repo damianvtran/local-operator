@@ -2610,3 +2610,32 @@ async def test_a_custom_row_content_extra_externalises_and_replays(transcript):
     replayed = Transcript(transcript.directory).build_llm_history()
     (back,) = [m for m in replayed if isinstance(m, CustomMessage) and m.id == "ask-response-a-x"]
     assert (back.model_extra or {})["content"][0]["data"] == data
+
+
+@pytest.mark.asyncio
+async def test_session_entry_times_reads_the_row_times_of_an_in_process_session(tmp_path):
+    """The owner-side clock join: a ``Session``'s own transcript answers its row times.
+
+    ``session_entry_times`` is the in-process half of the verify fold's clock
+    (the viewer's half is ``history_entry_times``). It takes the CONCRETE
+    ``Session`` so pyright checks ``session.transcript`` against the real
+    class, and it must resolve a row the transcript actually wrote — an id the
+    transcript never wrote stays absent (an unstated clock), never a fabricated
+    time. A stand-in session is cast rather than constructed: the helper reads
+    one property, and a real ``Session`` would drag the whole runtime in.
+    """
+    from types import SimpleNamespace
+    from typing import cast
+
+    from local_operator.session.session import Session
+    from local_operator.session.transcript import session_entry_times
+
+    store = Transcript(tmp_path / "sess")
+    answer = Message.user("done")
+    wrote = await store.append_message(answer)
+    session = cast(Session, SimpleNamespace(transcript=store))
+
+    found = session_entry_times(session, [wrote.id, "never-written"])
+    assert set(found) == {wrote.id}
+    assert found[wrote.id] > 0
+    assert session_entry_times(cast(Session, SimpleNamespace(transcript=None)), [wrote.id]) == {}

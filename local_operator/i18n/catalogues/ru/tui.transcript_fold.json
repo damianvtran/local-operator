@@ -15,5 +15,10 @@
   "tui.transcript_fold.no_failed": "В этом ходе нет вызовов со сбоем",
   "tui.transcript_fold.times": "×{label}",
   "tui.transcript_fold.turn": "ход",
+  "tui.transcript_fold.verify_by_you": "вами",
+  "tui.transcript_fold.verify_done": "проверено",
+  "tui.transcript_fold.verify_edits": "{count, plural, one {# правка} few {# правки} many {# правок} other {# правки}}",
+  "tui.transcript_fold.verify_live": "проверка…",
+  "tui.transcript_fold.verify_stopped": "остановлено",
   "tui.transcript_fold.work": "работа"
 }

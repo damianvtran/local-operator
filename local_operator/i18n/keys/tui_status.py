@@ -21,6 +21,10 @@ def band_working() -> Msg:
     return Msg("tui.status.band.working", {})
 
 
+def band_verifying() -> Msg:
+    return Msg("tui.status.band_verifying", {})
+
+
 def jobs(*, count: int | float) -> Msg:
     return Msg("tui.status.jobs", {"count": count})
 

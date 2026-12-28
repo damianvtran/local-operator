@@ -2,6 +2,7 @@
   "tui.status.agents": "{count, plural, zero {الوكلاء: #} one {الوكلاء: #} two {الوكلاء: #} few {الوكلاء: #} many {الوكلاء: #} other {الوكلاء: #}}",
   "tui.status.band.starting": "جارٍ البدء…",
   "tui.status.band.working": "قيد العمل",
+  "tui.status.band_verifying": "جارٍ التحقق",
   "tui.status.jobs": "{count, plural, zero {المهام: #} one {المهام: #} two {المهام: #} few {المهام: #} many {المهام: #} other {المهام: #}}",
   "tui.status.model.connecting": "جارٍ الاتصال…",
   "tui.status.model.setup": "الإعداد",

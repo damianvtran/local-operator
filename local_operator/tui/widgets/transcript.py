@@ -5308,6 +5308,14 @@ class FoldBarBlock(_SingleRowBarBlock):
         #: a card that cannot date itself shows no number rather than a zero.
         self._live_card: ToolCard | None = None
         self._live_summary = ""
+        #: The completion-gate segment a ``verify`` bar stands for, else None.
+        #: When it is set the row's name column is the segment's own state word
+        #: (``verify…`` / ``verified`` / ``stopped``) and the summary gains the
+        #: edits clause it carries.
+        self._verification: object | None = None
+        #: Whether opening this bar reveals anything: a verify bar whose segment
+        #: has no row yet is a progress row, not a fold.
+        self._expandable = True
         self._clock: Timer | None = None
         self._expanded = False
         self._hovered = False
@@ -5334,6 +5342,7 @@ class FoldBarBlock(_SingleRowBarBlock):
         noanswer: bool,
         live: ToolCard | None,
         live_summary: str,
+        verification: object | None = None,
     ) -> None:
         """Take the layer's latest derivation. Rebuilds only what moved."""
         fold_depth = 2 if kind == "sub" else 1
@@ -5345,6 +5354,7 @@ class FoldBarBlock(_SingleRowBarBlock):
             or label != self._label
             or facts != self._facts
             or noanswer != self._noanswer
+            or verification != self._verification
         )
         self._kind = kind
         self.depth = depth
@@ -5353,6 +5363,8 @@ class FoldBarBlock(_SingleRowBarBlock):
         self._label = label
         self._facts = facts
         self._noanswer = noanswer
+        self._verification = verification
+        self._expandable = verification is None or bool(getattr(verification, "coverable", ()))
         live_changed = live is not self._live_card or live_summary != self._live_summary
         self._live_card = live
         self._live_summary = live_summary
@@ -5376,8 +5388,12 @@ class FoldBarBlock(_SingleRowBarBlock):
     # -- ExpandableActionBlock's contract --------------------------------------
 
     def can_expand(self) -> bool:
-        """Always: the layer only creates a bar that hides rows."""
-        return True
+        """Always: the layer only creates a bar that hides rows.
+
+        Except a verify bar whose segment has produced nothing yet: it is a
+        progress row (``verify… ◐ 4s``), so there is nothing to open.
+        """
+        return self._expandable
 
     def _after_toggle(self) -> None:
         """The reader's choice outranks every default from here on."""
@@ -5438,7 +5454,23 @@ class FoldBarBlock(_SingleRowBarBlock):
 
     def _row_name(self) -> str:
         """The name column's text, resolved by the layer and painted as given."""
+        if self._kind == "verify":
+            return self._verify_word()
         return self._label
+
+    def _verify_word(self) -> str:
+        """The verify bar's name column: the segment's state, as keyed copy.
+
+        Resolved per BUILD like the turn bar's word, so a live language switch
+        repaints it with no restate. ``verified`` is the settled-and-closed
+        case; ``stopped`` is a settled segment with no closing summary.
+        """
+        state = getattr(self._verification, "state", "verified")
+        if state == "live":
+            return _fold_t(tui_transcript_fold.verify_live())
+        if state == "stopped":
+            return _fold_t(tui_transcript_fold.verify_stopped())
+        return _fold_t(tui_transcript_fold.verify_done())
 
     def _clauses(self, budget: int) -> tuple[Clause, ...]:
         """The summary grammar for this bar's kind, fitted to ``budget`` cells.
@@ -5479,6 +5511,9 @@ class FoldBarBlock(_SingleRowBarBlock):
         def plural(count: int) -> str:
             return _raw_t(tui_transcript.group_actions(count=count, label=self._count_label(count)))
 
+        if self._kind == "verify":
+            return self._verify_clauses(budget, plural)
+
         return summary_clauses(
             facts,
             budget,
@@ -5488,6 +5523,45 @@ class FoldBarBlock(_SingleRowBarBlock):
             failed_compact=self._failed_text_compact,
             kind_word=self._kind_word,
         )
+
+    def _verify_clauses(self, budget: int, plural: Callable[[int], str]) -> tuple[Clause, ...]:
+        """The verify bar's summary: closure first, then the shared grammar.
+
+        A stopped segment closed by the operator says so before it counts
+        anything (``by you · 2 actions · shell``); a verified one states no such
+        word. The count/kinds/edits/tally ladder is
+        :func:`summary_clauses` — the same one every other bar uses — so a
+        narrow verify row sheds its kinds exactly like a turn row. A gate that
+        ran no tool states nothing: ``▸ verified  4s`` is the whole row.
+        """
+        facts = self._facts
+        if facts is None:
+            return ()
+        clauses: list[Clause] = []
+        if getattr(self._verification, "state", "") == "stopped" and getattr(
+            self._verification, "by_user", False
+        ):
+            clauses.append(Clause(_fold_t(tui_transcript_fold.verify_by_you()), "muted"))
+        if not facts.count:
+            return tuple(clauses)
+        lead = clauses_cells(clauses)
+        summary = summary_clauses(
+            facts,
+            max(0, budget - lead - (3 if clauses else 0)),
+            self._noanswer,
+            plural=plural,
+            failed=self._failed_text,
+            failed_compact=self._failed_text_compact,
+            kind_word=self._kind_word,
+            edits=int(getattr(self._verification, "edits", 0) or 0),
+            edits_label=self._edits_text,
+        )
+        if clauses and summary:
+            clauses.append(Clause(" · ", "dim"))
+        return tuple(clauses) + tuple(summary)
+
+    def _edits_text(self, edits: int) -> str:
+        return _fold_t(tui_transcript_fold.verify_edits(count=edits))
 
     def _floor_clauses(self) -> tuple[Clause, ...]:
         """The least a bar's summary may say: its count and a COMPACT tally.
@@ -5503,6 +5577,10 @@ class FoldBarBlock(_SingleRowBarBlock):
         if facts is None:
             return ()
         role = "danger" if self._noanswer else "failed_muted"
+        if self._kind == "verify" and not facts.count:
+            # A gate that ran no tool has no count to protect: the floor is the
+            # closure word only (or nothing), never "0 actions".
+            return ()
         if self._kind == "sub":
             lead = _fold_t(tui_transcript_fold.times(label=self._count_label(facts.count)))
         else:
@@ -5607,6 +5685,44 @@ class FoldBarBlock(_SingleRowBarBlock):
         )
 
         dim = bindings.style("fold.bar.time")
+        facts = self._facts
+        if self._kind == "verify":
+            # THE GATE'S CLOCK IS THE SPAN, not the calls it made: the injected
+            # prompt's own row stamp to the closing summary's. Summed call
+            # durations froze while the model thought, which is most of a check
+            # like this one, and a gate that made no call at all had no clock.
+            # Live the span has no end yet, so it reads "now" off the start
+            # stamp and ticks (1 Hz, the same timer the run bars use); settled
+            # it is the persisted end, so a replay shows the number the live
+            # view froze on. Live wears the accent and the partial glyph;
+            # settled is the dim column every bar's clock takes.
+            verification = self._verification
+            live = getattr(verification, "state", "") == "live"
+            started = getattr(verification, "started_at", None)
+            ended = getattr(verification, "ended_at", None)
+            elapsed: float | None = None
+            if started is not None:
+                if live:
+                    elapsed = max(0.0, time.time() - started)
+                elif ended is not None:
+                    elapsed = max(0.0, ended - started)
+            if elapsed is None:
+                # No row stamp to read (a host with no transcript to ask): the
+                # summed call time it always showed — truthful, just shorter.
+                elapsed = facts.duration_s if facts is not None else None
+                if self._live_card is not None and self._live_card.duration_s is not None:
+                    elapsed = (elapsed or 0.0) + self._live_card.duration_s
+            clock = format_clock(elapsed) if elapsed is not None else ""
+            if not clock:
+                return "", dim
+            if live:
+                live_style = bindings.style("fold.bar.live")
+                for reading in (f"{ICON_PARTIAL} {clock}", clock):
+                    if cell_len(reading) <= max_cells:
+                        return reading, live_style
+                return "", dim
+            padded = clock.rjust(DURATION_COL)
+            return (padded if cell_len(padded) <= max_cells else clock), dim
         if self._live_card is not None:
             elapsed = self._live_card.duration_s
             clock = format_clock(elapsed) if elapsed is not None else ""
@@ -5736,16 +5852,33 @@ class FoldBarBlock(_SingleRowBarBlock):
     # -- the live clock -------------------------------------------------------
 
     def _sync_clock(self) -> None:
-        """Run the 1 Hz repaint for as long as this bar reports a live call."""
-        if self._live_card is None or self._live_card.duration_s is None:
+        """Run the 1 Hz repaint for as long as this bar reads something live.
+
+        Two readings move on their own: a running call's clock (the run/sub
+        bars' ``◐ tool 12s``) and a live verify bar's span, which counts from
+        its injected prompt's stamp to NOW. The second needs no running call —
+        a gate between calls is still being worked on.
+        """
+        ticking = (
+            self._live_card is not None and self._live_card.duration_s is not None
+        ) or self._verify_ticks()
+        if not ticking:
             self._stop_clock()
             return
         if self._clock is None and self.is_running and self.is_mounted:
             self._clock = self.set_interval(LIVE_CLOCK_S, self._tick_clock)
 
+    def _verify_ticks(self) -> bool:
+        """Whether this is a live verify bar with a start stamp to count from."""
+        return (
+            self._kind == "verify"
+            and getattr(self._verification, "state", "") == "live"
+            and getattr(self._verification, "started_at", None) is not None
+        )
+
     def _tick_clock(self) -> None:
         """Repaint the ONE moving cell. No layout: the row is always one line."""
-        if self._live_card is None:
+        if self._live_card is None and not self._verify_ticks():
             self._stop_clock()
             return
         self._refresh_row()
@@ -9089,6 +9222,21 @@ class TranscriptView(ScrollableContainer):
         #: line). Pinned rather than re-appended so it is never unmounted and
         #: remounted mid-turn, which would restart its timer and its clock.
         self._tail: TranscriptBlock | None = None
+        #: The completion-gate injections this view saw, in arrival order, as
+        #: ``(marker row id, the block the injected prompt followed)``. The
+        #: injected prompt is never painted as a block — that is the whole
+        #: point of an injected row — so the marker lives HERE and the fold
+        #: layer anchors the segment on the block it came after. Recorded by the
+        #: live event path and by the replay projection alike, which is what
+        #: makes the two derive the same segment.
+        self._verification_marks: list[tuple[str, TranscriptBlock | None, float | None]] = []
+        #: Persisted epoch seconds for the rows in play, keyed by MESSAGE id
+        #: (what a transcript row is named). The verify clock is the span these
+        #: stamps give — the injected prompt's own row time to the closing
+        #: summary's — so a replay and the live view agree on it. Filled by the
+        #: resume/replay projection from the transcript, and by the live event
+        #: path with the wall-clock moment each row settled.
+        self._verification_times: dict[str, float] = {}
         #: The sticky-bottom state. A fresh transcript is at its own end.
         #: Named for the TAIL to keep it clear of ``_anchor_before``, which is
         #: about spacing neighbours and has nothing to do with scrolling.
@@ -10714,6 +10862,61 @@ class TranscriptView(ScrollableContainer):
         """Blocks in append order (live and finalized)."""
         return list(self._blocks)
 
+    def note_verification_marker(self, key: str, *, started_at: float | None = None) -> None:
+        """Record a completion-gate injection that just landed in this view.
+
+        ``key`` is the injected row's own id (the segment's stable name).
+        ``started_at`` is the epoch second that row was written — its persisted
+        transcript time on a replay, the moment it was announced live — and is
+        what the verify clock counts from. The marker anchors on the block the
+        prompt followed — the answer — because the injected row itself is never
+        painted. The careful walk skips the pinned working line (it sits at the
+        bottom, not where the prompt arrived) and the spacing transients, so the
+        anchor is the last row a reader actually saw.
+
+        Idempotent per ``key``: a reconnect that replays the same injection must
+        not stack two segments into one turn.
+        """
+        if any(existing == key for existing, _, _ in self._verification_marks):
+            return
+        after: TranscriptBlock | None = None
+        for block in reversed(self._blocks):
+            if block is self._tail or getattr(block, "SPACING_TRANSIENT", False):
+                continue
+            after = block
+            break
+        self._verification_marks.append((key, after, started_at))
+        # The outline (and every bar cut from it) is derived, so a new marker
+        # is a source change like any other.
+        self._tool_fold.invalidate()
+
+    def verification_marks(self) -> tuple[tuple[str, TranscriptBlock | None, float | None], ...]:
+        """The completion-gate markers in arrival order (see above)."""
+        return tuple(self._verification_marks)
+
+    def note_verification_times(self, times: Mapping[str, float]) -> None:
+        """Record persisted row stamps (message id -> epoch second) the clock reads.
+
+        Merged rather than replaced: a live turn stamps each row as it settles,
+        a replay hands over the transcript's own join for the whole window.
+        """
+        if not times:
+            return
+        changed = False
+        for key, value in times.items():
+            if not key or not isinstance(value, (int, float)):
+                continue
+            if self._verification_times.get(key) == float(value):
+                continue
+            self._verification_times[key] = float(value)
+            changed = True
+        if changed:
+            self._tool_fold.invalidate()
+
+    def verification_times(self) -> dict[str, float]:
+        """The persisted row stamps this view holds (see above)."""
+        return dict(self._verification_times)
+
     def conversation_started(self) -> bool:
         """Has this transcript any content that ENDS the empty state?
 
@@ -10929,6 +11132,10 @@ class TranscriptView(ScrollableContainer):
         # their ids; a cleared transcript resets both (a resumed session starts
         # folded the way a fresh one does).
         self._tool_fold.reset()
+        # The markers name blocks that were just removed: they go with them,
+        # and so do the row stamps they were timed against.
+        self._verification_marks.clear()
+        self._verification_times.clear()
         # An insert settling into the transcript that just went away has no
         # reader to hold. `_reanchor_insert` would notice the anchor is
         # unparented and drop it anyway, but clearing at the source keeps the

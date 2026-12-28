@@ -303,6 +303,12 @@ class UserMessageStart(SessionEvent):
     different means: the stamp is exact where it exists, and the recogniser
     covers rows written by a build that predates the stamp (the same "either
     signal" tolerance ``harness.rows.is_harness_injection`` documents).
+
+    ``completion_gate`` narrows that: the row is the COMPLETION GATE's
+    post-answer injection (``harness.rows.is_completion_gate_injection``), which
+    opens a verification segment. The app never paints the row, but it does
+    need to know the segment started — that marker is what folds the gate's
+    calls, narration and closing summary under one verify bar.
     """
 
     def __init__(
@@ -312,11 +318,13 @@ class UserMessageStart(SessionEvent):
         message_id: str = "",
         *,
         injected: bool = False,
+        completion_gate: bool = False,
     ) -> None:
         super().__init__()
         self.prompt = prompt
         self.message_id = message_id
         self.injected = injected
+        self.completion_gate = completion_gate
         # Integer remains accepted for older synthetic tests and reduced event
         # producers. Production carries immutable blocks; only that path can
         # render thumbnails, while the compatibility path preserves its receipt.
@@ -1178,7 +1186,10 @@ class EventController:
             # answers it for the folds, the subagent panel and this bridge), and
             # a second reader of the raw key is the drift that function exists
             # to stop.
-            from local_operator.harness.rows import is_harness_injection
+            from local_operator.harness.rows import (
+                is_completion_gate_injection,
+                is_harness_injection,
+            )
 
             self._post(
                 UserMessageStart(
@@ -1186,6 +1197,7 @@ class EventController:
                     images,
                     message.id,
                     injected=is_harness_injection(message),
+                    completion_gate=is_completion_gate_injection(message),
                 )
             )
             return

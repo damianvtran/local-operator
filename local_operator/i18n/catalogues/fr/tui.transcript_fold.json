@@ -15,5 +15,10 @@
   "tui.transcript_fold.no_failed": "Aucun appel en échec dans ce tour",
   "tui.transcript_fold.times": "×{label}",
   "tui.transcript_fold.turn": "tour",
+  "tui.transcript_fold.verify_by_you": "par vous",
+  "tui.transcript_fold.verify_done": "vérifié",
+  "tui.transcript_fold.verify_edits": "{count, plural, one {# modification} many {# de modifications} other {# modifications}}",
+  "tui.transcript_fold.verify_live": "vérification…",
+  "tui.transcript_fold.verify_stopped": "arrêté",
   "tui.transcript_fold.work": "travail"
 }

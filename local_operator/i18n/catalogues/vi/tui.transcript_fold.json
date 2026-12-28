@@ -15,5 +15,10 @@
   "tui.transcript_fold.no_failed": "Không có lệnh gọi lỗi trong lượt này",
   "tui.transcript_fold.times": "×{label}",
   "tui.transcript_fold.turn": "lượt",
+  "tui.transcript_fold.verify_by_you": "do bạn",
+  "tui.transcript_fold.verify_done": "đã xác minh",
+  "tui.transcript_fold.verify_edits": "{count, plural, other {# lượt chỉnh sửa}}",
+  "tui.transcript_fold.verify_live": "xác minh…",
+  "tui.transcript_fold.verify_stopped": "đã dừng",
   "tui.transcript_fold.work": "công việc"
 }

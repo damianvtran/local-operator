@@ -1390,6 +1390,12 @@ class StatusLine:
         self._subagents: int = 0
         self._jobs: int = 0
         self._streaming: bool = False
+        #: The completion gate is running its post-answer verification: the
+        #: run is still live, but the band says WHAT it is doing ("verifying")
+        #: rather than the generic "working". Set by the app when a gate
+        #: injection lands (`OperatorApp._note_verification_marker`) and cleared
+        #: when a real prompt arrives or the turn retires.
+        self._verifying: bool = False
         self._cost: str = ""
         self._last_rate: str = ""
         self._conversation_name: str = ""
@@ -1775,6 +1781,7 @@ class StatusLine:
         subagents: int | None = None,
         jobs: int | None = None,
         streaming: bool | None = None,
+        verifying: bool | None = None,
         failed: bool | None = None,
         cost: str | None = None,
         last_rate: str | None = None,
@@ -1879,6 +1886,8 @@ class StatusLine:
         # rather than asserting a clean finish it cannot vouch for.
         if failed is not None:
             self._failed = failed
+        if verifying is not None and verifying != self._verifying:
+            self._verifying = verifying
         if streaming is not None and streaming != self._streaming:
             self._streaming = streaming
             self._mark_turn_boundary(streaming)
@@ -2577,7 +2586,7 @@ class StatusLine:
 
                 spinner = _SPINNER_FRAMES[self._spinner_index]
                 if not shimmer_enabled():
-                    spinner = f"{spinner} {_t(tui_status.band_working())}"
+                    spinner = f"{spinner} {self._activity_caption()}"
                 spinner_len = cell_len(spinner)
 
         right_items: list[tuple[str | None, int, int]] = []
@@ -3091,8 +3100,19 @@ class StatusLine:
             # is only the caption.
             left.append(_SPINNER_FRAMES[self._spinner_index], style=accent)
             if not shimmer_enabled():
-                left.append(f" {_t(tui_status.band_working())}", style=dim)
+                left.append(f" {self._activity_caption()}", style=dim)
         return left
+
+    def _activity_caption(self) -> str:
+        """The live-turn caption: "verifying" inside a completion-gate check.
+
+        One helper for the wide and the narrow band so the two spell the same
+        state; the verifying word is the gate's own, the fallback the band's
+        historical "working".
+        """
+        if self._verifying:
+            return _t(tui_status.band_verifying())
+        return _t(tui_status.band_working())
 
     def _right_text(
         self,

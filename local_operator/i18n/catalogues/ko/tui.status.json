@@ -2,6 +2,7 @@
   "tui.status.agents": "{count, plural, other {에이전트 #명}}",
   "tui.status.band.starting": "시작 중…",
   "tui.status.band.working": "작업 중",
+  "tui.status.band_verifying": "검증 중",
   "tui.status.jobs": "{count, plural, other {작업 #개}}",
   "tui.status.model.connecting": "연결 중…",
   "tui.status.model.setup": "설정",

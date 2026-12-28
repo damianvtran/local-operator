@@ -73,5 +73,25 @@ def turn() -> Msg:
     return Msg("tui.transcript_fold.turn", {})
 
 
+def verify_by_you() -> Msg:
+    return Msg("tui.transcript_fold.verify_by_you", {})
+
+
+def verify_done() -> Msg:
+    return Msg("tui.transcript_fold.verify_done", {})
+
+
+def verify_edits(*, count: int | float) -> Msg:
+    return Msg("tui.transcript_fold.verify_edits", {"count": count})
+
+
+def verify_live() -> Msg:
+    return Msg("tui.transcript_fold.verify_live", {})
+
+
+def verify_stopped() -> Msg:
+    return Msg("tui.transcript_fold.verify_stopped", {})
+
+
 def work() -> Msg:
     return Msg("tui.transcript_fold.work", {})

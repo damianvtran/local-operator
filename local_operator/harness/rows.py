@@ -367,6 +367,124 @@ def _row_custom_type(row: Any) -> str:
     return value if isinstance(value, str) else ""
 
 
+def _row_role(row: Any) -> str:
+    """The message role of a message or of a raw transcript payload."""
+    value = row.get("role") if isinstance(row, Mapping) else getattr(row, "role", None)
+    return value if isinstance(value, str) else ""
+
+
+#: The opening words of every completion-gate prompt written BEFORE the
+#: structural kind stamp existed (``harness_injection_kind`` in
+#: ``compaction.cutpoint``). A transcript from one of those builds carries only
+#: ``harness_injected``, so the text is the one signal left — and it is
+#: word-for-word the first line of each builder, which is why each entry is
+#: pinned against the builder by ``tests/unit/harness/test_completion_gate_rows.py``.
+#: A prompt that matches none of these simply stays unsegmented (the fold renders
+#: it exactly as it always did) rather than guessing.
+_COMPLETION_GATE_PROMPT_HEADS: tuple[str, ...] = (
+    # build_warm_evidence_verify_prompt — the Step 2.35 warm verification.
+    "=== FINAL EVIDENCE-GROUNDED VERIFICATION",
+    # build_warm_adversarial_verify_prompt — Step 2.75.
+    "Pre-completion adversarial check (assume ",
+    # build_self_confession_fix_prompt — Step 2.5.
+    "Before finishing, review the gap(s) you noted",
+    # build_skipped_verification_prompt — Step 2.45 / pre-CV.
+    "Your final summary indicated you left a requested action",
+    # build_warm_evidence_zero_tool_nudge — the zero-tool nudge of Step 2.35.
+    "No tool ran during final verification",
+    # build_warm_completion_audit_prompt — the warm completion audit tail.
+    "Completion audit:",
+)
+
+
+def is_completion_gate_injection(row: Any) -> bool:
+    """Whether this row is a COMPLETION-GATE injection (a host-run pre-finish check).
+
+    The completion gate appends a user-role prompt after the agent's final
+    answer (``session.session``'s gate-family continuations) and the run goes on
+    inside the same turn. That row opens what the transcript calls a
+    VERIFICATION SEGMENT: everything the host-run check said and did, which is
+    post-answer provenance rather than the operator's conversation.
+
+    Structural first: the gate stamps ``provider_payload["harness_injection_kind"]
+    == "completion_gate"`` (``compaction.cutpoint.injection_payload``). A row
+    carrying a DIFFERENT kind is another injected family (a steer ping, a
+    continuation) and is answered False without a text guess — an explicit stamp
+    wins over the legacy heuristic.
+
+    Legacy fallback: a transcript written before the stamp has only
+    ``harness_injected``, so the gate's own opening sentence is what is left to
+    go on. It is checked on user-role rows only (an assistant message that
+    QUOTES a gate prompt is not an injection), and a row that matches nothing
+    stays False — fail-open, the fold then renders it exactly as before.
+
+    Accepts a message-like object or a raw transcript payload mapping, the same
+    contract :func:`is_harness_injection` keeps, so the TUI folds, the event
+    bridge and the phone projection read ONE decision.
+    """
+    from local_operator.compaction.cutpoint import (
+        COMPLETION_GATE_INJECTION_KIND,
+        INJECTION_KIND_KEY,
+    )
+
+    payload = _row_provider_payload(row)
+    kind = payload.get(INJECTION_KIND_KEY)
+    if kind:
+        # One FAMILY: a producer may stamp a step-qualified token
+        # ("completion_gate:warm_evidence_verify") and still belong to the one
+        # segment, so the family prefix is the comparison — never a closed list.
+        return str(kind) == COMPLETION_GATE_INJECTION_KIND or str(kind).startswith(
+            f"{COMPLETION_GATE_INJECTION_KIND}:"
+        )
+    if _row_role(row) != "user":
+        return False
+    return _row_text(row).lstrip().startswith(_COMPLETION_GATE_PROMPT_HEADS)
+
+
+def verification_segment_ids(rows: Sequence[Any]) -> set[str]:
+    """The ids of every row in a completion-gate VERIFICATION SEGMENT.
+
+    A segment opens at a gate injection (``is_completion_gate_injection``) and
+    runs to the NEXT REAL OPERATOR ROW or the end of the transcript:
+
+    * a row that is itself harness-injected (the gate's zero-tool nudge, a
+      ``session_state`` delivery, compaction chrome) never closes it — those
+      rows happen INSIDE the host's check;
+    * a ``role="user"`` row that is neither injected nor harness chrome is the
+      operator (a steer landing mid-verification), so it closes the segment and
+      is itself NOT in the returned set;
+    * several gate injections in one turn are ONE segment: the set is a
+      membership test, not one id per injection.
+
+    Pure and host-free: it reads raw payload mappings as readily as messages
+    (``_row_id``, ``_row_role``, ``_row_text``), so the TUI folds, the subagent
+    panel and the phone projection can share the boundary rule. A row with no
+    id contributes nothing (there is no key to name it by).
+    """
+    from local_operator.compaction.cutpoint import RENDERED_INJECTION_KEY
+
+    segment: set[str] = set()
+    open_segment = False
+    for row in rows:
+        if is_completion_gate_injection(row):
+            open_segment = True
+            row_id = _row_id(row)
+            if row_id:
+                segment.add(row_id)
+            continue
+        if not open_segment:
+            continue
+        if _row_role(row) == "user":
+            injected = bool(_row_provider_payload(row).get(RENDERED_INJECTION_KEY))
+            if not injected and not is_harness_chrome(_row_text(row)):
+                open_segment = False
+                continue
+        row_id = _row_id(row)
+        if row_id:
+            segment.add(row_id)
+    return segment
+
+
 def _row_details(row: Any) -> Mapping[str, Any]:
     value = row.get("details") if isinstance(row, Mapping) else getattr(row, "details", None)
     return value if isinstance(value, Mapping) else {}
