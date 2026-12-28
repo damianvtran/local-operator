@@ -768,6 +768,102 @@ def _validate_image_grid(value: dict[str, Any]) -> _Widget | None:
     return {"payload": payload, "terminal": fallback}
 
 
+# ECMAScript WhiteSpace + LineTerminator set — JS `.trim()` strips U+FEFF (BOM)
+# but NOT U+0085 (NEL) or U+001C (FS), whereas Python `.strip()` strips NEL/FS and
+# keeps BOM. Timeline validators are closed across Python, Desktop, phone web and
+# native mobile, so `_validate_timeline` trims with the JS set locally rather than
+# changing shared helpers other widget schemas already depend on.
+_TIMELINE_TRIM_CHARS = r"\t\n\v\f\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+_TIMELINE_TRIM_RE = re.compile("^[" + _TIMELINE_TRIM_CHARS + "]+|[" + _TIMELINE_TRIM_CHARS + "]+$")
+
+
+def _timeline_trim(value: str) -> str:
+    return _TIMELINE_TRIM_RE.sub("", value)
+
+
+def _timeline_short_label(value: object) -> TypeGuard[str]:
+    return (
+        isinstance(value, str)
+        and _utf16_length(value) <= _MAX_SHORT_TEXT
+        and bool(_timeline_trim(value))
+    )
+
+
+def _timeline_highlight(value: object) -> bool:
+    return (
+        isinstance(value, list)
+        and 0 < len(value) <= _MAX_HIGHLIGHT
+        and all(
+            isinstance(entry, str) and 0 < _utf16_length(_timeline_trim(entry)) <= _MAX_SHORT_TEXT
+            for entry in value
+        )
+    )
+
+
+def _validate_timeline(value: dict[str, Any]) -> _Widget | None:
+    # Closed on both levels so a typo like `caption` fails closed instead of
+    # silently dropping a model-authored annotation in capable viewers. The
+    # normalized payload is the single source mirrored by every TS decoder.
+    if set(value) - {"type", "title", "events", "highlight"}:
+        return None
+    raw_title = value.get("title")
+    if not isinstance(raw_title, str) or _utf16_length(raw_title) > _MAX_TEXT:
+        return None
+    title = _timeline_trim(raw_title)
+    if not title:
+        return None
+    events = value.get("events")
+    if not isinstance(events, list) or not 0 < len(events) <= _MAX_ROWS:
+        return None
+    clean_highlight: list[str] | None = None
+    highlight_set: set[str] = set()
+    if "highlight" in value:
+        if not _timeline_highlight(value["highlight"]):
+            return None
+        clean_highlight = [_timeline_trim(e) for e in value["highlight"]]
+        highlight_set = set(clean_highlight)
+    clean_events: list[dict[str, Any]] = []
+    lines = [f"**{_safe(title)}**", ""]
+    for raw in events:
+        if not isinstance(raw, dict) or set(raw) - {"date", "label", "description"}:
+            return None
+        # Cap RAW UTF-16 length (matching JS `.length <= 64`) and check non-blank
+        # AFTER ECMAScript trim; payload stores the trimmed string.
+        if not _timeline_short_label(raw.get("date")) or not _timeline_short_label(
+            raw.get("label")
+        ):
+            return None
+        entry: dict[str, Any] = {
+            "date": _timeline_trim(raw["date"]),
+            "label": _timeline_trim(raw["label"]),
+        }
+        if "description" in raw:
+            if not _text(raw["description"]):
+                return None
+            description = _timeline_trim(raw["description"])
+            # Omit blank descriptions from the payload so Python and TS emit
+            # byte-identical objects for whitespace-only annotations.
+            if description:
+                entry["description"] = description
+        clean_events.append(entry)
+        safe_label = _safe(entry["label"])
+        label_md = f"**{safe_label}**" if entry["label"] in highlight_set else safe_label
+        # The em-dash separators stay outside `_safe` so CommonMark/Rich render
+        # a real dash rather than literal `&#8212;` text.
+        bullet = f"- {_safe(entry['date'])} — {label_md}"
+        if "description" in entry:
+            bullet += f" — {_safe(entry['description'])}"
+        lines.append(bullet)
+    payload: dict[str, Any] = {
+        "type": "timeline",
+        "title": title,
+        "events": clean_events,
+    }
+    if clean_highlight is not None:
+        payload["highlight"] = clean_highlight
+    return {"payload": payload, "terminal": "\n".join(lines)}
+
+
 def _validate_widget(value: object) -> _Widget | None:
     if not isinstance(value, dict):
         return None
@@ -775,6 +871,10 @@ def _validate_widget(value: object) -> _Widget | None:
     # before applying the generic widget title requirement.
     if value.get("type") == "provider-login":
         return _validate_provider_login(value)
+    # Timeline trims with ECMAScript `.trim()` rules (matching its TS decoders),
+    # which differ from Python `.strip()` on U+0085/U+001C/U+FEFF in `title`.
+    if value.get("type") == "timeline":
+        return _validate_timeline(value)
     if not _label(value.get("title")):
         return None
     kind = value.get("type")
@@ -1083,7 +1183,9 @@ def project_inline_ui(
     Source provenance is explicit: an unmarked historical Markdown fence is
     a code sample, not a component. Generic widgets require the base viewer
     opt-in; provider placements require both opt-ins. Plain text is identical
-    for old and new readers. Offsets count UTF-16 code units, not code points.
+    for old and new readers: span-owning `image_grid` and `timeline` always
+    project their fallback `F` into `text` so capability never changes `text`.
+    Offsets and spans count UTF-16 code units, not code points.
     """
     if source_version != 1:
         return {"text": source}
@@ -1119,6 +1221,17 @@ def project_inline_ui(
             padded = "\n\n" + part["terminal"] + "\n\n"
             span = _utf16_length(padded)
             if image_grid:
+                widgets.append({"offset": offset, "payload": payload, "span": span})
+            text.append(padded)
+            offset += span
+        elif payload["type"] == "timeline":
+            # Fallback F is projected into `text` for every viewer (just like
+            # image_grid), so `text` and durable prose stay byte-identical.
+            # Capable viewers replace `span` with the rail widget; TUI and
+            # non-capable viewers render `F` in place as vertical Markdown.
+            padded = "\n\n" + part["terminal"] + "\n\n"
+            span = _utf16_length(padded)
+            if rich:
                 widgets.append({"offset": offset, "payload": payload, "span": span})
             text.append(padded)
             offset += span
@@ -1241,10 +1354,11 @@ def extract_terminal_image_grids(
 def _grid_span_end_offset(
     item: dict[str, Any], widget: _Widget, offset: int, wire: bytes
 ) -> int | None:
-    """Validate an image_grid placement's `span` and return its end UTF-16 offset.
+    """Validate a span-owning placement's `span` (`image_grid` or `timeline`)
+    and return its end UTF-16 offset.
 
     Both ends of `[offset, offset + span)` must sit on line boundaries (or string
-    bounds) so removing F can never cut into neighbouring prose on a malformed
+    bounds) so consuming F can never cut into neighbouring prose on a malformed
     or stale span. `\\n` and `\\r` are BMP ASCII, so their two-byte UTF-16-LE code
     unit compares directly in `wire` without re-decoding slices.
     """
@@ -1313,14 +1427,15 @@ def terminal_inline_ui_overlay(
                 parts.append(wire[lower:upper].decode("utf-16-le"))
                 lower = upper
                 continue
-            if widget["payload"]["type"] == "image_grid":
+            if widget["payload"]["type"] in ("image_grid", "timeline"):
                 end_offset = _grid_span_end_offset(item, widget, offset, wire)
                 if end_offset is None:
                     return text
                 end_bytes = end_offset * 2
                 # F is already projected into ``basis`` for all viewers; advance
                 # `lower` past it without re-inserting ``widget["terminal"]`` so
-                # F stays in the lowered text exactly once.
+                # F stays in the lowered text exactly once. Timeline TUI renders
+                # that kept F directly; image_grid extraction lifts it later.
                 parts.append(wire[lower:end_bytes].decode("utf-16-le"))
                 lower = end_bytes
                 continue
@@ -1406,6 +1521,18 @@ def extract_image_grids_overlay(
                 pieces.append(_GRID_GAP)
                 grids.append(widget["payload"])
                 lower = end_bytes
+                continue
+            if widget["payload"]["type"] == "timeline":
+                end_offset = _grid_span_end_offset(item, widget, offset, wire)
+                if end_offset is None:
+                    return (
+                        terminal_inline_ui_overlay(text, message_id, envelope, replies=replies),
+                        [],
+                    )
+                # Keep F inside the surrounding prose chunk (never lifted as a
+                # grid and never re-inserted on top of `basis`).
+                pieces.append(wire[lower : end_offset * 2].decode("utf-16-le"))
+                lower = end_offset * 2
                 continue
             if widget["payload"]["type"] == "provider-login":
                 pieces.append(wire[lower:upper].decode("utf-16-le"))
@@ -1528,6 +1655,16 @@ def extract_image_grid_segments_overlay(
                 run.append(wire[lower:upper].decode("utf-16-le"))
                 flush_run()
                 segments.append(("grid", widget["payload"]))
+                lower = end_offset * 2
+                continue
+            if kind == "timeline":
+                end_offset = _grid_span_end_offset(item, widget, offset, wire)
+                if end_offset is None:
+                    return overlay_fallback()
+                # Timeline stays in the prose run as its vertical Markdown F;
+                # consuming [offset, offset+span) keeps F once from `basis`
+                # without emitting a grid segment or duplicating `terminal`.
+                run.append(wire[lower : end_offset * 2].decode("utf-16-le"))
                 lower = end_offset * 2
                 continue
             if kind == "provider-login":

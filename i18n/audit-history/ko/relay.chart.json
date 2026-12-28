@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ko",
   "namespace": "relay.chart",
-  "history_sha256": "7388331ffd2b842924966f1e56e50b9303a8dba469456fd569821075476f7c33",
+  "history_sha256": "514f21b207723d3e5f7e388bb50d89d1902bf4bb64363c92dabdea5ac602d41b",
   "entries": [
     {
       "locale": "ko",
@@ -22,6 +22,26 @@
       },
       "status": "passed",
       "note": "Idiomatic native audit pass for ar/ko/pt/uk expansion (session d500b4018780): translated by openrouter/anthropic/claude-sonnet-5.5; primary independent native audit by openrouter/openai/gpt-6.1-sol, all BLOCKER/MAJOR findings remediated and verified 0 verifier errors. Key parity 11 keys vs en; target sha256 634cc81e4d0dd126."
+    },
+    {
+      "locale": "ko",
+      "namespace": "relay.chart",
+      "source_sha256": "07061db32daf6e9b3df9e27a10901c8963705621a9026c8cfa427fbc97be2f34",
+      "translator": {
+        "agent": "i18n-translator (session ada6e1988717)",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "date": "2026-12-27"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (session f9632acd38f6)",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "date": "2026-12-27",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "Independent audit PASS, 4 relay.chart.timeline_* keys (ko). Translator session ada6e1988717 (i18n-translator) vs independent auditor session f9632acd38f6 (i18n-auditor): distinct agents, 0 strings edited by auditor, reasoning only/no MT, both model openrouter/moonshotai/kimi-k3.2-flash. Read glossary.md + style-guides/ko.md + en source/context. Checked meaning, disclosure vs header register, cell_len data/date/details/event=15/4/9/6 (max 15; caps 28/16/16/16), NFC, no BOM/bidi/quotes, key parity, +4/-0 diff only. view_timeline term '타임라인' is standard Korean for timeline, natural for historical chronology; '타임라인 데이터' parallels '차트 데이터' with one space. Noun-phrase headers (no predicate ending, no -들): '날짜', '이벤트' (event entry, avoids ceremony 행사 / incident 사건), '세부 정보' (bridge details). NFC Hangul."
     }
   ]
 }

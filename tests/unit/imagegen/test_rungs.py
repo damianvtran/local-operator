@@ -902,6 +902,88 @@ async def test_radient_affordability_reads_the_result_envelope() -> None:
     assert not any(path.endswith("/tools/media/generate") for path in recorder.paths())
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "capacity",
+    [
+        {"total_balance": 0.0, "has_unlimited_source": True},
+        {
+            "msg": "Billing capacity retrieved",
+            "result": {"total_balance": 0.0, "has_unlimited_source": True},
+        },
+        {
+            "total_balance": 0.0,
+            "sources": [
+                {"billing_account_id": "ba_1", "available": True, "billing_mode": "postpaid"}
+            ],
+        },
+        {"sources": [{"billing_account_id": "ba_2", "billing_mode": "comp"}]},
+    ],
+)
+async def test_radient_unlimited_source_satisfies_the_affordability_probe(
+    capacity: dict[str, Any],
+) -> None:
+    """A postpaid/comp source funds usage outside the balance: the probe passes
+    with total_balance 0 (design §6.3 capacity probe)."""
+    recorder = _Recorder()
+    async with _client(_radient_handler(recorder, capacity=capacity)) as client:
+        result = await image_rungs.run_radient(
+            prompt="a cat",
+            base_url="https://hub.test",
+            credential="cred",
+            num_images=1,
+            image_size="square_hd",
+            seed=None,
+            strength=None,
+            source_urls=None,
+            model=None,
+            handle=image_rungs.CancelHandle(),
+            emit=None,
+            pause=_no_pause,
+            client=client,
+        )
+    assert result.generation_id == "r1"
+    assert any(path.endswith("/tools/media/generate") for path in recorder.paths())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "capacity",
+    [
+        {"total_balance": 0.01, "has_unlimited_source": False},
+        {"total_balance": 0.01, "sources": [{"available": True, "billing_mode": "enterprise"}]},
+        {"total_balance": 0.01, "sources": [{"available": True, "billing_mode": "prepaid"}]},
+        {"total_balance": 0.01, "sources": [{"available": True, "billing_mode": "POSTPAID"}]},
+        {"total_balance": 0.01, "sources": [{"available": False, "billing_mode": "postpaid"}]},
+        {"total_balance": 0.01, "has_unlimited_source": "true"},
+    ],
+)
+async def test_radient_unknown_mode_keeps_the_prepaid_affordability_gate(
+    capacity: dict[str, Any],
+) -> None:
+    """Fail-safe: an unknown/prepaid mode or an inactive source never unlocks the probe."""
+    recorder = _Recorder()
+    async with _client(_radient_handler(recorder, capacity=capacity)) as client:
+        with pytest.raises(image_rungs.RungSkipped) as caught:
+            await image_rungs.run_radient(
+                prompt="a cat",
+                base_url="https://hub.test",
+                credential="cred",
+                num_images=1,
+                image_size="square_hd",
+                seed=None,
+                strength=None,
+                source_urls=None,
+                model=None,
+                handle=image_rungs.CancelHandle(),
+                emit=None,
+                pause=_no_pause,
+                client=client,
+            )
+    assert caught.value.reason_class == "insufficient_balance"
+    assert not any(path.endswith("/tools/media/generate") for path in recorder.paths())
+
+
 def test_the_no_signal_backoff_is_bounded() -> None:
     """pause=None callers get 2 s -> 4 s -> 8 s(cap) — never an unbounded wait."""
     assert image_rungs._no_signal_poll_interval(0.0) == image_rungs.IMAGE_POLL_INTERVAL_S

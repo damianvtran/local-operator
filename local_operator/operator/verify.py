@@ -125,6 +125,7 @@ def signed_message(
     session_id: str,
     request_id: str,
     challenge: str,
+    extra: str = "",
 ) -> bytes:
     """The ONE message a signature covers.
 
@@ -140,7 +141,34 @@ def signed_message(
       is what removes replay as a category (a captured signature has no second
       use, because its challenge is spent).
     """
-    return DOMAIN + _lp(action) + _lp(session_id) + _lp(request_id) + _lp(challenge)
+    base = DOMAIN + _lp(action) + _lp(session_id) + _lp(request_id) + _lp(challenge)
+    # ``extra`` (e.g. server-computed ``location_digest`` for action='location')
+    # appends a 5th length-prefixed field ONLY when non-empty; default '' keeps
+    # approve/loosen/decide byte strings 100% unchanged.
+    return base + (_lp(extra) if extra else b"")
+
+
+def location_signed_message(
+    *,
+    session_id: str,
+    request_id: str,
+    challenge: str,
+    location_digest: str,
+    action: str = "location",
+) -> bytes:
+    """P5 5-field location message bytes: ``DOMAIN + _lp(action) + _lp(session_id)
+    + _lp(request_id) + _lp(challenge) + _lp(location_digest)``.
+
+    ``location_digest`` MUST be computed by the verifier from received fix fields,
+    never trusted from a client-supplied digest field.
+    """
+    return signed_message(
+        action=action,
+        session_id=session_id,
+        request_id=request_id,
+        challenge=challenge,
+        extra=location_digest,
+    )
 
 
 def ask_answer_message(
@@ -608,6 +636,7 @@ def signature_verdict(
     window_cert: object = None,
     window_s: int = 0,
     anchor_backend: str = "",
+    extra: str = "",
 ) -> bool | None:
     """Whether an offered operator/device signature admits an increasing frame.
 
@@ -695,7 +724,11 @@ def signature_verdict(
         return False
 
     message = signed_message(
-        action=action, session_id=session_id, request_id=request_id, challenge=challenge
+        action=action,
+        session_id=session_id,
+        request_id=request_id,
+        challenge=challenge,
+        extra=extra,
     )
     return verify_signature(spki=signer_spki, message=message, signature=signature)
 

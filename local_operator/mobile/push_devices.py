@@ -1016,6 +1016,149 @@ def note_credential(
         }
 
 
+def verify_device_key(config_dir: Path, *, install_id: str, device_key: str) -> bool:
+    """Pure, read-only proof that ``device_key`` belongs to live ``install_id``.
+
+    Never writes the registry and never mutates state; compares via
+    ``hmac.compare_digest`` (``device_key_matches``) and refuses revoked or
+    unpaired rows (matching ``note_sound_cache`` eligibility — an expired push
+    cookie alone does not revoke device custody). Returns False on any store
+    corruption or IO error (fail closed).
+    """
+    if (
+        not isinstance(install_id, str)
+        or not install_id.strip()
+        or not isinstance(device_key, str)
+        or not device_key
+    ):
+        return False
+    try:
+        with _LOCK:
+            store = _load_store(config_dir)
+        for record in store.get("devices") or []:
+            if not isinstance(record, dict):
+                continue
+            if record.get("install_id") != install_id:
+                continue
+            if not device_key_matches(record, device_key):
+                continue
+            if device_state(record) in (STATE_REVOKED, STATE_UNPAIRED):
+                return False
+            return True
+        return False
+    except Exception:  # noqa: BLE001 — fail closed on unreadable/corrupt registry
+        return False
+
+
+_CUSTODY_ENROLL_FIELDS = frozenset({"install_id", "platform", "name", "app_version"})
+
+
+def enroll_location_custody(
+    config_dir: Path,
+    body: object,
+    *,
+    credential_expires_at: int | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Mint or rotate ``device_key`` without requiring an Expo push ``token``.
+
+    Push-declined phones still share location (Mobile R2-1): they hold a paired
+    session cookie but never called ``/api/push/register``. This writes the exact
+    same stored-record schema as ``register`` (minus ``push_handle_digest``, which
+    is optional and omitted when no push handle exists), rotates ``device_key``
+    using the same field ``device_key_matches`` checks, and PRESERVES any existing
+    push handle digest, push preferences, operator link, and ``registered_at``.
+    NEVER writes a raw token field (the store schema forbids ``token``), NEVER
+    supersedes other rows, and NEVER logs or forwards the plaintext key anywhere
+    except the returned response dict.
+    """
+    if not isinstance(body, dict):
+        raise PushDeviceRefusal("a JSON object body is required")
+    unknown = sorted(set(body) - _CUSTODY_ENROLL_FIELDS)
+    if unknown:
+        names = ", ".join(unknown)[:MAX_FIELD_CHARS]
+        raise PushDeviceRefusal(f"unknown field(s): {names}")
+    platform = body.get("platform")
+    if platform not in PLATFORMS:
+        raise PushDeviceRefusal('platform must be "ios" or "android"')
+    install_id = _install_id(body.get("install_id"))
+    raw_av = body.get("app_version")
+    app_version: str | None = None
+    if raw_av is not None:
+        app_version = _checked_text(raw_av, "app_version")
+    raw_name = body.get("name")
+    name: str | None = None
+    if raw_name is not None:
+        if not isinstance(raw_name, str):
+            raise PushDeviceRefusal("name must be a string when provided")
+        name = _bounded(raw_name.strip(), "name") if raw_name.strip() else None
+
+    with _LOCK:
+        store = _load_store(config_dir)
+        records: list[dict[str, Any]] = store["devices"]
+        stamp = int(time.time() if now is None else now)
+        record = _find(records, install_id, platform)
+        if record is not None:
+            state = device_state(record)
+            if state == STATE_REVOKED:
+                raise PushDeviceStateRefusal(DEVICE_REVOKED_CODE, DEVICE_REVOKED_MESSAGE)
+            if state == STATE_UNPAIRED:
+                raise PushDeviceStateRefusal(DEVICE_UNPAIRED_CODE, DEVICE_UNPAIRED_MESSAGE)
+            device_key = secrets.token_urlsafe(32)
+            record["last_seen_at"] = stamp
+            if app_version is not None:
+                record["app_version"] = app_version
+            if name is not None:
+                record["name"] = name
+            record.pop("expired_at", None)
+            record.pop(SUPERSEDED_AT_FIELD, None)
+            if credential_expires_at is not None:
+                record["credential_expires_at"] = int(credential_expires_at)
+            record["device_key"] = device_key
+        else:
+            device_key = secrets.token_urlsafe(32)
+            record = {
+                "device_id": uuid.uuid4().hex,
+                "platform": platform,
+                "environment": "production",
+                "app_version": app_version or "unknown",
+                "install_id": install_id,
+                "registered_at": stamp,
+                "last_seen_at": stamp,
+                "device_key": device_key,
+            }
+            if name is not None:
+                record["name"] = name
+            if credential_expires_at is not None:
+                record["credential_expires_at"] = int(credential_expires_at)
+            records.append(record)
+        records = _prune_locked(records)
+        store["devices"] = records
+        _save(config_dir, store)
+        return {
+            "ok": True,
+            "device_id": record["device_id"],
+            "install_id": record["install_id"],
+            "device_key": device_key,
+            "registered_at": record["registered_at"],
+        }
+
+
+def push_token_device_ids(config_dir: Path) -> set[str]:
+    """Read-only set of local ``device_id`` rows that actually hold a push handle.
+
+    Custody-only rows (enrolled via ``enroll_location_custody`` with no push
+    token) have no ``push_handle_digest`` and are never valid push send targets.
+    """
+    with _LOCK:
+        store = _load_store(config_dir)
+    return {
+        str(r["device_id"])
+        for r in store.get("devices") or []
+        if isinstance(r, dict) and r.get("device_id") and r.get(PUSH_HANDLE_FIELD)
+    }
+
+
 def note_sound_cache(
     config_dir: Path,
     *,

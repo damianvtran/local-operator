@@ -1,0 +1,22 @@
+{
+  "places.card.approximate_network_note": "Position estimée à partir du réseau, qui peut ne pas correspondre à votre position réelle. Indiquez un quartier ou une ville pour des résultats exacts.",
+  "places.card.refresh_details": "Actualiser les détails",
+  "places.card.refresh_map": "Actualiser la carte",
+  "places.card.show_in_maps": "Ouvrir dans Google Maps",
+  "places.card.straight_line_distance": "à vol d’oiseau",
+  "places.card.stub_refresh_hint": "Les détails d’un lieu d’un tour précédent ne sont pas conservés. Actualisez pour charger les informations actuelles depuis Google Maps.",
+  "places.consent.allow_button": "Autoriser la localisation",
+  "places.consent.cancel_pending": "Annuler la demande de localisation",
+  "places.consent.deny_button": "Pas maintenant",
+  "places.consent.prompt_short": "Partager votre position pour les lieux à proximité et les itinéraires ?",
+  "places.consent.waiting_approval": "En attente de l’autorisation de localisation",
+  "places.consent.waiting_location": "Obtention de votre position",
+  "places.status.device_capability_unavailable": "L’application de ce téléphone ne peut pas encore partager sa position GPS ici. Mettez à jour Local Operator ou indiquez un secteur.",
+  "places.status.insufficient_credit": "Google Maps nécessite un solde Radient approvisionné. Rechargez votre solde dans Radient Console.",
+  "places.status.location_declined": "Le partage de position n’a pas été activé. Indiquez plutôt un quartier ou une adresse à rechercher.",
+  "places.status.location_pending": "En attente de votre autorisation de localisation — la suite reprend automatiquement dès votre accord.",
+  "places.status.location_unavailable": "Impossible d’obtenir une position. Essayez d’indiquer un quartier, un repère ou une adresse.",
+  "places.status.network_area_unavailable": "La zone réseau approximative est incertaine. Indiquez un quartier ou une intersection pour des résultats exacts.",
+  "places.status.os_permission_denied": "La permission de localisation est désactivée pour Local Operator dans les réglages système.",
+  "places.status.rate_limited": "Google Maps reçoit trop de requêtes en ce moment. Réessayez dans un instant."
+}

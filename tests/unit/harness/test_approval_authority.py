@@ -133,12 +133,28 @@ def test_transition_authority_classifies_an_approval_answer(
         ({"op": "prompt", "text": "hello"}, None),
         ({"op": "ping"}, None),
         ({"op": "ask_answer", "value": "yes"}, None),
+        ({"op": "location_provide"}, "authority-increasing"),
+        ({"op": "location_provide_local"}, "authority-increasing"),
+        ({"op": "location_cancel"}, "authority-increasing"),
+        ({"op": "location_cancel_local"}, "authority-increasing"),
     ],
 )
 def test_frame_authority_reads_the_right_field_per_op(
     frame: dict[str, Any], expected: str | None
 ) -> None:
     assert frame_authority(frame) == expected
+
+
+def test_location_authority_ops_all_increasing_and_disjoint_from_gate_sinks() -> None:
+    from local_operator.harness.approval import AUTHORITY_OPS, LOCATION_AUTHORITY_OPS
+
+    assert LOCATION_AUTHORITY_OPS == {
+        "location_provide",
+        "location_provide_local",
+        "location_cancel",
+        "location_cancel_local",
+    }
+    assert LOCATION_AUTHORITY_OPS.isdisjoint(set(AUTHORITY_OPS))
 
 
 def test_the_capability_is_a_full_entropy_hex_string() -> None:

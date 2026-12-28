@@ -46,7 +46,7 @@ _CTX_VAR: contextvars.ContextVar[str] = contextvars.ContextVar("test_executors_c
 
 
 def _executor_threads() -> list[threading.Thread]:
-    prefixes = ("lop-io-fast", "lop-io-bg", "lop-io-snap", "lop-io-health")
+    prefixes = ("lop-io-fast", "lop-io-bg", "lop-io-snap", "lop-io-health", "lop-io-search")
     return [t for t in threading.enumerate() if t.name.startswith(prefixes) and t.is_alive()]
 
 

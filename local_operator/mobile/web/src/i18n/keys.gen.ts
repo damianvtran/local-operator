@@ -195,6 +195,10 @@ export type MessageParams = {
   "relay.chart.right_axis": { "label": string };
   "relay.chart.role": undefined;
   "relay.chart.share": { "share": string };
+  "relay.chart.timeline_data": undefined;
+  "relay.chart.timeline_date": undefined;
+  "relay.chart.timeline_details": undefined;
+  "relay.chart.timeline_event": undefined;
   "relay.chart.total": undefined;
   "relay.chrome.appearance.group_by_tag": undefined;
   "relay.chrome.appearance.off": undefined;

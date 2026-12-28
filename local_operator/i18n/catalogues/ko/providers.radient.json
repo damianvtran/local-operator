@@ -1,6 +1,10 @@
 {
+  "providers.radient.recovery.complimentary": "무료 사용량",
+  "providers.radient.recovery.metered": "종량제 사용량 — 등록된 Radient 카드로 매월 결제돼요.",
+  "providers.radient.usage.complimentary_label": "Radient — 무료",
   "providers.radient.usage.credit_balance": "크레딧 잔액(USD)",
   "providers.radient.usage.key_spend": "키 사용 금액",
+  "providers.radient.usage.metered_label": "Radient — 종량제(월 결제)",
   "providers.radient.usage.spend_periods": "지난 24시간 {daily} · 지난 7일 {weekly} · 지난 30일 {monthly}",
   "providers.radient.usage.user_spend": "내 사용 금액"
 }

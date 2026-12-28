@@ -14,6 +14,8 @@
   "tunnel.status.last_exit.plain": "Dernier arrêt du connecteur : {label}",
   "tunnel.status.login.deferred_retried": "Connexion : actualisation différée — nouvelle tentative automatique.",
   "tunnel.status.login.unchecked": "Connexion : vérification impossible (une actualisation n’a pas pu joindre Radient).",
+  "tunnel.status.quote.complimentary": "Radient : offert",
+  "tunnel.status.quote.metered": "Radient : facturation à l’usage — prélevée chaque mois",
   "tunnel.status.requests.heading": "Requêtes (les {window} dernières) : {tally}",
   "tunnel.status.requests.no_response": "aucune réponse",
   "tunnel.status.server_unavailable.label": "Erreur du serveur Radient",

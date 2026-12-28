@@ -391,6 +391,22 @@ def _forced_guard_backend() -> Iterator[None]:
 
 
 @contextmanager
+def _forced_places_backend() -> Iterator[None]:
+    """Measure ``places`` as a Radient-signed-in session holds it.
+
+    Its createIf gate reads local Radient login state, which a CI runner lacks.
+    """
+    from local_operator.places import tool as places_tool
+
+    saved = places_tool.places_radient_available
+    places_tool.places_radient_available = lambda *a, **k: True
+    try:
+        yield
+    finally:
+        places_tool.places_radient_available = saved
+
+
+@contextmanager
 def _forced_music_backend() -> Iterator[None]:
     """Measure the credential-gated music tools without reading real secrets."""
     from local_operator.tools import music_tool
@@ -438,6 +454,7 @@ def build_real_tools(cwd: str, *, child: bool = False) -> list[AgentTool]:
         _forced_music_backend(),
         _forced_integrations_backend(),
         _forced_guard_backend(),
+        _forced_places_backend(),
         _forced_computer_backend(),
     ):
         context = build_real_tool_context(cwd)

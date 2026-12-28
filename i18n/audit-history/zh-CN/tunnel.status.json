@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "zh-CN",
   "namespace": "tunnel.status",
-  "history_sha256": "0134e615d00d25f9e5ac3a2761faca7d68e090c2f61aa952bc5614ca37f1bd16",
+  "history_sha256": "844bb233011f39b9f688df966cdb7449df0c5dc02d66552b34ddb936bf532865",
   "entries": [
     {
       "locale": "zh-CN",
@@ -130,6 +130,34 @@
       "evidence": "i18n/audits/evidence/zh-CN/tunnel.status/rc1/record.json",
       "round": "rc1",
       "keys_audited": 4
+    },
+    {
+      "locale": "zh-CN",
+      "namespace": "tunnel.status",
+      "source_sha256": "10811ab773b475004cee892999e173b65b6f374e01161eba6883b1d25d2cd1a8",
+      "target_sha256": "963aeff2e77f8311ff41e21377984c91481a2c473448037b23a138ad38046e92",
+      "context_sha256": "61787f3eb88b28692cb8a44b45ce0a1f5426e76be79699f76b9aa13b5393d18a",
+      "translator": {
+        "agent": "i18n translator pass — independent LLM translator, `task` subagent on the radientdev team, job bba655729562 (session 4e564e23e113); superseded the coder's LLM draft; did not audit its own translation",
+        "model": "radient/auto",
+        "date": "2026-12-27"
+      },
+      "auditor": {
+        "agent": "independent translation auditor — `task` subagent on the radientdev team, Wave-1 job e20622025d28 (session a7c301dc6d55) and Wave-2 delta re-audit job 1279ea435187; did not translate or edit any value it judged",
+        "model": "radient/auto",
+        "date": "2026-12-27",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "2026-12-27 billing-mode delta (2 new keys). Independent LLM translator pass then independent audit: Wave-1 APPROVED — TERMINAL (0 BLOCKER, 0 MAJOR); Wave-2 delta re-audit APPROVED — TERMINAL after the batched fixes (FR-1 MINOR, ZH-1/KO-1 width NITs) — findings=0, unresolved blocker/major=0. One non-blocking fr width NIT deferred.",
+      "keys_audited": 2,
+      "keys_reviewed": [
+        "tunnel.status.quote.metered",
+        "tunnel.status.quote.complimentary"
+      ],
+      "round": "a1"
     }
   ]
 }

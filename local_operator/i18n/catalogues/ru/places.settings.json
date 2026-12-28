@@ -1,0 +1,22 @@
+{
+  "places.settings.description": "Определяет, когда Local Operator может получать геопозицию вашего устройства для карт и поиска мест. Применяется сразу.",
+  "places.settings.location_access_choice_allow_description": "Разрешает геопозицию на устройствах с сохранённой записью разрешения «Allow»; само по себе не одобряет новые устройства.",
+  "places.settings.location_access_choice_allow_label": "Разрешить",
+  "places.settings.location_access_choice_ask_description": "Спрашивать на этом устройстве перед передачей его геопозиции, кроме случаев, когда на нём уже есть запись разрешения «Allow».",
+  "places.settings.location_access_choice_ask_label": "Спрашивать",
+  "places.settings.location_access_choice_deny_description": "Блокирует геопозицию устройства везде и немедленно отменяет ожидающие запросы геопозиции.",
+  "places.settings.location_access_choice_deny_label": "Запретить",
+  "places.settings.location_access_help": "Спрашивать перед использованием геопозиции или разрешать доступ запомненным устройствам. Режим «Запретить» полностью блокирует геопозицию устройства, пока вы не включите его снова.",
+  "places.settings.location_access_label": "Доступ к геопозиции",
+  "places.settings.location_ip_fallback_help": "Если GPS устройства недоступен, оценивает приблизительный район уровня города по сети. Может быть неточным при подключении через сотовую сеть или VPN.",
+  "places.settings.location_ip_fallback_label": "Приблизительный район по сети",
+  "places.settings.location_precision_choice_balanced_description": "Точность уровня улицы для большинства поисков поблизости и маршрутов.",
+  "places.settings.location_precision_choice_balanced_label": "Сбалансированная",
+  "places.settings.location_precision_choice_coarse_description": "Точность уровня района с меньшим расходом батареи.",
+  "places.settings.location_precision_choice_coarse_label": "Приблизительная",
+  "places.settings.location_precision_choice_precise_description": "Максимально доступная точность GPS для пеших прогулок или точных мест встречи.",
+  "places.settings.location_precision_choice_precise_label": "Точная",
+  "places.settings.location_precision_help": "Предпочтительная точность GPS для поиска поблизости и построения маршрутов на этом устройстве.",
+  "places.settings.location_precision_label": "Точность геопозиции",
+  "places.settings.title": "Конфиденциальность геопозиции"
+}

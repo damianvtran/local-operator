@@ -62,21 +62,29 @@ Run heavy commands plainly in `bash`: a QUEUED job starts itself and delivers it
 
 **Split oversized harness.** Compare added harness lines vs product (`--split` prints both); if harness exceeds product (2,787 vs 2,764 lines), move it to its own PR.
 
-Deduplicate fixes in ONE ledger; brief a fresh coder to verify and fix in ONE commit, replying per ID with SHA, rejection evidence, or deferral. Ship a regression test per testable fix; check bypass-prone fixes (parsers, denylists) for the same class.
+Deduplicate fixes in ONE ledger; the coder lane that implemented it (resume its job) verifies and fixes in ONE commit, replying per ID with SHA, rejection evidence, or deferral. Ship a regression test per testable fix; check bypass-prone fixes (parsers, denylists) for the same class.
 
 Recheck `<prev-head>..<head>` plus direct neighbors; retain evidence only with byte/source compatibility proof. After two failed cycles, freeze the ledger, root-cause/transition table, and exit criteria; escalate persistent unknowns to delegator/operator — never hunt for an external "owner". Never waives BLOCKER/MAJOR or evidence gates.
 
-A moved base (rebase OR merge of main) uses `scripts/rebase_proof.py`'s `### Rebase proof` (range-diff `=`, byte-identical patch, no overlap). MECHANICAL keeps clean code/QA rounds; CI guards cross-file breaks. Else run one `old-head..new-head` delta round per `AGENTS.md`.
+A moved base (rebase OR merge of main) uses `scripts/rebase_proof.py`'s `### Rebase proof` (range-diff `=`, byte-identical patch, no overlap). MECHANICAL keeps clean code/QA rounds; CI guards cross-file breaks. Else run one `old-head..new-head` delta check per `AGENTS.md`.
 
 ## Review economy
 
 - **Context contract.** Every review/QA/design/UX brief carries the request, intent, acceptance criteria, non-goals, prior-round ledger (round 2+), and `Worktree: <abs path> @ <sha> · Round: <N> · Scope: <prev>..<head> · Retest: <FAIL ids>|none`.
 - **Scope.** Judge against the stated request. Pre-existing defects are `out of scope — pre-existing` and never gate. No redesigns or speculative BLOCKER/MAJOR without a code path or repro.
-- **Waves.** Run applicable streams together on ONE pushed head; finish each scope before edits. Clean first round ends review — no empty remediation or automatic second pass. Batch fixes once and recheck affected deltas; target at most 2 waves (a 3rd needs a named open BLOCKER/MAJOR).
+- **Waves, not pushes.** Wave 1 is the full review of the first pushed head, every applicable stream on that one head. One batched remediation commit answers every finding; Wave 2 is the same stream re-checking only the remediation delta (`<prev>..<head>`) plus prior FAILs. Clean first round ends review — no empty remediation, no automatic second pass, no minors-only commit.
+- **After wave 2: delta checks, never wave 3.** A head that moves anyway (CI fix, late stop-ship finding) gets a delta check from the same stream, scoped to the moved delta, recorded as a later pass of round 2 — `### Agent review — round 2 (delta check)` — so the round number stays the wave count. A gating finding on code an earlier wave accepted is **late discovery**: name why it gates, its repro, and why round 1 missed it. Defer MINOR/NIT in-thread.
+- **One lane, same job.** The coder job that implemented the PR takes its remediation rounds — `hub op='resume'` that same job with the ledger, not a fresh coder re-reading the PR. Each stream keeps its reviewer job for wave 2 and later delta checks (resume it); the reviewer never writes, so it stays independent of the implementer. Only a stream's first review is a fresh agent; a lost job gets a fresh child plus the ledger.
 - **Clean is terminal.** Fold accepted MINOR/NIT into the majors' commit or defer in-thread; never commit solely for minors. Non-shipping artifacts freeze once no BLOCKER/MAJOR is open.
 - **Freshness.** Require independent `### Agent review — round <N>` and `Scope: <prev-head>..<head>` on changed code. Local Operator retains code review only with MECHANICAL rebase proof or harness-only proof AND independent harness check. A clean stream is NOT re-run when the delta misses its surface: tests/docs/CI/comments alone need delta code review, no QA/design/UX round unless affected. `tests/` is product here, never harness-only. Re-test prior FAIL and changed surfaces; mark others `retained (<sha>)`.
+- **Convergence check.** After two consecutive remediation pushes that each introduce a new gating defect (not the same unfixed finding), stop and post a convergence checkpoint: restated contract, remaining gating risks, one decision — focused fix, split, or redesign.
+- **Gate parity first.** Run the repo's local gate list before requesting review (local-operator: `scripts/affected_tests.py --evidence`, plus the named census/inventory tests that pin a new field, op, reason, tool, or read-tier entry). A full-suite gate failure on an already-reviewed head costs a push and a delta check.
 - **Hygiene.** Pushed heads only; one comment/stream/round; no `re-pin`/`addendum`. Amend own round (`gh api -X PATCH`) only for typos/provenance pre-remediation; never alter `Scope:`.
-- **Tone & stop.** Problem, evidence, fix; disagree once with evidence, then settle. Past 3 waves or ~2x diff growth, split follow-on PR.
+- **Tone & stop.** Problem, evidence, fix; disagree once with evidence, then settle. Past ~2x diff growth from the original change, split the follow-on into its own PR.
+
+## Manager: orient and verify, do not research
+
+Read status, CI, comments, diffstat and child reports; do not root-cause code or design the fix yourself — that duplicates the coder's context at full price. Hand the symptom and the acceptance check to the coder (or a `scout` for read-only research) and verify the claim from primary evidence: the diff, the test output, the PR.
 
 ## Model provenance
 

@@ -603,10 +603,13 @@ async def resolve_context_metadata(
         finally:
             auth.close()
 
+    # ``offload_blocking``, NOT ``offload``: the call starts its OWN event loop
+    # (``asyncio.run``) and can spend a socket hop on a credential refresh, so it
+    # would hold one of the bounded parse-lane workers for the whole resolve.
     if _trace is None:
-        resolved = await open_io.offload(lambda: asyncio.run(_resolve()))
+        resolved = await open_io.offload_blocking(lambda: asyncio.run(_resolve()))
     else:
-        resolved = await _trace.worker(
+        resolved = await _trace.worker_blocking(
             open_trace.ColdWorkerPhase.ACCOUNT_CONTEXT, lambda: asyncio.run(_resolve())
         )
     return FrontendModelSpec.model_validate(resolved.model_dump(mode="python"))

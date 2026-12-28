@@ -1,6 +1,10 @@
 {
+  "providers.radient.recovery.complimentary": "Complimentary usage",
+  "providers.radient.recovery.metered": "Metered usage — billed monthly to your Radient card on file",
+  "providers.radient.usage.complimentary_label": "Radient — complimentary",
   "providers.radient.usage.credit_balance": "Credit balance (USD)",
   "providers.radient.usage.key_spend": "Key spend",
+  "providers.radient.usage.metered_label": "Radient — metered (billed monthly)",
   "providers.radient.usage.spend_periods": "{daily} last 24h · {weekly} last 7d · {monthly} last 30d",
   "providers.radient.usage.user_spend": "Your spend"
 }

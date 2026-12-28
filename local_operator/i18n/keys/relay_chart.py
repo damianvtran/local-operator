@@ -49,5 +49,21 @@ def share(*, share: str) -> Msg:
     return Msg("relay.chart.share", {"share": share})
 
 
+def timeline_data() -> Msg:
+    return Msg("relay.chart.timeline_data", {})
+
+
+def timeline_date() -> Msg:
+    return Msg("relay.chart.timeline_date", {})
+
+
+def timeline_details() -> Msg:
+    return Msg("relay.chart.timeline_details", {})
+
+
+def timeline_event() -> Msg:
+    return Msg("relay.chart.timeline_event", {})
+
+
 def total() -> Msg:
     return Msg("relay.chart.total", {})

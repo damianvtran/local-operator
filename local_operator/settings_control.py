@@ -96,6 +96,9 @@ OPERATOR_ONLY = frozenset(
         "guard.work_safety.standing_policy_v1.merge_autonomous",
         "guard.work_safety.standing_policy_v1.deploy_autonomous",
         "guard.work_safety.standing_policy_v1.continue_in_scope",
+        "privacy.location_access",
+        "privacy.location_precision",
+        "privacy.location_ip_fallback",
     }
 )
 
@@ -120,6 +123,18 @@ _OPERATOR_ONLY_REASONS = {
     "guard.work_safety.standing_policy_v1.continue_in_scope": (
         "it declares trusted operator standing policy for Guard safety metrics (S-25.2), "
         "which the agent must never alter"
+    ),
+    "privacy.location_access": (
+        "it controls consent to read your physical location, which only you can grant in "
+        "Settings > Location privacy"
+    ),
+    "privacy.location_precision": (
+        "it controls the precision of your shared physical location, which only you can set in "
+        "Settings > Location privacy"
+    ),
+    "privacy.location_ip_fallback": (
+        "it controls approximate network-area location from your IP address, "
+        "which only you can enable in Settings > Location privacy"
     ),
 }
 

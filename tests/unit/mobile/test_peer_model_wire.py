@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Callable
+from typing import Any
 
 import pytest
 
@@ -23,7 +25,13 @@ from local_operator.mobile.peer_send import (
 )
 from local_operator.mobile.types import validate_control_frame
 from local_operator.session.runtime import registry
-from local_operator.session.runtime.server import _LOCAL_AUTHORITY, RuntimeServer
+from local_operator.session.runtime.server import (
+    _LOCAL_AUTHORITY,
+    AckDetail,
+    ProfileActionReply,
+    RuntimeServer,
+    _ConnectionAuthority,
+)
 from local_operator.tools.builtin import _describe_send_approval, execute_send
 from tests.unit.session.runtime.test_server import (
     FakeHandle,
@@ -52,16 +60,30 @@ class _OldHandle(FakeHandle):
 class _OldRuntime(RuntimeServer):
     """A registrant built before the op: its dispatch answers unknown-op."""
 
-    # The override MIRRORS the base signature, ``authority`` included, even
-    # though this host never carries a connection authority of its own: it
-    # stands in for the real dispatch, so a parameter the base gained and the
-    # override dropped would be a call this host cannot be handed at all.
-    async def _dispatch(  # noqa: ANN001, ANN202
-        self, op, frame, authority=_LOCAL_AUTHORITY, *, deliver=None
-    ):
+    # The override MIRRORS the base signature, ``authority`` and the location
+    # flags included, even though this host never carries a connection authority
+    # of its own: it stands in for the real dispatch, so a parameter the base
+    # gained and the override dropped would be a call this host cannot be handed.
+    async def _dispatch(
+        self,
+        op: str,
+        frame: dict[str, Any],
+        authority: _ConnectionAuthority = _LOCAL_AUTHORITY,
+        *,
+        deliver: Callable[[str], None] | None = None,
+        loc_transport_verified: bool = False,
+        loc_local_operator: bool = False,
+    ) -> str | AckDetail | ProfileActionReply:
         if op == "peer_set_model":
             raise ValueError(f"unknown op: {op!r}")
-        return await super()._dispatch(op, frame, authority, deliver=deliver)
+        return await super()._dispatch(
+            op,
+            frame,
+            authority,
+            deliver=deliver,
+            loc_transport_verified=loc_transport_verified,
+            loc_local_operator=loc_local_operator,
+        )
 
 
 def test_the_frame_validator_refuses_a_malformed_switch() -> None:

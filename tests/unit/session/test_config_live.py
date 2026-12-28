@@ -231,6 +231,24 @@ def _fetch_settings(watcher: ConfigWatcher):
     return load_fetch_settings(ConfigManager(watcher.config_dir))
 
 
+def _location_access_live(_s: Any, w: Any) -> str:
+    from local_operator.places import consent as location_consent
+
+    return location_consent.read_location_access_setting(w.config_dir)
+
+
+def _location_precision_live(_s: Any, w: Any) -> str:
+    from local_operator.places import consent as location_consent
+
+    return location_consent.read_location_precision_setting(w.config_dir)
+
+
+def _location_ip_fallback_live(_s: Any, w: Any) -> bool:
+    from local_operator.places import consent as location_consent
+
+    return location_consent.read_location_ip_fallback_setting(w.config_dir)
+
+
 def _patience_policy() -> Any:
     """What the arm path resolves when it arms a wait.
 
@@ -738,6 +756,13 @@ LIVE_KEY_PROBES: dict[str, tuple[Any, Any]] = {
         32 * 1024 * 1024,
         lambda s, w: scratchpad.scratchpad_budget_bytes(),
     ),
+    # -- privacy.location_*: consent readers re-read config.yml on every call ---
+    # ``read_location_*_setting`` builds a fresh ``ConfigManager`` on the watched
+    # directory per read (the same functions the broker and HTTP gates call on
+    # every location request), so a cross-process write applies with no restart.
+    "privacy.location_access": ("deny", _location_access_live),
+    "privacy.location_precision": ("coarse", _location_precision_live),
+    "privacy.location_ip_fallback": (True, _location_ip_fallback_live),
     # -- compaction: the session's typed settings object -----------------------
     "compaction.enabled": (False, lambda s, w: compaction_of(s).enabled),
     "compaction.strategy": ("snapcompact", lambda s, w: compaction_of(s).strategy),

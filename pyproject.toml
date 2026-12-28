@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "local-operator"
-version = "0.134.12"
+version = "0.135.0"
 description = "A team of proactive AI assistants that can work together behind the scenes to help you get mundane tasks done so you can focus on the fun stuff."
 readme = "README.md"
 authors = [{ name = "Radient Inc.", email = "contact@radienthq.com" }]
@@ -379,6 +379,12 @@ local_operator = [
     # while without the `.icns` the toast wears the generic placeholder
     # instead of the project's mark.
     "tui/notifier_app/notifier.m",
+    # The macOS CoreLocation location helper's Swift source + Info.plist:
+    # installed source wheels compile it into <config>/bin/LOPLocation.app on
+    # first use (see places/mac_helper.py), while publish.yml bundles a prebuilt
+    # binary in the macOS wheel. Built bundles are excluded below.
+    "places/macos/*.swift",
+    "places/macos/*.plist",
     "tui/notifier_app/icon.icns",
     # The phone control plane's built SPA. The daemon serves it from
     # local_operator/mobile/web/dist/; without this a pip/uv install has
@@ -578,6 +584,8 @@ local_operator = [
     "*check-condense-parity-*.mjs",
     "*.node-check.mjs",
     "*contrast-contract.mjs",
+    "places/macos/LOPLocation.app/**",
+    "places/LOPLocation.app/**",
 ]
 
 [project.urls]

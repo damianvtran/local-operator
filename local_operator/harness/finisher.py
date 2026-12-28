@@ -122,6 +122,8 @@ FINISHER_EXCLUDED_TOOLS: frozenset[str] = frozenset(
         "guard",
         "secret",
         "computer",
+        # Can park a live location-consent prompt and spend metered Maps credit.
+        "places",
         "mcp__desktop_ask_user",
         "desktop_ask_user",
     }

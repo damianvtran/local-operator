@@ -65,10 +65,18 @@ export type ImageGrid = {
 	columns: number;
 	images: Array<{ src: string; label?: string }>;
 };
+export type TimelineEvent = { date: string; label: string; description?: string };
+export type Timeline = {
+	type: "timeline";
+	title: string;
+	events: TimelineEvent[];
+	highlight?: string[];
+};
 export type InlineUi =
 	| ReplyCard
 	| ComputerSetupCard
 	| ImageGrid
+	| Timeline
 	| CategoryChart
 	| Scatter
 	| Table
@@ -213,6 +221,47 @@ function gridLabel(value: unknown): string | null {
 	return t;
 }
 
+// Timeline `highlight` entries cap TRIMMED length at 64 UTF-16 units (mirroring
+// Python `_highlight_label`, which differs from `highlightLabels` above that
+// caps raw length on `bar`). Guard 1..8 explicitly so `[]` rejects the widget.
+const timelineHighlight = (value: unknown): value is string[] =>
+	Array.isArray(value) && value.length >= 1 && value.length <= MAX_HIGHLIGHT &&
+	value.every(e => typeof e === "string" && e.trim().length > 0 && e.trim().length <= 64);
+
+function decodeTimeline(card: Record<string, unknown>): Timeline | null {
+	const { title, events, highlight } = card;
+	if (
+		!closed(card, ["type", "title", "events", "highlight"]) ||
+		!isLabel(title) ||
+		!Array.isArray(events) ||
+		events.length < 1 ||
+		events.length > MAX_ROWS ||
+		("highlight" in card && !timelineHighlight(highlight))
+	) return null;
+	const cleanEvents: TimelineEvent[] = [];
+	for (const raw of events) {
+		const item = record(raw);
+		// `shortLabel` checks RAW `.length <= 64` and non-blank `.trim()` — the
+		// exact mirror of Python `_short_label` on the untrimmed string.
+		if (!item || !closed(item, ["date", "label", "description"]) || !shortLabel(item.date) || !shortLabel(item.label)) return null;
+		const event: TimelineEvent = { date: item.date.trim(), label: item.label.trim() };
+		if ("description" in item) {
+			if (!isText(item.description)) return null;
+			const description = item.description.trim();
+			// Omit blank-after-trim descriptions so payload objects are identical
+			// to Python `_validate_timeline` output across the wire.
+			if (description) event.description = description;
+		}
+		cleanEvents.push(event);
+	}
+	return {
+		type: "timeline",
+		title: title.trim(),
+		events: cleanEvents,
+		...("highlight" in card && timelineHighlight(highlight) ? { highlight: highlight.map(h => h.trim()) } : {}),
+	};
+}
+
 function decodeImageGrid(value: Record<string, unknown>): ImageGrid | null {
 	const { title, images } = value;
 	// Core defaults `columns` to 2 only when absent; an explicit null/float/string fails.
@@ -255,6 +304,7 @@ function decodePayload(value: unknown): InlineUi | null {
 	} = record;
 	if (type === "series") return decodeInlineSeries(record);
 	if (type === "image_grid") return decodeImageGrid(record);
+	if (type === "timeline") return decodeTimeline(record);
 	if (type === "actions" || type === "preferences") return decodeReply(record);
 	if (type === "computer_setup") return decodeComputerSetup(record);
 	if (!isLabel(title)) return null;

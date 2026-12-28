@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "hi",
   "namespace": "relay.chart",
-  "history_sha256": "47b3164edba9612f12183134a3b854eccc59518b01df934dc7bf805042498e09",
+  "history_sha256": "72bcd43f4aeddcdf641ab2d8643f3df0ea97e4212fb71f2926631b0d90b52f23",
   "entries": [
     {
       "locale": "hi",
@@ -23,6 +23,26 @@
       },
       "status": "passed",
       "note": "Independent audit of all 11 relay.chart keys against en source + context (maxCells via rich cell_len, all within budget), glossary and locale style guide: meaning, tooltip/button idiom, placeholder parity, NFC/no Cf controls, register, data_toggle byte-identical to the native app's audited mobile.session.inline_chart_data (local-operator-mobile origin/main), role read as an aria-roledescription noun. Translator and auditor ran on the same model id (no fallback observed); they are separate agent sessions; the auditor edited no catalogue. position rephrased ('क्रम {index}, कुल {count}') keeps placeholder order and reads naturally aloud; कुल/कल distinct in Devanagari so total is unambiguous."
+    },
+    {
+      "locale": "hi",
+      "namespace": "relay.chart",
+      "source_sha256": "07061db32daf6e9b3df9e27a10901c8963705621a9026c8cfa427fbc97be2f34",
+      "translator": {
+        "agent": "i18n-translator (session ada6e1988717)",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "date": "2026-12-27"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (session f9632acd38f6)",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "date": "2026-12-27",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "Independent audit PASS, 4 relay.chart.timeline_* keys (hi). Translator session ada6e1988717 (i18n-translator) vs independent auditor session f9632acd38f6 (i18n-auditor): distinct agents, 0 strings edited by auditor, reasoning only/no MT, both model openrouter/moonshotai/kimi-k3.2-flash. Read glossary.md + style-guides/hi.md + en source/context. Checked meaning, disclosure vs header register, cell_len data/date/details/event=11/3/4/3 (max 11; caps 28/16/16/16), NFC, no BOM/bidi/quotes, key parity, +4/-0 diff only. view_timeline term 'टाइमलाइन' is the living Hindi timeline term, natural for dated chronology; 'टाइमलाइन का डेटा' mirrors 'चार्ट का डेटा'. Common Hindi headers per guide: 'तारीख़' (consistent nukta), 'घटना' (historical event/happening, apt over social-loan इवेंट), 'विवरण' (bridge details). No ZWJ."
     }
   ]
 }

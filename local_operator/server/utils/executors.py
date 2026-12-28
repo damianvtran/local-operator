@@ -15,6 +15,8 @@ shutdown:
 * ``background`` (``lop-io-bg``): periodic pollers and deferred boot warmups.
 * ``snapshot`` (``lop-io-snap``): heavy transcript/history snapshot reads.
 * ``health`` (``lop-io-health``): the single-flight install identity read.
+* ``search`` (``lop-io-search``): conversation store search, isolated from
+  interactive sidebar/history reads so search storms never starve them.
 
 Standalone unit tests that construct routers or helper objects without running
 the full ``lifespan`` pass ``None`` (or an app without ``state.executors``) and
@@ -49,6 +51,7 @@ class ServerExecutors:
         interactive_workers: int | None = None,
         background_workers: int = 4,
         snapshot_workers: int = 2,
+        search_workers: int = 2,
     ) -> None:
         interactive_count = (
             _default_interactive_workers()
@@ -57,6 +60,7 @@ class ServerExecutors:
         )
         background_count = max(1, int(background_workers))
         snapshot_count = max(1, int(snapshot_workers))
+        search_count = max(1, int(search_workers))
 
         self.interactive = ThreadPoolExecutor(
             max_workers=interactive_count,
@@ -73,6 +77,9 @@ class ServerExecutors:
         # A single lazy worker: probes join one read and should never queue
         # behind a burst of session work, even on the default executor.
         self.health = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lop-io-health")
+        self.search = ThreadPoolExecutor(
+            max_workers=search_count, thread_name_prefix="lop-io-search"
+        )
         self._lock = threading.Lock()
         self._closed = False
 
@@ -88,7 +95,7 @@ class ServerExecutors:
                 return
             self._closed = True
         first_error: BaseException | None = None
-        for pool in (self.interactive, self.background, self.snapshot, self.health):
+        for pool in (self.interactive, self.background, self.snapshot, self.health, self.search):
             try:
                 pool.shutdown(wait=wait, cancel_futures=cancel_futures)
             except BaseException as exc:  # pragma: no cover - defensive teardown
@@ -181,4 +188,16 @@ async def run_snapshot(
     """Run heavy snapshot reads on the ``snapshot`` pool (fallback: ``to_thread``)."""
     executors = get_executors(target)
     pool = executors.snapshot if executors is not None else None
+    return await _run_on_pool(pool, fn, *args, **kwargs)
+
+
+async def run_search(
+    target: Any,
+    fn: Callable[_P, _T],
+    *args: _P.args,
+    **kwargs: _P.kwargs,
+) -> _T:
+    """Run conversation searches on the ``search`` pool (fallback: ``to_thread``)."""
+    executors = get_executors(target)
+    pool = executors.search if executors is not None else None
     return await _run_on_pool(pool, fn, *args, **kwargs)

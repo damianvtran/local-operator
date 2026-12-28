@@ -14,6 +14,8 @@
   "tunnel.status.last_exit.plain": "Última detención del conector: {label}",
   "tunnel.status.login.deferred_retried": "Inicio de sesión: actualización aplazada — se reintentará automáticamente.",
   "tunnel.status.login.unchecked": "Inicio de sesión: no se pudo comprobar (una actualización no pudo contactar con Radient).",
+  "tunnel.status.quote.complimentary": "Radient: gratuito",
+  "tunnel.status.quote.metered": "Radient: uso medido — facturación mensual",
   "tunnel.status.requests.heading": "Solicitudes (últimas {window}): {tally}",
   "tunnel.status.requests.no_response": "sin respuesta",
   "tunnel.status.server_unavailable.label": "Error del servidor de Radient",

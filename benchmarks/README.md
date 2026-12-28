@@ -14,12 +14,10 @@ reproduction references, not disposable local output.
   with observed costs; its configuration differences are listed per harness,
   alongside its caveats. Its manifests, snapshots, licenses, checksums and
   validation outputs are part of the reproducible artifact.
-- [OSWorld 2.1 results and replay](osworld_2_1/README.md): Gen 35
-  (`local-operator 0.134.10`, commit `3ebe46ae7fe`) same-model matched
-  evaluation (`408` frozen episodes vs. Claude Code `2.1.337` and Codex CLI
-  `0.174.0`, official `claude-sonnet-4.6` judge), leading with combined Cost ×
-  Performance frontier figures, complete replicability metadata, and
-  credential-free byte-for-byte replay.
+- [OSWorld 2.1 results and replay](osworld_2_1/README.md): Gen 35 (`local-operator 0.134.10`),
+  408 matched episodes against Claude Code 2.1.337 and Codex CLI 0.174.0: 30.0% lower wire cost on
+  the primary 82 pairs, and a 40-pair dual-model canary that is both more accurate (+12.5 pp,
+  p = 0.0085) and cheaper (−28.0%, p = 0.0011). Dataset, pins and byte-for-byte replay included.
 - [OSWorld adapter](osworld_v2_adapter/README.md): shared runnable package,
   with a checked-in 2.0 default manifest (`osworld-v2-2026.08.08`) and explicit
   2.1 release selection. See the

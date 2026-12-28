@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "pt",
   "namespace": "relay.chart",
-  "history_sha256": "3e74cdb15a1de90691f62f15ce45884ab943b889b7787166e41b49b9697d361f",
+  "history_sha256": "9baf5a57a3e7d8a7083f13c7d44f806750c8d18079dcef42c66f9b8d512800e1",
   "entries": [
     {
       "locale": "pt",
@@ -22,6 +22,26 @@
       },
       "status": "passed",
       "note": "Idiomatic native audit pass for ar/ko/pt/uk expansion (session d500b4018780): translated by openrouter/anthropic/claude-sonnet-5.5; primary independent native audit by openrouter/openai/gpt-6.1-sol, all BLOCKER/MAJOR findings remediated and verified 0 verifier errors. Key parity 11 keys vs en; target sha256 5820b7bd4f13d06b."
+    },
+    {
+      "locale": "pt",
+      "namespace": "relay.chart",
+      "source_sha256": "07061db32daf6e9b3df9e27a10901c8963705621a9026c8cfa427fbc97be2f34",
+      "translator": {
+        "agent": "i18n-translator (session ada6e1988717)",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "date": "2026-12-27"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (session f9632acd38f6)",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "date": "2026-12-27",
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0
+      },
+      "status": "passed",
+      "note": "Independent audit PASS, 4 relay.chart.timeline_* keys (pt). Translator session ada6e1988717 (i18n-translator) vs independent auditor session f9632acd38f6 (i18n-auditor): distinct agents, 0 strings edited by auditor, reasoning only/no MT, both model openrouter/moonshotai/kimi-k3.2-flash. Read glossary.md + style-guides/pt.md + en source/context. Checked meaning, disclosure vs header register, cell_len data/date/details/event=23/4/8/6 (max 23; caps 28/16/16/16), NFC, no BOM/bidi/quotes, key parity, +4/-0 diff only. view_timeline term 'linha do tempo' is exact pt-BR for timeline, natural for historical chronology; 'Dados da linha do tempo' has correct contractions da/do parallel to 'Dados do gráfico'. pt-BR headers 'Data' (differs from en 'Date'), 'Evento', pl 'Detalhes' (bridge details); none English-identical."
     }
   ]
 }

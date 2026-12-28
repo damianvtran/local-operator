@@ -5,6 +5,7 @@ import { messageRuntime } from "../store";
 import { CategoryPlot, HeatmapPlot, ScatterPlot, SeriesPlot } from "./inline-ui-charts";
 import { Markdown } from "./markdown";
 import { InlineImageGrid } from "./inline-image-grid";
+import { InlineTimeline } from "./inline-timeline";
 import { ReplyPanel, replyKey } from "./inline-replies";
 
 type Cell = string | number | null;
@@ -273,6 +274,8 @@ function InlineUiPreview({ value, rowId, slot, sessionId }: { value: InlineUi; r
 	switch (value.type) {
 		case "image_grid":
 			return <InlineImageGrid value={value} sessionId={sessionId ?? ""} />;
+		case "timeline":
+			return <InlineTimeline value={value} />;
 		case "actions":
 		case "preferences": {
 			const source = replyKey(rowId, slot, value);
