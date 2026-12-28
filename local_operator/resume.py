@@ -1355,6 +1355,61 @@ def write_team_state(session_dir: Path, team: str, *, attached: bool) -> None:
         os.utime(session_dir, (previous, previous))
 
 
+#: Synchronous team opt-out/ever-attached latch sidecar beside the transcript.
+#: Sidecar rather than a transcript custom row so it never rides model context,
+#: never depends on background task scheduling before dispose, and survives
+#: compaction and `/team clear` (which blanks `attachment.json`).
+TEAM_SUGGESTION_LATCH_SIDECAR_NAME = "team-suggestions-latch.json"
+
+
+def read_team_suggestion_latches(session_dir: Path) -> tuple[bool, bool]:
+    """Return ``(ever_attached, declined)``; ``(False, False)`` if absent/malformed.
+
+    Latches are monotonic (once True, never reset to False by the runtime), so a
+    reader only ever ORs them into in-memory state.
+    """
+    path = session_dir / TEAM_SUGGESTION_LATCH_SIDECAR_NAME
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False, False
+    if not isinstance(data, dict):
+        return False, False
+    return bool(data.get("ever_attached")), bool(data.get("declined"))
+
+
+def write_team_suggestion_latches(
+    session_dir: Path, *, ever_attached: bool, declined: bool
+) -> None:
+    """Persist monotonic team suggestion latches synchronously and atomically.
+
+    Best-effort and change-only, preserving directory mtime just like
+    ``write_team_state`` (bookkeeping about a session is not new session activity)
+    and overwriting rather than deleting (``test_no_session_deletion`` hygiene).
+    """
+    ever_attached = bool(ever_attached)
+    declined = bool(declined)
+    path = session_dir / TEAM_SUGGESTION_LATCH_SIDECAR_NAME
+    try:
+        if path.is_file() and read_team_suggestion_latches(session_dir) == (
+            ever_attached,
+            declined,
+        ):
+            return
+        previous = session_dir.stat().st_mtime
+    except OSError:
+        return
+    try:
+        atomic_write_text(
+            path,
+            json.dumps({"ever_attached": ever_attached, "declined": declined}),
+        )
+    except (OSError, TypeError, ValueError):
+        return
+    with contextlib.suppress(OSError):
+        os.utime(session_dir, (previous, previous))
+
+
 def record_session_skill_manifest(
     session_dir: Path, manifest: dict[str, str], *, pinned: bool = False, strict: bool = False
 ) -> None:

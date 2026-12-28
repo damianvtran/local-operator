@@ -970,6 +970,10 @@ async def test_zero_timeout_uses_stock_wait_ms_without_extended_wait() -> None:
             timeout=2.0,
         )
         assert result is None
+        # The shielded call continues after `wait_s`; synchronize on its
+        # start event instead of assuming it beat a 20 ms thread-pool
+        # preflight on a loaded host.
+        await asyncio.wait_for(vendor_started.wait(), timeout=2.0)
         assert vendor_started.is_set()
         assert hooks.classification_team_auto_attach_attempted is False
         assert calls == []

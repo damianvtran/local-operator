@@ -2392,6 +2392,12 @@ class _KnowledgeHooks:
     #: Stop) instead of blocking Stop for the whole ``teamAutoAttachTimeoutMs``
     #: budget. ``None`` on bare seam hooks keeps the plain ``wait_for`` race.
     team_auto_attach_abort_signal: Callable[[], Any | None] | None = None
+    #: Session-provided structural pre-call boundary probe (`_published_tools`
+    #: not yet published, turn lock + operator turn open, no queued steers, no
+    #: assistant output for this prompt). WRITTEN BY THE SESSION beside
+    #: `team_auto_attach`. `None` on bare seam/test hooks defaults to True so
+    #: direct `_classification_recommendation` callers keep working.
+    team_auto_attach_pre_call_ready: Callable[[], bool] | None = None
     #: The session-management tools THIS session actually holds, as roster rows
     #: for the ``tool`` kind (see :func:`_tool_roster_rows`). WRITTEN BY THE
     #: SESSION, not here: the factory's construction-time context lacks the
@@ -3805,9 +3811,12 @@ def _team_summary(team: Any) -> str:
         if role and role.casefold() not in seen_roles:
             seen_roles.add(role.casefold())
             roles.append(role)
-    # Keep summary lead to the display label (aliases travel in Candidate.aliases
-    # and candidate_line) so label + description + roles fit inside 220 chars.
-    lead = label or (aliases[0] if aliases else "")
+    # Label + description + roles share the 220-char budget; aliases travel in
+    # Candidate.aliases / candidate_line `(aka ...)` instead of the lead.
+    # Only a non-redundant display label leads the summary; when label is empty
+    # (redundant with `name`), leading with `base` avoids duplicating an alias
+    # that also rides in `(aka ...)` and avoids misleading "growth — " prefixes.
+    lead = label
 
     sep_len = 3 if lead else 0  # " — "
     base_budget = max(16, _TEAM_ROSTER_DESCRIPTION_LIMIT - len(lead) - sep_len)
@@ -3880,13 +3889,13 @@ def _teams_fingerprint_for_teams(teams: Sequence[Any]) -> tuple[tuple[Any, ...],
     return tuple(out)
 
 
-def _teams_fingerprint_for_registry(registry: Any) -> tuple[tuple[str, str], ...] | None:
+def _teams_fingerprint_for_registry(registry: Any) -> tuple[tuple[Any, ...], ...] | None:
     if registry is None:
         return None
     return _teams_fingerprint_for_teams(_list_teams_for_roster(registry))
 
 
-def _teams_fingerprint(hooks: _KnowledgeHooks) -> tuple[tuple[str, str], ...] | None:
+def _teams_fingerprint(hooks: _KnowledgeHooks) -> tuple[tuple[Any, ...], ...] | None:
     """Team metadata change detector for the roster cache key (never a gate)."""
     prefetched = _PREFETCHED_ROSTER_IO.get()
     if prefetched is not None and hooks.team_registry is prefetched.team_registry:
@@ -4388,14 +4397,16 @@ async def _classification_recommendation(
         )
 
     opening_request: _RecommendationRequest | None = None
-    req_task: asyncio.Task[Any] | None = None
 
     async def _request_once() -> _RecommendationRequest | None:
+        nonlocal opening_request
+        if opening_request is not None:
+            return opening_request
         try:
             # Expiry abandons only the worker's immutable result. No worker
             # mutates hooks, and a late result must not start a vendor attempt.
             async with asyncio.timeout_at(deadline):
-                return await _classification_request_async(hooks, query)
+                opening_request = await _classification_request_async(hooks, query)
         except TimeoutError:
             preflight_timeout("roster")
             return None
@@ -4404,28 +4415,13 @@ async def _classification_recommendation(
         except Exception:  # noqa: BLE001 — a roster fault must not fail a turn
             logger.warning("classification: could not build the request", exc_info=True)
             return None
-
-    async def _get_request() -> _RecommendationRequest | None:
-        nonlocal opening_request
-        if opening_request is not None:
-            return opening_request
-        if req_task is not None:
-            try:
-                opening_request = await asyncio.shield(req_task)
-            except asyncio.CancelledError:
-                cur = asyncio.current_task()
-                if cur is not None and cur.cancelling():
-                    raise
-                return None
-        else:
-            opening_request = await _request_once()
         return opening_request
 
     async def _recommend(*, vertex: bool = False) -> Any:
         if deadline is not None and loop.time() >= deadline:
             preflight_timeout("roster")
             return None
-        request = await _get_request()
+        request = await _request_once()
         if request is None:
             return None
         if not is_shipped_service:
@@ -4503,6 +4499,15 @@ async def _classification_recommendation(
         except Exception:  # noqa: BLE001 — roster fault defers to preflight
             return True
 
+    def _pre_call_boundary_ready() -> bool:
+        probe = hooks.team_auto_attach_pre_call_ready
+        if probe is None:
+            return True
+        try:
+            return bool(probe())
+        except Exception:  # noqa: BLE001 — unknown boundary never arms
+            return False
+
     wants_auto_attach = bool(
         hooks.classification_team_auto_attach
         and hooks.classification_team_auto_attach_timeout_s > 0
@@ -4511,6 +4516,11 @@ async def _classification_recommendation(
         and task_id not in hooks.classification_team_auto_attach_task_ids
         and hooks.team_auto_attach is not None
         and _probe_team_suggestions_eligible(hooks.team_suggestions_eligible)
+        # Mid-turn steers / non-pre-call renders cannot attach synchronously:
+        # keep them on stock `waitMs` (never spend `attempts` or `task_ids`)
+        # while still offering `team` candidates via `team_suggestions_eligible`
+        # so late advisory `team:` lines continue to work.
+        and _pre_call_boundary_ready()
         # An empty team roster can never produce a `team` candidate. Arming
         # `teamAutoAttachTimeoutMs` there serialized preflight ahead of the
         # non-armed `waitMs` return (preflight + waitMs instead of waitMs).
@@ -4530,76 +4540,30 @@ async def _classification_recommendation(
         # Pre-aborted signal: never spawn or dead-wait on a classification call.
         return None
 
-    # On an auto-attach-eligible turn start BOTH request build and provider probe
-    # immediately in parallel tasks so cold roster preflight overlaps credential
-    # resolution; the request is still built exactly once and shared.
-    req_task: asyncio.Task[Any] | None = None
-    if wants_auto_attach:
-        req_task = asyncio.create_task(_request_once())
     task = asyncio.create_task(_probe_then_call())
-    # `req_task` is SHARED preflight state read by `_recommend` (both native and
-    # detached Vertex via `_get_request`) AND pre-call `opening_request` below.
-    # Never cancel it from `task`'s done callback: `task` may finish first with
-    # `_NO_PROVIDER` (detached Vertex branch returns without awaiting `req_task`)
-    # while `detached` or pre-call `opening_request` still needs the request.
-    # `req_task` self-terminates at admission `deadline` via `timeout_at` inside
-    # `_request_once`, and `_cancel_classification_call` cancels it on a real
-    # user cancel/abort.
     hooks.classification_outstanding.append(_OutstandingClassification(task, task_id))
     _prune_outstanding(hooks)
 
     def _cancel_classification_call() -> None:
         # A cancelled opening turn (task cancel OR session.abort) ends the WORK,
         # not just the wait: stop burning vendor tokens and drop the task from
-        # harvest. Shared by outer CancelledError and AbortSignal abort branches.
+        # harvest. Cancelling `task` also cancels its in-flight `_request_once`.
         task.cancel()
-        if req_task is not None and not req_task.done():
-            req_task.cancel()
         hooks.classification_outstanding = [
             outstanding
             for outstanding in hooks.classification_outstanding
             if outstanding.task is not task
         ]
 
-    # Pre-call budget anchored at admission, covering BOTH `opening_request`
-    # preflight (needed to verify team candidates) and the subsequent vendor
-    # wait — so slow cold preflight never stretches `teamAutoAttachTimeoutMs`.
+    # One admission-anchored pre-call budget covering preflight AND vendor answer
+    # (never preflight + timeout, never a separate preflight await before `task`,
+    # and racing `abort_sig` during preflight too). `task` calls `_request_once`
+    # once, so the request is still built exactly once. `team` candidates are
+    # guaranteed non-empty-eligible here (`team_suggestions_eligible` + non-empty
+    # roster); a `team` pick can only arrive if `team` rows were shortlisted.
     arm_window_s = min(max(wait_s, hooks.classification_team_auto_attach_timeout_s), call_timeout_s)
     pre_call_deadline = admitted + arm_window_s
-    opening_request = None
-    if wants_auto_attach:
-        remaining_pre_call_s = max(0.0, pre_call_deadline - loop.time())
-        try:
-            if req_task is not None:
-                opening_request = await asyncio.wait_for(
-                    asyncio.shield(req_task), timeout=remaining_pre_call_s
-                )
-            else:
-                opening_request = await asyncio.wait_for(
-                    _request_once(), timeout=remaining_pre_call_s
-                )
-        except asyncio.TimeoutError:
-            # Preflight itself outran `teamAutoAttachTimeoutMs`. Never hold model
-            # call #1 past the budget: leave `task` and `req_task` shielded so a
-            # late `team` answer still lands as advisory lines, and do not burn
-            # one of the bounded armed attempts (`attempted` stays False).
-            return None
-        except asyncio.CancelledError:
-            cur = asyncio.current_task()
-            _cancel_classification_call()
-            if cur is not None and cur.cancelling():
-                raise
-            return None
-        if opening_request is None:
-            # Request build failed inside its `timeoutMs` budget: `task` will also
-            # see None and retire cleanly without a vendor call.
-            _cancel_classification_call()
-            return None
-    auto_attach_attempt = wants_auto_attach and any(
-        getattr(candidate, "kind", None) == "team"
-        for candidate in (opening_request.candidates if opening_request is not None else ())
-    )
-    # Only set admission deadline for the post-preflight vendor wait when armed.
+    auto_attach_attempt = wants_auto_attach
     pre_call_deadline = pre_call_deadline if auto_attach_attempt else None
     if auto_attach_attempt:
         # At most one armed window per task_id, bounded per session; NOT a

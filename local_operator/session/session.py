@@ -2844,6 +2844,11 @@ _TEAM_REFUSAL_NOUN = (
     r"teams?(?!\s+(?:members?|leads?|briefs?|names?|roles?|rosters?|chats?|rooms?|"
     r"projects?|instructions?|workstreams?)\b)"
 )
+# Only explicit attach/use declines or imperative solo opt-outs latch for the
+# whole session. Information questions ("no teams yet", "why no teams") and
+# non-team phrasing ("work alone on this branch") stay out so the permanent
+# latch cannot misfire; indirect phrasing is still handled per-turn by the
+# classifier's `none` rubric.
 _TEAM_REFUSAL_RE = re.compile(
     r"(?:"
     r"\b(?:do\s+not|don['’]t|never)\s+(?:attach|use|assign|pick|choose|auto[-\s]?attach)\s+"
@@ -2851,15 +2856,13 @@ _TEAM_REFUSAL_RE = re.compile(
     + _TEAM_REFUSAL_NOUN
     + r"|\b(?:do\s+not|don['’]t|never)\s+(?:want|need)\s+(?:a\s+|an\s+|any\s+)?"
     + _TEAM_REFUSAL_NOUN
-    + r"|\bwithout\s+(?:a\s+|any\s+)"
+    + r"|\bno\s+teams?\s+(?:needed|necessary|required|please)\b"
+    + r"|\bwithout\s+(?:a\s+|an\s+|any\s+)"
     + _TEAM_REFUSAL_NOUN
     + r"|\bwith\s+no\s+"
     + _TEAM_REFUSAL_NOUN
-    + r"|(?<!are )(?<!were )(?<!is )\bno\s+"
-    + _TEAM_REFUSAL_NOUN
-    + r"|\b(?:stay|work|working|go)\s+solo\b"
+    + r"|\b(?:stay|work|go)\s+solo\b"
     + r"|\b(?:keep(?:\s+it|\s+this)?|do\s+it|do\s+this|handle\s+it|handle\s+this)\s+solo\b"
-    + r"|\bwork(?:ing)?\s+alone\b"
     + r")",
     re.IGNORECASE,
 )
@@ -8360,6 +8363,7 @@ class Session:
         # not. ``_team_suggestions_new_chat`` is kept for compatibility reporting.
         self._team_ever_attached: bool = bool(self.active_team is not None)
         self._team_suggestions_declined: bool = False
+        self._seed_team_suggestion_latches()
         self._team_suggestions_new_chat: bool = not self._user_messages
         # Memoized ``_is_subagent_session()``: that check reads ``origin.json``
         # from disk, whereas ``_team_suggestions_eligible`` is also called from
@@ -13939,6 +13943,7 @@ class Session:
         team: Any,
         *,
         _verified_bound: bool = False,
+        _internal_rollback: bool = False,
         _pending_move: PendingMovedTeam | None = None,
         _pending_local_instructions: PendingLocalInstructions | None = None,
     ) -> str | None:
@@ -14031,6 +14036,7 @@ class Session:
             # marks this session as ever-teamed so System 1 never suggests a
             # team here again (including after a later detach).
             self._team_ever_attached = True
+            self._persist_team_suggestion_latches()
         try:
             from local_operator.guard import work_runtime as _guard_rt
 
@@ -14056,6 +14062,11 @@ class Session:
             # the slot got there through ``/agent`` and only ``/agent clear``
             # may take it away. The persist/refresh below are unconditional
             # because the team BRIEF is now empty either way.
+            if had_team and not _internal_rollback:
+                # Explicit clear (`/team clear`, TUI detach, `team(op='detach')`)
+                # is a durable opt-out signal — never re-suggest after it.
+                self._team_suggestions_declined = True
+            self._persist_team_suggestion_latches()
             self._persist_attachment()
             # No team is named any more, so there is no attachment state to
             # report; a stale record must not outlive the slot it described.
@@ -14306,6 +14317,110 @@ class Session:
         except Exception:  # noqa: BLE001 — a classification probe never raises
             return False
 
+    def _persist_team_suggestion_latches(self) -> None:
+        """Write ever-attached / declined latches to a synchronous sidecar.
+
+        Sidecar write is atomic and change-only (and preserves directory mtime),
+        so an immediate ``dispose()`` right after a refusal or ``/team clear``
+        never loses the opt-out to a background task race.
+        """
+        try:
+            directory = getattr(self._transcript, "directory", None)
+            if directory is None:
+                return
+            from local_operator.resume import write_team_suggestion_latches
+
+            write_team_suggestion_latches(
+                Path(directory),
+                ever_attached=bool(self._team_ever_attached),
+                declined=bool(self._team_suggestions_declined),
+            )
+        except Exception:  # noqa: BLE001 — bookkeeping never breaks attach/turn
+            logger.debug("could not persist team suggestion latches", exc_info=True)
+
+    def _seed_team_suggestion_latches(self) -> None:
+        """Restore ever-attached / declined latches once from durable history.
+
+        ORs the synchronous sidecar with replayed operator refusals (covers
+        sessions refused before the sidecar existed, or if a sidecar write
+        failed). Monotonic only — never resets a True latch to False.
+        """
+        try:
+            directory = getattr(self._transcript, "directory", None)
+            if directory is not None:
+                from local_operator.resume import read_team_suggestion_latches
+
+                ever, declined = read_team_suggestion_latches(Path(directory))
+                self._team_ever_attached = bool(self._team_ever_attached or ever)
+                self._team_suggestions_declined = bool(self._team_suggestions_declined or declined)
+        except Exception:  # noqa: BLE001 — sidecar hint is best-effort
+            logger.debug("could not read team suggestion latch sidecar", exc_info=True)
+        if not self._team_suggestions_declined:
+            try:
+                from local_operator.harness.rows import is_harness_chrome
+                from local_operator.session.transcript import (
+                    ENTRY_MESSAGE,
+                    resident_entries,
+                )
+
+                for entry in reversed(resident_entries(self._transcript)):
+                    if entry.type != ENTRY_MESSAGE:
+                        continue
+                    payload = entry.payload
+                    if str(payload.get("role") or "") != "user":
+                        continue
+                    if (payload.get("provider_payload") or {}).get(RENDERED_INJECTION_KEY):
+                        continue
+                    text = "".join(
+                        str(block.get("text") or "")
+                        for block in (payload.get("content") or ())
+                        if isinstance(block, Mapping) and "text" in block
+                    )
+                    if is_harness_chrome(text):
+                        continue
+                    if _is_team_refusal_text(text):
+                        self._team_suggestions_declined = True
+                        break
+            except Exception:  # noqa: BLE001 — replay scan is best-effort
+                logger.debug("could not seed team refusal latch from replay", exc_info=True)
+        if self._team_ever_attached or self._team_suggestions_declined:
+            self._persist_team_suggestion_latches()
+
+    def _team_auto_attach_boundary_ready(self) -> bool:
+        """True only at a clean pre-model-call boundary for THIS turn.
+
+        Single shared source for the classification arming probe
+        (``hooks.team_auto_attach_pre_call_ready``) and mutation-time attach
+        guards so they cannot drift. Pure in-memory, never raises.
+        """
+        try:
+            if self._disposed or self._abort_requested:
+                return False
+            # A queued steer (e.g. "do not attach a team") sits in
+            # ``_steering_queue`` until drained: newer operator input unread.
+            if self._steering_queue is not None and not self._steering_queue.empty():
+                return False
+            if not (self._turn_lock.locked() and self._operator_turn_open):
+                return False
+            # Once wire tools are published (model call #1 already dispatched),
+            # attaching would swap `<team>` mid-turn against latched tools.
+            if getattr(self, "_published_tools", None) is not None:
+                return False
+            messages = self._context.messages if self._context is not None else ()
+            newest_pos: int | None = None
+            for idx in range(len(messages) - 1, -1, -1):
+                m = messages[idx]
+                if isinstance(m, Message) and m.role == "user" and not m._ephemeral:
+                    newest_pos = idx
+                    break
+            if newest_pos is None:
+                return False
+            return not any(
+                getattr(m, "role", None) == "assistant" for m in messages[newest_pos + 1 :]
+            )
+        except Exception:  # noqa: BLE001 — readiness probe never raises
+            return False
+
     def _auto_attach_team_from_classification(self, team_name: str, admitted_query: str) -> bool:
         """Attach System 1's team pick pre-call on an eligible early-unteamed turn.
 
@@ -14322,26 +14437,12 @@ class Session:
         NEVER raises; rolls back best-effort on partial attach failure.
         """
         try:
-            if self._disposed or self._abort_requested:
-                return False
-            # A queued steer (e.g. "do not attach a team") sits in ``_steering_queue``
-            # until the loop drains it, so it is invisible to ``_context.messages``
-            # here. Any pending steer means newer operator input has not been read
-            # yet: do not attach.
-            if self._steering_queue is not None and not self._steering_queue.empty():
-                return False
-            if not (self._turn_lock.locked() and self._operator_turn_open):
+            if not self._team_auto_attach_boundary_ready():
                 return False
             # Covers active_team is None, never-attached / never-declined, bounded
             # early operator-message window, `team` tool held, and
             # `_team_control_available()` (subagent / side / confined / disposed).
             if not self._team_suggestions_eligible():
-                return False
-            # Pre-call only for THIS turn: once the turn's wire tools array has
-            # been published (a provider call already dispatched), attaching
-            # would swap `<team>` brief/persona mid-turn while tool schemas stay
-            # latched to the pre-attach array. Advisory lines handle those.
-            if getattr(self, "_published_tools", None) is not None:
                 return False
 
             messages = self._context.messages
@@ -14385,10 +14486,11 @@ class Session:
                 self.attach_team(team)
             except Exception:  # noqa: BLE001 — fail closed on partial attach
                 try:
-                    self.attach_team(None)
+                    self.attach_team(None, _internal_rollback=True)
                 except Exception:  # noqa: BLE001 — rollback is best-effort
                     pass
                 self._team_ever_attached = True
+                self._persist_team_suggestion_latches()
                 logger.warning("team auto-attach failed; continuing unteamed", exc_info=True)
                 return False
             logger.info(
@@ -14592,6 +14694,7 @@ class Session:
         # suggestions for the rest of this session (advisory respects intent).
         self._team_suggestions_declined = True
         self._team_ever_attached = True
+        self._persist_team_suggestion_latches()
         return {
             "ok": True,
             "detached": True,
@@ -22423,6 +22526,7 @@ class Session:
         # latches for the rest of the session: 0 auto-attach AND 0 `team:` lines.
         if _is_team_refusal_text(getattr(message, "text", "") or ""):
             self._team_suggestions_declined = True
+            self._persist_team_suggestion_latches()
             logger.info("team suggestions disabled after explicit user refusal")
         return True
 
@@ -23579,6 +23683,7 @@ class Session:
         self._team_non_chat_shape()
         hooks.team_suggestions_eligible = self._team_suggestions_eligible
         hooks.team_auto_attach = self._auto_attach_team_from_classification
+        hooks.team_auto_attach_pre_call_ready = self._team_auto_attach_boundary_ready
         # Resolved per call, never captured once: ``self._signal`` is created at
         # run start and cleared at turn end, so binding the instance here would
         # go stale across turns. Read via a lambda so Esc/Stop races the live run.

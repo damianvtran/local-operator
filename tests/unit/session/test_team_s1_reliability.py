@@ -29,11 +29,15 @@ from local_operator.agents import AgentRegistry
 from local_operator.classification.context import Candidate, shortlist
 from local_operator.classification.recommend import Recommendation
 from local_operator.harness.types import (
+    AgentTool,
     Message,
     ModelSpec,
     StreamEndEvent,
     StreamTextDelta,
+    StreamToolCallDelta,
+    TextContent,
     ToolContext,
+    ToolResult,
 )
 from local_operator.session.goal import GoalState
 from local_operator.session.session import Session
@@ -192,6 +196,9 @@ async def test_slow_preflight_and_probe_do_not_starve_vendor_and_late_team_harve
     build_count = 0
     deadline_budgets: list[float] = []
     seen_team_counts: list[int] = []
+    vendor_started = asyncio.Event()
+    release_vendor = asyncio.Event()
+    vendor_answered = asyncio.Event()
     loop = asyncio.get_running_loop()
 
     class _SlowClassifier:
@@ -199,7 +206,7 @@ async def test_slow_preflight_and_probe_do_not_starve_vendor_and_late_team_harve
         vertex_hint_enabled = False
 
         async def provider_available(self) -> bool:
-            await asyncio.sleep(0.10)
+            await asyncio.sleep(0.05)
             return True
 
         async def recommend_resources(
@@ -208,7 +215,12 @@ async def test_slow_preflight_and_probe_do_not_starve_vendor_and_late_team_harve
             assert deadline is not None
             deadline_budgets.append((deadline - loop.time()) * 1000)
             seen_team_counts.append(sum(1 for c in request.candidates if c.kind == "team"))
-            await asyncio.sleep(0.30)  # longer than admission-anchored remainder would allow
+            # Park on an event gate (not a wall sleep) until the test releases:
+            # proving the pre-call leg returned while the vendor POST was still
+            # in flight is causal and load-independent.
+            vendor_started.set()
+            await asyncio.wait_for(release_vendor.wait(), timeout=5.0)
+            vendor_answered.set()
             return Recommendation(resources=(team,))
 
     real_async_req = sf._classification_request_async
@@ -242,32 +254,47 @@ async def test_slow_preflight_and_probe_do_not_starve_vendor_and_late_team_harve
     attach_calls: list[str] = []
     hooks.team_auto_attach = lambda name, q: bool(attach_calls.append(name))
 
+    # Prewarm lazy post-gather imports on throwaway hooks so one-time import
+    # cost never pollutes the pre-call leg (MAJOR-3).
+    await sf._select_knowledge_block(sf._KnowledgeHooks(), "warmup", task_id="warm")
+
     started = loop.time()
-    block1 = await sf._select_knowledge_block(
-        hooks, PROMPT_1, task_id="task-1", cwd=str(tmp_path / "local-operator-home")
+    block1 = await asyncio.wait_for(
+        sf._select_knowledge_block(
+            hooks, PROMPT_1, task_id="task-1", cwd=str(tmp_path / "local-operator-home")
+        ),
+        timeout=3.0,  # outer deadlock guard only (not a latency assertion)
     )
     opener_wait_ms = (loop.time() - started) * 1000
+    print(f"S1_METRIC slow_preflight_pre_call_return_ms={opener_wait_ms:.1f}")
+    # Causal proof of budget-bounded return: vendor POST had NOT answered yet.
+    assert not vendor_answered.is_set(), "pre-call returned only after vendor answered"
     assert attach_calls == []
     assert "- team:" not in block1
-    # Preflight itself outran the 0.15s pre-call window: turn does not wait for it
-    # and does not burn an armed attempt (`attempted` stays False so retries live).
-    assert hooks.classification_team_auto_attach_attempted is False
+    # Preflight itself outran the 0.15s pre-call window: no in-budget attach and
+    # vendor is still in flight (shielded for late advisory harvest). An armed
+    # window ran (`attempted=True`, `attempts=1` bounded — never blocks retry on
+    # a later early clarification `task_id`).
+    assert hooks.classification_team_auto_attach_attempted is True
+    assert hooks.classification_team_auto_attach_attempts == 1
     assert hooks.classification_team_auto_attach_succeeded is False
-    # Pre-call wait is anchored at admission (<= timeout budget, never preflight + timeout).
-    assert opener_wait_ms < 320, opener_wait_ms
 
-    # Let shielded vendor call complete with its full budget intact.
+    # Let shielded preflight finish and reach the vendor POST with its full budget.
+    await asyncio.wait_for(vendor_started.wait(), timeout=5.0)
+    assert deadline_budgets and deadline_budgets[0] >= 520, deadline_budgets
+    assert build_count == 1, f"request must be built once, built {build_count} times"
+    assert seen_team_counts and seen_team_counts[0] >= 1
+
+    # Release and complete the shielded vendor call with its full budget intact.
+    release_vendor.set()
     outstanding = [c.task for c in hooks.classification_outstanding]
     results = await asyncio.wait_for(
-        asyncio.gather(*outstanding, return_exceptions=True), timeout=3.0
+        asyncio.gather(*outstanding, return_exceptions=True), timeout=5.0
     )
     assert any(
         isinstance(r, Recommendation) and any(x.name == "lopdev" for x in r.resources)
         for r in results
     ), results
-    assert deadline_budgets and deadline_budgets[0] >= 520, deadline_budgets
-    assert build_count == 1, f"request must be built once, built {build_count} times"
-    assert seen_team_counts and seen_team_counts[0] >= 1
 
     # Follow-up/steer task (different task_id) on a still-unteamed early chat harvests
     # the opener's late team pick via team-only carryover into <resource_recommendations>.
@@ -521,12 +548,13 @@ async def test_refusal_followup_and_queued_refusal_steer_suppress_team_lines_and
 @pytest.mark.asyncio
 @pytest.mark.parametrize("opener_mode", ["empty-no-pick", "slow-timeout"])
 async def test_missed_opener_retries_pre_call_on_early_followup_turn(
-    tmp_path: Path, opener_mode: str
+    tmp_path: Path, opener_mode: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Opener `none` (vague badge prompt) or opener pre-call timeout does NOT burn
     auto-attach permanently: turn 2 (early follow-up) can attach `lopdev` pre-call."""
     agents, teams = _registries(tmp_path)
     team_cand = _row("lopdev")
+    release_opener = asyncio.Event()
     call_no = 0
 
     class _ClarifyClassifier:
@@ -537,26 +565,43 @@ async def test_missed_opener_retries_pre_call_on_early_followup_turn(
         ) -> Recommendation:
             nonlocal call_no
             call_no += 1
-            if call_no == 1:
-                if opener_mode == "empty-no-pick":
-                    await asyncio.sleep(0.02)
-                    return Recommendation(resources=())
-                await asyncio.sleep(0.45)  # outlives 0.12s opener pre-call budget
+            if call_no == 1 and opener_mode == "slow-timeout":
+                # Park on an event gate until after turn 1's budget expires —
+                # never relies on wall sleep duration vs budget races.
+                await asyncio.wait_for(release_opener.wait(), timeout=5.0)
                 return Recommendation(resources=(team_cand,))
-            await asyncio.sleep(0.02)
+            if call_no == 1 and opener_mode == "empty-no-pick":
+                return Recommendation(resources=())
             return Recommendation(resources=(team_cand,))
 
+    # Inline request build over in-memory fixture teams so pre-call retry
+    # semantics never depend on `asyncio.to_thread` pool dispatch under host load.
+    async def _inline_req(h: Any, q: str) -> Any:
+        return sf._classification_request(h, q)
+
+    monkeypatch.setattr(sf, "_classification_request_async", _inline_req)
     session = _make_seam_session(
         tmp_path,
         (agents, teams),
         classifier=_ClarifyClassifier(),
         auto_attach=True,
-        auto_attach_timeout_s=0.12,
+        auto_attach_timeout_s=0.5,
     )
+    hooks = session._knowledge_hooks
+    assert hooks is not None
     stream: Any = session._stream_fn
     try:
         await asyncio.wait_for(session.prompt(PROMPT_1, input_surface="mobile"), timeout=20)
         assert session.active_team is None, opener_mode
+
+        if opener_mode == "slow-timeout":
+            assert hooks.classification_team_auto_attach_attempts == 1
+            release_opener.set()
+            outstanding = [c.task for c in hooks.classification_outstanding]
+            if outstanding:
+                await asyncio.wait_for(
+                    asyncio.gather(*outstanding, return_exceptions=True), timeout=5.0
+                )
 
         # Turn 2 is a fresh operator prompt (turn lock held, operator_turn_open True,
         # `_published_tools` reset to None at turn start) -> pre-call auto-attach runs.
@@ -699,3 +744,435 @@ async def test_team_only_carryover_never_leaks_non_team_or_after_refusal(tmp_pat
     assert sf._harvest_classification(hooks, task_id="current-task") is False
     pending_rows = [r for _tid, rec in hooks.classification_pending for r in rec.resources]
     assert [r.name for r in pending_rows] == ["lopdev"], pending_rows
+
+
+# ---------------------------------------------------------------------------
+# Wave 1 review regressions (MAJOR-1 resume latches, MAJOR-2 steer budget burn,
+# MINOR-1 refusal precision, NIT-1 alias lead dedupe)
+# ---------------------------------------------------------------------------
+
+
+class _EagerLopClassifier:
+    """Fake vendor returning `lopdev` quickly, recording candidate counts per call."""
+
+    timeout_s = 1.5
+
+    def __init__(self) -> None:
+        self.requests: list[Any] = []
+
+    async def recommend_resources(self, request: Any, **kw: Any) -> Recommendation:
+        self.requests.append(request)
+        return Recommendation(resources=(_row("lopdev", label="Local Operator Development"),))
+
+
+def _resume_seam(
+    tmp_path: Path,
+    registries: tuple[AgentRegistry, TeamRegistry],
+    directory: str,
+    classifier: Any,
+    *,
+    auto_attach: bool = True,
+) -> Session:
+    return _make_seam_session(
+        tmp_path,
+        registries,
+        classifier=classifier,
+        auto_attach=auto_attach,
+        auto_attach_timeout_s=0.8,
+        wait_s=0.4,
+        directory=directory,
+    )
+
+
+def _assert_zero_team_surface_after_resume(session: Session, clf: _EagerLopClassifier) -> None:
+    """Assert no team candidates offered and no visible `team:` lines post-resume."""
+    for req in clf.requests:
+        assert sum(1 for c in req.candidates if c.kind == "team") == 0
+    vis = [line for block in session._visible_state_blocks() for line in block.splitlines()]
+    assert not any(line.startswith("- team:") for line in vis), vis
+    assert session.active_team is None and session.active_team_name == ""
+
+
+@pytest.mark.asyncio
+async def test_resume_preserves_opener_refusal_opt_out(tmp_path: Path) -> None:
+    """(MAJOR-1a) Opener refusal -> dispose/resume -> still latched, 0 attach/lines."""
+    registries = _registries(tmp_path)
+    d = "resume_refuse"
+    s1 = _resume_seam(tmp_path, registries, d, _EagerLopClassifier())
+    try:
+        await asyncio.wait_for(
+            s1.prompt("Do not attach a team, just help with the local operator model badge"),
+            timeout=20,
+        )
+        assert s1.active_team is None
+        assert s1._team_suggestions_declined is True
+        assert s1._team_suggestions_eligible() is False
+    finally:
+        await s1.dispose()
+
+    clf2 = _EagerLopClassifier()
+    s2 = _resume_seam(tmp_path, registries, d, clf2)
+    try:
+        assert s2._team_suggestions_declined is True, "refusal latch lost on resume"
+        assert s2._team_suggestions_eligible() is False
+        await asyncio.wait_for(
+            s2.prompt("Now fix the local operator model switch badge toast"), timeout=20
+        )
+        _assert_zero_team_surface_after_resume(s2, clf2)
+    finally:
+        await s2.dispose()
+
+
+@pytest.mark.asyncio
+async def test_resume_preserves_attach_then_team_clear_no_resuggest(tmp_path: Path) -> None:
+    """(MAJOR-1b) Attach -> `/team clear` (`attach_team(None)`) -> resume -> never re-attaches."""
+    from local_operator.resume import read_team_suggestion_latches
+
+    registries = _registries(tmp_path)
+    d = "resume_clear"
+    s1 = _resume_seam(tmp_path, registries, d, _EagerLopClassifier())
+    try:
+        await asyncio.wait_for(
+            s1.prompt("Fix the model switch badge in the local operator app"), timeout=20
+        )
+        assert s1.active_team_name == "lopdev"
+        # Exact `serving.py` `/team clear` call.
+        s1.attach_team(None)
+        assert s1.active_team is None
+        assert s1._team_suggestions_declined is True
+        ever, declined = read_team_suggestion_latches(tmp_path / d)
+        assert ever and declined
+    finally:
+        await s1.dispose()
+
+    clf2 = _EagerLopClassifier()
+    s2 = _resume_seam(tmp_path, registries, d, clf2)
+    try:
+        assert s2._team_ever_attached is True and s2._team_suggestions_declined is True
+        assert s2._team_suggestions_eligible() is False
+        await asyncio.wait_for(
+            s2.prompt("Now adjust the local operator mobile badge spacing"), timeout=20
+        )
+        _assert_zero_team_surface_after_resume(s2, clf2)
+    finally:
+        await s2.dispose()
+
+
+@pytest.mark.asyncio
+async def test_resume_preserves_tool_detach_no_resuggest(tmp_path: Path) -> None:
+    """(MAJOR-1c) `team(op='detach')` -> resume -> never re-suggests or re-attaches."""
+    registries = _registries(tmp_path)
+    d = "resume_detach"
+    s1 = _resume_seam(tmp_path, registries, d, _EagerLopClassifier())
+    try:
+        await asyncio.wait_for(s1.prompt("Build a local operator feature together"), timeout=20)
+        assert s1.active_team_name == "lopdev"
+        res = s1._team_control("detach")
+        assert res.get("ok") is True, res
+        assert s1.active_team is None
+    finally:
+        await s1.dispose()
+
+    clf2 = _EagerLopClassifier()
+    s2 = _resume_seam(tmp_path, registries, d, clf2)
+    try:
+        assert s2._team_ever_attached is True and s2._team_suggestions_declined is True
+        assert s2._team_suggestions_eligible() is False
+        await asyncio.wait_for(
+            s2.prompt("Now adjust the local operator mobile badge spacing"), timeout=20
+        )
+        _assert_zero_team_surface_after_resume(s2, clf2)
+    finally:
+        await s2.dispose()
+
+
+@pytest.mark.asyncio
+async def test_resume_keeps_never_attached_never_refused_early_window(tmp_path: Path) -> None:
+    """(MAJOR-1d) Never-attached/never-refused ≤4-message session keeps early window on resume."""
+    registries = _registries(tmp_path)
+    d = "resume_early_clean"
+
+    class _NoneClassifier:
+        timeout_s = 1.0
+
+        async def recommend_resources(self, request: Any, **kw: Any) -> Recommendation:
+            return Recommendation(resources=())
+
+    s1 = _make_seam_session(
+        tmp_path,
+        registries,
+        classifier=_NoneClassifier(),
+        auto_attach=False,
+        wait_s=0.2,
+        directory=d,
+    )
+    try:
+        await asyncio.wait_for(
+            s1.prompt("Help me understand this stack trace in our app"), timeout=20
+        )
+        assert s1._team_ever_attached is False and s1._team_suggestions_declined is False
+    finally:
+        await s1.dispose()
+
+    s2 = _make_seam_session(
+        tmp_path,
+        registries,
+        classifier=_NoneClassifier(),
+        auto_attach=False,
+        wait_s=0.2,
+        directory=d,
+    )
+    try:
+        assert s2._team_ever_attached is False
+        assert s2._team_suggestions_declined is False
+        assert len(s2._user_messages) == 1
+        assert s2._team_suggestions_eligible() is True
+    finally:
+        await s2.dispose()
+
+
+@pytest.mark.asyncio
+async def test_mid_turn_steers_do_not_burn_auto_attach_attempts_and_turn2_attaches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """(MAJOR-2 / reviewer B8) Opener no-pick (attempts=1) + 2 mid-turn steers while
+    turn 1 tools are published must leave attempts at 1 and pay stock `wait_s` (never
+    wait out `teamAutoAttachTimeoutMs` on parked steers); fresh turn 2 then auto-attaches."""
+    from local_operator import analytics
+
+    # Analytics' process-global writer thread is unrelated and must not outlive
+    # this test's isolated sessions.
+    monkeypatch.setattr(analytics, "record_tool_call", lambda *args, **kwargs: None)
+    OPENER = "opener vague question about UI polish"
+    STEER_1 = "first mid-turn detail about the local operator app"
+    STEER_2 = "second mid-turn detail about the local operator mobile surface"
+    TURN_2 = "Now please change the model badge in local operator mobile app"
+
+    steer_gates = [asyncio.Event(), asyncio.Event()]
+    steer_answered = [False, False]
+    steer_team_cand_counts: list[int] = []
+    attempt_counts_at_steer_cls: list[int] = []
+
+    tool_started = [asyncio.Event(), asyncio.Event()]
+    tool_release = [asyncio.Event(), asyncio.Event()]
+    probe_calls: list[str] = []
+
+    async def _probe_exec(tool_call_id: str, *args: Any, **kwargs: Any) -> ToolResult:
+        idx = len(probe_calls)
+        probe_calls.append(tool_call_id)
+        if idx < len(tool_started):
+            tool_started[idx].set()
+            await tool_release[idx].wait()
+        return ToolResult(tool_call_id=tool_call_id, content=[TextContent(text="probe ok")])
+
+    probe_tool = AgentTool(name="hold_probe", description="probe", execute=_probe_exec)
+    registries = _registries(tmp_path)
+    team_tool = build_team_tool(ToolContext(cwd=str(tmp_path), team_registry=registries[1]))
+    assert team_tool is not None
+    tools = [team_tool, build_read_tool(), probe_tool]
+    s_ref = _make_seam_session(
+        tmp_path,
+        registries,
+        classifier=None,
+        auto_attach=True,
+        auto_attach_timeout_s=0.8,
+        wait_s=0.05,
+        directory="b8_sess",
+        tools=tools,
+    )
+    hooks_ref = s_ref._knowledge_hooks
+    assert hooks_ref is not None
+
+    class _B8Classifier:
+        timeout_s = 1.0
+
+        async def recommend_resources(self, request: Any, **kw: Any) -> Recommendation:
+            q = str(getattr(request, "user_message", "") or "")
+            pick = _row("lopdev", label="Local Operator Development")
+            if STEER_1 in q or STEER_2 in q:
+                idx = 0 if STEER_1 in q else 1
+                attempt_counts_at_steer_cls.append(
+                    hooks_ref.classification_team_auto_attach_attempts
+                )
+                steer_team_cand_counts.append(
+                    sum(1 for c in request.candidates if c.kind == "team")
+                )
+                await asyncio.wait_for(steer_gates[idx].wait(), timeout=10.0)
+                steer_answered[idx] = True
+                return Recommendation(resources=(pick,))
+            if OPENER in q:
+                return Recommendation(resources=())
+            return Recommendation(resources=(pick,))
+
+    step3_snap: dict[str, Any] = {}
+
+    class _Script:
+        def __init__(self) -> None:
+            self.n = 0
+
+        def __call__(self, request: Any, signal: Any) -> Any:
+            self.n += 1
+            n = self.n
+
+            async def gen():
+                if n in (1, 2):
+                    yield StreamToolCallDelta(
+                        index=0, id=f"probe-{n}", name="hold_probe", argument_delta="{}"
+                    )
+                    yield StreamEndEvent(stop_reason="toolUse")
+                    return
+                if n == 3:
+                    step3_snap.update(
+                        attempts=hooks_ref.classification_team_auto_attach_attempts,
+                        published_tools_none=s_ref._published_tools is None,
+                        steer_answered=list(steer_answered),
+                    )
+                yield StreamTextDelta(delta="done")
+                yield StreamEndEvent(stop_reason="stop")
+
+            return gen()
+
+    s_ref._stream_fn = _Script()
+    hooks_ref.classifier = _B8Classifier()
+    hooks_ref.index = None
+
+    # _B8Classifier closure reads `session` — bind it to this session.
+    try:
+        t1 = asyncio.create_task(s_ref.prompt(OPENER, input_surface="mobile"))
+        try:
+            await asyncio.wait_for(tool_started[0].wait(), timeout=10)
+            assert s_ref._published_tools is not None, "model call #1 must have published tools"
+            assert hooks_ref.classification_team_auto_attach_attempts == 1
+            s_ref.steer(STEER_1, message_id="b8-s1", delivery="queue")
+            tool_release[0].set()
+
+            await asyncio.wait_for(tool_started[1].wait(), timeout=10)
+            assert s_ref._published_tools is not None
+            assert (
+                hooks_ref.classification_team_auto_attach_attempts == 1
+            ), "steer 1 burned auto-attach attempt"
+            assert not steer_answered[0], "steer 1 pre-call waited for parked vendor answer"
+            s_ref.steer(STEER_2, message_id="b8-s2", delivery="queue")
+            tool_release[1].set()
+
+            await asyncio.wait_for(t1, timeout=15)
+        finally:
+            tool_release[0].set()
+            tool_release[1].set()
+            if not t1.done():
+                t1.cancel()
+                await asyncio.gather(t1, return_exceptions=True)
+
+        assert step3_snap, "model call #3 never ran"
+        assert step3_snap["attempts"] == 1
+        assert step3_snap["published_tools_none"] is False  # mid-turn model call #3
+        assert step3_snap["steer_answered"] == [False, False], step3_snap
+        assert hooks_ref.classification_team_auto_attach_attempts == 1
+        assert s_ref.active_team is None
+        assert len(s_ref._user_messages) >= 3
+        # Early-window team candidates were STILL offered to steer's classifier
+        # so late advisory `team:` lines work without auto-attach.
+        assert steer_team_cand_counts and all(n >= 1 for n in steer_team_cand_counts[:2])
+
+        # Let parked steer classifications finish & drain cleanly before turn 2.
+        steer_gates[0].set()
+        steer_gates[1].set()
+        outstanding = [c.task for c in hooks_ref.classification_outstanding]
+        if outstanding:
+            await asyncio.wait_for(
+                asyncio.gather(*outstanding, return_exceptions=True), timeout=5.0
+            )
+
+        # Fresh turn 2 at clean pre-call boundary auto-attaches `lopdev` (attempts=2).
+        await asyncio.wait_for(s_ref.prompt(TURN_2, input_surface="mobile"), timeout=15)
+        assert s_ref.active_team_name == "lopdev", (
+            "turn 2 failed to auto-attach after steers; "
+            f"attempts={hooks_ref.classification_team_auto_attach_attempts}"
+        )
+        assert hooks_ref.classification_team_auto_attach_attempts == 2
+        assert hooks_ref.classification_team_auto_attach_succeeded is True
+    finally:
+        steer_gates[0].set()
+        steer_gates[1].set()
+        await s_ref.dispose()
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "I have no teams yet, how do I create one for local-operator?",
+        "Why do I have no teams configured?",
+        "work alone on this branch without creating a PR",
+        "Explain how teams work when working alone in a repo",
+    ],
+)
+@pytest.mark.asyncio
+async def test_non_refusal_team_questions_do_not_latch_declined(tmp_path: Path, text: str) -> None:
+    from local_operator.session.session import _is_team_refusal_text
+
+    assert _is_team_refusal_text(text) is False
+    registries = _registries(tmp_path)
+    s = _make_seam_session(
+        tmp_path,
+        registries,
+        classifier=_EagerLopClassifier(),
+        auto_attach=False,
+        directory="neg-refuse",
+    )
+    try:
+        await asyncio.wait_for(s.prompt(text), timeout=20)
+        assert s._team_suggestions_declined is False
+        assert s._team_suggestions_eligible() is True
+    finally:
+        await s.dispose()
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Do not attach a team",
+        "keep it solo",
+        "don't use a team",
+        "work without a team",
+    ],
+)
+@pytest.mark.asyncio
+async def test_real_refusals_latch_declined_on_real_session(tmp_path: Path, text: str) -> None:
+    from local_operator.session.session import _is_team_refusal_text
+
+    assert _is_team_refusal_text(text) is True
+    registries = _registries(tmp_path)
+    s = _make_seam_session(
+        tmp_path,
+        registries,
+        classifier=_EagerLopClassifier(),
+        auto_attach=True,
+        directory="pos-refuse",
+    )
+    try:
+        await asyncio.wait_for(s.prompt(text), timeout=20)
+        assert s._team_suggestions_declined is True
+        assert s._team_suggestions_eligible() is False
+        assert s.active_team is None
+    finally:
+        await s.dispose()
+
+
+def test_team_summary_no_alias_lead_duplication_when_label_redundant() -> None:
+    from local_operator.classification.context import candidate_line
+
+    mkt = SimpleNamespace(
+        name="marketing",
+        label="Marketing",  # compact-equal to name -> omitted by _team_label_and_aliases
+        aliases=["growth", "paid-social"],
+        description="Runs paid campaigns and lifecycle programs.",
+        manager="manager",
+        members=[SimpleNamespace(role="copywriter", kind="agent", count=1)],
+    )
+    summary = sf._team_summary(mkt)
+    assert not summary.startswith("growth"), summary
+    assert summary.startswith("Runs paid campaigns"), summary
+    cand = sf._team_candidates_from_teams((mkt,))[0]
+    line = candidate_line(cand)
+    assert line.count("growth") == 1, line
+    assert "(aka growth, paid-social)" in line, line
