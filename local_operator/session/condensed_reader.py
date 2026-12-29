@@ -141,6 +141,30 @@ _COALESCE_GAP_BYTES = 8 * 1024
 #: and large pre-expanded segments so a multi-thousand-row unsettled turn does
 #: not pread and strip rows that cannot fit within ``max_wire_bytes``.
 _RAW_RUN_BATCH_ROWS: Final = 256
+#: Largest row span of the last companion run the append-prefix hybrid will
+#: re-project (decode every row, rebuild durable records, re-condense) just to
+#: merge an appended suffix on a compact first-paint page (wire budget <=
+#: ``CONDENSED_SNAPSHOT_MAX_WIRE_BYTES``, 256 KiB). Inline re-projection cost
+#: grows with rows x payload size: on the large-payload active journals this
+#: bounds (2k-20k-row runs, 29-52 MB) it measured ~0.1-0.5 ms/row and stalled
+#: opens for 0.7-5 s, while the deterministic streaming decodes a bounded
+#: snapshot scan window. The trade-off is not monotonic on small-payload
+#: journals (~0.05-0.1 ms/row inline): a synthetic 600-pair run costs ~51 ms
+#: inline vs ~73 ms streaming and a 1000-pair run ~77 vs ~169 ms, crossing over
+#: around 300-400 rows; 256 targets the large-payload active journals. Above
+#: the bound a snapshot-budget read bails to the deterministic cold tail
+#: streaming fallback instead of stalling the open and still requests a
+#: background index refresh. Explicit history-budget reads (wire budget up to
+#: ``CONDENSED_HISTORY_MAX_WIRE_BYTES`` = 4 MiB) keep the inline re-projection
+#: so their richer collapsed page is unchanged.
+_APPEND_REPROJECT_MAX_ROWS: Final = 256
+#: Wall-clock budget for the append-prefix row-bound bailout's streaming read:
+#: unbounded on purpose. A wall-clock stop makes identical reads return
+#: different pages (entries / has_more / next_before_id vary with host speed);
+#: this route is instead bounded deterministically by the requested
+#: ``limit_turns`` run heads, BOF, or the snapshot scan bytes
+#: (``CONDENSED_SNAPSHOT_BUDGET_BYTES``).
+_APPEND_BOUND_STREAM_MAX_SECONDS: Final = math.inf
 #: Custom ``type:"message"`` cards whose adjacent ts-only re-append may be
 #: witnessed and skipped by :func:`_witness_adjacent_replay_hole`. Only the
 #: shape observed in the field (an inbound peer card persisted twice) is
@@ -178,6 +202,16 @@ _COLD_SKIP_CUSTOM_TYPES: tuple[bytes, ...] = (
 
 class _CompanionMismatch(Exception):
     """Raised internally when a companion byte range fails journal verification."""
+
+
+class _AppendReprojectBoundFallback(_CompanionMismatch):
+    """Append-prefix last run exceeds the inline re-projection row bound.
+
+    A ``_CompanionMismatch`` subclass so every existing fail-closed route keeps
+    treating it as a companion fallback, while :func:`read_condensed_page`
+    tells this one apart to serve its cold tail streaming read deterministically
+    (no wall-clock stop) instead of the shared wall-clock-budgeted fallback.
+    """
 
 
 class _DeferredRedo(Exception):
@@ -2568,6 +2602,25 @@ def _assemble_indexed_page(
                         combined = combined[-limit_turns:]
                     runs = combined
                 else:
+                    # Bounded re-projection: merging the appended suffix into the
+                    # last companion run decodes and re-condenses every row of
+                    # that run (O(rows); seconds on a multi-thousand-row active
+                    # run) even though a compact first-paint page (wire budget <=
+                    # ``CONDENSED_SNAPSHOT_MAX_WIRE_BYTES``) only serves the
+                    # newest few hundred rows. Above the row bound on a snapshot
+                    # budget, bail out to the deterministic cold tail streaming
+                    # fallback (Path 3) and let the flagged index refresh
+                    # republish a fresh companion for the next open. Explicit
+                    # history-budget reads (4 MiB wire) keep the inline
+                    # re-projection so their richer collapsed page is unchanged.
+                    if (
+                        max_wire_bytes <= CONDENSED_SNAPSHOT_MAX_WIRE_BYTES
+                        and runs
+                        and runs[-1].last_seq - runs[-1].first_seq + 1 > _APPEND_REPROJECT_MAX_ROWS
+                    ):
+                        raise _AppendReprojectBoundFallback(
+                            "append re-projection run exceeds row bound"
+                        )
                     # Re-project the last companion run together with the appended suffix.
                     seed_entries: list[tuple[int, TranscriptEntry]] = []
                     prefix_runs = runs[:-1] if runs else []
@@ -4116,6 +4169,10 @@ def read_condensed_page(
                 # The eager selector would have failed on this same error, leaving
                 # Path 1 without a selection: continue to Path 2 exactly as it would.
                 selection = None
+            except _AppendReprojectBoundFallback:
+                # Append-prefix re-projection over the row bound: the outer read
+                # serves this via the deterministic cold streaming route.
+                raise
             except _CompanionMismatch:
                 # Corrupt or racing companion -> fall back transparently to streaming.
                 return None
@@ -4136,17 +4193,27 @@ def read_condensed_page(
             if selection is not None:
                 try:
                     return _assemble(selection)
+                except _AppendReprojectBoundFallback:
+                    raise
                 except _CompanionMismatch:
                     return None
         return None
 
+    append_bound_fallback = False
     try:
-        page = _indexed_attempt(defer_older_runs=True)
-    except (_DeferredRedo, index_read_model.DeferredWitnessLost):
-        # A witness moved (including at span close) or a hole needs resident
-        # recovery. Redo the WHOLE indexed read once, eagerly: a fresh source stat and
-        # selection, i.e. exactly the pre-deferral path at a later instant.
-        page = _indexed_attempt(defer_older_runs=False)
+        try:
+            page = _indexed_attempt(defer_older_runs=True)
+        except (_DeferredRedo, index_read_model.DeferredWitnessLost):
+            # A witness moved (including at span close) or a hole needs resident
+            # recovery. Redo the WHOLE indexed read once, eagerly: a fresh source stat and
+            # selection, i.e. exactly the pre-deferral path at a later instant.
+            page = _indexed_attempt(defer_older_runs=False)
+    except _AppendReprojectBoundFallback:
+        # The append-prefix last run exceeds the inline re-projection row bound:
+        # serve the deterministic cold tail streaming page below (no wall-clock
+        # stop, so identical reads return byte-identical pages).
+        page = None
+        append_bound_fallback = True
     if page is not None:
         return page
 
@@ -4167,10 +4234,14 @@ def read_condensed_page(
         inline_ui_provider_login=inline_ui_provider_login,
         inline_ui_image_grid=inline_ui_image_grid,
         max_bytes=(
-            CONDENSED_SNAPSHOT_BUDGET_BYTES if snapshot_budget else CONDENSED_HISTORY_BUDGET_BYTES
+            CONDENSED_SNAPSHOT_BUDGET_BYTES
+            if (snapshot_budget or append_bound_fallback)
+            else CONDENSED_HISTORY_BUDGET_BYTES
         ),
         max_seconds=(
-            CONDENSED_SNAPSHOT_BUDGET_S if snapshot_budget else CONDENSED_HISTORY_BUDGET_S
+            _APPEND_BOUND_STREAM_MAX_SECONDS
+            if append_bound_fallback
+            else (CONDENSED_SNAPSHOT_BUDGET_S if snapshot_budget else CONDENSED_HISTORY_BUDGET_S)
         ),
         max_wire_bytes=wire_budget,
     )
