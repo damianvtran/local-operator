@@ -16,7 +16,6 @@ plane.
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import re
 from pathlib import Path
@@ -55,6 +54,7 @@ from local_operator.server.models.desktop_library import (
 from local_operator.server.models.schemas import CRUDResponse
 from local_operator.server.routes.desktop_sessions import reply
 from local_operator.server.utils import byte_range
+from local_operator.server.utils.executors import run_background, run_interactive
 
 logger = logging.getLogger(__name__)
 
@@ -281,7 +281,7 @@ async def list_library_assets(
     )
     config = _config_dir(request)
     try:
-        answer = await asyncio.to_thread(service.list_assets, config, query)
+        answer = await run_interactive(request, service.list_assets, config, query)
     except service.LibraryUnavailable:
         raise _unavailable() from None
     except service.InvalidCursor:
@@ -297,7 +297,7 @@ async def list_library_assets(
 @router.get("/v1/desktop/library/assets/{asset_id}", response_model=CRUDResponse[LibraryRow])
 async def get_library_asset(asset_id: AssetID, request: Request):
     try:
-        row = await asyncio.to_thread(service.get_asset, _config_dir(request), asset_id)
+        row = await run_interactive(request, service.get_asset, _config_dir(request), asset_id)
     except service.LibraryUnavailable:
         raise _unavailable() from None
     except service.AssetNotFound:
@@ -311,7 +311,8 @@ async def patch_library_asset(asset_id: AssetID, body: LibraryAssetPatch, reques
     if not fields:
         raise _bad_filter("body", "no fields")
     try:
-        row = await asyncio.to_thread(
+        row = await run_interactive(
+            request,
             service.update_asset,
             _config_dir(request),
             asset_id,
@@ -336,7 +337,8 @@ async def patch_library_asset(asset_id: AssetID, body: LibraryAssetPatch, reques
 )
 async def put_library_asset_tags(asset_id: AssetID, body: LibraryTagsWrite, request: Request):
     try:
-        row = await asyncio.to_thread(
+        row = await run_interactive(
+            request,
             service.set_tags,
             _config_dir(request),
             asset_id,
@@ -375,7 +377,10 @@ async def library_content(
     """
     config = _config_dir(request)
     try:
-        content = await asyncio.to_thread(service.resolve_content, config, asset_id)
+        # Heavy disk/SHA256 resolution runs on ``background`` (capped at 4
+        # workers) so it stays completely off ``lop-io-default`` and
+        # ``lop-io-fast``.
+        content = await run_background(request, service.resolve_content, config, asset_id)
     except service.LibraryUnavailable:
         raise _unavailable() from None
     except service.AssetNotFound:
@@ -404,7 +409,7 @@ async def library_content(
             size = (
                 content.size_bytes
                 if content.size_bytes is not None
-                else await asyncio.to_thread(lambda: content.path.stat().st_size)
+                else await run_interactive(request, lambda: content.path.stat().st_size)
             )
     except OSError:
         raise HTTPException(
@@ -498,7 +503,9 @@ async def library_thumbnail(
 ):
     """Best-effort thumbnail. A non-image is a designed 404, not a blank pane."""
     try:
-        content = await asyncio.to_thread(service.thumbnail, _config_dir(request), asset_id, w)
+        content = await run_background(
+            request, service.thumbnail, _config_dir(request), asset_id, w
+        )
     except service.LibraryUnavailable:
         raise _unavailable() from None
     except service.AssetNotFound:
@@ -520,7 +527,7 @@ async def library_thumbnail(
             size = (
                 content.size_bytes
                 if content.size_bytes is not None
-                else await asyncio.to_thread(lambda: content.path.stat().st_size)
+                else await run_interactive(request, lambda: content.path.stat().st_size)
             )
     except OSError:
         raise HTTPException(
@@ -561,7 +568,7 @@ async def library_waveform(asset_id: AssetID, request: Request):
     its no-waveform state, exactly as a non-image degrades to a placeholder above.
     """
     try:
-        payload = await asyncio.to_thread(service.waveform, _config_dir(request), asset_id)
+        payload = await run_background(request, service.waveform, _config_dir(request), asset_id)
     except service.LibraryUnavailable:
         # The index cannot answer yet -- the same 503 the thumbnail route gives; a
         # waveform lookup must not read as a broken backend.
@@ -592,16 +599,16 @@ async def put_library_chat(asset_id: AssetID, body: LibraryChatWrite, request: R
     """
     config = _config_dir(request)
     session_id = body.session_id
-    if not SessionIDShape.match(session_id) or not await asyncio.to_thread(
-        (config / "sessions" / session_id).is_dir
+    if not SessionIDShape.match(session_id) or not await run_interactive(
+        request, (config / "sessions" / session_id).is_dir
     ):
         raise HTTPException(
             422,
             _wd.library_chat_session_missing().envelope(code="library_chat_session_missing"),
         )
     try:
-        await asyncio.to_thread(service.set_chat_link, config, asset_id, session_id)
-        chat = await asyncio.to_thread(service.chat_link, config, asset_id)
+        await run_interactive(request, service.set_chat_link, config, asset_id, session_id)
+        chat = await run_interactive(request, service.chat_link, config, asset_id)
     except service.LibraryUnavailable:
         raise _unavailable() from None
     except service.AssetNotFound:
@@ -617,7 +624,9 @@ async def put_library_chat(asset_id: AssetID, body: LibraryChatWrite, request: R
 )
 async def delete_library_chat(asset_id: AssetID, request: Request):
     try:
-        cleared = await asyncio.to_thread(service.clear_chat_link, _config_dir(request), asset_id)
+        cleared = await run_interactive(
+            request, service.clear_chat_link, _config_dir(request), asset_id
+        )
     except MetadataUnavailable as error:
         raise _metadata_refusal(error) from None
     return reply({"asset_id": asset_id, "chat": None, "cleared": cleared})
@@ -626,7 +635,7 @@ async def delete_library_chat(asset_id: AssetID, request: Request):
 @router.get("/v1/desktop/library/tags", response_model=CRUDResponse[list[LibraryTag]])
 async def list_library_tags(request: Request):
     try:
-        tags = await asyncio.to_thread(_store(request).list_tags)
+        tags = await run_interactive(request, _store(request).list_tags)
     except MetadataUnavailable as error:
         raise _metadata_refusal(error) from None
     return reply(tags)
@@ -635,8 +644,8 @@ async def list_library_tags(request: Request):
 @router.post("/v1/desktop/library/tags", response_model=CRUDResponse[LibraryTag])
 async def create_library_tag(body: LibraryTagCreate, request: Request):
     try:
-        tag = await asyncio.to_thread(
-            _store(request).create_tag, body.name, body.category, actor="user"
+        tag = await run_interactive(
+            request, _store(request).create_tag, body.name, body.category, actor="user"
         )
     except TagRefused as error:
         raise _tag_refusal(error) from None
@@ -648,7 +657,8 @@ async def create_library_tag(body: LibraryTagCreate, request: Request):
 @router.patch("/v1/desktop/library/tags/{tag_id}", response_model=CRUDResponse[LibraryTag])
 async def patch_library_tag(tag_id: TagID, body: LibraryTagPatch, request: Request):
     try:
-        tag = await asyncio.to_thread(
+        tag = await run_interactive(
+            request,
             _store(request).rename_tag,
             tag_id,
             body.name if body.name is not None else "",
@@ -663,7 +673,7 @@ async def patch_library_tag(tag_id: TagID, body: LibraryTagPatch, request: Reque
 @router.delete("/v1/desktop/library/tags/{tag_id}")
 async def delete_library_tag(tag_id: TagID, request: Request):
     try:
-        deleted = await asyncio.to_thread(_store(request).delete_tag, tag_id)
+        deleted = await run_interactive(request, _store(request).delete_tag, tag_id)
     except MetadataUnavailable as error:
         raise _metadata_refusal(error) from None
     if not deleted:
@@ -674,7 +684,7 @@ async def delete_library_tag(tag_id: TagID, request: Request):
 @router.post("/v1/desktop/library/tags/{tag_id}/merge", response_model=CRUDResponse[LibraryTag])
 async def merge_library_tag(tag_id: TagID, body: LibraryTagMerge, request: Request):
     try:
-        tag = await asyncio.to_thread(_store(request).merge_tags, tag_id, body.into)
+        tag = await run_interactive(request, _store(request).merge_tags, tag_id, body.into)
     except TagRefused as error:
         raise _tag_refusal(error) from None
     except MetadataUnavailable as error:

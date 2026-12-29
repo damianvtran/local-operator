@@ -324,8 +324,14 @@ class SessionFacts:
 #:
 #: A ``Project`` is never mutated by a reload (``ProjectRegistry._load``
 #: replaces its dicts), so a reader holding an old tuple holds valid rows.
-_REFRESH_TICK_S = 1.0
+_REFRESH_TICK_S = 5.0
 _ACTIVE_WINDOW_S = 60.0
+#: Calm in-place fallback sweep interval when ``projects/`` directory mtime has
+#: not moved. Every core writer persists via atomic temp + ``os.replace`` (which
+#: bumps ``dir_mtime``) and calls :meth:`SharedProjectRegistry.invalidate`, so
+#: steady reads pay 1 ``os.stat(projects_dir)`` instead of scanning thousands of
+#: row files on every request or 1 Hz background tick.
+_INPLACE_FALLBACK_TTL_S = 30.0
 
 
 class SharedProjectRegistry:
@@ -363,13 +369,15 @@ class SharedProjectRegistry:
         #: replaced whole so a reader never sees it torn. The mtime is read
         #: before the load so a publish that lands DURING a load still reads
         #: as "moved" afterwards and triggers the next one.
+        loaded_at = time.monotonic()
         self._snapshot: tuple[tuple[Any, ...], int | None, float] = (
             rows,
             dir_mtime,
-            time.monotonic(),
+            loaded_at,
         )
         self._row_sigs = row_sigs
-        self._last_read = time.monotonic()
+        self._last_full_scan = loaded_at
+        self._last_read = loaded_at
         self._wake = threading.Event()
         self._stop = threading.Event()
         #: Counts completed background reloads (tests wait on it; it is also
@@ -418,24 +426,28 @@ class SharedProjectRegistry:
         if self._invalidated:
             return True
         _rows, dir_mtime, loaded_at = self._snapshot
-        if now - loaded_at > self._interval:
+        if self._dir_mtime() != dir_mtime:
             return True
-        return self._dir_mtime() != dir_mtime
+        fallback_interval = max(self._interval, _INPLACE_FALLBACK_TTL_S)
+        return now - loaded_at > fallback_interval
 
     def invalidate(self) -> None:
         """Mark the shared snapshot dirty and wake the background refresher."""
         self._invalidated = True
         self._wake.set()
 
-    def registry_for_read(self) -> Any:
-        """Return the warmed ``ProjectRegistry`` after stat-validating against disk.
+    def registry_for_read(self, *, force_scan: bool = False) -> Any:
+        """Return the warmed ``ProjectRegistry`` after validating against disk.
 
         Used by ``/v1/desktop/projects*`` routes so warm reads reuse the
         registry's stat-keyed ``_row_cache`` (zero fresh ``ProjectRegistry``
-        constructions and zero JSON parses for unchanged rows) while still
-        observing both in-process mutations and external CLI/TUI edits
-        (including in-place rewrites that do not bump directory mtime)
-        immediately. Creates nothing when ``projects/`` does not exist.
+        constructions and zero JSON parses for unchanged rows). On the hot path
+        when ``projects/`` ``dir_mtime`` is unchanged (and ``_MAX_ROWS`` has not
+        moved), trusts ``dir_mtime`` (1 ``stat()``, 0 ``os.scandir``/``lstat``
+        walks) until :data:`_INPLACE_FALLBACK_TTL_S` elapses or
+        ``force_scan=True`` is requested. Atomic core writes and ``invalidate()``
+        are observed immediately. Creates nothing when ``projects/`` does not
+        exist.
         """
         from local_operator import projects as projects_mod
 
@@ -450,8 +462,9 @@ class SharedProjectRegistry:
         elif current_dir_mtime is not None:
             if int(getattr(projects_mod, "_MAX_ROWS", 0)) != self._snapshot_max_rows:
                 self._reload()
-            else:
+            elif force_scan or (now - self._last_full_scan) >= _INPLACE_FALLBACK_TTL_S:
                 scanned = self._scan_row_sigs()
+                self._last_full_scan = now
                 if scanned != self._row_sigs:
                     self._reload(pre_scanned=scanned, pre_dir_mtime=current_dir_mtime)
         return self._registry
@@ -520,7 +533,9 @@ class SharedProjectRegistry:
             ):
                 # Nothing on disk changed (including st_ctime_ns for chmod repairs):
                 # advance the refresh clock without forcing ProjectRegistry.refresh().
-                self._snapshot = (self._snapshot[0], dir_mtime, time.monotonic())
+                scanned_at = time.monotonic()
+                self._snapshot = (self._snapshot[0], dir_mtime, scanned_at)
+                self._last_full_scan = scanned_at
                 return
             try:
                 # Stage the single scan we already took so ``refresh()`` does
@@ -536,8 +551,10 @@ class SharedProjectRegistry:
                 self._registry.stage_row_sigs(None)
             rows = tuple(self._registry.list_projects())
             self._by_session = projects_mod._build_by_session(rows)
-            self._snapshot = (rows, dir_mtime, time.monotonic())
+            scanned_at = time.monotonic()
+            self._snapshot = (rows, dir_mtime, scanned_at)
             self._row_sigs = row_sigs
+            self._last_full_scan = scanned_at
             self._snapshot_max_rows = max_rows
             self.refreshes += 1
 

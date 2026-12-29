@@ -121,6 +121,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import functools
 import gzip
 import json
 import logging
@@ -6554,6 +6555,43 @@ _YIELD_TO: contextvars.ContextVar[Callable[[], None] | None] = contextvars.Conte
 _PREVIOUS_INDEX: contextvars.ContextVar["TranscriptIndex | None"] = contextvars.ContextVar(
     "transcript_index_previous_index", default=None
 )
+#: Optional ``ServerExecutors``-like object handed from ``checkpoints_view`` (or
+#: server callers) into ``start_refresh`` without changing its two-argument
+#: signature that tests and callers substitute.
+_REFRESH_EXECUTORS: contextvars.ContextVar[Any] = contextvars.ContextVar(
+    "transcript_index_refresh_executors", default=None
+)
+
+
+def _executor_lane(executors: Any, *lanes: str) -> Any:
+    if executors is None or getattr(executors, "closed", False):
+        return None
+    for lane in lanes:
+        pool = getattr(executors, lane, None)
+        if pool is not None:
+            return pool
+    return None
+
+
+async def _run_off_loop(
+    executors: Any,
+    lanes: tuple[str, ...],
+    fn: Callable[..., Any],
+    *args: Any,
+    **kwargs: Any,
+) -> Any:
+    """Run ``fn`` on the first available executor lane, preserving contextvars.
+
+    Falls back to :func:`asyncio.to_thread` when ``executors`` is ``None`` or
+    does not expose any named lane (CLI, mobile relay, standalone tests).
+    """
+    pool = _executor_lane(executors, *lanes)
+    if pool is None:
+        return await asyncio.to_thread(fn, *args, **kwargs)
+    loop = asyncio.get_running_loop()
+    ctx = contextvars.copy_context()
+    call = functools.partial(ctx.run, fn, *args, **kwargs)
+    return await loop.run_in_executor(pool, call)
 
 
 def _yield_to_other_opens(
@@ -7301,6 +7339,7 @@ def start_refresh(
                 return proxy, False
 
     previous_index = _PREVIOUS_INDEX.get()
+    refresh_executors = _REFRESH_EXECUTORS.get()
     hold = _defer_for_paint(
         config_dir,
         session_id,
@@ -7354,7 +7393,9 @@ def start_refresh(
         _YIELD_TO.set(_yield_to_other_opens(key, config_dir, session_id))
         _PREVIOUS_INDEX.set(previous_index)
         try:
-            result = await asyncio.to_thread(refresh_index, config_dir, session_id)
+            result = await _run_off_loop(
+                refresh_executors, ("background",), refresh_index, config_dir, session_id
+            )
         finally:
             # Drop the strong reference immediately once the worker finishes
             # instead of keeping a prior multi-MB TranscriptIndex pinned.
@@ -7379,7 +7420,12 @@ def start_refresh(
         _FAILURES.pop(key, None)
         if index is not None:
             cache_mtime = _mtime_or_none(
-                await asyncio.to_thread(_stat_or_none, index_path(config_dir, session_id))
+                await _run_off_loop(
+                    refresh_executors,
+                    ("meta", "interactive"),
+                    _stat_or_none,
+                    index_path(config_dir, session_id),
+                )
             )
             _remember(key, index, cache_mtime)
         return index
@@ -7465,7 +7511,12 @@ def _manifest_state(
 
 
 async def _manifest_state_off_loop(
-    session_id: str, state: str, index: TranscriptIndex | None, built_at: float | None
+    session_id: str,
+    state: str,
+    index: TranscriptIndex | None,
+    built_at: float | None,
+    *,
+    executors: Any = None,
 ) -> dict[str, Any]:
     """Build the checkpoint manifest without holding the event loop.
 
@@ -7474,15 +7525,21 @@ async def _manifest_state_off_loop(
     builds a ~1.5 MB manifest (2-4 ms warm, 98 ms first); a synchronous loop
     on its own, but the live-stall watchdog caught the main thread inside it
     behind a busy GIL. This is pure list/dict work over the resident index, so
-    hand it to the default executor the same way the surrounding freshness and
-    probe reads already run. Callers and tests of the synchronous helper are
-    unchanged.
+    hand it to the interactive executor (fallback: default executor) the same
+    way the surrounding freshness and probe reads run. Callers and tests of the
+    synchronous helper are unchanged.
     """
-    return await asyncio.to_thread(_manifest_state, session_id, state, index, built_at)
+    return await _run_off_loop(
+        executors, ("interactive", "meta"), _manifest_state, session_id, state, index, built_at
+    )
 
 
 async def checkpoints_view(
-    config_dir: str | Path, session_id: str, *, wait_s: float = _FIRST_PAINT_WAIT_S
+    config_dir: str | Path,
+    session_id: str,
+    *,
+    wait_s: float = _FIRST_PAINT_WAIT_S,
+    executors: Any = None,
 ) -> dict[str, Any]:
     """The ``sessions.checkpoints`` manifest for one local session.
 
@@ -7498,7 +7555,9 @@ async def checkpoints_view(
     with _PARSED_LOCK:
         resident_index = _RESIDENT.get(key)
     if resident_index is not None:
-        st, cache_st = await asyncio.to_thread(_freshness_pair, config_dir, session_id)
+        st, cache_st = await _run_off_loop(
+            executors, ("meta", "interactive"), _freshness_pair, config_dir, session_id
+        )
         with _PARSED_LOCK:
             still = _RESIDENT.get(key) is resident_index
             stamp = _RESIDENT_STAMP.get(key)
@@ -7517,12 +7576,21 @@ async def checkpoints_view(
         if st is not None and _sig_matches(resident_index.sig, st) and cache_stable:
             _touch_resident(key)
             return await _manifest_state_off_loop(
-                session_id, "ready", resident_index, _mtime_or_none(cache_st)
+                session_id,
+                "ready",
+                resident_index,
+                _mtime_or_none(cache_st),
+                executors=executors,
             )
     from local_operator.session import index_read_model
 
-    projected = await asyncio.to_thread(
-        index_read_model.checkpoint_manifest, config_dir, session_id, prefix_ok=True
+    projected = await _run_off_loop(
+        executors,
+        ("meta", "interactive"),
+        index_read_model.checkpoint_manifest,
+        config_dir,
+        session_id,
+        prefix_ok=True,
     )
     if projected.state == "ready":
         return projected.value
@@ -7533,17 +7601,30 @@ async def checkpoints_view(
         failed_at = _FAILURES.get(key)
         if failed_at is not None and (time.monotonic() - failed_at) < _FAILURE_COOLDOWN_S:
             return {**projected.value, "index": {**projected.value["index"], "state": "error"}}
-        head_info, head_identity = await asyncio.to_thread(
-            _resume_head_and_identity, config_dir, session_id
+        head_info, head_identity = await _run_off_loop(
+            executors,
+            ("meta", "interactive"),
+            _resume_head_and_identity,
+            config_dir,
+            session_id,
         )
-        journal_st = await asyncio.to_thread(_stat_or_none, _journal_path(config_dir, session_id))
+        journal_st = await _run_off_loop(
+            executors,
+            ("meta", "interactive"),
+            _stat_or_none,
+            _journal_path(config_dir, session_id),
+        )
         hydration_bytes = head_info[3] if head_info is not None else 0
         if head_identity is not None:
             with _PARSED_LOCK:
                 memo = _PARSED.get(str(index_path(config_dir, session_id)))
             if memo is not None and memo[0] == head_identity:
                 hydration_bytes = 0
-        task, started = start_refresh(config_dir, session_id)
+        exec_token = _REFRESH_EXECUTORS.set(executors)
+        try:
+            task, started = start_refresh(config_dir, session_id)
+        finally:
+            _REFRESH_EXECUTORS.reset(exec_token)
         if started:
             task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
             payable = hydration_bytes <= _PROBE_HYDRATION_HOLD_BYTES and scan_payable_in_budget(
@@ -7561,19 +7642,32 @@ async def checkpoints_view(
                         }
                     built = task.result()
                     if built is not None:
-                        cache_st = await asyncio.to_thread(
-                            _stat_or_none, index_path(config_dir, session_id)
+                        cache_st = await _run_off_loop(
+                            executors,
+                            ("meta", "interactive"),
+                            _stat_or_none,
+                            index_path(config_dir, session_id),
                         )
                         return await _manifest_state_off_loop(
-                            session_id, "ready", built, _mtime_or_none(cache_st)
+                            session_id,
+                            "ready",
+                            built,
+                            _mtime_or_none(cache_st),
+                            executors=executors,
                         )
-                    return await _manifest_state_off_loop(session_id, "ready", None, None)
+                    return await _manifest_state_off_loop(
+                        session_id, "ready", None, None, executors=executors
+                    )
         return projected.value
 
     # Guard against synchronous multi-megabyte .snapshot decode during paint holds.
     if _PAINT_HOLDS or refresh_paused_for_paint(config_dir, session_id):
-        head_info, head_identity = await asyncio.to_thread(
-            _resume_head_and_identity, config_dir, session_id
+        head_info, head_identity = await _run_off_loop(
+            executors,
+            ("meta", "interactive"),
+            _resume_head_and_identity,
+            config_dir,
+            session_id,
         )
         hydration_bytes = head_info[3] if head_info is not None else 0
         if head_identity is not None:
@@ -7584,35 +7678,51 @@ async def checkpoints_view(
         if hydration_bytes > _PROBE_HYDRATION_HOLD_BYTES:
             failed_at = _FAILURES.get(key)
             if failed_at is not None and (time.monotonic() - failed_at) < _FAILURE_COOLDOWN_S:
-                return await _manifest_state_off_loop(session_id, "error", resident_index, None)
-            task, started = start_refresh(config_dir, session_id)
+                return await _manifest_state_off_loop(
+                    session_id, "error", resident_index, None, executors=executors
+                )
+            exec_token = _REFRESH_EXECUTORS.set(executors)
+            try:
+                task, started = start_refresh(config_dir, session_id)
+            finally:
+                _REFRESH_EXECUTORS.reset(exec_token)
             if started:
                 task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
-            return await _manifest_state_off_loop(session_id, "building", resident_index, None)
+            return await _manifest_state_off_loop(
+                session_id, "building", resident_index, None, executors=executors
+            )
 
     # Legacy, stale, corrupt and archive cases retain the correct prior payload
     # and its cost. A compact optimization is never authority to drop rail facts.
-    probe = await asyncio.to_thread(probe_index, config_dir, session_id)
+    probe = await _run_off_loop(
+        executors, ("interactive", "meta"), probe_index, config_dir, session_id
+    )
     if probe.state == "missing":
         # No journal: a draft or a session with nothing written yet. An empty
         # manifest is the honest answer, matching history's empty page.
-        return await _manifest_state_off_loop(session_id, "ready", None, None)
+        return await _manifest_state_off_loop(session_id, "ready", None, None, executors=executors)
     if probe.state == "ready":
         if probe.index is not None:
             _remember(key, probe.index, probe.built_at)
             index_read_model.schedule_materialize(config_dir, session_id, probe.index)
-        return await _manifest_state_off_loop(session_id, "ready", probe.index, probe.built_at)
+        return await _manifest_state_off_loop(
+            session_id, "ready", probe.index, probe.built_at, executors=executors
+        )
 
     failed_at = _FAILURES.get(key)
     if failed_at is not None and (time.monotonic() - failed_at) < _FAILURE_COOLDOWN_S:
-        return await _manifest_state_off_loop(session_id, "error", probe.index, probe.built_at)
+        return await _manifest_state_off_loop(
+            session_id, "error", probe.index, probe.built_at, executors=executors
+        )
     # Pass ``probe.index`` through the ``_PREVIOUS_INDEX`` ContextVar so
     # ``start_refresh`` stays strictly two-argument (many callers and tests
     # substitute ``start_refresh(config_dir, session_id)``).
     prev_token = _PREVIOUS_INDEX.set(probe.index)
+    exec_token = _REFRESH_EXECUTORS.set(executors)
     try:
         task, started = start_refresh(config_dir, session_id)
     finally:
+        _REFRESH_EXECUTORS.reset(exec_token)
         _PREVIOUS_INDEX.reset(prev_token)
     if started:
         # Retrieve a failed build's exception on every path that does not await
@@ -7664,15 +7774,26 @@ async def checkpoints_view(
         # build that settled since this poll joined it.
         settled = task.done()
     if not settled:
-        return await _manifest_state_off_loop(session_id, "building", probe.index, probe.built_at)
+        return await _manifest_state_off_loop(
+            session_id, "building", probe.index, probe.built_at, executors=executors
+        )
     error = task.exception()
     if error is not None:
-        return await _manifest_state_off_loop(session_id, "error", probe.index, probe.built_at)
+        return await _manifest_state_off_loop(
+            session_id, "error", probe.index, probe.built_at, executors=executors
+        )
     built = task.result()
     if built is not None:
-        cache_st = await asyncio.to_thread(_stat_or_none, index_path(config_dir, session_id))
-        return await _manifest_state_off_loop(session_id, "ready", built, _mtime_or_none(cache_st))
-    return await _manifest_state_off_loop(session_id, "ready", None, None)
+        cache_st = await _run_off_loop(
+            executors,
+            ("meta", "interactive"),
+            _stat_or_none,
+            index_path(config_dir, session_id),
+        )
+        return await _manifest_state_off_loop(
+            session_id, "ready", built, _mtime_or_none(cache_st), executors=executors
+        )
+    return await _manifest_state_off_loop(session_id, "ready", None, None, executors=executors)
 
 
 def _stat_or_none(path: Path) -> os.stat_result | None:

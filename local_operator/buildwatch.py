@@ -62,6 +62,8 @@ import time
 from typing import TYPE_CHECKING, Any, Callable, Final, Literal, TypeVar
 
 if TYPE_CHECKING:
+    import concurrent.futures
+
     from local_operator.update import BuildStamp
 
 _T = TypeVar("_T")
@@ -270,9 +272,16 @@ class OffLoopBuildRead:
     one INFO recovery line.
     """
 
-    def __init__(self, what: str, *, timeout_s: float | None = None) -> None:
+    def __init__(
+        self,
+        what: str,
+        *,
+        timeout_s: float | None = None,
+        executor: "concurrent.futures.Executor | None" = None,
+    ) -> None:
         self._what = what
         self._timeout_s = BUILD_READ_TIMEOUT_S if timeout_s is None else timeout_s
+        self._executor = executor
         self._inflight: "asyncio.Future[Any] | None" = None
         self._failing = False
 
@@ -286,7 +295,14 @@ class OffLoopBuildRead:
     ) -> "_T | Literal[_Unknown.TOKEN]":
         if self._inflight is not None and not self._inflight.done():
             return self._unanswered("the previous read is still running")
-        future = asyncio.ensure_future(asyncio.to_thread(fn, *args))
+        if self._executor is not None:
+            loop = asyncio.get_running_loop()
+            try:
+                future: asyncio.Future[Any] = loop.run_in_executor(self._executor, fn, *args)
+            except Exception as exc:  # noqa: BLE001 — unreadable / closed executor is unknown
+                return self._unanswered(f"{type(exc).__name__}: {exc}")
+        else:
+            future = asyncio.ensure_future(asyncio.to_thread(fn, *args))
         # A read abandoned by the timeout may still FAIL later; retrieve that
         # so asyncio does not log "exception was never retrieved" for a result
         # this reader has already decided not to use.

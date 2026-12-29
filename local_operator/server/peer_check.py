@@ -111,6 +111,7 @@ import ipaddress
 import json
 import logging
 import os
+import select
 import socket
 import struct
 import subprocess
@@ -1544,6 +1545,7 @@ class PeerGate:
         server: Endpoint,
         *,
         peer_gone: Callable[[], bool] | None = None,
+        peer_eof: Callable[[], bool] | None = None,
     ) -> Decision:
         """Admit, refuse (403) or fail closed/retryably (503) one loopback connection.
 
@@ -1569,6 +1571,16 @@ class PeerGate:
         for a socket that no longer exists -- and that is not evidence about an
         OS user. The connection is then closed with no response, no rescan and
         no refusal line; it is never admitted (``Decision.admit`` stays False).
+
+        ``peer_eof``, when given, answers "has the kernel already observed a
+        peer FIN/EOF on this socket, even if unread request bytes remain in the
+        receive buffer?" (where ``MSG_PEEK`` sees the buffered byte instead of
+        ``b""``). Checked STRICTLY AFTER a full-scan miss (never pre-lookup),
+        so a legitimate same-UID client that half-closes via
+        ``shutdown(SHUT_WR)`` still resolves and is admitted, while an aborted
+        client that closed after writing its request closes quietly without
+        wasting rescans or logging a bogus 503 ``peer_uid_unknown``. Like
+        ``peer_gone``, it never admits.
         """
         if not self.enforcing:
             return Decision(True)
@@ -1584,16 +1596,22 @@ class PeerGate:
         if gone:
             return Decision(False)
         if ok and uid is None:
+            # Post-miss only: client socket is unattributed AND peer FIN/EOF is
+            # already buffered (e.g. client wrote GET then called close() while
+            # reading was paused). Close quietly instead of burning 2 full PID
+            # rescans and emitting a bogus 503 peer_uid_unknown.
+            if peer_eof is not None and peer_eof():
+                return Decision(False)
             # Not found on first pass: an fd being passed, an exec in flight, or
             # transient socket-table visibility under heavy host load. Bound to
             # 2 rescans (0.02 s, then 0.08 s) before answering retryable 503
             # ``peer_uid_unknown``; exits immediately on match, foreign uid,
             # lookup error, or closed peer.
             for pause_s in (NOT_FOUND_RESCAN_S, NOT_FOUND_RESCAN_S * 4):
-                if peer_gone is not None and peer_gone():
+                if (peer_gone is not None and peer_gone()) or (peer_eof is not None and peer_eof()):
                     return Decision(False)  # the client is gone: nobody to refuse
                 await asyncio.sleep(pause_s)
-                if peer_gone is not None and peer_gone():
+                if (peer_gone is not None and peer_gone()) or (peer_eof is not None and peer_eof()):
                     return Decision(False)  # it closed during the rescan pause
                 ok, uid, gone = await self._scan_with_retries(client, server, peer_gone=peer_gone)
                 if gone:
@@ -1605,7 +1623,7 @@ class PeerGate:
         if self._admits(uid):
             return Decision(True)
         if uid is None:
-            if peer_gone is not None and peer_gone():
+            if (peer_gone is not None and peer_gone()) or (peer_eof is not None and peer_eof()):
                 return Decision(False)  # it closed during the rescan
             self._log_refusal(
                 "unknown",
@@ -1807,6 +1825,106 @@ def _peer_gone_probe(transport: Any) -> Callable[[], bool] | None:
     return peer_gone_fromfd
 
 
+def _peer_eof_probe(transport: Any) -> Callable[[], bool] | None:
+    """Non-blocking kernel EOF probe that detects peer FIN even with buffered data.
+
+    WHY THIS EXISTS ALONGSIDE ``_peer_gone_probe``. When a loopback client writes
+    an HTTP request and immediately calls ``close()`` while reading is paused,
+    ``recv(1, MSG_PEEK | MSG_DONTWAIT)`` returns the first unread request byte
+    (e.g. ``b"G"``) rather than ``b""``, so ``_peer_gone_probe`` reports
+    ``False``. On macOS/BSD, ``kqueue`` ``EVFILT_READ`` sets ``KQ_EV_EOF`` even
+    while unread bytes sit in ``so_rcv`` (and on Linux/POSIX, ``poll`` with
+    ``POLLHUP | POLLERR | POLLNVAL | POLLRDHUP`` surfaces peer hangup/FIN
+    without consuming a byte).
+
+    Used STRICTLY AFTER a full-scan lookup miss in :meth:`PeerGate.check` so a
+    legitimate client that half-closes via ``shutdown(SHUT_WR)`` still resolves
+    to its owning UID and is admitted; never admits on its own.
+    """
+    kq_ctor: Any = getattr(select, "kqueue", None)
+    kevent_ctor: Any = getattr(select, "kevent", None)
+    kq_filter_read: int | None = getattr(select, "KQ_FILTER_READ", None)
+    kq_ev_add: int | None = getattr(select, "KQ_EV_ADD", None)
+    kq_ev_oneshot: int | None = getattr(select, "KQ_EV_ONESHOT", None)
+    kq_ev_eof: int | None = getattr(select, "KQ_EV_EOF", None)
+    use_kqueue = (
+        callable(kq_ctor)
+        and callable(kevent_ctor)
+        and isinstance(kq_filter_read, int)
+        and isinstance(kq_ev_add, int)
+        and isinstance(kq_ev_oneshot, int)
+        and isinstance(kq_ev_eof, int)
+    )
+    poll_ctor: Any = getattr(select, "poll", None)
+    poll_mask = (
+        int(getattr(select, "POLLHUP", 0))
+        | int(getattr(select, "POLLERR", 0))
+        | int(getattr(select, "POLLNVAL", 0))
+        | int(getattr(select, "POLLRDHUP", 0))
+    )
+    use_poll = callable(poll_ctor) and poll_mask != 0
+    if not use_kqueue and not use_poll:
+        return None
+    try:
+        sock = transport.get_extra_info("socket")
+    except Exception:  # noqa: BLE001 -- no probe is always safe
+        return None
+    if sock is None:
+        return None
+    raw_sock: Any = (
+        sock if callable(getattr(sock, "fileno", None)) else getattr(sock, "_sock", None)
+    )
+    if raw_sock is None or not callable(getattr(raw_sock, "fileno", None)):
+        return None
+    try:
+        initial_fd = raw_sock.fileno()
+    except Exception:  # noqa: BLE001 -- no probe is always safe
+        return None
+    if isinstance(initial_fd, bool) or not isinstance(initial_fd, int) or initial_fd < 0:
+        return None
+
+    kq_flags = (
+        (kq_ev_add | kq_ev_oneshot) if (kq_ev_add is not None and kq_ev_oneshot is not None) else 0
+    )
+
+    def peer_eof() -> bool:
+        if transport.is_closing():
+            return True
+        try:
+            fd = raw_sock.fileno()
+        except OSError:
+            return True
+        except Exception:  # noqa: BLE001 -- fail closed to normal refusal path
+            return False
+        if isinstance(fd, bool) or not isinstance(fd, int) or fd < 0:
+            return True
+        if use_kqueue:
+            try:
+                kq: Any = kq_ctor()
+            except OSError:
+                return False
+            try:
+                evs = kq.control([kevent_ctor(fd, filter=kq_filter_read, flags=kq_flags)], 1, 0)
+                return bool(evs and (evs[0].flags & kq_ev_eof))
+            except OSError as exc:
+                return exc.errno == errno.EBADF
+            except Exception:  # noqa: BLE001
+                return False
+            finally:
+                kq.close()
+        try:
+            poller: Any = poll_ctor()
+            poller.register(fd, poll_mask)
+            evs = poller.poll(0)
+            return bool(evs and (evs[0][1] & poll_mask))
+        except OSError as exc:
+            return exc.errno == errno.EBADF
+        except Exception:  # noqa: BLE001
+            return False
+
+    return peer_eof
+
+
 def make_gated_protocol(
     base: type[asyncio.Protocol],
     gate_source: Callable[[], concurrent.futures.Future[PeerGate]] = ensure_resolving,
@@ -1861,6 +1979,7 @@ def make_gated_protocol(
             sockname: tuple[Any, ...],
         ) -> None:
             peer_gone = _peer_gone_probe(transport)
+            peer_eof = _peer_eof_probe(transport)
             try:
                 if transport.is_closing() or (peer_gone is not None and peer_gone()):
                     if not transport.is_closing():
@@ -1873,7 +1992,7 @@ def make_gated_protocol(
                     return
                 client = normalize_endpoint(str(peername[0]), int(peername[1]))
                 server = normalize_endpoint(str(sockname[0]), int(sockname[1]))
-                decision = await gate.check(client, server, peer_gone=peer_gone)
+                decision = await gate.check(client, server, peer_gone=peer_gone, peer_eof=peer_eof)
             except asyncio.CancelledError:
                 if not transport.is_closing():
                     transport.close()

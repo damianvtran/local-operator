@@ -340,7 +340,9 @@ import math
 import os
 import stat
 import subprocess
+import threading
 import time
+from collections import OrderedDict
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
@@ -1310,6 +1312,299 @@ def _git(repo: str, *args: str, timeout: float = GIT_TIMEOUT_S) -> subprocess.Co
     )
 
 
+_DEFAULT_GIT = _git
+
+#: Bounded in-process stat-validated cache for ``_repo_has_unsaved_work`` results
+#: keyed by ``(repo_path, id(_git))`` -> ``(full_stat_sig, has_unsaved_work)``.
+_GIT_HAZARD_CACHE_MAX = 2048
+_GIT_HAZARD_CACHE_LOCK = threading.Lock()
+_GIT_HAZARD_CACHE: OrderedDict[tuple[str, int], tuple[tuple[Any, ...], bool]] = OrderedDict()
+
+#: Working-tree stat cap for caching ``False`` (clean/deletable) verdicts in
+#: process memory. Above this entry count, only ``True`` (dirty/keep) verdicts
+#: are cached so an unindexed edit deep inside a huge repo can never authorise
+#: an unsafe deletion.
+_GIT_WORKTREE_STAT_CAP = 256
+_GIT_REFS_STAT_CAP = 64
+
+#: Cross-process dirty-repo hazard cache & warning deduplication store under
+#: ``<config_dir>/cache/delegated-git-hazards.json``. Only ``unsaved=True``
+#: (KEEP) verdicts are persisted across processes — never "clean/delete" — so a
+#: stale entry can never authorise deletion while eliminating cross-process git
+#: subprocess storms and repeated warning log spam across concurrent sweeps.
+_GIT_HAZARD_DISK_CACHE_NAME = "delegated-git-hazards.json"
+_GIT_HAZARD_DISK_MAX = 1024
+_GIT_HAZARD_WARN_COOLDOWN_S = 86400.0
+_GIT_HAZARD_DISK_MEMO_LOCK = threading.Lock()
+_GIT_HAZARD_DISK_MEMO: OrderedDict[str, tuple[tuple[int, int, int, int] | None, dict[str, Any]]] = (
+    OrderedDict()
+)
+
+
+def _path_stat_sig(
+    path: str, *, follow_symlinks: bool = True
+) -> tuple[int, int, int, int, int] | None:
+    try:
+        st = os.stat(path) if follow_symlinks else os.lstat(path)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+
+
+def _dir_entries_stat_sig(
+    directory: str, *, cap: int = _GIT_REFS_STAT_CAP
+) -> tuple[Any, ...] | None:
+    """Stat sorted immediate entries of ``directory`` up to ``cap`` (``None`` if over cap)."""
+    try:
+        with os.scandir(directory) as it:
+            rows: list[tuple[str, int, int, int, int]] = []
+            for entry in it:
+                if len(rows) >= cap:
+                    return None
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                rows.append((entry.name, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size))
+    except OSError:
+        return ()
+    rows.sort(key=lambda item: item[0])
+    return tuple(rows)
+
+
+def _resolve_git_dirs(repo: str) -> tuple[str, str | None] | None:
+    """Return ``(gitdir, commondir_or_None)`` for ``repo``, or ``None`` if unusable."""
+    dot_git = os.path.join(repo, ".git")
+    try:
+        st = os.lstat(dot_git)
+    except OSError:
+        return None
+    if stat.S_ISDIR(st.st_mode):
+        return dot_git, None
+    if stat.S_ISREG(st.st_mode):
+        gitdir = _read_gitdir_link(Path(dot_git))
+        if not gitdir or not os.path.isdir(gitdir):
+            return None
+        common: str | None = None
+        common_file = os.path.join(gitdir, "commondir")
+        try:
+            raw = Path(common_file).read_text(encoding="utf-8", errors="replace").strip()
+            if raw:
+                cand = Path(raw)
+                if not cand.is_absolute():
+                    cand = Path(gitdir) / cand
+                if cand.is_dir():
+                    common = os.fspath(cand)
+        except OSError:
+            pass
+        return gitdir, common
+    return None
+
+
+def _repo_git_stat_sig(scratchpad_root: str, repo: str) -> tuple[tuple[Any, ...], str, bool] | None:
+    """Stat signature for ``repo``'s git state and bounded working tree.
+
+    Returns ``(full_sig, meta_digest, worktree_complete)`` or ``None`` when
+    ``.git`` metadata is missing/unusable (caller falls through to live git).
+    """
+    resolved = _resolve_git_dirs(repo)
+    if resolved is None:
+        return None
+    gitdir, common = resolved
+    dot_git = os.path.join(repo, ".git")
+
+    def _gitdir_parts(base: str) -> tuple[Any, ...]:
+        refs_heads = os.path.join(base, "refs", "heads")
+        refs_remotes = os.path.join(base, "refs", "remotes")
+        return (
+            _path_stat_sig(base),
+            _path_stat_sig(os.path.join(base, "HEAD")),
+            _path_stat_sig(os.path.join(base, "index")),
+            _path_stat_sig(os.path.join(base, "packed-refs")),
+            _path_stat_sig(os.path.join(base, "logs", "HEAD")),
+            _path_stat_sig(refs_heads),
+            _dir_entries_stat_sig(refs_heads),
+            _path_stat_sig(refs_remotes),
+            _dir_entries_stat_sig(refs_remotes),
+            _path_stat_sig(os.path.join(base, "refs", "stash")),
+        )
+
+    meta_sig: tuple[Any, ...] = (
+        _path_stat_sig(scratchpad_root),
+        _path_stat_sig(repo),
+        _path_stat_sig(dot_git, follow_symlinks=False),
+        _gitdir_parts(gitdir),
+        _gitdir_parts(common) if common is not None else None,
+    )
+    meta_digest = hashlib.sha256(repr(meta_sig).encode("utf-8")).hexdigest()[:24]
+
+    # Walk working tree (skipping .git and dependency dirs) up to cap so edits
+    # to any tracked/untracked file invalidate cached clean verdicts too.
+    wt_rows: list[tuple[str, int, int, int, int]] = []
+    wt_complete = True
+    stack = [repo]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                for entry in it:
+                    name = entry.name
+                    if name == ".git" or name in SCRATCH_SKIP_DIRS:
+                        continue
+                    if len(wt_rows) >= _GIT_WORKTREE_STAT_CAP:
+                        wt_complete = False
+                        stack.clear()
+                        break
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        wt_complete = False
+                        stack.clear()
+                        break
+                    rel = os.path.relpath(entry.path, repo)
+                    wt_rows.append((rel, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size))
+                    if stat.S_ISDIR(st.st_mode):
+                        stack.append(entry.path)
+        except OSError:
+            wt_complete = False
+            break
+    if wt_complete:
+        wt_rows.sort(key=lambda item: item[0])
+        full_sig: tuple[Any, ...] = (meta_sig, tuple(wt_rows))
+    else:
+        full_sig = (meta_sig, None)
+    return full_sig, meta_digest, wt_complete
+
+
+def _hazard_disk_path(config_dir: Path) -> Path:
+    return config_dir / "cache" / _GIT_HAZARD_DISK_CACHE_NAME
+
+
+def _read_hazard_disk(config_dir: Path) -> dict[str, Any]:
+    """Read cross-process dirty-repo hazard cache if present; creates nothing."""
+    path = _hazard_disk_path(config_dir)
+    key = os.fspath(path)
+    try:
+        st = os.stat(path)
+        sig: tuple[int, int, int, int] | None = (
+            st.st_ino,
+            st.st_mtime_ns,
+            st.st_ctime_ns,
+            st.st_size,
+        )
+    except OSError:
+        with _GIT_HAZARD_DISK_MEMO_LOCK:
+            _GIT_HAZARD_DISK_MEMO.pop(key, None)
+        return {"dirty": {}, "warned": {}}
+    with _GIT_HAZARD_DISK_MEMO_LOCK:
+        cached = _GIT_HAZARD_DISK_MEMO.get(key)
+        if cached is not None and cached[0] == sig:
+            _GIT_HAZARD_DISK_MEMO.move_to_end(key)
+            return cached[1]
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        payload = None
+    if not isinstance(payload, dict):
+        data: dict[str, Any] = {"dirty": {}, "warned": {}}
+    else:
+        dirty = payload.get("dirty")
+        warned = payload.get("warned")
+        data = {
+            "dirty": dict(dirty) if isinstance(dirty, dict) else {},
+            "warned": dict(warned) if isinstance(warned, dict) else {},
+        }
+    with _GIT_HAZARD_DISK_MEMO_LOCK:
+        _GIT_HAZARD_DISK_MEMO[key] = (sig, data)
+        _GIT_HAZARD_DISK_MEMO.move_to_end(key)
+        while len(_GIT_HAZARD_DISK_MEMO) > 16:
+            _GIT_HAZARD_DISK_MEMO.popitem(last=False)
+    return data
+
+
+def _update_hazard_disk(
+    config_dir: Path,
+    *,
+    dirty_entry: tuple[str, str] | None = None,
+    warned_key: str | None = None,
+) -> None:
+    """Best-effort atomic update of the cross-process dirty-hazard & warning store."""
+    if not (config_dir / SESSIONS_DIRNAME).is_dir():
+        return
+    path = _hazard_disk_path(config_dir)
+    try:
+        data = _read_hazard_disk(config_dir)
+        dirty = dict(data["dirty"])
+        warned = dict(data["warned"])
+        now_wall = time.time()
+        if dirty_entry is not None:
+            repo_key, digest = dirty_entry
+            if dirty.get(repo_key) == digest and warned_key is None:
+                return
+            dirty[repo_key] = digest
+            while len(dirty) > _GIT_HAZARD_DISK_MAX:
+                dirty.pop(next(iter(dirty)))
+        if warned_key is not None:
+            warned[warned_key] = now_wall
+            while len(warned) > _GIT_HAZARD_DISK_MAX:
+                warned.pop(next(iter(warned)))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _write_record(path, {"version": 1, "dirty": dirty, "warned": warned})
+        with _GIT_HAZARD_DISK_MEMO_LOCK:
+            _GIT_HAZARD_DISK_MEMO.pop(os.fspath(path), None)
+    except OSError:
+        logger.debug("session cleanup: could not persist git hazard cache", exc_info=True)
+
+
+def _repo_has_unsaved_work_cached(
+    scratchpad_root: str,
+    repo: str,
+    *,
+    config_dir: Path | None = None,
+    persist: bool = False,
+) -> bool:
+    """Stat-cached wrapper around :func:`_repo_has_unsaved_work`.
+
+    Eliminates repeated ``git`` subprocess spawns on unchanged scratchpads
+    (in-process and across processes for dirty KEEP verdicts) while guaranteeing
+    immediate invalidation whenever ``.git`` metadata or working-tree files
+    change. Never caches clean/deletable verdicts across processes or for huge
+    trees above :data:`_GIT_WORKTREE_STAT_CAP`.
+    """
+    sig_info = _repo_git_stat_sig(scratchpad_root, repo)
+    if sig_info is None:
+        return _repo_has_unsaved_work(repo)
+    full_sig, meta_digest, wt_complete = sig_info
+    cache_key = (repo, id(_git))
+    with _GIT_HAZARD_CACHE_LOCK:
+        cached = _GIT_HAZARD_CACHE.get(cache_key)
+        if cached is not None and cached[0] == full_sig:
+            _GIT_HAZARD_CACHE.move_to_end(cache_key)
+            return cached[1]
+
+    # Cross-process cache: ONLY for dirty (KEEP) verdicts with un-monkeypatched _git.
+    if config_dir is not None and _git is _DEFAULT_GIT:
+        disk = _read_hazard_disk(config_dir)
+        if disk["dirty"].get(repo) == meta_digest:
+            with _GIT_HAZARD_CACHE_LOCK:
+                _GIT_HAZARD_CACHE[cache_key] = (full_sig, True)
+                _GIT_HAZARD_CACHE.move_to_end(cache_key)
+                while len(_GIT_HAZARD_CACHE) > _GIT_HAZARD_CACHE_MAX:
+                    _GIT_HAZARD_CACHE.popitem(last=False)
+            return True
+
+    unsaved = _repo_has_unsaved_work(repo)
+    if unsaved or wt_complete:
+        with _GIT_HAZARD_CACHE_LOCK:
+            _GIT_HAZARD_CACHE[cache_key] = (full_sig, unsaved)
+            _GIT_HAZARD_CACHE.move_to_end(cache_key)
+            while len(_GIT_HAZARD_CACHE) > _GIT_HAZARD_CACHE_MAX:
+                _GIT_HAZARD_CACHE.popitem(last=False)
+    if unsaved and persist and config_dir is not None and _git is _DEFAULT_GIT:
+        _update_hazard_disk(config_dir, dirty_entry=(repo, meta_digest))
+    return unsaved
+
+
 def _repo_has_unsaved_work(repo: str) -> bool:
     """True unless ``repo`` is provably clean and fully on a remote. Raises nothing."""
     try:
@@ -1333,7 +1628,12 @@ def _repo_has_unsaved_work(repo: str) -> bool:
         return True
 
 
-def scratchpad_git_hazard(session_dir: Path) -> str | None:
+def scratchpad_git_hazard(
+    session_dir: Path,
+    *,
+    config_dir: Path | None = None,
+    persist: bool = False,
+) -> str | None:
     """The first scratchpad repo that blocks removal (a description), else ``None``.
 
     Bounded: directories below ``scratchpad/`` to depth :data:`SCRATCH_MAX_DEPTH`,
@@ -1378,8 +1678,13 @@ def scratchpad_git_hazard(session_dir: Path) -> str | None:
                     stack.append((entry.path, depth + 1))
             except OSError:
                 return f"scratchpad entry {entry.path} cannot be inspected"
+    if not repos:
+        return None
+    resolved_config = config_dir
+    if resolved_config is None and session_dir.parent.name == SESSIONS_DIRNAME:
+        resolved_config = session_dir.parent.parent
     for repo in repos:
-        if _repo_has_unsaved_work(repo):
+        if _repo_has_unsaved_work_cached(root, repo, config_dir=resolved_config, persist=persist):
             return f"scratchpad repo {repo} has uncommitted/unpushed work"
     return None
 
@@ -4852,6 +5157,36 @@ def _current_parent_closure(sessions_dir: Path, *, cutoff: float, now: float) ->
 # ---------------------------------------------------------------------------
 
 _WARNED_KEEP: set[tuple[str, str]] = set()
+_WARNED_KEEP_LOCK = threading.Lock()
+
+
+def _should_warn_git_hazard(
+    config_dir: Path, name: str, hazard: str, *, persist: bool = True
+) -> bool:
+    """Return True only for the FIRST warning for ``(name, hazard)`` across processes."""
+    key = (name, hazard)
+    with _WARNED_KEEP_LOCK:
+        if key in _WARNED_KEEP:
+            return False
+    warned_id = f"{name}\0{hazard}"
+    disk = _read_hazard_disk(config_dir)
+    last_warned = disk["warned"].get(warned_id)
+    if (
+        isinstance(last_warned, (int, float))
+        and not isinstance(last_warned, bool)
+        and 0 <= time.time() - float(last_warned) < _GIT_HAZARD_WARN_COOLDOWN_S
+    ):
+        with _WARNED_KEEP_LOCK:
+            _WARNED_KEEP.add(key)
+        logger.debug("session cleanup: keeping %s: %s (already warned)", name, hazard)
+        return False
+    with _WARNED_KEEP_LOCK:
+        if key in _WARNED_KEEP:
+            return False
+        _WARNED_KEEP.add(key)
+    if persist:
+        _update_hazard_disk(config_dir, warned_key=warned_id)
+    return True
 
 
 def _pinned_sessions(config_dir: Path) -> frozenset[str]:
@@ -4877,6 +5212,7 @@ def _evaluate(
     live_resolved: Path | None,
     unreadable: list[str] | None = None,
     snapshot: ProtectionSnapshot | None = None,
+    persist_hazard_cache: bool = True,
 ) -> str | None:
     """Why ``cand`` must be kept (a short phrase), or ``None`` if it may go.
 
@@ -4916,10 +5252,9 @@ def _evaluate(
         # rewritten since then (or one the scan raced) must keep the session, the
         # same way every other guard is re-evaluated per directory.
         return "origin is not reapable"
-    hazard = scratchpad_git_hazard(cand.path)
+    hazard = scratchpad_git_hazard(cand.path, config_dir=config_dir, persist=persist_hazard_cache)
     if hazard is not None:
-        if (name, hazard) not in _WARNED_KEEP:
-            _WARNED_KEEP.add((name, hazard))
+        if _should_warn_git_hazard(config_dir, name, hazard, persist=persist_hazard_cache):
             logger.warning("session cleanup: keeping %s: %s", name, hazard)
         return "scratchpad git repo has uncommitted/unpushed work"
     fresh = session_activity_path(os.fspath(cand.path))
@@ -5103,6 +5438,7 @@ def run_delegated_pass(
                     pinned=pinned,
                     live_resolved=live_resolved,
                     snapshot=snapshot,
+                    persist_hazard_cache=not dry_run,
                 )
                 is not None
             )
@@ -5201,6 +5537,7 @@ def run_delegated_pass(
             live_resolved=live_resolved,
             unreadable=unreadable_pads,
             snapshot=snapshot,
+            persist_hazard_cache=not dry_run,
         )
         if keep is not None:
             if unreadable_pads:

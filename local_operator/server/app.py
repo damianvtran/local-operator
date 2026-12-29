@@ -476,14 +476,17 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     # never outlive the server or a ``TestClient`` block.
     executors = ServerExecutors()
     app.state.executors = executors
-    # Cap asyncio's default thread pool (used by ``asyncio.to_thread`` across
-    # routes/helpers) to 4 workers instead of CPython's ``min(32, cpu+4)`` (18
-    # on a 14-core Mac) so fallback blocking calls cannot build a GIL convoy
-    # alongside ``ServerExecutors``.
+    # Cap asyncio's default thread pool (used by fallback ``asyncio.to_thread``
+    # calls — e.g. blocking peer-network ``sock_recv`` RPCs that release the GIL
+    # while in ``poll()``) to 8 workers instead of CPython's ``min(32, cpu+4)``
+    # (18 on a 14-core Mac). Hot interactive routes, buildwatch, and heavy
+    # disk/SHA256 reads run on priority-isolated ``ServerExecutors`` lanes so
+    # fallback blocking socket calls cannot starve them or exhaust all default
+    # slots.
     running_loop = asyncio.get_running_loop()
     prior_default_executor = getattr(running_loop, "_default_executor", None)
     default_fallback = ThreadPoolExecutor(
-        max_workers=4,
+        max_workers=8,
         thread_name_prefix="lop-io-default",
     )
     running_loop.set_default_executor(default_fallback)
@@ -1258,6 +1261,15 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                     )
             except Exception:  # noqa: BLE001 — teardown of a background refresh never raises
                 logger.debug("org hub boundary join failed at shutdown", exc_info=True)
+        # Stop the retirement poll BEFORE shutting down ``ServerExecutors`` so
+        # its ``OffLoopBuildRead`` watcher (which uses ``executors.buildwatch``)
+        # cannot race a shutdown executor or rewrite the serve record on the way
+        # out.
+        if retire_stop is not None:
+            retire_stop.set()
+        if retire_task is not None:
+            retire_task.cancel()
+            await asyncio.gather(retire_task, return_exceptions=True)
         # Shut down priority-isolated server executors BEFORE stopping the
         # library indexer so any in-flight Wave 2 ``_start_library_indexer``
         # worker has finished recording ownership and zero executor threads
@@ -1313,16 +1325,11 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             loop_guard.stop()
         if loop_beat is not None:
             loop_beat.cancel()
-        if retire_stop is not None:
-            retire_stop.set()
         if reload_stop is not None:
             reload_stop.set()
         if reload_task is not None:
             reload_task.cancel()
             await asyncio.gather(reload_task, return_exceptions=True)
-        if retire_task is not None:
-            retire_task.cancel()
-            await asyncio.gather(retire_task, return_exceptions=True)
         # Clear the one-way latch, unconditionally: `app` is a module-level
         # singleton, and a lifecycle that left it set would make the NEXT boot in
         # this process refuse every desktop session (the tests' lifespan reuse is

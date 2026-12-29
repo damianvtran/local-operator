@@ -29,8 +29,11 @@ import signal
 from typing import TYPE_CHECKING, Any, Callable
 
 from local_operator import buildwatch
+from local_operator.server.utils.executors import get_executors, run_background
 
 if TYPE_CHECKING:
+    import concurrent.futures
+
     from fastapi import FastAPI
 
     from local_operator.session.runtime import registry as session_registry
@@ -329,6 +332,7 @@ async def retirement_poll(
     stop: asyncio.Event,
     exit_process: Callable[[], None] | None = None,
     boot: "BuildStamp | None" = None,
+    executor: "concurrent.futures.Executor | None" = None,
 ) -> None:
     """Poll and reconcile new-build announcements while continuing to serve.
 
@@ -342,7 +346,13 @@ async def retirement_poll(
     # ONE reader for every disk read this task makes, so the in-flight bound and
     # the warn-once streak span the whole poll (see `buildwatch.OffLoopBuildRead`
     # for why no build read may run on the loop: the 145 s stall it caused).
-    read = buildwatch.OffLoopBuildRead("serve daemon")
+    # Run on ``ServerExecutors.buildwatch`` when present so saturated
+    # ``lop-io-default`` workers never starve build checks (and a stalled disk
+    # probe never blocks ``/health``).
+    if executor is None:
+        executors = get_executors(app)
+        executor = executors.buildwatch if executors is not None else None
+    read = buildwatch.OffLoopBuildRead("serve daemon", executor=executor)
     if boot is None:
         sampled = await read(buildwatch.boot_build)
         # An unanswered boot read is "no baseline" — the never-retire direction.
@@ -369,7 +379,8 @@ async def retirement_poll(
             if newer is buildwatch.READ_UNKNOWN or newer is None:
                 continue
             try:
-                await asyncio.to_thread(
+                await run_background(
+                    app,
                     announce,
                     app,
                     publisher,
@@ -430,7 +441,7 @@ async def retirement_poll(
             continue
         if standing is None:
             try:
-                await asyncio.to_thread(withdraw, publisher)
+                await run_background(app, withdraw, publisher)
             except Exception:  # noqa: BLE001 — a failed withdrawal is RETRIED, never latched over
                 # Symmetrical with a failed announcement, and for the same reason:
                 # the record is the channel every reader acts on, so proceeding to
@@ -461,7 +472,8 @@ async def retirement_poll(
             # has latched yet, so the honest record is the one naming the build
             # that is actually there now rather than the one it first noticed.
             try:
-                await asyncio.to_thread(
+                await run_background(
+                    app,
                     announce,
                     app,
                     publisher,
