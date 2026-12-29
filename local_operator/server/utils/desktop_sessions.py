@@ -2230,6 +2230,31 @@ class PreEncodedFrame(dict[str, Any]):
         return copy.deepcopy(dict(self), memo)
 
 
+@dataclass(frozen=True, slots=True)
+class _DetachWork:
+    """The resources one :meth:`DesktopSessionBridge._quiesce_detach_locked` mark detached.
+
+    One teardown generation: :meth:`DesktopSessionBridge._finish_detach` owns
+    exactly these handles and touches no bridge field, so a new facade
+    generation may be installed on the bridge while they are still being
+    cancelled or disposed.
+    """
+
+    facade_task: asyncio.Task[Any] | None
+    frontend_drain: asyncio.Task[Any] | None
+    settle_task: asyncio.Task[Any] | None
+    watch_task: asyncio.Task[Any] | None
+    refresh_watch_task: asyncio.Task[Any] | None
+    lease_warm_task: asyncio.Task[Any] | None
+    read_attach_task: asyncio.Task[Any] | None
+    warm_task: asyncio.Task[Any] | None
+    unsubscribers: list[Callable[[], None]]
+    remote: AttachedSession | None
+    disposals: tuple[asyncio.Task[Any], ...]
+    attention_task: asyncio.Task[Any] | None
+    attention_refresh: asyncio.Task[Any] | None
+
+
 @dataclass(eq=False)
 class DesktopSubscription:
     id: str = field(default_factory=lambda: uuid.uuid4().hex)
@@ -2504,6 +2529,15 @@ class DesktopSessionBridge:
         self.lock = asyncio.Lock()
         self.watch_lock = asyncio.Lock()
         self.move_lock = asyncio.Lock()
+        #: The single-flight cold facade build, if one is in progress (see
+        #: :meth:`_start_facade_build_locked`). Awaited OUTSIDE ``self.lock`` so a
+        #: same-session open arriving during the build joins the build instead of
+        #: queueing behind the bridge lock every other operation needs.
+        self._facade_task: asyncio.Task[AttachedSession] | None = None
+        #: Teardowns currently running OUTSIDE ``self.lock`` (see
+        #: :meth:`_start_detach_locked`). Tracked so :meth:`close` can await any
+        #: teardown still in flight, including one for an earlier facade generation.
+        self._teardown_tasks: set[asyncio.Task[None]] = set()
         self.unsubscribers: list[Any] = []
         #: Per-JOB reference count of the trajectory subscriptions this bridge
         #: holds on its owner connection — the desktop child reader's live path
@@ -2775,6 +2809,84 @@ class DesktopSessionBridge:
             "verified_at": verified_at,
         }
 
+    def _start_facade_build_locked(
+        self,
+        *,
+        phase_times: dict[str, float] | None = None,
+        trace_span: str | None = None,
+    ) -> asyncio.Task[AttachedSession]:
+        """Start (or join) this bridge's single-flight cold facade build.
+
+        Called under ``self.lock``; the build itself is awaited OUTSIDE it (see
+        :meth:`acquire`). ``_ensure_facade`` awaits ``open_remote_viewer`` or
+        ``AttachedSession.cold`` — a journal read and model synthesis that can
+        run seconds on a large session — and holding the bridge lock across it
+        made every same-session open (a second tab, a reconnect, a /watch
+        lease) wait the whole build: the defect already fixed for
+        ``attach_existing``, one level up. One flight per bridge: a caller that
+        arrives while the build is running awaits the same task instead of
+        constructing a second facade. A failed build settles the task and the
+        next attempt starts fresh.
+        """
+        running = self._facade_task
+        if running is not None and not running.done():
+            return running
+        coro = (
+            self._ensure_facade(phase_times=phase_times, trace_span=trace_span)
+            if phase_times is not None
+            else self._ensure_facade()
+        )
+        task = asyncio.create_task(coro)
+        self._facade_task = task
+
+        def settle(settled: asyncio.Task[AttachedSession]) -> None:
+            if self._facade_task is settled:
+                self._facade_task = None
+            # Retrieve the outcome so a cancelled waiter (or a teardown that
+            # cancelled the orphaned build) never leaves an unretrieved task
+            # exception on the loop; waiters that remain still see it.
+            if not settled.cancelled():
+                settled.exception()
+
+        task.add_done_callback(settle)
+        return task
+
+    def _start_detach_locked(self) -> asyncio.Task[None]:
+        """Quiesce the bridge state under the lock and start its teardown task.
+
+        Called under ``self.lock``. THE STATE MARK HAPPENS HERE, SYNCHRONOUSLY:
+        every handle the teardown must cancel or await (facade build, dwells,
+        frontend drain, watch/warm loops, read attach, attention pollers), the
+        subscriber unsubscribers and the facade itself are captured and
+        detached from ``self`` before this returns. The teardown BODY then runs
+        in its own task OUTSIDE ``self.lock`` and touches only those captured
+        references — it awaits cancellation and owner-connection disposal that
+        can take seconds on a loaded host, and a same-session open arriving
+        meanwhile sees the already-cleared state and may build a fresh facade
+        immediately instead of waiting the whole teardown. Previously
+        ``release``, dwell expiry and ``close`` held the bridge lock across
+        ``_detach``, so every same-session open arriving at that moment queued
+        behind the full disposal.
+
+        The task is tracked in ``_teardown_tasks`` so ``close`` can await any
+        teardown still in flight (including one started for an earlier facade
+        generation) before the bridge is considered gone.
+        """
+        work = self._quiesce_detach_locked()
+        task = asyncio.create_task(self._finish_detach(work))
+        self._teardown_tasks.add(task)
+
+        def settle(settled: asyncio.Task[None]) -> None:
+            self._teardown_tasks.discard(settled)
+            # Retrieve the outcome so a teardown nobody awaits (its caller
+            # cancelled at the shield) never leaves an unretrieved task
+            # exception on the loop; waiters that remain still see it.
+            if not settled.cancelled():
+                settled.exception()
+
+        task.add_done_callback(settle)
+        return task
+
     async def acquire(
         self,
         *,
@@ -2802,16 +2914,23 @@ class DesktopSessionBridge:
         reported as a served read.
 
         THE ATTACH RUNS OUTSIDE ``self.lock``, in both envelopes, and that is
-        the fix for the reported 17-20 s reads. The lock orders what it has to —
-        the reference count, facade construction, the epoch/replay reset and
-        ``_detach`` — and used to be held across ``attach_existing`` as well, so
-        every read of a conversation queued behind a control call's 15 s attach
-        and then paid its own 2 s (measured with a SIGSTOPped owner: 16.9-20.0 s,
-        which the renderer's 20 s deadline cut into "the backend could not
-        complete this request"). Holding a reference is what makes leaving the
-        lock safe: ``_detach`` runs only at ``users == 0``, so the facade cannot
-        be disposed under a caller that is still attaching it, and
-        ``attach_existing`` serialises dials on the facade's own ``_bind_lock``.
+        the fix for the reported 17-20 s reads. The lock now orders only what it
+        has to — the reference count, which single-flight task owns a facade
+        build or a teardown, the epoch/replay reset and the read-attach
+        registration — and is no longer held across the cold facade build
+        (``_start_facade_build_locked``), ``attach_existing`` or ``_detach``
+        (``_start_detach_locked``). It used to be held across all three, so a
+        same-session open queued behind another caller's 15 s control attach
+        (measured with a SIGSTOPped owner: 16.9-20.0 s, which the renderer's
+        20 s deadline cut into "the backend could not complete this request")
+        or behind a cold build / teardown in progress. Holding a reference is
+        what makes leaving the lock safe: ``_detach`` runs only at ``users == 0``
+        (or from ``close``), so the facade cannot be disposed under a caller
+        that is still attaching it, ``attach_existing`` serialises dials on the
+        facade's own ``_bind_lock``, and a teardown marks its state synchronously
+        under the lock before disposing outside it (``_quiesce_detach_locked``),
+        so an ``acquire`` arriving during a teardown sees the cleared state and
+        builds a fresh facade without waiting for the old disposal.
 
         A READ DOES NOT WAIT FOR ITS ATTACH beyond ``READ_FIRST_FRAME_GRACE_S``.
         The attempt is a single-flight task (``read_attach_task``): a healthy
@@ -2856,48 +2975,68 @@ class DesktopSessionBridge:
         try:
             lock_wait_at = time.monotonic() if phases is not None else 0.0
             timing_lock_at = time.monotonic() if open_timing is not None else 0.0
+            facade_task: asyncio.Task[AttachedSession] | None = None
+            remote: AttachedSession | None = None
+            built_facade_here = False
             async with self.lock:
                 if open_timing is not None:
                     open_timing.bridge_lock_s = time.monotonic() - timing_lock_at
                 lock_at = time.monotonic() if phases is not None else 0.0
                 if phases is not None:
                     phases["lock_wait_ms"] = (lock_at - lock_wait_at) * 1000
+                # A TEARDOWN NEVER HOLDS THIS LOCK. Its state mark already ran
+                # synchronously under it (see ``_quiesce_detach_locked``): every
+                # handle, subscription list and the previous facade were detached
+                # from ``self`` before the slow disposal task continued outside
+                # the lock. So a reference taken here may build a new facade
+                # immediately, while the old generation's disposal finishes.
                 self.users += 1
                 self.touched = time.monotonic()
                 self._cancel_passive_dwell()
-                try:
+                built_facade_here = self.remote is None
+                if built_facade_here:
+                    # THE FACADE BUILD IS SINGLE-FLIGHT AND RUNS OUTSIDE THIS
+                    # LOCK (awaited below): holding the bridge lock across a cold
+                    # build made every same-session open wait the whole build.
+                    facade_task = self._start_facade_build_locked(
+                        phase_times=phases, trace_span=trace_id
+                    )
+                else:
+                    remote = self.remote
+                if phases is not None:
+                    phases["lock_held_ms"] = (time.monotonic() - lock_at) * 1000
+            try:
+                if facade_task is not None:
                     facade_at = time.monotonic() if phases is not None else 0.0
                     timing_facade_at = time.monotonic() if open_timing is not None else 0.0
-                    built_facade_here = self.remote is None
-                    remote = (
-                        await self._ensure_facade(phase_times=phases, trace_span=trace_id)
-                        if phases is not None
-                        else await self._ensure_facade()
-                    )
-                    built_cold_here = built_facade_here and bool(getattr(remote, "is_cold", False))
+                    remote = await asyncio.shield(facade_task)
                     if phases is not None:
                         phases["facade_ms"] = (time.monotonic() - facade_at) * 1000
                     if open_timing is not None:
                         open_timing.facade_s = time.monotonic() - timing_facade_at
-                except BaseException:
-                    self.users -= 1
-                    if self.users == 0 and not self.dwelling:
-                        await self._detach()
-                    raise
+                assert remote is not None
+                built_cold_here = built_facade_here and bool(getattr(remote, "is_cold", False))
                 timing_attach_at = time.monotonic() if (read and open_timing is not None) else 0.0
                 if read:
-                    if owner_lookup_trace is not None:
-                        # Materialization can clear this marker after we yield
-                        # to the flight; report the bridge scope at scheduling.
-                        draft_bridge = self.draft is not None
-                        task = self._start_read_attach(
-                            remote, owner_lookup_trace=owner_lookup_trace
-                        )
-                    else:
-                        task = self._start_read_attach(remote)
-                if phases is not None:
-                    phases["lock_held_ms"] = (time.monotonic() - lock_at) * 1000
-            try:
+                    # A SHORT lock section only to register the single-flight
+                    # read-attach task (``_start_read_attach`` needs the lock so
+                    # two readers cannot both find none).
+                    async with self.lock:
+                        attach_lock_at = time.monotonic() if phases is not None else 0.0
+                        if owner_lookup_trace is not None:
+                            # Materialization can clear this marker after we yield
+                            # to the flight; report the bridge scope at scheduling.
+                            draft_bridge = self.draft is not None
+                            task = self._start_read_attach(
+                                remote, owner_lookup_trace=owner_lookup_trace
+                            )
+                        else:
+                            task = self._start_read_attach(remote)
+                        if phases is not None:
+                            phases["lock_held_ms"] = (
+                                phases.get("lock_held_ms", 0.0)
+                                + (time.monotonic() - attach_lock_at) * 1000
+                            )
                 if read:
                     if task is not None:
                         # ``asyncio.wait`` rather than ``wait_for``: this caller stops
@@ -3481,7 +3620,12 @@ class DesktopSessionBridge:
     async def _ensure_facade(
         self, *, phase_times: dict[str, float] | None = None, trace_span: str | None = None
     ) -> AttachedSession:
-        """This bridge's facade, constructed cold on first use. Caller holds the lock."""
+        """This bridge's facade, constructed cold on first use.
+
+        Runs single-flight OUTSIDE ``self.lock`` (see
+        :meth:`_start_facade_build_locked`); it installs ``self.remote`` and the
+        epoch/replay reset as one synchronous step once the build resolves.
+        """
         if self.remote is None:
             if self.remote_row is not None:
                 # A PEER'S CONVERSATION IS OPENED AS ITS VIEWER, through the ONE
@@ -3754,6 +3898,7 @@ class DesktopSessionBridge:
         return time.monotonic() - self.stream_ended_at < RECONNECT_DWELL_S
 
     async def release(self) -> None:
+        detach_task: asyncio.Task[None] | None = None
         async with self.lock:
             self.users -= 1
             self.touched = time.monotonic()
@@ -3773,7 +3918,14 @@ class DesktopSessionBridge:
                 if self._should_retain_passive_live():
                     self._arm_passive_dwell()
                 else:
-                    await self._detach()
+                    # THE TEARDOWN RUNS IN ITS OWN TASK, OUTSIDE THIS LOCK, and
+                    # this caller still awaits it below: holding the bridge lock
+                    # across ``_detach``'s owner-connection disposal made every
+                    # same-session open arriving at that moment wait the whole
+                    # teardown (up to seconds on a loaded host).
+                    detach_task = self._start_detach_locked()
+        if detach_task is not None:
+            await asyncio.shield(detach_task)
 
     def _should_retain_passive_live(self) -> bool:
         """Whether an already-attached local bridge may stay passively warm.
@@ -3816,6 +3968,7 @@ class DesktopSessionBridge:
 
         async def _detach_if_idle() -> None:
             try:
+                detach_task: asyncio.Task[None] | None = None
                 async with self.lock:
                     if (
                         self.users == 0
@@ -3823,7 +3976,9 @@ class DesktopSessionBridge:
                         and not self._within_stream_grace()
                         and self.remote is not None
                     ):
-                        await self._detach()
+                        detach_task = self._start_detach_locked()
+                if detach_task is not None:
+                    await asyncio.shield(detach_task)
             finally:
                 if self._passive_dwell_task is asyncio.current_task():
                     self._passive_dwell_task = None
@@ -3848,6 +4003,7 @@ class DesktopSessionBridge:
                 if remaining <= 0:
                     break
                 await asyncio.sleep(min(remaining, DWELL_TICK_S))
+            detach_task: asyncio.Task[None] | None = None
             async with self.lock:
                 if (
                     self.users == 0
@@ -3855,7 +4011,9 @@ class DesktopSessionBridge:
                     and not self._within_stream_grace()
                     and self.remote is not None
                 ):
-                    await self._detach()
+                    detach_task = self._start_detach_locked()
+            if detach_task is not None:
+                await asyncio.shield(detach_task)
         finally:
             if self._passive_dwell_task is asyncio.current_task():
                 self._passive_dwell_task = None
@@ -3906,13 +4064,16 @@ class DesktopSessionBridge:
                 # recorded in the PR body rather than implied by this comment.
                 entered_passive = False
                 passive_remote: AttachedSession | None = None
+                detach_task: asyncio.Task[None] | None = None
                 if self.users == 0 and not self.dwelling and not self._within_stream_grace():
                     if self._should_retain_passive_live():
                         self._arm_passive_dwell()
                         entered_passive = True
                         passive_remote = self.remote
                     else:
-                        await self._detach()
+                        detach_task = self._start_detach_locked()
+            if detach_task is not None:
+                await asyncio.shield(detach_task)
             with contextlib.suppress(ConnectionError, RuntimeError):
                 if (
                     entered_passive
@@ -3934,6 +4095,39 @@ class DesktopSessionBridge:
             self._dwell_tasks.pop(sub.id, None)
 
     async def _detach(self) -> None:
+        """Tear the facade down inline, outside ``self.lock``.
+
+        Direct callers only (tests and legacy paths). The bridge's own paths go
+        through :meth:`_start_detach_locked`, which marks the same state under
+        the lock and runs :meth:`_finish_detach` in its own task so the lock is
+        never held across disposal. Must not be called with ``self.lock`` held.
+        """
+        await self._finish_detach(self._quiesce_detach_locked())
+
+    def _quiesce_detach_locked(self) -> "_DetachWork":
+        """Synchronously mark this bridge detached; return what teardown owns.
+
+        THE LOCK-FREE TEARDOWN'S MARK HALF. Called under ``self.lock`` (or by
+        the direct ``_detach`` path) and awaits NOTHING: every captured task is
+        cancelled, every handle and list is detached from ``self`` in one step,
+        so a concurrent ``acquire`` after this point sees ``self.remote is
+        None`` and a clean state it can build a fresh facade over while the
+        previous generation's tasks, subscriptions and facade are disposed
+        outside the lock. Whatever is captured here is owned by the returned
+        record; :meth:`_finish_detach` must touch no ``self`` state.
+        """
+        # A FACADE BUILD IN FLIGHT IS PART OF THE FACADE. Its task would install
+        # ``self.remote`` (and the epoch/replay reset) when it finished, so it is
+        # cancelled with the rest and awaited before disposal: an uncancelled
+        # build could otherwise install a facade over the generation that
+        # replaced it. ``_ensure_facade`` installs state synchronously after its
+        # last await, so a task that had already finished did so before this
+        # mark and its facade is the captured ``self.remote`` below.
+        facade_task = self._facade_task
+        self._facade_task = None
+        current = asyncio.current_task()
+        if facade_task is not None and not facade_task.done() and facade_task is not current:
+            facade_task.cancel()
         # A DWELL CANNOT OUTLIVE THE FACADE IT WAS HOLDING. Every dwell task is
         # cancelled before anything is disposed, because a surviving one would
         # wake on a bridge that no longer holds a runtime, pop a subscription
@@ -3941,35 +4135,29 @@ class DesktopSessionBridge:
         # viewer nobody can reach. `close()` routes through here too.
         self._cancel_dwells()
         cancelled_frontend_drain = self._cancel_frontend_drain()
-        if cancelled_frontend_drain is not None:
-            with contextlib.suppress(BaseException):
-                await cancelled_frontend_drain
-        passive_task = self._passive_dwell_task
+        # ``_cancel_dwells`` already cancelled any passive dwell task and cleared
+        # these two fields; they are reset again for the direct-caller path.
         self._passive_dwell_task = None
         self._passive_dwell_until = 0.0
-        if passive_task is not None and passive_task is not asyncio.current_task():
-            passive_task.cancel()
-            with contextlib.suppress(BaseException):
-                await passive_task
         settle_task = self._settle_publish_task
         self._settle_publish_task = None
         self._settle_replace_pending = False
         self._cold_snapshot_cut = None
-        if settle_task is not None and settle_task is not asyncio.current_task():
+        if settle_task is not None and settle_task is not current and not settle_task.done():
             settle_task.cancel()
-            with contextlib.suppress(BaseException):
-                await settle_task
-        if self.watch_task is not None:
-            self.watch_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self.watch_task
-            self.watch_task = None
-        if self._refresh_watch_task is not None:
-            self._refresh_watch_task.cancel()
-            with contextlib.suppress(BaseException):
-                await self._refresh_watch_task
-            self._refresh_watch_task = None
+        watch_task = self.watch_task
+        self.watch_task = None
+        if watch_task is not None and watch_task is not current and not watch_task.done():
+            watch_task.cancel()
+        refresh_watch_task = self._refresh_watch_task
+        self._refresh_watch_task = None
         self._refresh_watch_pending = False
+        if (
+            refresh_watch_task is not None
+            and refresh_watch_task is not current
+            and not refresh_watch_task.done()
+        ):
+            refresh_watch_task.cancel()
         # THE LOOP GOES FIRST, before the engage it may be awaiting. Cancelling
         # the engage alone would resume the loop on a cancellation it did not
         # ask for and leave it to interpret that; cancelling the observer first
@@ -3980,20 +4168,26 @@ class DesktopSessionBridge:
         # Its backoff is forgotten here too: the facade it was armed against is
         # being disposed, so the next life of this bridge starts a fresh intent
         # from the base pace rather than inheriting a dead viewer's.
-        if self.lease_warm_task is not None:
-            self.lease_warm_task.cancel()
-            with contextlib.suppress(BaseException):
-                await self.lease_warm_task
-            self.lease_warm_task = None
+        lease_warm_task = self.lease_warm_task
+        self.lease_warm_task = None
+        if (
+            lease_warm_task is not None
+            and lease_warm_task is not current
+            and not lease_warm_task.done()
+        ):
+            lease_warm_task.cancel()
         self._clear_warm_backoff()
         # The read attach goes with the facade it was dialling for: a dial that
         # lands after ``dispose()`` is refused by the facade anyway, but a task
         # left running would still hold a socket until it noticed.
-        if self.read_attach_task is not None:
-            self.read_attach_task.cancel()
-            with contextlib.suppress(BaseException):
-                await self.read_attach_task
-            self.read_attach_task = None
+        read_attach_task = self.read_attach_task
+        self.read_attach_task = None
+        if (
+            read_attach_task is not None
+            and read_attach_task is not current
+            and not read_attach_task.done()
+        ):
+            read_attach_task.cancel()
         self.read_attach_outran.clear()
         self._read_attach_ownerless_task = None
         # BEFORE `dispose()`, and suppressing the task's own failure as well as
@@ -4019,19 +4213,88 @@ class DesktopSessionBridge:
         # here would be a second unlink site that disagrees with the first.
         # Bounded to one small file per navigate-away-during-warm, never a
         # live process (the spawned child is left to the residency drain).
-        if self.warm_task is not None:
-            self.warm_task.cancel()
+        warm_task = self.warm_task
+        self.warm_task = None
+        if warm_task is not None and warm_task is not current and not warm_task.done():
+            warm_task.cancel()
+        unsubscribers = list(self.unsubscribers)
+        self.unsubscribers = []
+        remote = self.remote
+        self.remote = None
+        disposals = tuple(self._disposals)
+        attention_task = self.attention_task
+        self.attention_task = None
+        if (
+            attention_task is not None
+            and attention_task is not current
+            and not attention_task.done()
+        ):
+            attention_task.cancel()
+        attention_refresh = self.attention_refresh
+        self.attention_refresh = None
+        if (
+            attention_refresh is not None
+            and attention_refresh is not current
+            and not attention_refresh.done()
+        ):
+            attention_refresh.cancel()
+        self.attention_served_stale = False
+        return _DetachWork(
+            facade_task=facade_task,
+            frontend_drain=cancelled_frontend_drain,
+            settle_task=settle_task,
+            watch_task=watch_task,
+            refresh_watch_task=refresh_watch_task,
+            lease_warm_task=lease_warm_task,
+            read_attach_task=read_attach_task,
+            warm_task=warm_task,
+            unsubscribers=unsubscribers,
+            remote=remote,
+            disposals=disposals,
+            attention_task=attention_task,
+            attention_refresh=attention_refresh,
+        )
+
+    async def _finish_detach(self, work: "_DetachWork") -> None:
+        """Await the resources a :meth:`_quiesce_detach_locked` mark detached.
+
+        Touches ONLY the captured record: a later facade generation installed on
+        this bridge while this runs is not observable from here and is not
+        disturbed. Cancellation is per task, suppressed, and in the order the
+        facade teardown depends on (the warm loop before the engage, the engage
+        before the facade disposal, attention last).
+        """
+        current = asyncio.current_task()
+        if work.facade_task is not None and work.facade_task is not current:
             with contextlib.suppress(BaseException):
-                await self.warm_task
-            self.warm_task = None
-        for unsubscribe in self.unsubscribers:
+                await work.facade_task
+        if work.frontend_drain is not None and work.frontend_drain is not current:
+            with contextlib.suppress(BaseException):
+                await work.frontend_drain
+        if work.settle_task is not None and work.settle_task is not current:
+            with contextlib.suppress(BaseException):
+                await work.settle_task
+        if work.watch_task is not None and work.watch_task is not current:
+            with contextlib.suppress(asyncio.CancelledError):
+                await work.watch_task
+        if work.refresh_watch_task is not None and work.refresh_watch_task is not current:
+            with contextlib.suppress(BaseException):
+                await work.refresh_watch_task
+        if work.lease_warm_task is not None and work.lease_warm_task is not current:
+            with contextlib.suppress(BaseException):
+                await work.lease_warm_task
+        if work.read_attach_task is not None and work.read_attach_task is not current:
+            with contextlib.suppress(BaseException):
+                await work.read_attach_task
+        if work.warm_task is not None and work.warm_task is not current:
+            with contextlib.suppress(BaseException):
+                await work.warm_task
+        for unsubscribe in work.unsubscribers:
             unsubscribe()
-        self.unsubscribers.clear()
-        remote, self.remote = self.remote, None
-        if remote is not None:
-            await remote.dispose()
-        if self._disposals:
-            await asyncio.gather(*self._disposals, return_exceptions=True)
+        if work.remote is not None:
+            await work.remote.dispose()
+        if work.disposals:
+            await asyncio.gather(*work.disposals, return_exceptions=True)
         # LAST, and suppressing the task's OWN failure rather than only
         # CancelledError: awaiting a task that already died re-raises its
         # exception, and with this block ahead of `dispose()` a store error
@@ -4039,20 +4302,15 @@ class DesktopSessionBridge:
         # subscriptions while `users` had already reached 0, so a later
         # `acquire()` reused a half-torn bridge. A read receipt must never
         # strand a session runtime.
-        if self.attention_task is not None:
-            self.attention_task.cancel()
+        if work.attention_task is not None and work.attention_task is not current:
             with contextlib.suppress(BaseException):
-                await self.attention_task
-            self.attention_task = None
+                await work.attention_task
         # The shared refresh a snapshot stopped waiting on is this bridge's too:
         # it runs in a worker thread that cannot be interrupted, so cancelling
         # only drops the result, and a publish from a detached bridge is moot.
-        if self.attention_refresh is not None:
-            self.attention_refresh.cancel()
+        if work.attention_refresh is not None and work.attention_refresh is not current:
             with contextlib.suppress(BaseException):
-                await self.attention_refresh
-            self.attention_refresh = None
-        self.attention_served_stale = False
+                await work.attention_refresh
 
     async def close(self, *, terminal_frame: tuple[str, dict[str, Any]] | None = None) -> None:
         self._closing = True
@@ -4082,7 +4340,18 @@ class DesktopSessionBridge:
             with contextlib.suppress(BaseException):
                 await cancelled_frontend_drain
         async with self.lock:
-            await self._detach()
+            detach_task = self._start_detach_locked()
+        await asyncio.shield(detach_task)
+        # A teardown of an EARLIER facade generation may still be in flight (a
+        # release started it outside the lock and a reopen built a new facade
+        # before it finished). Closing the bridge means it is gone: wait those
+        # out too, never the current task itself.
+        current = asyncio.current_task()
+        others = [
+            task for task in self._teardown_tasks if task is not detach_task and task is not current
+        ]
+        if others:
+            await asyncio.gather(*others, return_exceptions=True)
 
     @property
     def inline_ui_provider_login_capable(self) -> bool:
@@ -9499,9 +9768,12 @@ class DesktopSessionBridge:
         except Exception:  # noqa: BLE001 — background watch refresh never crashes the loop
             logger.debug("background refresh_watch failed for %s", self.session_id, exc_info=True)
         finally:
+            # The pending flag belongs to THIS task's generation: a replacement
+            # refresh task (or a facade built while this one was being torn
+            # down) must not have its own pending rerun cleared here.
             if self._refresh_watch_task is asyncio.current_task():
                 self._refresh_watch_task = None
-            self._refresh_watch_pending = False
+                self._refresh_watch_pending = False
 
     def _arm_lease_warm(self, remote: AttachedSession) -> None:
         """Start the lease-driven warm's retry loop, unless it is already running.

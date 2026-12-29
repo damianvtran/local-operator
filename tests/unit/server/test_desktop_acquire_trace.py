@@ -138,7 +138,9 @@ async def test_injected_phases_are_distinct(rig, monkeypatch, phase):
     for field, injected in expected.items():
         assert end[field] == (1000 if injected else 0)
     assert end["facade_ms"] == (1000 if phase in ("birth", "cold", "loop") else 0)
-    assert end["lock_held_ms"] == end["facade_ms"]
+    # F5: the facade build is awaited OUTSIDE the bridge lock (single-flight), so
+    # the locked section is bookkeeping only and never carries the build's time.
+    assert end["lock_held_ms"] == 0
     if phase == "loop":
         assert end["loop_queue_delay_ms"] == 1000
     [summary] = [row for row in rig.rows if row["stage"] == "cold.summary"]
