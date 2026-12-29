@@ -1313,7 +1313,7 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "a session directory holds",
     ),
     "local_operator/session/delegated_retention.py": (
-        5,
+        6,
         "``STATE_NAME`` (the one-time-notice record) and ``SWEEP_LOCK_NAME`` (the cross-process "
         "sweep lock): the former sits at the sessions root, the latter at the config root; "
         "neither inside a session directory. ``RESCUE_BUNDLE_PREFIX``/``RESCUE_BUNDLE_SUFFIX`` "
@@ -1321,7 +1321,10 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "to a tree's name; the result is written beside that tree inside the pad and is never "
         "a bare session entry. ``CONTENT_MANIFEST_DIRNAME`` is the cleanup-manifest directory "
         "name at the sessions root: the per-session manifest FILES sit under it, and the name "
-        "itself can never name a session directory. "
+        "itself can never name a session directory. ``_GIT_HAZARD_DISK_CACHE_NAME`` "
+        "('delegated-git-hazards.json') is the machine-local derived stat cache of dirty "
+        "scratchpad git hazards and warning cooldowns under ``<config_dir>/cache/``, never "
+        "inside a session directory and never synced or copied with a session. "
         "(``ROSTER_NAME`` is a session entry, already classified by the copy set.)",
     ),
     "local_operator/session_factory.py": (

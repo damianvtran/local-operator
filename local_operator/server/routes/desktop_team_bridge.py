@@ -1088,8 +1088,8 @@ async def status(
     #: The COMPOSED switch, computed ONCE so ``can_receive`` below and
     #: ``local.enabled`` cannot disagree about the same machine (review R2-2).
     composed_enabled = local.enabled_given(in_force)
-    transfer_state = await asyncio.to_thread(
-        _transfer_setup_for_status, config_manager.config_dir, discipline
+    transfer_state = await run_interactive(
+        request, _transfer_setup_for_status, config_manager.config_dir, discipline
     )
     result = {
         # The capability THIS route family advertises (a renderer reads the
@@ -1208,7 +1208,7 @@ async def status(
         #: your chief of staff a message once to receive them", #1325). ``None``
         #: when nothing waits, so an older renderer that ignores the key loses
         #: nothing.
-        "delivery_hold": await asyncio.to_thread(_delivery_hold, config_manager),
+        "delivery_hold": await run_interactive(request, _delivery_hold, config_manager),
         #: Screening's held / breaker / rejected counts — the same answer
         #: ``lop team-bridge receiver status --json`` carries under
         #: ``screening`` (``Store.screening_status_readonly``). Counts, codes,
@@ -1220,8 +1220,8 @@ async def status(
         #: waits out its retry window (``_BUSY_TIMEOUT_MS``) inside the call --
         #: on the loop that held ``lop serve`` past its ``/health`` deadline
         #: (``read_screening_status`` -> ``_live_generation`` on MAIN).
-        "screening_summary": await asyncio.to_thread(
-            read_screening_status, config_manager.config_dir
+        "screening_summary": await run_interactive(
+            request, read_screening_status, config_manager.config_dir
         ),
         # The receiver's SERVICE state, distinct from enrolment, on every
         # platform (launchd, systemd --user, Task Scheduler): ``loaded`` the
@@ -1232,7 +1232,7 @@ async def status(
         # (``install.connector_state``). Awaited IN A THREAD (review R1-3): the
         # reading runs one supervisor query, so on the loop one wedged
         # supervisor would stall every status poll rather than only this field.
-        "connector": await asyncio.to_thread(_connector_state, config_manager.config_dir),
+        "connector": await run_interactive(request, _connector_state, config_manager.config_dir),
     }
     return reply(result)
 
@@ -5119,7 +5119,7 @@ async def list_holds(
 
     wire = wire_for(config_manager.config_dir)
     owner = await _hold_owner(config_manager, str(expected_account_id), wire=wire)
-    payload = await asyncio.to_thread(holds.list_holds, config_manager.config_dir, owner)
+    payload = await run_interactive(request, holds.list_holds, config_manager.config_dir, owner)
     try:
         await recheck_read_owner(config_manager.config_dir, owner, wire=wire)
     except BridgeSignInRequired as exc:
@@ -5163,8 +5163,8 @@ async def list_teammate_rejections(
 
     wire = wire_for(config_manager.config_dir)
     owner = await _hold_owner(config_manager, str(expected_account_id), wire=wire)
-    rows = await asyncio.to_thread(
-        Store(config_manager.config_dir).teammate_rejects_readonly, owner
+    rows = await run_interactive(
+        request, Store(config_manager.config_dir).teammate_rejects_readonly, owner
     )
     try:
         await recheck_read_owner(config_manager.config_dir, owner, wire=wire)
@@ -5194,7 +5194,8 @@ async def _decide_hold(
 
     try:
         # Off the loop: the signer may wait for a presence gesture.
-        payload = await asyncio.to_thread(
+        payload = await run_interactive(
+            request,
             holds.decide,
             config_manager.config_dir,
             owner,
@@ -5270,7 +5271,8 @@ async def decide_hold_batch(
         # Off the loop: prepare reads the store, sign may block on Touch ID, and
         # the OAuth owner is re-checked AFTER signing and BEFORE any write lock.
         owner = await live_owner()
-        prepared = await asyncio.to_thread(
+        prepared = await run_interactive(
+            request,
             holds.prepare_batch,
             root,
             owner,
@@ -5284,14 +5286,21 @@ async def decide_hold_batch(
             if await live_owner() != owner:
                 _raise_hold("snapshot_stale")
             return reply(prepared)
-        rebound, signature, key_id, window_cert = await asyncio.to_thread(
-            holds.sign_prepared_batch, root, owner, prepared
+        rebound, signature, key_id, window_cert = await run_interactive(
+            request, holds.sign_prepared_batch, root, owner, prepared
         )
         if await live_owner() != owner:
             _raise_hold("snapshot_stale")
         return reply(
-            await asyncio.to_thread(
-                holds.commit_batch, root, owner, rebound, signature, key_id, window_cert
+            await run_interactive(
+                request,
+                holds.commit_batch,
+                root,
+                owner,
+                rebound,
+                signature,
+                key_id,
+                window_cert,
             )
         )
     except holds.HoldRefused as refusal:
@@ -5986,7 +5995,10 @@ def _desktop_vault_client(config_manager: ConfigManager) -> Any:
 
 
 async def _desktop_vault_call(
-    config_manager: ConfigManager, fn: Callable[[Any], dict[str, Any]]
+    config_manager: ConfigManager,
+    fn: Callable[[Any], dict[str, Any]],
+    *,
+    target: Any = None,
 ) -> dict[str, Any]:
     """Resolve ``VaultClient`` and run one blocking metadata read off the event loop.
 
@@ -6002,7 +6014,7 @@ async def _desktop_vault_call(
         return fn(client)
 
     try:
-        return await asyncio.to_thread(_run)
+        return await run_interactive(target, _run)
     except HTTPException:
         raise
     except APIError as exc:
@@ -6042,7 +6054,9 @@ async def desktop_vault_status(
     if len(tenants) != 1 or _VAULT_TENANT_UUID.fullmatch(tenants[0]) is None:
         _vault_bad_request("tenant_id must be a valid UUID")
     tenant_id = tenants[0]
-    result = await _desktop_vault_call(config_manager, lambda client: client.status(tenant_id))
+    result = await _desktop_vault_call(
+        config_manager, lambda client: client.status(tenant_id), target=request
+    )
     return reply(result)
 
 
@@ -6336,7 +6350,9 @@ async def desktop_vault_item_status(
     if _VAULT_ID.fullmatch(vault_id) is None or _VAULT_ITEM_ID.fullmatch(item_id) is None:
         _vault_bad_request("invalid vault_id or item_id")
     result = await _desktop_vault_call(
-        config_manager, lambda client: client.item_status(vault_id=vault_id, item_id=item_id)
+        config_manager,
+        lambda client: client.item_status(vault_id=vault_id, item_id=item_id),
+        target=request,
     )
     if isinstance(result, Mapping):
         result = _normalize_vault_item_metadata(result)
@@ -6366,7 +6382,9 @@ async def desktop_vault_freeze_card(
     if _VAULT_ID.fullmatch(vault_id) is None or _VAULT_ITEM_ID.fullmatch(item_id) is None:
         _vault_bad_request("invalid vault_id or item_id")
     result = await _desktop_vault_call(
-        config_manager, lambda client: client.freeze_card(vault_id=vault_id, item_id=item_id)
+        config_manager,
+        lambda client: client.freeze_card(vault_id=vault_id, item_id=item_id),
+        target=request,
     )
     if isinstance(result, Mapping):
         result = _normalize_vault_card_freeze_response(result)
@@ -6394,6 +6412,7 @@ async def desktop_vault_list_vaults(
     result = await _desktop_vault_call(
         config_manager,
         lambda client: client.list_vaults(tenant_id=tenant_id, cursor=cursor, limit=limit),
+        target=request,
     )
     return reply(result)
 
@@ -6416,6 +6435,7 @@ async def desktop_vault_list_items(
     result = await _desktop_vault_call(
         config_manager,
         lambda client: client.list_items(vault_id=vault_id, cursor=cursor, limit=limit),
+        target=request,
     )
     if isinstance(result, Mapping):
         normalized = dict(result)

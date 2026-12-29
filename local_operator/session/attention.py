@@ -1482,29 +1482,38 @@ def _get_write_gen(inode_pair: tuple[int, int]) -> int:
 
 
 _SNAPSHOT_CACHE_LOCK = threading.Lock()
-#: Bounded LRU of closed-at-rest full-table attention snapshots. No SQLite
-#: connection is held open between calls so WAL checkpoints cleanly remove
-#: ``-wal``/``-shm`` on writer close and tests leak zero file descriptors.
+#: Bounded LRU of closed-at-rest attention caches (one entry per DB path). No
+#: SQLite connection is held open between calls so WAL checkpoints cleanly
+#: remove ``-wal``/``-shm`` on writer close and tests leak zero file descriptors.
 _SNAPSHOT_CACHE_MAXSIZE = 16
+#: Bounded per-store identity LRU cap inside each :class:`_SnapshotCacheEntry`.
+#: Bounds heap and GC pressure on large stores (80k+ historical conversations)
+#: while comfortably holding active sidebar/mobile working sets (~2k ids).
+_SNAPSHOT_IDENTITY_MAXSIZE = 4096
 
 
 @dataclass(slots=True)
 class _SnapshotCacheEntry:
-    """Cached full-table attention snapshot validated by SQLite revision.
+    """Revision-validated per-identity attention cache for one store.
 
     Validated on every read by ``(inode_pair, schema_version, revision,
     write_gen)`` from a real ``mode=ro`` ``BEGIN`` snapshot (never bare WAL
     ``mtime``/``size``), so external writes, in-place WAL reuse, file
-    replacements, and in-process writes all invalidate immediately while steady
-    polls answer ``state_many`` in O(len(identities)) dict copies without
-    re-scanning ``completions``/``receipts``.
+    replacements, and in-process writes all invalidate immediately.
+
+    Caches ONLY identities actually queried at this revision (up to
+    :data:`_SNAPSHOT_IDENTITY_MAXSIZE`) via indexed ``_states_on`` lookups
+    rather than scanning the whole ``completions``/``receipts`` tables.
+    ``None`` caches a confirmed missing identity (no completion row at this
+    revision) so repeated polls over sessions without completions do zero
+    SQLite scans.
     """
 
     inode_pair: tuple[int, int]
     schema_version: int
     revision: tuple[int, int, int]
     write_gen: int
-    states: dict[str, dict[str, Any]]
+    states: OrderedDict[str, dict[str, Any] | None]
 
 
 #: Bounded LRU keyed by ``os.path.abspath(path)`` (pure string key — zero
@@ -1512,39 +1521,106 @@ class _SnapshotCacheEntry:
 _SNAPSHOT_CACHE: OrderedDict[str, _SnapshotCacheEntry] = OrderedDict()
 
 
-def _get_snapshot_cache(
+def _lookup_snapshot_cache(
     path_key: str,
     inode_pair: tuple[int, int],
     schema_version: int,
     revision: tuple[int, int, int],
     write_gen: int,
-) -> dict[str, dict[str, Any]] | None:
+    identities: list[str],
+) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    """Split ``identities`` into cached hits (excl. ``None`` sentinels) and misses."""
     with _SNAPSHOT_CACHE_LOCK:
         entry = _SNAPSHOT_CACHE.get(path_key)
         if (
-            entry is not None
-            and entry.inode_pair == inode_pair
-            and entry.schema_version == schema_version
-            and entry.revision == revision
-            and entry.write_gen == write_gen
+            entry is None
+            or entry.inode_pair != inode_pair
+            or entry.schema_version != schema_version
+            or entry.revision != revision
+            or entry.write_gen != write_gen
         ):
-            _SNAPSHOT_CACHE.move_to_end(path_key)
-            return entry.states
-        return None
-
-
-def _set_snapshot_cache(path_key: str, entry: _SnapshotCacheEntry) -> None:
-    with _SNAPSHOT_CACHE_LOCK:
-        _SNAPSHOT_CACHE[path_key] = entry
+            return {}, list(identities)
         _SNAPSHOT_CACHE.move_to_end(path_key)
-        while len(_SNAPSHOT_CACHE) > _SNAPSHOT_CACHE_MAXSIZE:
-            _SNAPSHOT_CACHE.popitem(last=False)
+        hits: dict[str, dict[str, Any]] = {}
+        missing: list[str] = []
+        states = entry.states
+        for identity in identities:
+            if identity in states:
+                cached = states[identity]
+                states.move_to_end(identity)
+                if cached is not None:
+                    hits[identity] = cached
+            else:
+                missing.append(identity)
+        return hits, missing
+
+
+def _merge_snapshot_cache(
+    path_key: str,
+    inode_pair: tuple[int, int],
+    schema_version: int,
+    revision: tuple[int, int, int],
+    write_gen: int,
+    fetched: dict[str, dict[str, Any] | None],
+) -> None:
+    """Merge newly queried identities at the same revision or install a fresh entry.
+
+    Any replaced or evicted entries/dicts are collected in ``evicted`` and
+    dropped AFTER releasing ``_SNAPSHOT_CACHE_LOCK`` so ``dict_dealloc`` never
+    stalls concurrent lock waiters.
+    """
+    evicted: list[Any] = []
+    with _SNAPSHOT_CACHE_LOCK:
+        existing = _SNAPSHOT_CACHE.get(path_key)
+        if (
+            existing is not None
+            and existing.inode_pair == inode_pair
+            and existing.schema_version == schema_version
+            and existing.revision == revision
+            and existing.write_gen == write_gen
+        ):
+            states = existing.states
+            for key, value in fetched.items():
+                states[key] = value
+                states.move_to_end(key)
+            while len(states) > _SNAPSHOT_IDENTITY_MAXSIZE:
+                evicted.append(states.popitem(last=False))
+            _SNAPSHOT_CACHE.move_to_end(path_key)
+        elif (
+            existing is not None
+            and existing.inode_pair == inode_pair
+            and existing.write_gen > write_gen
+        ):
+            # A strictly newer in-process write already populated the cache;
+            # leave it intact rather than replacing it with an older read.
+            pass
+        else:
+            new_states: OrderedDict[str, dict[str, Any] | None] = OrderedDict()
+            if len(fetched) > _SNAPSHOT_IDENTITY_MAXSIZE:
+                for key, value in list(fetched.items())[-_SNAPSHOT_IDENTITY_MAXSIZE:]:
+                    new_states[key] = value
+            else:
+                new_states.update(fetched)
+            if existing is not None:
+                evicted.append(existing)
+            _SNAPSHOT_CACHE[path_key] = _SnapshotCacheEntry(
+                inode_pair=inode_pair,
+                schema_version=schema_version,
+                revision=revision,
+                write_gen=write_gen,
+                states=new_states,
+            )
+            _SNAPSHOT_CACHE.move_to_end(path_key)
+            while len(_SNAPSHOT_CACHE) > _SNAPSHOT_CACHE_MAXSIZE:
+                evicted.append(_SNAPSHOT_CACHE.popitem(last=False))
+    del evicted
 
 
 def _drop_snapshot_cache_entry(path: Path) -> None:
     path_key = os.path.abspath(os.fspath(path))
     with _SNAPSHOT_CACHE_LOCK:
-        _SNAPSHOT_CACHE.pop(path_key, None)
+        evicted = _SNAPSHOT_CACHE.pop(path_key, None)
+    del evicted
 
 
 def close_read_cache(path: Path | None = None) -> None:
@@ -1553,7 +1629,9 @@ def close_read_cache(path: Path | None = None) -> None:
         _drop_snapshot_cache_entry(path)
         return
     with _SNAPSHOT_CACHE_LOCK:
+        evicted = list(_SNAPSHOT_CACHE.values())
         _SNAPSHOT_CACHE.clear()
+    del evicted
 
 
 def _copy_attention_state(state: dict[str, Any]) -> dict[str, Any]:
@@ -1612,7 +1690,9 @@ class AttentionStore:
             conn.execute("PRAGMA synchronous=NORMAL")
             conn.execute("PRAGMA temp_store=MEMORY")
             conn.execute("PRAGMA cache_size=-8000")
-            conn.execute("PRAGMA mmap_size=67108864")
+            # Deliberately omit PRAGMA mmap_size on short-lived connections:
+            # per-connect mmap/munmap kernel churn costs 2.67-22.41 ms vs
+            # ~1.14 ms without it on live attention.db.
             # Fast path for an already-verified, WAL-adopted inode: a single
             # header-page ``PRAGMA schema_version`` read confirms no DDL change
             # (or in-place table drop) occurred since verification and skips
@@ -1956,7 +2036,9 @@ class AttentionStore:
             conn.execute("PRAGMA synchronous=NORMAL")
             conn.execute("PRAGMA temp_store=MEMORY")
             conn.execute("PRAGMA cache_size=-8000")
-            conn.execute("PRAGMA mmap_size=67108864")
+            # Deliberately omit PRAGMA mmap_size on short-lived connections:
+            # per-connect mmap/munmap kernel churn costs 2.67-22.41 ms vs
+            # ~1.14 ms without it on live attention.db.
         except BaseException:
             conn.close()
             raise
@@ -2097,21 +2179,21 @@ class AttentionStore:
     def _cached_read_once(
         self,
         *,
-        need_states: bool,
+        identities: list[str] | None,
         need_revision: bool,
-    ) -> tuple[dict[str, dict[str, Any]] | None, tuple[int, int, int] | None]:
-        """Serve ``state_many`` / ``revision`` via a revision-validated snapshot cache.
+    ) -> tuple[dict[str, dict[str, Any]], tuple[int, int, int] | None]:
+        """Serve ``state_many`` / ``revision`` via a targeted per-identity cache.
 
         Opens one short-lived ``mode=ro`` connection per call (closed at rest so
         SQLite WAL checkpoints cleanly remove sidecars and zero FDs linger),
         checks ``(inode_pair, schema_version, revision, write_gen)`` inside one
-        ``BEGIN`` snapshot, and reuses the cached full-table ``{cid: state}``
-        map on hit without scanning ``completions``/``receipts``.
+        ``BEGIN`` snapshot, and queries ONLY uncached ``missing_ids`` via
+        indexed :meth:`_states_on` lookups instead of scanning the full table.
         """
         inode_pair = self._stat_inode_pair()
         if inode_pair is None:
             _drop_snapshot_cache_entry(self.path)
-            return ({} if need_states else None), ((0, 0, 0) if need_revision else None)
+            return {}, ((0, 0, 0) if need_revision else None)
 
         path_key = os.path.abspath(os.fspath(self.path))
         inode_memo_key = (path_key, inode_pair[0], inode_pair[1])
@@ -2120,6 +2202,12 @@ class AttentionStore:
         # generation on the next read.
         write_gen = _get_write_gen(inode_pair)
 
+        cached_hits: dict[str, dict[str, Any]] = {}
+        found: dict[str, dict[str, Any]] = {}
+        fetched: dict[str, dict[str, Any] | None] | None = None
+        schema_version = 0
+        revision: tuple[int, int, int] = (0, 0, 0)
+
         with closing(self._connect_read_only()) as conn:
             conn.execute("BEGIN")
             schema_version = int(conn.execute("PRAGMA schema_version").fetchone()[0])
@@ -2127,56 +2215,41 @@ class AttentionStore:
                 schema_version == 0
                 and conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone() is None
             ):
-                return ({} if need_states else None), ((0, 0, 0) if need_revision else None)
+                _drop_snapshot_cache_entry(self.path)
+                return {}, ((0, 0, 0) if need_revision else None)
             revision = self._revision_on(conn)
-            if not need_states:
-                return None, revision
-            cached_states = _get_snapshot_cache(
-                path_key, inode_pair, schema_version, revision, write_gen
+            if not identities:
+                return {}, (revision if need_revision else None)
+            cached_hits, missing_ids = _lookup_snapshot_cache(
+                path_key, inode_pair, schema_version, revision, write_gen, identities
             )
-            if cached_states is not None:
-                return cached_states, revision
-            has_human = self._has_completion_human_index(conn, inode_memo_key, schema_version)
-            all_states = self._all_states_on(conn, has_human_index=has_human)
-            _set_snapshot_cache(
-                path_key,
-                _SnapshotCacheEntry(
-                    inode_pair=inode_pair,
-                    schema_version=schema_version,
-                    revision=revision,
-                    write_gen=write_gen,
-                    states=all_states,
-                ),
+            if missing_ids:
+                has_human = self._has_completion_human_index(conn, inode_memo_key, schema_version)
+                found = self._states_on(conn, missing_ids, has_human_index=has_human)
+                fetched = {identity: found.get(identity) for identity in missing_ids}
+
+        if fetched is not None:
+            _merge_snapshot_cache(
+                path_key, inode_pair, schema_version, revision, write_gen, fetched
             )
-            return all_states, revision
+        result: dict[str, dict[str, Any]] = {}
+        for identity, state in cached_hits.items():
+            result[identity] = _copy_attention_state(state)
+        for identity, state in found.items():
+            result[identity] = _copy_attention_state(state)
+        return result, (revision if need_revision else None)
 
     def _state_many_once(self, identities: list[str]) -> dict[str, dict[str, Any]]:
-        """One attempt at :meth:`state_many`'s snapshot, reusing the cached RO snapshot."""
-        all_states, _ = self._cached_read_once(need_states=True, need_revision=False)
-        if not all_states:
-            return {}
-        return {
-            identity: _copy_attention_state(cached)
-            for identity in identities
-            if (cached := all_states.get(identity)) is not None
-        }
+        """One attempt at :meth:`state_many`'s snapshot, reusing the per-identity cache."""
+        found, _ = self._cached_read_once(identities=identities, need_revision=False)
+        return found
 
     def _state_many_and_revision_once(
         self, identities: list[str]
     ) -> tuple[dict[str, dict[str, Any]], tuple[int, int, int]]:
-        """One attempt at the paired read, reusing the cached RO snapshot."""
-        all_states, revision = self._cached_read_once(need_states=True, need_revision=True)
-        rev = revision if revision is not None else (0, 0, 0)
-        if not all_states:
-            return {}, rev
-        return (
-            {
-                identity: _copy_attention_state(cached)
-                for identity in identities
-                if (cached := all_states.get(identity)) is not None
-            },
-            rev,
-        )
+        """One attempt at the paired read, reusing the per-identity cache."""
+        found, revision = self._cached_read_once(identities=identities, need_revision=True)
+        return found, (revision if revision is not None else (0, 0, 0))
 
     @staticmethod
     def _row_to_state(row: sqlite3.Row, *, indexed: bool) -> dict[str, Any]:
@@ -2204,57 +2277,6 @@ class AttentionStore:
             ),
             "unseen": row["sequence"] > row["acknowledged"],
             "revision": [row["sequence"], row["acknowledged"]],
-        }
-
-    @staticmethod
-    def _all_states_on(
-        conn: sqlite3.Connection,
-        *,
-        current_schema: bool = False,
-        has_human_index: bool | None = None,
-    ) -> dict[str, dict[str, Any]]:
-        """Fetch latest state for EVERY conversation in one single query."""
-        if current_schema:
-            indexed = True
-        elif has_human_index is not None:
-            indexed = has_human_index
-        else:
-            indexed = (
-                conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='index' AND name='completion_human'"
-                ).fetchone()
-                is not None
-            )
-        if indexed:
-            sql = (
-                "WITH latest AS ("
-                "SELECT conversation, MAX(sequence) AS max_seq FROM completions "
-                "GROUP BY conversation), "
-                "latest_human AS ("
-                "SELECT conversation, MAX(sequence) AS max_h_seq FROM completions "
-                "WHERE human_at_ms > 0 GROUP BY conversation) "
-                "SELECT c.*, COALESCE(r.acknowledged,0) AS acknowledged,"
-                "h.sequence AS h_sequence,h.token AS h_token,h.anchor AS h_anchor,"
-                "h.kind AS h_kind,h.human_at_ms AS h_at "
-                "FROM latest l "
-                "JOIN completions c ON c.sequence=l.max_seq "
-                "LEFT JOIN receipts r ON r.conversation=l.conversation "
-                "LEFT JOIN latest_human lh ON lh.conversation=l.conversation "
-                "LEFT JOIN completions h ON h.sequence=lh.max_h_seq"
-            )
-        else:
-            sql = (
-                "WITH latest AS ("
-                "SELECT conversation, MAX(sequence) AS max_seq FROM completions "
-                "GROUP BY conversation) "
-                "SELECT c.*, COALESCE(r.acknowledged,0) AS acknowledged "
-                "FROM latest l "
-                "JOIN completions c ON c.sequence=l.max_seq "
-                "LEFT JOIN receipts r ON r.conversation=l.conversation"
-            )
-        return {
-            row["conversation"]: AttentionStore._row_to_state(row, indexed=indexed)
-            for row in conn.execute(sql)
         }
 
     @staticmethod
@@ -2987,7 +3009,7 @@ class AttentionStore:
 
     def _revision_once(self) -> tuple[int, int, int]:
         """One attempt at :meth:`revision`'s counters, reusing the cached RO snapshot."""
-        _, revision = self._cached_read_once(need_states=False, need_revision=True)
+        _, revision = self._cached_read_once(identities=None, need_revision=True)
         return revision if revision is not None else (0, 0, 0)
 
     def _revision_on(self, conn: sqlite3.Connection) -> tuple[int, int, int]:

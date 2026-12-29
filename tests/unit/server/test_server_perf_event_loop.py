@@ -17,6 +17,7 @@ from fastapi import FastAPI
 from fastapi.responses import Response
 from fastapi.testclient import TestClient
 
+from local_operator import gc_policy
 from local_operator.network import store as network_store
 from local_operator.network.types import NetworkRecord
 from local_operator.server import app as app_module
@@ -61,10 +62,19 @@ def test_server_executors_right_sized_default_worker_counts() -> None:
 async def test_lifespan_installs_bounded_default_loop_executor_and_restores_on_exit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Lifespan caps asyncio.to_thread to 4 lop-io-default workers and restores prior on exit."""
+    """Lifespan caps asyncio.to_thread to 8 lop-io-default workers and restores prior on exit.
+
+    Hot interactive routes, buildwatch, and heavy disk/SHA256 reads run on
+    dedicated ``ServerExecutors`` pools, so 8 bounded fallback workers prevent
+    blocking peer-network ``sock_recv`` calls (which release the GIL while in
+    ``poll()``) from starving the default pool without recreating CPython's
+    18-thread GIL convoy.
+    """
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / ".local-operator"))
     monkeypatch.setenv("LOCAL_OPERATOR_HOME", str(tmp_path))
     monkeypatch.setenv("LOCAL_OPERATOR_NO_AIDA", "1")
+    # Never freeze or retune the pytest worker's GC heap during a lifespan test.
+    monkeypatch.setattr(gc_policy, "freeze_startup_heap", lambda *, force=False: False)
 
     loop = asyncio.get_running_loop()
     prior_pool = concurrent.futures.ThreadPoolExecutor(
@@ -77,7 +87,7 @@ async def test_lifespan_installs_bounded_default_loop_executor_and_restores_on_e
                 installed = getattr(loop, "_default_executor", None)
                 assert isinstance(installed, concurrent.futures.ThreadPoolExecutor)
                 assert installed is app_module.app.state.default_executor
-                assert installed._max_workers == 4
+                assert installed._max_workers == 8
                 thread_name = await asyncio.to_thread(lambda: threading.current_thread().name)
                 assert thread_name.startswith("lop-io-default")
 

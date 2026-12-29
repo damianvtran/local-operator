@@ -26,7 +26,6 @@ what this route was doing.
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
 import logging
@@ -46,6 +45,7 @@ from local_operator.notifications.store import SESSION_ID_PATTERN, NotificationS
 from local_operator.server.desktop import require_desktop
 from local_operator.server.models.schemas import CRUDResponse
 from local_operator.server.routes.desktop_sessions import Input, errors, reply
+from local_operator.server.utils.executors import run_interactive
 from local_operator.session.store_failures import (
     STORE_BUSY,
     STORE_OUT_OF_SPACE,
@@ -191,7 +191,8 @@ async def list_notifications(
             if set(request.query_params) - {"preview", "selection_token", "excluded_ids"}:
                 raise HTTPException(422, detail={"code": "selection_filter_conflict"})
             try:
-                selection = await asyncio.to_thread(
+                selection = await run_interactive(
+                    request,
                     bulk.refresh,
                     NotificationStore(root),
                     selection_token,
@@ -200,7 +201,9 @@ async def list_notifications(
                 )
             except bulk.SelectionError as error:
                 raise HTTPException(error.status, detail={"code": error.code}) from error
-            return reply({"selection": selection, **await asyncio.to_thread(inbox.counts, root)})
+            return reply(
+                {"selection": selection, **await run_interactive(request, inbox.counts, root)}
+            )
         if (
             selection_token is not None
             or excluded_ids is not None
@@ -229,15 +232,16 @@ async def list_notifications(
             }
             try:
                 return reply(
-                    await asyncio.to_thread(
-                        _bulk_preview, root, filters, _bulk_scope(request), window
+                    await run_interactive(
+                        request, _bulk_preview, root, filters, _bulk_scope(request), window
                     )
                 )
             except bulk.SelectionError as error:
                 raise HTTPException(error.status, detail={"code": error.code}) from error
         if kind is not None or bulk_priority is not None or count_session_ids is not None:
             raise HTTPException(422, detail={"code": "selection_preview_required"})
-        page = await asyncio.to_thread(
+        page = await run_interactive(
+            request,
             inbox.list_page,
             root,
             state=state,
@@ -258,7 +262,7 @@ async def count_notifications(request: Request):
     """Unread updates, pending asks and unread pending asks for a poller."""
     async with errors(request, notifications_refusal):
         root = _config_dir(request)
-        return reply(await asyncio.to_thread(inbox.counts, root))
+        return reply(await run_interactive(request, inbox.counts, root))
 
 
 def anchor_excerpt(session_dir: pathlib.Path, anchor_id: str) -> str:
@@ -325,7 +329,8 @@ async def notification_detail(item_id: str, request: Request):
     async with errors(request, notifications_refusal):
         root = _config_dir(request)
         window = _lapsed_window(root)
-        answer = await asyncio.to_thread(
+        answer = await run_interactive(
+            request,
             inbox.detail,
             root,
             item_id,
@@ -470,21 +475,23 @@ async def patch_notifications(body: DesktopNotificationsPatch, request: Request)
                 if body.op == "preview":
                     # The validator guarantees a selection_token and no other
                     # target. Same answer shape as the GET recount.
-                    selection = await asyncio.to_thread(
+                    selection = await run_interactive(
+                        request,
                         bulk.refresh,
                         store,
                         str(body.selection_token),
                         scope=_bulk_scope(request),
                         excluded_ids=body.excluded_ids or (),
                     )
-                    counts = await asyncio.to_thread(inbox.counts, root)
+                    counts = await run_interactive(request, inbox.counts, root)
                     return reply({"selection": selection, **counts})
                 if body.operation_token is not None:
-                    result = await asyncio.to_thread(
-                        bulk.undo, store, body.operation_token, scope=_bulk_scope(request)
+                    result = await run_interactive(
+                        request, bulk.undo, store, body.operation_token, scope=_bulk_scope(request)
                     )
                 else:
-                    result = await asyncio.to_thread(
+                    result = await run_interactive(
+                        request,
                         bulk.apply,
                         store,
                         body.op,
@@ -496,15 +503,16 @@ async def patch_notifications(body: DesktopNotificationsPatch, request: Request)
                     )
             except bulk.SelectionError as error:
                 raise HTTPException(error.status, detail={"code": error.code}) from error
-            answer = {**result, **await asyncio.to_thread(inbox.counts, root)}
+            answer = {**result, **await run_interactive(request, inbox.counts, root)}
             if body.reconcile_ids is not None:
                 # Read only AFTER receipt auth/expiry/replay fencing. These ids
                 # never enter the mutation target or its idempotency identity.
-                answer["reconciliation"] = await asyncio.to_thread(
-                    reconcile.read_rows, store, body.reconcile_ids
+                answer["reconciliation"] = await run_interactive(
+                    request, reconcile.read_rows, store, body.reconcile_ids
                 )
             return reply(answer)
-        answer = await asyncio.to_thread(
+        answer = await run_interactive(
+            request,
             inbox.apply_patch,
             root,
             body.op,
@@ -587,7 +595,8 @@ async def seen_notifications(body: NotificationsSeen, request: Request):
     """
     async with errors(request, notifications_refusal):
         root = _config_dir(request)
-        answer = await asyncio.to_thread(
+        answer = await run_interactive(
+            request,
             inbox.apply_seen,
             root,
             [entry.model_dump() for entry in body.items],

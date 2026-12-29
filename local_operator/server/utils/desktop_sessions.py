@@ -2128,7 +2128,7 @@ async def _settle_unconfirmed_move(
     """
     if not bridge.cwd_unconfirmed:
         return
-    raw = await asyncio.to_thread(read_marker)
+    raw = await run_interactive(bridge, read_marker)
     durable = ""
     if raw is not None:
         try:
@@ -2139,7 +2139,7 @@ async def _settle_unconfirmed_move(
             durable = str(payload.get("cwd", ""))
     remote = bridge.remote
     facade = str(getattr(remote, "cwd", "") or "") if remote is not None else ""
-    owner = await asyncio.to_thread(_live_owner_cwd, bridge.root, bridge.session_id)
+    owner = await run_interactive(bridge, _live_owner_cwd, bridge.root, bridge.session_id)
     observed = f"marker={durable!r} bridge={bridge.cwd!r} facade={facade!r} owner={owner!r}"
 
     if owner and owner == facade and owner != durable:
@@ -2152,7 +2152,8 @@ async def _settle_unconfirmed_move(
         # such — never as a refusal, which would tell the client to act on a
         # directory nobody confirmed.
         try:
-            await asyncio.to_thread(
+            await run_interactive(
+                bridge,
                 write_desktop_marker,
                 marker_dir,
                 Path(owner),
@@ -2369,14 +2370,15 @@ async def _move_session(bridge: DesktopSessionBridge, requested: str) -> MoveRec
     # inventory, shell and file tools included, with nothing anywhere saying so.
     # The bytes are the contract the two writers share; a field only one of them
     # knows about is a field the other silently erases.
-    previous_model = await asyncio.to_thread(
-        lambda: stored_draft_model(read_desktop_marker(marker_dir))
+    previous_model = await run_interactive(
+        bridge, lambda: stored_draft_model(read_desktop_marker(marker_dir))
     )
-    previous_purpose = await asyncio.to_thread(read_desktop_purpose, marker_dir)
-    previous_shape = await asyncio.to_thread(read_desktop_shape, marker_dir)
-    previous_marker = await asyncio.to_thread(read_marker)
+    previous_purpose = await run_interactive(bridge, read_desktop_purpose, marker_dir)
+    previous_shape = await run_interactive(bridge, read_desktop_shape, marker_dir)
+    previous_marker = await run_interactive(bridge, read_marker)
     try:
-        await asyncio.to_thread(
+        await run_interactive(
+            bridge,
             write_desktop_marker,
             marker_dir,
             directory,
@@ -2435,7 +2437,7 @@ async def _move_session(bridge: DesktopSessionBridge, requested: str) -> MoveRec
         # longer reaches here at all (the route owns and joins this operation),
         # so this is the shutdown path.
         try:
-            await asyncio.to_thread(restore_marker, previous_marker)
+            await run_interactive(bridge, restore_marker, previous_marker)
         except MoveIndeterminate:
             # The rollback could not run, so the durable copy and this bridge
             # now disagree about where the session works. That is the same
@@ -2449,7 +2451,7 @@ async def _move_session(bridge: DesktopSessionBridge, requested: str) -> MoveRec
     # Best effort by contract, and off the loop because it is a read, a write and
     # an atomic replace. Sharing the recents list with the TUI is a bonus of
     # sharing the file, not the point of writing it here.
-    await asyncio.to_thread(remember_recent, bridge.root, directory)
+    await run_interactive(bridge, remember_recent, bridge.root, directory)
 
     # A DEFINITE accepted move is itself the reconciliation: both the durable
     # copy and this bridge now name one directory, so any earlier doubt is
@@ -2768,7 +2770,13 @@ def _json_copy(value: Any) -> Any:
     return json.loads(json.dumps(value))
 
 
-def _start_index_refresh(root: Path, session_id: str, *, snapshot_budget: bool = False) -> Any:
+def _start_index_refresh(
+    root: Path,
+    session_id: str,
+    *,
+    snapshot_budget: bool = False,
+    executors: Any = None,
+) -> Any:
     """Start a session's background index refresh from an open's read path.
 
     PRICED AGAINST THE BUDGET THAT IS ACTUALLY WAITING. ``transcript_index``
@@ -2788,9 +2796,15 @@ def _start_index_refresh(root: Path, session_id: str, *, snapshot_budget: bool =
     """
     from local_operator.session import transcript_index
 
-    if snapshot_budget or transcript_index.paint_hold_live(root, session_id):
-        return transcript_index.start_refresh(root, session_id, wait_s=OPEN_FRAME_SNAPSHOT_BUDGET_S)
-    return transcript_index.start_refresh(root, session_id)
+    token = transcript_index._REFRESH_EXECUTORS.set(executors)
+    try:
+        if snapshot_budget or transcript_index.paint_hold_live(root, session_id):
+            return transcript_index.start_refresh(
+                root, session_id, wait_s=OPEN_FRAME_SNAPSHOT_BUDGET_S
+            )
+        return transcript_index.start_refresh(root, session_id)
+    finally:
+        transcript_index._REFRESH_EXECUTORS.reset(token)
 
 
 class DesktopSessionBridge:
@@ -3965,7 +3979,8 @@ class DesktopSessionBridge:
                 if cut is None and not want_replace:
                     break
                 if cut is not None and self.remote_row is None:
-                    delta_result = await asyncio.to_thread(
+                    delta_result = await run_snapshot(
+                        self._executors,
                         read_appended_entries_since,
                         self.root / "sessions" / self.session_id,
                         expected_ino=cut.ino,
@@ -4378,7 +4393,7 @@ class DesktopSessionBridge:
         """
         if self.remote_row is None or not images:
             return images
-        return await asyncio.to_thread(prepare_images_for_owner, self.root, images)
+        return await run_interactive(self._executors, prepare_images_for_owner, self.root, images)
 
     async def stage_ingested_images(self, payloads: list[dict[str, str]]) -> None:
         """Stage payloads that are ALREADY the owner's ingest output.
@@ -4394,7 +4409,7 @@ class DesktopSessionBridge:
         """
         if self.remote_row is None or not payloads:
             return
-        await asyncio.to_thread(stage_images_in_store, self.root, payloads)
+        await run_interactive(self._executors, stage_images_in_store, self.root, payloads)
 
     def note_stream_ended(self, sub: DesktopSubscription) -> None:
         """Record that ``sub``'s stream just ended, for the order-independent guard.
@@ -5842,7 +5857,9 @@ class DesktopSessionBridge:
             # not act on. Nothing is handed over here, and the row is one the
             # caller may already read through ``/snapshot``.
             return _unavailable_child_trajectory("unsupported")
-        await asyncio.to_thread(_contained_child_job, self.root, self.session_id, child_id, roster)
+        await run_interactive(
+            self._executors, _contained_child_job, self.root, self.session_id, child_id, roster
+        )
         watchers = await self.watch_trajectory(child_id)
         if watchers == 0:
             return _unavailable_child_trajectory("no-owner")
@@ -6283,8 +6300,8 @@ class DesktopSessionBridge:
         # offer a banner that opens a canvas-only fork as a sidebar session.
         from local_operator.session.side_conversations import is_side
 
-        if self.remote_row is None and await asyncio.to_thread(
-            is_side, self.root / "sessions" / self.session_id
+        if self.remote_row is None and await run_background(
+            self._executors, is_side, self.root / "sessions" / self.session_id
         ):
             return
         # OFF THE LOOP, like every neighbouring store read in this method's poll
@@ -6292,8 +6309,8 @@ class DesktopSessionBridge:
         # sessions (`session_uses_test_hosting`'s docstring carries the
         # measurements), and it is memoised on `(mtime_ns, size)` so only a miss
         # pays it.
-        if await asyncio.to_thread(
-            session_uses_test_hosting, self.root / "sessions" / self.session_id
+        if await run_background(
+            self._executors, session_uses_test_hosting, self.root / "sessions" / self.session_id
         ):
             return
         try:
@@ -6325,7 +6342,8 @@ class DesktopSessionBridge:
             # on screen already, so a banner on top of it is the interruption
             # the policy exists to prevent. The feed derives `always` instead:
             # its frames are about sessions nobody is looking at.
-            payload = await asyncio.to_thread(
+            payload = await run_background(
+                self._executors,
                 notification_payload,
                 state["kind"],
                 session_dir=self.root / "sessions" / self.session_id,
@@ -6467,7 +6485,7 @@ class DesktopSessionBridge:
                     # nothing about the peer.
                     key = json.dumps(await self._read_attention(), sort_keys=True, default=str)
                 else:
-                    key = await asyncio.to_thread(store.revision)
+                    key = await run_background(self._executors, store.revision)
                 if (key, supported) != self.attention_poll_key:
                     await self._shared_attention_refresh()
                     self.attention_poll_key = (key, supported)
@@ -8704,7 +8722,9 @@ class DesktopSessionBridge:
             # or scan cannot land inside 120 ms must not start its GIL-heavy
             # decode beside the frame being built; it waits for the paint hold
             # like any other unpayable refresh.
-            task, _started = _start_index_refresh(self.root, self.session_id, snapshot_budget=True)
+            task, _started = _start_index_refresh(
+                self.root, self.session_id, snapshot_budget=True, executors=self._executors
+            )
         except Exception:  # noqa: BLE001 — a refresh is an optimisation, not the answer
             logger.debug("open frame: refresh start failed", exc_info=True)
             return None
@@ -8888,7 +8908,9 @@ class DesktopSessionBridge:
             # this refresh is priced against that frame's snapshot budget; see
             # ``_start_index_refresh``. Outside one the manifest's wait still
             # applies.
-            task, _started = _start_index_refresh(self.root, self.session_id)
+            task, _started = _start_index_refresh(
+                self.root, self.session_id, executors=self._executors
+            )
             task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
         except Exception:  # noqa: BLE001 — an optimisation, never the answer
             logger.debug("journal order: resident warm could not start", exc_info=True)
@@ -8966,7 +8988,9 @@ class DesktopSessionBridge:
                     # Same budget rule as the resident warm: an open frame is in
                     # flight under its paint hold, so this correction's refresh
                     # must not start a GIL-heavy hydration beside that frame.
-                    task, _ = _start_index_refresh(self.root, self.session_id)
+                    task, _ = _start_index_refresh(
+                        self.root, self.session_id, executors=self._executors
+                    )
                     await asyncio.shield(task)
                     if self._closing:
                         return
@@ -9065,7 +9089,8 @@ class DesktopSessionBridge:
                 groups.setdefault(original, []).append(id_)
             answered: list[tuple[Any, list[dict[str, Any]]]] = []
             for original, ids in groups.items():
-                result = await asyncio.to_thread(
+                result = await run_background(
+                    self._executors,
                     index_read_model.order_selection,
                     self.root,
                     self.session_id,
@@ -9372,7 +9397,9 @@ class DesktopSessionBridge:
                 # Same budget rule as the other open-path starts: if this read
                 # is an open frame under its paint hold, price the refresh
                 # against the snapshot budget, not the manifest's wait.
-                task, _started = _start_index_refresh(self.root, self.session_id)
+                task, _started = _start_index_refresh(
+                    self.root, self.session_id, executors=self._executors
+                )
                 # Retrieve a failed build's exception: this caller owns no await on
                 # the task (the whole point is not to wait), and an unobserved
                 # failure would surface as a second, misleading traceback at GC.
@@ -9393,7 +9420,8 @@ class DesktopSessionBridge:
                 # The archive read itself is bounded (<=512 ids, byte-capped) but
                 # still file I/O, so it leaves the event loop.
                 read = asyncio.ensure_future(
-                    asyncio.to_thread(
+                    run_snapshot(
+                        self._executors,
                         discover_records,
                         self.root / "sessions" / self.session_id,
                         messages,
@@ -10020,7 +10048,9 @@ class DesktopSessionBridge:
                 "index": {"state": "unsupported"},
                 "checkpoints": [],
             }
-        return await transcript_index.checkpoints_view(self.root, self.session_id)
+        return await transcript_index.checkpoints_view(
+            self.root, self.session_id, executors=self._executors
+        )
 
     async def checkpoints_warm(
         self, *, ids: list[str] | None = None, limit: int | None = None
@@ -10418,7 +10448,7 @@ class DesktopSessionBridge:
         wedged socket), a state the loop leaves as soon as it binds or the lease
         lapses. The next SERVED warm records a new pid and earns a fresh probe.
         """
-        verdict = await asyncio.to_thread(self._served_runtime_exited_cleanly)
+        verdict = await run_background(self._executors, self._served_runtime_exited_cleanly)
         if verdict is None:
             return False
         self.warm_probed_pid = self.warm_served_pid
@@ -11687,6 +11717,7 @@ async def peer_blob(
     digest: str,
     *,
     member_id: str,
+    executors: Any = None,
 ) -> Any:
     """``digest`` for a peer-held session: store, replica, cache, then one pull.
 
@@ -11704,7 +11735,7 @@ async def peer_blob(
     from local_operator.remote_files import cache as remote_cache
 
     replicas = tuple(dict.fromkeys((member_id, session_id)))
-    blob = await asyncio.to_thread(remote_cache.lookup, root, replicas, digest)
+    blob = await run_interactive(executors, remote_cache.lookup, root, replicas, digest)
     if blob is not None:
         return blob
     if not row.owner_device:
@@ -11763,7 +11794,13 @@ def indexed_owner(root: Path, session_id: str) -> str:
 
 
 async def local_peer_blob(
-    root: Path, session_id: str, digest: str, *, member_id: str, owner: str = ""
+    root: Path,
+    session_id: str,
+    digest: str,
+    *,
+    member_id: str,
+    owner: str = "",
+    executors: Any = None,
 ) -> tuple[Any, SessionRow | None]:
     """``(blob, row)`` for a digest of a session this device holds no directory for.
 
@@ -11782,14 +11819,19 @@ async def local_peer_blob(
     """
     from local_operator.remote_files import cache as remote_cache
 
-    known = owner or await asyncio.to_thread(indexed_owner, root, session_id)
+    known = owner or await run_interactive(executors, indexed_owner, root, session_id)
     if known:
         replicas = tuple(dict.fromkeys((member_id, session_id)))
-        blob = await asyncio.to_thread(remote_cache.lookup, root, replicas, digest)
+        blob = await run_interactive(executors, remote_cache.lookup, root, replicas, digest)
         if blob is not None:
             return blob, None
-    row = await asyncio.to_thread(peer_row, root, session_id, owner=owner, silence_owner=known)
-    return await peer_blob(root, session_id, row, digest, member_id=member_id), row
+    row = await run_interactive(
+        executors, peer_row, root, session_id, owner=owner, silence_owner=known
+    )
+    return (
+        await peer_blob(root, session_id, row, digest, member_id=member_id, executors=executors),
+        row,
+    )
 
 
 async def _fetch_peer(
@@ -13479,7 +13521,7 @@ class DesktopSessions:
                 f"session/{session_id}", token, "desktop"
             )
 
-        return await asyncio.to_thread(claim)
+        return await run_interactive(self._executors, claim)
 
     async def _peer_lookup(
         self, session_id: str, digest: str, *, member_id: str, child: bool = False
@@ -13487,7 +13529,13 @@ class DesktopSessions:
         """:func:`local_peer_blob` for this pool; a CHILD route's unknown parent keeps
         the containment refusal it always had, not the generic 404."""
         try:
-            return await local_peer_blob(self.root, session_id, digest, member_id=member_id)
+            return await local_peer_blob(
+                self.root,
+                session_id,
+                digest,
+                member_id=member_id,
+                executors=self._executors,
+            )
         except KeyError:
             if child:
                 raise SubagentChildUnavailable() from None
@@ -13502,7 +13550,7 @@ class DesktopSessions:
                 session_id, digest, member_id=member_id, child=child
             )
             try:
-                return await asyncio.to_thread(_open_blob, blob)
+                return await run_interactive(self._executors, _open_blob, blob)
             except FileNotFoundError:
                 if attempt == 2:
                     raise PeerAttachmentRetryable(session_id, row, pending=False) from None
@@ -13577,7 +13625,7 @@ class DesktopSessions:
             data_b64, mime_type = resolved
             return base64.b64decode(data_b64), mime_type
 
-        result = await asyncio.to_thread(read)
+        result = await run_interactive(self._executors, read)
         if isinstance(result, _OnPeer):
             return await self._peer_file(session_id, digest, member_id=session_id)
         return result
@@ -13603,7 +13651,9 @@ class DesktopSessions:
         if not SESSION_ID.fullmatch(session_id):
             raise KeyError("Unknown session")
         path = self.root / "sessions" / session_id
-        if not await asyncio.to_thread(lambda: path.is_dir() and is_user_session(path)):
+        if not await run_open_meta(
+            self._executors, lambda: path.is_dir() and is_user_session(path)
+        ):
             raise KeyError("Unknown session")
         try:
             return await resolve_card_body(
@@ -13646,7 +13696,7 @@ class DesktopSessions:
                 raise KeyError("No agent picture") from exc
             return data, sha
 
-        return await asyncio.to_thread(read)
+        return await run_interactive(self._executors, read)
 
     async def attachment_waveform(self, session_id: str, digest: str) -> dict[str, Any]:
         """The waveform payload ``{version, bars, peaks}`` for one attachment.
@@ -13686,7 +13736,7 @@ class DesktopSessions:
                 raise KeyError("Unknown waveform")
             return payload
 
-        result = await asyncio.to_thread(read)
+        result = await run_background(self._executors, read)
         if isinstance(result, _OnPeer):
             return await self._peer_waveform(session_id, digest, member_id=session_id)
         return result
@@ -13698,8 +13748,8 @@ class DesktopSessions:
         from local_operator.audiogen.recovery import waveform_payload
 
         blob, _row = await self._peer_lookup(session_id, digest, member_id=member_id, child=child)
-        payload = await asyncio.to_thread(
-            waveform_payload, AttachmentStore(blob.path.parent), digest
+        payload = await run_background(
+            self._executors, waveform_payload, AttachmentStore(blob.path.parent), digest
         )
         if payload is None:
             raise KeyError("Unknown waveform")
@@ -13763,11 +13813,13 @@ class DesktopSessions:
                 raise KeyError("Unknown session")
             return assemble(store)
 
-        result = await asyncio.to_thread(read)
+        result = await run_interactive(self._executors, read)
         if isinstance(result, _OnPeer):
             blob, _row = await self._peer_lookup(session_id, digest, member_id=session_id)
             # ``get`` re-verifies the digest against the bytes, as for a local blob.
-            return await asyncio.to_thread(assemble, AttachmentStore(blob.path.parent))
+            return await run_interactive(
+                self._executors, assemble, AttachmentStore(blob.path.parent)
+            )
         return result
 
     async def child_transcript(
@@ -13846,11 +13898,11 @@ class DesktopSessions:
 
         if entry_id is not None and before_id is not None:
             raise ValueError("entry_id and before_id are mutually exclusive")
-        child_dir = await asyncio.to_thread(probe)
+        child_dir = await run_open_meta(self._executors, probe)
         if isinstance(child_dir, dict):
             return child_dir
         if entry_id is not None:
-            entry = await asyncio.to_thread(read_entry_by_id, child_dir, entry_id)
+            entry = await run_interactive(self._executors, read_entry_by_id, child_dir, entry_id)
             return {
                 "entries": [] if entry is None else [json.loads(entry.to_json())],
                 "has_more": False,
@@ -13927,7 +13979,7 @@ class DesktopSessions:
             data_b64, mime_type = resolved
             return base64.b64decode(data_b64), mime_type
 
-        result = await asyncio.to_thread(read)
+        result = await run_interactive(self._executors, read)
         if isinstance(result, _OnPeer):
             return await self._peer_file(session_id, digest, member_id=child_id, child=True)
         return result
@@ -13984,7 +14036,7 @@ class DesktopSessions:
                 raise KeyError("Unknown session")
             return _diff_page(path, session_id, call_id, start, limit, offset, self.root)
 
-        return await asyncio.to_thread(read)
+        return await run_interactive(self._executors, read)
 
     async def child_tool_call_diff(
         self,
@@ -14010,7 +14062,7 @@ class DesktopSessions:
             child_dir = _contained_child_dir(self.root, session_id, child_id)
             return _diff_page(child_dir, child_dir.name, call_id, start, limit, offset, self.root)
 
-        return await asyncio.to_thread(read)
+        return await run_interactive(self._executors, read)
 
     async def child_attachment_waveform(
         self, session_id: str, child_id: str, digest: str
@@ -14035,7 +14087,7 @@ class DesktopSessions:
                 raise KeyError("Unknown waveform")
             return payload
 
-        result = await asyncio.to_thread(read)
+        result = await run_background(self._executors, read)
         if isinstance(result, _OnPeer):
             return await self._peer_waveform(session_id, digest, member_id=child_id, child=True)
         return result
@@ -14390,7 +14442,7 @@ class DesktopSessions:
         if self._draft_for(session_id) is not None:
             return "draft", None
         path = self.root / "sessions" / session_id
-        if await asyncio.to_thread(lambda: path.is_dir() and _door_may_open(path)):
+        if await run_open_meta(self._executors, lambda: path.is_dir() and _door_may_open(path)):
             return "local", path
         from local_operator.session.remote_open import (
             PeerSessionUnresolved,
@@ -16988,7 +17040,7 @@ class DesktopSessions:
             else:
                 resolve_row = True
         if resolve_row:
-            remote_row = await asyncio.to_thread(self._checkpoint_row, session_id)
+            remote_row = await run_open_meta(self._executors, self._checkpoint_row, session_id)
             self.assert_admitting()
         if remote_row is not None:
             return {
@@ -16996,7 +17048,9 @@ class DesktopSessions:
                 "index": {"state": "unsupported"},
                 "checkpoints": [],
             }
-        return await transcript_index.checkpoints_view(self.root, session_id)
+        return await transcript_index.checkpoints_view(
+            self.root, session_id, executors=self._executors
+        )
 
     #: Short upper bound on resident watch RPCs so a wedged runtime cannot hold
     #: ``bridge.watch_lock`` or stall ``_resident_heartbeat`` across beats.
@@ -17332,7 +17386,7 @@ class DesktopSessions:
             return
         from local_operator.session.temporary import CODE_DELETED, deleted_at
 
-        stamp = await asyncio.to_thread(deleted_at, self.root, session_id)
+        stamp = await run_open_meta(self._executors, deleted_at, self.root, session_id)
         if stamp is None:
             return
         await self.forget(session_id)

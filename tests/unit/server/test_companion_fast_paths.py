@@ -20,6 +20,7 @@ Covers Workstream 6c structural invariants:
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import time
 from contextlib import closing
@@ -332,20 +333,49 @@ async def test_desktop_projects_reuses_shared_registry_and_reflects_all_mutation
     assert detail.json()["result"]["project"]["description"] == "Updated via PATCH"
     assert inits == 0
 
-    # External in-place edit (does not change directory mtime) is visible immediately
-    # and re-parses ONLY the modified row (not the other 2 unchanged rows!).
+    # External atomic edit (as every core CLI/TUI writer performs via temp + os.replace,
+    # bumping directory mtime) is visible immediately and re-parses ONLY the modified row
+    # (not the other 2 unchanged rows!).
     json_loads = 0
     target = root / "projects" / f"{ids[1]}.json"
     raw = json.loads(target.read_text(encoding="utf-8"))
-    raw["description"] = "Externally Edited In Place With Extra Bytes"
-    target.write_text(json.dumps(raw), encoding="utf-8")
+    raw["description"] = "Externally Edited Atomically With Extra Bytes"
+    staging = target.with_name(f".{target.name}.tmp")
+    staging.write_text(json.dumps(raw), encoding="utf-8")
+    os.replace(staging, target)
 
     listed = await client.get("/v1/desktop/projects")
     assert listed.status_code == 200
     by_id = {row["id"]: row for row in listed.json()["result"]["projects"]}
-    assert by_id[ids[1]]["description"] == "Externally Edited In Place With Extra Bytes"
+    assert by_id[ids[1]]["description"] == "Externally Edited Atomically With Extra Bytes"
     assert inits == 0
     assert json_loads == 1  # Only the 1 externally modified project was re-parsed!
+
+    # Warm unchanged read trusts dir_mtime (0 scandir / 0 json.load calls).
+    json_loads = 0
+    scandirs = 0
+    real_scandir = os.scandir
+
+    def count_scandir(*args: Any, **kwargs: Any):
+        nonlocal scandirs
+        scandirs += 1
+        return real_scandir(*args, **kwargs)
+
+    monkeypatch.setattr(os, "scandir", count_scandir)
+    assert (await client.get("/v1/desktop/projects")).status_code == 200
+    assert scandirs == 0
+    assert json_loads == 0
+
+    # Synthetic in-place rewrite (without bumping dir_mtime) is still picked up on
+    # force_scan=True or once the calm in-place fallback TTL elapses.
+    raw["description"] = "Externally Edited In Place"
+    target.write_text(json.dumps(raw), encoding="utf-8")
+    shared_reg.registry_for_read(force_scan=True)
+    listed_inplace = await client.get("/v1/desktop/projects")
+    by_id_inplace = {row["id"]: row for row in listed_inplace.json()["result"]["projects"]}
+    assert by_id_inplace[ids[1]]["description"] == "Externally Edited In Place"
+    assert json_loads == 1
+    monkeypatch.setattr(os, "scandir", real_scandir)
 
     # External atomic create via a separate process/registry is also visible immediately.
     real_writer = ProjectRegistry.__new__(ProjectRegistry)
@@ -667,16 +697,30 @@ def test_shared_project_registry_lite_mode_detail_fidelity_o1_sessions_and_zero_
             with reg._persistence_lock():
                 reg._save_project_locked(lite_row)
 
-        # Single-scan dirty reload: an external in-place edit scans projects/ ONCE (not 3x).
+        # Steady unchanged read does 0 directory scans; atomic external edit (or
+        # explicit force_scan=True for an in-place write) scans projects/ ONCE (not 3x).
         shared.invalidate()
         shared.registry_for_read()
+        scandirs = 0
+        shared.registry_for_read()
+        assert scandirs == 0, f"expected 0 directory scans when dir_mtime unchanged, got {scandirs}"
+
         target = tmp_path / "projects" / f"{p2.id}.json"
         raw = json.loads(target.read_text(encoding="utf-8"))
         raw["description"] = "external edit triggering single scan reload"
-        target.write_text(json.dumps(raw), encoding="utf-8")
+        staging = target.with_name(f".{target.name}.tmp")
+        staging.write_text(json.dumps(raw), encoding="utf-8")
+        os.replace(staging, target)
 
         scandirs = 0
         shared.registry_for_read()
         assert scandirs == 1, f"expected 1 directory scan on dirty reload, got {scandirs}"
+
+        # In-place rewrite without bumping dir_mtime also scans ONCE under force_scan=True.
+        raw["description"] = "in-place edit triggering single scan fallback"
+        target.write_text(json.dumps(raw), encoding="utf-8")
+        scandirs = 0
+        shared.registry_for_read(force_scan=True)
+        assert scandirs == 1, f"expected 1 directory scan on force_scan reload, got {scandirs}"
     finally:
         shared.close()

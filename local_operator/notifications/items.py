@@ -324,8 +324,14 @@ class SessionFacts:
 #:
 #: A ``Project`` is never mutated by a reload (``ProjectRegistry._load``
 #: replaces its dicts), so a reader holding an old tuple holds valid rows.
-_REFRESH_TICK_S = 1.0
+_REFRESH_TICK_S = 5.0
 _ACTIVE_WINDOW_S = 60.0
+#: Calm in-place fallback sweep interval when ``projects/`` directory mtime has
+#: not moved. Every core writer persists via atomic temp + ``os.replace`` (which
+#: bumps ``dir_mtime``) and calls :meth:`SharedProjectRegistry.invalidate`, so
+#: steady reads pay 1 ``os.stat(projects_dir)`` instead of scanning thousands of
+#: row files on every request or 1 Hz background tick.
+_INPLACE_FALLBACK_TTL_S = 30.0
 
 
 class SharedProjectRegistry:
@@ -342,8 +348,15 @@ class SharedProjectRegistry:
         self.config_dir = Path(config_dir)
         self._projects_dir = self.config_dir / "projects"
         self._reload_lock = threading.Lock()
-        self._invalidated = False
-        dir_mtime = self._dir_mtime()
+        # Monotonic invalidation generations: ``invalidate()`` advances
+        # ``_invalidate_gen`` and ``_reload()`` advances ``_completed_gen``
+        # ONLY AFTER ``self._registry.refresh()`` and all snapshot fields are
+        # committed. A concurrent ``registry_for_read()`` therefore never slips
+        # past an in-flight background reload and observes stale or empty rows.
+        self._gen_lock = threading.Lock()
+        self._invalidate_gen = 0
+        self._completed_gen = 0
+        dir_sig = self._dir_sig()
         row_sigs = self._scan_row_sigs()
         self._snapshot_max_rows = int(getattr(projects_mod, "_MAX_ROWS", 0))
         # Use ``lite=True`` so the long-lived shared registry omits nested
@@ -359,17 +372,31 @@ class SharedProjectRegistry:
         #: atomically alongside ``_snapshot`` so :meth:`projects_for_session`
         #: is an O(1) dict lookup instead of scanning all projects.
         self._by_session: dict[str, tuple[Any, ...]] = projects_mod._build_by_session(rows)
-        #: ``(rows, dir_mtime_ns taken BEFORE the load, monotonic load time)``,
-        #: replaced whole so a reader never sees it torn. The mtime is read
-        #: before the load so a publish that lands DURING a load still reads
-        #: as "moved" afterwards and triggers the next one.
-        self._snapshot: tuple[tuple[Any, ...], int | None, float] = (
+        #: ``(rows, (mtime_ns, ctime_ns) taken BEFORE the load, monotonic load time)``,
+        #: replaced whole so a reader never sees it torn. Both mtime and ctime
+        #: are captured so ``chmod`` recovery (``0o000 -> 0o700``) moves the
+        #: directory signature immediately.
+        loaded_at = time.monotonic()
+        self._snapshot: tuple[tuple[Any, ...], tuple[int, int] | None, float] = (
             rows,
-            dir_mtime,
-            time.monotonic(),
+            dir_sig,
+            loaded_at,
         )
         self._row_sigs = row_sigs
-        self._last_read = time.monotonic()
+        self._row_sig_by_name: dict[str, tuple[str, int, int, int, int]] = (
+            {item[0]: item for item in row_sigs} if row_sigs is not None else {}
+        )
+        #: Stat signatures of any rows refused by the last load (e.g. a
+        #: transient torn ``write_text()`` truncate). Checked cheaply via
+        #: per-file ``stat()`` so torn reads self-heal immediately on the next
+        #: read without rescanning all project files on a persistently corrupt
+        #: row.
+        self._refused_sigs: tuple[tuple[str, int, int, int, int], ...] = self._compute_refused_sigs(
+            row_sigs, self._snapshot_max_rows
+        )
+        self._refused_rechecked = False
+        self._last_full_scan = loaded_at
+        self._last_read = loaded_at
         self._wake = threading.Event()
         self._stop = threading.Event()
         #: Counts completed background reloads (tests wait on it; it is also
@@ -380,11 +407,16 @@ class SharedProjectRegistry:
         )
         self._thread.start()
 
-    def _dir_mtime(self) -> int | None:
+    def _dir_sig(self) -> tuple[int, int] | None:
         try:
-            return os.stat(self._projects_dir).st_mtime_ns
+            st = os.stat(self._projects_dir)
+            return (st.st_mtime_ns, st.st_ctime_ns)
         except OSError:
             return None
+
+    def _dir_mtime(self) -> int | None:
+        sig = self._dir_sig()
+        return sig[0] if sig is not None else None
 
     def _scan_row_sigs(self) -> tuple[tuple[str, int, int, int, int], ...] | None:
         """Stat signature of every regular ``projects/*.json`` file without creating anything.
@@ -414,46 +446,121 @@ class SharedProjectRegistry:
         entries.sort(key=lambda item: item[0])
         return tuple(entries)
 
+    @property
+    def _invalidated(self) -> bool:
+        return self._completed_gen < self._invalidate_gen
+
+    @_invalidated.setter
+    def _invalidated(self, value: bool) -> None:
+        with self._gen_lock:
+            if value:
+                self._invalidate_gen += 1
+            else:
+                self._completed_gen = self._invalidate_gen
+
+    def _has_refused_rows(self) -> bool:
+        counts = getattr(self._registry, "_counts", None)
+        return bool(counts is not None and getattr(counts, "refused", 0) > 0)
+
+    def _compute_refused_sigs(
+        self,
+        row_sigs: tuple[tuple[str, int, int, int, int], ...] | None,
+        max_rows: int,
+    ) -> tuple[tuple[str, int, int, int, int], ...]:
+        if not self._has_refused_rows() or not row_sigs:
+            return ()
+        row_cache = getattr(self._registry, "_row_cache", None)
+        if not isinstance(row_cache, dict):
+            return ()
+        page_sigs = (
+            sorted(row_sigs, key=lambda item: (-item[1], item[0]))[:max_rows]
+            if max_rows > 0 and len(row_sigs) > max_rows
+            else row_sigs
+        )
+        return tuple(item for item in page_sigs if item[0] not in row_cache)
+
+    def _refused_files_changed(self) -> bool:
+        """Return ``True`` when a transient torn read needs a retry or a refused file moved."""
+        if not self._has_refused_rows():
+            return False
+        if not self._refused_rechecked:
+            return True
+        refused_sigs = self._refused_sigs
+        if not refused_sigs:
+            return False
+        for name, mtime_ns, ctime_ns, size, ino in refused_sigs:
+            try:
+                st = os.stat(self._projects_dir / name)
+            except OSError:
+                return True
+            if (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino) != (
+                mtime_ns,
+                ctime_ns,
+                size,
+                ino,
+            ):
+                return True
+        return False
+
     def _due(self, now: float) -> bool:
-        if self._invalidated:
+        if (
+            self._completed_gen < self._invalidate_gen
+            or getattr(self._registry, "_load_error", None) is not None
+            or self._refused_files_changed()
+        ):
             return True
-        _rows, dir_mtime, loaded_at = self._snapshot
-        if now - loaded_at > self._interval:
+        _rows, dir_sig, loaded_at = self._snapshot
+        if self._dir_sig() != dir_sig:
             return True
-        return self._dir_mtime() != dir_mtime
+        fallback_interval = max(self._interval, _INPLACE_FALLBACK_TTL_S)
+        return now - loaded_at > fallback_interval
 
     def invalidate(self) -> None:
         """Mark the shared snapshot dirty and wake the background refresher."""
-        self._invalidated = True
+        with self._gen_lock:
+            self._invalidate_gen += 1
         self._wake.set()
 
-    def registry_for_read(self) -> Any:
-        """Return the warmed ``ProjectRegistry`` after stat-validating against disk.
+    def registry_for_read(self, *, force_scan: bool = False) -> Any:
+        """Return the warmed ``ProjectRegistry`` after validating against disk.
 
         Used by ``/v1/desktop/projects*`` routes so warm reads reuse the
         registry's stat-keyed ``_row_cache`` (zero fresh ``ProjectRegistry``
-        constructions and zero JSON parses for unchanged rows) while still
-        observing both in-process mutations and external CLI/TUI edits
-        (including in-place rewrites that do not bump directory mtime)
+        constructions and zero JSON parses for unchanged rows). On the hot path
+        when ``projects/`` ``(mtime_ns, ctime_ns)`` is unchanged, ``_load_error``
+        is ``None``, ``_row_sigs`` is populated, and ``_MAX_ROWS`` has not
+        moved, trusts the directory signature (1 ``stat()``, 0 ``os.scandir``/
+        ``lstat`` walks) until :data:`_INPLACE_FALLBACK_TTL_S` elapses or
+        ``force_scan=True`` is requested. Atomic core writes, ``chmod``
+        recovery, transient torn reads, and ``invalidate()`` are observed
         immediately. Creates nothing when ``projects/`` does not exist.
         """
         from local_operator import projects as projects_mod
 
         now = time.monotonic()
         self._last_read = now
-        if self._invalidated:
-            self._reload()
+        target_gen = self._invalidate_gen
+        has_error = getattr(self._registry, "_load_error", None) is not None
+        refused_changed = self._refused_files_changed()
+        if self._completed_gen < target_gen or has_error or refused_changed:
+            self._reload(
+                required_gen=None if (has_error or refused_changed) else target_gen,
+            )
             return self._registry
-        current_dir_mtime = self._dir_mtime()
-        if current_dir_mtime != self._snapshot[1]:
+        current_dir_sig = self._dir_sig()
+        if current_dir_sig != self._snapshot[1]:
             self._reload()
-        elif current_dir_mtime is not None:
-            if int(getattr(projects_mod, "_MAX_ROWS", 0)) != self._snapshot_max_rows:
+        elif current_dir_sig is not None:
+            if (
+                self._row_sigs is None
+                or int(getattr(projects_mod, "_MAX_ROWS", 0)) != self._snapshot_max_rows
+            ):
                 self._reload()
-            else:
+            elif force_scan or (now - self._last_full_scan) >= _INPLACE_FALLBACK_TTL_S:
                 scanned = self._scan_row_sigs()
+                self._last_full_scan = now
                 if scanned != self._row_sigs:
-                    self._reload(pre_scanned=scanned, pre_dir_mtime=current_dir_mtime)
+                    self._reload(pre_scanned=scanned, pre_dir_sig=current_dir_sig)
         return self._registry
 
     def project_for_read(self, key: str) -> tuple[Any, Any | None]:
@@ -461,8 +568,12 @@ class SharedProjectRegistry:
 
         When ``key`` is id-shaped, stat-validates only ``projects/{key}.json``
         via the registry's bounded full-detail LRU (1 syscall instead of
-        scanning all project files). Falls back to :meth:`registry_for_read`
-        for name lookups or missing ids (so 404s get fresh nearest-name hints).
+        scanning all project files). If that file's stat moved relative to the
+        shared listing snapshot (e.g. an external in-place edit that did not
+        bump ``projects/`` dir mtime), marks the shared snapshot dirty so
+        subsequent ``registry_for_read()`` calls remain coherent with this
+        detail read. Falls back to :meth:`registry_for_read` for name lookups or
+        missing ids (so 404s get fresh nearest-name hints).
         """
         from local_operator import projects as projects_mod
 
@@ -470,6 +581,24 @@ class SharedProjectRegistry:
         if key and key not in {".", ".."} and projects_mod._ID_RE.fullmatch(key):
             found = self._registry._read_full_project_cached(key)
             if found is not None:
+                filename = f"{key}.json"
+                try:
+                    info = os.stat(self._projects_dir / filename)
+                    file_sig: tuple[str, int, int, int, int] | None = (
+                        filename,
+                        info.st_mtime_ns,
+                        info.st_ctime_ns,
+                        info.st_size,
+                        info.st_ino,
+                    )
+                except OSError:
+                    file_sig = None
+                if (
+                    file_sig is None
+                    or self._row_sig_by_name.get(filename) != file_sig
+                    or any(item[0] == filename for item in self._refused_sigs)
+                ):
+                    self.invalidate()
                 return self._registry, found
         registry = self.registry_for_read()
         try:
@@ -495,18 +624,31 @@ class SharedProjectRegistry:
         self,
         *,
         pre_scanned: tuple[tuple[str, int, int, int, int], ...] | None = None,
-        pre_dir_mtime: int | None = None,
+        pre_dir_sig: tuple[int, int] | None = None,
+        required_gen: int | None = None,
     ) -> None:
         from local_operator import projects as projects_mod
 
         with self._reload_lock:
-            # Clear the invalidation flag BEFORE reading disk so a concurrent
-            # mutation arriving mid-reload re-sets it and triggers a follow-up
-            # refresh rather than being lost.
-            was_invalidated = self._invalidated
-            self._invalidated = False
-            dir_mtime = self._dir_mtime()
-            if pre_scanned is not None and dir_mtime == pre_dir_mtime:
+            if (
+                required_gen is not None
+                and self._completed_gen >= required_gen
+                and getattr(self._registry, "_load_error", None) is None
+                and not self._refused_files_changed()
+            ):
+                # An in-flight reload we waited on already satisfied
+                # ``required_gen`` cleanly; avoid a redundant rescan.
+                return
+            # Capture the invalidation generation BEFORE reading disk, and only
+            # advance ``_completed_gen`` AFTER ``refresh()`` and all snapshot
+            # fields are committed. Any invalidation arriving mid-reload leaves
+            # ``_completed_gen < _invalidate_gen`` so a follow-up reload runs,
+            # and any concurrent reader waits on ``_reload_lock`` instead of
+            # observing the pre-reload snapshot.
+            target_gen = self._invalidate_gen
+            was_invalidated = self._completed_gen < target_gen
+            dir_sig = self._dir_sig()
+            if pre_scanned is not None and dir_sig == pre_dir_sig:
                 row_sigs: tuple[tuple[str, int, int, int, int], ...] | None = pre_scanned
             else:
                 row_sigs = self._scan_row_sigs()
@@ -514,13 +656,19 @@ class SharedProjectRegistry:
             if (
                 not was_invalidated
                 and getattr(self._registry, "_load_error", None) is None
-                and dir_mtime == self._snapshot[1]
+                and not self._refused_files_changed()
+                and dir_sig == self._snapshot[1]
                 and max_rows == self._snapshot_max_rows
                 and row_sigs == self._row_sigs
             ):
                 # Nothing on disk changed (including st_ctime_ns for chmod repairs):
                 # advance the refresh clock without forcing ProjectRegistry.refresh().
-                self._snapshot = (self._snapshot[0], dir_mtime, time.monotonic())
+                scanned_at = time.monotonic()
+                self._snapshot = (self._snapshot[0], dir_sig, scanned_at)
+                self._last_full_scan = scanned_at
+                with self._gen_lock:
+                    if target_gen > self._completed_gen:
+                        self._completed_gen = target_gen
                 return
             try:
                 # Stage the single scan we already took so ``refresh()`` does
@@ -530,16 +678,36 @@ class SharedProjectRegistry:
                     self._registry.stage_row_sigs(row_sigs)
                 self._registry.refresh()
             except Exception:
-                self._invalidated = True
+                with self._gen_lock:
+                    self._invalidate_gen = max(self._invalidate_gen, target_gen + 1)
                 raise
             finally:
                 self._registry.stage_row_sigs(None)
             rows = tuple(self._registry.list_projects())
             self._by_session = projects_mod._build_by_session(rows)
-            self._snapshot = (rows, dir_mtime, time.monotonic())
+            scanned_at = time.monotonic()
+            prev_row_sigs = self._row_sigs
+            prev_refused_sigs = self._refused_sigs
+            self._snapshot = (rows, dir_sig, scanned_at)
             self._row_sigs = row_sigs
+            self._row_sig_by_name = (
+                {item[0]: item for item in row_sigs} if row_sigs is not None else {}
+            )
+            if self._has_refused_rows():
+                new_refused_sigs = self._compute_refused_sigs(row_sigs, max_rows)
+                self._refused_sigs = new_refused_sigs
+                self._refused_rechecked = (
+                    row_sigs == prev_row_sigs and new_refused_sigs == prev_refused_sigs
+                )
+            else:
+                self._refused_sigs = ()
+                self._refused_rechecked = False
+            self._last_full_scan = scanned_at
             self._snapshot_max_rows = max_rows
             self.refreshes += 1
+            with self._gen_lock:
+                if target_gen > self._completed_gen:
+                    self._completed_gen = target_gen
 
     def _run(self) -> None:
         while not self._stop.is_set():

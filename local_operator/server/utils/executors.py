@@ -19,6 +19,10 @@ shutdown:
   first-frame path of every open; isolated from heavy parses so a busy
   snapshot pool never queues an open behind another session's page build.
 * ``health`` (``lop-io-health``): the single-flight install identity read.
+* ``buildwatch`` (``lop-io-buildwatch``): dedicated 1-worker pool for
+  ``server/retire.py``'s ``OffLoopBuildRead`` disk probes, isolated from both
+  ``lop-io-default`` and ``health`` so a stalled build probe cannot block
+  ``/health`` and saturated fallback workers cannot time out buildwatch.
 * ``search`` (``lop-io-search``): conversation store search, isolated from
   interactive sidebar/history reads so search storms never starve them.
 
@@ -106,6 +110,11 @@ class ServerExecutors:
         # A single lazy worker: probes join one read and should never queue
         # behind a burst of session work, even on the default executor.
         self.health = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lop-io-health")
+        # Dedicated 1-worker pool for ``buildwatch.OffLoopBuildRead`` inside
+        # ``server/retire.py``. Never shares ``self.health`` so a stalled disk
+        # probe cannot block ``/health``, and isolated from ``lop-io-default``
+        # so fallback blocking socket reads cannot trigger 5 s buildwatch timeouts.
+        self.buildwatch = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lop-io-buildwatch")
         self.search = ThreadPoolExecutor(
             max_workers=search_count, thread_name_prefix="lop-io-search"
         )
@@ -130,6 +139,7 @@ class ServerExecutors:
             self.snapshot,
             self.meta,
             self.health,
+            self.buildwatch,
             self.search,
         ):
             try:
@@ -142,12 +152,14 @@ class ServerExecutors:
 
 
 def get_executors(target: Any) -> ServerExecutors | None:
-    """Extract a :class:`ServerExecutors` from an executor, app, state, or request.
+    """Extract a :class:`ServerExecutors` from an executor, bridge/pool, app, state, or request.
 
-    Accepts a ``ServerExecutors`` directly, a FastAPI/Starlette ``app``, a
+    Accepts a ``ServerExecutors`` directly, a bridge/pool/holder with
+    ``.executors`` or ``._executors``, a FastAPI/Starlette ``app``, a
     ``State``/holder with ``.executors``, or a Starlette ``Request`` (via
     ``request.app.state.executors``). Returns ``None`` when absent so standalone
-    unit tests degrade gracefully to :func:`asyncio.to_thread`.
+    unit tests and lightweight doubles degrade gracefully to
+    :func:`asyncio.to_thread`.
     """
     if target is None:
         return None
@@ -156,6 +168,9 @@ def get_executors(target: Any) -> ServerExecutors | None:
     direct = getattr(target, "executors", None)
     if isinstance(direct, ServerExecutors):
         return direct
+    private = getattr(target, "_executors", None)
+    if isinstance(private, ServerExecutors):
+        return private
     state = getattr(target, "state", None)
     if state is not None:
         from_state = getattr(state, "executors", None)

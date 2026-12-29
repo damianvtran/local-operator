@@ -147,7 +147,12 @@ from local_operator.server.utils.desktop_sessions import (
     resolve_working_directory,
     temporary_deleted_refusal,
 )
-from local_operator.server.utils.executors import run_interactive, run_snapshot
+from local_operator.server.utils.executors import (
+    run_background,
+    run_interactive,
+    run_open_meta,
+    run_snapshot,
+)
 from local_operator.server.utils.lazy_import import import_off_loop
 from local_operator.server.utils.store_failures import (
     STORE_BUSY,
@@ -1974,7 +1979,7 @@ async def _remote_lifecycle(
     )
 
     host_root = host(request).root
-    owner = await asyncio.to_thread(remote_owner, host_root, session_id)
+    owner = await run_interactive(request, remote_owner, host_root, session_id)
     if owner is None:
         return None
     device_id, device_name = owner
@@ -2034,7 +2039,7 @@ async def _remote_receipt(
     from local_operator.server.utils.desktop_mesh import receipt_on_owner, remote_owner
 
     host_root = host(request).root
-    owner = await asyncio.to_thread(remote_owner, host_root, session_id)
+    owner = await run_interactive(request, remote_owner, host_root, session_id)
     if owner is None:
         return None
     device_id, device_name = owner
@@ -2148,7 +2153,7 @@ async def _refuse_remote_write(request: Request, session_id: str, *, noun: str) 
     """
     from local_operator.server.utils.desktop_mesh import remote_owner
 
-    owner = await asyncio.to_thread(remote_owner, host(request).root, session_id)
+    owner = await run_interactive(request, remote_owner, host(request).root, session_id)
     if owner is None:
         return
     device_id, device_name = owner
@@ -2521,11 +2526,89 @@ def _cold_queue_conversation_eligible(directory: pathlib.Path) -> bool:
     return True
 
 
-async def _cold_queue_session_eligible(root: pathlib.Path, session_id: str, body: "Prompt") -> bool:
+async def _session_was_stopped(
+    target: Any, remote: Any, root: pathlib.Path, session_id: str
+) -> bool:
+    """Check whether ``remote`` was deliberately stopped without hitting ``lop-io-default``.
+
+    ``AttachedSession.session_was_stopped`` calls ``asyncio.to_thread`` internally.
+    When ``remote`` is an unpatched ``AttachedSession`` instance, perform the exact
+    same ``wake_store.read_entry`` / ``find_runtime_record`` check on ``meta``
+    (``lop-io-meta``) so ``POST /messages`` never queues behind saturated default
+    workers; custom stubs or monkeypatched ``session_was_stopped`` methods still
+    run verbatim.
+    """
+    from local_operator.session.attached import AttachedSession
+
+    if (
+        isinstance(remote, AttachedSession)
+        and type(remote).session_was_stopped is AttachedSession.session_was_stopped
+        and "session_was_stopped" not in remote.__dict__
+    ):
+        if getattr(remote, "_deliberate_stop", False):
+            return True
+        from local_operator.mobile.attach_client import find_runtime_record
+        from local_operator.wakes import store as wake_store
+
+        cfg_dir = getattr(remote, "_config_dir", root)
+        sid = getattr(remote, "_session_id", session_id)
+        entry = await run_open_meta(target, wake_store.read_entry, cfg_dir, sid)
+        if entry is None or not entry.get("stopped_at"):
+            return False
+        record, _ = await run_open_meta(target, find_runtime_record, cfg_dir, sid)
+        return record is None
+    stopped_fn = getattr(remote, "session_was_stopped", None)
+    if callable(stopped_fn):
+        from collections.abc import Awaitable, Callable
+        from typing import cast
+
+        return (await cast(Callable[[], Awaitable[bool]], stopped_fn)()) is True
+    return False
+
+
+async def _await_interactive_spool_write(
+    target: Any, function: Any, *args: Any, **kwargs: Any
+) -> Any:
+    """Join a spool write on the interactive pool (matching ``await_spool_write`` cancellation)."""
+    task = asyncio.create_task(run_interactive(target, function, *args, **kwargs))
+    cancellation: asyncio.CancelledError | None = None
+    failure: BaseException | None = None
+    while True:
+        try:
+            await asyncio.wait((task,))
+        except asyncio.CancelledError as exc:
+            if task.cancelled():
+                failure = exc
+                break
+            if cancellation is None:
+                cancellation = exc
+            if not task.done():
+                continue
+        except BaseException as exc:
+            failure = exc
+            break
+        try:
+            result = task.result()
+        except BaseException as exc:
+            failure = exc
+            break
+        if cancellation is not None:
+            raise cancellation
+        return result
+    if failure is None:  # pragma: no cover - defensive, not a reachable state
+        raise RuntimeError("spool write settled without a result or failure")
+    if cancellation is not None:
+        raise BaseExceptionGroup("cancelled spool write also failed", [cancellation, failure])
+    raise failure
+
+
+async def _cold_queue_session_eligible(
+    root: pathlib.Path, session_id: str, body: "Prompt", *, target: Any = None
+) -> bool:
     if not _cold_queue_body_eligible(body):
         return False
-    return await asyncio.to_thread(
-        _cold_queue_conversation_eligible, root / "sessions" / session_id
+    return await run_open_meta(
+        target, _cold_queue_conversation_eligible, root / "sessions" / session_id
     )
 
 
@@ -2571,7 +2654,9 @@ async def _hold_warm_for_queued_rows(
             logger.info("cold-queued warm start failed for session %s", session_id, exc_info=True)
             failure_since = loop.time()
         while True:
-            remaining = await asyncio.to_thread(_pending_held_command_ids, directory, command_ids)
+            remaining = await run_background(
+                bridge, _pending_held_command_ids, directory, command_ids
+            )
             if not remaining:
                 reason = "delivered"
                 break
@@ -2595,14 +2680,10 @@ async def _hold_warm_for_queued_rows(
                 failure_since = None
             if now >= next_stop_check:
                 next_stop_check = now + _COLD_QUEUE_WARM_STOP_POLL_S
-                from collections.abc import Awaitable, Callable
-                from typing import cast
-
                 remote = getattr(bridge, "remote", None)
-                stopped_fn = getattr(remote, "session_was_stopped", None)
-                if callable(stopped_fn):
+                if remote is not None and callable(getattr(remote, "session_was_stopped", None)):
                     try:
-                        if await cast(Callable[[], Awaitable[bool]], stopped_fn)():
+                        if await _session_was_stopped(bridge, remote, root, session_id):
                             reason = "session stopped"
                             break
                     except Exception:  # noqa: BLE001 — a failed probe never drops the hold
@@ -2690,7 +2771,9 @@ async def _queue_cold_first_prompt(
     root = store_root(request)
     directory = root / "sessions" / session_id
     if cold_eligible_conversation is None:
-        cold_eligible_conversation = await _cold_queue_session_eligible(root, session_id, body)
+        cold_eligible_conversation = await _cold_queue_session_eligible(
+            root, session_id, body, target=request
+        )
     if not cold_eligible_conversation or not _cold_queue_body_eligible(body):
         return None
     remote = getattr(bridge, "remote", None)
@@ -2705,7 +2788,7 @@ async def _queue_cold_first_prompt(
     # never treat stub ``__getattr__`` callables for ``is_cold`` as truthy.)
     if getattr(remote, "is_cold", None) is not True:
         return None
-    if (await remote.session_was_stopped()) is True:
+    if await _session_was_stopped(request, remote, root, session_id):
         return None
 
     from local_operator.mobile.attach_client import find_runtime_record
@@ -2715,15 +2798,14 @@ async def _queue_cold_first_prompt(
         live_inbox_owner,
     )
     from local_operator.session.runtime.types import LIVE_INBOX_CAPABILITY
-    from local_operator.wakes.spooled import await_spool_write
 
     # Never cold-spool into a published LIVE owner that lacks ``live-inbox-v1``
     # (an older build or TUI host whose loop never runs _watch_live_inbox): its
     # row would sit until a later boot while we claimed a runtime will run it.
     # A prewarmed/booting runtime record or lease pid WITH live-inbox capability
     # (or still unpublished) does NOT disqualify — boot/live drain owns it.
-    record, _owner_pid = await asyncio.to_thread(find_runtime_record, root, session_id)
-    owner = await asyncio.to_thread(live_inbox_owner, root, session_id)
+    record, _owner_pid = await run_open_meta(request, find_runtime_record, root, session_id)
+    owner = await run_open_meta(request, live_inbox_owner, root, session_id)
     if (
         owner is None
         and record is not None
@@ -2750,14 +2832,15 @@ async def _queue_cold_first_prompt(
         except Exception:  # noqa: BLE001
             logger.debug("pre-queue hold cleanup failed", exc_info=True)
 
-    staged = await asyncio.to_thread(_stage_inbox_refs, root, body)
+    staged = await run_interactive(request, _stage_inbox_refs, root, body)
     if staged is None:
         await _give_up()
         return None
     image_refs, file_refs = staged
     line = _prompt_inbox_line(body, inline_ui=inline_ui, image_refs=image_refs, file_refs=file_refs)
     try:
-        written = await await_spool_write(
+        written = await _await_interactive_spool_write(
+            request,
             append_for_successor,
             root,
             directory,
@@ -2843,16 +2926,15 @@ async def _queue_or_refuse(
         INBOX_IMAGE_REFS_CAPABILITY,
         LIVE_INBOX_CAPABILITY,
     )
-    from local_operator.wakes.spooled import await_spool_write
 
     root = store_root(request)
     directory = root / "sessions" / session_id
-    owner = await asyncio.to_thread(live_inbox_owner, root, session_id)
+    owner = await run_open_meta(request, live_inbox_owner, root, session_id)
     boot_transition = False
     remote = getattr(bridge, "remote", None) if bridge is not None else None
     if owner is None:
         local = bridge is None or getattr(bridge, "remote_row", None) is None
-        record, owner_pid = await asyncio.to_thread(find_runtime_record, root, session_id)
+        record, owner_pid = await run_open_meta(request, find_runtime_record, root, session_id)
         # Read capability from the DURABLE record, not bridge flags: on an
         # exception path pool.session has already released (and possibly
         # detached) the bridge, whose is_cold then flips True.
@@ -2876,7 +2958,7 @@ async def _queue_or_refuse(
         not_stopped = True
         if remote is not None and hasattr(remote, "session_was_stopped"):
             try:
-                not_stopped = not await remote.session_was_stopped()
+                not_stopped = not await _session_was_stopped(request, remote, root, session_id)
             except Exception:  # noqa: BLE001 — unreadable stop fact fails closed
                 not_stopped = False
         if not (local and booting_owner and not_stopped):
@@ -2890,7 +2972,7 @@ async def _queue_or_refuse(
             owner_caps = getattr(owner, "capabilities", ()) or ()
             if INBOX_IMAGE_REFS_CAPABILITY not in owner_caps:
                 raise error
-        staged = await asyncio.to_thread(_stage_inbox_refs, root, body)
+        staged = await run_interactive(request, _stage_inbox_refs, root, body)
         if staged is None:
             raise error
         image_refs, file_refs = staged
@@ -2912,7 +2994,8 @@ async def _queue_or_refuse(
             spool_kwargs["cwd"] = str(
                 getattr(remote, "cwd", "") or getattr(bridge, "cwd", "") or ""
             )
-        written = await await_spool_write(
+        written = await _await_interactive_spool_write(
+            request,
             append_for_successor,
             root,
             directory,
@@ -3671,7 +3754,7 @@ async def ack_delegated_cleanup_notice(request: Request):
 
     root = pathlib.Path(request.app.state.config_manager.config_dir)
     async with errors(request):
-        await asyncio.to_thread(acknowledge_delegated_notice, root / SESSIONS_DIRNAME)
+        await run_interactive(request, acknowledge_delegated_notice, root / SESSIONS_DIRNAME)
     return reply({"acknowledged": True})
 
 
@@ -3679,7 +3762,9 @@ async def ack_delegated_cleanup_notice(request: Request):
 async def browser_owner_status(request: Request, body: BrowserOwnerQuery):
     """Read generation-fenced owner evidence, independently of the sidebar roster."""
     return reply(
-        await asyncio.to_thread(read_browser_owner_status, store_root(request), body.session_ids)
+        await run_interactive(
+            request, read_browser_owner_status, store_root(request), body.session_ids
+        )
     )
 
 
@@ -4313,8 +4398,8 @@ async def _create_session_impl(
             # OFF THE LOOP: the seed reads this device's membership records — the
             # same class of disk read every other admission in this route sends
             # through a worker (``create_on_peer`` above included).
-            await asyncio.to_thread(
-                _seed_created_peer_row, host(request).root, body.peer, peer_reply
+            await run_interactive(
+                request, _seed_created_peer_row, host(request).root, body.peer, peer_reply
             )
             _bump_list_epoch(host(request))
             return created
@@ -4560,12 +4645,12 @@ async def preview_session(body: DraftPreview, request: Request):
         # one answer from either route (and 409, not a 200 describing a session that
         # could never be created). See ``DesktopSessions.create`` /
         # ``resolve_working_directory``.
-        await asyncio.to_thread(resolve_working_directory, body.cwd)
+        await run_interactive(request, resolve_working_directory, body.cwd)
         # The MODEL before the TARGET, as in ``create``: the model admission writes
         # nothing at all, while building the registries the target needs
         # materialises ``<config>/agents`` (review round 2, R8).
         birth_model = (
-            await asyncio.to_thread(_preview_birth_model, pool.root, body.model)
+            await run_interactive(request, _preview_birth_model, pool.root, body.model)
             if body.model is not None
             else None
         )
@@ -4575,7 +4660,8 @@ async def preview_session(body: DraftPreview, request: Request):
             from local_operator.server.utils.desktop_profiles import validate_target
             from local_operator.teams import TeamRegistry
 
-            await asyncio.to_thread(
+            await run_interactive(
+                request,
                 # The registries are BUILT in the worker too: both constructors walk
                 # their directories, which the argument list ran on the loop.
                 lambda: validate_target(
@@ -4583,7 +4669,7 @@ async def preview_session(body: DraftPreview, request: Request):
                     TeamRegistry(pool.root),
                     target["kind"],
                     target["name"],
-                )
+                ),
             )
         state = await synthesise_cold_state(
             config_dir=pool.root,
@@ -5986,7 +6072,7 @@ async def upload_attachment(
             stored = store.put_bytes(bounded, wire_mime)
             return stored, out_w, out_h, None
 
-        ref, width, height, err_code = await asyncio.to_thread(_normalize_and_store)
+        ref, width, height, err_code = await run_interactive(request, _normalize_and_store)
         if err_code is not None:
             raise HTTPException(
                 400,
@@ -5994,7 +6080,7 @@ async def upload_attachment(
             )
     else:
         mime_type = sniff_document_mime(raw, display_name)
-        ref = await asyncio.to_thread(store.put_bytes, raw, mime_type)
+        ref = await run_interactive(request, store.put_bytes, raw, mime_type)
     if ref is None:
         raise HTTPException(
             503,
@@ -6349,12 +6435,12 @@ async def prompt(session_id: str, body: Prompt, request: Request):
                 # attach_existing acquisition and direct admit_prompt (with
                 # team/attachment restoration).
                 cold_eligible_conversation = (
-                    await _cold_queue_session_eligible(root, session_id, body)
+                    await _cold_queue_session_eligible(root, session_id, body, target=request)
                     if isinstance(pool, DesktopSessions)
                     else False
                 )
                 live_owner_at_door = (
-                    await asyncio.to_thread(live_inbox_owner, root, session_id)
+                    await run_open_meta(request, live_inbox_owner, root, session_id)
                     if cold_eligible_conversation
                     else None
                 )
@@ -7563,8 +7649,8 @@ def _with_doorless_ask_arms(through_door: Callable[..., Awaitable[Any]]) -> Any:
             return await through_door(session_id, body, request)
         except _AskOwnerUnknown:
             pass
-        doorless = await asyncio.to_thread(
-            _doorless_ask_target, store_root(request), session_id, str(body.ask_id or "")
+        doorless = await run_interactive(
+            request, _doorless_ask_target, store_root(request), session_id, str(body.ask_id or "")
         )
         if doorless is None:
             raise HTTPException(404, _wd.requested_not_found().envelope())
@@ -7975,7 +8061,7 @@ async def asks(request: Request):
         # loop, where a poll's listener fan-out belongs (the team-bridge status
         # route's pattern) — and only the int crosses into the worker thread.
         window = lapsed_visible_ms(root, poll_now=True)
-        rows = await asyncio.to_thread(index_asks, root, lapsed_visible_ms=window)
+        rows = await run_interactive(request, index_asks, root, lapsed_visible_ms=window)
         return reply({"asks": rows})
 
 
@@ -8123,7 +8209,7 @@ async def session_checklist(session_id: str, request: Request):
     async with errors(request):
         directory = await _checklist_target(request, session_id)
         try:
-            return reply(await asyncio.to_thread(checklist.read, directory))
+            return reply(await run_interactive(request, checklist.read, directory))
         except OSError:
             raise HTTPException(503, {"code": "checklist_unavailable"}) from None
 
@@ -8135,7 +8221,7 @@ async def change_checklist(session_id: str, body: checklist.Change, request: Req
     async with errors(request):
         directory = await _checklist_target(request, session_id)
         try:
-            return reply(await asyncio.to_thread(checklist.update, directory, body))
+            return reply(await run_interactive(request, checklist.update, directory, body))
         except checklist.Conflict as exc:
             raise HTTPException(
                 409,
@@ -8395,7 +8481,7 @@ async def _release_voice_slot(request: Request, session_id: str) -> None:
     if not voice_slot.is_voice_session(config_dir, session_id):
         return
     try:
-        await asyncio.to_thread(voice_slot.disable, config_dir, session_id)
+        await run_interactive(request, voice_slot.disable, config_dir, session_id)
     except Exception:  # noqa: BLE001 - a busy or unreadable slot must not fail a delete
         logger.warning("voice slot not cleared after deleting %s", session_id, exc_info=True)
 
@@ -8755,8 +8841,8 @@ async def interrupt(session_id: str, body: Interrupt, request: Request):
                 and bridge.remote.canonical_current
                 and (
                     getattr(bridge, "remote_row", None) is not None
-                    or await asyncio.to_thread(
-                        read_desktop_shape, store_root(request) / "sessions" / session_id
+                    or await run_open_meta(
+                        request, read_desktop_shape, store_root(request) / "sessions" / session_id
                     )
                     != COMPUTER_SHAPE
                 )

@@ -217,52 +217,76 @@ def test_agent_avatar_manifest_cache_never_caches_or_blocks_on_fifo(tmp_path: Pa
 
 
 # ---------------------------------------------------------------------------
-# 2. AttentionStore: persistent RO snapshot cache + PRAGMA data_version
+# 2. AttentionStore: targeted indexed per-identity cache + revision validation
 # ---------------------------------------------------------------------------
 
 
 def test_attention_state_many_caches_invalidates_and_isolates(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    assert not hasattr(AttentionStore, "_all_states_on")
     db_path = tmp_path / "attention.db"
     store = AttentionStore(db_path)
     try:
         tok_a = str(uuid.uuid4())
         tok_b = str(uuid.uuid4())
+        tok_d = str(uuid.uuid4())
         store.publish("session/a", tok_a, "anc-a", "complete", human_at_ms=1_700_000_000_000)
         store.publish("session/b", tok_b, "anc-b", "complete")
+        store.publish("session/d", tok_d, "anc-d", "complete")
 
-        full_scan_calls = 0
-        real_all_states = AttentionStore._all_states_on
+        queried_batches: list[list[str]] = []
+        real_states_on = AttentionStore._states_on
 
-        def spy_all_states(conn: sqlite3.Connection, **kwargs: Any) -> dict[str, dict[str, Any]]:
-            nonlocal full_scan_calls
-            full_scan_calls += 1
-            return real_all_states(conn, **kwargs)
+        def spy_states_on(
+            conn: sqlite3.Connection, identities: list[str], **kwargs: Any
+        ) -> dict[str, dict[str, Any]]:
+            # Exclude write-path ``_state()`` reads (which pass current_schema=True).
+            if not kwargs.get("current_schema"):
+                queried_batches.append(list(identities))
+            return real_states_on(conn, identities, **kwargs)
 
-        monkeypatch.setattr(AttentionStore, "_all_states_on", staticmethod(spy_all_states))
+        monkeypatch.setattr(AttentionStore, "_states_on", staticmethod(spy_states_on))
 
-        # Cold read populates snapshot once; subsequent reads hit snapshot cache (0 full scans).
+        # Cold read queries ONLY the requested identities (never unrequested session/d).
         s1 = store.state_many(["session/a", "session/b", "session/missing"])
-        assert full_scan_calls == 1
+        assert queried_batches == [["session/a", "session/b", "session/missing"]]
         assert s1["session/a"]["unseen"] is True
         assert s1["session/a"]["human_unread"] is not None
         assert s1["session/missing"]["unseen"] is False
 
-        s2 = store.state_many(["session/a", "session/b"])
-        s3, rev = store.state_many_and_revision(["session/a", "session/b"])
+        # Repeat reads hit both positive states AND cached missing-ID None sentinels (0 queries).
+        s2 = store.state_many(["session/a", "session/b", "session/missing"])
+        s3, rev = store.state_many_and_revision(["session/a", "session/b", "session/missing"])
         rev_only = store.revision()
-        assert full_scan_calls == 1
+        assert len(queried_batches) == 1
         assert s2["session/a"] == s1["session/a"]
+        assert s2["session/missing"] == s1["session/missing"]
         assert s3["session/a"] == s1["session/a"]
-        assert rev == rev_only and rev[0] >= 2
+        assert rev == rev_only and rev[0] >= 3
 
-        # Mutation isolation: caller mutations never poison cached snapshot.
+        # Partial miss at the SAME revision queries ONLY the uncached IDs and merges them.
+        s4 = store.state_many(["session/a", "session/missing", "session/d", "session/never"])
+        assert queried_batches == [
+            ["session/a", "session/b", "session/missing"],
+            ["session/d", "session/never"],
+        ]
+        assert s4["session/d"]["unseen"] is True
+        assert s4["session/never"]["unseen"] is False
+
+        # All five (hits + cached None sentinels) now serve with 0 SQLite queries.
+        _ = store.state_many(
+            ["session/a", "session/b", "session/d", "session/missing", "session/never"]
+        )
+        assert len(queried_batches) == 2
+
+        # Mutation isolation: caller mutations on cold OR warm results never poison cache.
+        s1["session/a"]["unseen"] = False
         s2["session/a"]["unseen"] = False
         s2["session/a"]["revision"].append(999)
         s2["session/a"]["human_unread"]["kind"] = "tampered"
         fresh = store.state_many(["session/a"])
-        assert full_scan_calls == 1
+        assert len(queried_batches) == 2
         assert fresh["session/a"]["unseen"] is True
         assert len(fresh["session/a"]["revision"]) == 2
         assert fresh["session/a"]["human_unread"]["kind"] == "complete"
@@ -270,7 +294,8 @@ def test_attention_state_many_caches_invalidates_and_isolates(
         # In-process acknowledge invalidates immediately.
         store.acknowledge("session/a", tok_a)
         after_ack = store.state_many(["session/a", "session/b"])
-        assert full_scan_calls == 2
+        assert len(queried_batches) == 3
+        assert queried_batches[-1] == ["session/a", "session/b"]
         assert after_ack["session/a"]["unseen"] is False
         assert after_ack["session/b"]["unseen"] is True
 
@@ -286,7 +311,8 @@ def test_attention_state_many_caches_invalidates_and_isolates(
         )
         subprocess.run([sys.executable, "-c", script, str(db_path), tok_c], check=True)
         after_ext = store.state_many(["session/a", "session/b", "session/c"])
-        assert full_scan_calls == 3
+        assert len(queried_batches) == 4
+        assert queried_batches[-1] == ["session/a", "session/b", "session/c"]
         assert after_ext["session/c"]["unseen"] is True
         assert after_ext["session/c"]["completion_token"] == tok_c
 
@@ -306,6 +332,100 @@ def test_attention_state_many_caches_invalidates_and_isolates(
         store.close()
 
 
+def test_attention_concurrent_disjoint_misses_merge_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "attention.db"
+    store = AttentionStore(db_path)
+    try:
+        store.publish("session/a", str(uuid.uuid4()), "anc-a", "complete")
+        store.publish("session/b", str(uuid.uuid4()), "anc-b", "complete")
+        close_read_cache(db_path)
+
+        barrier = threading.Barrier(2, timeout=5.0)
+        queried_batches: list[list[str]] = []
+        batch_lock = threading.Lock()
+        real_states_on = AttentionStore._states_on
+
+        def synced_states_on(
+            conn: sqlite3.Connection, identities: list[str], **kwargs: Any
+        ) -> dict[str, dict[str, Any]]:
+            with batch_lock:
+                queried_batches.append(list(identities))
+            if len(identities) == 2:
+                barrier.wait()
+            return real_states_on(conn, identities, **kwargs)
+
+        monkeypatch.setattr(AttentionStore, "_states_on", staticmethod(synced_states_on))
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(store.state_many, ["session/a", "session/missing-1"])
+            f2 = pool.submit(store.state_many, ["session/b", "session/missing-2"])
+            r1 = f1.result(timeout=5.0)
+            r2 = f2.result(timeout=5.0)
+
+        assert r1["session/a"]["unseen"] is True
+        assert r1["session/missing-1"]["unseen"] is False
+        assert r2["session/b"]["unseen"] is True
+        assert r2["session/missing-2"]["unseen"] is False
+        assert len(queried_batches) == 2
+
+        # Both disjoint misses merged into one entry; reading all four needs 0 SQL queries.
+        combined = store.state_many(
+            ["session/a", "session/b", "session/missing-1", "session/missing-2"]
+        )
+        assert len(queried_batches) == 2
+        assert combined["session/a"]["unseen"] is True
+        assert combined["session/b"]["unseen"] is True
+        assert combined["session/missing-1"]["unseen"] is False
+        assert combined["session/missing-2"]["unseen"] is False
+    finally:
+        store.close()
+
+
+def test_attention_per_store_identity_cache_is_lru_bounded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "attention.db"
+    store = AttentionStore(db_path)
+    try:
+        for idx in range(6):
+            store.publish(f"session/s{idx}", str(uuid.uuid4()), f"anc-{idx}", "complete")
+        close_read_cache(db_path)
+        monkeypatch.setattr(attn_mod, "_SNAPSHOT_IDENTITY_MAXSIZE", 4)
+
+        queried: list[list[str]] = []
+        real_states_on = AttentionStore._states_on
+
+        def spy_states_on(
+            conn: sqlite3.Connection, identities: list[str], **kwargs: Any
+        ) -> dict[str, dict[str, Any]]:
+            queried.append(list(identities))
+            return real_states_on(conn, identities, **kwargs)
+
+        monkeypatch.setattr(AttentionStore, "_states_on", staticmethod(spy_states_on))
+
+        store.state_many(["session/s0", "session/s1", "session/s2", "session/s3"])
+        store.state_many(["session/s4", "session/s5"])
+
+        path_key = os.path.abspath(os.fspath(db_path))
+        entry = attn_mod._SNAPSHOT_CACHE[path_key]
+        assert len(entry.states) == 4
+        assert list(entry.states.keys()) == ["session/s2", "session/s3", "session/s4", "session/s5"]
+
+        # Most recent 4 are cached hits (0 queries); evicted s0 triggers a 1-ID lookup.
+        store.state_many(["session/s2", "session/s3", "session/s4", "session/s5"])
+        assert len(queried) == 2
+        store.state_many(["session/s0"])
+        assert queried[-1] == ["session/s0"]
+        assert len(attn_mod._SNAPSHOT_CACHE[path_key].states) == 4
+
+        close_read_cache(db_path)
+        assert path_key not in attn_mod._SNAPSHOT_CACHE
+    finally:
+        store.close()
+
+
 def test_attention_snapshot_cache_is_bounded_and_leaves_wal_clean(tmp_path: Path) -> None:
     close_read_cache()
     try:
@@ -319,6 +439,7 @@ def test_attention_snapshot_cache_is_bounded_and_leaves_wal_clean(tmp_path: Path
         assert len(attn_mod._SNAPSHOT_CACHE) <= attn_mod._SNAPSHOT_CACHE_MAXSIZE
     finally:
         close_read_cache()
+        assert len(attn_mod._SNAPSHOT_CACHE) == 0
 
 
 # ---------------------------------------------------------------------------
