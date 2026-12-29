@@ -9928,7 +9928,9 @@ class ServingSessionHandle(SessionHandle):
         await _reconcile_asks_for_rpc(self._session)
         return "answered"
 
-    def note_operator_chat(self, text: str, surface: str, proof: str = "") -> None:
+    def note_operator_chat(
+        self, text: str, surface: str, proof: str = "", at_ms: int | None = None
+    ) -> None:
         """Tell the session the operator's latest typed chat message and proof.
 
         ``surface``/``proof`` are the runtime dispatch's verdict
@@ -9937,13 +9939,15 @@ class ServingSessionHandle(SessionHandle):
         runtime's in-memory operator capability on a local attach connection, or
         the signed app attested this exact text (``proof="app-signature"``);
         else ``""`` (which CLEARS the record — a remote, relayed, phone or
-        unproved message is the newest operator message). Probed like every
-        optional handle capability: a reduced handle is simply told nothing,
-        fail-closed.
+        unproved message is the newest operator message). ``at_ms`` is the
+        operator message's ORIGINAL wall-clock time when a LATE attestation
+        upgrades a prompt already noted (``_on_operator_message_attested``):
+        None stamps "now". Probed like every optional handle capability: a
+        reduced handle is simply told nothing, fail-closed.
         """
         note = getattr(self._session, "note_verified_operator_chat", None)
         if callable(note):
-            note(text, surface, proof)
+            note(text, surface, proof, at_ms=at_ms)
 
     def ask_minted_here(self, ask_id: str) -> bool:
         """Whether this runtime process minted ``ask_id`` (F2 Part C).

@@ -60,8 +60,10 @@ from typing import Any, Iterable, Mapping, Sequence, cast
 
 from local_operator.asks import policy, render, store
 from local_operator.asks.surfaces import (
+    CHAT,
     HUB_CONSENT_SURFACES,
     UNVERIFIED,
+    VERIFIED_CHAT_SURFACES,
     by_record,
     minted_here,
     note_minted,
@@ -2044,9 +2046,14 @@ class AskQueue:
         # ``answered_by = {"surface": …, "proof": …}``. Never read off a frame
         # here: the only caller that raises it above ``chat`` already derived
         # it from the connection (or signed-app attestation) that carried the
-        # operator's message. The legacy default (``agent``) and any unknown
-        # label stay ``chat``, which no reader treats as consent.
-        surface = by if str(by or "") != "agent" else "chat"
+        # operator's message.
+        #
+        # WHITELIST, never a pass-through: only a verified chat surface label
+        # (``VERIFIED_CHAT_SURFACES``) is recorded as given — a ``ProvenSurface``
+        # keeps its proof there — and EVERYTHING else (the legacy ``agent``
+        # default, ``None``, a typo, ``terminal``, a label from another
+        # vocabulary) records ``chat`` with no proof, which no reader trusts.
+        surface: Any = by if str(by or "") in VERIFIED_CHAT_SURFACES else CHAT
         by_map: dict[str, Any] = dict(by_record(surface))
         if message_id:
             by_map["message_id"] = str(message_id)

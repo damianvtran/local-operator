@@ -6855,14 +6855,20 @@ def _verified_chat_answer_surface(
         and int(at_ms) >= int(created_at)
     )
     sentinel = _secret_not_provided()
-    haystack = " ".join(str(text).split()).casefold()
+    whole = " ".join(str(text).split()).casefold()
     cells = [
         " ".join(str(cell).split()).casefold()
         for values in answers.values()
         for cell in (values or ())
     ]
     quoted_cells = [cell for cell in cells if cell and cell != sentinel.casefold()]
-    quoted = bool(quoted_cells) and all(cell in haystack for cell in quoted_cells)
+    # EQUALITY, never a substring (agent review round 1, R1-1): a FRAGMENT of
+    # the operator's sentence ("C", "prov", "switch to") is the model's
+    # invention, not their answer. Every non-empty, non-sentinel recorded cell
+    # must BE the operator's whole message (whitespace-collapsed, casefolded);
+    # a multi-question answer whose cells differ from the whole message fails
+    # closed to ``chat``.
+    quoted = bool(quoted_cells) and all(cell == whole for cell in quoted_cells)
     label = ask_surfaces.chat_answer_surface(
         verified_surface=surface, minted=minted_here and after_ask, quoted=quoted
     )
@@ -23613,7 +23619,7 @@ class Session:
         return _open_asks_reminder(rows, self.latest_user_message_at())
 
     def note_verified_operator_chat(
-        self, text: str, surface: str, proof: str = ""
+        self, text: str, surface: str, proof: str = "", at_ms: int | None = None
     ) -> None:
         """Remember the operator's latest typed chat message and its proof.
 
@@ -23629,6 +23635,13 @@ class Session:
           (``proof == "app-signature"``) — the signed desktop app's main
           process, for a runtime the desktop backend did NOT start
           (``RuntimeServer._attested_operator_chat`` / ``asks/app_attest``).
+
+        ``at_ms`` is the operator message's ORIGINAL wall-clock time (epoch ms)
+        when the caller knows it: a LATE attestation for a prompt already noted
+        earlier passes the prompt's arrival time, NEVER the attestation's, so
+        the ``created_at <= at_ms`` ordering guard compares the ask with when
+        the person actually typed (agent review round 1, R1-2a). ``None``
+        stamps the moment this runs.
 
         Every other prompt calls this with ``""``, which CLEARS the record: a
         remote, relayed, phone-daemon or unproved message is the newest
@@ -23646,12 +23659,12 @@ class Session:
         if not label or not str(text or "").strip():
             self._verified_operator_chat = None
             return
-        self._verified_operator_chat = (
-            label,
-            str(proof or ""),
-            str(text),
-            int(time.time() * 1000),
+        when = (
+            int(at_ms)
+            if isinstance(at_ms, (int, float)) and not isinstance(at_ms, bool)
+            else int(time.time() * 1000)
         )
+        self._verified_operator_chat = (label, str(proof or ""), str(text), when)
 
     def withdraw_ask(
         self,

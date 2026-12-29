@@ -2813,18 +2813,32 @@ def _operator_chat_surface(authority: "_ConnectionAuthority") -> str:
     return ""
 
 
-def _remember_operator_prompt(server: Any, command_id: str, text: str) -> None:
+def _bump_operator_prompt_seq(server: Any) -> int:
+    """Bump the server's prompt sequence for EVERY prompt/steer frame, any origin.
+
+    A pending late-attestation upgrade belongs to the latest operator message
+    only (agent review round 1, R1-2b). A newer prompt or steer — local,
+    attested or not, and ALSO a remote/relayed/phone-daemon one — makes the
+    older message no longer the newest, so the sequence advances here and
+    ``_on_operator_message_attested`` refuses to upgrade a prompt whose
+    sequence is no longer current.
+    """
+    seq = int(getattr(server, "_operator_chat_seq", 0)) + 1
+    server._operator_chat_seq = seq
+    return seq
+
+
+def _remember_operator_prompt(server: Any, command_id: str, text: str, seq: int) -> None:
     """Remember the latest prompt a LOCAL attach frame carried (for a late attestation).
 
     PROMPT-BEFORE-ATTESTATION ORDER: the desktop app forwards the message first
-    and attests asynchronously. The single latest local prompt — its
-    ``command_id`` (the renderer's ``request_id``), the text's sha256 digest,
-    the text and a monotonic arrival time — is all
-    ``RuntimeServer._on_operator_message_attested`` needs to tell whether a
-    late attestation names THIS message (same request, same text, inside the
-    attestation TTL). Replaced by every local attach prompt/steer, proved or
-    not; a remote/relayed/daemon frame never writes it (not an operator chat
-    on this machine).
+    and attests asynchronously. The single latest local prompt carries all
+    ``RuntimeServer._on_operator_message_attested`` needs: the ``command_id``
+    (the renderer's ``request_id``), the text's sha256 digest, the text, a
+    monotonic arrival time (the attestation TTL), the WALL-CLOCK arrival time
+    in epoch ms (R1-2a: the ``created_at <= at_ms`` guard must see when the
+    person actually typed, never the later attestation's time) and the prompt
+    sequence number (R1-2b: a newer prompt/steer of ANY origin invalidates it).
     """
     from local_operator.asks import app_attest
 
@@ -2833,6 +2847,8 @@ def _remember_operator_prompt(server: Any, command_id: str, text: str) -> None:
         app_attest.message_digest(text),
         str(text),
         time.monotonic(),
+        int(time.time() * 1000),
+        int(seq),
     )
 
 
@@ -2920,14 +2936,16 @@ def _note_operator_chat(
     """
     text_s = str(text or "")
     command = str(command_id or "")
-    if (
-        server is not None
-        and command
-        and authority.locality == "local"
-        and authority.kind == "attach"
-    ):
+    if server is not None:
         try:
-            _remember_operator_prompt(server, command, text_s)
+            seq = _bump_operator_prompt_seq(server)
+            if command and authority.locality == "local" and authority.kind == "attach":
+                _remember_operator_prompt(server, command, text_s, seq)
+            else:
+                # ANY other newest prompt/steer — a remote, relayed or phone-daemon
+                # message, or a local one with no request id to bind — invalidates
+                # a pending late-attestation upgrade for the older prompt (R1-2b).
+                server._operator_chat_prompt = None
         except Exception:  # noqa: BLE001 — never cost a prompt its turn
             logger.debug("operator chat: could not remember the prompt", exc_info=True)
     note = getattr(handle, "note_operator_chat", None)
@@ -4328,7 +4346,10 @@ class RuntimeServer:
         #: text, monotonic arrival). A late signed-app attestation for THAT
         #: message upgrades the session record (``_on_operator_message_attested``:
         #: the app forwards the message first and attests asynchronously).
-        self._operator_chat_prompt: tuple[str, str, str, float] | None = None
+        self._operator_chat_prompt: tuple[str, str, str, float, int, int] | None = None
+        #: Bumped by EVERY prompt/steer frame (all origins): a pending late
+        #: attestation upgrade is valid only while its prompt's seq is current.
+        self._operator_chat_seq: int = 0
         self._unsubscribe_events: Callable[[], None] | None = None
         # Strong references to the one event writer per subscribed client. A
         # bare create_task can be collected mid-flight, which drops frames.
@@ -5269,10 +5290,15 @@ class RuntimeServer:
             latest = getattr(self, "_operator_chat_prompt", None)
             if latest is None:
                 return
-            command, latest_digest, text, arrived = latest
+            command, latest_digest, text, arrived, wall_ms, seq = latest
             if str(session_id) != str(getattr(self._record, "session_id", "")):
                 return
             if str(request_id) != command or str(digest) != latest_digest:
+                return
+            # R1-2b: a newer prompt/steer of ANY origin arrived since — the
+            # attestation names an older message and must not upgrade anything
+            # (and is left unconsumed to expire).
+            if int(seq) != int(getattr(self, "_operator_chat_seq", 0)):
                 return
             from local_operator.asks import app_attest
             from local_operator.asks import surfaces as _surfaces
@@ -5286,7 +5312,8 @@ class RuntimeServer:
                 return
             note = getattr(getattr(self, "_handle", None), "note_operator_chat", None)
             if callable(note):
-                note(text, "desktop", _surfaces.APP_SIGNATURE_PROOF)
+                # R1-2a: the ORIGINAL prompt's wall-clock time, never now.
+                note(text, "desktop", _surfaces.APP_SIGNATURE_PROOF, at_ms=int(wall_ms))
         except Exception:  # noqa: BLE001 — a callback never breaks the attest path
             logger.debug("operator chat: could not upgrade from attestation", exc_info=True)
 

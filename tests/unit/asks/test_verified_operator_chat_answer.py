@@ -62,7 +62,7 @@ def _authority(**overrides: Any) -> _ConnectionAuthority:
 # -- the surface rule ---------------------------------------------------------
 
 
-@pytest.mark.parametrize("surface", ["desktop", "tui", "terminal"])
+@pytest.mark.parametrize("surface", ["desktop", "tui"])
 def test_a_verified_local_chat_answer_takes_the_connection_surface(surface: str) -> None:
     assert (
         surfaces.chat_answer_surface(verified_surface=surface, minted=True, quoted=True)
@@ -82,6 +82,7 @@ def test_a_verified_local_chat_answer_takes_the_connection_surface(surface: str)
         ("unknown", True, True),
         ("mirror", True, True),
         ("unverified", True, True),
+        ("terminal", True, True),  # never produced on the verified chat path (R1-4)
     ],
 )
 def test_every_other_chat_answer_stays_chat(
@@ -538,15 +539,15 @@ def _withdraw(session: Session, queue: Any, answers: dict[str, list[str]]) -> st
 def test_a_typed_desktop_chat_answer_settles_as_the_verified_desktop_surface() -> None:
     queue = _RecordingQueue()
     session = _session(queue)
-    session.note_verified_operator_chat(
-        "Switch to C — new related parties at normal screening price; linking free",
-        "desktop",
-    )
+    message = "Switch to C — new related parties at normal screening price; linking free"
+    session.note_verified_operator_chat(message, "desktop")
     assert (
         _withdraw(
             session,
             queue,
-            {"business-lookup-related-party-price-gap": ["switch to C"]},
+            # The recorded cell IS the operator's whole message (whitespace
+            # collapsed, casefolded) — equality, not a substring (R1-1).
+            {"business-lookup-related-party-price-gap": [message.casefold()]},
         )
         == "desktop"
     )
@@ -762,7 +763,9 @@ def _chat_server(
     """A bare RuntimeServer namespace carrying the real dispatch hooks' state."""
 
     class _Handle:
-        def note_operator_chat(self, text: str, surface: str, proof: str = "") -> None:
+        def note_operator_chat(
+            self, text: str, surface: str, proof: str = "", at_ms: int | None = None
+        ) -> None:
             notes.append((text, surface, proof))
 
         async def prompt(self, text: str, **fields: Any) -> str:
@@ -773,6 +776,7 @@ def _chat_server(
     server._attest = types.SimpleNamespace(session_id="s1", table=table)
     server._record = types.SimpleNamespace(session_id="s1")
     server._operator_chat_prompt = None
+    server._operator_chat_seq = 0
     return server
 
 
@@ -927,6 +931,8 @@ async def test_wrong_digest_stays_chat_attestation_before_prompt() -> None:
         message_digest("other words"),
         "other words",
         time.monotonic(),
+        int(time.time() * 1000),
+        server._operator_chat_seq,
     )
     server._on_operator_message_attested("s1", "11111111-1111-4111-8111-111111111111", message_digest("the attested words"))
     assert notes[-1] == ("other words", "", "")
@@ -940,7 +946,14 @@ def test_the_upgrade_callback_ignores_another_session_and_an_expired_prompt() ->
     table.record(
         "s1", "11111111-1111-4111-8111-111111111111", app_attest.MESSAGE_ACT, {app_attest.MESSAGE_DIGEST_KEY: [digest]}, []
     )
-    server._operator_chat_prompt = ("11111111-1111-4111-8111-111111111111", digest, "yes", time.monotonic())
+    server._operator_chat_prompt = (
+        "11111111-1111-4111-8111-111111111111",
+        digest,
+        "yes",
+        time.monotonic(),
+        int(time.time() * 1000),
+        server._operator_chat_seq,
+    )
     server._on_operator_message_attested("other", "11111111-1111-4111-8111-111111111111", digest)  # another session
     assert notes == []
     server._operator_chat_prompt = (
@@ -948,7 +961,145 @@ def test_the_upgrade_callback_ignores_another_session_and_an_expired_prompt() ->
         digest,
         "yes",
         time.monotonic() - app_attest.ATTESTATION_TTL_S - 1.0,
+        int(time.time() * 1000),
+        server._operator_chat_seq,
     )
     server._on_operator_message_attested("s1", "11111111-1111-4111-8111-111111111111", digest)  # too old
     assert notes == []
     assert table.consume_message("s1", "11111111-1111-4111-8111-111111111111", digest) is True
+
+
+# -- agent review round 1: equality quoting, original wall-clock, sequence ----
+
+
+def test_a_fragment_of_the_operators_message_is_not_their_answer() -> None:
+    """R1-1: a substring ("C", "prov", "I approve") or a superstring is the
+    model's invention, not the operator's answer; only the whole message counts."""
+    queue = _RecordingQueue()
+    session = _session(queue)
+    session.note_verified_operator_chat("I approve C", "desktop")
+    for fragment in ("C", "c", "I approve", "I approv", "prov", "I approve C now", "C please", "yes"):
+        assert _withdraw(session, queue, {"q0": [fragment]}) == "chat", fragment
+    # The whole message (whitespace collapsed, casefolded) is the operator's answer.
+    assert _withdraw(session, queue, {"q0": ["  i   approve c "]}) == "desktop"
+
+
+def test_multi_question_cells_that_differ_from_the_whole_message_stay_chat() -> None:
+    """R1-1: a multi-cell answer whose cells are fragments of the message fails
+    closed to chat; every cell must BE the whole operator message."""
+    queue = _RecordingQueue()
+    session = _session(queue)
+    message = "B for lookup, C for screening"
+    session.note_verified_operator_chat(message, "desktop")
+    assert _withdraw(session, queue, {"q0": ["B for lookup"], "q1": ["C for screening"]}) == "chat"
+    same = {"q0": [message], "q1": [message]}
+    assert _withdraw(session, queue, same) == "desktop"
+
+
+class _SessionHandle:
+    """A serving-handle double that drives the REAL Session record."""
+
+    def __init__(self, session: Session) -> None:
+        self.session = session
+
+    def note_operator_chat(
+        self, text: str, surface: str, proof: str = "", at_ms: int | None = None
+    ) -> None:
+        self.session.note_verified_operator_chat(text, surface, proof, at_ms=at_ms)
+
+    async def prompt(self, text: str, **fields: Any) -> str:
+        return "admitted"
+
+
+@pytest.mark.asyncio
+async def test_a_late_attestation_carries_the_prompts_own_wall_time_not_now(
+    tmp_path: Path,
+) -> None:
+    """R1-2a: the upgrade notes the ORIGINAL prompt's wall-clock arrival time.
+
+    An ask created AFTER the operator's message (but before the late
+    attestation arrived) stays chat: the attestation's own arrival must not
+    satisfy ``created_at <= at_ms``."""
+    queue: AskQueue = _queue(tmp_path, FakeSession())
+    ask_id = str(
+        queue.enqueue([{"id": "q0", "question": "Which? (0)", "options": []}], None)["details"]["ask_id"]
+    )
+    created_at = int(queue.find(ask_id)["created_at"])
+    text = "I approve C"
+    digest = message_digest(text)
+    command = "11111111-1111-4111-8111-111111111111"
+    session = _session(queue)
+
+    table = AttestationTable()
+    table.record("s1", command, app_attest.MESSAGE_ACT, {app_attest.MESSAGE_DIGEST_KEY: [digest]}, [])
+    server = RuntimeServer.__new__(RuntimeServer)
+    server._handle = _SessionHandle(session)
+    server._attest = types.SimpleNamespace(session_id="s1", table=table)
+    server._record = types.SimpleNamespace(session_id="s1")
+    server._operator_chat_prompt = (command, digest, text, time.monotonic(), created_at - 5000, 7)
+    server._operator_chat_seq = 7
+
+    server._on_operator_message_attested("s1", command, digest)
+
+    assert session._verified_operator_chat is not None
+    assert session._verified_operator_chat[:3] == ("desktop", "app-signature", text)
+    assert session._verified_operator_chat[3] == created_at - 5000  # the prompt's time, not now
+    outcome = session.withdraw_ask(ask_id, reason="answered_in_chat", answers={"q0": [text]})
+    assert outcome["ok"] is True, outcome
+    record = queue.find(ask_id)
+    assert record is not None and record["answered_by"] == {"surface": "chat"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"locality": "remote"},  # relayed / mesh
+        {"kind": "daemon", "input_surface": "mobile"},  # the phone daemon
+    ],
+)
+async def test_a_newer_remote_or_daemon_prompt_invalidates_a_pending_upgrade(
+    overrides: dict[str, Any],
+) -> None:
+    """R1-2b: ANY newer prompt/steer — even a remote or phone-daemon one —
+    makes the older operator message no longer the newest: its pending late
+    attestation must NOT upgrade the session record and must NOT be consumed."""
+    table = AttestationTable()
+    command = "11111111-1111-4111-8111-111111111111"
+    text = "I approve C"
+    digest = message_digest(text)
+    session = _session(_RecordingQueue())
+    server = RuntimeServer.__new__(RuntimeServer)
+    server._handle = _SessionHandle(session)
+    server._attest = types.SimpleNamespace(session_id="s1", table=table)
+    server._record = types.SimpleNamespace(session_id="s1")
+    server._operator_chat_prompt = None
+    server._operator_chat_seq = 0
+
+    # The operator's own (capability-proved) local prompt arrives first.
+    await RuntimeServer._dispatch(
+        server,
+        "prompt",
+        {"op": "prompt", "text": text, "command_id": command},
+        _authority(operator_proved=True),
+    )
+    assert session._verified_operator_chat is not None
+    assert server._operator_chat_prompt is not None
+
+    # A NEWER prompt from another origin arrives before the attestation does.
+    await RuntimeServer._dispatch(
+        server,
+        "prompt",
+        {"op": "prompt", "text": "hey from elsewhere", "command_id": "22222222-2222-4222-8222-222222222222"},
+        _authority(operator_proved=True, **overrides),
+    )
+    assert session._verified_operator_chat is None  # the newer message cleared it
+    assert server._operator_chat_prompt is None
+
+    # The late attestation for the OLDER request names nothing latest: no
+    # upgrade, and the row is left unconsumed to expire.
+    service = _message_service(server, table)
+    reply = await service._frame_inner(b"tok", json.dumps(_message_frame(command, digest)).encode())
+    assert reply == {"ok": True}
+    assert session._verified_operator_chat is None
+    assert table.consume_message("s1", command, digest) is True

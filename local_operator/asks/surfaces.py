@@ -93,12 +93,15 @@ PHONE = "phone"
 #: model putting words on the record is never the operator's own consent.
 CHAT = "chat"
 
-#: The connection surfaces a VERIFIED local chat message may lend to a chat
-#: answer (:func:`chat_answer_surface`). Exactly the local operator surfaces the
-#: server's auth-time classification can name for an ``attach`` dial;
-#: ``mobile``/``remote``/``unknown`` are excluded (a phone, a relayed hop, or a
-#: connection that proved nothing).
-VERIFIED_CHAT_SURFACES = frozenset({"desktop", "tui", "terminal"})
+#: The surfaces a VERIFIED local chat message may lend to a chat answer
+#: (:func:`chat_answer_surface`). Exactly the two labels the runtime's own
+#: verdicts can produce for a proved local attach prompt: ``desktop`` (a
+#: desktop-classified attach, and the label the signed-app attestation gives)
+#: and ``tui`` (every other attach — the attached pane/TUI dock). ``terminal``
+#: is never produced on this path (no in-process terminal prompt is attested
+#: or capability-proved here), and ``mobile``/``remote``/``unknown`` are
+#: excluded (a phone, a relayed hop, or a connection that proved nothing).
+VERIFIED_CHAT_SURFACES = frozenset({"desktop", "tui"})
 
 #: Labels the profile-trust classifier counts as a person's consent. ``tui`` and
 #: ``desktop`` are sound ONLY because :func:`stamp_answer_surface` is the sole
@@ -136,9 +139,10 @@ def chat_answer_surface(*, verified_surface: str, minted: bool, quoted: bool) ->
     otherwise:
 
     * ``verified_surface`` is the surface of the connection whose prompt frame
-      PROVED the runtime's operator capability (a LOCAL ``desktop``/``tui``
-      ``attach`` dial, server-classified at auth time — never the frame's own
-      ``by``, and never a relayed, phone or unproved dial);
+      PROVED the runtime's operator capability (a LOCAL ``attach`` dial the
+      server classified as ``desktop`` or ``tui`` — never the frame's own
+      ``by``, and never a relayed, phone or unproved dial), or ``desktop``
+      from a single-use signed-app attestation of this exact message;
     * ``minted`` is the Part C rule (:func:`minted_here`): this runtime process
       minted the ask, so whoever started the runtime cannot answer an inherited
       question with its capability;
