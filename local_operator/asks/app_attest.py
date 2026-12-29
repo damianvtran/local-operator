@@ -214,6 +214,43 @@ OP_TO_ACT = {
     "ask_dismiss": "dismiss",
 }
 
+#: The table ``act`` of a signed-app attestation of the operator's OWN CHAT
+#: MESSAGE (the ``operator_message_attest`` frame). The row's TARGET is the
+#: renderer's ``request_id`` — which the desktop route forwards as the runtime
+#: prompt/steer frame's ``command_id`` — and the row's answers carry the
+#: message text's sha256 under :data:`MESSAGE_DIGEST_KEY`. Spent single-use by
+#: the prompt/steer frame that carries BOTH that ``command_id`` and that exact
+#: text (``AttestationTable.consume_message``): the binding names one specific
+#: message (a second message, even with identical words, has its own
+#: request_id), so a runtime the desktop backend did not start can still
+#: record the operator's typed answer as their word.
+MESSAGE_ACT = "message"
+MESSAGE_DIGEST_KEY = "sha256"
+
+
+def message_digest(text: str) -> str:
+    """The sha256 hex (lowercase) of the exact UTF-8 chat message text.
+
+    The ONE spelling both ends hash with: the signed app's main process sends it
+    in an ``operator_message_attest`` frame, and the runtime recomputes it over
+    the prompt frame's ``text`` to spend the row. Any drift here (encoding, a
+    stripped newline) fails closed — the row is simply never consumed.
+    """
+    return hashlib.sha256(str(text).encode("utf-8")).hexdigest()
+
+
+def _message_row_digest(row: Any) -> str:
+    """The sha256 a validated ``operator_message_attest`` row carries, or ``""``."""
+    answers = getattr(row, "answers", None)
+    raw = answers.get(MESSAGE_DIGEST_KEY) if isinstance(answers, Mapping) else None
+    if isinstance(raw, (list, tuple)) and raw:
+        return str(raw[0])
+    return ""
+
+
+#: 64 lowercase hex digits: the only ``text_sha256`` an attestation frame accepts.
+_HEX64 = frozenset("0123456789abcdef")
+
 
 def supported() -> bool:
     """Whether this host can attest at all: macOS with Security.framework."""
@@ -887,6 +924,38 @@ class AttestationTable:
                 self._rows.pop(key, None)
             return hit is not None
 
+    def consume_message(self, session_id: str, request_id: str, digest: str) -> bool:
+        """Spend ONE app attestation for the chat message ``(request_id, digest)``.
+
+        BOTH must match: the row is keyed by ``(session_id, request_id,
+        ``message``)`` and carries the attested digest, so a wrong request_id
+        and a wrong digest each consume NOTHING — a second message with the
+        same words (a different request_id) cannot spend this row, and a frame
+        that quotes other words cannot either. Single-use and TTL as
+        :meth:`consume`: the newest unexpired matching row is spent, and an
+        expired row is dropped here.
+        """
+        key = (str(session_id), str(request_id), MESSAGE_ACT)
+        want = normalize_answers({MESSAGE_DIGEST_KEY: [str(digest)]})
+        now = self.clock()
+        with self._lock:
+            pending = self._rows.get(key)
+            if not pending:
+                return False
+            live = deque((p for p in pending if p.expires_at > now), maxlen=MAX_PENDING_PER_ASK)
+            hit = None
+            for candidate in reversed(live):
+                if candidate.answers == want:
+                    hit = candidate
+                    break
+            if hit is not None:
+                live.remove(hit)
+            if live:
+                self._rows[key] = live
+            else:
+                self._rows.pop(key, None)
+            return hit is not None
+
     def discard(self, scope: str, target_prefix: str) -> int:
         """Drop every pending row under ``scope`` whose target starts with the prefix.
 
@@ -961,19 +1030,29 @@ class AttestService:
         token_of: Callable[[socket.socket], bytes] = peer_audit_token,
         validator: FrameValidator | None = None,
         admitting: Callable[[], bool] | None = None,
+        on_message_attested: Callable[[str, str, str], None] | None = None,
     ) -> None:
         # ``session_id`` doubles as the LISTENER NAME (``<name>.sock``): a runtime
         # passes its session id; a non-session consumer (``lop serve``'s mesh-pairing
         # listener) passes its own fixed name together with its own ``validator``.
         self.session_id = session_id
-        #: How a frame becomes a table row. ``None`` is the original ask contract
-        #: (``op == "ask_attest"`` for THIS session), byte-for-byte as before; the
-        #: generalisation exists so a second consumer reuses the verifier, the
+        #: How a frame becomes a table row. ``None`` is the SESSION contract
+        #: (``asks/app_attest``: ``ask_attest`` byte-for-byte as before, plus the
+        #: signed app's ``operator_message_attest`` for the operator's chat text);
+        #: the generalisation exists so a second consumer reuses the verifier, the
         #: socket discipline and the single-use table rather than copying them.
-        self._validator: FrameValidator = validator or self._ask_frame
+        self._validator: FrameValidator = validator or self._session_frame
         self.table = table or AttestationTable()
         self._verifier: PeerVerifier = verifier or AppAttestVerifier()
         self._token_of = token_of
+        #: Called with ``(session_id, request_id, digest)`` right after an
+        #: ``operator_message_attest`` row is recorded (``_frame_inner``), on
+        #: the event-loop thread. The runtime uses it for the
+        #: PROMPT-BEFORE-ATTESTATION order: the desktop app forwards the
+        #: message first and attests asynchronously, so a prompt already seen
+        #: is upgraded here when the attestation names that same message. Any
+        #: raise is swallowed — a callback must never fail the attest.
+        self._on_message_attested = on_message_attested
         self._server: asyncio.AbstractServer | None = None
         self._connections = 0
         # A warm socket is not work; verification and a frame's reply are.
@@ -1124,7 +1203,69 @@ class AttestService:
             logger.info("attest: peer=%s verdict=refused reason=%s", verdict.pid, verdict.reason)
             return {"ok": False, "reason": f"peer:{verdict.reason}"}
         self.table.record(row.scope, row.target, row.act, row.answers, row.images, row.reason)
+        if row.act == MESSAGE_ACT and self._on_message_attested is not None:
+            # AFTER the record, so the callback may spend the row through
+            # ``consume_message`` (prompt-before-attestation order: the prompt
+            # already reached the runtime and is upgraded for this message).
+            try:
+                digest = _message_row_digest(row)
+                if digest:
+                    self._on_message_attested(row.scope, row.target, digest)
+            except Exception:  # noqa: BLE001 — a callback never fails the attest
+                logger.debug("attest: on_message_attested raised", exc_info=True)
         return {"ok": True}
+
+    def _session_frame(self, frame: dict[str, Any]) -> AttestedRow | str:
+        """The session listener's frame set: ``ask_attest`` plus chat-message attestation.
+
+        ``ask_attest`` is validated by :meth:`_ask_frame` — its contract is
+        byte-identical (same ops, same refusals). The one addition is the signed
+        app's ``operator_message_attest``: the operator's own chat message text,
+        bound by its sha256 digest, so a runtime the desktop backend did not
+        start can still prove the typed answer is the operator's.
+        """
+        if frame.get("op") == "operator_message_attest":
+            return self._message_frame(frame)
+        return self._ask_frame(frame)
+
+    def _message_frame(self, frame: dict[str, Any]) -> AttestedRow | str:
+        """The ``operator_message_attest`` frame: one renderer message, attested.
+
+        Shape only (the peer is re-verified per frame by ``_frame_inner``): the
+        op, THIS session, a non-empty ``request_id`` (<=128 chars, the
+        renderer's id the desktop route forwards as the prompt frame's
+        ``command_id``) and a 64-lowercase-hex ``text_sha256``. The row keys on
+        that request_id, ``act="message"``, with the digest in its answers and
+        no images or reason: the runtime spends it only for the prompt that
+        carries BOTH that ``command_id`` and that exact text.
+        """
+        if frame.get("op") != "operator_message_attest":
+            return "bad-op"
+        if str(frame.get("session_id") or "") != self.session_id:
+            return "wrong-session"
+        request_id = frame.get("request_id")
+        if (
+            not isinstance(request_id, str)
+            or not request_id
+            or len(request_id) > 128
+            or not request_id.strip()
+        ):
+            return "bad-frame"
+        digest = frame.get("text_sha256")
+        if (
+            not isinstance(digest, str)
+            or len(digest) != 64
+            or any(ch not in _HEX64 for ch in digest)
+        ):
+            return "bad-frame"
+        return AttestedRow(
+            self.session_id,
+            request_id,
+            MESSAGE_ACT,
+            {MESSAGE_DIGEST_KEY: [digest]},
+            [],
+            "",
+        )
 
     def _ask_frame(self, frame: dict[str, Any]) -> AttestedRow | str:
         """The original ``ask_attest`` contract (#4132), as a :data:`FrameValidator`."""

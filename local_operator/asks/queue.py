@@ -2036,7 +2036,18 @@ class AskQueue:
             for qid, values in cells.items()
             if qid not in secret_ids and not any(text.strip() for text in values)
         )
-        by_map: dict[str, Any] = {"surface": "chat"}
+        # ``by`` is the SURFACE the caller proved for the chat message this
+        # answer quotes (``asks/surfaces.chat_answer_surface``: a verified
+        # local operator surface, or ``chat``), carried as a ``ProvenSurface``
+        # when the proof is named (``app-signature``) — the SAME ``by_record``
+        # a wire answer persists, so the row records
+        # ``answered_by = {"surface": …, "proof": …}``. Never read off a frame
+        # here: the only caller that raises it above ``chat`` already derived
+        # it from the connection (or signed-app attestation) that carried the
+        # operator's message. The legacy default (``agent``) and any unknown
+        # label stay ``chat``, which no reader treats as consent.
+        surface = by if str(by or "") != "agent" else "chat"
+        by_map: dict[str, Any] = dict(by_record(surface))
         if message_id:
             by_map["message_id"] = str(message_id)
         payload = {

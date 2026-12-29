@@ -89,8 +89,8 @@ from local_operator.asks import answer_proof
 from local_operator.asks.store import parse_mirror_request_id
 from local_operator.asks.surfaces import StampedReceipt, stamp_answer_surface
 from local_operator.harness.approval import (
-    ASK_ANSWER_OPS,
     AUTHORITY_OPS,
+    OPERATOR_PROOF_OPS,
     admit_increasing,
     frame_authority,
     handshake_proof,
@@ -2692,8 +2692,9 @@ class _ConnectionAuthority:
     peer: Mapping[str, Any] = field(default_factory=dict)
     #: Whether THIS frame proved the operator capability for THIS connection
     #: (``request_proof_ok``). Computed by the reader that holds the connection
-    #: (``_dispatch_with_authority``), only for :data:`ASK_ANSWER_OPS`, and read
-    #: only to stamp an ask answer's surface. ``False`` by default, so a direct
+    #: (``_dispatch_with_authority``), only for :data:`OPERATOR_PROOF_OPS` (the
+    #: ask answers and the operator's own chat ``prompt``/``steer``), and read
+    #: only to stamp a surface label. ``False`` by default, so a direct
     #: ``_dispatch`` with no connection records a non-consent label.
     operator_proved: bool = False
     #: The connection's server-decided surface (``desktop``/``terminal``) and
@@ -2786,6 +2787,160 @@ def _input_surface_for(*, declared_origin: str, kind: str, locality: str, surfac
     if kind == "attach":
         return "tui"
     return "unknown"
+
+
+def _operator_chat_surface(authority: "_ConnectionAuthority") -> str:
+    """The surface a PROVED local operator chat prompt may lend an answer.
+
+    ``""`` unless THIS frame carried the runtime's in-memory operator
+    capability on a LOCAL ``attach`` connection the server classified as
+    ``desktop`` or ``tui`` (``_input_surface_for``). That is the one proof
+    ``asks/surfaces.stamp_answer_surface`` accepts for a wire answer, so a
+    chat message typed on the operator's own desktop/TUI connection settles
+    an open ask as the operator's word exactly as a card answer would
+    (``asks/surfaces.chat_answer_surface``). A relayed/remote frame, the
+    phone daemon (``kind == "daemon"``), a non-attach dial and any unproved
+    local dial all read ``""`` — fail-closed, and never the frame's own
+    ``by``/``surface``.
+    """
+    if (
+        authority.locality == "local"
+        and authority.kind == "attach"
+        and authority.operator_proved
+        and authority.input_surface in ("desktop", "tui")
+    ):
+        return authority.input_surface
+    return ""
+
+
+def _remember_operator_prompt(server: Any, command_id: str, text: str) -> None:
+    """Remember the latest prompt a LOCAL attach frame carried (for a late attestation).
+
+    PROMPT-BEFORE-ATTESTATION ORDER: the desktop app forwards the message first
+    and attests asynchronously. The single latest local prompt — its
+    ``command_id`` (the renderer's ``request_id``), the text's sha256 digest,
+    the text and a monotonic arrival time — is all
+    ``RuntimeServer._on_operator_message_attested`` needs to tell whether a
+    late attestation names THIS message (same request, same text, inside the
+    attestation TTL). Replaced by every local attach prompt/steer, proved or
+    not; a remote/relayed/daemon frame never writes it (not an operator chat
+    on this machine).
+    """
+    from local_operator.asks import app_attest
+
+    server._operator_chat_prompt = (
+        str(command_id),
+        app_attest.message_digest(text),
+        str(text),
+        time.monotonic(),
+    )
+
+
+def _attested_operator_chat(
+    server: Any, text: str, authority: "_ConnectionAuthority", command_id: str = ""
+) -> tuple[str, str]:
+    """``(surface, proof)`` for a SIGNED-APP attestation of this exact message.
+
+    The second prompt-free proof, for the runtime the desktop backend did NOT
+    start (incident a-6159: the desktop app's connection has no capability, so
+    :func:`_operator_chat_surface` reads ``""``). The signed app's main
+    process dials this runtime's attest socket and attests one renderer message
+    by its ``request_id`` and the sha256 of its text (``asks/app_attest``: the
+    ``operator_message_attest`` frame; the desktop route forwards that same
+    ``request_id`` as the prompt frame's ``command_id``). A prompt whose
+    ``command_id`` AND text match a live row earns the ``desktop`` label with
+    ``proof="app-signature"`` (``asks/surfaces.APP_SIGNATURE_PROOF``).
+
+    ORDERING (the same discipline as ``_stamp_ask_answer``'s attested
+    callable): only a LOCAL ``attach`` frame whose server-classified surface is
+    ``desktop``/``tui`` may CONSUME an attestation, so a relayed, phone-daemon
+    or other non-attach frame can neither use one nor burn it. A frame with no
+    ``command_id``, or one whose ``command_id`` or text does not match the row,
+    consumes nothing.
+    """
+    if not (authority.locality == "local" and authority.kind == "attach"):
+        return "", ""
+    if authority.input_surface not in ("desktop", "tui"):
+        return "", ""
+    request_id = str(command_id or "")
+    if not request_id:
+        # No renderer request to bind the attestation to: nothing can match it.
+        return "", ""
+    attest = getattr(server, "_attest", None)
+    if attest is None:
+        return "", ""
+    from local_operator.asks import app_attest
+    from local_operator.asks import surfaces as _surfaces
+
+    try:
+        consumed = bool(
+            attest.table.consume_message(
+                attest.session_id, request_id, app_attest.message_digest(text)
+            )
+        )
+    except Exception:  # noqa: BLE001 — a malformed row or state is unattested
+        logger.debug("attest: consume_message raised", exc_info=True)
+        return "", ""
+    if not consumed:
+        return "", ""
+    return "desktop", _surfaces.APP_SIGNATURE_PROOF
+
+
+def _note_operator_chat(
+    handle: Any,
+    text: Any,
+    authority: "_ConnectionAuthority",
+    server: Any = None,
+    command_id: str = "",
+) -> None:
+    """Hand the session the proof (or its absence) for one prompt/steer frame.
+
+    Two prompt-free proofs, both derived from THIS frame and the server's own
+    state (never from anything the frame says about itself), in either arrival
+    order against the signed app's attestation:
+
+    * the in-memory operator-capability proof on a local ``desktop``/``tui``
+      attach (:func:`_operator_chat_surface`) — the process that started the
+      runtime;
+    * a single-use signed-app attestation of THIS message
+      (:func:`_attested_operator_chat`, attestation-before-prompt) — the signed
+      desktop app's main process, for a runtime the desktop backend did not
+      start.
+
+    Every local attach prompt/steer with a ``command_id`` is ALSO remembered on
+    the server (:func:`_remember_operator_prompt`) so an attestation arriving
+    AFTER the prompt can still upgrade it
+    (``RuntimeServer._on_operator_message_attested``).
+
+    Probed like every optional handle capability: a reduced handle or a test
+    double without ``note_operator_chat`` is told nothing, and the session's
+    record then stays/reads unverified (fail-closed). An empty surface is
+    passed for an unproved message so it CLEARS any earlier verified one: the
+    newest operator message is the only one a chat answer may quote.
+    """
+    text_s = str(text or "")
+    command = str(command_id or "")
+    if (
+        server is not None
+        and command
+        and authority.locality == "local"
+        and authority.kind == "attach"
+    ):
+        try:
+            _remember_operator_prompt(server, command, text_s)
+        except Exception:  # noqa: BLE001 — never cost a prompt its turn
+            logger.debug("operator chat: could not remember the prompt", exc_info=True)
+    note = getattr(handle, "note_operator_chat", None)
+    if not callable(note):
+        return
+    surface, proof = "", ""
+    try:
+        surface = _operator_chat_surface(authority)
+        if not surface and server is not None:
+            surface, proof = _attested_operator_chat(server, text_s, authority, command)
+        note(text_s, surface, proof)
+    except Exception:  # noqa: BLE001 — never cost a prompt its turn
+        logger.debug("operator chat: could not note the surface", exc_info=True)
 
 
 def _note_answer_surface(
@@ -4169,6 +4324,11 @@ class RuntimeServer:
         #: of ``_dispatch`` through ``getattr`` so test rigs that build a bare
         #: namespace in place of a server keep working.
         self._attest: Any = None
+        #: The latest LOCAL attach prompt/steer frame: (command_id, sha256(text),
+        #: text, monotonic arrival). A late signed-app attestation for THAT
+        #: message upgrades the session record (``_on_operator_message_attested``:
+        #: the app forwards the message first and attests asynchronously).
+        self._operator_chat_prompt: tuple[str, str, str, float] | None = None
         self._unsubscribe_events: Callable[[], None] | None = None
         # Strong references to the one event writer per subscribed client. A
         # bare create_task can be collected mid-flight, which drops frames.
@@ -5085,6 +5245,51 @@ class RuntimeServer:
         finally:
             loop.close()
 
+    def _on_operator_message_attested(
+        self, session_id: str, request_id: str, digest: str
+    ) -> None:
+        """A signed app just attested one operator chat message (possibly late).
+
+        PROMPT-BEFORE-ATTESTATION ORDER: the desktop app forwards the message
+        at once and attests asynchronously, so by the time this runs (from
+        ``AttestService._frame_inner``, on the event loop) ``_dispatch`` may
+        already have seen the prompt. Upgrade ONLY when the row names the SAME
+        message the latest local operator prompt carried: same session, same
+        ``command_id``/``request_id``, same text digest, and that prompt arrived
+        within the attestation TTL. The row is then spent single-use
+        (``consume_message``) and the handle is told the surface and proof for
+        that exact text.
+
+        A late attestation for an older request, or one that does not match the
+        latest prompt, is left alone — NEVER consumed: it may belong to a
+        prompt that has not arrived yet (then ``_attested_operator_chat`` spends
+        it), and otherwise it simply expires.
+        """
+        try:
+            latest = getattr(self, "_operator_chat_prompt", None)
+            if latest is None:
+                return
+            command, latest_digest, text, arrived = latest
+            if str(session_id) != str(getattr(self._record, "session_id", "")):
+                return
+            if str(request_id) != command or str(digest) != latest_digest:
+                return
+            from local_operator.asks import app_attest
+            from local_operator.asks import surfaces as _surfaces
+
+            if time.monotonic() - float(arrived) > app_attest.ATTESTATION_TTL_S:
+                return
+            attest = getattr(self, "_attest", None)
+            if attest is None:
+                return
+            if not attest.table.consume_message(session_id, request_id, digest):
+                return
+            note = getattr(getattr(self, "_handle", None), "note_operator_chat", None)
+            if callable(note):
+                note(text, "desktop", _surfaces.APP_SIGNATURE_PROOF)
+        except Exception:  # noqa: BLE001 — a callback never breaks the attest path
+            logger.debug("operator chat: could not upgrade from attestation", exc_info=True)
+
     async def _start_attest_listener(self) -> None:
         """Bind ``<config>/run/attest/<session_id>.sock`` on macOS (F2)."""
         # Bind ``<config>/run/attest/<session_id>.sock`` on macOS (F2).
@@ -5101,7 +5306,14 @@ class RuntimeServer:
         try:
             from local_operator.session.runtime.registry import run_dir
 
-            service = app_attest.AttestService(str(self._record.session_id))
+            # ``getattr``: a bare-namespace test rig driving this method carries
+            # no callback, and then the prompt-before-attestation upgrade is
+            # simply absent (the attestation-before-prompt consume still works).
+            callback = getattr(self, "_on_operator_message_attested", None)
+            service = app_attest.AttestService(
+                str(self._record.session_id),
+                on_message_attested=callback if callable(callback) else None,
+            )
             attest_dir = run_dir(self._config_root, app_attest.ATTEST_RUN_DIRNAME)
             if await service.start(attest_dir) is not None:
                 self._attest = service
@@ -10809,7 +11021,7 @@ class RuntimeServer:
             # records is read by the guard as operator consent, so whether this
             # frame proved the capability travels down as a value, exactly like
             # locality: ``_dispatch`` holds no ``conn`` and must not.
-            proved = op in ASK_ANSWER_OPS and request_proof_ok(
+            proved = op in OPERATOR_PROOF_OPS and request_proof_ok(
                 supplied=frame.get("operator_cap"),
                 held=self._operator_cap,
                 client_nonce=conn.operator_nonce,
@@ -11078,6 +11290,9 @@ class RuntimeServer:
                 "tui",
             }:
                 fields["inline_ui"] = authority.inline_ui and frame.get("inline_ui") is True
+            _note_operator_chat(
+                h, frame.get("text"), authority, self, str(frame.get("command_id") or "")
+            )
             receipt = await h.prompt(frame["text"], **fields)
             if not honours_wait:
                 return receipt
@@ -11155,6 +11370,9 @@ class RuntimeServer:
                 "tui",
             }:
                 fields["inline_ui"] = authority.inline_ui and frame.get("inline_ui") is True
+            _note_operator_chat(
+                h, frame.get("text"), authority, self, str(frame.get("command_id") or "")
+            )
             return await h.steer(frame["text"], **fields)
         if op == "abort":
             # The person's stop button on every surface, and the only sender that
