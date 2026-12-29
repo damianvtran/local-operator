@@ -3019,6 +3019,15 @@ class DesktopSessionBridge:
         #: dial in flight and its settle publishes no redundant cold
         #: ``frontend.replace``.
         self._read_attach_ownerless_task: asyncio.Task[bool] | None = None
+        #: Pending read-attach grace waits for opens that carry an
+        #: ``OpenFrameTiming`` (the ``/events`` first frame). ``acquire`` starts
+        #: the bounded wait as its own task and the open's first ``snapshot``
+        #: joins it inside the parallel-read gather, so the grace overlaps the
+        #: history/attention reads instead of running serially before them (see
+        #: :meth:`_await_open_attach_gate`). Keyed by the request's own timing
+        #: carrier, so concurrent opens on one bridge never await each other's
+        #: grace; the entry is dropped when the gate finishes.
+        self._open_attach_gates: dict[OpenFrameTiming, asyncio.Task[None]] = {}
         #: Durable watermark of the earliest cold local snapshot served before
         #: the current facade finished binding; drained into a single bounded
         #: ``HistoryDeltaEvent`` on ``cold: true -> false``.
@@ -3411,6 +3420,14 @@ class DesktopSessionBridge:
         before, and a busy one answers cold at once while the attach carries on
         behind the paint and announces its outcome as a ``frontend.replace``
         (see :meth:`_read_attach_settled`).
+
+        For the ``/events`` open (the caller that passes ``open_timing``) that
+        bounded wait runs as the bridge's gate task and ``snapshot`` joins it
+        inside its parallel-read gather, so it overlaps the history/attention
+        reads instead of preceding them serially; the frame is still captured
+        only after the gate (or the attach) settles, so the grace and the
+        live-first-frame property are unchanged. Traced opens and every other
+        read route keep the inline wait.
         """
         tracing = open_trace.enabled()
         trace_id = uuid.uuid4().hex if tracing else None
@@ -3582,6 +3599,7 @@ class DesktopSessionBridge:
                 built_cold_here = built_facade_here and bool(getattr(remote, "is_cold", False))
                 warm_cold_here = warm_hit and bool(getattr(remote, "is_cold", False))
                 timing_attach_at = time.monotonic() if (read and open_timing is not None) else 0.0
+                deferred_grace = False
                 if read:
                     # A SHORT lock section only to register the single-flight
                     # read-attach task (``_start_read_attach`` needs the lock so
@@ -3673,6 +3691,34 @@ class DesktopSessionBridge:
                             else:
                                 self.read_attach_outran.add(task)
                                 self._read_attach_ownerless_task = task
+                        elif open_timing is not None and not tracing:
+                            # THE GRACE WAIT RUNS AS ITS OWN TASK, so the
+                            # first snapshot's parallel reads (history,
+                            # attention, cold asks, title) start now and run
+                            # ALONGSIDE it: same bounded grace, same
+                            # single-flight attempt, same first-frame outcome
+                            # (``snapshot`` joins this gate in its gather
+                            # before capturing state, so an attach landing
+                            # inside the grace is still in the frame). Only
+                            # the ordering changes: the wait no longer
+                            # precedes those reads serially. Traced opens and
+                            # every caller without ``open_timing`` (all other
+                            # read routes) keep the inline wait unchanged.
+                            gate = asyncio.create_task(
+                                self._await_open_attach_gate(
+                                    task,
+                                    grace=grace,
+                                    timing_attach_at=timing_attach_at,
+                                    open_timing=open_timing,
+                                )
+                            )
+                            self._open_attach_gates[open_timing] = gate
+                            gate.add_done_callback(
+                                lambda _done, timing=open_timing: self._open_attach_gates.pop(
+                                    timing, None
+                                )
+                            )
+                            deferred_grace = True
                         else:
                             if phases is not None:
                                 phases["selected_grace_ms"] = grace * 1000
@@ -3683,7 +3729,7 @@ class DesktopSessionBridge:
                             attach_landed = bool(done)
                             if not done:
                                 self.read_attach_outran.add(task)
-                    if open_timing is not None:
+                    if open_timing is not None and not deferred_grace:
                         open_timing.attach_s = time.monotonic() - timing_attach_at
                 elif not control_only:
                     # Only skip the bounded ``attach_existing`` probe when an
@@ -3799,6 +3845,36 @@ class DesktopSessionBridge:
         self._read_attach_ownerless_task = None
         task.add_done_callback(lambda settled: self._read_attach_settled(remote, settled))
         return task
+
+    async def _await_open_attach_gate(
+        self,
+        task: asyncio.Task[bool],
+        *,
+        grace: float,
+        timing_attach_at: float,
+        open_timing: OpenFrameTiming,
+    ) -> None:
+        """Bound the first-frame read-attach wait as its own task (see ``acquire``).
+
+        The same boundary and bookkeeping as the inline wait it replaces for an
+        ``/events`` open: wait up to ``grace`` for the bridge's single-flight
+        attempt, and if it did not land record it as outrun so a later settle
+        owes its ``frontend.replace``. Running it as a task lets ``snapshot``
+        join it inside the parallel-read gather, so the durable reads proceed
+        DURING the grace instead of after it while the frame still waits for the
+        same bound and stays live when the attach lands inside it. ``attach_s``
+        is stamped when the wait ends, so ``attach_ms`` reports the real wait.
+        """
+        try:
+            done, _ = await asyncio.wait({task}, timeout=grace)
+            if not done:
+                self.read_attach_outran.add(task)
+        except asyncio.CancelledError:
+            # The bridge detached (or the loop is closing): its teardown already
+            # cancelled the attach attempt and cleared the outran ledger.
+            pass
+        finally:
+            open_timing.attach_s = time.monotonic() - timing_attach_at
 
     def _local_owner_claim_possible(self) -> bool:
         """Whether a local runtime could hold this session's claim mirror.
@@ -4754,6 +4830,15 @@ class DesktopSessionBridge:
             and not read_attach_task.done()
         ):
             read_attach_task.cancel()
+        # Pending first-frame grace gates belong to the same teardown: they
+        # only wait on the attempt cancelled above and stamp a dead request's
+        # timing carrier, so cancel them with it rather than leave a task
+        # outliving the facade (the gate swallows its own cancellation).
+        open_attach_gates = tuple(self._open_attach_gates.values())
+        self._open_attach_gates.clear()
+        for gate in open_attach_gates:
+            if gate is not current and not gate.done():
+                gate.cancel()
         self.read_attach_outran.clear()
         self._read_attach_ownerless_task = None
         # BEFORE `dispose()`, and suppressing the task's own failure as well as
@@ -6884,8 +6969,25 @@ class DesktopSessionBridge:
             note_stream()
             return page, (time.monotonic() - started) * 1000
 
+        async def _wait_open_attach() -> float:
+            # THE FIRST-FRAME GRACE, JOINED HERE TO OVERLAP THE READS BELOW.
+            # ``acquire`` starts the bounded read-attach wait as a task for an
+            # ``/events`` open (``_await_open_attach_gate``) and this gather
+            # joins it beside the history/attention/cold-ask/title reads, so
+            # the grace no longer runs serially before them. The snapshot is
+            # captured only after the gate finishes, so an attach that lands
+            # inside the grace is still in this frame exactly as before; a
+            # gate already finished has popped itself and needs no wait.
+            gate = self._open_attach_gates.get(open_timing) if open_timing is not None else None
+            if gate is not None:
+                # Shielded: a cancelled snapshot (client gone) must not cancel
+                # the bridge's gate, whose settle bookkeeping runs regardless.
+                await asyncio.shield(gate)
+            return (time.monotonic() - started) * 1000
+
         with open_io.use_worker(self._open_worker):
-            attention_ms, (history, history_ms), cold_asks, stored_title = await asyncio.gather(
+            _, attention_ms, (history, history_ms), cold_asks, stored_title = await asyncio.gather(
+                _wait_open_attach(),
                 _wait_attention(),
                 _read_history(),
                 self._cold_ask_rows(),
