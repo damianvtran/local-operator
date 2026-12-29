@@ -4414,13 +4414,26 @@ class DesktopSessionBridge:
     def _cancel_dwells(self) -> None:
         """Drop every dwelling subscription and cancel its timer.
 
-        Called by teardown (``close``/``_detach``) rather than by the dwell
-        itself: a bridge being disposed must leave nothing asserting presence on
-        its behalf, and a dwell task outliving ``_detach`` would re-pop a
+        Called by teardown (``close`` / ``_start_detach_locked`` / ``_detach``).
+        A bridge being disposed must leave nothing asserting presence on its
+        behalf, and a dwell task outliving the teardown would re-pop a
         subscription from a pool a later open has already rebuilt.
+
+        THE TASK CALLING THIS IS NEVER CANCELLED. A dwell expiry that decides to
+        detach (``_end_dwell``) runs the teardown mark from inside its own dwell
+        task; cancelling that task here left it cancelled at its next await
+        (``await asyncio.shield(detach_task)``), so the task died with a
+        CancelledError instead of completing normally -- and any waiter of the
+        dwell task saw the teardown as a cancellation. Symmetric with
+        ``_cancel_passive_dwell``, which already skips the current task.
         """
+        try:
+            current = asyncio.current_task()
+        except RuntimeError:  # pragma: no cover - defensive, callers are async
+            current = None
         for task in self._dwell_tasks.values():
-            task.cancel()
+            if task is not current:
+                task.cancel()
         self._dwell_tasks.clear()
         for sub_id in [s.id for s in self.subscribers.values() if s.dwelling]:
             self.subscribers.pop(sub_id, None)
