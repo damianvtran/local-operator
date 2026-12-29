@@ -326,3 +326,33 @@ def test_a_journal_model_brings_its_own_effort_onto_the_row() -> None:
     table.entries[103] = entry
     row = table._merge_summaries({"warming": None})[0]
     assert (row["model_label"], row["effort"]) == ("anthropic/claude-opus-5-5", "medium")
+
+
+def test_source_indexes_enforce_count_byte_and_idle_bounds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """durable._SOURCE_INDEXES bounds retained source indexes to 2 entries / 32 MiB / 60 s idle."""
+    from local_operator.mobile import durable
+
+    assert durable._SOURCE_INDEX_MAX == 2
+    assert durable._SOURCE_INDEX_MAX_BYTES == 32 * 1024 * 1024
+    assert durable._SOURCE_INDEX_IDLE_S == 60.0
+
+    with durable._SOURCE_INDEX_LOCK:
+        durable._SOURCE_INDEXES.clear()
+        durable._SOURCE_INDEX_SIZES.clear()
+        durable._SOURCE_INDEX_USED.clear()
+        now = 1000.0
+        for i in range(3):
+            key = (tmp_path / f"s{i}.jsonl", (1, i, 10, 10, 10))
+            durable._SOURCE_INDEXES[key] = (None, {})  # type: ignore[assignment]
+            durable._SOURCE_INDEX_SIZES[key] = 1024
+            durable._SOURCE_INDEX_USED[key] = now + i
+        durable._trim_source_indexes_locked(now + 2)
+        assert len(durable._SOURCE_INDEXES) == 2
+        assert (tmp_path / "s0.jsonl", (1, 0, 10, 10, 10)) not in durable._SOURCE_INDEXES
+
+    # Idle trim drops entries after 60 s.
+    dropped = durable.clear_source_indexes_if_idle(now=now + 65.0)
+    assert dropped == 2
+    assert len(durable._SOURCE_INDEXES) == 0

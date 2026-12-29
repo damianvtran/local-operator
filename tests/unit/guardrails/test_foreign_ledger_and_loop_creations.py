@@ -586,9 +586,13 @@ def test_writer_holding_reserved_does_not_stall_or_hide_foreign_rows(
             kwargs["timeout"] = 0
         return real_connect(*args, **kwargs)
 
-    def verdict_under(lock: str):
+    def verdict_under(lock: str, *, rollback_journal: bool = False):
         writer = real_connect(db, isolation_level=None)
         try:
+            if rollback_journal:
+                # WAL readers are never blocked by BEGIN EXCLUSIVE; use rollback
+                # journal mode for the control leg that requires a reader-blocking lock.
+                writer.execute("PRAGMA journal_mode=DELETE")
             writer.execute(lock)
             # Scoped: ``monkeypatch.undo()`` would also revert the fixture's
             # HOME/config isolation.
@@ -606,7 +610,7 @@ def test_writer_holding_reserved_does_not_stall_or_hide_foreign_rows(
 
     # Control: with zero busy wait, a lock that does block readers hides the row.
     read_opens.clear()
-    control = verdict_under("BEGIN EXCLUSIVE")
+    control = verdict_under("BEGIN EXCLUSIVE", rollback_journal=True)
     assert read_opens
     assert control.risk is not Risk.HIGH, control.targets[0].reason
 
@@ -644,6 +648,9 @@ def test_exclusive_lock_bounds_foreign_lookup_and_keeps_main_rank(
     writer = real_connect(db, isolation_level=None)
     foreign = prov.ForeignCreations(SID, state_root=home / ".local-operator")
     try:
+        # WAL readers are never blocked by BEGIN EXCLUSIVE; put the fixture DB
+        # in rollback-journal mode to exercise the reader-blocking lock fallback.
+        writer.execute("PRAGMA journal_mode=DELETE")
         writer.execute("BEGIN EXCLUSIVE")
         # A scoped patch: ``monkeypatch.undo()`` would also revert the
         # fixture's HOME/config isolation.

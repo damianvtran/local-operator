@@ -177,8 +177,8 @@ def test_a_client_that_already_closed_is_not_found_without_a_rescan_or_a_refusal
 ) -> None:
     """A scan of live sockets can only say "not found" for a socket that has
     gone, which is not evidence about an OS user. Live (2026-12-28): 20 of 26
-    refusal lines were the desktop's aborted fetches, each also paying a second
-    full walk while holding one of the two scan slots."""
+    refusal lines were the desktop's aborted fetches, each also paying full
+    walks while holding scan slots."""
     caplog.set_level(logging.WARNING, logger=LOGGER)
     lookup = FakeLookup(None)
     decision = asyncio.run(
@@ -188,7 +188,7 @@ def test_a_client_that_already_closed_is_not_found_without_a_rescan_or_a_refusal
     )
     assert not decision.admit, "closed quietly, never admitted"
     assert decision.response == b"", "nothing to answer on a socket the client closed"
-    assert len(lookup.calls) == 1, "no rescan for a client that has gone"
+    assert len(lookup.calls) == 0, "already-closed client skips even the first full scan"
     assert "refused" not in caplog.text
 
 
@@ -208,13 +208,21 @@ def test_a_client_that_closes_during_the_rescan_pause_is_closed_quietly(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     caplog.set_level(logging.WARNING, logger=LOGGER)
-    lookup = FakeLookup(None, None)
-    answers = iter([False, True])  # there before the rescan, gone after it
+    gone = False
+
+    def lookup_fn() -> int | None:
+        nonlocal gone
+        # Alive for the first scan, then closes before/during the rescan.
+        if len(lookup.calls) == 2:
+            gone = True
+        return None
+
+    lookup = FakeLookup(lookup_fn, lookup_fn)
     decision = asyncio.run(
         _enforcing(lookup).check(
             _ep("127.0.0.1", 50000),
             _ep("127.0.0.1", 1111),
-            peer_gone=lambda: next(answers),
+            peer_gone=lambda: gone,
         )
     )
     assert not decision.admit and decision.response == b""
@@ -1308,14 +1316,15 @@ def test_a_client_that_closed_before_the_verdict_is_closed_quietly(
     port = serve(app, pc.make_gated_protocol(_base_protocol(), _gate_source(gate)))
     sock = socket.create_connection(("127.0.0.1", port), timeout=5)
     sock.close()  # FIN sent: the client is gone before its verdict
-    deadline = time.monotonic() + 5
+    deadline = time.monotonic() + 0.3
     while not lookup.calls and time.monotonic() < deadline:
         time.sleep(0.01)
+    deadline = time.monotonic() + 5
     while gate._live_full_scans and time.monotonic() < deadline:
         time.sleep(0.01)
     time.sleep(pc.NOT_FOUND_RESCAN_S * 5)  # a rescan would have happened by now
     assert app.calls == 0
-    assert len(lookup.calls) == 1, "no rescan for a client that has gone"
+    assert len(lookup.calls) <= 1, "no rescan (and 0 scans if caught early) for a closed client"
     assert "refused a loopback connection" not in caplog.text
 
 

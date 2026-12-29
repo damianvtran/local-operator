@@ -29,10 +29,13 @@ import hashlib
 import json
 import logging
 import math
+import os
 import re
 import sqlite3
+import threading
 import time
 import uuid
+from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -118,7 +121,78 @@ _TRUST_LOOKUP_INDEXES = (
         "idx_screening_attempts_owner_message_at",
         "screening_attempts (owner_key, message_id, at)",
     ),
+    (
+        "idx_screening_receipts_owner_verdict_created",
+        "screening_receipts (owner_key, verdict, created_at)",
+    ),
+    (
+        "idx_work_scope_content",
+        "work_scope_decisions "
+        "(owner_key, creator_generation, body_sha256, envelope_digest, created_at)",
+    ),
+    (
+        "idx_work_scope_model_hold",
+        "work_scope_decisions (owner_key, sender_digest, hold_code, eligible, created_at)",
+    ),
+    (
+        "idx_owner_releases_owner_outcome",
+        "owner_releases (owner_key, outcome)",
+    ),
 )
+
+_VERIFIED_INODES_LOCK = threading.Lock()
+_VERIFIED_INODES_MAXSIZE = 32
+_VERIFIED_WAL_INODES: OrderedDict[tuple[str, int, int], bool] = OrderedDict()
+_VERIFIED_INIT_INODES: OrderedDict[
+    tuple[str, int, int], tuple[int, tuple[tuple[str, str], ...]]
+] = OrderedDict()
+
+
+def _verified_wal_get(key: tuple[str, int, int]) -> bool:
+    with _VERIFIED_INODES_LOCK:
+        hit = _VERIFIED_WAL_INODES.get(key, False)
+        if hit:
+            _VERIFIED_WAL_INODES.move_to_end(key)
+        return hit
+
+
+def _verified_wal_set(key: tuple[str, int, int]) -> None:
+    with _VERIFIED_INODES_LOCK:
+        _VERIFIED_WAL_INODES[key] = True
+        _VERIFIED_WAL_INODES.move_to_end(key)
+        while len(_VERIFIED_WAL_INODES) > _VERIFIED_INODES_MAXSIZE:
+            _VERIFIED_WAL_INODES.popitem(last=False)
+
+
+def _verified_init_get(
+    key: tuple[str, int, int],
+) -> tuple[int, tuple[tuple[str, str], ...]] | None:
+    with _VERIFIED_INODES_LOCK:
+        value = _VERIFIED_INIT_INODES.get(key)
+        if value is not None:
+            _VERIFIED_INIT_INODES.move_to_end(key)
+        return value
+
+
+def _verified_init_set(
+    key: tuple[str, int, int],
+    schema_version: int,
+    trust_indexes: tuple[tuple[str, str], ...],
+) -> None:
+    if schema_version <= 0:
+        return
+    with _VERIFIED_INODES_LOCK:
+        _VERIFIED_INIT_INODES[key] = (schema_version, trust_indexes)
+        _VERIFIED_INIT_INODES.move_to_end(key)
+        while len(_VERIFIED_INIT_INODES) > _VERIFIED_INODES_MAXSIZE:
+            _VERIFIED_INIT_INODES.popitem(last=False)
+
+
+def _verified_inode_discard(key: tuple[str, int, int]) -> None:
+    with _VERIFIED_INODES_LOCK:
+        _VERIFIED_WAL_INODES.pop(key, None)
+        _VERIFIED_INIT_INODES.pop(key, None)
+
 
 SCHEMA_VERSION = 8
 # V7 changes durable key contents, not the table layout. V8 adds the
@@ -245,7 +319,7 @@ ACK_CONFLICT = "conflict"
 #: A contention bound, not a retry loop: SQLite waits up to this long for a
 #: writer lock, then refuses. Callers are one-shot primitives (H4 owns any
 #: scheduling), so waiting forever would stall a turn.
-_BUSY_TIMEOUT_MS = 2_000
+_BUSY_TIMEOUT_MS = 5_000
 
 
 class StoreRefused(RuntimeError):
@@ -3174,16 +3248,40 @@ class Store:
 
     # -- connection / schema -------------------------------------------------
 
+    def _inode_key(self) -> tuple[tuple[str, int, int] | None, bool]:
+        """Return ``((realpath, st_dev, st_ino), st_size > 0)`` if the DB exists."""
+        try:
+            st = os.stat(self._path)
+        except OSError:
+            return None, False
+        return (os.path.realpath(os.fspath(self._path)), st.st_dev, st.st_ino), st.st_size > 0
+
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
         self._path.parent.mkdir(parents=True, exist_ok=True)
+        inode_key, non_empty = self._inode_key()
+        if inode_key is not None and not non_empty:
+            _verified_inode_discard(inode_key)
+        wal_cached = inode_key is not None and non_empty and _verified_wal_get(inode_key)
         conn = sqlite3.connect(self._path, timeout=_BUSY_TIMEOUT_MS / 1000.0)
         try:
             try:
                 conn.execute(f"PRAGMA busy_timeout = {_BUSY_TIMEOUT_MS}")
-                conn.execute("PRAGMA journal_mode = WAL")
-                conn.execute("PRAGMA synchronous = FULL")
+                if wal_cached:
+                    # Touch the header page so corrupt/non-DB same-inode replacements
+                    # still fail closed before yielding, without re-running WAL DDL.
+                    conn.execute("PRAGMA schema_version").fetchone()
+                else:
+                    wal_row = conn.execute("PRAGMA journal_mode = WAL").fetchone()
+                    if wal_row is not None and str(wal_row[0]).lower() == "wal":
+                        verified_key, verified_non_empty = self._inode_key()
+                        if verified_key is not None and verified_non_empty:
+                            _verified_wal_set(verified_key)
+                conn.execute("PRAGMA synchronous = NORMAL")
+                conn.execute("PRAGMA temp_store = MEMORY")
             except sqlite3.Error as error:
+                if inode_key is not None:
+                    _verified_inode_discard(inode_key)
                 # A file that is not a database is NO AUTHORITY (fail-closed):
                 # typed refusal, never a partial read or a fresh enrollment.
                 raise StoreRefused("state_unreadable", str(error)) from error
@@ -3202,12 +3300,36 @@ class Store:
         free pages, backups and transcripts are NOT claimed securely erased.
         """
 
+        inode_key, non_empty = self._inode_key()
+        if inode_key is not None and non_empty:
+            cached = _verified_init_get(inode_key)
+            if cached is not None:
+                cached_schema_version, cached_indexes = cached
+                if cached_indexes == _TRUST_LOOKUP_INDEXES:
+                    try:
+                        current_version = int(conn.execute("PRAGMA schema_version").fetchone()[0])
+                        if current_version == cached_schema_version and current_version > 0:
+                            row = conn.execute(
+                                "SELECT value FROM schema_meta WHERE key = 'schema_version'"
+                            ).fetchone()
+                            if row is not None and row[0] == str(SCHEMA_VERSION):
+                                return
+                    except sqlite3.Error:
+                        pass
+                _verified_inode_discard(inode_key)
+
         self._init_layout(conn)
         version = conn.execute(
             "SELECT value FROM schema_meta WHERE key = 'schema_version'"
         ).fetchone()[0]
         if version == str(SCHEMA_VERSION):
-            self._ensure_trust_lookup_indexes(conn)
+            if self._ensure_trust_lookup_indexes(conn):
+                verified_key, verified_non_empty = self._inode_key()
+                if verified_key is not None and verified_non_empty:
+                    schema_version = int(conn.execute("PRAGMA schema_version").fetchone()[0])
+                    if schema_version > 0:
+                        _verified_wal_set(verified_key)
+                        _verified_init_set(verified_key, schema_version, _TRUST_LOOKUP_INDEXES)
             return
         try:
             # Serialise the rekey and stamp. Existing legacy upgrades may
@@ -3236,10 +3358,16 @@ class Store:
             )
         except sqlite3.Error as error:
             raise StoreRefused("state_unreadable", "conversation ref migration failed") from error
-        self._ensure_trust_lookup_indexes(conn)
+        if self._ensure_trust_lookup_indexes(conn):
+            verified_key, verified_non_empty = self._inode_key()
+            if verified_key is not None and verified_non_empty:
+                schema_version = int(conn.execute("PRAGMA schema_version").fetchone()[0])
+                if schema_version > 0:
+                    _verified_wal_set(verified_key)
+                    _verified_init_set(verified_key, schema_version, _TRUST_LOOKUP_INDEXES)
 
     @staticmethod
-    def _ensure_trust_lookup_indexes(conn: sqlite3.Connection) -> None:
+    def _ensure_trust_lookup_indexes(conn: sqlite3.Connection) -> bool:
         """Create :data:`_TRUST_LOOKUP_INDEXES` on any store that lacks them.
 
         WHY HERE and not in the schema scripts: a store already stamped
@@ -3251,16 +3379,25 @@ class Store:
         NO STAMP MOVES: an older ``lop`` sharing the file keeps opening it, and
         SQLite maintains the index for that build's writes too.
 
-        Runs only after :meth:`_init_layout` validated the store, so both tables
+        Runs only after :meth:`_init_layout` validated the store, so core tables
         and every indexed column are known to exist; a damaged store has already
-        refused with no DDL. Steady state is one catalog read and no write lock.
+        refused with no DDL. Lazily created tables (``work_scope_decisions``,
+        ``owner_releases``) are indexed here when already present and again in
+        :meth:`_ensure_work_scope_tables` when first created. Steady state is
+        one catalog read (or skipped on inode+schema_version memo hit) and no
+        write lock.
         """
 
-        present = {
-            row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")
-        }
+        rows = conn.execute(
+            "SELECT type, name FROM sqlite_master WHERE type IN ('table', 'index')"
+        ).fetchall()
+        tables = {row[1] for row in rows if row[0] == "table"}
+        present = {row[1] for row in rows if row[0] == "index"}
         for name, target in _TRUST_LOOKUP_INDEXES:
             if name in present:
+                continue
+            table_name = target.split("(", 1)[0].strip()
+            if table_name not in tables:
                 continue
             in_transaction = conn.in_transaction
             try:
@@ -3275,7 +3412,8 @@ class Store:
                 # that worked before this build must not start refusing for want
                 # of it; the next open tries again.
                 logger.warning("team bridge index %s not created yet: %s", name, error)
-                return
+                return False
+        return True
 
     @staticmethod
     def _migrate_conversation_ref_keys(conn: sqlite3.Connection) -> None:
@@ -3937,6 +4075,8 @@ class Store:
         except sqlite3.Error as error:
             raise StoreRefused("state_unreadable", str(error)) from error
         try:
+            conn.execute(f"PRAGMA busy_timeout = {_BUSY_TIMEOUT_MS}")
+            conn.execute("PRAGMA temp_store = MEMORY")
             conn.row_factory = sqlite3.Row
             yield conn
         except sqlite3.Error as error:
@@ -4095,12 +4235,44 @@ class Store:
                 "FROM screening_holds WHERE owner_key = ?",
                 (key,),
             ).fetchall()
-            receipted = {
-                str(row["message_id"])
-                for row in conn.execute(
-                    "SELECT message_id FROM screening_receipts WHERE owner_key = ?", (key,)
-                )
-            }
+
+            # Compute held bare message IDs FIRST so we never scan the entire
+            # ``screening_receipts`` table when no messages are held, and when
+            # holds exist we hit PRIMARY KEY (owner_key, message_id) for ONLY
+            # those held bare IDs instead of loading every historical receipt.
+            # One entry per bare message id: (canonical?, code, oldest created_at, class).
+            held: dict[str, tuple[bool, str, float | None, str | None]] = {}
+            for row in holds:
+                stored = str(row["message_id"])
+                bare = screening_hold_message_id(stored)
+                canonical = bare != stored
+                code = _status_hold_code(row["hold_code"], known_codes)
+                created = _status_timestamp(row["created_at"])
+                raw_class = row["failure_class"] if failure_column else None
+                failure = _status_failure_class(raw_class) if raw_class is not None else None
+                prior = held.get(bare)
+                if prior is not None:
+                    ages = [value for value in (created, prior[2]) if value is not None]
+                    created = min(ages) if ages else None
+                    if prior[0] and not canonical:
+                        code, canonical = prior[1], True
+                    failure = failure if failure is not None else prior[3]
+                held[bare] = (canonical, code, created, failure)
+
+            receipted: set[str] = set()
+            if held:
+                bare_ids = list(held)
+                for start in range(0, len(bare_ids), 500):
+                    chunk = bare_ids[start : start + 500]
+                    placeholders = ",".join("?" for _ in chunk)
+                    receipted.update(
+                        str(row["message_id"])
+                        for row in conn.execute(
+                            "SELECT message_id FROM screening_receipts "
+                            f"WHERE owner_key = ? AND message_id IN ({placeholders})",
+                            (key, *chunk),
+                        )
+                    )
             rejects = conn.execute(
                 "SELECT categories FROM screening_receipts "
                 "WHERE owner_key = ? AND verdict = 'reject' AND created_at >= ?",
@@ -4110,25 +4282,6 @@ class Store:
                 "SELECT failures, open_until FROM screening_breaker WHERE account_scope = ?",
                 (self._account_scope(owner),),
             ).fetchone()
-
-        # One entry per bare message id: (canonical?, code, oldest created_at, class).
-        held: dict[str, tuple[bool, str, float | None, str | None]] = {}
-        for row in holds:
-            stored = str(row["message_id"])
-            bare = screening_hold_message_id(stored)
-            canonical = bare != stored
-            code = _status_hold_code(row["hold_code"], known_codes)
-            created = _status_timestamp(row["created_at"])
-            raw_class = row["failure_class"] if failure_column else None
-            failure = _status_failure_class(raw_class) if raw_class is not None else None
-            prior = held.get(bare)
-            if prior is not None:
-                ages = [value for value in (created, prior[2]) if value is not None]
-                created = min(ages) if ages else None
-                if prior[0] and not canonical:
-                    code, canonical = prior[1], True
-                failure = failure if failure is not None else prior[3]
-            held[bare] = (canonical, code, created, failure)
 
         by_code: dict[str, int] = {}
         after_by_code: dict[str, int] = {}
@@ -13261,6 +13414,22 @@ class Store:
         ("owner_release_batches", "batch_window_cert", "TEXT NOT NULL DEFAULT ''"),
     )
 
+    _WORK_SCOPE_INDEXES = (
+        (
+            "idx_work_scope_content",
+            "work_scope_decisions "
+            "(owner_key, creator_generation, body_sha256, envelope_digest, created_at)",
+        ),
+        (
+            "idx_work_scope_model_hold",
+            "work_scope_decisions (owner_key, sender_digest, hold_code, eligible, created_at)",
+        ),
+        (
+            "idx_owner_releases_owner_outcome",
+            "owner_releases (owner_key, outcome)",
+        ),
+    )
+
     @classmethod
     def _ensure_work_scope_tables(cls, conn: sqlite3.Connection) -> None:
         for statement in cls._WORK_SCOPE_DDL:
@@ -13269,6 +13438,8 @@ class Store:
             present = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
             if column not in present:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+        for name, target in cls._WORK_SCOPE_INDEXES:
+            conn.execute(f"CREATE INDEX IF NOT EXISTS {name} ON {target}")
 
     def record_work_scope_decision(
         self,

@@ -56,6 +56,7 @@ import tempfile
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -228,6 +229,11 @@ _LOCK_RETRY_S = 0.01
 #: arbitrary tail out permanently (the ordinal-502 incident: a valid, active
 #: project never loaded).
 _MAX_ROWS = 2000
+
+#: Bounded LRU cap for full-detail ``Project`` rows (with complete ``updates``
+#: and ``attachments``) cached on a ``lite=True`` :class:`ProjectRegistry`.
+#: Keeps repeat detail opens instant without pinning thousands of update trees.
+_FULL_DETAIL_CACHE_MAX = 16
 
 ProjectStatus = Literal["planning", "active", "qa", "validation", "paused", "done", "archived"]
 EstimateUnit = Literal["points", "days"]
@@ -801,6 +807,12 @@ class Project(BaseModel):
 
     # Read metadata must never cross the persisted/project-view model_dump seam.
     _read_degradation: _ProjectReadDegradation | None = PrivateAttr(default=None)
+    # Lite-listing projection flags: when loaded by a ``lite=True`` registry,
+    # ``updates`` is omitted from the in-memory model to avoid retaining tens of
+    # thousands of nested Pydantic BaseModels/sets, while ``_updates_search_text``
+    # retains the compact joined prose so search ranking stays identical.
+    _updates_omitted: bool = PrivateAttr(default=False)
+    _updates_search_text: str = PrivateAttr(default="")
 
     @property
     def read_degradation(self) -> _ProjectReadDegradation | None:
@@ -993,10 +1005,69 @@ class Project(BaseModel):
         return self
 
 
-def _validate_stored_project(data: dict[str, Any]) -> Project:
-    """Keep a usable read projection when only the current report is invalid."""
+def _extract_updates_search_text(raw_updates: object) -> str:
+    """Compact joined update prose extracted without building nested Pydantic models."""
+    if not isinstance(raw_updates, list):
+        return ""
+    parts: list[str] = []
+    for item in raw_updates:
+        if isinstance(item, dict):
+            text = str(item.get("text") or "").strip()
+            if text:
+                parts.append(text)
+        elif isinstance(item, ProjectUpdateEntry):
+            text = item.text.strip()
+            if text:
+                parts.append(text)
+    return " ".join(parts)
+
+
+def _to_lite_project(project: Project) -> Project:
+    """Project a full ``Project`` into a lite listing copy with ``updates=[]``."""
+    if project._updates_omitted:
+        return project
+    search_text = _extract_updates_search_text(project.updates)
+    lite_proj = project.model_copy(update={"updates": []})
+    lite_proj._read_degradation = project._read_degradation
+    lite_proj._updates_omitted = True
+    lite_proj._updates_search_text = search_text
+    return lite_proj
+
+
+def _build_by_session(projects: Iterable[Project]) -> dict[str, tuple[Project, ...]]:
+    """Build an immutable ``session_id -> sorted tuple[Project, ...]`` index."""
+    grouped: dict[str, list[Project]] = {}
+    for project in projects:
+        for sid in project.sessions:
+            grouped.setdefault(sid, []).append(project)
+        for sid in project.coordination_sessions:
+            grouped.setdefault(sid, []).append(project)
+    return {
+        sid: tuple(sorted(items, key=lambda project: project.name.casefold()))
+        for sid, items in grouped.items()
+    }
+
+
+def _validate_stored_project(data: dict[str, Any], *, lite: bool = False) -> Project:
+    """Keep a usable read projection when only the current report is invalid.
+
+    When ``lite=True``, omit ``updates`` during model validation and retain only
+    their joined prose in ``_updates_search_text`` (with ``_updates_omitted=True``)
+    so long-lived listing caches avoid retaining tens of thousands of nested
+    ``ProjectUpdateEntry`` / ``ProjectAttachment`` models.
+    """
+    if lite:
+        search_text = _extract_updates_search_text(data.get("updates"))
+        payload: dict[str, Any] = {**data, "updates": []}
+    else:
+        search_text = ""
+        payload = data
     try:
-        return Project.model_validate(data)
+        project = Project.model_validate(payload)
+        if lite:
+            project._updates_omitted = True
+            project._updates_search_text = search_text
+        return project
     except ValidationError as exc:
         fields = {error["loc"] for error in exc.errors(include_input=False)}
         if not fields or fields - {("progress",), ("progress_reported_by",)}:
@@ -1005,10 +1076,10 @@ def _validate_stored_project(data: dict[str, Any]) -> Project:
     # Never infer identity from invalid data (or from the history tail, which
     # need not describe the current report). Validate again so a degraded field
     # cannot mask a failure in a row-level validator such as disjoint links.
-    recovered = dict(data)
+    recovered = dict(payload)
     progress_issue: Literal["truncated", "unavailable"] | None = None
     if ("progress",) in fields:
-        progress = data.get("progress")
+        progress = payload.get("progress")
         if isinstance(progress, str):
             recovered["progress"] = progress[: PROGRESS_MAX - 1] + "…"
             progress_issue = "truncated"
@@ -1018,7 +1089,7 @@ def _validate_stored_project(data: dict[str, Any]) -> Project:
     reporter_issue = ("progress_reported_by",) in fields
     external_reporter = None
     if reporter_issue:
-        reporter = data.get("progress_reported_by")
+        reporter = payload.get("progress_reported_by")
         if isinstance(reporter, str) and _ANTIGRAVITY_REPORTER_RE.fullmatch(reporter):
             external_reporter = reporter
         recovered["progress_reported_by"] = ""
@@ -1026,6 +1097,9 @@ def _validate_stored_project(data: dict[str, Any]) -> Project:
     project._read_degradation = _ProjectReadDegradation(
         progress_issue, reporter_issue, external_reporter
     )
+    if lite:
+        project._updates_omitted = True
+        project._updates_search_text = search_text
     return project
 
 
@@ -1598,6 +1672,24 @@ def collapse_adjacent_updates(entries: Sequence[Any]) -> list[tuple[Any, int]]:
     return [(entry, count) for entry, count, _key in collapsed]
 
 
+#: Lazily loaded ``(rich.cells.cell_len, IDENTIFIER_SPAN_OPEN, IDENTIFIER_SPAN_CLOSE)``
+#: for :func:`truncate_row`'s non-ASCII / span-bearing path. Keeping the import
+#: lazy avoids pulling ``rich`` or ``variables`` into the module import graph,
+#: while caching avoids repeating import lookups per row.
+_TRUNCATE_DEPS: tuple[Callable[[str], int], str, str] | None = None
+
+
+def _truncate_deps() -> tuple[Callable[[str], int], str, str]:
+    global _TRUNCATE_DEPS
+    if _TRUNCATE_DEPS is None:
+        from rich.cells import cell_len
+
+        from local_operator.variables import IDENTIFIER_SPAN_CLOSE, IDENTIFIER_SPAN_OPEN
+
+        _TRUNCATE_DEPS = (cell_len, IDENTIFIER_SPAN_OPEN, IDENTIFIER_SPAN_CLOSE)
+    return _TRUNCATE_DEPS
+
+
 def truncate_row(row: str, *, cap: int = PROJECT_ROW_CAP) -> str:
     """Truncate a listing row to ``cap`` VISIBLE CELLS with ``…``.
 
@@ -1614,75 +1706,107 @@ def truncate_row(row: str, *, cap: int = PROJECT_ROW_CAP) -> str:
     cut is included WHOLE, then the row ends; ordinary text is never cut
     inside a span.
     """
-    from rich.cells import cell_len
+    # Pure-ASCII fast path: ``IDENTIFIER_SPAN_OPEN`` (U+E000) is non-ASCII, so
+    # an ASCII string cannot contain identifier spans. Every printable ASCII
+    # byte (0x20..0x7E) occupies exactly 1 cell in ``rich.cells.cell_len`` and
+    # every ASCII control byte occupies 0 cells, avoiding per-character
+    # ``cell_len`` calls on the common listing path.
+    if row.isascii():
+        if len(row) <= cap:
+            return row
+        if row.isprintable():
+            return row[: max(0, cap - 1)].rstrip() + "…"
+        if cap < 0:
+            return "…"
+        if cap == 0:
+            return "…" if any(0x20 <= ord(ch) <= 0x7E for ch in row) else row
+        limit = cap - 1
+        cells = 0
+        cut = -1
+        for index, ch in enumerate(row):
+            if 0x20 <= ord(ch) <= 0x7E:
+                cells += 1
+                if cut < 0 and cells > limit:
+                    cut = index
+                if cells > cap:
+                    return row[:cut].rstrip() + "…"
+        return row
 
-    from local_operator.variables import IDENTIFIER_SPAN_CLOSE, IDENTIFIER_SPAN_OPEN
-
-    def content_of(segment: str) -> str:
-        """The visible content of a span whose OPEN is at ``segment[0]``, else ``""``."""
-        close = segment.find(IDENTIFIER_SPAN_CLOSE, 1)
-        if close < 0:
-            return ""
-        colon = segment.find(":", 1, close)
-        return segment[(colon + 1 if colon != -1 else 1) : close]
+    cell_len, span_open, span_close = _truncate_deps()
+    has_spans = span_open in row
 
     def visible_cells(text: str) -> int:
+        if not has_spans:
+            return cell_len(text)
         total = 0
         index = 0
-        while index < len(text):
-            if text[index] == IDENTIFIER_SPAN_OPEN:
-                close = text.find(IDENTIFIER_SPAN_CLOSE, index + 1)
-                if close < 0:
-                    index += 1
-                    continue
-                colon = text.find(":", index + 1, close)
-                total += cell_len(text[(colon + 1 if colon != -1 else index + 1) : close])
-                index = close + 1
+        length = len(text)
+        while index < length:
+            next_open = text.find(span_open, index)
+            if next_open < 0:
+                total += cell_len(text[index:])
+                break
+            if next_open > index:
+                total += cell_len(text[index:next_open])
+            close = text.find(span_close, next_open + 1)
+            if close < 0:
+                index = next_open + 1
                 continue
-            total += cell_len(text[index])
-            index += 1
+            colon = text.find(":", next_open + 1, close)
+            total += cell_len(text[(colon + 1 if colon != -1 else next_open + 1) : close])
+            index = close + 1
         return total
 
     if visible_cells(row) <= cap:
         return row
-    clipped = ""
+
+    parts: list[str] = []
     cells = 0
     index = 0
     capped = False
-    while index < len(row):
-        if row[index] == IDENTIFIER_SPAN_OPEN:
-            close = row.find(IDENTIFIER_SPAN_CLOSE, index + 1)
+    limit = cap - 1
+    length = len(row)
+    while index < length:
+        if has_spans and row[index] == span_open:
+            close = row.find(span_close, index + 1)
             if close < 0:
                 break
-            content = content_of(row[index:])
+            colon = row.find(":", index + 1, close)
+            content = row[(colon + 1 if colon != -1 else index + 1) : close]
             content_cells = cell_len(content)
             if capped:
                 # Past the visible cap, ordinary prose is dropped but a LATER
                 # identifier is still the address the caller needs (the key
                 # after a wide title). Keep it whole, space-separated.
-                clipped += " " + row[index : close + 1]
-            elif cells + content_cells > cap - 1:
+                parts.append(" " + row[index : close + 1])
+            elif cells + content_cells > limit:
                 # Extend THROUGH the span rather than cut its prefix: an
                 # identifier is an address, not prose.
-                clipped += row[index : close + 1]
+                parts.append(row[index : close + 1])
                 cells += content_cells
                 capped = True
             else:
-                clipped += row[index : close + 1]
+                parts.append(row[index : close + 1])
                 cells += content_cells
             index = close + 1
             continue
         if capped:
-            index += 1
+            if not has_spans:
+                break
+            next_open = row.find(span_open, index)
+            if next_open < 0:
+                break
+            index = next_open
             continue
-        cells += cell_len(row[index])
-        if cells > cap - 1:
+        ch = row[index]
+        cells += cell_len(ch)
+        if cells > limit:
             capped = True
             index += 1
             continue
-        clipped += row[index]
+        parts.append(ch)
         index += 1
-    return clipped.rstrip() + "…"
+    return "".join(parts).rstrip() + "…"
 
 
 def store_error_text(exc: Exception) -> str:
@@ -2026,7 +2150,12 @@ class ProjectRegistry:
     """On-disk registry of projects under ``<config_dir>/projects``."""
 
     def __init__(
-        self, config_dir: Path, refresh_interval: float = 5.0, *, lazy: bool = False
+        self,
+        config_dir: Path,
+        refresh_interval: float = 5.0,
+        *,
+        lazy: bool = False,
+        lite: bool = False,
     ) -> None:
         self.config_dir = Path(config_dir)
         self.projects_dir = self.config_dir / "projects"
@@ -2036,7 +2165,23 @@ class ProjectRegistry:
         # strictly flock -> ``_state_lock`` so readers never block on cross-
         # process flock waits and deadlock is impossible.
         self._state_lock = threading.RLock()
+        self._lite = lite
         self._projects: dict[str, Project] = {}
+        #: O(1) reverse index ``session_id -> tuple[Project, ...]`` pre-sorted
+        #: by ``project.name.casefold()`` so :meth:`projects_for_session` never
+        #: scans all loaded projects.
+        self._by_session: dict[str, tuple[Project, ...]] = {}
+        #: Bounded LRU of full-detail ``Project`` rows (with complete ``updates``
+        #: and ``attachments``) for ``lite=True`` registries, keyed by
+        #: ``project_id`` and validated against ``(mtime_ns, ctime_ns, size, ino)``.
+        self._full_detail_cache: OrderedDict[str, tuple[int, int, int, int, Project]] = (
+            OrderedDict()
+        )
+        #: Optional pre-scanned row signatures staged by a caller (e.g.
+        #: ``SharedProjectRegistry``) immediately before invoking ``refresh()``
+        #: so a dirty reload reuses that single directory scan instead of
+        #: re-scanning ``projects/``.
+        self._pending_pre_scanned: Sequence[tuple[str, int, int, int, int]] | None = None
         #: Whether :meth:`_load` has populated ``_projects`` / ``_counts`` yet.
         #: ``lazy=True`` defers the eager full-page scan on session boot until
         #: a full-page reader or mutator actually needs it (hot turn-1 roster
@@ -2142,7 +2287,95 @@ class ProjectRegistry:
         rows.sort(key=lambda row: (-row.mtime_ns, row.path.name))
         return rows
 
-    def _load(self) -> None:
+    def stage_row_sigs(self, pre_scanned: Sequence[tuple[str, int, int, int, int]] | None) -> None:
+        """Stage pre-scanned ``(name, mtime_ns, ctime_ns, size, ino)`` sigs for ``refresh()``."""
+        with self._state_lock:
+            self._pending_pre_scanned = pre_scanned
+
+    def _consume_staged_row_sigs(
+        self,
+    ) -> Sequence[tuple[str, int, int, int, int]] | None:
+        with self._state_lock:
+            staged = self._pending_pre_scanned
+            self._pending_pre_scanned = None
+            return staged
+
+    def session_index_snapshot(self) -> dict[str, tuple[Project, ...]]:
+        """Return a snapshot copy of the pre-sorted ``session_id -> projects`` index."""
+        with self._state_lock:
+            self._refresh_if_needed()
+            return dict(self._by_session)
+
+    def _update_by_session_locked(self, old: Project | None, new: Project | None) -> None:
+        """Incrementally update ``_by_session`` for one replaced or removed project."""
+        touched: set[str] = set()
+        if old is not None:
+            touched.update(old.sessions)
+            touched.update(old.coordination_sessions)
+        new_sids: set[str] = set()
+        if new is not None:
+            new_sids.update(new.sessions)
+            new_sids.update(new.coordination_sessions)
+            touched.update(new_sids)
+        target_id = new.id if new is not None else (old.id if old is not None else "")
+        for sid in touched:
+            remaining = [p for p in self._by_session.get(sid, ()) if p.id != target_id]
+            if new is not None and sid in new_sids:
+                remaining.append(new)
+            if remaining:
+                remaining.sort(key=lambda project: project.name.casefold())
+                self._by_session[sid] = tuple(remaining)
+            else:
+                self._by_session.pop(sid, None)
+
+    def _cache_full_detail_locked(
+        self, project_id: str, sig: tuple[int, int, int, int], project: Project
+    ) -> None:
+        self._full_detail_cache[project_id] = (*sig, project)
+        self._full_detail_cache.move_to_end(project_id)
+        while len(self._full_detail_cache) > _FULL_DETAIL_CACHE_MAX:
+            self._full_detail_cache.popitem(last=False)
+
+    def _read_full_project_cached(self, project_id: str) -> Project | None:
+        """Read one full ``Project`` (with complete updates) using a bounded stat-keyed LRU."""
+        if not project_id or "/" in project_id or "\\" in project_id:
+            return None
+        if project_id.startswith("."):
+            return None
+        path = self.projects_dir / f"{project_id}.json"
+        try:
+            info = path.lstat()
+        except OSError:
+            with self._state_lock:
+                self._full_detail_cache.pop(project_id, None)
+            return None
+        if not _stat.S_ISREG(info.st_mode):
+            return None
+        sig = (info.st_mtime_ns, info.st_ctime_ns, info.st_size, info.st_ino)
+        with self._state_lock:
+            cached = self._full_detail_cache.get(project_id)
+            if cached is not None and cached[:4] == sig:
+                self._full_detail_cache.move_to_end(project_id)
+                return cached[4]
+        try:
+            text = path.read_text(encoding="utf-8")
+            data = json.loads(text)
+        except (OSError, ValueError, RecursionError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        try:
+            project = _validate_stored_project(data, lite=False)
+        except Exception as exc:  # noqa: BLE001 — an addressed miss, not a crash
+            logger.warning("could not read project row %s: %s", path.name, _row_error_summary(exc))
+            return None
+        if project.id != project_id:
+            return None
+        with self._state_lock:
+            self._cache_full_detail_locked(project_id, sig, project)
+        return project
+
+    def _load(self, *, pre_scanned: Sequence[tuple[str, int, int, int, int]] | None = None) -> None:
         """Replace the snapshot with the store's most recently active rows.
 
         The page is ranked by ``st_mtime_ns`` (:meth:`_row_files`), never by
@@ -2161,13 +2394,22 @@ class ProjectRegistry:
         never answers "not found" for a row that is on disk.
         """
         with self._state_lock:
-            self._load_locked()
+            self._load_locked(pre_scanned=pre_scanned)
 
-    def _load_locked(self) -> None:
+    def _load_locked(
+        self, *, pre_scanned: Sequence[tuple[str, int, int, int, int]] | None = None
+    ) -> None:
         loaded: dict[str, Project] = {}
         refused = 0
         try:
-            row_files = self._row_files()
+            if pre_scanned is not None:
+                row_files = [
+                    _RowFile(self.projects_dir / name, mtime_ns, ctime_ns, size, inode)
+                    for name, mtime_ns, ctime_ns, size, inode in pre_scanned
+                ]
+                row_files.sort(key=lambda row: (-row.mtime_ns, row.path.name))
+            else:
+                row_files = self._row_files()
         except OSError as exc:
             # A store that has never been written is EMPTY, not unreadable:
             # `projects/` is created on first write, so its absence is the
@@ -2176,6 +2418,7 @@ class ProjectRegistry:
             # surface must not paper over as "nothing stored".
             self._load_error = None if isinstance(exc, FileNotFoundError) else exc
             self._projects = {}
+            self._by_session = {}
             self._row_cache = {}
             self._counts = PageCounts(on_disk=0, page=0, loaded=0, refused=0)
             self._dir_mtime_ns = self._dir_mtime()
@@ -2199,7 +2442,7 @@ class ProjectRegistry:
                 if not isinstance(data, dict):
                     refused += 1
                     continue
-                project = _validate_stored_project(data)
+                project = _validate_stored_project(data, lite=self._lite)
                 if project.id != child.name[: -len(".json")]:
                     logger.warning(
                         "ignoring project row %s: row id %s does not match",
@@ -2230,6 +2473,7 @@ class ProjectRegistry:
                 refused += 1
         hidden = len(row_files) - len(page)
         self._projects = loaded
+        self._by_session = _build_by_session(loaded.values())
         self._warn_duplicate_names(loaded)
         # Replacing (not updating) the cache prunes every row this load did not
         # parse: a deleted row's parsed copy, and any row the page dropped.
@@ -2405,7 +2649,7 @@ class ProjectRegistry:
                         data = json.load(handle)
                     if not isinstance(data, dict):
                         continue
-                    project = _validate_stored_project(data)
+                    project = _validate_stored_project(data, lite=self._lite)
                     if project.id != child.name[: -len(".json")]:
                         continue
                     parsed.append(project)
@@ -2470,7 +2714,9 @@ class ProjectRegistry:
             max_updated = max((project.updated_at for project in parsed), default=0.0)
             return (count, max_updated), parsed[: max(0, limit)]
 
-    def refresh(self) -> None:
+    def refresh(
+        self, *, pre_scanned: Sequence[tuple[str, int, int, int, int]] | None = None
+    ) -> None:
         """Force one bounded re-read, ignoring the snapshot interval.
 
         The refusal surfaces read :attr:`load_error` BEFORE any read reaches
@@ -2482,7 +2728,9 @@ class ProjectRegistry:
         directory's mtime, and the interval may not have elapsed. One stat +
         one listing per refusal is the bounded cost of telling the truth.
         """
-        self._load()
+        if pre_scanned is None:
+            pre_scanned = self._consume_staged_row_sigs()
+        self._load(pre_scanned=pre_scanned)
 
     def _selector_projection(self, project: Project, text: str) -> Project:
         # Only a just-saved row can still carry the original prose the model
@@ -2578,8 +2826,11 @@ class ProjectRegistry:
                 revision = (row.mtime_ns, row.ctime_ns, row.size, row.inode)
                 if cached is not None and cached[:4] == revision:
                     if cached[4].name.casefold() == wanted:
-                        yield cached[4]
-                    continue
+                        if not cached[4]._updates_omitted:
+                            yield cached[4]
+                            continue
+                    else:
+                        continue
             try:
                 text = row.path.read_text(encoding="utf-8")
                 data = json.loads(text)
@@ -2625,8 +2876,15 @@ class ProjectRegistry:
 
         Never truncated: a miss on the page reads ``<id>.json`` directly, so a
         dormant row past the page still resolves (the ordinal-502 incident).
+        On a ``lite=True`` registry, always returns a FULL ``Project`` with
+        complete ``updates`` and ``attachments`` via a bounded stat-keyed LRU.
         """
         project_id = validate_project_id(project_id)
+        if self._lite:
+            found = self._read_full_project_cached(project_id)
+            if found is None:
+                raise KeyError(f"Project with id {project_id} not found")
+            return found
         with self._state_lock:
             self._refresh_if_needed()
             found = self._projects.get(project_id)
@@ -2653,11 +2911,19 @@ class ProjectRegistry:
         Never truncated: the page is tried first (one dict walk), then the whole
         store is scanned — ``op='show'`` printed "no project named …" for a row
         that was present and valid, which is a false absence, not a miss.
+        On a ``lite=True`` registry, hydrates the matched row to a FULL
+        ``Project`` with complete ``updates`` and ``attachments``.
         """
         with self._state_lock:
             self._refresh_if_needed()
             found = self._find_cached_project_by_name(name)
         if found is not None:
+            if found._updates_omitted:
+                wanted = (name or "").strip().casefold()
+                full = self._read_full_project_cached(found.id)
+                if full is not None and full.name.strip().casefold() == wanted:
+                    return full
+                return self._find_on_disk_by_name(name)
             return found
         return self._find_on_disk_by_name(name)
 
@@ -2703,7 +2969,7 @@ class ProjectRegistry:
         write moved its mtime to now, so it belongs on the page.
         """
         found = self._projects.get(project_id)
-        if found is not None:
+        if found is not None and not found._updates_omitted:
             return found
         found = self._read_row_from_disk(project_id)
         if found is None:
@@ -2787,14 +3053,7 @@ class ProjectRegistry:
         """
         with self._state_lock:
             self._refresh_if_needed()
-            return sorted(
-                (
-                    p
-                    for p in self._projects.values()
-                    if session_id in p.sessions or session_id in p.coordination_sessions
-                ),
-                key=lambda project: project.name.casefold(),
-            )
+            return list(self._by_session.get(session_id, ()))
 
     def projects_linked_off_page(self, session_id: str) -> list[Project]:
         """The rows linked to ``session_id`` that the recency page did NOT load.
@@ -2913,6 +3172,8 @@ class ProjectRegistry:
         not a refresh or a carried/project metadata update.
         """
         project_id = validate_project_id(project.id)
+        if project._updates_omitted:
+            raise ValueError("refusing to persist a lite project projection without full updates")
         # The write guard: a row from the future is readable but never
         # rewritten by this build (see the module docstring).
         if project.schema_version > PROJECT_SCHEMA:
@@ -2960,8 +3221,21 @@ class ProjectRegistry:
         # The durable row no longer needs a recovered read projection. Drop
         # only its transient marker before publishing the live project.
         project._read_degradation = None
-        was_loaded = project_id in self._projects
-        self._projects[project_id] = project
+        old_entry = self._projects.get(project_id)
+        was_loaded = old_entry is not None
+        stored_entry = _to_lite_project(project) if self._lite else project
+        self._projects[project_id] = stored_entry
+        self._update_by_session_locked(old_entry, stored_entry)
+        if self._lite:
+            try:
+                info = target.lstat()
+            except OSError:
+                self._full_detail_cache.pop(project_id, None)
+            else:
+                if _stat.S_ISREG(info.st_mode):
+                    sig = (info.st_mtime_ns, info.st_ctime_ns, info.st_size, info.st_ino)
+                    self._row_cache[f"{project_id}.json"] = (*sig, stored_entry)
+                    self._cache_full_detail_locked(project_id, sig, project)
         # A save puts its row IN this snapshot, so the counts move with it —
         # otherwise a listing paints a row it still counts as hidden (M2). An
         # addressed update of a row past the page adds no FILE but does admit a
@@ -3575,6 +3849,8 @@ class ProjectRegistry:
             current = self._find_cached_project_by_name(carried.name) or self._find_on_disk_by_name(
                 carried.name
             )
+            if current is not None and current._updates_omitted:
+                current = self._read_row_from_disk(current.id)
             if current is None:
                 candidate = carried.model_copy(deep=True)
                 if (self.projects_dir / f"{candidate.id}.json").exists():
@@ -3790,8 +4066,10 @@ class ProjectRegistry:
             # leftover directory is a leak, never a reason to fail a delete
             # that already happened (agent review round 1, F1).
             shutil.rmtree(self.projects_dir / "attachments" / project_id, ignore_errors=True)
-            self._projects.pop(project_id, None)
+            old_entry = self._projects.pop(project_id, None)
+            self._update_by_session_locked(old_entry, None)
             self._row_cache.pop(f"{project_id}.json", None)
+            self._full_detail_cache.pop(project_id, None)
             self._dir_mtime_ns = self._dir_mtime()
 
 

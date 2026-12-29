@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 import json
 from collections.abc import Callable, Iterable
 from typing import Any, TypeGuard
@@ -23,6 +22,7 @@ from local_operator.session.inline_ui_text import (
     _validate_widget,
     project_inline_ui,
 )
+from local_operator.stat_cache import clone_json
 
 
 def _project(
@@ -818,14 +818,13 @@ def filter_image_grid_carrier(value: Any, *, capable: bool = False) -> Any:
 
 def partition_provider_carrier(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
     """Return an independent base-fit payload and its preserved optional source."""
-    base = filter_provider_carrier(payload, capable=False)
-    if base is payload:
+    stripped = filter_provider_carrier(payload, capable=False)
+    if stripped is payload:
         return payload, payload
-    # Base fitting often mutates its input. Keep the optional source and the
-    # base completely independent so fitting can never erase placement metadata.
-    original = copy.deepcopy(payload)
-    base = filter_provider_carrier(copy.deepcopy(payload), capable=False)
-    return base, original
+    # Base fitting often mutates its input. Deep-copy the already-stripped base
+    # once so fitting cannot mutate ``payload`` (kept read-only as ``original``),
+    # avoiding a double deep-copy and a second filter traversal.
+    return clone_json(stripped), payload
 
 
 def _node_at_path(root: Any, path: tuple[str | int, ...]) -> Any:
@@ -1141,12 +1140,10 @@ def partition_image_grid_carrier(
     payload: dict[str, Any],
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Return an independent base-fit payload and its preserved image_grid source."""
-    base = filter_image_grid_carrier(payload, capable=False)
-    if base is payload:
+    stripped = filter_image_grid_carrier(payload, capable=False)
+    if stripped is payload:
         return payload, payload
-    original = copy.deepcopy(payload)
-    base = filter_image_grid_carrier(copy.deepcopy(payload), capable=False)
-    return base, original
+    return clone_json(stripped), payload
 
 
 def fit_image_grid_carrier(
@@ -1171,11 +1168,7 @@ def partition_optional_carrier(
     )
     if stripped is payload:
         return payload, payload
-    original = copy.deepcopy(payload)
-    base = filter_image_grid_carrier(
-        filter_provider_carrier(copy.deepcopy(payload), capable=False), capable=False
-    )
-    return base, original
+    return clone_json(stripped), payload
 
 
 def restore_optional_carrier(

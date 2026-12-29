@@ -151,6 +151,18 @@ def _registry(request: Request) -> ProjectRegistry:
     return shared_project_registry(request.app.state.config_manager.config_dir).registry_for_read()
 
 
+def _project_for_read(request: Request, key: str) -> tuple[ProjectRegistry, Project | None]:
+    """Resolve one full project via ``SharedProjectRegistry.project_for_read``."""
+    return shared_project_registry(request.app.state.config_manager.config_dir).project_for_read(
+        key
+    )
+
+
+def _reply_json_bytes(payload: Any) -> bytes:
+    """Serialize a ``CRUDResponse`` off-loop so MainThread skips Pydantic dumping."""
+    return reply(payload).model_dump_json().encode("utf-8")
+
+
 def _invalidate_shared(request: Request) -> None:
     """Mark the shared project registry dirty after a mutation route writes disk."""
     invalidate_shared_project_registry(request.app.state.config_manager.config_dir)
@@ -293,22 +305,22 @@ def _listing_order(rows: list[Project]) -> list[Project]:
 
 
 @router.get("/v1/desktop/projects", response_model=CRUDResponse)
-async def projects(request: Request) -> CRUDResponse[Any]:
+async def projects(request: Request) -> Response:
     async with errors(request):
 
-        def read() -> ProjectList:
+        def read() -> bytes:
             registry = _registry(request)
             listed = _listing_order(registry.list_projects())
             live = _live_counts(registry, listed)
+            window = _window(registry)
             rows = [
-                project_summary(
-                    project, live_sessions=live.get(project.id, 0), window=_window(registry)
-                )
+                project_summary(project, live_sessions=live.get(project.id, 0), window=window)
                 for project in listed
             ]
-            return ProjectList(projects=rows, **_page_fields(registry))
+            return _reply_json_bytes(ProjectList(projects=rows, **_page_fields(registry)))
 
-        return reply(await run_interactive(request.app, read))
+        encoded = await run_interactive(request.app, read)
+        return Response(content=encoded, media_type="application/json")
 
 
 @router.get("/v1/desktop/sessions/{session_id}/projects", response_model=CRUDResponse)
@@ -443,7 +455,7 @@ async def search(
 
 
 @router.get("/v1/desktop/projects/timeline", response_model=CRUDResponse)
-async def timeline(request: Request) -> CRUDResponse[Any]:
+async def timeline(request: Request) -> Response:
     """The ONE timeline document: every row's milestones, statuses derived.
 
     Replaces the Timeline view's per-row fan-out (one ``projects.get`` per row,
@@ -454,15 +466,18 @@ async def timeline(request: Request) -> CRUDResponse[Any]:
     """
     async with errors(request):
 
-        def read() -> ProjectTimeline:
+        def read() -> bytes:
             registry = _registry(request)
             listed = _listing_order(registry.list_projects())
-            return ProjectTimeline(
-                projects=[project_timeline_entry(project) for project in listed],
-                **_page_fields(registry),
+            return _reply_json_bytes(
+                ProjectTimeline(
+                    projects=[project_timeline_entry(project) for project in listed],
+                    **_page_fields(registry),
+                )
             )
 
-        return reply(await run_interactive(request.app, read))
+        encoded = await run_interactive(request.app, read)
+        return Response(content=encoded, media_type="application/json")
 
 
 @router.post("/v1/desktop/projects", response_model=CRUDResponse)
@@ -502,8 +517,7 @@ async def detail(key: str, request: Request) -> CRUDResponse[Any]:
     async with errors(request):
 
         def read() -> ProjectDetail:
-            registry = _registry(request)
-            found = _find(registry, key)
+            registry, found = _project_for_read(request, key)
             if found is None:
                 raise _not_found(registry, key)
             view = build_project_view(found, config_dir=registry.config_dir)
@@ -770,8 +784,7 @@ async def project_attachment(key: str, filename: str, request: Request) -> Respo
     async with errors(request):
 
         def load() -> tuple[bytes, str]:
-            registry = _registry(request)
-            found = _find(registry, key)
+            registry, found = _project_for_read(request, key)
             if found is None:
                 raise _not_found(registry, key)
             att_root = (registry.projects_dir / "attachments" / found.id).resolve()

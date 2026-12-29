@@ -51,6 +51,7 @@ happens under :data:`_LOCK`.
 from __future__ import annotations
 
 import threading
+import time
 import unicodedata
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -135,6 +136,8 @@ def _field_text(project: Project, field: str) -> str:
     if field == "team":
         return project.team or ""
     if field == "updates":
+        if getattr(project, "_updates_omitted", False):
+            return getattr(project, "_updates_search_text", "")
         return " ".join(entry.text for entry in project.updates)
     if field == "progress":
         return " ".join(part for part in (project.progress, project.progress_reported_by) if part)
@@ -174,6 +177,10 @@ class _FieldIndex(SoftSearchIndex):
         #: ``_rebuild_vocab`` is reused unchanged.
         self._raw: dict[str, str] = {}
 
+    def clear(self) -> None:
+        super().clear()
+        self._raw.clear()
+
     def sync(self, docs: dict[str, str]) -> None:
         """Reconcile the cache against ``docs`` (project id -> raw field text).
 
@@ -183,19 +190,30 @@ class _FieldIndex(SoftSearchIndex):
         so the cache tracks the live store and never grows past it (the base
         class's own bound rule).
         """
+        self._last_used = time.monotonic()
         changed = False
         for project_id in [pid for pid in self._tokens if pid not in docs]:
-            del self._tokens[project_id]
+            old_folded, old_tokens = self._tokens.pop(project_id)
+            self._approx_bytes = max(
+                0, self._approx_bytes - self._entry_bytes(project_id, old_folded, old_tokens)
+            )
             del self._raw[project_id]
             changed = True
         for project_id, raw in docs.items():
             if self._raw.get(project_id) == raw:
                 continue
+            cached = self._tokens.get(project_id)
+            if cached is not None:
+                self._approx_bytes = max(
+                    0, self._approx_bytes - self._entry_bytes(project_id, cached[0], cached[1])
+                )
             folded = normalize(raw)
+            tokens = tuple(dict.fromkeys(_tokenize(folded)))
             self._raw[project_id] = raw
-            self._tokens[project_id] = (folded, frozenset(_tokenize(folded)))
+            self._tokens[project_id] = (folded, tokens)
+            self._approx_bytes += self._entry_bytes(project_id, folded, tokens)
             changed = True
-        if changed or self._vocab is None:
+        if changed or not self._vocab_ready:
             self._rebuild_vocab()
 
     def resolved(self, tokens: Sequence[str]) -> list[set[str]]:
@@ -208,7 +226,9 @@ class _FieldIndex(SoftSearchIndex):
         if cached is None:
             return [False] * len(resolved)
         words = cached[1]
-        return [bool(words & matches) for matches in resolved]
+        if not words:
+            return [False] * len(resolved)
+        return [bool(matches) and any(word in matches for word in words) for matches in resolved]
 
     def folded_text(self, project_id: str) -> str:
         """The folded field text the cached record was built from (or ``""``)."""
@@ -242,6 +262,53 @@ class ProjectSearchMatch:
 #: reconcile and read of these caches is serialised.
 _INDEXES: dict[str, _FieldIndex] = {field: _FieldIndex() for field in _FIELDS}
 _LOCK = threading.Lock()
+#: Idle-expire the process-wide project search indexes after 120 s of no search.
+#: Only arm a background timer once the corpus has at least ``_IDLE_TIMER_MIN_ROWS``
+#: projects (small/test corpora avoid spawning a timer thread and still expire
+#: lazily on next access or :func:`clear_if_idle`).
+_IDLE_TTL_S = 120.0
+_IDLE_TIMER_MIN_ROWS = 64
+_LAST_USED = 0.0
+_IDLE_TIMER: threading.Timer | None = None
+
+
+def _schedule_idle_trim_locked(delay: float | None = None) -> None:
+    global _IDLE_TIMER
+    if _IDLE_TIMER is not None:
+        return
+    wait = _IDLE_TTL_S if delay is None else max(0.05, delay)
+    timer = threading.Timer(wait, _trim_if_idle)
+    timer.daemon = True
+    timer.name = "lop-projects-search-trim"
+    _IDLE_TIMER = timer
+    timer.start()
+
+
+def _trim_if_idle() -> None:
+    global _IDLE_TIMER
+    with _LOCK:
+        _IDLE_TIMER = None
+        if not any(index._tokens for index in _INDEXES.values()):
+            return
+        remaining = _IDLE_TTL_S - (time.monotonic() - _LAST_USED)
+        if remaining > 0.05:
+            _schedule_idle_trim_locked(remaining)
+            return
+        for index in _INDEXES.values():
+            index.clear()
+
+
+def clear_if_idle(*, now: float | None = None) -> bool:
+    """Clear all per-field project search indexes when idle for ``_IDLE_TTL_S``."""
+    with _LOCK:
+        if not any(index._tokens for index in _INDEXES.values()):
+            return False
+        current = time.monotonic() if now is None else now
+        if current - _LAST_USED < _IDLE_TTL_S:
+            return False
+        for index in _INDEXES.values():
+            index.clear()
+        return True
 
 
 def search_projects(
@@ -255,23 +322,50 @@ def search_projects(
     belongs to the surface that owns the listing — the desktop route answers it
     there. See the module docstring for the match tiers and the score rules.
     """
+    global _LAST_USED
     folded_query = normalize(query).strip()
     tokens = _tokenize(folded_query)
     if not tokens:
         return []
     with _LOCK:
+        now = time.monotonic()
+        if any(index._tokens for index in _INDEXES.values()) and (now - _LAST_USED) >= _IDLE_TTL_S:
+            for index in _INDEXES.values():
+                index.clear()
+        _LAST_USED = now
         docs = {
             field: {project.id: _field_text(project, field) for project in rows}
             for field in _FIELDS
         }
-        resolved: dict[str, list[set[str]]] = {}
+        field_token_hits: dict[str, list[set[str]]] = {}
+        admitted_ids: set[str] | None = None
+        token_unions: list[set[str]] = [set() for _ in tokens]
         for field in _FIELDS:
             index = _INDEXES[field]
             index.sync(docs[field])
-            resolved[field] = index.resolved(tokens)
+            resolved_field = index.resolved(tokens)
+            per_token: list[set[str]] = []
+            for pos, words in enumerate(resolved_field):
+                hits = index.matching_doc_ids(words)
+                per_token.append(hits)
+                token_unions[pos].update(hits)
+            field_token_hits[field] = per_token
+        if len(rows) >= _IDLE_TIMER_MIN_ROWS:
+            _schedule_idle_trim_locked()
+        for union in token_unions:
+            if not union:
+                return []
+            if admitted_ids is None:
+                admitted_ids = set(union)
+            else:
+                admitted_ids &= union
+                if not admitted_ids:
+                    return []
         ranked: list[tuple[tuple[float, int, float, str, str], ProjectSearchMatch]] = []
         for project in rows:
-            scored = _score_project(project, folded_query, tokens, resolved)
+            if admitted_ids is None or project.id not in admitted_ids:
+                continue
+            scored = _score_project_from_hits(project, folded_query, field_token_hits)
             if scored is not None:
                 ranked.append(scored)
     ranked.sort(key=lambda pair: pair[0])
@@ -279,42 +373,37 @@ def search_projects(
     return matches[:limit] if limit is not None else matches
 
 
-def _score_project(
+def _score_project_from_hits(
     project: Project,
     folded_query: str,
-    tokens: Sequence[str],
-    resolved: dict[str, list[set[str]]],
+    field_token_hits: dict[str, list[set[str]]],
 ) -> tuple[tuple[float, int, float, str, str], ProjectSearchMatch] | None:
-    """Score one row, or ``None`` when a query token matched no field.
+    """Score one admitted row using precomputed per-field posting hit sets.
 
-    The exclusion arm is the bounded-fuzzy rule: a token close to nothing in a
-    row EXCLUDES that row rather than dragging it in ("excludes rather than
-    ranks"). The returned key is the total order — score desc, strongest
-    matched field desc, ``updated_at`` desc, display name asc (casefolded),
-    id asc as the last-resort discriminator (two rows CAN share a display
-    title, and the order is a tested guarantee, so it must be total).
+    The returned key is the total order — score desc, strongest matched field
+    desc, ``updated_at`` desc, display name asc (casefolded), id asc as the
+    last-resort discriminator (two rows CAN share a display title, and the order
+    is a tested guarantee, so it must be total).
     """
     score = 0.0
     matched_fields: list[str] = []
-    admitted = [False] * len(tokens)
+    project_id = project.id
     for field in _FIELDS:
-        flags = _INDEXES[field].token_flags(project.id, resolved[field])
-        count = sum(flags)
+        hits_list = field_token_hits[field]
+        count = sum(1 for hits in hits_list if project_id in hits)
         if not count:
             continue
         weight = _FIELD_WEIGHTS[field]
         score += weight * count
-        if folded_query in _INDEXES[field].folded_text(project.id):
+        if folded_query in _INDEXES[field].folded_text(project_id):
             # The phrase bonus: the whole folded query as one contiguous run
             # of the field (punctuation not stripped — documented v1 limit).
             score += weight
         matched_fields.append(field)
-        for position, flag in enumerate(flags):
-            admitted[position] = admitted[position] or flag
-    if not all(admitted):
+    if not matched_fields:
         return None
     name = display_name(project)
     strongest = _FIELD_WEIGHTS[matched_fields[0]]
-    key = (-score, -strongest, -project.updated_at, name.casefold(), project.id)
-    match = ProjectSearchMatch(id=project.id, name=name, score=score, fields=tuple(matched_fields))
+    key = (-score, -strongest, -project.updated_at, name.casefold(), project_id)
+    match = ProjectSearchMatch(id=project_id, name=name, score=score, fields=tuple(matched_fields))
     return key, match

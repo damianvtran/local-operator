@@ -933,6 +933,8 @@ class LibraryStore:
             # durable, so nothing is lost; the RAM it takes is bounded by one
             # statement's undo or one sort, a few MB at the 50k-asset catalog.
             connection.execute("PRAGMA temp_store=MEMORY")
+            connection.execute("PRAGMA cache_size=-16000")
+            connection.execute("PRAGMA mmap_size=67108864")
         except BaseException:
             try:
                 connection.close()

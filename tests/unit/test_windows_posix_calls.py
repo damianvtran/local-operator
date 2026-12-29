@@ -129,9 +129,8 @@ BASELINE: dict[str, tuple[str, str]] = {
     "secrets/client.py": ("import fcntl", _UNIX_SOCKET),
     "secrets/roll.py": ("os.WNOHANG signal.SIGKILL", _UNIX_SOCKET),
     "server/peer_check.py": (
-        "os.getuid*2 socket.MSG_DONTWAIT",
-        "default_lookup_factory raises on Windows before a lookup exists to probe, "
-        "and the peer-gone peek is only reached through an enforcing gate's transport",
+        "os.getuid*2",
+        "default_lookup_factory raises on Windows before a lookup exists to probe",
     ),
     "service_handoff.py": ("socket.recv_fds socket.send_fds", _UNIX_SOCKET),
     "services.py": (

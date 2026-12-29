@@ -37,7 +37,7 @@ import time
 import uuid
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Sequence
-from contextlib import closing
+from contextlib import closing, suppress
 from pathlib import Path
 from typing import Any, TypeGuard, TypeVar
 
@@ -1403,6 +1403,13 @@ _VERIFIED_INODES_LOCK = threading.Lock()
 #: ``schema_version``).
 _VERIFIED_INODES: OrderedDict[tuple[str, int, int], int] = OrderedDict()
 
+#: Bounded memo of whether ``completion_human`` exists on ``(inode_key, schema_version)``.
+#: Keying on both inode and ``PRAGMA schema_version`` guarantees automatic invalidation
+#: on file replacement, truncation, or any DDL migration while eliminating per-call
+#: ``sqlite_master`` reads inside :meth:`AttentionStore._states_on`.
+_COMPLETION_HUMAN_INDEX_MEMO: OrderedDict[tuple[tuple[str, int, int], int], bool] = OrderedDict()
+_COMPLETION_HUMAN_INDEX_MEMO_MAXSIZE = 64
+
 
 def _verified_inode_get(key: tuple[str, int, int]) -> int | None:
     with _VERIFIED_INODES_LOCK:
@@ -1423,6 +1430,26 @@ def _verified_inode_set(key: tuple[str, int, int], schema_version: int) -> None:
 def _verified_inode_discard(key: tuple[str, int, int]) -> None:
     with _VERIFIED_INODES_LOCK:
         _VERIFIED_INODES.pop(key, None)
+
+
+def _completion_human_index_get(key: tuple[str, int, int], schema_version: int) -> bool | None:
+    memo_key = (key, schema_version)
+    with _VERIFIED_INODES_LOCK:
+        present = _COMPLETION_HUMAN_INDEX_MEMO.get(memo_key)
+        if present is not None:
+            _COMPLETION_HUMAN_INDEX_MEMO.move_to_end(memo_key)
+        return present
+
+
+def _completion_human_index_set(
+    key: tuple[str, int, int], schema_version: int, present: bool
+) -> None:
+    memo_key = (key, schema_version)
+    with _VERIFIED_INODES_LOCK:
+        _COMPLETION_HUMAN_INDEX_MEMO[memo_key] = present
+        _COMPLETION_HUMAN_INDEX_MEMO.move_to_end(memo_key)
+        while len(_COMPLETION_HUMAN_INDEX_MEMO) > _COMPLETION_HUMAN_INDEX_MEMO_MAXSIZE:
+            _COMPLETION_HUMAN_INDEX_MEMO.popitem(last=False)
 
 
 class AttentionStore:
@@ -1468,6 +1495,10 @@ class AttentionStore:
             # failure between its creation and its return, not only on the ones
             # somebody could demonstrate.
             conn.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA temp_store=MEMORY")
+            conn.execute("PRAGMA cache_size=-8000")
+            conn.execute("PRAGMA mmap_size=67108864")
             # Fast path for an already-verified, WAL-adopted inode: a single
             # header-page ``PRAGMA schema_version`` read confirms no DDL change
             # (or in-place table drop) occurred since verification and skips
@@ -1539,6 +1570,7 @@ class AttentionStore:
                     schema_version = int(conn.execute("PRAGMA schema_version").fetchone()[0])
                     if schema_version > 0:
                         _verified_inode_set(verified_key, schema_version)
+                        _completion_human_index_set(verified_key, schema_version, True)
             return conn
         except BaseException:
             conn.close()
@@ -1807,6 +1839,10 @@ class AttentionStore:
         # NIT-1): a connection that fails before its return is closed here.
         try:
             conn.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA temp_store=MEMORY")
+            conn.execute("PRAGMA cache_size=-8000")
+            conn.execute("PRAGMA mmap_size=67108864")
         except BaseException:
             conn.close()
             raise
@@ -1908,27 +1944,65 @@ class AttentionStore:
             for identity in identities
         }
 
+    def _has_completion_human_index(
+        self,
+        conn: sqlite3.Connection,
+        inode_key: tuple[str, int, int] | None,
+        schema_version: int,
+    ) -> bool:
+        if inode_key is not None and schema_version > 0:
+            cached = _completion_human_index_get(inode_key, schema_version)
+            if cached is not None:
+                return cached
+        present = (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='index' AND name='completion_human'"
+            ).fetchone()
+            is not None
+        )
+        if inode_key is not None and schema_version > 0:
+            _completion_human_index_set(inode_key, schema_version, present)
+        return present
+
     def _state_many_once(self, identities: list[str]) -> dict[str, dict[str, Any]]:
         """One attempt at :meth:`state_many`'s snapshot, on its own connection."""
+        inode_key, _ = self._inode_key()
         with closing(self._connect_read_only()) as conn:
             conn.execute("BEGIN")
-            if self._uninitialized(conn):
+            schema_version = int(conn.execute("PRAGMA schema_version").fetchone()[0])
+            if (
+                schema_version == 0
+                and conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone() is None
+            ):
                 return {}
-            return self._states_on(conn, identities)
+            has_human = self._has_completion_human_index(conn, inode_key, schema_version)
+            return self._states_on(conn, identities, has_human_index=has_human)
 
     def _state_many_and_revision_once(
         self, identities: list[str]
     ) -> tuple[dict[str, dict[str, Any]], tuple[int, int, int]]:
         """One attempt at the paired read, on its own single connection."""
+        inode_key, _ = self._inode_key()
         with closing(self._connect_read_only()) as conn:
             conn.execute("BEGIN")
-            if self._uninitialized(conn):
+            schema_version = int(conn.execute("PRAGMA schema_version").fetchone()[0])
+            if (
+                schema_version == 0
+                and conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone() is None
+            ):
                 return {}, (0, 0, 0)
-            return self._states_on(conn, identities), self._revision_on(conn)
+            has_human = self._has_completion_human_index(conn, inode_key, schema_version)
+            return self._states_on(conn, identities, has_human_index=has_human), self._revision_on(
+                conn
+            )
 
     @staticmethod
     def _states_on(
-        conn: sqlite3.Connection, identities: list[str], *, current_schema: bool = False
+        conn: sqlite3.Connection,
+        identities: list[str],
+        *,
+        current_schema: bool = False,
+        has_human_index: bool | None = None,
     ) -> dict[str, dict[str, Any]]:
         """The latest state per identity, ON THE CALLER'S CONNECTION.
 
@@ -1939,13 +2013,17 @@ class AttentionStore:
         """
         # A read-only opener cannot migrate a pre-field database. Absence of
         # evidence there is *not* permission to guess from notify or origin.
-        indexed = (
-            current_schema
-            or conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='index' AND name='completion_human'"
-            ).fetchone()
-            is not None
-        )
+        if current_schema:
+            indexed = True
+        elif has_human_index is not None:
+            indexed = has_human_index
+        else:
+            indexed = (
+                conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='index' AND name='completion_human'"
+                ).fetchone()
+                is not None
+            )
         fields = (
             ",h.sequence AS h_sequence,h.token AS h_token,h.anchor AS h_anchor,"
             "h.kind AS h_kind,h.human_at_ms AS h_at"
@@ -2443,6 +2521,85 @@ class AttentionStore:
             )
         )
 
+    #: Newest completion sequences always retained during history compaction so
+    #: ``published_since`` delta cursors and in-flight delivery/ack claims never
+    #: lose rows.
+    _COMPACTION_KEEP_TAIL = 5000
+    #: Trigger opportunistic compaction once every N newly inserted sequences.
+    _COMPACTION_TRIGGER_STRIDE = 2000
+
+    @staticmethod
+    def _compact_completions_on(
+        conn: sqlite3.Connection, *, keep_tail_sequences: int = _COMPACTION_KEEP_TAIL
+    ) -> int:
+        """Delete superseded historical rows from ``completions`` while preserving all heads.
+
+        Preserves:
+        * the latest sequence per conversation (broad unread / ``revision`` head),
+        * the latest ``human_at_ms > 0`` sequence per conversation (``human_unread`` head),
+        * the newest ``keep_tail_sequences`` rows overall (``published_since`` cursors).
+        """
+        keep = max(0, int(keep_tail_sequences))
+        cutoff_row = (
+            conn.execute(
+                "SELECT sequence FROM completions ORDER BY sequence DESC LIMIT 1 OFFSET ?",
+                (keep - 1,),
+            ).fetchone()
+            if keep > 0
+            else None
+        )
+        if keep > 0 and cutoff_row is None:
+            return 0
+        if cutoff_row is not None:
+            cursor = conn.execute(
+                "DELETE FROM completions "
+                "WHERE sequence < ? "
+                "AND sequence NOT IN ("
+                "  SELECT MAX(sequence) FROM completions GROUP BY conversation"
+                ") "
+                "AND sequence NOT IN ("
+                "  SELECT MAX(sequence) FROM completions "
+                "  WHERE human_at_ms > 0 GROUP BY conversation"
+                ")",
+                (int(cutoff_row[0]),),
+            )
+        else:
+            cursor = conn.execute(
+                "DELETE FROM completions "
+                "WHERE sequence NOT IN ("
+                "  SELECT MAX(sequence) FROM completions GROUP BY conversation"
+                ") "
+                "AND sequence NOT IN ("
+                "  SELECT MAX(sequence) FROM completions "
+                "  WHERE human_at_ms > 0 GROUP BY conversation"
+                ")"
+            )
+        return int(cursor.rowcount or 0)
+
+    def compact_completions(self, *, keep_tail_sequences: int = _COMPACTION_KEEP_TAIL) -> int:
+        """Compact superseded historical ``completions`` rows and passively checkpoint WAL.
+
+        Returns the number of deleted historical rows. Preserves the latest
+        sequence per conversation, the latest ``human_at_ms > 0`` sequence per
+        conversation, and the newest ``keep_tail_sequences`` rows overall.
+        """
+        if not self.path.exists():
+            return 0
+
+        def _once() -> int:
+            with closing(self._connect()) as conn:
+                with conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    deleted = self._compact_completions_on(
+                        conn, keep_tail_sequences=keep_tail_sequences
+                    )
+                if deleted > 0:
+                    with suppress(sqlite3.Error):
+                        conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                return deleted
+
+        return self._retry_write(_once)
+
     def _publish_outcome(
         self,
         conversation: str,
@@ -2459,36 +2616,75 @@ class AttentionStore:
         human_at_ms: int = 0,
     ) -> dict[str, Any]:
         """One attempt at :meth:`publish`'s transaction, on its own connection."""
-        with closing(self._connect()) as conn, conn:
-            conn.execute("BEGIN IMMEDIATE")
-            if (
-                baseline_seen is not None
-                and conn.execute(
-                    "SELECT 1 FROM completions WHERE conversation=? LIMIT 1", (conversation,)
+        should_compact = False
+        with closing(self._connect()) as conn:
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                if (
+                    baseline_seen is not None
+                    and conn.execute(
+                        "SELECT 1 FROM completions WHERE conversation=? LIMIT 1", (conversation,)
+                    ).fetchone()
+                ):
+                    return self._state(conn, conversation)
+                existing = conn.execute(
+                    "SELECT conversation, anchor, kind, human_at_ms FROM completions WHERE token=?",
+                    (token,),
                 ).fetchone()
-            ):
-                return self._state(conn, conversation)
-            existing = conn.execute(
-                "SELECT conversation, anchor, kind, human_at_ms FROM completions WHERE token=?",
-                (token,),
-            ).fetchone()
-            # A real failure uses the SAME synthetic anchor and kind as a
-            # mid-turn bootstrap error. A first positive stamp distinguishes
-            # that correction from a replay; never demote it on stale import.
-            repair_error = (
-                existing is not None
-                and kind == "error"
-                and anchor == provisional_anchor(token)
-                and human_at_ms > 0
-                and not existing[3]
-            )
-            if existing and (tuple(existing)[:3] != (conversation, anchor, kind) or repair_error):
-                if not _supersedes_provisional(existing, conversation, token, anchor):
-                    raise ValueError("completion token belongs to another outcome")
-                conn.execute(
-                    "UPDATE completions SET anchor=?, kind=?, reason=?, cause=?, notify=?, "
-                    "origin=?, needs_user=?, human_at_ms=? WHERE token=?",
+                # A real failure uses the SAME synthetic anchor and kind as a
+                # mid-turn bootstrap error. A first positive stamp distinguishes
+                # that correction from a replay; never demote it on stale import.
+                repair_error = (
+                    existing is not None
+                    and kind == "error"
+                    and anchor == provisional_anchor(token)
+                    and human_at_ms > 0
+                    and not existing[3]
+                )
+                if existing and (
+                    tuple(existing)[:3] != (conversation, anchor, kind) or repair_error
+                ):
+                    if not _supersedes_provisional(existing, conversation, token, anchor):
+                        raise ValueError("completion token belongs to another outcome")
+                    conn.execute(
+                        "UPDATE completions SET anchor=?, kind=?, reason=?, cause=?, notify=?, "
+                        "origin=?, needs_user=?, human_at_ms=? WHERE token=?",
+                        (
+                            anchor,
+                            kind,
+                            reason,
+                            cause,
+                            int(bool(notify)),
+                            origin,
+                            int(bool(needs_user)),
+                            human_at_ms,
+                            token,
+                        ),
+                    )
+                    # Inside the SAME transaction as the UPDATE: a reader must
+                    # never observe a healed row whose change the detector has not
+                    # yet counted, or it would cache the new state under the old
+                    # revision and then ignore the next real change.
+                    conn.execute(_BUMP_SUPERSEDES)
+                    # ...and WHICH record moved, inside the same transaction and for
+                    # the same reason: a reader must never observe a healed row whose
+                    # identity has not been counted yet, or it would cache the healed
+                    # state under the old revision and then ignore the next change.
+                    conn.execute(_APPEND_SUPERSEDE, (conversation,))
+                    conn.execute(_PRUNE_SUPERSEDE_LOG, (_SUPERSEDE_LOG_RETENTION,))
+                # An ignored INSERT still writes sqlite_sequence. A carried reply
+                # can legitimately replay twice (bootstrap, then the next turn);
+                # its already-landed token must not consume another sequence.
+                if existing is not None:
+                    return self._state(conn, conversation)
+                cursor = conn.execute(
+                    "INSERT OR IGNORE INTO completions"
+                    "(conversation,token,anchor,kind,reason,cause,notify,origin,needs_user,"
+                    "human_at_ms) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?)",
                     (
+                        conversation,
+                        token,
                         anchor,
                         kind,
                         reason,
@@ -2497,52 +2693,33 @@ class AttentionStore:
                         origin,
                         int(bool(needs_user)),
                         human_at_ms,
-                        token,
                     ),
                 )
-                # Inside the SAME transaction as the UPDATE: a reader must
-                # never observe a healed row whose change the detector has not
-                # yet counted, or it would cache the new state under the old
-                # revision and then ignore the next real change.
-                conn.execute(_BUMP_SUPERSEDES)
-                # ...and WHICH record moved, inside the same transaction and for
-                # the same reason: a reader must never observe a healed row whose
-                # identity has not been counted yet, or it would cache the healed
-                # state under the old revision and then ignore the next change.
-                conn.execute(_APPEND_SUPERSEDE, (conversation,))
-                conn.execute(_PRUNE_SUPERSEDE_LOG, (_SUPERSEDE_LOG_RETENTION,))
-            # An ignored INSERT still writes sqlite_sequence. A carried reply
-            # can legitimately replay twice (bootstrap, then the next turn);
-            # its already-landed token must not consume another sequence.
-            if existing is not None:
-                return self._state(conn, conversation)
-            conn.execute(
-                "INSERT OR IGNORE INTO completions"
-                "(conversation,token,anchor,kind,reason,cause,notify,origin,needs_user,"
-                "human_at_ms) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?)",
-                (
-                    conversation,
-                    token,
-                    anchor,
-                    kind,
-                    reason,
-                    cause,
-                    int(bool(notify)),
-                    origin,
-                    int(bool(needs_user)),
-                    human_at_ms,
-                ),
-            )
-            if baseline_seen:
-                sequence = conn.execute(
-                    "SELECT sequence FROM completions WHERE token=?", (token,)
-                ).fetchone()[0]
-                conn.execute(
-                    "INSERT OR IGNORE INTO receipts(conversation,acknowledged) VALUES(?,?)",
-                    (conversation, sequence),
-                )
-            return self._state(conn, conversation)
+                if (
+                    cursor.rowcount
+                    and cursor.lastrowid
+                    and cursor.lastrowid % self._COMPACTION_TRIGGER_STRIDE == 0
+                ):
+                    should_compact = True
+                if baseline_seen:
+                    sequence = conn.execute(
+                        "SELECT sequence FROM completions WHERE token=?", (token,)
+                    ).fetchone()[0]
+                    conn.execute(
+                        "INSERT OR IGNORE INTO receipts(conversation,acknowledged) VALUES(?,?)",
+                        (conversation, sequence),
+                    )
+                state = self._state(conn, conversation)
+            if should_compact:
+                # Best-effort opportunistic compaction AFTER the publish commits
+                # so contention or an error here can never abort a completion write.
+                with suppress(sqlite3.Error):
+                    with conn:
+                        conn.execute("BEGIN IMMEDIATE")
+                        deleted = self._compact_completions_on(conn)
+                    if deleted > 0:
+                        conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+            return state
 
     def revision(self) -> tuple[int, int, int]:
         """Cheap process-independent change detector for existing polling loops.

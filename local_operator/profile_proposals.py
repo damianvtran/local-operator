@@ -68,6 +68,7 @@ from local_operator.definition_transaction import (
     prepare,
     transact,
 )
+from local_operator.stat_cache import StatDirCache, clone_json
 
 logger = logging.getLogger(__name__)
 
@@ -226,12 +227,25 @@ def _snapshot(root: Path, kind: str, target_id: str) -> dict[str, Any] | None:
     return snapshot(root, kind, target_id)
 
 
+_PROPOSALS_CACHE: StatDirCache[dict[str, Any]] = StatDirCache(maxsize=2048)
+
+
 def _read(path: Path) -> dict[str, Any] | None:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     return data if isinstance(data, dict) and data.get("schema") == SCHEMA else None
+
+
+def _load_proposal_file(path: Path) -> dict[str, Any] | None:
+    """StatDirCache loader preserving ``pp_*.json``, schema, and stem-id checks."""
+    if not path.name.startswith("pp_"):
+        return None
+    data = _read(path)
+    if data is None or data.get("id") != path.stem:
+        return None
+    return data
 
 
 def _audit(root: Path, record: dict[str, Any], action: str, actor: str) -> None:
@@ -354,16 +368,18 @@ def file(
         return record
 
 
-def _iter_raw(root: Path) -> Iterable[dict[str, Any]]:
+def _iter_raw(root: Path, *, copy: bool = True) -> Iterable[dict[str, Any]]:
     directory = proposals_dir(root)
     if not directory.is_dir():
         return []
-    rows = []
-    for path in sorted(directory.glob("pp_*.json")):
-        data = _read(path)
-        if data is not None and data.get("id") == path.stem:
-            rows.append(data)
-    return rows
+    scanned = _PROPOSALS_CACHE.scan_entries(
+        directory,
+        _load_proposal_file,
+        suffix=".json",
+        skip_dotfiles=True,
+        copy_fn=clone_json if copy else None,
+    )
+    return [data for _name, data in scanned]
 
 
 def _transaction_id(proposal_id: str, after_commitment: str) -> str:
@@ -768,7 +784,7 @@ def applied_team_edges(root: Path, team_id: str) -> list[dict[str, Any]]:
     """
     transactions = root / "profile-transactions"
     edges = []
-    for row in _iter_raw(root):
+    for row in _iter_raw(root, copy=False):
         proposal_id, actor = row.get("id"), row.get("decided_by")
         before, after, applied = row.get("before"), row.get("after"), row.get("applied")
         if (
@@ -810,8 +826,8 @@ def applied_team_edges(root: Path, team_id: str) -> list[dict[str, Any]]:
         edges.append(
             {
                 "id": proposal_id,
-                "before": before,
-                "after": after,
+                "before": clone_json(before),
+                "after": clone_json(after),
                 "decided_by": actor,
                 "decided_at": decided_at if isinstance(decided_at, (int, float)) else 0.0,
             }
@@ -841,7 +857,7 @@ def definition_changes_since(root: Path, target_id: str, since: float) -> list[s
     """
     found: list[str] = []
     targets: dict[str, Any] = {}
-    for row in _iter_raw(root):
+    for row in _iter_raw(root, copy=False):
         proposal_id = row.get("id")
         if not isinstance(proposal_id, str):
             continue
@@ -916,7 +932,7 @@ def list_proposals(
     import_legacy(root)
     moment = time.time() if now is None else now
     rows = []
-    for row in _iter_raw(root):
+    for row in _iter_raw(root, copy=False):
         # Filter on stored state + clock expiry BEFORE ``_fold`` (which reads the
         # live profile under ``config_write_lock`` per pending row): already
         # decided rows and rows expiring out of the requested window never pay a
@@ -928,9 +944,9 @@ def list_proposals(
             folded_state = stored
         if state and folded_state != state:
             continue
-        rows.append(_fold(root, row, moment))
-    if name:
-        rows = [row for row in rows if row.get("name") == name]
+        if name and row.get("name") != name:
+            continue
+        rows.append(_fold(root, clone_json(row), moment))
     rows.sort(key=lambda row: float(row.get("created_at") or 0), reverse=True)
     return rows
 
@@ -1756,7 +1772,7 @@ def import_legacy(root: Path) -> int:
                 return 0
     existing_legacy_ids = {
         legacy_id
-        for row in _iter_raw(root)
+        for row in _iter_raw(root, copy=False)
         if (legacy_id := (row.get("origin") or {}).get("legacy_approval_id"))
     }
     imported = 0

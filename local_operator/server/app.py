@@ -13,6 +13,7 @@ import secrets
 import threading
 import time
 from collections.abc import AsyncIterator, Iterable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from functools import lru_cache
 from importlib.metadata import version
@@ -163,6 +164,27 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         async with _lifespan(app):
             yield
     finally:
+        # Defense-in-depth: if ``_lifespan`` raised before reaching its own
+        # ``finally:`` block, still restore the loop's default executor and
+        # reap ``lop-io-default`` threads.
+        dangling = getattr(app.state, "default_executor", None)
+        if isinstance(dangling, ThreadPoolExecutor):
+            prior = getattr(app.state, "_prior_default_executor", None)
+            try:
+                cur_loop = asyncio.get_running_loop()
+                if getattr(cur_loop, "_default_executor", None) is dangling:
+                    if isinstance(prior, ThreadPoolExecutor):
+                        cur_loop.set_default_executor(prior)
+                    else:
+                        cur_loop._default_executor = None  # type: ignore[attr-defined]
+            except RuntimeError:
+                pass
+            try:
+                dangling.shutdown(wait=True, cancel_futures=True)
+            except Exception:  # noqa: BLE001 — teardown of executors never raises
+                logger.debug("default fallback executor shutdown failed", exc_info=True)
+            app.state.default_executor = None
+            app.state._prior_default_executor = None
         if not existing:
             handler.close()
 
@@ -454,6 +476,19 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     # never outlive the server or a ``TestClient`` block.
     executors = ServerExecutors()
     app.state.executors = executors
+    # Cap asyncio's default thread pool (used by ``asyncio.to_thread`` across
+    # routes/helpers) to 4 workers instead of CPython's ``min(32, cpu+4)`` (18
+    # on a 14-core Mac) so fallback blocking calls cannot build a GIL convoy
+    # alongside ``ServerExecutors``.
+    running_loop = asyncio.get_running_loop()
+    prior_default_executor = getattr(running_loop, "_default_executor", None)
+    default_fallback = ThreadPoolExecutor(
+        max_workers=4,
+        thread_name_prefix="lop-io-default",
+    )
+    running_loop.set_default_executor(default_fallback)
+    app.state.default_executor = default_fallback
+    app.state._prior_default_executor = prior_default_executor
     warmup_cancelled = threading.Event()
     # One-element list so Wave 2 inside ``_boot_warmup_coordinator`` can record
     # ownership of a library indexer started by THIS boot, which ``finally:``
@@ -1304,6 +1339,24 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.serve_record = None
         app.state.serve_publisher = None
         app.state.serve_heartbeat = None
+        # Restore the loop's prior default executor and shut down our bounded
+        # fallback pool LAST, after every ``asyncio.to_thread`` teardown call
+        # above has finished.
+        if getattr(running_loop, "_default_executor", None) is default_fallback:
+            if isinstance(prior_default_executor, ThreadPoolExecutor):
+                running_loop.set_default_executor(prior_default_executor)
+            else:
+                # ``BaseEventLoop.set_default_executor`` rejects ``None``;
+                # clearing ``_default_executor`` restores CPython's lazy default
+                # so later code sharing the same loop never hits a shut-down pool.
+                running_loop._default_executor = None  # type: ignore[attr-defined]
+        try:
+            default_fallback.shutdown(wait=True, cancel_futures=True)
+        except Exception:  # noqa: BLE001 — teardown of executors never raises
+            logger.debug("default fallback executor shutdown failed", exc_info=True)
+        if getattr(app.state, "default_executor", None) is default_fallback:
+            app.state.default_executor = None
+        app.state._prior_default_executor = None
 
 
 def _default_fastapi_telemetry_kwargs(

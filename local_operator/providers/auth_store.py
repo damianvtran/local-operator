@@ -1727,6 +1727,49 @@ class _FetchedCursor:
         self._pos = len(self._rows)
 
 
+#: Keep ``auth.db-wal`` small (~400 KB instead of SQLite's 4 MB default) so
+#: readers never walk ~1,000 WAL frames on a ~110 KB credential store.
+_AUTH_WAL_AUTOCHECKPOINT_PAGES = 100
+#: Run an explicit non-blocking passive checkpoint every N commits on writable
+#: file-backed connections (and once on ``close()``).
+_AUTH_CHECKPOINT_COMMIT_INTERVAL = 50
+
+#: Bounded inode memo of ``auth.db`` files already confirmed in WAL mode so
+#: repeat opens skip redundant ``PRAGMA journal_mode=WAL`` write-lock probes.
+_VERIFIED_WAL_INODES_LOCK = threading.Lock()
+_VERIFIED_WAL_INODES_MAX = 64
+_VERIFIED_WAL_INODES: OrderedDict[tuple[str, int, int], bool] = OrderedDict()
+
+
+def _auth_inode_key(path: Path) -> tuple[tuple[str, int, int] | None, bool]:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None, False
+    return (os.path.realpath(os.fspath(path)), st.st_dev, st.st_ino), st.st_size > 0
+
+
+def _auth_wal_verified_get(key: tuple[str, int, int]) -> bool:
+    with _VERIFIED_WAL_INODES_LOCK:
+        hit = _VERIFIED_WAL_INODES.get(key, False)
+        if hit:
+            _VERIFIED_WAL_INODES.move_to_end(key)
+        return hit
+
+
+def _auth_wal_verified_set(key: tuple[str, int, int]) -> None:
+    with _VERIFIED_WAL_INODES_LOCK:
+        _VERIFIED_WAL_INODES[key] = True
+        _VERIFIED_WAL_INODES.move_to_end(key)
+        while len(_VERIFIED_WAL_INODES) > _VERIFIED_WAL_INODES_MAX:
+            _VERIFIED_WAL_INODES.popitem(last=False)
+
+
+def _auth_wal_verified_discard(key: tuple[str, int, int]) -> None:
+    with _VERIFIED_WAL_INODES_LOCK:
+        _VERIFIED_WAL_INODES.pop(key, None)
+
+
 class _SerializedConnection:
     """A sqlite connection whose statements are serialized by a mutex.
 
@@ -1758,8 +1801,10 @@ class _SerializedConnection:
     of which caller-side ``fetch*`` pattern is used.
     """
 
-    def __init__(self, conn: sqlite3.Connection) -> None:
+    def __init__(self, conn: sqlite3.Connection, *, checkpoint_every: int = 0) -> None:
         self._conn = conn
+        self._checkpoint_every = max(0, int(checkpoint_every))
+        self._commits_since_checkpoint = 0
         # Reentrant: `executescript` runs during construction while the schema
         # is applied, and a future caller holding the lock across a helper that
         # also executes must not deadlock against itself.
@@ -1810,9 +1855,20 @@ class _SerializedConnection:
         with self._lock:
             return self._conn.executescript(*args, **kwargs)
 
+    def _passive_checkpoint_locked(self) -> None:
+        with suppress(sqlite3.Error):
+            if self._conn.in_transaction:
+                return
+            self._conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchall()
+
     def commit(self) -> None:
         with self._lock:
             self._conn.commit()
+            if self._checkpoint_every > 0:
+                self._commits_since_checkpoint += 1
+                if self._commits_since_checkpoint >= self._checkpoint_every:
+                    self._commits_since_checkpoint = 0
+                    self._passive_checkpoint_locked()
 
     @property
     def in_transaction(self) -> bool:
@@ -1837,9 +1893,16 @@ class _SerializedConnection:
             except BaseException:
                 self._conn.rollback()
                 raise
+            finally:
+                # Never leave a lingering open transaction on an early return
+                # path; an uncommitted read/write txn pins WAL frames forever.
+                if self._conn.in_transaction:
+                    self._conn.rollback()
 
     def close(self) -> None:
         with self._lock:
+            if self._checkpoint_every > 0:
+                self._passive_checkpoint_locked()
             self._conn.close()
 
 
@@ -2089,6 +2152,8 @@ class AuthStore:
             logger.debug("auth store: read-only open failed %s", self._db_path, exc_info=True)
             return None
         try:
+            conn.execute("PRAGMA busy_timeout=5000")
+            conn.execute("PRAGMA temp_store=MEMORY")
             conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
             return _SerializedConnection(conn)
         except Exception:  # noqa: BLE001 — corrupt/unreadable db = no handle
@@ -2288,10 +2353,27 @@ class AuthStore:
                 # lock is required because sqlite connection objects are not internally
                 # synchronised: `check_same_thread=False` alone would trade a loud error
                 # for silent interleaving.
+                inode_key, non_empty = (None, False) if memory else _auth_inode_key(self._db_path)
+                if inode_key is not None and not non_empty:
+                    _auth_wal_verified_discard(inode_key)
+                wal_cached = (
+                    not memory
+                    and inode_key is not None
+                    and non_empty
+                    and _auth_wal_verified_get(inode_key)
+                )
                 conn = sqlite3.connect(str(self._db_path), timeout=5.0, check_same_thread=False)
-                conn.execute("PRAGMA journal_mode=WAL")
-                conn.execute("PRAGMA synchronous=NORMAL")
+                # busy_timeout FIRST so any lock contention on WAL adoption or
+                # schema checks honours the full 5 s wait budget.
                 conn.execute("PRAGMA busy_timeout=5000")
+                wal_verified = wal_cached
+                if not wal_cached:
+                    wal_row = conn.execute("PRAGMA journal_mode=WAL").fetchone()
+                    wal_verified = wal_row is not None and str(wal_row[0]).lower() == "wal"
+                conn.execute("PRAGMA synchronous=NORMAL")
+                conn.execute("PRAGMA temp_store=MEMORY")
+                if not memory:
+                    conn.execute(f"PRAGMA wal_autocheckpoint={_AUTH_WAL_AUTOCHECKPOINT_PAGES}")
                 conn.executescript(_SCHEMA)
                 # The per-store namespace for row-derived ``account_ref``s: a
                 # random id minted once, so two auth.db files never share a ref
@@ -2346,8 +2428,14 @@ class AuthStore:
                         os.chmod(path, 0o600)
                     except OSError:
                         pass
+                if not memory and wal_verified:
+                    verified_key, verified_non_empty = _auth_inode_key(self._db_path)
+                    if verified_key is not None and verified_non_empty:
+                        _auth_wal_verified_set(verified_key)
             assert conn is not None, "bootstrap completed without a SQLite connection"
-            return _SerializedConnection(conn)
+            return _SerializedConnection(
+                conn, checkpoint_every=(0 if memory else _AUTH_CHECKPOINT_COMMIT_INTERVAL)
+            )
         except BaseException:
             # A partially opened constructor has no AuthStore.close yet.
             # Rollback/close must not obscure the genuine bootstrap error.

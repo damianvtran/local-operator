@@ -1768,6 +1768,8 @@ class AnalyticsStore:
                     logger.debug("analytics: could not set auto_vacuum=INCREMENTAL", exc_info=True)
             self._set_wal(conn)
             conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA cache_size=-16000")
+            conn.execute("PRAGMA temp_store=MEMORY")
             # The retained-WAL bound, on EVERY connection rather than only on the
             # one that wins the hourly maintenance election, because SQLite
             # applies it on whichever connection performs the WAL restart and
@@ -3420,6 +3422,8 @@ class AnalyticsStore:
         try:
             conn = sqlite3.connect(str(self._db_path), timeout=5.0)
             conn.execute("PRAGMA busy_timeout=%d" % _BUSY_TIMEOUT_MS)
+            conn.execute("PRAGMA cache_size=-16000")
+            conn.execute("PRAGMA temp_store=MEMORY")
             return conn
         except Exception:  # noqa: BLE001 — a read that cannot open is empty
             logger.debug("analytics: cannot open read connection", exc_info=True)
@@ -4060,6 +4064,8 @@ class AnalyticsStore:
             conn = sqlite3.connect(
                 self._db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5
             )
+            conn.execute("PRAGMA cache_size=-16000")
+            conn.execute("PRAGMA temp_store=MEMORY")
             conn.execute("BEGIN")
             columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(calls)")}
             if not {"session_id", "provider", "model_id", "ts_ms", "id"} <= columns:

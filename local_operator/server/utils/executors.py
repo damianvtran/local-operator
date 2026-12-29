@@ -39,7 +39,10 @@ _T = TypeVar("_T")
 
 
 def _default_interactive_workers() -> int:
-    return min(16, max(8, os.cpu_count() or 4))
+    # Right-sized for CPython's single GIL: 4-6 interactive workers give enough
+    # overlap for SQLite and filesystem I/O without building a 14-thread GIL
+    # convoy on multi-core Macs.
+    return min(6, max(4, (os.cpu_count() or 4) // 2))
 
 
 class ServerExecutors:
@@ -49,11 +52,16 @@ class ServerExecutors:
         self,
         *,
         interactive_workers: int | None = None,
+        # Concurrent cold session opens fan out bounded optional reads
+        # (``AttentionStore.state``, ``index_read_model.summary``) and
+        # ``_OpeningHistoryCut.invalidated`` onto ``background``; 4 workers
+        # ensure two stalled/abandoned reads cannot starve concurrent first
+        # frames.
         background_workers: int = 4,
-        # One snapshot() open fans out several off-loop reads (history, attention,
-        # cold asks, stored title) plus the SSE frame encode; at two workers those
-        # short reads queue behind another open's history build (self-queueing).
-        snapshot_workers: int = 8,
+        # One snapshot() open fans out short off-loop reads (history, attention,
+        # cold asks, stored title) plus frame encoding; 4 workers still prevent
+        # self-queueing while halving GIL contention vs 8.
+        snapshot_workers: int = 4,
         search_workers: int = 2,
     ) -> None:
         interactive_count = (

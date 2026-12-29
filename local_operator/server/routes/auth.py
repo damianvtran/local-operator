@@ -42,6 +42,7 @@ from local_operator.server.utils.desktop_auth import (
     SignInUnavailableError,
     apply_desktop_login_defaults,
 )
+from local_operator.server.utils.executors import run_interactive
 from local_operator.server.utils.lazy_import import import_off_loop
 
 # Only route-owned error constructors are catalogued here. Lower-layer reasons
@@ -434,7 +435,7 @@ def _radient_login_with_fallback(rows: list[Any], tunnel: dict[str, Any]) -> Any
 )
 async def account_status(request: Request, host: DesktopAuth = Depends(get_desktop_auth)):
     accounts = []
-    rows = host.store.list_credentials()
+    rows = await run_interactive(request, host.store.list_credentials)
     selected = AuthStore.google_ai_ultra_account(rows)
     for row in rows:
         if get_provider_definition(row.provider) is None:
@@ -504,23 +505,31 @@ async def account_status(request: Request, host: DesktopAuth = Depends(get_deskt
 
 
 @router.post("/v1/auth/accounts/{account_id}/select", response_model=CRUDResponse[AccountSelection])
-async def select_account(account_id: int, host: DesktopAuth = Depends(get_desktop_auth)):
+async def select_account(
+    account_id: int, request: Request, host: DesktopAuth = Depends(get_desktop_auth)
+):
     """Select a stored Google AI Ultra OAuth row for subsequent requests."""
-    if not host.store.select_google_ai_ultra_account(account_id):
+    if not await run_interactive(request, host.store.select_google_ai_ultra_account, account_id):
         raise HTTPException(404, w.account_not_found().envelope())
     return _reply({"id": account_id, "selected": True})
 
 
 @router.delete("/v1/auth/accounts/{account_id}", response_model=CRUDResponse[AccountRemoval])
-async def remove_account(account_id: int, host: DesktopAuth = Depends(get_desktop_auth)):
-    row = host.store.get_credential(account_id)
+async def remove_account(
+    account_id: int, request: Request, host: DesktopAuth = Depends(get_desktop_auth)
+):
+    row = await run_interactive(request, host.store.get_credential, account_id)
     if row is None or get_provider_definition(row.provider) is None:
         raise HTTPException(404, w.account_not_found().envelope())
-    host.store.delete_credential(account_id)
-    if row.provider == "radient":
-        # The same gate close as `lop logout radient` (agent review R2): the org
-        # Agent Hub must not stay advertised for an account that was removed.
-        host.store.org_hub_signed_out()
+
+    def _remove() -> None:
+        host.store.delete_credential(account_id)
+        if row.provider == "radient":
+            # The same gate close as `lop logout radient` (agent review R2): the org
+            # Agent Hub must not stay advertised for an account that was removed.
+            host.store.org_hub_signed_out()
+
+    await run_interactive(request, _remove)
     from local_operator.providers.auth_cli import _invalidate_cached_listing
 
     _invalidate_cached_listing(row.provider)
@@ -671,7 +680,12 @@ async def save_key(
         )
     # AuthStore owns alias translation and source precedence. Use the same
     # login tier as the terminal; do not create a renderer-owned secret store.
-    host.store.upsert_credential(storage_id, {"type": "api_key", "source": "login", "key": secret})
+    await run_interactive(
+        request,
+        host.store.upsert_credential,
+        storage_id,
+        {"type": "api_key", "source": "login", "key": secret},
+    )
     from local_operator.providers.auth_cli import _invalidate_cached_listing
 
     _invalidate_cached_listing(storage_id)
@@ -882,7 +896,7 @@ def _bedrock_connections(store: AuthStore) -> list[dict[str, Any]]:
 
 
 @router.get("/v1/auth/providers/bedrock/aws", response_model=CRUDResponse)
-async def bedrock_aws_context(host: DesktopAuth = Depends(get_desktop_auth)):
+async def bedrock_aws_context(request: Request, host: DesktopAuth = Depends(get_desktop_auth)):
     """The AWS context for the panel (design §7 route 3). Never a credential value.
 
     Profiles are listed from config keys and the on-disk SSO caches only —
@@ -916,7 +930,7 @@ async def bedrock_aws_context(host: DesktopAuth = Depends(get_desktop_auth)):
         }
 
     try:
-        context = await asyncio.to_thread(build)
+        context = await run_interactive(request, build)
     except Exception as error:  # noqa: BLE001 - surfaced with its own text, never a credential
         detail = str(error).strip()[:500] or type(error).__name__
         raise _bedrock_refusal(
@@ -960,7 +974,7 @@ async def bedrock_connect(
             w.provider_refusal(error=verdict.reason or ""),
         )
     row = blogin.build_row(inp, region)
-    stored = host.store.upsert_credential("bedrock", row)
+    stored = await run_interactive(request, host.store.upsert_credential, "bedrock", row)
     from local_operator.providers.auth_cli import _invalidate_cached_listing
 
     _invalidate_cached_listing("bedrock")
@@ -1059,13 +1073,14 @@ class BedrockCheckBody(BaseModel):
 
 
 @router.post("/v1/auth/providers/bedrock/check", response_model=CRUDResponse)
-async def bedrock_check(body: BedrockCheckBody, host: DesktopAuth = Depends(get_desktop_auth)):
+async def bedrock_check(
+    body: BedrockCheckBody, request: Request, host: DesktopAuth = Depends(get_desktop_auth)
+):
     """Re-validate one stored connection (design §7 route 6): ``{valid, reason, code}``."""
     from local_operator.providers.bedrock import check as bcheck
 
-    row = next(
-        (r for r in host.store.list_credentials("bedrock") if r.id == body.credential_id), None
-    )
+    rows = await run_interactive(request, host.store.list_credentials, "bedrock")
+    row = next((r for r in rows if r.id == body.credential_id), None)
     key = row.data.get("key") if row is not None else None
     if not isinstance(key, str):
         raise _bedrock_refusal(

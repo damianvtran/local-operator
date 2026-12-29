@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import logging
 import os
+import stat as _stat
 import threading
 import time
 from collections.abc import Iterable, Mapping, Sequence
@@ -72,7 +73,13 @@ def open_asks(
         kwargs["lapsed_visible_ms"] = lapsed_visible_ms
     if unreadable is not None:
         kwargs["unreadable"] = unreadable
-    rows = ask_store.index_asks(config_dir, include_orphans=True, **kwargs)
+    rows = ask_store.index_asks(
+        config_dir,
+        include_orphans=True,
+        open_only=True,
+        copy_rows=False,
+        **kwargs,
+    )
     # One sessions root for the whole filter: building ``session_dir`` per row
     # constructed Path objects per open ask on this polled read path.
     sessions_root = os.path.join(os.fspath(config_dir), ask_store.SESSIONS_DIRNAME)
@@ -339,14 +346,25 @@ class SharedProjectRegistry:
         dir_mtime = self._dir_mtime()
         row_sigs = self._scan_row_sigs()
         self._snapshot_max_rows = int(getattr(projects_mod, "_MAX_ROWS", 0))
-        self._registry = projects_mod.ProjectRegistry(self.config_dir)
+        # Use ``lite=True`` so the long-lived shared registry omits nested
+        # ``updates``/``attachments`` Pydantic sub-models (saving tens of
+        # thousands of GC-tracked sets and >100 MB RAM on large stores) while
+        # retaining joined update search text and hydrating full rows on
+        # ``get_project`` / ``get_project_by_name`` / mutations.
+        self._registry = projects_mod.ProjectRegistry(self.config_dir, lazy=True, lite=True)
+        self._registry._load(pre_scanned=row_sigs)
         self._interval = float(getattr(self._registry, "_refresh_interval", 5.0))
+        rows = tuple(self._registry.list_projects())
+        #: Pre-sorted ``session_id -> tuple[Project, ...]`` index replaced
+        #: atomically alongside ``_snapshot`` so :meth:`projects_for_session`
+        #: is an O(1) dict lookup instead of scanning all projects.
+        self._by_session: dict[str, tuple[Any, ...]] = projects_mod._build_by_session(rows)
         #: ``(rows, dir_mtime_ns taken BEFORE the load, monotonic load time)``,
         #: replaced whole so a reader never sees it torn. The mtime is read
         #: before the load so a publish that lands DURING a load still reads
         #: as "moved" afterwards and triggers the next one.
         self._snapshot: tuple[tuple[Any, ...], int | None, float] = (
-            tuple(self._registry.list_projects()),
+            rows,
             dir_mtime,
             time.monotonic(),
         )
@@ -368,8 +386,13 @@ class SharedProjectRegistry:
         except OSError:
             return None
 
-    def _scan_row_sigs(self) -> tuple[tuple[str, int, int, int, int], ...]:
-        """Stat signature of every ``projects/*.json`` file without creating anything."""
+    def _scan_row_sigs(self) -> tuple[tuple[str, int, int, int, int], ...] | None:
+        """Stat signature of every regular ``projects/*.json`` file without creating anything.
+
+        Returns ``None`` when ``projects/`` is absent or unreadable so callers
+        can distinguish an empty directory from an ``OSError`` and let
+        ``ProjectRegistry._load`` populate ``_load_error`` accurately.
+        """
         entries: list[tuple[str, int, int, int, int]] = []
         try:
             with os.scandir(self._projects_dir) as it:
@@ -381,11 +404,13 @@ class SharedProjectRegistry:
                         info = entry.stat(follow_symlinks=False)
                     except OSError:
                         continue
+                    if not _stat.S_ISREG(info.st_mode):
+                        continue
                     entries.append(
                         (name, info.st_mtime_ns, info.st_ctime_ns, info.st_size, info.st_ino)
                     )
         except OSError:
-            return ()
+            return None
         entries.sort(key=lambda item: item[0])
         return tuple(entries)
 
@@ -416,22 +441,44 @@ class SharedProjectRegistry:
 
         now = time.monotonic()
         self._last_read = now
-        needs_reload = self._invalidated
-        if not needs_reload:
-            current_dir_mtime = self._dir_mtime()
-            if current_dir_mtime != self._snapshot[1]:
-                needs_reload = True
-            elif current_dir_mtime is not None:
-                if int(getattr(projects_mod, "_MAX_ROWS", 0)) != self._snapshot_max_rows:
-                    needs_reload = True
-                elif self._scan_row_sigs() != self._row_sigs:
-                    needs_reload = True
-        if needs_reload:
+        if self._invalidated:
             self._reload()
+            return self._registry
+        current_dir_mtime = self._dir_mtime()
+        if current_dir_mtime != self._snapshot[1]:
+            self._reload()
+        elif current_dir_mtime is not None:
+            if int(getattr(projects_mod, "_MAX_ROWS", 0)) != self._snapshot_max_rows:
+                self._reload()
+            else:
+                scanned = self._scan_row_sigs()
+                if scanned != self._row_sigs:
+                    self._reload(pre_scanned=scanned, pre_dir_mtime=current_dir_mtime)
         return self._registry
 
+    def project_for_read(self, key: str) -> tuple[Any, Any | None]:
+        """Resolve one full project for ``GET /v1/desktop/projects/{key}`` without a full dir scan.
+
+        When ``key`` is id-shaped, stat-validates only ``projects/{key}.json``
+        via the registry's bounded full-detail LRU (1 syscall instead of
+        scanning all project files). Falls back to :meth:`registry_for_read`
+        for name lookups or missing ids (so 404s get fresh nearest-name hints).
+        """
+        from local_operator import projects as projects_mod
+
+        self._last_read = time.monotonic()
+        if key and key not in {".", ".."} and projects_mod._ID_RE.fullmatch(key):
+            found = self._registry._read_full_project_cached(key)
+            if found is not None:
+                return self._registry, found
+        registry = self.registry_for_read()
+        try:
+            return registry, registry.get_project(key)
+        except (KeyError, ValueError):
+            return registry, registry.get_project_by_name(key)
+
     def projects_for_session(self, session_id: str) -> list[Any]:
-        """The snapshot's rows linked to ``session_id`` — never a scan.
+        """The snapshot's rows linked to ``session_id`` — O(1) dict lookup, never a scan.
 
         Same membership and order as ``ProjectRegistry.projects_for_session``
         (``sessions`` or ``coordination_sessions``, by casefolded name). The
@@ -439,15 +486,17 @@ class SharedProjectRegistry:
         """
         now = time.monotonic()
         self._last_read = now
-        rows = self._snapshot[0]
+        by_session = self._by_session
         if self._due(now):
             self._wake.set()
-        return sorted(
-            (p for p in rows if session_id in p.sessions or session_id in p.coordination_sessions),
-            key=lambda project: project.name.casefold(),
-        )
+        return list(by_session.get(session_id, ()))
 
-    def _reload(self) -> None:
+    def _reload(
+        self,
+        *,
+        pre_scanned: tuple[tuple[str, int, int, int, int], ...] | None = None,
+        pre_dir_mtime: int | None = None,
+    ) -> None:
         from local_operator import projects as projects_mod
 
         with self._reload_lock:
@@ -457,7 +506,10 @@ class SharedProjectRegistry:
             was_invalidated = self._invalidated
             self._invalidated = False
             dir_mtime = self._dir_mtime()
-            row_sigs = self._scan_row_sigs()
+            if pre_scanned is not None and dir_mtime == pre_dir_mtime:
+                row_sigs: tuple[tuple[str, int, int, int, int], ...] | None = pre_scanned
+            else:
+                row_sigs = self._scan_row_sigs()
             max_rows = int(getattr(projects_mod, "_MAX_ROWS", 0))
             if (
                 not was_invalidated
@@ -471,14 +523,20 @@ class SharedProjectRegistry:
                 self._snapshot = (self._snapshot[0], dir_mtime, time.monotonic())
                 return
             try:
-                # ``refresh`` is the registry's forced reload; its stat-keyed
-                # row cache re-parses only files whose (mtime, ctime, size,
-                # inode) moved.
+                # Stage the single scan we already took so ``refresh()`` does
+                # not re-scan ``projects/`` a third time while preserving the
+                # zero-argument ``refresh()`` call contract for tests.
+                if row_sigs is not None:
+                    self._registry.stage_row_sigs(row_sigs)
                 self._registry.refresh()
             except Exception:
                 self._invalidated = True
                 raise
-            self._snapshot = (tuple(self._registry.list_projects()), dir_mtime, time.monotonic())
+            finally:
+                self._registry.stage_row_sigs(None)
+            rows = tuple(self._registry.list_projects())
+            self._by_session = projects_mod._build_by_session(rows)
+            self._snapshot = (rows, dir_mtime, time.monotonic())
             self._row_sigs = row_sigs
             self._snapshot_max_rows = max_rows
             self.refreshes += 1

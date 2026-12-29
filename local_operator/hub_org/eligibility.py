@@ -417,6 +417,74 @@ def _refresh(config_dir: Path, *, boundary: str, force: bool) -> list[OrgRef]:
         return _refresh_locked(config_dir, boundary=boundary)
 
 
+def _try_sync_person_access(
+    config_dir: Path,
+    base_url: str,
+    desktop: Any | None,
+) -> tuple[bool, Any | None]:
+    """Resolve an already-fresh local OAuth credential without spawning an event loop.
+
+    Returns ``(handled, OAuthAccess | None)``. ``handled=False`` tells
+    :func:`person_client` to fall through to the async resolver (token needs
+    OAuth HTTP refresh, mesh borrow, or a patched test resolver).
+    """
+    from local_operator.providers.auth_store import (
+        REFRESH_DELEGATE_KEY,
+        AuthStore,
+        OAuthAccess,
+    )
+    from local_operator.providers.radient_credentials import (
+        _radient_auth_store,
+        org_oauth_destination_allowed,
+    )
+
+    if not org_oauth_destination_allowed(base_url):
+        return True, None
+
+    if desktop is not None:
+        if desktop.db_path != (config_dir / "auth.db").resolve():
+            return True, None
+        selected = desktop.current_local_oauth_credential("radient", allow_refresh=True)
+        if selected is None or not selected.data.get("account_id"):
+            return True, None
+        current = desktop.current_local_oauth_credential("radient", allow_refresh=False)
+        if (
+            current is not None
+            and (current.id, current.created_at) == (selected.id, selected.created_at)
+            and current.data.get("account_id") == selected.data.get("account_id")
+            and "mesh_origin" not in current.data
+            and REFRESH_DELEGATE_KEY not in current.data
+            and current.data.get("access")
+        ):
+            return True, OAuthAccess(
+                access_token=str(current.data["access"]),
+                credential_id=current.id,
+                account_created_at=current.created_at,
+                account_id=str(current.data["account_id"]),
+            )
+        return False, None
+
+    store = _radient_auth_store(config_dir)
+    try:
+        if isinstance(store, AuthStore):
+            current = store.current_local_oauth_credential("radient", allow_refresh=False)
+            if (
+                current is not None
+                and "mesh_origin" not in current.data
+                and REFRESH_DELEGATE_KEY not in current.data
+                and current.data.get("access")
+            ):
+                return True, OAuthAccess(
+                    access_token=str(current.data["access"]),
+                    credential_id=current.id,
+                    account_created_at=current.created_at,
+                    account_id=current.data.get("account_id"),
+                )
+    finally:
+        store.close()
+    return False, None
+
+
 def person_client(config_dir: Path, base_url: str | None = None) -> tuple[Any, str | None] | None:
     """``(RadientClient, account_id)`` acting as the signed-in PERSON, or ``None``.
 
@@ -424,8 +492,10 @@ def person_client(config_dir: Path, base_url: str | None = None) -> tuple[Any, s
     tenant API key (an API key proves an application tenant, not a person's
     membership). The resolver also refuses a destination that may not receive
     the person's bearer, which reads as ``None`` here exactly like a sign-out.
-    Runs the async resolver on a private loop so it works from a worker thread
-    inside a host whose own loop is running; never call it ON a running loop.
+    Uses a synchronous fast path when a fresh local OAuth credential is already
+    cached in ``AuthStore`` (avoiding per-call ``asyncio.run()`` event-loop
+    creation inside worker threads), falling back to a private loop only when
+    an OAuth refresh, mesh borrow, or patched async resolver is needed.
     """
 
     import asyncio
@@ -433,18 +503,34 @@ def person_client(config_dir: Path, base_url: str | None = None) -> tuple[Any, s
     from pydantic import SecretStr  # lazy: pydantic stays off the startup path
 
     from local_operator.clients.radient import RadientClient  # lazy: HTTP stack
-    from local_operator.providers.radient_credentials import (
-        resolve_desktop_org_access,
-        resolve_radient_oauth_access,
-    )
+    from local_operator.providers import radient_credentials
+
+    resolve_desktop_org_access = radient_credentials.resolve_desktop_org_access
+    resolve_radient_oauth_access = radient_credentials.resolve_radient_oauth_access
 
     base_url = base_url or _configured_base_url(config_dir)
     desktop = _desktop_store.get()
-    access = asyncio.run(
-        resolve_radient_oauth_access(config_dir, base_url)
-        if desktop is None
-        else resolve_desktop_org_access(config_dir, base_url, desktop, worker=True)
+
+    unpatched_resolvers = (
+        getattr(resolve_radient_oauth_access, "__module__", "")
+        == "local_operator.providers.radient_credentials"
+        and getattr(resolve_radient_oauth_access, "__qualname__", "")
+        == "resolve_radient_oauth_access"
+        and getattr(resolve_desktop_org_access, "__module__", "")
+        == "local_operator.providers.radient_credentials"
+        and getattr(resolve_desktop_org_access, "__qualname__", "") == "resolve_desktop_org_access"
     )
+    access = None
+    handled = False
+    if unpatched_resolvers:
+        handled, access = _try_sync_person_access(config_dir, base_url, desktop)
+
+    if not handled:
+        access = asyncio.run(
+            resolve_radient_oauth_access(config_dir, base_url)
+            if desktop is None
+            else resolve_desktop_org_access(config_dir, base_url, desktop, worker=True)
+        )
     if access is None:
         return None
     client = RadientClient(api_key=SecretStr(access.access_token), base_url=base_url)

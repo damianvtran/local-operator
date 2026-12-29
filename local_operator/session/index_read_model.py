@@ -39,6 +39,7 @@ import sys
 import threading
 import time
 import zlib
+from collections import OrderedDict
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -2214,10 +2215,51 @@ def frame_facts(
     return _read(root, sid, select, prefix_ok=prefix_ok)
 
 
+#: Bounded LRU cache of immutable :class:`CondensedRunSummary` instances keyed
+#: by the exact packed SQLite ``condensed_runs.payload`` blob. Keying directly
+#: on the packed blob makes hits a pure function of payload bytes (safe across
+#: companion rebuilds and corrupt-payload tests) while skipping zlib
+#: decompression, JSON parsing, and ``CondensedRunSummary.from_dict`` on warm
+#: opens. Bounded by both entry count and raw blob bytes.
+_CONDENSED_RUN_CACHE_MAX = 4096
+_CONDENSED_RUN_CACHE_MAX_BYTES = 8 * 1024 * 1024
+_CONDENSED_RUN_CACHE_MAX_ITEM_BYTES = 32 * 1024
+_CONDENSED_RUN_CACHE_LOCK = threading.Lock()
+_CONDENSED_RUN_CACHE: OrderedDict[bytes | str, tuple[CondensedRunSummary, int]] = OrderedDict()
+_CONDENSED_RUN_CACHE_BYTES = 0
+
+
 def _condensed_run(payload: Any) -> CondensedRunSummary:
+    global _CONDENSED_RUN_CACHE_BYTES
+    cacheable = (
+        type(payload) in (bytes, str) and len(payload) <= _CONDENSED_RUN_CACHE_MAX_ITEM_BYTES
+    )
+    if cacheable:
+        with _CONDENSED_RUN_CACHE_LOCK:
+            hit = _CONDENSED_RUN_CACHE.get(payload)
+            if hit is not None:
+                _CONDENSED_RUN_CACHE.move_to_end(payload)
+                return hit[0]
+
     parsed = CondensedRunSummary.from_payload(_unpacked(payload))
     if parsed is None:
         raise ValueError("invalid condensed run projection")
+
+    if cacheable:
+        item_bytes = len(payload)
+        with _CONDENSED_RUN_CACHE_LOCK:
+            existing = _CONDENSED_RUN_CACHE.get(payload)
+            if existing is not None:
+                _CONDENSED_RUN_CACHE.move_to_end(payload)
+            else:
+                _CONDENSED_RUN_CACHE[payload] = (parsed, item_bytes)
+                _CONDENSED_RUN_CACHE_BYTES += item_bytes
+                while (
+                    len(_CONDENSED_RUN_CACHE) > _CONDENSED_RUN_CACHE_MAX
+                    or _CONDENSED_RUN_CACHE_BYTES > _CONDENSED_RUN_CACHE_MAX_BYTES
+                ):
+                    _old_key, (_old_val, old_bytes) = _CONDENSED_RUN_CACHE.popitem(last=False)
+                    _CONDENSED_RUN_CACHE_BYTES -= old_bytes
     return parsed
 
 

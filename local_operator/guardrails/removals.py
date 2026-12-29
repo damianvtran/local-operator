@@ -11,7 +11,9 @@ import ast
 import logging
 import sqlite3
 import stat
+import threading
 import uuid
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import closing, contextmanager
 from contextvars import ContextVar
@@ -286,16 +288,80 @@ def _absent(path: str | Path) -> bool:
     return False
 
 
+_VERIFIED_AUDIT_LOCK = threading.Lock()
+_VERIFIED_AUDIT_MAXSIZE = 32
+_VERIFIED_AUDIT_INODES: OrderedDict[tuple[str, int, int], int] = OrderedDict()
+
+
+def _audit_inode_key(path: Path) -> tuple[tuple[str, int, int] | None, bool]:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None, False
+    return (os.path.realpath(os.fspath(path)), st.st_dev, st.st_ino), st.st_size > 0
+
+
+def _verified_audit_get(key: tuple[str, int, int]) -> int | None:
+    with _VERIFIED_AUDIT_LOCK:
+        version = _VERIFIED_AUDIT_INODES.get(key)
+        if version is not None:
+            _VERIFIED_AUDIT_INODES.move_to_end(key)
+        return version
+
+
+def _verified_audit_set(key: tuple[str, int, int], schema_version: int) -> None:
+    if schema_version <= 0:
+        return
+    with _VERIFIED_AUDIT_LOCK:
+        _VERIFIED_AUDIT_INODES[key] = schema_version
+        _VERIFIED_AUDIT_INODES.move_to_end(key)
+        while len(_VERIFIED_AUDIT_INODES) > _VERIFIED_AUDIT_MAXSIZE:
+            _VERIFIED_AUDIT_INODES.popitem(last=False)
+
+
+def _verified_audit_discard(key: tuple[str, int, int]) -> None:
+    with _VERIFIED_AUDIT_LOCK:
+        _VERIFIED_AUDIT_INODES.pop(key, None)
+
+
 def _open_audit(state_root: Path | None) -> sqlite3.Connection:
     db = _path(state_root)
     db.parent.mkdir(parents=True, exist_ok=True)
+    inode_key, non_empty = _audit_inode_key(db)
+    if inode_key is not None and not non_empty:
+        _verified_audit_discard(inode_key)
     conn = sqlite3.connect(db, timeout=prov._DB_TIMEOUT_S)
     try:
+        conn.execute(f"PRAGMA busy_timeout={int(round(prov._DB_TIMEOUT_S * 1000))}")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA temp_store=MEMORY")
+        if inode_key is not None and non_empty:
+            cached_version = _verified_audit_get(inode_key)
+            if cached_version is not None:
+                current_version = int(conn.execute("PRAGMA schema_version").fetchone()[0])
+                if current_version == cached_version and current_version > 0:
+                    return conn
+                _verified_audit_discard(inode_key)
+        wal_ok = False
+        try:
+            wal_row = conn.execute("PRAGMA journal_mode=WAL").fetchone()
+            wal_ok = wal_row is not None and str(wal_row[0]).lower() == "wal"
+        except sqlite3.OperationalError:
+            wal_ok = False
         conn.execute(_SCHEMA)
         conn.execute(_CLAIMS_SCHEMA)
         conn.execute("CREATE INDEX IF NOT EXISTS removed_path ON removed(path)")
         conn.execute("CREATE INDEX IF NOT EXISTS removal_claim_path ON removal_claims(path)")
+        if conn.in_transaction:
+            conn.commit()
+        if wal_ok:
+            verified_key, verified_non_empty = _audit_inode_key(db)
+            if verified_key is not None and verified_non_empty:
+                schema_version = int(conn.execute("PRAGMA schema_version").fetchone()[0])
+                _verified_audit_set(verified_key, schema_version)
     except BaseException:
+        if inode_key is not None:
+            _verified_audit_discard(inode_key)
         conn.close()
         raise
     return conn
@@ -510,7 +576,12 @@ def history(path: str | Path, *, state_root: Path | None = None) -> list[dict[st
     # spelling, resolving parent links as they exist at query time.
     target = os.path.abspath(os.path.expanduser(path))
     real = os.path.join(os.path.realpath(os.path.dirname(target)), os.path.basename(target))
-    with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
+    with closing(
+        sqlite3.connect(db.absolute().as_uri() + "?mode=ro", uri=True, timeout=prov._DB_TIMEOUT_S)
+    ) as conn:
+        conn.execute(f"PRAGMA busy_timeout={int(round(prov._DB_TIMEOUT_S * 1000))}")
+        conn.execute("PRAGMA query_only=ON")
+        conn.execute("PRAGMA temp_store=MEMORY")
         conn.row_factory = sqlite3.Row
         result = []
         for row in conn.execute(

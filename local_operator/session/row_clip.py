@@ -50,9 +50,11 @@ import binascii
 import hashlib
 import hmac
 import json
+import json.encoder
+import math
 import secrets
 from collections.abc import Mapping, Sequence
-from typing import Any, Final, Literal
+from typing import Any, Callable, Final, Literal
 
 #: The per-row budget: a clipped row, its ``truncated`` marker included, is at
 #: most this many WIRE bytes (``wire_size``). The same figure as
@@ -96,6 +98,26 @@ _REF_PREFIX: Final = "r1"
 _MAC_BYTES: Final = 16
 
 
+_WIRE_ENCODER: Final = json.JSONEncoder(separators=(",", ":"))
+_ENCODE_STR_ASCII: Final[Callable[[str], str]] = json.encoder.encode_basestring_ascii
+_c_make_encoder: Any = getattr(json.encoder, "c_make_encoder", None)
+_C_WIRE_ENCODER: Any = (
+    _c_make_encoder(
+        None,
+        _WIRE_ENCODER.default,
+        _ENCODE_STR_ASCII,
+        None,
+        ":",
+        ",",
+        False,
+        False,
+        True,
+    )
+    if callable(_c_make_encoder)
+    else None
+)
+
+
 def wire_json(value: Any) -> str:
     """The SSE wire spelling of ``value``: the ONE encoding every budget counts.
 
@@ -111,12 +133,46 @@ def wire_json(value: Any) -> str:
     shorter than its UTF-8 form, a row within a wire budget is within it over
     the plain-JSON HTTP routes too.
     """
-    return json.dumps(value, separators=(",", ":"))
+    if _C_WIRE_ENCODER is not None:
+        try:
+            return "".join(_C_WIRE_ENCODER(value, 0))
+        except RecursionError:
+            pass
+    return _WIRE_ENCODER.encode(value)
+
+
+_DEFAULT_WIRE_JSON = wire_json
 
 
 def wire_size(row: Any) -> int:
-    """Bytes ``row`` occupies inside an SSE record (see :func:`wire_json`)."""
-    return len(wire_json(row))
+    """Bytes ``row`` occupies inside an SSE record (see :func:`wire_json`).
+
+    Fast-paths scalar primitives (``str`` via C ``encode_basestring_ascii``,
+    ``int``, ``bool``, ``None``, finite ``float``) and reuses a pre-built C
+    compact JSON encoder so hot measurement loops avoid constructing a new
+    ``JSONEncoder`` on every call. Output is byte-for-byte identical to
+    ``len(json.dumps(row, separators=(",", ":")))``. Delegates to
+    :func:`wire_json` when patched by a caller/test spy.
+    """
+    if wire_json is not _DEFAULT_WIRE_JSON:
+        return len(wire_json(row))
+    row_type = type(row)
+    if row_type is str:
+        return len(_ENCODE_STR_ASCII(row))
+    if row_type is int:
+        return len(str(row))
+    if row_type is bool:
+        return 4 if row else 5
+    if row is None:
+        return 4
+    if row_type is float and math.isfinite(row):
+        return len(repr(row))
+    if _C_WIRE_ENCODER is not None:
+        try:
+            return sum(map(len, _C_WIRE_ENCODER(row, 0)))
+        except RecursionError:
+            pass
+    return len(_WIRE_ENCODER.encode(row))
 
 
 def canonical_row_bytes(row: Mapping[str, Any]) -> bytes:

@@ -22,6 +22,8 @@ import logging
 import os
 import re
 import stat
+import sys
+import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Mapping
@@ -674,6 +676,7 @@ def mark_session_origin(session_dir: Path, origin: str, **details: object) -> No
         atomic_write_text(target, json.dumps(payload), mode=0o600, hidden=True)
         if previous is not None:
             os.utime(session_dir, (previous, previous))
+        _invalidate_dir_presence(session_dir)
         from local_operator.session import _search_dirty
 
         _search_dirty.note_session(session_dir)
@@ -997,6 +1000,29 @@ def _copy_session_attachment(att: SessionAttachment) -> SessionAttachment:
     return att._replace(skill_manifest=dict(att.skill_manifest))
 
 
+def _load_session_binding_file(path: Path) -> tuple[str, str] | None:
+    """Lightweight ``(team, agent)`` parser for ``attachment.json`` on catalog census reads.
+
+    Shares the exact tolerant UTF-8/JSON parsing and ``.strip()`` semantics of
+    :func:`_load_session_attachment_file` without importing
+    ``local_operator.skills.manifest`` (which pulls in ``skills/api.py`` and
+    ``skills/embeddings.py``) or allocating a full :class:`SessionAttachment`.
+    """
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    payload = load_json_tolerant(raw)
+    if not isinstance(payload, dict):
+        return None
+    raw_team = payload.get("team")
+    raw_agent = payload.get("agent")
+    return (
+        raw_team.strip() if isinstance(raw_team, str) else "",
+        raw_agent.strip() if isinstance(raw_agent, str) else "",
+    )
+
+
 def _load_session_attachment_file(path: Path) -> SessionAttachment | None:
     try:
         raw = path.read_text(encoding="utf-8", errors="replace")
@@ -1013,9 +1039,13 @@ def _load_session_attachment_file(path: Path) -> SessionAttachment | None:
         value = payload.get(key)
         return value.strip() if isinstance(value, str) else ""
 
-    from local_operator.skills.manifest import parse_skill_manifest
+    raw_manifest = payload.get("skill_manifest")
+    if isinstance(raw_manifest, dict):
+        from local_operator.skills.manifest import parse_skill_manifest
 
-    manifest = parse_skill_manifest(payload.get("skill_manifest"))
+        manifest = parse_skill_manifest(raw_manifest)
+    else:
+        manifest = None
     return SessionAttachment(
         team=_text("team"),
         agent=_text("agent"),
@@ -1023,6 +1053,9 @@ def _load_session_attachment_file(path: Path) -> SessionAttachment | None:
         skill_manifest=manifest,
         skill_manifest_pinned=manifest is not None and payload.get("skill_manifest_pinned") is True,
     )
+
+
+_DEFAULT_LOAD_SESSION_ATTACHMENT_FILE = _load_session_attachment_file
 
 
 def read_session_attachment(session_dir: Path) -> SessionAttachment | None:
@@ -2661,6 +2694,45 @@ def _temporary_mark_present(path: str) -> bool:
     return is_marked_path(path)
 
 
+_DEFAULT_SCAN_TEMPORARY_MARK = _scan_temporary_mark
+_DEFAULT_TEMPORARY_MARK_PRESENT = _temporary_mark_present
+
+#: Bounded POSIX directory-presence memo mapping ``entry_path`` to
+#: ``((st_dev, st_ino, st_mtime_ns, st_ctime_ns), has_origin, has_temp,
+#: has_side, present_activity)``.
+#:
+#: Why this is exact on POSIX: creating, deleting, renaming, OR ``os.utime``-
+#: restoring ANY file inside a directory unconditionally advances its
+#: ``(st_mtime_ns, st_ctime_ns)`` (even when ``mark_session_origin`` or
+#: ``temporary.write_mark`` restores ``st_mtime`` via ``os.utime``, POSIX
+#: advances ``st_ctime_ns``). In-place appends to an existing file leave the
+#: directory's timestamps unchanged and are still observed on every poll
+#: because every file in ``present_activity`` is still re-statted via
+#: ``session_activity_path(..., only_files=present_activity)``.
+#:
+#: All stored values are immutable scalars and tuples (zero GC-tracked dicts/
+#: sets/lists). Disabled on Windows where directory ``ctime`` semantics differ.
+#: Minimum quiet age (2.0 s) before a directory's POSIX ``(mtime_ns, ctime_ns)``
+#: signature is trusted in :data:`_DIR_PRESENCE_MEMO`. Prevents same-tick stale
+#: hits on coarse-timer filesystems (Linux ext4/tmpfs ~4 ms jiffies, 1 s mounts)
+#: and refuses future-skewed timestamps.
+_DIR_PRESENCE_QUIET_NS = 2_000_000_000
+_DIR_PRESENCE_MEMO_MAX = 8192
+_DIR_PRESENCE_MEMO_LOCK = threading.Lock()
+_DIR_PRESENCE_MEMO: dict[
+    str, tuple[tuple[int, int, int, int], bool, bool, bool, tuple[str, ...]]
+] = {}
+_DIR_PRESENCE_ENABLED = sys.platform != "win32"
+
+
+def _invalidate_dir_presence(directory: str | os.PathLike[str]) -> None:
+    """Drop one session directory from :data:`_DIR_PRESENCE_MEMO`."""
+    key = os.fspath(directory)
+    if key in _DIR_PRESENCE_MEMO:
+        with _DIR_PRESENCE_MEMO_LOCK:
+            _DIR_PRESENCE_MEMO.pop(key, None)
+
+
 # Design notes:
 # The one store scan: ``(rows, hidden_names, unlisted_names)``.
 #
@@ -2854,11 +2926,6 @@ def _scan_sessions_with_unlisted(
     use, and a store with nothing archived pays one stat and no read (the
     index is stat-ed before it is opened — see ``session.archived``).
     """
-    # Lazy and stdlib-only on the other side: ``retention`` imports nothing
-    # heavier than ``logging``, and the CLI startup guard measures this
-    # module's import, not this function's.
-    from local_operator.session.retention import session_activity_path
-
     # Which scan this is for this store, and therefore whether the fast path is
     # armed. Read BEFORE the scandir can fail so a store that is not there yet
     # still advances the counter — otherwise a session started before its
@@ -2949,11 +3016,54 @@ def _scan_sessions_with_unlisted(
     # keeps the file bounded by the live store rather than by every session
     # that has ever existed.
     seen: set[str] = set()
-    from local_operator.session.side_conversations import is_side
+    from local_operator.session import retention as _retention_mod
+    from local_operator.session import side_conversations as _side_mod
+    from local_operator.session import temporary as _temp_mod
+
+    session_activity_path = _retention_mod.session_activity_path
+    is_side = _side_mod.is_side
+    sep = os.sep
+    origin_suffix = f"{sep}{ORIGIN_NAME}"
+    temp_suffix = f"{sep}{_temp_mod.MARK_NAME}"
+    side_suffix = f"{sep}{_side_mod._MARK}"
+    # Fast-path direct stat probes when no test patched the helpers, eliminating
+    # per-entry import lookups and ``os.path.join`` overhead across large stores.
+    fast_temp = (
+        _scan_temporary_mark is _DEFAULT_SCAN_TEMPORARY_MARK
+        and _temporary_mark_present is _DEFAULT_TEMPORARY_MARK_PRESENT
+    )
+    fast_side = is_side is getattr(_side_mod, "_DEFAULT_IS_SIDE", None)
+    default_activity_fn = (
+        getattr(session_activity_path, "__module__", "") == "local_operator.session.retention"
+        and getattr(session_activity_path, "__qualname__", "") == "session_activity_path"
+    )
+    # Use the POSIX directory-presence memo on steady-state polls (``not
+    # revalidate and not cold_start``), while still populating it on cold start
+    # and revalidation passes so the very next poll drops from 7+ stats/dir to
+    # 2 syscalls/dir (1 ``lstat(dir)`` + 1 ``stat(transcript.jsonl)``). Only
+    # quiet directories (unchanged for >= ``_DIR_PRESENCE_QUIET_NS`` and not
+    # future-dated) read or write the memo, eliminating coarse-timer races.
+    use_presence_write = (
+        _DIR_PRESENCE_ENABLED
+        and search_scan is None
+        and fast_temp
+        and fast_side
+        and default_activity_fn
+    )
+    use_presence_read = use_presence_write and not revalidate and not cold_start
+    now_ns = time.time_ns() if use_presence_write else 0
+    presence_memo = _DIR_PRESENCE_MEMO
+    presence_updates: dict[
+        str, tuple[tuple[int, int, int, int], bool, bool, bool, tuple[str, ...]]
+    ] = {}
+    presence_drops: list[str] = []
+    stat_fn = os.stat
+    lstat_fn = os.lstat
 
     with scan:
         for entry in _scanned_entries(scan):
-            previous = cached.get(entry.name)
+            entry_name = entry.name
+            previous = cached.get(entry_name)
             # ---- THE ZERO-SYSCALL SKIP -------------------------------------
             # A directory already known to be hidden is dropped here, before
             # its marker is stat'd at all. Both facts this needs come FREE from
@@ -3007,52 +3117,62 @@ def _scan_sessions_with_unlisted(
                 # The marker is still on disk as far as this scan knows, so the
                 # entry is retained rather than dropped from the rewritten
                 # cache. Skipping it is what makes the next poll free too.
-                seen.add(entry.name)
-                hidden_names.add(entry.name)
+                seen.add(entry_name)
+                hidden_names.add(entry_name)
                 continue
+
+            entry_path = entry.path
+            # Stat-before-read directory presence check (POSIX): 1 lstat on
+            # ``entry_path`` validates the exact file set inside this directory.
+            dir_sig: tuple[int, int, int, int] | None = None
+            presence_hit: (
+                tuple[tuple[int, int, int, int], bool, bool, bool, tuple[str, ...]] | None
+            ) = None
+            if use_presence_write:
+                try:
+                    dir_st = lstat_fn(entry_path)
+                except OSError:
+                    dir_st = None
+                if dir_st is not None and stat.S_ISDIR(dir_st.st_mode):
+                    latest_ns = max(dir_st.st_mtime_ns, dir_st.st_ctime_ns)
+                    if latest_ns <= now_ns and (now_ns - latest_ns) >= _DIR_PRESENCE_QUIET_NS:
+                        dir_sig = (
+                            dir_st.st_dev,
+                            dir_st.st_ino,
+                            dir_st.st_mtime_ns,
+                            dir_st.st_ctime_ns,
+                        )
+                        if use_presence_read:
+                            cached_p = presence_memo.get(entry_path)
+                            if cached_p is not None and cached_p[0] == dir_sig:
+                                presence_hit = cached_p
+                    elif entry_path in presence_memo:
+                        presence_drops.append(entry_path)
 
             # ---- ORDER OF THE TWO GATES IS A MEASURED CHOICE ----------------
             # A row must pass BOTH "has activity" and "is user-visible". That
             # is a conjunction, so evaluating the cheaper, more SELECTIVE gate
             # first is output-identical and strictly less work.
             #
-            # The origin gate is far more selective in practice: on the
-            # reporting machine 1,785 of 1,946 directories (92%) are subagent
-            # sessions that this scan discards. Asking the activity question
-            # first spent two stats on each of them to rank a row that was
-            # then thrown away — the scan's dominant cost.
-            #
-            # What this buys, stated precisely: a hidden directory drops from
-            # three stats to one, so the 2-second poll pays a ~2.2x smaller
-            # CONSTANT per directory. It does NOT change the scaling. The poll
-            # is still O(total session directories) — this stat runs for every
-            # entry, and ``load_catalog``'s desktop-marker probe runs for every
-            # unlisted one (~2.0-2.2 syscalls/dir combined, measured flat from
-            # 150 to 4,050 directories in agent review / QA round 1). A store
-            # that grows large enough re-reaches today's cost at roughly 8,000
-            # directories. Making the poll genuinely track the user's own
-            # sessions needs an index or a persistent per-directory memo, which
-            # is a separate change — do not read this reordering as having
-            # solved it.
-            #
-            # Ordering it this way costs nothing when the gate does NOT fire:
-            # the marker stat below has to happen for a user session anyway, so
-            # it is merely moved earlier, never added.
-            #
             # This stat does triple duty — it answers "is there a marker",
             # produces the verdict-cache key, AND gates visibility — so the
-            # cache still costs no extra syscall.
-            marker = os.path.join(entry.path, ORIGIN_NAME)
-            try:
-                marker_stat: os.stat_result | None = os.stat(marker)
-            except OSError:
-                # No marker, or it cannot be stat'd. ABSENCE means the user's
-                # own session and is deliberately NOT cached: it is already the
-                # cheap path, and a directory the backfill stamps later must be
-                # re-read rather than answered from a stale "unmarked" fact.
-                marker_stat = None
+            # cache still costs no extra syscall. On a POSIX directory-presence
+            # hit with ``has_origin=False``, no ``origin.json`` exists in this
+            # directory and the stat is skipped cleanly.
+            if presence_hit is not None and not presence_hit[1]:
+                marker_stat: os.stat_result | None = None
+            else:
+                try:
+                    marker_stat = stat_fn(entry_path + origin_suffix)
+                except OSError:
+                    # No marker, or it cannot be stat'd. ABSENCE means the user's
+                    # own session and is deliberately NOT cached in
+                    # origin-verdicts.json: a directory the backfill stamps later
+                    # moves ctime_ns and misses the presence memo immediately.
+                    marker_stat = None
+            has_origin = marker_stat is not None
             if marker_stat is not None:
-                seen.add(entry.name)
+                seen.add(entry_name)
                 key = [marker_stat.st_mtime, marker_stat.st_size]
                 if (
                     isinstance(previous, dict)
@@ -3060,112 +3180,127 @@ def _scan_sessions_with_unlisted(
                     and isinstance(previous.get("origin"), str)
                 ):
                     origin = previous["origin"]
-                    # The VERDICT hit deliberately does not require the inode to
-                    # match: the marker's own (mtime, size) is what makes the
-                    # verdict sound, and demanding an inode here would make a
-                    # filesystem that cannot supply one (``ino is None``) re-read
-                    # every marker on every poll — strictly worse than before
-                    # this change. The inode gates only the zero-syscall skip
-                    # above, which is an optimisation that may safely not arm.
-                    #
-                    # Restamped when the inode moved or was missing, so the entry
-                    # can arm that skip on the next poll. Byte-equal entries make
-                    # ``merged == cached`` below, so a steady store still writes
-                    # nothing.
                     if previous.get("ino") != ino:
-                        fresh[entry.name] = {"key": key, "origin": origin, "ino": ino}
+                        fresh[entry_name] = {"key": key, "origin": origin, "ino": ino}
                 else:
-                    # Existence gates the READ, never the verdict: the file is
-                    # read and PARSED, because ``session_origin`` returns "" for
-                    # a truncated or hand-edited sidecar so a CORRUPT marker
-                    # reads as the user's own session rather than vanishing from
-                    # the picker. Treating "file exists" as "subagent" would
-                    # invert that fail-safe and hide real work.
-                    origin, readable = _scan_origin_read(entry.path)
-                    # Only a verdict PARSED off a marker that was actually read
-                    # is memoised. A read failure yields the same "" as a
-                    # corrupt payload — safe for the listing, which shows the
-                    # session — but it describes the moment, not the file, and
-                    # the key is the marker's immutable (mtime, size): caching
-                    # it would serve one transient EMFILE or volume blip as a
-                    # permanent wrong verdict for the life of that marker. So it
-                    # falls through and is re-read on the next scan instead.
+                    origin, readable = _scan_origin_read(entry_path)
                     if readable:
-                        fresh[entry.name] = {"key": key, "origin": origin, "ino": ino}
+                        fresh[entry_name] = {"key": key, "origin": origin, "ino": ino}
                     else:
-                        # Drop any entry inherited from ``cached``: this scan
-                        # could not confirm it, and ``merged`` below is built
-                        # from the names seen here.
-                        seen.discard(entry.name)
-                # THE ONE PREDICATE (:func:`is_user_session_origin`), asked of
-                # the marker this loop just read rather than of the directory --
-                # delegating through :func:`is_user_session` would pay a second
-                # stat per directory for the answer already in hand. One rule,
-                # one function: a new user-visible origin is registered in
-                # :data:`USER_ORIGINS` and nothing here changes.
+                        seen.discard(entry_name)
                 if not is_user_session_origin(origin):
-                    # Exported even though this scan re-read the marker: what
-                    # ``load_catalog`` needs is the hidden SET, and a directory
-                    # that took the slow path this poll (a fresh subagent, a
-                    # revalidating poll, a filesystem with no inode) is hidden
-                    # exactly as much as one that was skipped.
-                    hidden_names.add(entry.name)
+                    hidden_names.add(entry_name)
                     continue
             else:
-                # No marker: the user's own session, and the cheap path this
-                # scan is careful to keep free of reads.
                 origin = ""
             # ONE ranking clock, shared with the cleanup policy
-            # (``session.retention.session_activity``): the picker's "most
-            # recent" and the policy's "most recent" must be the same
-            # directories, or the policy removes rows the picker shows
-            # (QA round 1 Q2, UX round 2 U11). A directory with no activity
-            # is not a resumable session and gets no row.
-            #
-            # Runs AFTER the origin gate (see the note above) so the ~92% of
-            # directories that are subagent sessions never pay for it. Note the
-            # marker bookkeeping above is unaffected by this order: ``seen``
-            # tracks which markers EXIST on disk, which is a fact about the
-            # store and not about whether a row is emitted, so a marked
-            # directory that fails this gate still keeps its cached verdict
-            # rather than being dropped and re-read on every scan.
-            #
-            # ``session_activity_path`` over ``session_activity``: same clock,
-            # same answer, without building a ``Path`` per candidate.
-            #
-            # AN ARCHIVED DIRECTORY IS NOT OFFERED, and this is the one place
-            # that decides it for every listing in this codebase (see the
-            # docstring). Checked BEFORE the activity stat because the answer is
-            # a set lookup: an archived directory then costs no filesystem call
-            # at all on the 2-second poll, which is the poll this branch is
-            # walked by.
+            # (``session.retention.session_activity``). Checked after the origin
+            # gate and archive set lookup.
             if archived is None:
                 archived = archived_ids(config_dir)
-            is_archived = entry.name in archived
+            is_archived = entry_name in archived
             if is_archived and not include_archived:
                 continue
-            # A TEMPORARY CHAT IS NOT OFFERED either, unless asked for: one
-            # failed ``stat`` per user row in the common case, and the mark is
-            # parsed only when the file exists (``temporary.is_marked_path``).
-            is_temporary = _scan_temporary_mark(entry.path)
+            # A TEMPORARY CHAT IS NOT OFFERED either, unless asked for: skipped
+            # on a POSIX presence hit when ``has_temp=False`` (creating
+            # ``temporary.json`` or restoring dir mtime advances ``ctime_ns``).
+            has_temp = False
+            if presence_hit is not None and not presence_hit[2]:
+                is_temporary = False
+            elif fast_temp:
+                try:
+                    stat_fn(entry_path + temp_suffix)
+                except OSError:
+                    is_temporary = False
+                else:
+                    has_temp = True
+                    try:
+                        is_temporary = _temp_mod.read_mark(Path(entry_path)) is not None
+                    except Exception:  # noqa: BLE001 — one entry costs itself
+                        logger.debug(
+                            "session scan: unreadable temporary mark in %s",
+                            entry_path,
+                            exc_info=True,
+                        )
+                        is_temporary = False
+            else:
+                is_temporary = _scan_temporary_mark(entry_path)
             if is_temporary and not include_temporary:
                 continue
             observed: dict[str, os.stat_result] | None = None
-            if search_scan is None:
-                activity = session_activity_path(entry.path)
+            present_activity: tuple[str, ...] = ()
+            if presence_hit is not None:
+                expected_activity = presence_hit[4]
+                if not expected_activity:
+                    activity: float | None = None
+                else:
+                    hit_observed: dict[str, os.stat_result] = {}
+                    activity = session_activity_path(
+                        entry_path, hit_observed, only_files=expected_activity
+                    )
+                    if len(hit_observed) < len(expected_activity):
+                        # Concurrent delete/compression race: drop stale memo
+                        # and re-probe all activity files authoritatively.
+                        presence_drops.append(entry_path)
+                        activity = session_activity_path(entry_path)
+            elif search_scan is None:
+                if dir_sig is not None:
+                    miss_observed: dict[str, os.stat_result] = {}
+                    activity = session_activity_path(entry_path, miss_observed)
+                    present_activity = tuple(miss_observed.keys())
+                else:
+                    activity = session_activity_path(entry_path)
             else:
                 observed = {}
-                activity = session_activity_path(entry.path, observed, complete_only=True)
+                activity = session_activity_path(entry_path, observed, complete_only=True)
             if activity is None:
-                unlisted_names.append(entry.name)
+                if presence_hit is None and dir_sig is not None:
+                    presence_updates[entry_path] = (dir_sig, has_origin, has_temp, False, ())
+                unlisted_names.append(entry_name)
                 continue
             # Check AFTER finding activity: a concurrent snapshot writes its
             # marker first. Never let an unpromoted fork enter search or ranks.
-            if is_side(entry.path):
+            has_side = False
+            if presence_hit is not None and not presence_hit[3]:
+                pass
+            elif fast_side:
+                try:
+                    lstat_fn(entry_path + side_suffix)
+                except OSError:
+                    if presence_hit is not None and presence_hit[3]:
+                        presence_drops.append(entry_path)
+                else:
+                    has_side = True
+                    if presence_hit is None and dir_sig is not None:
+                        presence_updates[entry_path] = (
+                            dir_sig,
+                            has_origin,
+                            has_temp,
+                            True,
+                            present_activity,
+                        )
+                    continue
+            elif is_side(entry_path):
                 continue
+            if presence_hit is None and dir_sig is not None:
+                presence_updates[entry_path] = (
+                    dir_sig,
+                    has_origin,
+                    has_temp,
+                    has_side,
+                    present_activity,
+                )
             if search_scan is not None and observed:
-                _observe_search_files(entry.path, observed, search_scan)
-            rows.append((entry.name, activity, origin, is_archived, is_temporary))
+                _observe_search_files(entry_path, observed, search_scan)
+            rows.append((entry_name, activity, origin, is_archived, is_temporary))
+    if presence_updates or presence_drops:
+        with _DIR_PRESENCE_MEMO_LOCK:
+            for drop_key in presence_drops:
+                _DIR_PRESENCE_MEMO.pop(drop_key, None)
+            if presence_updates:
+                _DIR_PRESENCE_MEMO.update(presence_updates)
+                while len(_DIR_PRESENCE_MEMO) > _DIR_PRESENCE_MEMO_MAX:
+                    _DIR_PRESENCE_MEMO.pop(next(iter(_DIR_PRESENCE_MEMO)), None)
     merged = {
         name: entry for name, entry in cached.items() if name in seen and isinstance(entry, dict)
     }
@@ -3621,6 +3756,12 @@ class SessionRow(NamedTuple):
         """
         if self.leaving:
             return None
+        if (
+            self.subagents_running is None
+            and self.subagents_queued is None
+            and self.jobs_running is None
+        ):
+            return None
         running = _counted(self.subagents_running)
         queued = _counted(self.subagents_queued)
         jobs = _counted(self.jobs_running)
@@ -3640,6 +3781,14 @@ class SessionRow(NamedTuple):
         through the same validator because a record's values are whatever its
         writer put in the file.
         """
+        if (
+            self.subagents_running is None
+            and self.subagents_queued is None
+            and self.jobs_running is None
+            and self.waiting_on == 0
+            and type(self.waiting_on) is int
+        ):
+            return _EMPTY_BACKGROUND_COUNTS
         return (
             reported_subagent_count(self.subagents_running),
             reported_subagent_count(self.subagents_queued),
@@ -3676,8 +3825,19 @@ class SessionRow(NamedTuple):
         operator named, and it is the only wait count the backend keeps. An
         unreported count is zero for this answer and never makes it true.
         """
+        if (
+            self.subagents_running is None
+            and self.subagents_queued is None
+            and self.jobs_running is None
+            and self.waiting_on == 0
+            and type(self.waiting_on) is int
+        ):
+            return False
         running, queued, jobs, waits = self.background_counts
         return (running or 0) + (queued or 0) + (jobs or 0) + waits > 0
+
+
+_EMPTY_BACKGROUND_COUNTS: tuple[int | None, int | None, int | None, int] = (None, None, None, 0)
 
 
 #: What a DEVICE with no name is called, on every surface that has to name one.

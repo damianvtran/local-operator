@@ -20,6 +20,7 @@ Import contract:
 from __future__ import annotations
 
 import copy
+import heapq
 import itertools
 import os
 import threading
@@ -41,18 +42,22 @@ def stat_sig(info: os.stat_result) -> StatSig:
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
 
 
+_PRIMITIVE_TYPES = (str, int, float, bool, type(None))
+
+
 def clone_json(value: Any) -> Any:
     """Fast defensive copy for JSON-shaped trees (dicts, lists, primitives).
 
-    Falls back to :func:`copy.deepcopy` for any non-primitive / custom object
-    so caller mutations can never corrupt cached values.
+    Skips recursive calls for immutable JSON scalars inside dicts and lists,
+    and falls back to :func:`copy.deepcopy` for any non-primitive / custom
+    object so caller mutations can never corrupt cached values.
     """
     value_type = type(value)
     if value_type is dict:
-        return {k: clone_json(v) for k, v in value.items()}
+        return {k: v if type(v) in _PRIMITIVE_TYPES else clone_json(v) for k, v in value.items()}
     if value_type is list:
-        return [clone_json(v) for v in value]
-    if value_type in (str, int, float, bool, type(None)):
+        return [item if type(item) in _PRIMITIVE_TYPES else clone_json(item) for item in value]
+    if value_type in _PRIMITIVE_TYPES:
         return value
     return copy.deepcopy(value)
 
@@ -62,29 +67,34 @@ class _CacheEntry(Generic[T]):
 
     ``stamp`` is the last-use tick LRU eviction orders by. It is the ONE field
     a hit writes, and it writes it without any lock: the read path never takes
-    a shared lock (see :class:`StatFileCache`).
+    a shared lock (see :class:`StatFileCache`). ``heap_stamp`` records the tick
+    currently indexed in the eviction min-heap and is only read or mutated
+    under ``_lock``.
     """
 
-    __slots__ = ("sig", "stamp", "value")
+    __slots__ = ("heap_stamp", "sig", "stamp", "value")
 
     def __init__(self, sig: StatSig, value: T | None, stamp: int) -> None:
         self.sig = sig
         self.value = value
         self.stamp = stamp
+        self.heap_stamp = stamp
 
 
 class StatFileCache(Generic[T]):
     """Thread-safe bounded LRU cache validated by ``os.stat`` before every read.
 
-    HITS ARE LOCK-FREE. The live map is an immutable ``dict`` snapshot held in
-    ``self._entries``; a hit reads that reference, looks up its key, refreshes
-    the entry's own LRU tick and returns, taking no lock at all. Only a
-    mutation (a miss store, ``invalidate``, ``clear``) takes ``self._lock`` and
-    publishes a NEW dict, so a reader always sees one consistent snapshot and
-    many threads walking the same directory never queue on a shared lock. LRU
-    order is a monotonic tick per entry (``next`` on an ``itertools.count`` is
-    atomic under the GIL); eviction -- already under the lock -- drops the
-    entry with the smallest tick.
+    HITS ARE LOCK-FREE. The live map is held in ``self._entries``; a hit looks
+    up its key directly, refreshes the entry's own LRU tick and returns, taking
+    no lock at all. Only mutations (a miss store, batch publish, ``invalidate``,
+    ``clear``) acquire ``self._lock``.
+
+    Eviction uses a lazy-promotion min-heap (``self._heap``) guarded solely by
+    ``self._lock``. Each entry carries a unique monotonic tick from
+    ``itertools.count(1)``: hits bump ``entry.stamp`` lock-free, and eviction
+    pops the smallest indexed tick, re-pushing entries whose ``stamp`` moved
+    forward since indexing. That gives exact LRU ordering in amortized O(log N)
+    time without O(N) full-dict copies or O(N) ``min()`` scans on every miss.
 
     Missing or unreadable files (``os.stat`` raising ``OSError``) are never
     cached: any stale entry is evicted and ``None`` is returned so file
@@ -98,13 +108,72 @@ class StatFileCache(Generic[T]):
             raise ValueError("maxsize must be >= 1")
         self._maxsize = maxsize
         self._lock = threading.Lock()
-        # Replaced wholesale under ``_lock``; never mutated once published.
         self._entries: dict[tuple[str, Any], _CacheEntry[T]] = {}
+        # Min-heap of ``(heap_stamp, key)`` guarded solely by ``_lock``.
+        # Stamps are strictly unique ints from ``_ticks``, so keys are never
+        # compared even when ``extra_key`` holds mixed types.
+        self._heap: list[tuple[int, tuple[str, Any]]] = []
         self._ticks = itertools.count(1)
 
     @property
     def maxsize(self) -> int:
         return self._maxsize
+
+    def _grow_maxsize(self, new_maxsize: int) -> None:
+        """Expand capacity monotonically (used by :class:`StatDirCache` auto-sizing)."""
+        with self._lock:
+            if new_maxsize > self._maxsize:
+                self._maxsize = new_maxsize
+
+    def _evict_locked(self) -> None:
+        """Evict least-recently-used entries until ``len(self._entries) <= self._maxsize``."""
+        entries = self._entries
+        heap = self._heap
+        maxsize = self._maxsize
+        while len(entries) > maxsize:
+            while heap:
+                stamp, candidate = heapq.heappop(heap)
+                cur = entries.get(candidate)
+                if cur is None or cur.heap_stamp != stamp:
+                    continue
+                cur_stamp = cur.stamp
+                if cur_stamp != stamp:
+                    cur.heap_stamp = cur_stamp
+                    heapq.heappush(heap, (cur_stamp, candidate))
+                    continue
+                del entries[candidate]
+                break
+            else:
+                oldest = min(entries, key=lambda candidate: entries[candidate].stamp)
+                del entries[oldest]
+
+        # Periodically compact stale heap nodes left by invalidations/overwrites.
+        if len(heap) > max(len(entries) * 2, 64):
+            compacted: list[tuple[int, tuple[str, Any]]] = []
+            for key, entry in entries.items():
+                snap_stamp = entry.stamp
+                entry.heap_stamp = snap_stamp
+                compacted.append((snap_stamp, key))
+            heapq.heapify(compacted)
+            self._heap = compacted
+
+    def _apply_batch(
+        self,
+        puts: list[tuple[tuple[str, Any], StatSig, T | None]],
+        discards: list[tuple[str, Any]],
+    ) -> None:
+        """Apply a directory scan's misses and invalidations under a single lock acquire."""
+        with self._lock:
+            entries = self._entries
+            heap = self._heap
+            ticks = self._ticks
+            for key in discards:
+                entries.pop(key, None)
+            for key, sig, stored in puts:
+                tick = next(ticks)
+                entries[key] = _CacheEntry(sig, stored, tick)
+                heapq.heappush(heap, (tick, key))
+            self._evict_locked()
 
     def get_or_load(
         self,
@@ -138,9 +207,7 @@ class StatFileCache(Generic[T]):
             info = stat_result
 
         sig = stat_sig(info)
-        # A HIT TAKES NO LOCK: one attribute read for the current snapshot, one
-        # dict lookup, one tick store on the entry itself. A concurrent writer
-        # publishes a new dict and never mutates the one this reader holds.
+        # A HIT TAKES NO LOCK: one dict lookup, one tick store on the entry itself.
         entry = self._entries.get(key)
         if entry is not None and entry.sig == sig:
             entry.stamp = next(self._ticks)
@@ -172,24 +239,17 @@ class StatFileCache(Generic[T]):
             result = copy_fn(value)
 
         with self._lock:
-            entries = dict(self._entries)
-            entries[key] = _CacheEntry(sig, stored, next(self._ticks))
-            while len(entries) > self._maxsize:
-                oldest = min(entries, key=lambda candidate: entries[candidate].stamp)
-                del entries[oldest]
-            self._entries = entries
+            tick = next(self._ticks)
+            self._entries[key] = _CacheEntry(sig, stored, tick)
+            heapq.heappush(self._heap, (tick, key))
+            self._evict_locked()
 
         return result
 
     def _discard(self, key: tuple[str, Any]) -> None:
-        """Drop one key, republishing the snapshot so readers stay lock-free."""
+        """Drop one key in O(1) under ``_lock``."""
         with self._lock:
-            entries = self._entries
-            if key not in entries:
-                return
-            updated = dict(entries)
-            del updated[key]
-            self._entries = updated
+            self._entries.pop(key, None)
 
     def invalidate(self, path: Path | str, *, extra_key: Any = _UNSET) -> None:
         """Remove cached entries for ``path`` (all ``extra_key`` variants if omitted)."""
@@ -197,19 +257,17 @@ class StatFileCache(Generic[T]):
         with self._lock:
             entries = self._entries
             if extra_key is not _UNSET:
-                key = (path_str, extra_key)
-                if key in entries:
-                    updated = dict(entries)
-                    del updated[key]
-                    self._entries = updated
+                entries.pop((path_str, extra_key), None)
                 return
-            if any(key[0] == path_str for key in entries):
-                self._entries = {k: v for k, v in entries.items() if k[0] != path_str}
+            matching = [key for key in entries if key[0] == path_str]
+            for key in matching:
+                del entries[key]
 
     def clear(self) -> None:
         """Drop every cached entry."""
         with self._lock:
             self._entries = {}
+            self._heap = []
 
     def __len__(self) -> int:
         return len(self._entries)
@@ -223,10 +281,18 @@ class StatDirCache(Generic[T]):
     against an internal :class:`StatFileCache`, and invokes ``loader`` only for
     new or modified files. Checking each file's stat (rather than trusting only
     the directory mtime) ensures in-place edits invalidate immediately.
+
+    All misses discovered during one :meth:`scan_entries` pass are published in
+    a single batched lock acquisition, and capacity auto-expands (up to
+    ``16384``) whenever a directory holds more matching entries than the current
+    ``maxsize`` so a single scan cannot self-evict (Belady thrashing).
     """
 
-    def __init__(self, maxsize: int = 1024) -> None:
+    _AUTO_EXPAND_CAP = 16384
+
+    def __init__(self, maxsize: int = 8192) -> None:
         self._files: StatFileCache[T] = StatFileCache(maxsize=maxsize)
+        self._max_auto_expand = max(maxsize, self._AUTO_EXPAND_CAP)
 
     def get_entry(
         self,
@@ -269,31 +335,63 @@ class StatDirCache(Generic[T]):
             return []
 
         raw_entries.sort(key=lambda entry: entry.name)
-        results: list[tuple[str, T]] = []
+        matching: list[os.DirEntry[str]] = []
         for entry in raw_entries:
             name = entry.name
             if skip_dotfiles and name.startswith("."):
                 continue
             if suffix and not name.endswith(suffix):
                 continue
-            try:
-                info = entry.stat(follow_symlinks=True)
-            except OSError as exc:
-                if skipped is not None and not isinstance(exc, FileNotFoundError):
-                    skipped.add(name)
-                self._files.invalidate(entry.path)
-                continue
-            value = self._files.get_or_load(
-                entry.path,
-                loader,
-                copy_fn=copy_fn,
-                stat_result=info,
-            )
-            if value is None:
-                if skipped is not None:
-                    skipped.add(name)
-                continue
-            results.append((name, value))
+            matching.append(entry)
+
+        # Auto-expand capacity when a single directory exceeds current maxsize
+        # so repeated scans never Belady-thrash at 0% hit rate.
+        needed = len(matching)
+        if needed > self._files.maxsize and self._files.maxsize < self._max_auto_expand:
+            self._files._grow_maxsize(min(self._max_auto_expand, needed + 256))
+
+        results: list[tuple[str, T]] = []
+        pending_puts: list[tuple[tuple[str, Any], StatSig, T | None]] = []
+        pending_discards: list[tuple[str, Any]] = []
+        ticks = self._files._ticks
+
+        try:
+            for entry in matching:
+                name = entry.name
+                path_str = entry.path
+                key = (path_str, None)
+                try:
+                    info = entry.stat(follow_symlinks=True)
+                except OSError as exc:
+                    if skipped is not None and not isinstance(exc, FileNotFoundError):
+                        skipped.add(name)
+                    pending_discards.append(key)
+                    continue
+
+                sig = stat_sig(info)
+                cached = self._files._entries.get(key)
+                if cached is not None and cached.sig == sig:
+                    cached.stamp = next(ticks)
+                    val = cached.value
+                    if val is None:
+                        if skipped is not None:
+                            skipped.add(name)
+                        continue
+                    results.append((name, val if copy_fn is None else copy_fn(val)))
+                    continue
+
+                loaded = loader(Path(path_str))
+                if loaded is None:
+                    pending_discards.append(key)
+                    if skipped is not None:
+                        skipped.add(name)
+                    continue
+                pending_puts.append((key, sig, loaded))
+                results.append((name, loaded if copy_fn is None else copy_fn(loaded)))
+        finally:
+            if pending_puts or pending_discards:
+                self._files._apply_batch(pending_puts, pending_discards)
+
         return results
 
     def invalidate(self, path: Path | str) -> None:

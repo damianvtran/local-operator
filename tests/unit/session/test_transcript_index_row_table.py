@@ -257,3 +257,60 @@ def test_validator_still_checks_origins_and_window() -> None:
     assert ti.valid_source_projection_facts([fact], scan, {"a": 1}) is False
     too_windowed = ti.ScanState(rows=1, offset=1, window_offset=0, window_rows=2)
     assert ti.valid_source_projection_facts([fact], too_windowed, {"a": 0}) is False
+
+
+def test_transcript_index_shares_ordinals_untracks_preserved_sets_and_estimates_message_bytes() -> (
+    None
+):
+    """TranscriptIndex shares journal_rows with source_views._ordinals and accounts text bytes."""
+    import gc
+
+    facts = [
+        {"id": "u1", "seq": 0, "source_class": "plain_message", "flags": []},
+        {
+            "id": "c1",
+            "seq": 1,
+            "source_class": "compaction",
+            "flags": [],
+            "first_kept_entry_id": "u1",
+            "preserved_candidate_ids": ["u1", "u2"],
+        },
+        {"id": "u2", "seq": 2, "source_class": "plain_message", "flags": []},
+    ]
+    journal_rows = {"u1": 0, "c1": 1, "u2": 2}
+    short_msg = ti.MessageDoc(id="u1", role="user", ts=1.0, seq=0, injected=False, text="hi")
+    big_msg = ti.MessageDoc(id="u1", role="user", ts=1.0, seq=0, injected=False, text="x" * 20_000)
+
+    def _make_idx(msg: ti.MessageDoc) -> ti.TranscriptIndex:
+        return ti.TranscriptIndex(
+            checkpoints=[],
+            messages=[msg],
+            sig={},
+            coverage={},
+            naming={},
+            scan=ti.ScanState(rows=3, offset=100, window_offset=0, window_rows=0),
+            journal_rows=journal_rows,
+            source_projection_facts=facts,
+        )
+
+    small_idx = _make_idx(short_msg)
+    big_idx = _make_idx(big_msg)
+
+    assert small_idx.source_views.origins_complete is True
+    assert small_idx.source_views._ordinals is small_idx.journal_rows
+    assert small_idx.source_views.by_id._ordinals is small_idx.journal_rows
+
+    preserved = small_idx.source_views.preserved_sets[1]
+    assert isinstance(preserved, tuple)
+    assert "u1" in preserved and "u2" in preserved
+    gc.collect()
+    assert not gc.is_tracked(preserved)
+
+    # _estimate_index_bytes must reflect real MessageDoc.text size (not a flat 320 B/msg).
+    delta = ti._estimate_index_bytes(big_idx) - ti._estimate_index_bytes(small_idx)
+    assert delta == len(big_msg.text) - len(short_msg.text)
+    assert ti._PARSED_MAX_BYTES == 48 * 1024 * 1024
+    assert ti._PARSED_IN_USE_MAX_BYTES == 96 * 1024 * 1024
+    assert ti._PARSED_SESSIONS == 16
+    assert ti._RESIDENT_MAX_BYTES == 48 * 1024 * 1024
+    assert ti._RESIDENT_IN_USE_MAX_BYTES == 96 * 1024 * 1024

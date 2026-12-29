@@ -43,8 +43,8 @@ CONSTRAINTS & INVARIANTS:
 
 from __future__ import annotations
 
-import copy
 import json
+import math
 import os
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -86,6 +86,7 @@ from local_operator.session.row_clip import HISTORY_MAX_BYTES, wire_size
 from local_operator.session.runtime.inline_ui_egress import (
     attach_journal_inline_ui,
     fit_optional_carrier,
+    journal_inline_ui,
     restore_optional_carrier,
     strip_durable_inline_ui_nulls,
     strip_null_inline_ui_rows,
@@ -347,19 +348,57 @@ def _pread_entries_by_seq(
     return out
 
 
+_KNOWN_ENVELOPE_KEY_BYTES: Final[dict[str, int]] = {
+    "id": 5,  # "id":
+    "ts": 5,  # "ts":
+    "ts_source": 12,  # "ts_source":
+    "type": 7,  # "type":
+    "payload": 10,  # "payload":
+    "journal_seq": 14,  # "journal_seq":
+    "invocation_start": 19,  # "invocation_start":
+    "truncated": 12,  # "truncated":
+}
+
+
 def _entry_wire_size(row: Mapping[str, Any], memo: StripMemo) -> int:
     """Measure a row exactly, encoding its potentially large payload only once.
 
     The stripped row and its shallow copy share a read-only payload. Only that
     object is safe to memoize by identity: the copy gains ``journal_seq`` and
     even a later batch can stamp ``invocation_start``. Always size the current
-    envelope, replacing the one-byte JSON zero with the payload's wire size.
-    Clipping replaces the payload, so it naturally gets a fresh measurement.
+    envelope directly without allocating ``{**row, "payload": 0}`` or running
+    generic ``json.dumps`` on the envelope for every row. Clipping replaces the
+    payload, so it naturally gets a fresh measurement.
     """
     payload = row.get("payload")
-    if not isinstance(payload, dict):
+    if type(payload) is not dict:
         return wire_size(row)
-    return wire_size({**row, "payload": 0}) - 1 + memo.wire_size(payload)
+    payload_bytes = memo.wire_size(payload)
+    # Compact JSON object: "{" + "}" + (n - 1) commas = len(row) + 1 bytes
+    # since "payload" guarantees len(row) >= 1.
+    total = len(row) + 1
+    for key, val in row.items():
+        if key == "payload":
+            total += 10 + payload_bytes
+            continue
+        if type(key) is not str:
+            return wire_size({**row, "payload": 0}) - 1 + payload_bytes
+        key_bytes = _KNOWN_ENVELOPE_KEY_BYTES.get(key)
+        total += key_bytes if key_bytes is not None else wire_size(key) + 1
+        val_type = type(val)
+        if val_type is str:
+            total += wire_size(val)
+        elif val_type is int:
+            total += len(str(val))
+        elif val_type is bool:
+            total += 4 if val else 5
+        elif val is None:
+            total += 4
+        elif val_type is float and math.isfinite(val):
+            total += len(repr(val))
+        else:
+            total += wire_size(val)
+    return total
 
 
 def _strip_and_clip_entries(
@@ -678,61 +717,112 @@ def _bound_condensed_page(
             if not grew:
                 break
 
-    def _slice_entries_and_ui(
-        cur_lo: int, cur_hi: int
-    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any] | None]:
-        kept = items[cur_lo : cur_hi + 1]
-        kept_e = [it.payload for it in kept if it.kind == "entry"]
-        kept_r = [it.raw_entry for it in kept if it.kind == "entry" and it.raw_entry is not None]
-        kept_s = [it.payload for it in kept if it.kind == "segment"]
-        sidecar: dict[str, Any] | None = None
-        if inline_ui and kept_e and kept_r:
-            tmp_answer: dict[str, Any] = {"entries": kept_e}
-            # Page trimming must be byte-identical between base and capable
-            # viewers, so build strictly the base sidecar here and restore
-            # optional provider metadata only after the final entry slice settles.
-            attach_journal_inline_ui(tmp_answer, kept_r, provider_login=False)
-            raw_ui = tmp_answer.get("inline_ui")
-            if isinstance(raw_ui, dict):
-                sidecar = raw_ui
-        return kept_e, kept_s, sidecar
+    # Pre-index only items with inline_ui sources in [lo..hi] so the wire-budget
+    # trim loop drops non-UI items in O(1) without rebuilding entry/segment
+    # lists or re-running attach_journal_inline_ui on every trim step.
+    ui_by_idx: dict[int, tuple[str, TranscriptEntry]] = {}
+    if inline_ui:
+        for idx in range(lo, hi + 1):
+            it = items[idx]
+            if (
+                it.kind == "entry"
+                and it.raw_entry is not None
+                and it.raw_entry.inline_ui_source_version == 1
+                and it.raw_entry.inline_ui_source_blocks
+                and isinstance(it.payload.get("id"), str)
+                and not it.payload.get("truncated")
+            ):
+                ui_by_idx[idx] = (it.payload["id"], it.raw_entry)
 
-    kept_entries, kept_segments, inline_ui_sidecar = _slice_entries_and_ui(lo, hi)
+    inline_ui_sidecar: dict[str, Any] | None = None
+    sidecar_bytes = 0
+    if ui_by_idx:
+        # Page trimming must be byte-identical between base and capable
+        # viewers, so build strictly the base sidecar here and restore
+        # optional provider metadata only after the final entry slice settles.
+        inline_ui_sidecar = journal_inline_ui(
+            [raw for _eid, raw in ui_by_idx.values()],
+            {eid for eid, _raw in ui_by_idx.values()},
+            provider_login=False,
+        )
+        if inline_ui_sidecar is not None:
+            sidecar_bytes = wire_size({"inline_ui": inline_ui_sidecar}) - 1
+
     # If optional ``inline_ui`` pushes a multi-item page over ``max_wire_bytes``,
-    # trim farthest non-anchor items and recompute ``inline_ui`` strictly on the
-    # remaining entries so dropped rows never leave orphan sidecar widgets.
+    # trim farthest non-anchor items and update ``inline_ui`` incrementally so
+    # dropped rows never leave orphan sidecar widgets.
     while hi > lo and inline_ui_sidecar is not None:
-        sidecar_bytes = wire_size({"inline_ui": inline_ui_sidecar}) - 1
         if total + sidecar_bytes <= max_wire_bytes:
             break
         if around_id is None:
+            dropped_idx = lo
             total -= item_costs[lo]
             lo += 1
             capped_older = True
+            dropped_from_hi = False
         elif hi > anchor and (hi - anchor) >= (anchor - lo):
+            dropped_idx = hi
             total -= item_costs[hi]
             hi -= 1
             capped_newer = True
+            dropped_from_hi = True
         elif lo < anchor:
+            dropped_idx = lo
             total -= item_costs[lo]
             lo += 1
             capped_older = True
+            dropped_from_hi = False
         else:
+            dropped_idx = hi
             total -= item_costs[hi]
             hi -= 1
             capped_newer = True
-        kept_entries, kept_segments, inline_ui_sidecar = _slice_entries_and_ui(lo, hi)
+            dropped_from_hi = True
 
-    if (inline_ui_provider_login or inline_ui_image_grid) and inline_ui and kept_entries:
-        kept_raw = [
-            item.raw_entry
-            for item in items[lo : hi + 1]
-            if item.kind == "entry" and item.raw_entry is not None
-        ]
-        original: dict[str, Any] = {"entries": copy.deepcopy(kept_entries)}
+        dropped_ui = ui_by_idx.pop(dropped_idx, None)
+        if dropped_ui is None:
+            continue
+        dropped_id = dropped_ui[0]
+        messages = inline_ui_sidecar.get("messages")
+        if not isinstance(messages, dict) or dropped_id not in messages:
+            continue
+        if dropped_from_hi or not ui_by_idx:
+            # Dropping the newest UI entry (or the last remaining UI entry) can
+            # never free _MAX_SIDECAR_BYTES budget for earlier entries, so O(1)
+            # dict removal + exact byte subtraction is byte-identical.
+            removed_row = messages.pop(dropped_id)
+            if not messages:
+                inline_ui_sidecar = None
+                sidecar_bytes = 0
+            else:
+                sidecar_bytes -= 1 + wire_size(dropped_id) + 1 + wire_size(removed_row)
+        else:
+            # Dropping an older UI entry when later UI entries survive may free
+            # _MAX_SIDECAR_BYTES budget for them; recompute strictly over the
+            # surviving UI subset rather than every page item.
+            inline_ui_sidecar = journal_inline_ui(
+                [raw for _eid, raw in ui_by_idx.values()],
+                {eid for eid, _raw in ui_by_idx.values()},
+                provider_login=False,
+            )
+            sidecar_bytes = (
+                wire_size({"inline_ui": inline_ui_sidecar}) - 1
+                if inline_ui_sidecar is not None
+                else 0
+            )
+
+    kept = items[lo : hi + 1]
+    kept_entries = [it.payload for it in kept if it.kind == "entry"]
+    kept_segments = [it.payload for it in kept if it.kind == "segment"]
+
+    if (inline_ui_provider_login or inline_ui_image_grid) and inline_ui and ui_by_idx:
+        kept_ui_raw = [raw for _eid, raw in ui_by_idx.values()]
+        # Neither attach_journal_inline_ui nor restore_optional_carrier mutates
+        # ``entries``, so share ``kept_entries`` without copy.deepcopy.
+        original: dict[str, Any] = {"entries": kept_entries}
         attach_journal_inline_ui(
             original,
-            kept_raw,
+            kept_ui_raw,
             provider_login=inline_ui_provider_login,
             image_grid=inline_ui_image_grid,
         )

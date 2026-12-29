@@ -3277,6 +3277,9 @@ def _mark_frozen_job(job: "JobState") -> None:
         pass
 
 
+_IMMUTABLE_JOB_SCALARS = (str, int, float, bool, type(None))
+
+
 def _freeze_job(job: "JobState") -> "JobState":
     """Detach the owning model and freeze every nested canonical value.
 
@@ -3290,20 +3293,40 @@ def _freeze_job(job: "JobState") -> "JobState":
     """
     if _is_frozen_job(job):
         return job
-    values = {
-        name: _freeze_value(value)
-        for name, value in job.__dict__.items()
-        if name not in {"usage", "descendant_usage"}
-    }
+    values: dict[str, Any] = {}
+    for name, value in job.__dict__.items():
+        if name in {"usage", "descendant_usage"}:
+            continue
+        if type(value) in _IMMUTABLE_JOB_SCALARS:
+            values[name] = value
+        else:
+            values[name] = _freeze_value(value)
     values["usage"] = _freeze_usage(job.usage) if job.usage is not None else None
     values["descendant_usage"] = _FrozenSequence(
         _freeze_frontend_usage(component) for component in job.descendant_usage
     )
     for name, value in (job.model_extra or {}).items():
-        values[name] = _freeze_value(value)
+        values[name] = value if type(value) in _IMMUTABLE_JOB_SCALARS else _freeze_value(value)
     frozen = job.model_copy(update=values)
     _mark_frozen_job(frozen)
     return frozen
+
+
+def freeze_raw_jobs(items: Sequence[Any]) -> tuple["JobState", ...]:
+    """Validate and freeze a batch of raw job dicts / ``JobState`` rows.
+
+    Thread-safe and pure with respect to store state so bulk rosters (>32 rows)
+    can be validated and frozen off the event loop before being passed to
+    ``FrontendStateStore.mutate(jobs=...)`` (where already-frozen ``JobState``
+    elements are accepted in O(1) without re-validation or re-freezing).
+    """
+    frozen: list[JobState] = []
+    for item in items:
+        if isinstance(item, JobState):
+            frozen.append(_freeze_job(item))
+        else:
+            frozen.append(_freeze_job(JobState.model_validate(item)))
+    return tuple(frozen)
 
 
 def _freeze_detached_job(job: "JobState") -> "JobState":
@@ -9267,7 +9290,11 @@ class FrontendStateStore:
                         if prior is item:
                             candidate_jobs.append(item)
                             continue
-                        candidate_jobs.append(_freeze_job(item))
+                        frozen_item = item if _is_frozen_job(item) else _freeze_job(item)
+                        if prior is not None and prior == frozen_item:
+                            candidate_jobs.append(prior)
+                            continue
+                        candidate_jobs.append(frozen_item)
                     else:
                         candidate_jobs.append(_freeze_job(JobState.model_validate(item)))
                 if all_identical and len(candidate_jobs) == prev_len:

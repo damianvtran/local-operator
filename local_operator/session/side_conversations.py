@@ -35,6 +35,9 @@ def is_side(directory: str | Path) -> bool:
     return os.path.lexists(os.path.join(directory, _MARK))
 
 
+_DEFAULT_IS_SIDE = is_side
+
+
 def can_snapshot(directory: Path) -> bool:
     # This is admission, not picker visibility. A purpose-bound editor must
     # not be reopened with conversation tools. Either durable witness rules
