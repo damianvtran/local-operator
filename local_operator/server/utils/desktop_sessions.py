@@ -65,6 +65,7 @@ from local_operator.harness.types import (
 )
 from local_operator.i18n.keys import wire_errors_desktop as _wd
 from local_operator.resume import (
+    GOAL_SIDECAR_NAME,
     ORIGIN_AGENT_CONFIG,
     ORIGIN_COMPUTER_COPILOT,
     ORIGIN_SUBAGENT,
@@ -225,6 +226,7 @@ from local_operator.session.page_cache import load_transcript_page
 from local_operator.session.placement import local_placement, read_stamp
 from local_operator.session.restored_rows import record_field
 from local_operator.session.retention import (
+    ATTACHMENT_SIDECAR_FILENAME,
     COMPUTER_SHAPE,
     DESKTOP_MARKER_NAME,
     DESKTOP_PURPOSE_KEY,
@@ -233,6 +235,7 @@ from local_operator.session.retention import (
     read_desktop_shape,
     session_activity,
 )
+from local_operator.session.roster_sidecar import SUBAGENT_ROSTER_SIDECAR
 from local_operator.session.row_clip import (
     bound_history_entries,
     canonical_row_bytes,
@@ -3237,13 +3240,6 @@ class DesktopSessionBridge:
             if self._closing:
                 return None
             if self.remote is not None:
-                if (
-                    self.users == 0
-                    and not self.dwelling
-                    and self._facade_source_sig is not None
-                    and bool(getattr(self.remote, "is_cold", False))
-                ):
-                    self._facade_prewarmed = True
                 return self.remote
             running = self._facade_task
             if running is not None and not running.done():
@@ -3413,6 +3409,7 @@ class DesktopSessionBridge:
             remote: AttachedSession | None = None
             built_facade_here = False
             warm_hit = False
+            session_missing = False
             async with self.lock:
                 if open_timing is not None:
                     open_timing.bridge_lock_s = time.monotonic() - timing_lock_at
@@ -3431,7 +3428,18 @@ class DesktopSessionBridge:
                 self._warm_discarding = False
                 built_facade_here = self.remote is None
                 if not built_facade_here and self._facade_prewarmed:
-                    if self._facade_signature_current():
+                    if (
+                        self.remote_row is None
+                        and not (self.root / "sessions" / self.session_id).is_dir()
+                    ):
+                        # EXTERNALLY DELETED: fail closed exactly as the cold
+                        # path's directory re-check does, rather than rebuilding
+                        # an empty facade over the missing directory. Raised
+                        # after the lock so the reference is still released.
+                        self._facade_prewarmed = False
+                        self._start_detach_locked()
+                        session_missing = True
+                    elif self._facade_signature_current():
                         # PREWARM HIT: the facade built ahead of the click is
                         # still built from exactly what is on disk now. It is
                         # claimed by this real open (no longer a warm entry) and
@@ -3439,10 +3447,11 @@ class DesktopSessionBridge:
                         warm_hit = True
                         self._facade_prewarmed = False
                     else:
-                        # STALE WARM FACADE: the journal or marker moved after
-                        # the prewarm read it. Discard it exactly as a teardown
-                        # would and rebuild cold from today's bytes, so the open
-                        # is byte-identical to a cold one (facade_ms real).
+                        # STALE WARM FACADE: the journal, marker or a folded
+                        # sidecar moved after the prewarm read it. Discard it
+                        # exactly as a teardown would and rebuild cold from
+                        # today's bytes, so the open is byte-identical to a
+                        # cold one (facade_ms real).
                         self._facade_prewarmed = False
                         self._start_detach_locked()
                         remote = None
@@ -3461,6 +3470,8 @@ class DesktopSessionBridge:
                 if phases is not None:
                     phases["lock_held_ms"] = (time.monotonic() - lock_at) * 1000
             try:
+                if session_missing:
+                    raise KeyError("Unknown session")
                 facade_at = time.monotonic() if phases is not None else 0.0
                 timing_facade_at = time.monotonic() if open_timing is not None else 0.0
                 if facade_task is not None:
@@ -12499,6 +12510,13 @@ def _facade_source_signature(root: Path, session_id: str) -> tuple[Any, ...]:
     return (
         _stat_sig(transcript),
         _stat_sig(directory / DESKTOP_MARKER_NAME),
+        # Sidecars AttachedSession.cold folds into the facade state as well
+        # (attachment/goal via ``_cold_goal``, roster via
+        # ``_restore_cold_subagents``); an absent file is a valid state and
+        # stats as ``None`` both times.
+        _stat_sig(directory / ATTACHMENT_SIDECAR_FILENAME),
+        _stat_sig(directory / GOAL_SIDECAR_NAME),
+        _stat_sig(directory / SUBAGENT_ROSTER_SIDECAR),
     )
 
 
@@ -15861,8 +15879,10 @@ class DesktopSessions:
 
     def activate_listed_facade_prewarm(self) -> None:
         """Queue the remembered sidebar head now that a desktop feed exists."""
-        if self._listed_ids:
-            self.schedule_facade_prewarm(self._listed_ids)
+        listed = self._listed_ids
+        self._listed_ids = ()
+        if listed:
+            self.schedule_facade_prewarm(listed)
 
     def schedule_facade_prewarm(
         self,
@@ -15937,9 +15957,10 @@ class DesktopSessions:
                     continue
                 if session_id in self._warm_facades or session_id in self.drafts:
                     continue
-                if len(self._warm_facades) >= WARM_FACADE_LIMIT:
-                    self._prewarm_candidates.clear()
-                    return
+                # At the cap this STILL builds: ``_register_warm_facade`` drops
+                # the oldest entry before inserting this one, which is what
+                # lets a new sidebar head or a last-viewed re-warm replace an
+                # old warm entry instead of being dropped by the queue.
                 await self.prewarm_facade(session_id)
                 # Yield to foreground work between cold builds: each one is a
                 # journal parse and state synthesis that must never run
@@ -16272,16 +16293,37 @@ class DesktopSessions:
                     # Refused below, where the owed close can run outside this lock.
                     pass
                 elif bridge is not None:
-                    # Asked on the WARM path too, and that is not redundancy: the cache
-                    # is a cache of the same door, so without this a refusal would be
-                    # one a client could walk past by never having gone cold.
-                    self.assert_admitting()
-                    if bridge.remote_row is not None:
-                        # This is a new ID-only admission, not a continuation
-                        # of the stream already bound to the resident bridge.
-                        flight = self._locate_flight(
-                            session_id, functools.partial(self._locate, session_id)
-                        )
+                    if (
+                        bridge.draft is None
+                        and bridge.remote_row is None
+                        and bridge.remote is None
+                        and not (self.root / "sessions" / session_id).is_dir()
+                    ):
+                        # A RESIDENT SHELL WHOSE DIRECTORY IS GONE: an external
+                        # delete (another process, the temporary sweep) must
+                        # fail closed like the cold locate path's re-check,
+                        # never rebuild an empty facade over the gap. Dropped
+                        # here and closed outside the lock (``doomed``'s rule).
+                        self.bridges.pop(session_id, None)
+                        self._locate_flights.pop(session_id, None)
+                        self._warm_facades.pop(session_id, None)
+                        self._recent_views.pop(session_id, None)
+                        self._prewarm_candidates = [
+                            sid for sid in self._prewarm_candidates if sid != session_id
+                        ]
+                        doomed, bridge = bridge, None
+                    else:
+                        # Asked on the WARM path too, and that is not redundancy: the
+                        # cache is a cache of the same door, so without this a refusal
+                        # would be one a client could walk past by never having gone
+                        # cold.
+                        self.assert_admitting()
+                        if bridge.remote_row is not None:
+                            # This is a new ID-only admission, not a continuation
+                            # of the stream already bound to the resident bridge.
+                            flight = self._locate_flight(
+                                session_id, functools.partial(self._locate, session_id)
+                            )
                 elif draft is not None:
                     # THE DRAFT'S OWN BUILD, under the pool lock and with no I/O
                     # at all: mint writes no directory, and once the engage has
@@ -16473,6 +16515,10 @@ class DesktopSessions:
             # acquire/release maintain) is what says whether anyone is using it.
             if taken:
                 self._end_handout(session_id)
+            # A warm entry is consumed by this open (users > 0) or invalidated
+            # by its failure (facade discarded/None): drop it here instead of
+            # leaving it counted against the LRU until the next prune.
+            self._prune_warm_facades()
             if evicted is not None:
                 # AFTER THE POOL LOCK, AND NOT ONE LINE EARLIER. ``close()``
                 # awaits the bridge's own lock and the owner connection's

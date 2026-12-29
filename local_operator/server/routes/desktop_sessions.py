@@ -3898,11 +3898,12 @@ async def list_sessions(
             and not row.get("archived")
             and not row.get("temporary")
         ]
-        # Only a surface that has actually attached (its desktop feed is
-        # subscribed) warms from a listing: a bare API read leaves no cold
-        # cache writes behind, and the remembered ids activate when the feed
-        # connects (``GET /v1/desktop/events``). Whichever arrives first works.
-        if getattr(request.app.state, "desktop_feed", None) is not None:
+        # Only a surface with an ATTACHED subscriber warms from a listing (the
+        # feed singleton persists for the process after a connection ends, so
+        # `is not None` would let a later bare API read warm and write cache
+        # records): the remembered ids activate when the feed connects
+        # (``GET /v1/desktop/events``). Whichever arrives first works.
+        if engine is not None and bool(engine.subscribers):
             schedule_prewarm = getattr(pool, "schedule_facade_prewarm", None)
             if callable(schedule_prewarm) and candidates:
                 schedule_prewarm(candidates)

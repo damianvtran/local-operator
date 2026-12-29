@@ -20,12 +20,15 @@ built to take that work off the click:
 from __future__ import annotations
 
 import asyncio
+import shutil
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
+from fastapi import FastAPI
 
+from local_operator.server.routes import desktop_sessions as routes
 from local_operator.server.utils import desktop_sessions as module
 
 pytestmark = pytest.mark.asyncio
@@ -38,12 +41,16 @@ def _remote(*, disposed: list[str] | None = None) -> Any:
         if disposed is not None:
             disposed.append("disposed")
 
+    async def attach_existing(*args: Any, **kwargs: Any) -> bool:
+        return False
+
     return SimpleNamespace(
         is_cold=True,
         cold_reason="no-runtime",
         attaching=False,
         verified_at=None,
         dispose=dispose,
+        attach_existing=attach_existing,
         set_refresh_callback=lambda callback: None,
         set_local_cwd_callback=lambda callback: None,
         subscribe=lambda callback: lambda: None,
@@ -59,17 +66,18 @@ async def _idle_attention(self: Any) -> None:
 @pytest.fixture
 def make_bridge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     def factory(*, transcript: bool = False, sleep_on_cold: float = 0.0) -> Any:
+        directory = tmp_path / "sessions" / SID
+        directory.mkdir(parents=True, exist_ok=True)
         if transcript:
-            directory = tmp_path / "sessions" / SID
-            directory.mkdir(parents=True, exist_ok=True)
             (directory / module.TRANSCRIPT_FILENAME).write_text("row\n")
 
         builds: list[Any] = []
+        disposed: list[str] = []
 
         async def cold(*args: Any, **kwargs: Any) -> Any:
             if sleep_on_cold:
                 await asyncio.sleep(sleep_on_cold)
-            remote = _remote()
+            remote = _remote(disposed=disposed)
             builds.append(remote)
             return remote
 
@@ -80,7 +88,7 @@ def make_bridge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
         monkeypatch.setattr(module.AttachedSession, "cold", cold)
         monkeypatch.setattr(module.DesktopSessionBridge, "_poll_attention", _idle_attention)
         bridge = module.DesktopSessionBridge(tmp_path, SID, str(tmp_path))
-        return SimpleNamespace(bridge=bridge, builds=builds, tmp_path=tmp_path)
+        return SimpleNamespace(bridge=bridge, builds=builds, tmp_path=tmp_path, disposed=disposed)
 
     return factory
 
@@ -134,11 +142,11 @@ async def test_a_prewarmed_facade_is_discarded_and_rebuilt_when_the_journal_move
         assert timing.facade_s is not None
         assert timing.facade_s >= 0.005, "the rebuild reports its real cold work, not zero"
         # The discarded facade is disposed through the ordinary teardown path.
-        for _ in range(50):
-            if bridge._teardown_tasks:
+        for _ in range(100):
+            if rig.disposed:
                 break
-            await asyncio.sleep(0.001)
-        await asyncio.sleep(0)
+            await asyncio.sleep(0.005)
+        assert rig.disposed == ["disposed"], "the stale warm facade was disposed"
     finally:
         await bridge.close()
 
@@ -299,5 +307,218 @@ async def test_listed_ids_wait_for_an_attached_desktop_feed_before_scheduling(
         setattr(pool, "schedule_facade_prewarm", lambda ids, **kw: armed.append(list(ids)))
         pool.activate_listed_facade_prewarm()
         assert armed == [[session_id]]
+        assert pool._listed_ids == (), "consumed ids are cleared (no replay on reconnect)"
+        pool.activate_listed_facade_prewarm()
+        assert armed == [[session_id]]
+    finally:
+        await pool.close()
+
+
+async def test_a_changed_sidecar_invalidates_a_prewarmed_facade(make_bridge: Any) -> None:
+    """MINOR-2: attachment/goal/roster sidecars folded into cold state count."""
+    rig = make_bridge(transcript=True, sleep_on_cold=0.01)
+    bridge = rig.bridge
+    try:
+        warmed = await bridge.prewarm_facade()
+        assert warmed is rig.builds[0]
+        # A sidecar changes without touching the transcript.
+        (rig.tmp_path / "sessions" / SID / "goal.json").write_text('{"text": "new goal"}')
+        acquired = await bridge.acquire(control_only=True)
+        assert acquired is rig.builds[1], "a changed goal sidecar must invalidate the warm facade"
+        assert len(rig.builds) == 2
+    finally:
+        await bridge.close()
+
+
+async def test_a_warm_session_deleted_externally_fails_closed(make_bridge: Any) -> None:
+    """MINOR-3: a warm facade whose directory vanished answers 404, never empty state."""
+    rig = make_bridge(transcript=True)
+    bridge = rig.bridge
+    try:
+        warmed = await bridge.prewarm_facade()
+        assert warmed is rig.builds[0]
+        shutil.rmtree(rig.tmp_path / "sessions" / SID)
+        with pytest.raises(KeyError, match="Unknown session"):
+            await bridge.acquire(control_only=True)
+        assert len(rig.builds) == 1, "no empty facade was rebuilt over the missing directory"
+        assert bridge.remote is None, "the stale warm facade was discarded"
+        assert bridge.users == 0, "the failed acquire released its reference"
+    finally:
+        await bridge.close()
+
+
+async def test_a_resident_deleted_session_fails_closed_through_the_pool_door(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MINOR-3 at the pool door: no empty rebuild, and the shell is dropped."""
+    pool = module.DesktopSessions(tmp_path)
+    session_id = await pool.create(str(tmp_path))
+    builds: list[object] = []
+
+    async def cold(*args: Any, **kwargs: Any) -> Any:
+        remote = _remote()
+        builds.append(remote)
+        return remote
+
+    monkeypatch.setattr(module.AttachedSession, "cold", cold)
+    monkeypatch.setattr(module.DesktopSessionBridge, "_poll_attention", _idle_attention)
+    try:
+        assert await pool.prewarm_facade(session_id) is True
+        assert len(builds) == 1
+        shutil.rmtree(tmp_path / "sessions" / session_id)
+
+        with pytest.raises(KeyError, match="Unknown session"):
+            async with pool.session(session_id, control_only=True):
+                pass
+        assert len(builds) == 1, "the warm facade was discarded, not rebuilt empty"
+        assert session_id not in pool._warm_facades
+
+        # The resident shell left behind after the first refusal must itself
+        # fail closed and be dropped on the next attempt.
+        with pytest.raises(KeyError, match="Unknown session"):
+            async with pool.session(session_id, control_only=True):
+                pass
+        assert session_id not in pool.bridges
+        assert len(builds) == 1
+    finally:
+        await pool.close()
+
+
+async def test_a_fifth_session_replaces_the_oldest_warm_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MAJOR-1: the queue must still warm when the bounded LRU is full."""
+    pool = module.DesktopSessions(tmp_path)
+    session_ids = [await pool.create(str(tmp_path)) for _ in range(module.WARM_FACADE_LIMIT + 1)]
+
+    async def cold(*args: Any, **kwargs: Any) -> Any:
+        return _remote()
+
+    monkeypatch.setattr(module.AttachedSession, "cold", cold)
+    monkeypatch.setattr(module.DesktopSessionBridge, "_poll_attention", _idle_attention)
+    try:
+        for session_id in session_ids[: module.WARM_FACADE_LIMIT]:
+            assert await pool.prewarm_facade(session_id) is True
+        assert list(pool._warm_facades) == session_ids[: module.WARM_FACADE_LIMIT]
+
+        pool.schedule_facade_prewarm([session_ids[-1]], delay_s=0.0)
+        for _ in range(300):
+            if session_ids[-1] in pool._warm_facades:
+                break
+            await asyncio.sleep(0.01)
+
+        assert session_ids[-1] in pool._warm_facades, "the 5th session was never warmed"
+        assert len(pool._warm_facades) == module.WARM_FACADE_LIMIT
+        assert session_ids[0] not in pool._warm_facades, "the oldest entry was evicted"
+        assert list(pool._warm_facades) == session_ids[1:], "LRU order: others shift, new last"
+        assert pool.bridges[session_ids[-1]].remote is not None
+    finally:
+        await pool.close()
+
+
+async def test_list_route_remembers_head_until_an_attached_feed_then_schedules(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MINOR-4/MINOR-1: the sidebar-head wiring and the attached-subscriber gate."""
+    pool = module.DesktopSessions(tmp_path)
+    session_id = await pool.create(str(tmp_path))
+    scheduled: list[list[str]] = []
+    remembered: list[list[str]] = []
+    monkeypatch.setattr(
+        pool, "schedule_facade_prewarm", lambda ids, **kw: scheduled.append(list(ids))
+    )
+    monkeypatch.setattr(pool, "note_listed_sessions", lambda ids: remembered.append(list(ids)))
+    state = SimpleNamespace(
+        config_manager=SimpleNamespace(config_dir=tmp_path),
+        desktop_sessions=pool,
+    )
+    request = SimpleNamespace(app=SimpleNamespace(state=state))
+
+    async def list_once() -> None:
+        await routes.list_sessions(
+            cast(Any, request),
+            limit=100,
+            include_archived=False,
+            include_temporary=False,
+            include_peers=False,
+            scope_kind="",
+            scope_name="",
+            cursor="",
+            sort="",
+            with_counts=False,
+            workspace_rest_id=[],
+        )
+
+    try:
+        await list_once()
+        assert scheduled == [], "no feed attached: no background prewarm"
+        assert remembered and session_id in remembered[0]
+
+        # The feed singleton persists after a connection ends; empty subscribers
+        # means no surface is attached and the bare listing must still not warm.
+        state.desktop_feed = SimpleNamespace(subscribers={}, status_stamps=lambda: None)
+        await list_once()
+        assert scheduled == []
+        assert len(remembered) == 2
+
+        state.desktop_feed = SimpleNamespace(
+            subscribers={"sub-1": object()}, status_stamps=lambda: None
+        )
+        await list_once()
+        assert scheduled and session_id in scheduled[-1]
+    finally:
+        await pool.close()
+
+
+async def test_desktop_events_route_activates_remembered_listed_prewarm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MINOR-4: a feed connect arms the remembered sidebar-head prewarm."""
+    activated: list[int] = []
+    pool = SimpleNamespace(activate_listed_facade_prewarm=lambda: activated.append(1))
+
+    class _Feed:
+        subscribers: dict[str, object] = {}
+
+        async def subscribe_off_loop(self) -> str:
+            return "sub-1"
+
+        def unsubscribe(self, subscription: str) -> None:
+            return None
+
+        async def events(self, subscription: str) -> Any:
+            if False:
+                yield {}
+
+    monkeypatch.setattr(routes, "feed", lambda request: _Feed())
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(desktop_sessions=pool)))
+    await routes.desktop_events(cast(Any, request))
+    assert activated == [1]
+
+
+async def test_events_route_records_the_last_viewed_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MINOR-4: opening an interactive stream records the session as viewed."""
+    app = FastAPI()
+    app.state.config_manager = SimpleNamespace(config_dir=tmp_path)
+    pool = module.DesktopSessions(tmp_path)
+    app.state.desktop_sessions = pool
+    session_id = await pool.create(str(tmp_path))
+    viewed: list[str] = []
+    monkeypatch.setattr(pool, "note_viewed", lambda sid: viewed.append(sid))
+    try:
+        response = await routes.events(
+            session_id,
+            cast(Any, SimpleNamespace(app=app)),
+            epoch=None,
+            after_seq=0,
+            frontend_replace=0,
+        )
+        assert viewed == [session_id]
+        iterator = cast(Any, response.body_iterator)
+        await anext(iterator)
+        await iterator.aclose()
+        await asyncio.sleep(0)
     finally:
         await pool.close()
