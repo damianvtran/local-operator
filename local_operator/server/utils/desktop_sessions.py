@@ -3536,28 +3536,31 @@ class DesktopSessionBridge:
                     # hit/wait, not a cold miss, and queues no cold-click
                     # follow-up (the facade is already being warmed for it).
                     open_timing.facade_cold_open = facade_task is not None and not joined_prewarm
+                    # WARNING, not INFO: the desktop sets no LOG_LEVEL, so its
+                    # serve root drops INFO and the diagnostic would be
+                    # invisible in production (same level as ``[open-slow]``).
                     if warm_hit:
-                        logger.info(
+                        logger.warning(
                             "[facade-prewarm] decision=hit reason=prewarm session=%s",
                             self.session_id,
                         )
                     elif joined_prewarm:
-                        logger.info(
+                        logger.warning(
                             "[facade-prewarm] decision=hit reason=prewarm-join session=%s",
                             self.session_id,
                         )
                     elif prewarm_stale:
-                        logger.info(
+                        logger.warning(
                             "[facade-prewarm] decision=stale reason=fingerprint session=%s",
                             self.session_id,
                         )
                     elif facade_task is not None:
-                        logger.info(
+                        logger.warning(
                             "[facade-prewarm] decision=miss reason=cold session=%s",
                             self.session_id,
                         )
                     else:
-                        logger.info(
+                        logger.warning(
                             "[facade-prewarm] decision=hit reason=resident session=%s",
                             self.session_id,
                         )
@@ -16238,7 +16241,7 @@ class DesktopSessions:
                     warmed += 1
                     if victim is not None and victim_was_warm and victim not in self._warm_facades:
                         evicted += 1
-                        logger.info(
+                        logger.warning(
                             "[facade-prewarm] decision=evict reason=cap session=%s",
                             victim,
                         )
@@ -16247,7 +16250,7 @@ class DesktopSessions:
                     else:
                         self._warm_priorities.setdefault(session_id, 1)
                     ranked[session_id] = prio
-                    logger.info(
+                    logger.warning(
                         "[facade-prewarm] decision=warm reason=%s session=%s " "warm=%d/%d ms=%.1f",
                         reason,
                         session_id,
@@ -16262,7 +16265,9 @@ class DesktopSessions:
                 # back-to-back against a click or a stream frame.
                 await asyncio.sleep(0)
             if warmed or evicted:
-                logger.info(
+                # Only a pass that actually built or evicted logs: an idle list
+                # poll that finds nothing to do stays silent at default WARNING.
+                logger.warning(
                     "[facade-prewarm] decision=queue warmed=%d evicted=%d skipped=%d "
                     "warm=%d/%d ms=%.1f",
                     warmed,
@@ -16427,6 +16432,11 @@ class DesktopSessions:
                 self._recent_views.pop(session_id, None)
                 return
             reason = "last-viewed"
+        # INFO, not WARNING: a schedule is queued BEFORE the queue pass knows
+        # whether it will build anything (the candidate may already be warm,
+        # busy, or racing a click), and the default desktop WARNING level must
+        # not log a scheduled prewarm that finds nothing to do. Real work is
+        # reported by the gated ``warm``/``evict``/``queue`` WARNING lines.
         logger.info(
             "[facade-prewarm] decision=schedule reason=%s session=%s warm=%d/%d",
             reason,

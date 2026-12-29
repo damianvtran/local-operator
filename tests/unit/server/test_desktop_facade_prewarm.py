@@ -171,7 +171,8 @@ async def test_a_click_racing_a_prewarm_joins_the_same_single_flight_build(
         return remote
 
     monkeypatch.setattr(bridge, "_ensure_facade", slow_facade)
-    caplog.set_level(logging.INFO, logger=module.logger.name)
+    # WARNING is the desktop serve default: the tracer must be visible there.
+    caplog.set_level(logging.WARNING, logger=module.logger.name)
     timing = module.OpenFrameTiming(0.0)
     prewarm = asyncio.create_task(bridge.prewarm_facade())
     try:
@@ -596,7 +597,7 @@ async def test_the_queue_warms_the_head_candidates_and_stops_at_the_lru_bound(
         return await original(session_id, **kwargs)
 
     monkeypatch.setattr(pool, "prewarm_facade", counting)
-    caplog.set_level(logging.INFO, logger=module.logger.name)
+    caplog.set_level(logging.WARNING, logger=module.logger.name)
     try:
         pool.schedule_facade_prewarm(ids, delay_s=0.0)
         for _ in range(500):
@@ -610,11 +611,49 @@ async def test_the_queue_warms_the_head_candidates_and_stops_at_the_lru_bound(
             "[facade-prewarm] decision=warm reason=list" in record.getMessage()
             for record in caplog.records
         )
-        # Re-listing the unchanged head builds nothing (no background storm).
+        # Re-listing the unchanged head builds nothing (no background storm)
+        # and logs nothing at the default desktop WARNING level.
+        caplog.clear()
         pool.schedule_facade_prewarm(ids, delay_s=0.0)
         await asyncio.sleep(0.05)
         assert builds == ids[: module.WARM_FACADE_LIMIT]
         assert list(pool._warm_facades) == ids[: module.WARM_FACADE_LIMIT]
+        assert not [
+            record for record in caplog.records if "[facade-prewarm]" in record.getMessage()
+        ], "an idle list poll schedules no build and stays quiet at WARNING"
+    finally:
+        await pool.close()
+
+
+async def test_a_scheduled_prewarm_with_nothing_to_build_stays_quiet_at_default_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A focus schedule whose queue pass builds nothing emits no WARNING line."""
+    pool = module.DesktopSessions(tmp_path)
+    session_id = await pool.create(str(tmp_path))
+    monkeypatch.setattr(module, "WARM_FACADE_DELAY_S", 0.0)
+    caplog.set_level(logging.WARNING, logger=module.logger.name)
+    try:
+        # A viewed session whose bridge went idle queues a focus prewarm...
+        pool.bridges[session_id] = module.DesktopSessionBridge(tmp_path, session_id, str(tmp_path))
+        pool.note_viewed(session_id)
+        pool._note_facade_detached(session_id)
+        assert pool._prewarm_candidates == [session_id]
+        # ...but by the time the queue runs the session is a draft (nothing is
+        # built, warmed stays 0), so the default desktop WARNING log stays quiet.
+        pool.drafts[session_id] = cast(Any, object())
+        for _ in range(500):
+            if (
+                not pool._prewarm_candidates
+                and pool._prewarm_timer is None
+                and pool._prewarm_task is None
+            ):
+                break
+            await asyncio.sleep(0.01)
+        assert pool._warm_facades == {}
+        assert not [
+            record for record in caplog.records if "[facade-prewarm]" in record.getMessage()
+        ], "a prewarm that finds nothing to build must not reach the WARNING log"
     finally:
         await pool.close()
 
@@ -712,7 +751,7 @@ async def test_prewarm_hit_miss_and_stale_decisions_are_logged(
     make_bridge: Any, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Cheap ``[facade-prewarm]`` lines make the hit rate trackable live."""
-    caplog.set_level(logging.INFO, logger=module.logger.name)
+    caplog.set_level(logging.WARNING, logger=module.logger.name)
     rig = make_bridge(transcript=True, sleep_on_cold=0.01)
     bridge = rig.bridge
     try:
