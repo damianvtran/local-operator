@@ -48,7 +48,12 @@ from local_operator.server.utils.desktop_sessions import (
     DesktopSessions,
     write_desktop_marker,
 )
-from local_operator.server.utils.executors import ServerExecutors
+from local_operator.server.utils.executors import (
+    ServerExecutors,
+    get_executors,
+    run_background,
+    run_interactive,
+)
 from local_operator.session import index_read_model, transcript_index
 from local_operator.update import BuildStamp
 from tests.unit.server.app_state import restored_app_state
@@ -518,3 +523,21 @@ async def test_lifespan_raises_default_fallback_to_8_and_cleans_up_buildwatch(
     finally:
         loop._default_executor = None  # type: ignore[attr-defined]
         prior_pool.shutdown(wait=True, cancel_futures=True)
+
+
+@pytest.mark.asyncio
+async def test_get_executors_supports_private_attr_and_lightweight_doubles() -> None:
+    """``get_executors`` reads ``._executors`` on bridges and returns ``None`` for bare doubles."""
+    executors = ServerExecutors()
+    try:
+        bridge_with_pool = SimpleNamespace(_executors=executors)
+        bare_bridge_double = SimpleNamespace()
+        assert get_executors(bridge_with_pool) is executors
+        assert get_executors(bare_bridge_double) is None
+
+        fast_name = await run_interactive(bridge_with_pool, lambda: threading.current_thread().name)
+        assert fast_name.startswith("lop-io-fast")
+        # Lightweight test double without ``_executors`` degrades to ``to_thread`` cleanly.
+        assert await run_background(bare_bridge_double, lambda: "ok") == "ok"
+    finally:
+        executors.shutdown(wait=True, cancel_futures=True)

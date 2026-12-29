@@ -2077,7 +2077,7 @@ async def _settle_unconfirmed_move(
     """
     if not bridge.cwd_unconfirmed:
         return
-    raw = await run_interactive(bridge._executors, read_marker)
+    raw = await run_interactive(bridge, read_marker)
     durable = ""
     if raw is not None:
         try:
@@ -2088,9 +2088,7 @@ async def _settle_unconfirmed_move(
             durable = str(payload.get("cwd", ""))
     remote = bridge.remote
     facade = str(getattr(remote, "cwd", "") or "") if remote is not None else ""
-    owner = await run_interactive(
-        bridge._executors, _live_owner_cwd, bridge.root, bridge.session_id
-    )
+    owner = await run_interactive(bridge, _live_owner_cwd, bridge.root, bridge.session_id)
     observed = f"marker={durable!r} bridge={bridge.cwd!r} facade={facade!r} owner={owner!r}"
 
     if owner and owner == facade and owner != durable:
@@ -2104,7 +2102,7 @@ async def _settle_unconfirmed_move(
         # directory nobody confirmed.
         try:
             await run_interactive(
-                bridge._executors,
+                bridge,
                 write_desktop_marker,
                 marker_dir,
                 Path(owner),
@@ -2322,14 +2320,14 @@ async def _move_session(bridge: DesktopSessionBridge, requested: str) -> MoveRec
     # The bytes are the contract the two writers share; a field only one of them
     # knows about is a field the other silently erases.
     previous_model = await run_interactive(
-        bridge._executors, lambda: stored_draft_model(read_desktop_marker(marker_dir))
+        bridge, lambda: stored_draft_model(read_desktop_marker(marker_dir))
     )
-    previous_purpose = await run_interactive(bridge._executors, read_desktop_purpose, marker_dir)
-    previous_shape = await run_interactive(bridge._executors, read_desktop_shape, marker_dir)
-    previous_marker = await run_interactive(bridge._executors, read_marker)
+    previous_purpose = await run_interactive(bridge, read_desktop_purpose, marker_dir)
+    previous_shape = await run_interactive(bridge, read_desktop_shape, marker_dir)
+    previous_marker = await run_interactive(bridge, read_marker)
     try:
         await run_interactive(
-            bridge._executors,
+            bridge,
             write_desktop_marker,
             marker_dir,
             directory,
@@ -2388,7 +2386,7 @@ async def _move_session(bridge: DesktopSessionBridge, requested: str) -> MoveRec
         # longer reaches here at all (the route owns and joins this operation),
         # so this is the shutdown path.
         try:
-            await run_interactive(bridge._executors, restore_marker, previous_marker)
+            await run_interactive(bridge, restore_marker, previous_marker)
         except MoveIndeterminate:
             # The rollback could not run, so the durable copy and this bridge
             # now disagree about where the session works. That is the same
@@ -2402,7 +2400,7 @@ async def _move_session(bridge: DesktopSessionBridge, requested: str) -> MoveRec
     # Best effort by contract, and off the loop because it is a read, a write and
     # an atomic replace. Sharing the recents list with the TUI is a bonus of
     # sharing the file, not the point of writing it here.
-    await run_interactive(bridge._executors, remember_recent, bridge.root, directory)
+    await run_interactive(bridge, remember_recent, bridge.root, directory)
 
     # A DEFINITE accepted move is itself the reconciliation: both the durable
     # copy and this bridge now name one directory, so any earlier doubt is

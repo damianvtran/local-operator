@@ -152,12 +152,14 @@ class ServerExecutors:
 
 
 def get_executors(target: Any) -> ServerExecutors | None:
-    """Extract a :class:`ServerExecutors` from an executor, app, state, or request.
+    """Extract a :class:`ServerExecutors` from an executor, bridge/pool, app, state, or request.
 
-    Accepts a ``ServerExecutors`` directly, a FastAPI/Starlette ``app``, a
+    Accepts a ``ServerExecutors`` directly, a bridge/pool/holder with
+    ``.executors`` or ``._executors``, a FastAPI/Starlette ``app``, a
     ``State``/holder with ``.executors``, or a Starlette ``Request`` (via
     ``request.app.state.executors``). Returns ``None`` when absent so standalone
-    unit tests degrade gracefully to :func:`asyncio.to_thread`.
+    unit tests and lightweight doubles degrade gracefully to
+    :func:`asyncio.to_thread`.
     """
     if target is None:
         return None
@@ -166,6 +168,9 @@ def get_executors(target: Any) -> ServerExecutors | None:
     direct = getattr(target, "executors", None)
     if isinstance(direct, ServerExecutors):
         return direct
+    private = getattr(target, "_executors", None)
+    if isinstance(private, ServerExecutors):
+        return private
     state = getattr(target, "state", None)
     if state is not None:
         from_state = getattr(state, "executors", None)

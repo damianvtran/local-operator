@@ -2655,7 +2655,7 @@ async def _hold_warm_for_queued_rows(
             failure_since = loop.time()
         while True:
             remaining = await run_background(
-                bridge._executors, _pending_held_command_ids, directory, command_ids
+                bridge, _pending_held_command_ids, directory, command_ids
             )
             if not remaining:
                 reason = "delivered"
@@ -2683,7 +2683,7 @@ async def _hold_warm_for_queued_rows(
                 remote = getattr(bridge, "remote", None)
                 if remote is not None and callable(getattr(remote, "session_was_stopped", None)):
                     try:
-                        if await _session_was_stopped(bridge._executors, remote, root, session_id):
+                        if await _session_was_stopped(bridge, remote, root, session_id):
                             reason = "session stopped"
                             break
                     except Exception:  # noqa: BLE001 — a failed probe never drops the hold
