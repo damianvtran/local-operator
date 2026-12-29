@@ -1112,12 +1112,10 @@ MEASURED_TOKENS: dict[str, int] = {
     # enum entries, op descriptions and `path` field. This ledger calls render_tool_doc,
     # not the special sessions help renderer (which has its own byte budget).
     "sessions": 937,
-    # NEW (wave 4 slice A, 2026-10-10): the ``setting`` doc — the key
-    # vocabulary, the op split and the validation-by-registry contract. 191
-    # tokens is the deliberate cost of the reference detail staying off the
-    # wire (the description keeps one sentence); re-measured via this test's
-    # own print, and it is the ONLY count this change moved.
-    "setting": 187,
+    # Desktop background proposals: 187 -> 251, measured with render_tool_doc
+    # and count_text_tokens. The placement example and approval guidance are
+    # on demand, keeping the existing value field and no new per-call keys.
+    "setting": 251,
     # NEW (V2-4 agent tags, 2026-10-20): the ``tags`` doc — the names-only
     # assignment rule, the caps, the remote refusal and the receipt contract.
     # Deliberate cost of that reference being one read away; the same tool's

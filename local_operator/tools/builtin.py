@@ -27502,28 +27502,147 @@ def build_read_variable_tool() -> AgentTool:
 # setting — read and write one /settings registry row
 # ---------------------------------------------------------------------------
 
-#: The tool's ops. Two, deliberately: "reset to the registry default" is
-#: expressed as a SET (language's tri-state `auto` included) — a third op would
-#: be a second spelling of the same write, and the registry's own validation is
-#: what decides whether a value is legal. Nothing here re-spells it.
-SETTING_OPS = ("get", "set")
+#: Registry writes always pass through settings_control. A desktop background
+#: lives on the viewing device, so a proposal can only produce an inert result.
+SETTING_OPS = ("get", "set", "propose")
+
+
+class _BackgroundProposal(BaseModel):
+    # This validates the existing value slot only for proposals. Keep the schema
+    # out of every model request and put the full example in tool://setting.
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    attachment: str = Field(pattern=r"^[0-9a-f]{32}$")
+    target: Literal["sidebar", "newChat", "chat", "both"]
+    opacity: int = Field(ge=0, le=100)
+
+
+def _conversation_image(directory: Path, digest: str) -> AttachmentContent | None:
+    """Return a verified pointer to an image already shown in this conversation.
+
+    The store is machine-wide. A string match would authorize the very tool
+    call requesting the image. Only a media block in a user/tool message (or a
+    generated artifact retained through pruning) establishes membership. Scan
+    off-loop, parsing only candidate lines, before touching the shared store.
+    """
+    from local_operator.media import sniff_image
+    from local_operator.session import compression
+    from local_operator.session.attachments import store_for_transcript_dir
+
+    try:
+        for line in compression.iter_lines(directory):
+            if digest not in line:
+                continue
+            try:
+                row = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(row, dict) or row.get("type") != "message":
+                continue
+            payload = row.get("payload")
+            if not isinstance(payload, dict) or payload.get("role") not in ("tool", "user"):
+                continue
+            blocks = payload.get("content")
+            if isinstance(blocks, list) and any(
+                isinstance(block, dict)
+                and block.get("attachment") == digest
+                and (
+                    block.get("kind") == "image"
+                    # Excluding defaults drops both the image discriminant
+                    # and image/png, leaving a bare legacy attachment pointer.
+                    or (
+                        block.get("kind") is None
+                        and block.get("type") in (None, "image")
+                        and "filename" not in block
+                        and str(block.get("mime_type", "image/png")).startswith("image/")
+                    )
+                )
+                for block in blocks
+            ):
+                break
+            provider = payload.get("provider_payload")
+            details = provider.get("details") if isinstance(provider, dict) else None
+            artifacts = details.get("artifacts") if isinstance(details, dict) else None
+            if (
+                payload["role"] == "tool"
+                and isinstance(artifacts, list)
+                and any(
+                    isinstance(item, dict)
+                    and item.get("kind") == "image"
+                    and item.get("digest") == digest
+                    for item in artifacts
+                )
+            ):
+                break
+        else:
+            return None
+    except (OSError, compression.ArchiveError):
+        return None
+
+    # The desktop importer checks the actual decode again at confirmation.
+    # Refuse oversize blobs before reading, and never emit a URL or inline data.
+    store = store_for_transcript_dir(directory)
+    limit = 50 * 1024 * 1024
+    desc = store.describe_blob(digest)
+    if desc is None or (desc.original_bytes or 0) > limit or not 0 < desc.size_bytes <= limit:
+        return None
+    resolved = store.get_bytes(digest)
+    if resolved is None or len(resolved[0]) > limit:
+        return None
+    data, mime = resolved
+    image = sniff_image(data)
+    if image is None or image.mime_type != mime or not image.sendable:
+        return None
+    return AttachmentContent(
+        kind="image",
+        attachment=digest,
+        content_type=mime,
+        size_bytes=len(data),
+        width=image.width,
+        height=image.height,
+    )
+
+
+async def _propose_background(
+    tool_call_id: str, value: Any, context: ToolContext | None
+) -> ToolResult:
+    try:
+        proposal = _BackgroundProposal.model_validate(value)
+    except ValidationError as exc:
+        return _validation_error(tool_call_id, "setting", exc)
+    if not context or not context.session_dir:
+        return _error(tool_call_id, "setting", "A desktop background needs a saved conversation.")
+    image = await asyncio.to_thread(
+        _conversation_image, Path(context.session_dir), proposal.attachment
+    )
+    if image is None:
+        return _error(
+            tool_call_id, "setting", "Use an available image attachment from this conversation."
+        )
+    background = proposal.model_dump()
+    return ToolResult(
+        tool_call_id=tool_call_id,
+        tool_name="setting",
+        content=[
+            TextContent(text=json.dumps({"status": "pending", "background": background})),
+            image,
+        ],
+        details={"key": "desktop.background", "background": background},
+    )
 
 
 class SettingParams(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    op: Literal["get", "set"] = Field(
-        description="'get' reads one setting; 'set' writes it (validated by the registry)."
+    op: Literal["get", "set", "propose"] = Field(
+        description="Get/set a registry row or propose a desktop background (read tool://setting)."
     )
     key: str = Field(
-        description="Registry key, as `/settings` and `lop config list` show it, e.g. 'language'."
+        description="Registry key (lop config list) or desktop.background for proposals."
     )
     value: Any = Field(
         default=None,
-        description=(
-            "The value to write (op='set' only); the row's kind decides its type — "
-            '`true`, 42, or a string like "fr".'
-        ),
+        description="Registry value to set, or proposal object (attachment, target, opacity).",
     )
 
 
@@ -27534,7 +27653,7 @@ async def execute_setting(
     on_update: Callable[[AgentToolUpdate], None] | None = None,
     context: ToolContext | None = None,
 ) -> ToolResult:
-    """Read or write ONE settings-registry row; the sanctioned agent write path.
+    """Read or write one settings row, or propose a device-local background.
 
     THE SEAM, NOT THE FACADE: this tool never touches ``settings_io`` — it calls
     ``local_operator.settings_control``, whose every write is UNATTRIBUTED
@@ -27566,6 +27685,10 @@ async def execute_setting(
         params = SettingParams(**args)
     except ValidationError as exc:
         return _validation_error(tool_call_id, "setting", exc)
+    if params.op == "propose":
+        if params.key != "desktop.background":
+            return _error(tool_call_id, "setting", "Only desktop.background accepts proposals.")
+        return await _propose_background(tool_call_id, params.value, context)
     from local_operator import settings_control
 
     manager = ConfigManager(config_dir())
@@ -27643,9 +27766,8 @@ def build_setting_tool() -> AgentTool:
         name="setting",
         label="Setting",
         description=(
-            "Read or change one setting from the /settings registry by key "
-            "(e.g. 'language'); writes are validated by the same registry, and "
-            "surfaces observe the change live. See `read tool://setting`."
+            "Read or change a /settings registry row by key, or propose a desktop "
+            "background for user confirmation. See `read tool://setting`."
         ),
         parameters=SettingParams.model_json_schema(),
         approval_tier="write",
