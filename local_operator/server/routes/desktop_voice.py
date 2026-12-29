@@ -3046,7 +3046,9 @@ async def _on_live_event(
                 if len(pcm_snapshot) >= _LIVE_INSUFFICIENT_AUDIO_MIN_BYTES and any(pcm_snapshot):
                     # Hold back status: insufficient_audio so Desktop stays calmly in
                     # verifying while unfiltered STT resolves the short command.
-                    remaining = stream.turn_budget_remaining()
+                    remaining = stream.turn_budget_remaining(
+                        stream.episode_gen_for_status(event.episode_id)
+                    )
                     verified_for = (
                         max(_LIVE_TURN_DEADLINE_S - remaining, 0.0)
                         if remaining is not None

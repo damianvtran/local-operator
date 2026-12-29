@@ -732,10 +732,19 @@ async def test_a_reserved_queued_row_is_repolled_every_tick_and_wakes_when_it_cl
         caplog.set_level(logging.INFO, logger=child_mod.__name__)
         monkeypatch.setattr(child_mod, "_drain_inbox_into", counted)
         watcher = asyncio.create_task(child_mod._watch_live_inbox(handle, stop))
-        await asyncio.sleep(0.4)
+        # Wait (bounded) until the row has been DEFERRED several times: a fixed
+        # sleep is timing-sensitive on a loaded host (one run saw 1 pass in
+        # 0.4 s). Pre-fix this never reaches 3 — the unchanged-file skip parks
+        # the row after the first pass for LIVE_INBOX_RECHECK_S.
+        deadline = time.monotonic() + 10.0
+        while passes < 3 or not any(
+            "left in place (owner_reserved)" in m for m in caplog.messages
+        ):
+            assert time.monotonic() < deadline, (
+                f"a deferred row must be re-polled every tick, got {passes} pass(es)"
+            )
+            await asyncio.sleep(0.02)
         assert [r.command_id for r in peek_inbox(directory)] == ["q-14-19"]
-        assert passes >= 3, f"a deferred row must be re-polled every tick, got {passes} pass(es)"
-        assert any("left in place (owner_reserved)" in m for m in caplog.messages)
         # The owner's admission releases the id: the watcher must wake on its
         # next tick, not after LIVE_INBOX_RECHECK_S.
         handle._command_reservations.reject("q-14-19")
@@ -751,6 +760,67 @@ async def test_a_reserved_queued_row_is_repolled_every_tick_and_wakes_when_it_cl
         )
     finally:
         stop.set()
+        if watcher is not None:
+            await asyncio.wait_for(watcher, 5)
+        await handle.dispose()
+
+
+@pytest.mark.asyncio
+async def test_a_turn_held_row_keeps_the_unchanged_file_skip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Review MAJOR 2: only ``owner_reserved`` clears the unchanged-file skip.
+
+    A prompt held behind a TURN is already woken by ``turn_ended`` voiding the
+    skip, so the watcher must NOT re-claim it every tick for the life of the
+    turn (claim + reader/writer locks + read + settle per tick, PR #3447 m1),
+    and an ordinary queued-during-a-turn wait must not warn: it logs once at
+    INFO. ``LIVE_INBOX_DEFER_WARN_S`` is shrunk far below the wait on purpose —
+    the skip means the deferred branch is never re-entered to warn.
+    """
+    monkeypatch.setattr(child_mod, "LIVE_INBOX_POLL_S", 0.02)
+    monkeypatch.setattr(child_mod, "LIVE_INBOX_DEFER_WARN_S", 0.05)
+    session, handle, stream = await _deliver_a_job_result_and_hold_it(tmp_path)
+    passes = 0
+    real = child_mod._drain_inbox_into
+
+    async def counted(*args, **kwargs):
+        nonlocal passes
+        passes += 1
+        return await real(*args, **kwargs)
+
+    stop = asyncio.Event()
+    watcher: asyncio.Task[None] | None = None
+    caplog.set_level(logging.INFO, logger=child_mod.__name__)
+    try:
+        append_inbox(tmp_path / "sess", _owner_row("queued while busy", "turn-1"))
+        monkeypatch.setattr(child_mod, "_drain_inbox_into", counted)
+        watcher = asyncio.create_task(child_mod._watch_live_inbox(handle, stop))
+        deadline = time.monotonic() + 10.0
+        while not any("left in place (turn_in_flight)" in m for m in caplog.messages):
+            assert time.monotonic() < deadline, "the turn-held deferral was never logged"
+            await asyncio.sleep(0.02)
+        await asyncio.sleep(0.5)  # ~25 poll ticks with the skip holding
+        assert passes == 1, f"a turn-held row must stay under the skip, got {passes} pass(es)"
+        own_warnings = [
+            record
+            for record in caplog.records
+            if record.name == child_mod.__name__ and record.levelno >= logging.WARNING
+        ]
+        assert not own_warnings, (
+            "an ordinary queued-during-a-turn wait must not warn: "
+            f"{[r.getMessage() for r in own_warnings]}"
+        )
+        stream.release.set()
+        deadline = time.monotonic() + 10.0
+        while not _landed(tmp_path / "sess", "turn-1"):
+            assert time.monotonic() < deadline, "the row never woke after the turn ended"
+            await asyncio.sleep(0.02)
+        await asyncio.wait_for(_idle(session, handle), 10)
+        assert peek_inbox(tmp_path / "sess") == []
+    finally:
+        stop.set()
+        stream.release.set()
         if watcher is not None:
             await asyncio.wait_for(watcher, 5)
         await handle.dispose()
