@@ -6800,6 +6800,83 @@ def test_defer_older_runs_tail_budget_skips_older_runs_that_cannot_fit(
     assert deferred[0] < eager[0], "older deferred runs were not decoded"
 
 
+@pytest.mark.parametrize("older_turns", [0, 2])
+@pytest.mark.parametrize("order", [False, True])
+def test_deferred_tail_suffix_trims_giant_settled_run_to_fitting_items(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    older_turns: int,
+    order: bool,
+) -> None:
+    """A giant settled run behind a small unsettled tail is never read in full.
+
+    The newest deferred run alone fills the remaining page budget, so the
+    budget-aware tail suffix trims it to the newest items that can still enter
+    ``_bound_condensed_page`` instead of preading/stripping its whole visible
+    set; the served page stays byte-identical to the eager assembly (including
+    the single-deferred-run shape, where ``older_turns == 0``).
+    """
+    sid = f"sess-defer-tail-trim-{older_turns}-{int(order)}"
+    lines: list[bytes] = []
+    for t in range(older_turns):
+        lines.extend(_defer_settled_turn(t, groups=1, base_ts=1_700_000_000.0))
+    lines.extend(_defer_settled_turn(older_turns, groups=150, base_ts=1_700_000_000.0))
+    tail, _ = _build_unsettled_giant_lines(
+        num_tool_pairs=1,
+        payload_chars=120,
+        base_ts=1_700_000_000.0 + (older_turns + 5) * 1000.0,
+    )
+    lines.extend(tail)
+    sdir = _write_session_journal(tmp_path, sid, lines)
+    _build_index_and_companion(tmp_path, sid)
+
+    stripped_rows = 0
+    pread_rows = 0
+    orig_strip = condensed_reader._strip_and_clip_entries
+    orig_pread = condensed_reader._pread_entries_by_seq
+
+    def _strip(raw_entries: Any, **kw: Any) -> Any:
+        nonlocal stripped_rows
+        stripped_rows += len(raw_entries)
+        return orig_strip(raw_entries, **kw)
+
+    def _pread(journal: Path, ranges_by_seq: Any, **kw: Any) -> Any:
+        nonlocal pread_rows
+        pread_rows += len(ranges_by_seq)
+        return orig_pread(journal, ranges_by_seq, **kw)
+
+    monkeypatch.setattr(condensed_reader, "_strip_and_clip_entries", _strip)
+    monkeypatch.setattr(condensed_reader, "_pread_entries_by_seq", _pread)
+    budget = 8_000
+    got = condensed_reader.read_condensed_page(
+        sdir,
+        limit_turns=12,
+        session_id=sid,
+        max_wire_bytes=budget,
+        journal_order=order,
+    )
+    assert got.condensed_state == "indexed" and got.has_more
+    trimmed_stripped, trimmed_pread = stripped_rows, pread_rows
+    with monkeypatch.context() as m:
+        _force_eager(m)
+        stripped_rows = 0
+        pread_rows = 0
+        want = condensed_reader.read_condensed_page(
+            sdir,
+            limit_turns=12,
+            session_id=sid,
+            max_wire_bytes=budget,
+            journal_order=order,
+        )
+    assert _page_json(got) == _page_json(want)
+    # The giant settled run holds 153 visible entries + 150 segments; the eager
+    # assembly preads/strips every visible entry of it, while the trimmed read
+    # only touches the newest batch that can still fit the 8 KiB page.
+    assert stripped_rows >= 150
+    assert trimmed_stripped < stripped_rows // 2
+    assert trimmed_pread < pread_rows // 2
+
+
 @pytest.mark.parametrize("race", ["delete", "replace", "generation"])
 def test_defer_older_runs_witness_race_redoes_once_eagerly(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, race: str
