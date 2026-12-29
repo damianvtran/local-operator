@@ -106,6 +106,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import ctypes
+import errno
 import ipaddress
 import json
 import logging
@@ -526,16 +527,21 @@ class MacLibprocLookup:
         # is uninspectable (EPERM), so it can never produce a match.
         self._hints: OrderedDict[int, None] = OrderedDict()
         self._hints_store = hints_store
+        self._hints_lock = threading.Lock()
+        self._store_lock = threading.Lock()  # serialises the (rare) store writes
+        self._local = threading.local()  # per-worker ctypes buffers
         if hints_store is not None:
             # What the previous daemon learned: those clients (the desktop, its
             # helpers, a runtime) are the ones that reconnect right after a
             # restart, when a cold walk of all ~490 same-uid pids is what a
-            # loopback connect would pay.
-            for pid in _load_hint_pids(hints_store, self._uid):
+            # loopback connect would pay. Dead/inaccessible pids are filtered on
+            # load and pruned back to disk so restarts never carry stale entries.
+            loaded, pruned = _load_hint_pids_with_pruned(hints_store, self._uid)
+            for pid in loaded:
                 self._hints[pid] = None
-        self._hints_lock = threading.Lock()
-        self._store_lock = threading.Lock()  # serialises the (rare) store writes
-        self._local = threading.local()  # per-worker ctypes buffers
+            if pruned:
+                with self._store_lock:
+                    _save_hint_pids(hints_store, self._uid, loaded)
 
     def _buffers(self) -> tuple[Any, Any]:
         bufs = getattr(self._local, "bufs", None)
@@ -572,10 +578,16 @@ class MacLibprocLookup:
         is the unit of progress the gate's budget is measured in (a tick per fd
         measured ~2-3 ms of a ~10 ms full scan at load average 92).
         """
+        self._local.last_pid_dead = False
         fds, sbuf = self._buffers()
         while True:
+            # Clear errno first: a live process with zero open descriptors
+            # returns got == 0 with errno == 0 and must NOT be treated as dead.
+            ctypes.set_errno(0)
             got = self._pidinfo(pid, _PROC_PIDLISTFDS, 0, fds, ctypes.sizeof(fds))
             if got <= 0:
+                if ctypes.get_errno() in (errno.ESRCH, errno.EPERM):
+                    self._local.last_pid_dead = True
                 return  # gone, a zombie, or not ours (EPERM)
             if got < ctypes.sizeof(fds):
                 break
@@ -642,15 +654,21 @@ class MacLibprocLookup:
         unresolved = set(pairs)
         ports = frozenset((c[1], s[1]) for c, s in unresolved)
         owners: dict[tuple[Endpoint, Endpoint], int] = {}
+        dead_hints: list[int] = []
         for pid in hints:
             if not unresolved:
                 break
             if on_progress is not None:
                 on_progress()
+            self._local.last_pid_dead = False
             for pair in self._pid_tcp_pairs(pid, ports, on_progress):
                 if pair in unresolved:
                     unresolved.discard(pair)
                     owners[pair] = pid
+            if getattr(self._local, "last_pid_dead", False):
+                dead_hints.append(pid)
+        if dead_hints:
+            self._prune_hints(dead_hints)
         for pid in dict.fromkeys(owners.values()):
             self._remember(pid)
         return [self._uid if pair in owners else None for pair in pairs]
@@ -709,11 +727,17 @@ class MacLibprocLookup:
 
         with self._hints_lock:
             hint_pids = list(reversed(self._hints))
+        dead_hints: list[int] = []
         for pid in hint_pids:
             if not unresolved:
                 break
             tick()
+            self._local.last_pid_dead = False
             walk(pid)
+            if getattr(self._local, "last_pid_dead", False):
+                dead_hints.append(pid)
+        if dead_hints:
+            self._prune_hints(dead_hints)
         if unresolved:
             hinted = set(hint_pids)
             # Defer our own pid (``lop serve`` itself holds 100+ open sockets:
@@ -721,23 +745,50 @@ class MacLibprocLookup:
             # peer lookups never burn hundreds of ``proc_pidfdinfo`` syscalls on
             # the server's own descriptor table unless nothing else matched.
             self_pid = os.getpid()
-            defer_self = False
-            for pid in self._list_pids():
-                if not unresolved:
-                    break
-                if pid in hinted:
-                    continue
-                if pid == self_pid:
-                    defer_self = True
-                    continue
+            # Prioritize our immediate parent (typically Electron main in
+            # desktop-managed mode) before walking all ~500 same-uid pids so a
+            # cold restart with empty hints still resolves the desktop in ~0.1 ms.
+            # Still requires an exact 4-tuple TCP socket match (zero weakening).
+            ppid = os.getppid()
+            if ppid > 1 and ppid not in hinted and ppid != self_pid:
                 tick()
-                walk(pid)
-            if unresolved and defer_self:
-                tick()
-                walk(self_pid)
+                walk(ppid)
+                hinted.add(ppid)
+            if unresolved:
+                defer_self = False
+                for pid in self._list_pids():
+                    if not unresolved:
+                        break
+                    if pid in hinted:
+                        continue
+                    if pid == self_pid:
+                        defer_self = True
+                        continue
+                    tick()
+                    walk(pid)
+                if unresolved and defer_self:
+                    tick()
+                    walk(self_pid)
         for pid in dict.fromkeys(owners.values()):
             self._remember(pid)
         return [self._uid if pair in owners else None for pair in pairs]
+
+    def _prune_hints(self, dead_pids: Sequence[int]) -> None:
+        """Evict dead/inaccessible pids from ``_hints`` and persist outside ``_hints_lock``."""
+        if not dead_pids:
+            return
+        store, snapshot = self._hints_store, None
+        with self._hints_lock:
+            removed = False
+            for pid in dead_pids:
+                if pid in self._hints:
+                    del self._hints[pid]
+                    removed = True
+            if removed and store is not None:
+                snapshot = list(self._hints)
+        if store is not None and snapshot is not None:
+            with self._store_lock:
+                _save_hint_pids(store, self._uid, snapshot)
 
     def _remember(self, pid: int) -> None:
         store, snapshot = self._hints_store, None
@@ -826,19 +877,50 @@ def _default_hints_store() -> Path | None:
         return None
 
 
-def _load_hint_pids(path: Path, uid: int) -> list[int]:
-    """Hint pids a previous run remembered; [] when absent, corrupt or another uid's."""
+def _pid_is_live_for_uid(pid: int) -> bool:
+    """Whether ``pid`` is alive and inspectable by this user on macOS.
+
+    Restricted to ``sys.platform == "darwin"`` because ``os.kill(pid, 0)``
+    terminates processes on Windows. On macOS, ``os.kill(pid, 0)`` raises
+    ``ProcessLookupError`` (ESRCH) for dead pids and ``PermissionError``
+    (EPERM) for pids owned by another OS user -- neither can ever match in
+    :class:`MacLibprocLookup`.
+    """
+    if sys.platform != "darwin" or not hasattr(os, "kill"):
+        return True
+    try:
+        os.kill(pid, 0)
+    except (ProcessLookupError, PermissionError):
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def _load_hint_pids_with_pruned(path: Path, uid: int) -> tuple[list[int], bool]:
+    """Load valid hint pids, pruning dead/inaccessible ones on darwin.
+
+    Returns ``(live_pids, pruned)`` where ``pruned`` is True when at least one
+    dead/inaccessible pid was dropped from the persisted list.
+    """
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return []
+        return [], False
     if not isinstance(payload, dict) or payload.get("uid") != uid:
-        return []
+        return [], False
     pids = payload.get("pids")
     if not isinstance(pids, list):
-        return []
+        return [], False
     valid = [pid for pid in pids if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0]
-    return list(dict.fromkeys(valid))[-_HINT_LRU_SIZE:]
+    deduped = list(dict.fromkeys(valid))[-_HINT_LRU_SIZE:]
+    live = [pid for pid in deduped if _pid_is_live_for_uid(pid)]
+    return live, len(live) < len(deduped)
+
+
+def _load_hint_pids(path: Path, uid: int) -> list[int]:
+    """Hint pids a previous run remembered; [] when absent, corrupt or another uid's."""
+    return _load_hint_pids_with_pruned(path, uid)[0]
 
 
 def _save_hint_pids(path: Path, uid: int, pids: Sequence[int]) -> None:
@@ -1502,15 +1584,22 @@ class PeerGate:
         if gone:
             return Decision(False)
         if ok and uid is None:
-            if peer_gone is not None and peer_gone():
-                return Decision(False)  # the client is gone: nobody to refuse
-            # Not found: an fd being passed or an exec in flight; rescan once.
-            await asyncio.sleep(NOT_FOUND_RESCAN_S)
-            if peer_gone is not None and peer_gone():
-                return Decision(False)  # it closed during the rescan pause
-            ok, uid, gone = await self._scan_with_retries(client, server, peer_gone=peer_gone)
-            if gone:
-                return Decision(False)
+            # Not found on first pass: an fd being passed, an exec in flight, or
+            # transient socket-table visibility under heavy host load. Bound to
+            # 2 rescans (0.02 s, then 0.08 s) before answering retryable 503
+            # ``peer_uid_unknown``; exits immediately on match, foreign uid,
+            # lookup error, or closed peer.
+            for pause_s in (NOT_FOUND_RESCAN_S, NOT_FOUND_RESCAN_S * 4):
+                if peer_gone is not None and peer_gone():
+                    return Decision(False)  # the client is gone: nobody to refuse
+                await asyncio.sleep(pause_s)
+                if peer_gone is not None and peer_gone():
+                    return Decision(False)  # it closed during the rescan pause
+                ok, uid, gone = await self._scan_with_retries(client, server, peer_gone=peer_gone)
+                if gone:
+                    return Decision(False)
+                if not ok or uid is not None:
+                    break
         if not ok:
             return self._refuse_on_error()
         if self._admits(uid):

@@ -765,6 +765,15 @@ class AnalyticsRecorder:
         except Exception:  # noqa: BLE001 — a failing prune must not skip the checkpoint
             logger.debug("analytics: prune failed", exc_info=True)
             swept = False
+        # Keep ``metered_spend_hourly`` continuously warm under the already
+        # flock-elected maintenance pass (bounded to 4×50k rows per tick),
+        # running before ``bound_wal()`` so any rollup WAL frames are bounded too.
+        try:
+            sweep_metered = getattr(self._store, "sweep_metered_spend_hourly", None)
+            if callable(sweep_metered):
+                sweep_metered(batch_rows=50_000, max_batches=4)
+        except Exception:  # noqa: BLE001 — rollup sweep must never block WAL bounding
+            logger.debug("analytics: metered spend hourly sweep failed", exc_info=True)
         try:
             self._store.bound_wal()
         except Exception:  # noqa: BLE001 — a store without a WAL bound is fine

@@ -30,9 +30,13 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import sqlite3
+import threading
+import time
+from collections import OrderedDict
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -54,6 +58,28 @@ LEDGER_LOOKBACK_DAYS = 35
 LEDGER_LOOKBACK_MS = LEDGER_LOOKBACK_DAYS * UTC_DAY_MS
 RUN_RATE_MIN_SPAN_H = 24.0
 BASIS_API_LEDGER = "api_ledger"
+
+_METERED_SPEND_SCHEMA_V = "1"
+#: Maximum tail gap ``MAX(id) - watermark_id`` scanned row-by-row via the
+#: primary-key range index before switching to the SQL-aggregated range query
+#: (keeps mid-backfill reads fast while steady-state live tails take < 1 ms).
+_TAIL_PK_SCAN_MAX_IDS = 50_000
+#: Short-TTL read-through memo for live wall-clock reads (``abs(now - t_ref) < 15s``).
+#: Historical/deterministic timestamps bypass the memo so tests and replays
+#: never observe a bucketed cached entry.
+_LEDGER_MEMO_LOCK = threading.RLock()
+_LEDGER_MEMO_MAXSIZE = 64
+_LEDGER_MEMO_TTL_S = 10.0
+_LEDGER_MEMO_LIVE_WINDOW_MS = 15_000.0
+_LEDGER_MEMO_BUCKET_MS = 5_000
+_LEDGER_MEMO: OrderedDict[tuple[Any, ...], tuple[float, MeteredLedgerSpend | None]] = OrderedDict()
+
+_RAW_CALL_SELECT = (
+    "SELECT provider, model_id, ts_ms, cost_micro, cost_known, billing_basis, "
+    "input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, "
+    "cache_write_1h_tokens, openai_service_tier, openai_long_context "
+    "FROM calls "
+)
 
 #: Unregistered alias spellings that ``credential_provider_id`` cannot resolve
 #: because they have no ``ProviderDefinition`` row of their own. Each maps to a
@@ -319,6 +345,468 @@ def resolve_metered_key_scope(
     return None, "account"
 
 
+@dataclass
+class _SpendAccumulator:
+    """Mutable per-read spend accumulator shared by rollup and raw paths."""
+
+    total_micro: int = 0
+    last_24h_micro: int = 0
+    last_7d_micro: int = 0
+    last_30d_micro: int = 0
+    first_activity_ms: int | None = None
+    has_events: bool = False
+    hour_micro: dict[int, int] = field(default_factory=dict)
+
+    def note_activity_ts(self, ts_ms: int) -> None:
+        self.has_events = True
+        if self.first_activity_ms is None or ts_ms < self.first_activity_ms:
+            self.first_activity_ms = ts_ms
+
+
+def _clone_spend(spend: MeteredLedgerSpend | None) -> MeteredLedgerSpend | None:
+    if spend is None:
+        return None
+    return MeteredLedgerSpend(
+        last_24h_usd=spend.last_24h_usd,
+        last_7d_usd=spend.last_7d_usd,
+        last_30d_usd=spend.last_30d_usd,
+        segments=list(spend.segments),
+        first_activity_ms=spend.first_activity_ms,
+        total_usd=spend.total_usd,
+        run_rate=spend.run_rate,
+    )
+
+
+def _db_stat_sig(path: Path) -> tuple[int, int, int, int, int] | None:
+    """Stat signature across the DB file and its ``-wal`` sidecar."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    wal_mtime_ns = 0
+    wal_size = 0
+    try:
+        wst = os.stat(f"{path}-wal")
+        wal_mtime_ns = wst.st_mtime_ns
+        wal_size = wst.st_size
+    except OSError:
+        pass
+    return (st.st_ino, st.st_mtime_ns, st.st_size, wal_mtime_ns, wal_size)
+
+
+def _clear_ledger_spend_memo() -> None:
+    """Drop all cached ledger spend entries (used by tests)."""
+    with _LEDGER_MEMO_LOCK:
+        _LEDGER_MEMO.clear()
+
+
+def _merge_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Sort and coalesce overlapping or adjacent half-open ``[s, e)`` ranges."""
+    clean = sorted((s, e) for s, e in intervals if s < e)
+    if not clean:
+        return []
+    merged: list[tuple[int, int]] = [clean[0]]
+    for s, e in clean[1:]:
+        prev_s, prev_e = merged[-1]
+        if s <= prev_e:
+            if e > prev_e:
+                merged[-1] = (prev_s, e)
+        else:
+            merged.append((s, e))
+    return merged
+
+
+def _fold_raw_rows(
+    rows: Sequence[Any],
+    *,
+    acc: _SpendAccumulator,
+    lo_ms: int,
+    t_ref_int: int,
+    lo_24h_ms: int,
+    lo_7d_ms: int,
+    lo_30d_ms: int,
+    allow_zai_plan: bool,
+    info_cache: dict[tuple[str, str], Any],
+) -> None:
+    """Fold raw ``calls`` rows into ``acc`` with exact token-pricing fallback."""
+    local_bases = LOCAL_BILLING_PROVIDER_IDS
+    for row in rows:
+        prov = str(row[0] or "").strip().lower()
+        if prov in local_bases:
+            continue
+        ts_ms = row[2]
+        if isinstance(ts_ms, bool) or not isinstance(ts_ms, int):
+            continue
+        if ts_ms < lo_ms or ts_ms >= t_ref_int:
+            continue
+        basis = row[5]
+        cost_micro = row[3]
+        cost_known = row[4]
+        micro: int | None = None
+        if (
+            basis == BASIS_BILLED
+            and cost_known == 1
+            and isinstance(cost_micro, int)
+            and not isinstance(cost_micro, bool)
+            and cost_micro >= 0
+        ):
+            micro = int(cost_micro)
+        elif basis == BASIS_BILLED or (allow_zai_plan and basis == BASIS_SUBSCRIPTION):
+            # Unpriced billed rows price from tokens; Z.AI PAYG plan-labelled
+            # rows prefer token pricing (cost_micro on them is plan catalogue).
+            model_id = str(row[1] or "")
+            if model_id:
+                micro = _token_priced_micro(prov, model_id, row, info_cache)
+            if (
+                micro is None
+                and basis == BASIS_BILLED
+                and isinstance(cost_micro, int)
+                and not isinstance(cost_micro, bool)
+                and cost_micro >= 0
+                and cost_known == 1
+            ):
+                micro = int(cost_micro)
+        if micro is None or micro < 0:
+            continue
+        ts_i = int(ts_ms)
+        m_i = int(micro)
+        acc.note_activity_ts(ts_i)
+        acc.total_micro += m_i
+        if ts_i >= lo_24h_ms:
+            acc.last_24h_micro += m_i
+        if ts_i >= lo_7d_ms:
+            acc.last_7d_micro += m_i
+        if ts_i >= lo_30d_ms:
+            acc.last_30d_micro += m_i
+        h = (ts_i // HOUR_MS) * HOUR_MS
+        acc.hour_micro[h] = acc.hour_micro.get(h, 0) + m_i
+
+
+def _fold_sql_aggregated_range(
+    conn: sqlite3.Connection,
+    *,
+    acc: _SpendAccumulator,
+    range_lo_ms: int,
+    range_hi_ms: int,
+    lo_ms: int,
+    t_ref_int: int,
+    lo_24h_ms: int,
+    lo_7d_ms: int,
+    lo_30d_ms: int,
+    slugs: Sequence[str],
+    refs: Sequence[str],
+    allow_zai_plan: bool,
+    info_cache: dict[tuple[str, str], Any],
+    min_id_exclusive: int | None = None,
+    max_id_inclusive: int | None = None,
+) -> None:
+    """Fold a ``calls`` range using one SQL aggregate for priced billed rows
+    plus a narrow raw fetch ONLY for unpriced billed or Z.AI subscription rows.
+    """
+    if range_lo_ms >= range_hi_ms:
+        return
+    placeholders = ", ".join("?" for _ in slugs)
+    ref_sql = ""
+    ref_params: list[Any] = []
+    if refs:
+        ref_placeholders = ", ".join("?" for _ in refs)
+        ref_sql = f" AND account_ref IN ({ref_placeholders})"
+        ref_params = list(refs)
+    id_sql = ""
+    id_params: list[Any] = []
+    if min_id_exclusive is not None:
+        id_sql += " AND id > ?"
+        id_params.append(min_id_exclusive)
+    if max_id_inclusive is not None:
+        id_sql += " AND id <= ?"
+        id_params.append(max_id_inclusive)
+
+    # Query 1: all priced billed rows aggregated by UTC hour inside SQLite C.
+    agg_sql = (
+        f"SELECT (ts_ms / {HOUR_MS}) * {HOUR_MS} AS hr, "
+        "SUM(cost_micro), "
+        "SUM(CASE WHEN ts_ms >= ? THEN cost_micro ELSE 0 END), "
+        "SUM(CASE WHEN ts_ms >= ? THEN cost_micro ELSE 0 END), "
+        "SUM(CASE WHEN ts_ms >= ? THEN cost_micro ELSE 0 END), "
+        "MIN(ts_ms), "
+        "COUNT(*) "
+        "FROM calls "
+        "WHERE ts_ms >= ? AND ts_ms < ? "
+        "AND typeof(ts_ms) = 'integer' AND ts_ms >= 0 "
+        f"AND provider IN ({placeholders}) "
+        "AND billing_basis = ? "
+        "AND cost_known = 1 "
+        "AND typeof(cost_micro) = 'integer' AND cost_micro >= 0"
+        f"{ref_sql}{id_sql} "
+        "GROUP BY hr"
+    )
+    agg_params: list[Any] = [
+        lo_24h_ms,
+        lo_7d_ms,
+        lo_30d_ms,
+        range_lo_ms,
+        range_hi_ms,
+        *slugs,
+        BASIS_BILLED,
+        *ref_params,
+        *id_params,
+    ]
+    for row in conn.execute(agg_sql, agg_params).fetchall():
+        cnt = int(row[6] or 0)
+        if cnt <= 0 or row[5] is None:
+            continue
+        hr = int(row[0])
+        c_all = int(row[1] or 0)
+        c_24h = int(row[2] or 0)
+        c_7d = int(row[3] or 0)
+        c_30d = int(row[4] or 0)
+        min_ts = int(row[5])
+        acc.note_activity_ts(min_ts)
+        acc.total_micro += c_all
+        acc.last_24h_micro += c_24h
+        acc.last_7d_micro += c_7d
+        acc.last_30d_micro += c_30d
+        acc.hour_micro[hr] = acc.hour_micro.get(hr, 0) + c_all
+
+    # Query 2: narrow remainder (unpriced billed rows using NULL-safe SQL
+    # negation, plus Z.AI plan-labelled rows when ``allow_zai_plan`` is set).
+    if allow_zai_plan:
+        rem_basis_sql = (
+            "AND ((billing_basis = ? AND ("
+            "cost_known IS NOT 1 OR typeof(cost_micro) != 'integer' OR cost_micro < 0"
+            ")) OR billing_basis = ?)"
+        )
+        rem_basis_params: list[Any] = [BASIS_BILLED, BASIS_SUBSCRIPTION]
+    else:
+        rem_basis_sql = (
+            "AND billing_basis = ? AND ("
+            "cost_known IS NOT 1 OR typeof(cost_micro) != 'integer' OR cost_micro < 0"
+            ")"
+        )
+        rem_basis_params = [BASIS_BILLED]
+
+    rem_sql = (
+        f"{_RAW_CALL_SELECT}"
+        "WHERE ts_ms >= ? AND ts_ms < ? "
+        "AND typeof(ts_ms) = 'integer' AND ts_ms >= 0 "
+        f"AND provider IN ({placeholders}) "
+        f"{rem_basis_sql}{ref_sql}{id_sql}"
+    )
+    rem_params: list[Any] = [
+        range_lo_ms,
+        range_hi_ms,
+        *slugs,
+        *rem_basis_params,
+        *ref_params,
+        *id_params,
+    ]
+    rem_rows = conn.execute(rem_sql, rem_params).fetchall()
+    if rem_rows:
+        _fold_raw_rows(
+            rem_rows,
+            acc=acc,
+            lo_ms=lo_ms,
+            t_ref_int=t_ref_int,
+            lo_24h_ms=lo_24h_ms,
+            lo_7d_ms=lo_7d_ms,
+            lo_30d_ms=lo_30d_ms,
+            allow_zai_plan=allow_zai_plan,
+            info_cache=info_cache,
+        )
+
+
+def _read_via_hourly_rollup(
+    conn: sqlite3.Connection,
+    *,
+    acc: _SpendAccumulator,
+    watermark_id: int,
+    pruned_through_hour_ms: int,
+    lo_ms: int,
+    t_ref_int: int,
+    lo_24h_ms: int,
+    lo_7d_ms: int,
+    lo_30d_ms: int,
+    slugs: Sequence[str],
+    refs: Sequence[str],
+    allow_zai_plan: bool,
+    info_cache: dict[tuple[str, str], Any],
+) -> None:
+    """Bit-exact fast path using ``metered_spend_hourly`` for complete interior
+    hours, ``idx_calls_ts`` 1-hour slices for boundary / pruned / unpriced
+    hours, and primary-key ``id > watermark_id`` scan for the live tail.
+    """
+    placeholders = ", ".join("?" for _ in slugs)
+    if allow_zai_plan:
+        basis_sql = "AND billing_basis IN (?, ?)"
+        basis_params: list[Any] = [BASIS_BILLED, BASIS_SUBSCRIPTION]
+    else:
+        basis_sql = "AND billing_basis = ?"
+        basis_params = [BASIS_BILLED]
+    ref_sql = ""
+    ref_params: list[Any] = []
+    if refs:
+        ref_placeholders = ", ".join("?" for _ in refs)
+        ref_sql = f" AND account_ref IN ({ref_placeholders})"
+        ref_params = list(refs)
+
+    lo_35d_hr = (max(0, lo_ms) // HOUR_MS) * HOUR_MS
+    lo_30d_hr = (max(0, lo_30d_ms) // HOUR_MS) * HOUR_MS
+    lo_7d_hr = (max(0, lo_7d_ms) // HOUR_MS) * HOUR_MS
+    lo_24h_hr = (max(0, lo_24h_ms) // HOUR_MS) * HOUR_MS
+    hi_hr = (t_ref_int // HOUR_MS) * HOUR_MS
+    boundary_hours = {lo_35d_hr, lo_30d_hr, lo_7d_hr, lo_24h_hr, hi_hr}
+
+    fallback_ranges: list[tuple[int, int]] = []
+    for b_hr in boundary_hours:
+        s = max(lo_ms, b_hr)
+        e = min(t_ref_int, b_hr + HOUR_MS)
+        if s < e:
+            fallback_ranges.append((s, e))
+    if pruned_through_hour_ms >= lo_35d_hr:
+        s = lo_ms
+        e = min(t_ref_int, pruned_through_hour_ms + HOUR_MS)
+        if s < e:
+            fallback_ranges.append((s, e))
+
+    # Step 1: complete interior hours strictly above max(lo_35d_hr, pruned_through_hour_ms)
+    # and strictly below hi_hr, excluding all window boundary hours.
+    rollup_min_hr = max(lo_35d_hr, pruned_through_hour_ms)
+    if rollup_min_hr + HOUR_MS < hi_hr:
+        rollup_sql = (
+            "SELECT hour_ms, SUM(cost_micro), SUM(priced_calls), "
+            "SUM(unpriced_calls), MIN(min_ts_ms) "
+            "FROM metered_spend_hourly "
+            f"WHERE provider IN ({placeholders}) "
+            "AND hour_ms > ? AND hour_ms < ? "
+            f"{basis_sql}{ref_sql} "
+            "GROUP BY hour_ms"
+        )
+        rollup_params: list[Any] = [
+            *slugs,
+            rollup_min_hr,
+            hi_hr,
+            *basis_params,
+            *ref_params,
+        ]
+        for row in conn.execute(rollup_sql, rollup_params).fetchall():
+            hr = int(row[0])
+            if hr in boundary_hours:
+                continue
+            unpriced = int(row[3] or 0)
+            priced = int(row[2] or 0)
+            if unpriced > 0:
+                fallback_ranges.append((hr, hr + HOUR_MS))
+                continue
+            if priced <= 0 or row[4] is None:
+                continue
+            c_hr = int(row[1] or 0)
+            min_ts = int(row[4])
+            acc.note_activity_ts(min_ts)
+            acc.total_micro += c_hr
+            acc.hour_micro[hr] = acc.hour_micro.get(hr, 0) + c_hr
+            if hr > lo_30d_hr:
+                acc.last_30d_micro += c_hr
+            if hr > lo_7d_hr:
+                acc.last_7d_micro += c_hr
+            if hr > lo_24h_hr:
+                acc.last_24h_micro += c_hr
+
+    # Step 2: boundary hours, pruned partial hour, and unpriced interior hours
+    # restricted to ``id <= watermark_id``. Prefixing ``+provider`` forces
+    # SQLite to use ``idx_calls_ts`` on narrow 1-hour slices instead of scanning
+    # every historical row for a provider via single-column ``idx_calls_provider``.
+    merged_fallbacks = _merge_intervals(fallback_ranges)
+    narrow_sql = (
+        f"{_RAW_CALL_SELECT}"
+        "WHERE ts_ms >= ? AND ts_ms < ? AND id <= ? "
+        f"AND +provider IN ({placeholders}) "
+        f"{basis_sql}{ref_sql}"
+    )
+    for s, e in merged_fallbacks:
+        if (e - s) <= 48 * HOUR_MS or (
+            pruned_through_hour_ms >= 0 and e <= pruned_through_hour_ms + HOUR_MS
+        ):
+            rows = conn.execute(
+                narrow_sql, [s, e, watermark_id, *slugs, *basis_params, *ref_params]
+            ).fetchall()
+            if rows:
+                _fold_raw_rows(
+                    rows,
+                    acc=acc,
+                    lo_ms=lo_ms,
+                    t_ref_int=t_ref_int,
+                    lo_24h_ms=lo_24h_ms,
+                    lo_7d_ms=lo_7d_ms,
+                    lo_30d_ms=lo_30d_ms,
+                    allow_zai_plan=allow_zai_plan,
+                    info_cache=info_cache,
+                )
+        else:
+            _fold_sql_aggregated_range(
+                conn,
+                acc=acc,
+                range_lo_ms=s,
+                range_hi_ms=e,
+                lo_ms=lo_ms,
+                t_ref_int=t_ref_int,
+                lo_24h_ms=lo_24h_ms,
+                lo_7d_ms=lo_7d_ms,
+                lo_30d_ms=lo_30d_ms,
+                slugs=slugs,
+                refs=refs,
+                allow_zai_plan=allow_zai_plan,
+                info_cache=info_cache,
+                max_id_inclusive=watermark_id,
+            )
+
+    # Step 3: live tail (``id > watermark_id``). O(1) rightmost PK seek first;
+    # small live tails force the PK range scan with ``+ts_ms`` / ``+provider``
+    # (< 1 ms), while mid-backfill gaps use the SQL-aggregated range query.
+    max_row = conn.execute("SELECT MAX(id) FROM calls").fetchone()
+    max_id = int(max_row[0]) if (max_row is not None and max_row[0] is not None) else 0
+    if max_id > watermark_id:
+        if max_id - watermark_id <= _TAIL_PK_SCAN_MAX_IDS:
+            tail_sql = (
+                f"{_RAW_CALL_SELECT}"
+                "WHERE id > ? AND +ts_ms >= ? AND +ts_ms < ? "
+                f"AND +provider IN ({placeholders}) "
+                f"{basis_sql}{ref_sql}"
+            )
+            tail_rows = conn.execute(
+                tail_sql,
+                [watermark_id, lo_ms, t_ref_int, *slugs, *basis_params, *ref_params],
+            ).fetchall()
+            if tail_rows:
+                _fold_raw_rows(
+                    tail_rows,
+                    acc=acc,
+                    lo_ms=lo_ms,
+                    t_ref_int=t_ref_int,
+                    lo_24h_ms=lo_24h_ms,
+                    lo_7d_ms=lo_7d_ms,
+                    lo_30d_ms=lo_30d_ms,
+                    allow_zai_plan=allow_zai_plan,
+                    info_cache=info_cache,
+                )
+        else:
+            _fold_sql_aggregated_range(
+                conn,
+                acc=acc,
+                range_lo_ms=lo_ms,
+                range_hi_ms=t_ref_int,
+                lo_ms=lo_ms,
+                t_ref_int=t_ref_int,
+                lo_24h_ms=lo_24h_ms,
+                lo_7d_ms=lo_7d_ms,
+                lo_30d_ms=lo_30d_ms,
+                slugs=slugs,
+                refs=refs,
+                allow_zai_plan=allow_zai_plan,
+                info_cache=info_cache,
+                min_id_exclusive=watermark_id,
+            )
+
+
 def read_metered_ledger_spend(
     provider_slugs: Sequence[str],
     t_ref_ms: int | float,
@@ -330,12 +818,16 @@ def read_metered_ledger_spend(
 ) -> MeteredLedgerSpend | None:
     """Read trailing metered spend + run rate from ``calls``, read-only.
 
-    Queries only ``ts_ms >= ? AND ts_ms < ?`` over the trailing 35 days (bounded by
-    ``idx_calls_ts``), never creates the database, never writes (``mode=ro``,
-    ``PRAGMA query_only = ON``). All failures (missing/corrupt/locked DB, missing
-    optional columns, unpriceable rows) degrade to ``None`` / skipped rows and log
-    at debug only. Returns ``None`` when qualifying spend in the window is zero so
-    providers the user never spent on never render a ``$0.00`` card.
+    Uses ``metered_spend_hourly`` for complete interior hours when swept
+    (falling back to ``idx_calls_ts`` 1-hour slices for window boundaries,
+    pruned partial hours, and unpriced/Z.AI hours, plus a primary-key scan for
+    live ``id > watermark_id`` tail rows) and a single SQL aggregate query when
+    the rollup is absent or cold. Never creates the database and never writes
+    (``mode=ro``, ``PRAGMA query_only = ON``). All failures (missing/corrupt/
+    locked DB, missing optional columns, unpriceable rows) degrade to ``None``
+    / skipped rows and log at debug only. Returns ``None`` when qualifying spend
+    in the window is zero so providers the user never spent on never render a
+    ``$0.00`` card.
 
     ``allow_plan_label_for_priced`` is ONLY for a verified Z.AI pay-as-you-go key:
     lop's ``inference_billing_labels`` stamps ``zai`` rows
@@ -387,138 +879,174 @@ def read_metered_ledger_spend(
         path = Path(db_path) if db_path is not None else _default_db_path()
         if not path.is_file():
             return None
+        resolved = path.resolve()
 
         # Only admit plan-labelled rows for zai slugs even if a caller mixes ids.
         allow_zai_plan = bool(allow_plan_label_for_priced) and all(
             slug in ("zai", "zai-oauth") for slug in slugs
         )
-        placeholders = ", ".join("?" for _ in slugs)
-        if allow_zai_plan:
-            basis_sql = "AND billing_basis IN (?, ?)"
-            basis_params: list[Any] = [BASIS_BILLED, BASIS_SUBSCRIPTION]
-        else:
-            basis_sql = "AND billing_basis = ?"
-            basis_params = [BASIS_BILLED]
-        ref_sql = ""
-        ref_params: list[Any] = []
-        if refs:
-            ref_placeholders = ", ".join("?" for _ in refs)
-            ref_sql = f" AND account_ref IN ({ref_placeholders})"
-            ref_params = list(refs)
-        sql = (
-            "SELECT provider, model_id, ts_ms, cost_micro, cost_known, billing_basis, "
-            "input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, "
-            "cache_write_1h_tokens, openai_service_tier, openai_long_context "
-            "FROM calls "
-            f"WHERE ts_ms >= ? AND ts_ms < ? AND provider IN ({placeholders}) "
-            f"{basis_sql}{ref_sql}"
-        )
-        params: list[Any] = [lo_ms, t_ref_int, *slugs, *basis_params, *ref_params]
+
+        # Short-TTL read-through memo ONLY for live wall-clock timestamps so
+        # deterministic historical-timestamp tests never hit a bucketed cache.
+        use_memo = abs(time.time() * 1000.0 - t_ref_f) < _LEDGER_MEMO_LIVE_WINDOW_MS
+        memo_key: tuple[Any, ...] | None = None
+        if use_memo:
+            sig = _db_stat_sig(resolved)
+            if sig is not None:
+                memo_key = (
+                    str(resolved),
+                    sig,
+                    tuple(slugs),
+                    tuple(refs),
+                    allow_zai_plan,
+                    run_scope,
+                    t_ref_int // _LEDGER_MEMO_BUCKET_MS,
+                )
+                now_mono = time.monotonic()
+                with _LEDGER_MEMO_LOCK:
+                    entry = _LEDGER_MEMO.get(memo_key)
+                    if entry is not None:
+                        stored_at, cached_val = entry
+                        if now_mono - stored_at <= _LEDGER_MEMO_TTL_S:
+                            _LEDGER_MEMO.move_to_end(memo_key)
+                            return _clone_spend(cached_val)
+                        del _LEDGER_MEMO[memo_key]
+
+        lo_24h_ms = t_ref_int - UTC_DAY_MS
+        lo_7d_ms = t_ref_int - 7 * UTC_DAY_MS
+        lo_30d_ms = t_ref_int - 30 * UTC_DAY_MS
+        info_cache: dict[tuple[str, str], Any] = {}
+        acc = _SpendAccumulator()
 
         conn: sqlite3.Connection | None = None
         try:
-            uri = f"{path.resolve().as_uri()}?mode=ro"
+            uri = f"{resolved.as_uri()}?mode=ro"
             conn = sqlite3.connect(uri, uri=True, timeout=0.5)
             conn.execute("PRAGMA query_only = ON")
             conn.execute("PRAGMA busy_timeout = 500")
-            rows = conn.execute(sql, params).fetchall()
+
+            meta: dict[str, str] = {}
+            try:
+                for k, v in conn.execute(
+                    "SELECT key, value FROM metered_spend_meta "
+                    "WHERE key IN ('watermark_id', 'pruned_through_hour_ms', 'schema_v')"
+                ).fetchall():
+                    meta[str(k)] = str(v)
+            except sqlite3.OperationalError:
+                meta = {}
+
+            watermark_id = 0
+            if meta.get("schema_v") == _METERED_SPEND_SCHEMA_V:
+                try:
+                    watermark_id = int(meta.get("watermark_id", "0") or 0)
+                except ValueError:
+                    watermark_id = 0
+
+            used_rollup = False
+            if watermark_id > 0:
+                pruned_through_hour_ms = -1
+                if "pruned_through_hour_ms" in meta:
+                    try:
+                        pruned_through_hour_ms = int(meta["pruned_through_hour_ms"])
+                    except ValueError:
+                        pruned_through_hour_ms = -1
+                try:
+                    _read_via_hourly_rollup(
+                        conn,
+                        acc=acc,
+                        watermark_id=watermark_id,
+                        pruned_through_hour_ms=pruned_through_hour_ms,
+                        lo_ms=lo_ms,
+                        t_ref_int=t_ref_int,
+                        lo_24h_ms=lo_24h_ms,
+                        lo_7d_ms=lo_7d_ms,
+                        lo_30d_ms=lo_30d_ms,
+                        slugs=slugs,
+                        refs=refs,
+                        allow_zai_plan=allow_zai_plan,
+                        info_cache=info_cache,
+                    )
+                    used_rollup = True
+                except sqlite3.OperationalError:
+                    # Missing/partial ``metered_spend_hourly`` table: reset
+                    # accumulator and fall back cleanly to the SQL-aggregated
+                    # cold query on ``calls``.
+                    acc = _SpendAccumulator()
+                    used_rollup = False
+
+            if not used_rollup:
+                _fold_sql_aggregated_range(
+                    conn,
+                    acc=acc,
+                    range_lo_ms=lo_ms,
+                    range_hi_ms=t_ref_int,
+                    lo_ms=lo_ms,
+                    t_ref_int=t_ref_int,
+                    lo_24h_ms=lo_24h_ms,
+                    lo_7d_ms=lo_7d_ms,
+                    lo_30d_ms=lo_30d_ms,
+                    slugs=slugs,
+                    refs=refs,
+                    allow_zai_plan=allow_zai_plan,
+                    info_cache=info_cache,
+                )
         finally:
             if conn is not None:
                 conn.close()
 
-        info_cache: dict[tuple[str, str], Any] = {}
-        events: list[tuple[int, int]] = []  # (ts_ms, micro_usd)
-        local_bases = LOCAL_BILLING_PROVIDER_IDS
-        for row in rows:
-            prov = str(row[0] or "").strip().lower()
-            if prov in local_bases:
-                continue
-            ts_ms = row[2]
-            if isinstance(ts_ms, bool) or not isinstance(ts_ms, int):
-                continue
-            if ts_ms < lo_ms or ts_ms >= t_ref_int:
-                continue
-            basis = row[5]
-            cost_micro = row[3]
-            cost_known = row[4]
-            micro: int | None = None
-            if (
-                basis == BASIS_BILLED
-                and cost_known == 1
-                and isinstance(cost_micro, int)
-                and cost_micro >= 0
-            ):
-                micro = int(cost_micro)
-            elif basis == BASIS_BILLED or (allow_zai_plan and basis == BASIS_SUBSCRIPTION):
-                # Unpriced billed rows price from tokens; Z.AI PAYG plan-labelled
-                # rows prefer token pricing (cost_micro on them is plan catalogue).
-                model_id = str(row[1] or "")
-                if model_id:
-                    micro = _token_priced_micro(prov, model_id, row, info_cache)
-                if (
-                    micro is None
-                    and basis == BASIS_BILLED
-                    and isinstance(cost_micro, int)
-                    and cost_micro >= 0
-                    and cost_known == 1
-                ):
-                    micro = int(cost_micro)
-            if micro is None or micro < 0:
-                continue
-            events.append((int(ts_ms), int(micro)))
+        result: MeteredLedgerSpend | None
+        if not acc.has_events or acc.total_micro <= 0 or acc.first_activity_ms is None:
+            result = None
+        else:
+            # Hourly grid from first observed activity hour up to t_ref, densified
+            # with 0.0 in between; hours before first activity are never synthesized.
+            first_hour = (acc.first_activity_ms // HOUR_MS) * HOUR_MS
+            segs: list[tuple[float, float, float]] = []
+            cur = first_hour
+            while cur < t_ref_f:
+                seg_end = min(float(cur + HOUR_MS), t_ref_f)
+                if seg_end <= float(cur):
+                    break
+                segs.append((float(cur), seg_end, acc.hour_micro.get(cur, 0) / 1_000_000.0))
+                cur += HOUR_MS
 
-        total_micro = sum(m for _ts, m in events)
-        if not events or total_micro <= 0:
-            return None
-
-        last_24h_micro = sum(m for ts, m in events if t_ref_int - UTC_DAY_MS <= ts < t_ref_int)
-        last_7d_micro = sum(m for ts, m in events if t_ref_int - 7 * UTC_DAY_MS <= ts < t_ref_int)
-        last_30d_micro = sum(m for ts, m in events if t_ref_int - 30 * UTC_DAY_MS <= ts < t_ref_int)
-        first_activity_ms = min(ts for ts, _m in events)
-
-        # Hourly grid from first observed activity hour up to t_ref, densified
-        # with 0.0 in between; hours before first activity are never synthesized.
-        hour_micro: dict[int, int] = {}
-        for ts, m in events:
-            h = (ts // HOUR_MS) * HOUR_MS
-            hour_micro[h] = hour_micro.get(h, 0) + m
-        first_hour = (first_activity_ms // HOUR_MS) * HOUR_MS
-        segs: list[tuple[float, float, float]] = []
-        cur = first_hour
-        while cur < t_ref_f:
-            seg_end = min(float(cur + HOUR_MS), t_ref_f)
-            if seg_end <= float(cur):
-                break
-            segs.append((float(cur), seg_end, hour_micro.get(cur, 0) / 1_000_000.0))
-            cur += HOUR_MS
-
-        est = estimate_spend_run_rate(
-            segs,
-            t_ref_f,
-            birth_censor=False,
-            min_span_h=RUN_RATE_MIN_SPAN_H,
-        )
-        run_rate = (
-            SpendRunRate(
-                daily_usd=est["daily_usd"],
-                monthly_usd=est["monthly_usd"],
-                scope=run_scope,
-                basis=BASIS_API_LEDGER,
-                sample_days=est["sample_days"],
-                as_of_ms=t_ref_int,
+            est = estimate_spend_run_rate(
+                segs,
+                t_ref_f,
+                birth_censor=False,
+                min_span_h=RUN_RATE_MIN_SPAN_H,
             )
-            if est is not None
-            else None
-        )
-        return MeteredLedgerSpend(
-            last_24h_usd=last_24h_micro / 1_000_000.0,
-            last_7d_usd=last_7d_micro / 1_000_000.0,
-            last_30d_usd=last_30d_micro / 1_000_000.0,
-            segments=segs,
-            first_activity_ms=first_activity_ms,
-            total_usd=total_micro / 1_000_000.0,
-            run_rate=run_rate,
-        )
+            run_rate = (
+                SpendRunRate(
+                    daily_usd=est["daily_usd"],
+                    monthly_usd=est["monthly_usd"],
+                    scope=run_scope,
+                    basis=BASIS_API_LEDGER,
+                    sample_days=est["sample_days"],
+                    as_of_ms=t_ref_int,
+                )
+                if est is not None
+                else None
+            )
+            result = MeteredLedgerSpend(
+                last_24h_usd=acc.last_24h_micro / 1_000_000.0,
+                last_7d_usd=acc.last_7d_micro / 1_000_000.0,
+                last_30d_usd=acc.last_30d_micro / 1_000_000.0,
+                segments=segs,
+                first_activity_ms=acc.first_activity_ms,
+                total_usd=acc.total_micro / 1_000_000.0,
+                run_rate=run_rate,
+            )
+
+        if memo_key is not None:
+            now_mono = time.monotonic()
+            with _LEDGER_MEMO_LOCK:
+                _LEDGER_MEMO[memo_key] = (now_mono, _clone_spend(result))
+                _LEDGER_MEMO.move_to_end(memo_key)
+                while len(_LEDGER_MEMO) > _LEDGER_MEMO_MAXSIZE:
+                    _LEDGER_MEMO.popitem(last=False)
+
+        return result
     except Exception:  # noqa: BLE001 — usage reporting must never break on ledger state
         logger.debug("metered ledger spend read failed", exc_info=True)
         return None

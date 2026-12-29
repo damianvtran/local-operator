@@ -168,7 +168,7 @@ class EarlyPaintHoldMiddleware:
             await self.app(scope, receive, send)
             return
         try:
-            require_desktop(Request(scope))
+            await require_desktop(Request(scope))
         except HTTPException:
             # Refused here and again (with the real response) by the route's
             # own dependency; this layer only declines to hold.

@@ -2504,16 +2504,16 @@ class AttachedSession:
             with trace.phase("install_prepare") if trace else contextlib.nullcontext():
                 # THE INSTALL'S STATE-SIZED WORK, PAID OFF THE CALLER'S LOOP. The
                 # desktop opens cold facades on the ONE serving event loop, and on
-                # a 2,000-job roster the store's copy-and-freeze plus the jobs
-                # facade's detached copies held it ~0.5 s + ~0.24 s on the first
-                # stream open after a respawn -- the app's reconnect -- so every
-                # route (``/health`` included) waited (PR #4012, QA round 1, Q1).
+                # a 2,000-job roster the store's copy-and-freeze held it ~0.5 s on
+                # the first stream open after a respawn -- the app's reconnect --
+                # so every route (``/health`` included) waited (PR #4012, QA round
+                # 1, Q1).
                 #
-                # Both are pure functions of ``state``, which is this frame's own
-                # object: nothing else holds it, and nothing is published until
+                # Pure function of ``state``, which is this frame's own object:
+                # nothing else holds it, and nothing is published until
                 # ``_install_frontend`` below, which stays synchronous so the
                 # install itself is still one step on the loop.
-                frozen, detached_jobs = await open_io.offload(_prepare_cold_install, state)
+                frozen, _ = await open_io.offload(_prepare_cold_install, state)
             with trace.phase("install_finalize") if trace else contextlib.nullcontext():
                 # THE ONE INSTALL THAT IS A RESTORE. Everything in ``state`` here was
                 # read out of the durable checkpoint, so the MCP round it carries is
@@ -2529,7 +2529,6 @@ class AttachedSession:
                 # ``restored_spend`` for the exact micro-USD figure long after the cold
                 # open. Freeing it would trade nothing for a missing number.
                 self._cold_selection = None
-                self.jobs.prime(detached_jobs)
                 self._install_frontend(state, restored=True, frozen=frozen)
                 self._finish_sync()
                 # Nothing is queued behind an owner that will never arrive: a cold
@@ -9026,7 +9025,14 @@ class AttachedSession:
             self._frontend_store.replace_and_notify(state)
         else:
             self._frontend_store.replace(state)
-        self._apply_frontend_facades(state, restored=restored)
+        # Hand facades a view of canonical frozen state rather than the caller's
+        # unfrozen ``state``: both ``SnapshotJobs`` and ``SnapshotSubagentComms``
+        # then retain the exact canonical frozen ``JobState`` instances instead
+        # of pinning a second unfrozen copy (and missing identity hits on the
+        # first live delta).
+        self._apply_frontend_facades(
+            PublicStateView(self._frontend_store._state), restored=restored
+        )
         pending, self._pending_frontend_updates = self._pending_frontend_updates, None
         for update in pending or ():
             # A same-connection refresh can overtake queued deltas already
@@ -13610,11 +13616,12 @@ def _prepare_cold_install(
 ) -> tuple[FrontendSessionState, dict[int, tuple[JobState, JobState]]]:
     """The cold install's state-sized work, for a worker thread (``AttachedSession.cold``).
 
-    The new store's frozen canonical state and the jobs facade's detached
-    copies of the SAME ``state.jobs`` objects ``_apply_frontend_facades`` will
-    hand it, so ``SnapshotJobs.replace`` reuses them by identity.
+    Builds the new store's frozen canonical state off the serving loop.
+    ``SnapshotJobs`` now retains canonical frozen rows directly and detaches
+    lazily on read, so no eager ``SnapshotJobs.detach`` pass is needed; the
+    empty dict keeps the return tuple shape compatible.
     """
-    return freeze_new_store_state(state), SnapshotJobs.detach(state.jobs)
+    return freeze_new_store_state(state), {}
 
 
 def _swallow_future(future: asyncio.Future[Any]) -> None:

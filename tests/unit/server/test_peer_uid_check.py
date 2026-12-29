@@ -162,7 +162,7 @@ def test_not_found_is_rescanned_once_then_refused_with_retryable_503(
     assert decision.response.startswith(b"HTTP/1.1 503 "), decision.response
     assert b"peer_uid_unknown" in decision.response
     assert b"not this daemon's OS user" not in decision.response
-    assert len(lookup.calls) == 2
+    assert len(lookup.calls) == 3
     assert f"not owned by uid {MY_UID}" in caplog.text
     assert "peer_uid_unknown" in caplog.text
 
@@ -201,7 +201,7 @@ def test_a_connected_client_is_still_refused_after_the_rescan() -> None:
     )
     assert decision.response.startswith(b"HTTP/1.1 503 ")
     assert b"peer_uid_unknown" in decision.response
-    assert len(lookup.calls) == 2, "the rescan still happens for a client that is there"
+    assert len(lookup.calls) == 3, "the bounded 2-step rescan still happens for a live client"
 
 
 def test_a_client_that_closes_during_the_rescan_pause_is_closed_quietly(
@@ -1341,7 +1341,7 @@ def test_a_live_client_that_is_not_found_is_still_refused_after_the_rescan(
     assert status == 503 and b"peer_uid_unknown" in body, (status, body)
     assert b"not this daemon's OS user" not in body
     assert app.calls == 0
-    assert len(lookup.calls) == 2, "a client that is there still gets the rescan"
+    assert len(lookup.calls) == 3, "a client that is there still gets the bounded 2-step rescan"
 
 
 def test_keep_alive_requests_share_one_lookup(serve: Callable[..., int]) -> None:
@@ -1533,11 +1533,15 @@ def test_hint_store_ignores_corrupt_foreign_or_junk_entries(tmp_path: Path) -> N
         json.dumps({"version": 1, "uid": MY_UID + 1, "pids": [1, 2]}), encoding="utf-8"
     )
     assert not pc.MacLibprocLookup(hints_store=store)._hints, "another user's file is ignored"
+    live_pid = os.getpid()
+    dead_pid = 999_999_999
     store.write_text(
-        json.dumps({"version": 1, "uid": MY_UID, "pids": [0, -3, True, "7", 12, 12]}),
+        json.dumps(
+            {"version": 1, "uid": MY_UID, "pids": [0, -3, True, "7", dead_pid, live_pid, live_pid]}
+        ),
         encoding="utf-8",
     )
-    assert list(pc.MacLibprocLookup(hints_store=store)._hints) == [12]
+    assert list(pc.MacLibprocLookup(hints_store=store)._hints) == [live_pid]
 
 
 @pytest.mark.skipif(not NATIVE, reason="native mechanism is macOS/Linux only")

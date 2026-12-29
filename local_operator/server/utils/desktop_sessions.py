@@ -16,6 +16,7 @@ import copy
 import functools
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
@@ -23,7 +24,8 @@ import sys
 import threading
 import time
 import uuid
-from collections import deque
+import weakref
+from collections import OrderedDict, deque
 from collections.abc import (
     AsyncGenerator,
     AsyncIterator,
@@ -38,7 +40,10 @@ from typing import TYPE_CHECKING, Any, BinaryIO, Final, Literal, TypeVar, cast
 
 from anyio import CancelScope
 from fastapi import HTTPException
+from pydantic import BaseModel
+from pydantic_core import to_jsonable_python as _pydantic_to_jsonable
 
+from local_operator import resume as _resume_mod
 from local_operator.agent_avatar import session_row_fields
 from local_operator.fork import fork_instant
 from local_operator.harness.jobs import TRAJECTORY_SEQ_KEY
@@ -56,6 +61,7 @@ from local_operator.harness.types import (
     HistoryDeltaEvent,
     ModelSpec,
     SupplementProgressEvent,
+    Usage,
 )
 from local_operator.i18n.keys import wire_errors_desktop as _wd
 from local_operator.resume import (
@@ -100,6 +106,7 @@ from local_operator.session import transcript_find, transcript_index
 #
 # ``set_pin`` is aliased only because this adapter's own method of that name is
 # the caller's entry point; the store function stays the single writer.
+from local_operator.session.archived import ARCHIVED_FILE
 from local_operator.session.archived import set_archived as set_session_archived
 from local_operator.session.attached import (
     DESKTOP_CONTROL_ATTACH_S,
@@ -118,8 +125,11 @@ from local_operator.session.catalog import (
     DECORATION_ATTENTION,
     CatalogueScope,
     ScopeCensus,
-    catalogue_page,
 )
+from local_operator.session.catalog import (
+    _memoized_binding as _catalog_memoized_binding,
+)
+from local_operator.session.catalog import catalogue_page
 from local_operator.session.cleanup import delete_session
 from local_operator.session.cold_model import resolve_birth_effort
 from local_operator.session.condensed_page_cache import (
@@ -147,8 +157,28 @@ from local_operator.session.delta_merge import (
 )
 from local_operator.session.errors import TEAM_RESTORE_NOTICE_CODES, MoveIndeterminate
 from local_operator.session.frontend_state import (
+    _MODEL_CATALOGUE_LINE_LIMIT,
+    JOB_TEXT_FLOOR_CHARS,
+    JOB_TEXT_FRAME_BUDGET_CHARS,
     FrontendSync,
     FrontendUpdate,
+    JobState,
+    _bound_goal_record_in_place,
+    _bound_job_text_in_place,
+    _bound_launch_ids_across_jobs,
+    _bound_launch_prompts_across_jobs,
+    _bound_model_catalogue_in_place,
+    _bound_peer_cycle_display_in_place,
+    _bound_usage_diagnostics_in_place,
+    _elide_derivable_launch_id_in_place,
+    _elide_row_facts_in_place,
+    _frame_line_bytes,
+    _FrozenMapping,
+    _FrozenSequence,
+    _wire_value,
+    _yield_asks_when_the_frame_has_no_room,
+    _yield_pending_gates_when_the_frame_has_no_room,
+    _yield_spend_channels_when_the_frame_has_no_room,
     attach_frame_attention,
     bound_ask_snapshot_in_place,
     bound_delta_rows_in_place,
@@ -162,6 +192,7 @@ from local_operator.session.inline_ui import (
     inline_ui_provider_login_opt_in,
 )
 from local_operator.session.last_user import last_user_at
+from local_operator.session.list_signal import session_list_epoch_path
 from local_operator.session.model_selection import session_uses_test_hosting
 from local_operator.session.open_frame import (
     OPEN_FRAME_MAX_BYTES,
@@ -225,6 +256,11 @@ from local_operator.session.runtime.inline_ui_egress import (
 )
 from local_operator.session.runtime.types import JOURNAL_ORDER_EVENT
 from local_operator.session.session_search import SessionMatch, search_store
+from local_operator.session.temporary import CHANGES_NAME as _TEMPORARY_CHANGES_NAME
+from local_operator.session.temporary import STATE_NAME as _TEMPORARY_STATE_NAME
+from local_operator.session.temporary import (
+    TOMBSTONES_NAME as _TEMPORARY_TOMBSTONES_NAME,
+)
 from local_operator.session.temporary import RowProjector as _TemporaryRows
 from local_operator.session.transcript import (
     ENTRY_MESSAGE,
@@ -251,8 +287,10 @@ from local_operator.tui.move_targets import (
     remember_recent,
     validate_target,
 )
-from local_operator.tui.sidebar_pins import read_pins
+from local_operator.tui.sidebar_pins import PINS_FILE, read_pins
 from local_operator.tui.sidebar_pins import set_pin as set_sidebar_pin
+
+_DEFAULT_READ_SESSION_ATTACHMENT = read_session_attachment
 
 logger = logging.getLogger(__name__)
 
@@ -744,6 +782,324 @@ class _OpeningHistoryCut:
             return True
 
 
+#: Bounded LRU caching base slim desktop job dicts by canonical frozen
+#: ``JobState`` object identity. Each entry stores ``(weakref.ref(job), base)``
+#: and verifies ``ref() is job`` on lookup so GC'd jobs are never pinned and
+#: Python ``id()`` address reuse can never match a different instance.
+_SLIM_JOB_CACHE_MAX: Final[int] = 4096
+_SLIM_JOB_CACHE_LOCK = threading.Lock()
+_SLIM_JOB_CACHE: OrderedDict[int, tuple[weakref.ref[Any], dict[str, Any]]] = OrderedDict()
+
+
+def _fast_json_value(value: Any) -> Any:
+    """Thaw frozen job containers to plain JSON-compatible Python values.
+
+    Matches Pydantic's ``model_dump(mode="json")`` for common JSON containers
+    and primitives without running ``SchemaSerializer``, falling back to
+    ``model_dump`` / ``to_jsonable_python`` for exotic values (``BaseModel``,
+    ``Enum``, ``datetime``, ``Path``, non-string keys, etc.).
+    """
+    value_type = type(value)
+    if value is None or value_type is str or value_type is int or value_type is bool:
+        return value
+    if value_type is float:
+        return value if math.isfinite(value) else None
+    if value_type is _FrozenMapping:
+        out: dict[str, Any] = {}
+        for k, v in tuple.__iter__(value):
+            if type(k) is not str:
+                return _pydantic_to_jsonable(dict(tuple.__iter__(value)))
+            out[k] = _fast_json_value(v)
+        return out
+    if value_type is dict:
+        out = {}
+        for k, v in value.items():
+            if type(k) is not str:
+                return _pydantic_to_jsonable(value)
+            out[k] = _fast_json_value(v)
+        return out
+    if value_type is _FrozenSequence or value_type is list or value_type is tuple:
+        return [_fast_json_value(item) for item in value]
+    if value_type is frozenset or value_type is set:
+        return [_fast_json_value(item) for item in value]
+    if isinstance(value, _FrozenMapping):
+        out = {}
+        for k, v in value.items():
+            if type(k) is not str:
+                return _pydantic_to_jsonable(dict(value.items()))
+            out[k] = _fast_json_value(v)
+        return out
+    if isinstance(value, _FrozenSequence):
+        return [_fast_json_value(item) for item in value]
+    if isinstance(value, BaseModel):
+        return value.model_dump(mode="json")
+    return _pydantic_to_jsonable(_wire_value(value))
+
+
+def _is_cacheable_slim_job(job: Any) -> bool:
+    """True when ``job``'s projected fields carry only immutable/frozen values."""
+    if type(job) is not JobState:
+        return False
+    details = job.latest_details
+    if type(details) is dict:
+        # An unfrozen mutable dict on ``latest_details`` could be mutated in
+        # place by external code; still skip caching only when open/kept.
+        settled = (
+            job.queued is not True
+            and job.type != "music"
+            and str(job.status or "").lower() in _DESKTOP_SETTLED_JOB_STATUSES
+        )
+        if not settled:
+            return False
+    prompts = job.launch_prompts
+    if type(prompts) is dict and prompts:
+        return False
+    return True
+
+
+def _base_slim_job_dict(job: Any) -> dict[str, Any]:
+    """Project one ``JobState`` directly to its pre-roster-budget slim desktop dict.
+
+    Emits keys in exact ``JobState.model_fields`` order matching
+    ``sync_wire_payload`` + ``slim_desktop_job_row`` without invoking Pydantic
+    ``SchemaSerializer`` over dropped fields (``trajectory``, ``todos``,
+    ``descendant_usage``, ``usage.cost_components``, ``attempt_aliases``, etc.).
+    """
+    if not isinstance(job, JobState):
+        if isinstance(job, dict):
+            return slim_desktop_job_row(job)
+        dumped = _fast_json_value(job)
+        return slim_desktop_job_row(dumped) if isinstance(dumped, dict) else dumped
+
+    job_id = job.id
+    job_type = job.type
+    status = job.status
+    queued = job.queued
+    slim: dict[str, Any] = {
+        "id": job_id,
+        "type": job_type,
+        "status": status,
+    }
+    if queued is True:
+        slim["queued"] = True
+    label = job.label
+    if label:
+        slim["label"] = label
+
+    details = job.latest_details
+    if details is not None:
+        settled_drop = (
+            queued is not True
+            and job_type != "music"
+            and str(status or "").lower() in _DESKTOP_SETTLED_JOB_STATUSES
+        )
+        if not settled_drop:
+            thawed_details = _fast_json_value(details)
+            if not _empty_wire_value(thawed_details):
+                slim["latest_details"] = thawed_details
+
+    error_text = job.error_text
+    if error_text:
+        slim["error_text"] = error_text
+    result_text = job.result_text
+    if result_text:
+        slim["result_text"] = result_text
+    model_label = job.model_label
+    if model_label:
+        slim["model_label"] = model_label
+    context_window = job.context_window
+    if context_window is not None:
+        slim["context_window"] = context_window
+
+    usage = job.usage
+    if usage is not None:
+        if isinstance(usage, Usage):
+            slim["usage"] = {
+                "input_tokens": usage.input_tokens,
+                "context_tokens": usage.context_tokens,
+            }
+        elif isinstance(usage, (Mapping, _FrozenMapping)):
+            raw_usage = _fast_json_value(usage)
+            if isinstance(raw_usage, dict) and raw_usage:
+                slim["usage"] = {k: v for k, v in raw_usage.items() if k in DESKTOP_JOB_USAGE_KEYS}
+
+    direct_cost = job.direct_cost
+    if direct_cost is not None:
+        cost_val = _fast_json_value(direct_cost)
+        if cost_val is not None:
+            slim["direct_cost"] = cost_val
+    start_time = job.start_time
+    if start_time is not None:
+        start_val = _fast_json_value(start_time)
+        if start_val is not None:
+            slim["start_time"] = start_val
+    settled_at = job.settled_at
+    if settled_at is not None:
+        settled_val = _fast_json_value(settled_at)
+        if settled_val is not None:
+            slim["settled_at"] = settled_val
+    prompt = job.prompt
+    if prompt:
+        slim["prompt"] = prompt
+    agent_role = job.agent_role
+    if agent_role:
+        slim["agent_role"] = agent_role
+    parent_job_id = job.parent_job_id
+    if parent_job_id:
+        slim["parent_job_id"] = parent_job_id
+    session_id = job.session_id
+    if session_id:
+        slim["session_id"] = session_id
+
+    launch_message_id = job.launch_message_id
+    if launch_message_id and launch_message_id != (f"subagent-launch:{job_id}" if job_id else ""):
+        slim["launch_message_id"] = launch_message_id
+
+    launch_prompts = job.launch_prompts
+    if launch_prompts:
+        thawed_prompts = _fast_json_value(launch_prompts)
+        if isinstance(thawed_prompts, dict) and thawed_prompts:
+            slim["launch_prompts"] = thawed_prompts
+
+    if job.streaming is True:
+        slim["streaming"] = True
+    queued_steers = job.queued_steers
+    if queued_steers is not None:
+        slim["queued_steers"] = queued_steers
+    if job.input_ready is True:
+        slim["input_ready"] = True
+    if job.paused is True:
+        slim["paused"] = True
+    return slim
+
+
+def _clone_base_slim_job(base: dict[str, Any]) -> dict[str, Any]:
+    """Return a mutator-safe copy of one cached base slim desktop job dict."""
+    row = dict(base)
+    usage = row.get("usage")
+    if isinstance(usage, dict):
+        row["usage"] = dict(usage)
+    prompts = row.get("launch_prompts")
+    if isinstance(prompts, dict):
+        row["launch_prompts"] = dict(prompts)
+    details = row.get("latest_details")
+    if isinstance(details, (dict, list)):
+        row["latest_details"] = copy.deepcopy(details)
+    return row
+
+
+def _project_desktop_slim_jobs(raw_jobs: Sequence[Any]) -> list[Any]:
+    """Build bounded slim desktop job rows directly from canonical ``JobState``s.
+
+    Reuses cached base projections per frozen ``JobState`` identity (1 lock
+    acquisition per roster), shallow-clones each row for mutator isolation, and
+    applies the exact roster-wide bounds from ``sync_wire_payload``.
+    """
+    n = len(raw_jobs)
+    bases: list[dict[str, Any] | None] = [None] * n
+    miss_indices: list[int] = []
+    with _SLIM_JOB_CACHE_LOCK:
+        for idx, job in enumerate(raw_jobs):
+            job_key = id(job)
+            cached = _SLIM_JOB_CACHE.get(job_key)
+            if cached is not None and cached[0]() is job:
+                _SLIM_JOB_CACHE.move_to_end(job_key)
+                bases[idx] = cached[1]
+            else:
+                miss_indices.append(idx)
+
+    to_store: list[tuple[int, weakref.ref[Any], dict[str, Any]]] = []
+    for idx in miss_indices:
+        job = raw_jobs[idx]
+        base = _base_slim_job_dict(job)
+        bases[idx] = base
+        if _is_cacheable_slim_job(job):
+            try:
+                ref = weakref.ref(job)
+            except TypeError:
+                ref = None
+            if ref is not None:
+                to_store.append((id(job), ref, base))
+
+    if to_store:
+        with _SLIM_JOB_CACHE_LOCK:
+            for job_key, ref, base in to_store:
+                _SLIM_JOB_CACHE[job_key] = (ref, base)
+                _SLIM_JOB_CACHE.move_to_end(job_key)
+            while len(_SLIM_JOB_CACHE) > _SLIM_JOB_CACHE_MAX:
+                _SLIM_JOB_CACHE.popitem(last=False)
+
+    rows: list[Any] = [
+        _clone_base_slim_job(base) if isinstance(base, dict) else base for base in bases
+    ]
+    text_share = max(JOB_TEXT_FLOOR_CHARS, JOB_TEXT_FRAME_BUDGET_CHARS // max(1, n))
+    has_prompts = False
+    has_launch_ids = False
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        if "result_text" in row or "prompt" in row or "error_text" in row:
+            _bound_job_text_in_place(row, share=text_share)
+        if "launch_prompts" in row:
+            has_prompts = True
+        if "launch_message_id" in row:
+            has_launch_ids = True
+
+    if has_prompts:
+        _bound_launch_prompts_across_jobs(rows)
+    if has_launch_ids:
+        for row in rows:
+            if isinstance(row, dict) and "launch_message_id" in row:
+                _elide_derivable_launch_id_in_place(row)
+        _bound_launch_ids_across_jobs(rows)
+    if has_prompts or has_launch_ids:
+        for row in rows:
+            if isinstance(row, dict):
+                _elide_row_facts_in_place(row)
+    return rows
+
+
+def _rebound_desktop_payload_in_place(
+    payload: dict[str, Any], snapshot: dict[str, Any], reference: Any
+) -> None:
+    """Re-apply ``sync_wire_payload``'s residual size bounds after attaching slim jobs."""
+    has_goal_record = bool(snapshot.get("goal_history")) or isinstance(
+        snapshot.get("goal_judge"), dict
+    )
+    if has_goal_record:
+        _bound_goal_record_in_place(payload, snapshot, over_limit=True)
+    if _frame_line_bytes(payload) > _MODEL_CATALOGUE_LINE_LIMIT:
+        _bound_model_catalogue_in_place(payload, snapshot, over_limit=True)
+        _bound_peer_cycle_display_in_place(snapshot, payload=payload)
+        _yield_spend_channels_when_the_frame_has_no_room(payload, snapshot)
+        _bound_usage_diagnostics_in_place(payload, snapshot)
+        _yield_pending_gates_when_the_frame_has_no_room(snapshot, payload)
+        _yield_asks_when_the_frame_has_no_room(snapshot, payload)
+    if _frame_line_bytes(payload) > _MODEL_CATALOGUE_LINE_LIMIT:
+        live_events = snapshot.get("live_events")
+        if isinstance(live_events, list):
+            for event in live_events:
+                if isinstance(event, dict) and "inline_ui" in event:
+                    event.pop("inline_ui", None)
+    live_text = getattr(reference, "_live_text", None)
+    if live_text is not None and _frame_line_bytes(payload) > _MODEL_CATALOGUE_LINE_LIMIT:
+        live_events = snapshot.get("live_events")
+        if isinstance(live_events, list):
+            for event in live_events:
+                if not isinstance(event, dict) or event.get("type") != "message_update":
+                    continue
+                message = event.get("message")
+                if isinstance(message, dict) and message.get("id") == live_text.message_id:
+                    message["content"] = []
+                    event.pop("inline_ui", None)
+                    delta = event.get("delta", "")
+                    if isinstance(delta, str) and _frame_line_bytes(payload) > (
+                        _MODEL_CATALOGUE_LINE_LIMIT
+                    ):
+                        event["delta"] = delta[-1:]
+                    break
+
+
 def _wire_state_of(capture: _WireCapture) -> dict[str, Any]:
     """Build the bounded ``FrontendSync`` wire payload from one capture.
 
@@ -752,47 +1108,15 @@ def _wire_state_of(capture: _WireCapture) -> dict[str, Any]:
     spelling of the build, used inline by ``state()`` and off-loop by the
     snapshot, so the two can never serve different bytes.
     """
-    # THE REFERENCE IS SERIALIZED AS IS, NOT CLONED FIRST. ``state()`` used to go
-    # through ``frontend_state`` -- a deep clone of every job so a caller may
-    # mutate its copy -- and then only DUMP it. A dump does not mutate, and the
-    # canonical object never changes after install, so the clone bought nothing
-    # here; dropping it measured 599 -> 343 ms per build and 454 -> 145 GC
-    # collections on a 2,000-job roster (GC passes hold the GIL whatever thread
-    # triggers them, which is what still reached ``/health`` from the worker).
-    # The bytes are identical: ``test_desktop_snapshot_off_loop`` compares the
-    # two builds. ``model_copy`` is shallow and builds a new object.
-    # Pre-slim heavy per-job fields that desktop omits BEFORE Pydantic
-    # serialization so 256+ settled children do not serialize 500-event
-    # trajectories or todos only for slim_desktop_job_rows_in_place to drop them.
+    # Serialize all non-job fields through ``sync_wire_payload`` with ``jobs=()``
+    # so Pydantic never dumps ~20 dropped fields + ``cost_components`` across
+    # hundreds of settled jobs only for ``slim_desktop_job_rows_in_place`` to
+    # discard them. Slim desktop jobs are projected directly (with per-JobState
+    # caching) and attached onto ``snapshot["jobs"]``, followed by the exact
+    # residual line-limit check when the assembled frame exceeds 1 MiB.
     raw_jobs = capture.reference.jobs
     if raw_jobs:
-        preslimmed_jobs = [
-            (
-                job.model_copy(
-                    update={
-                        k: v
-                        for k, v in (
-                            ("trajectory", ()),
-                            ("todos", None),
-                            ("descendant_usage", None),
-                            ("attempt_aliases", ()),
-                        )
-                        if getattr(job, k, None)
-                    }
-                )
-                if (
-                    getattr(job, "trajectory", None)
-                    or getattr(job, "todos", None)
-                    or getattr(job, "descendant_usage", None)
-                    or getattr(job, "attempt_aliases", None)
-                )
-                else job
-            )
-            for job in raw_jobs
-        ]
-        state = capture.reference.model_copy(
-            update={"attention": capture.attention, "jobs": preslimmed_jobs}
-        )
+        state = capture.reference.model_copy(update={"attention": capture.attention, "jobs": ()})
     else:
         state = capture.reference.model_copy(update={"attention": capture.attention})
     payload = sync_wire_payload(
@@ -806,8 +1130,10 @@ def _wire_state_of(capture: _WireCapture) -> dict[str, Any]:
         inline_ui_capable=True,
     )
     snapshot = payload.get("snapshot")
-    if isinstance(snapshot, dict):
-        slim_desktop_job_rows_in_place(snapshot)
+    if isinstance(snapshot, dict) and raw_jobs:
+        snapshot["jobs"] = _project_desktop_slim_jobs(raw_jobs)
+        if _frame_line_bytes(payload) > _MODEL_CATALOGUE_LINE_LIMIT:
+            _rebound_desktop_payload_in_place(payload, snapshot, capture.reference)
     return payload
 
 
@@ -11566,6 +11892,56 @@ class _ResidentPin:
     released: bool = False
 
 
+_LIST_PAGE_CACHE_TTL_S: Final[float] = 1.5
+_LIST_PAGE_CACHE_MAX: Final[int] = 8
+#: Maximum on-page sessions to stat-validate per cache hit (all active/running/
+#: bridged rows are always included on top of this cap).
+_LIST_PAGE_WATCHED_ROWS_CAP: Final[int] = 64
+
+
+@dataclass(slots=True)
+class _CachedListPage:
+    """Short-TTL validated sidebar base-page cache entry.
+
+    ``page`` already carries the ``status_stamps`` captured BEFORE the producing
+    scan began; joining callers and cache hits always receive those pre-scan
+    stamps (never overwritten with a newer caller's revisions).
+    """
+
+    page: SessionPage
+    cached_at: float
+    base_validator: tuple[Any, ...]
+    watched_sessions: tuple[str, ...]
+    sessions_sig: tuple[Any, ...]
+    watched_agents: tuple[str, ...]
+    agents_sig: tuple[Any, ...]
+
+
+def _stat_sig(path: Path) -> tuple[int, int, int, int] | None:
+    """Cheap stat fingerprint ``(ino, mtime_ns, ctime_ns, size)``, creating nothing."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+
+
+def _watched_sessions_sig(root: Path, session_ids: Sequence[str]) -> tuple[Any, ...]:
+    """Stat signature of each watched session's directory and transcript file."""
+    sessions_dir = root / "sessions"
+    sigs: list[Any] = []
+    for sid in session_ids:
+        sdir = sessions_dir / sid
+        sigs.append((sid, _stat_sig(sdir), _stat_sig(sdir / TRANSCRIPT_FILENAME)))
+    return tuple(sigs)
+
+
+def _watched_agents_sig(root: Path, agent_ids: Sequence[str]) -> tuple[Any, ...]:
+    """Stat signature of each bound agent's ``agent.yml`` on a cached page."""
+    agents_dir = root / "agents"
+    return tuple((aid, _stat_sig(agents_dir / aid / "agent.yml")) for aid in agent_ids)
+
+
 class DesktopSessions:
     """Bounded adapter cache; canonical identity lives in the session directory."""
 
@@ -11597,6 +11973,11 @@ class DesktopSessions:
             tuple[Any, ...],
             tuple[int, asyncio.AbstractEventLoop, asyncio.Task[SessionPage]],
         ] = {}
+        #: Short-TTL (1.5 s, max 8 entries) validated base-page cache for
+        #: ``list()``. Invalidated by ``_list_mutation_epoch``, filesystem
+        #: doorbells/dirs/index files, ``AttentionStore`` revision, active
+        #: bridges, and watched session transcripts.
+        self._list_page_cache: OrderedDict[tuple[Any, ...], _CachedListPage] = OrderedDict()
         self._inflight_searches: dict[tuple[Any, ...], _SearchFlight] = {}
         #: Session ids with at least one caller inside the HANDOUT window — from
         #: the moment this pool resolves a bridge for them to the moment that
@@ -11664,7 +12045,57 @@ class DesktopSessions:
     def bump_list_epoch(self) -> int:
         """Advance the write epoch so subsequent ``list()`` calls never join pre-write scans."""
         self._list_mutation_epoch += 1
+        self._list_page_cache.clear()
         return self._list_mutation_epoch
+
+    def _list_base_validator(
+        self,
+        *,
+        mutation_epoch: int,
+        bridges_sig: tuple[tuple[str, int], ...],
+    ) -> tuple[Any, ...] | None:
+        """Capture the complete invalidation vector for ``list()`` base-page caching.
+
+        Runs in a worker thread (never on the event loop). Returns ``None`` if
+        ``AttentionStore.revision()`` fails so degraded attention reads are
+        never cached.
+        """
+        root = self.root
+        try:
+            attention_rev = AttentionStore(root / "attention.db").revision()
+        except (sqlite3.Error, OSError):
+            return None
+        sessions_dir = root / "sessions"
+        tags_dir = root / "tags"
+        return (
+            mutation_epoch,
+            bridges_sig,
+            # Function identities ensure test monkeypatches invalidate cache cleanly.
+            id(catalogue_page),
+            id(read_pins),
+            id(read_session_attachment),
+            id(session_preview),
+            id(last_user_at),
+            _stat_sig(session_list_epoch_path(root)),
+            _stat_sig(sessions_dir),
+            _stat_sig(registry.run_dir(root)),
+            _stat_sig(root / "wakes"),
+            _stat_sig(root / "monitors"),
+            _stat_sig(root / "asks"),
+            _stat_sig(root / "agents"),
+            _stat_sig(root / PINS_FILE),
+            _stat_sig(root / ARCHIVED_FILE),
+            _stat_sig(tags_dir),
+            _stat_sig(tags_dir / "revision"),
+            _stat_sig(tags_dir / "categories.json"),
+            _stat_sig(sessions_dir / _TEMPORARY_CHANGES_NAME),
+            _stat_sig(sessions_dir / _TEMPORARY_STATE_NAME),
+            _stat_sig(sessions_dir / _TEMPORARY_TOMBSTONES_NAME),
+            _stat_sig(root / "notifications.db"),
+            _stat_sig(root / "notifications.db-wal"),
+            _stat_sig(root / "aida" / "state.json"),
+            attention_rev,
+        )
 
     def assert_admitting(self) -> None:
         """Raise ``DaemonRetiring`` when this daemon has LATCHED against new work.
@@ -13617,6 +14048,13 @@ class DesktopSessions:
             # here must not re-decide them.
             projected: dict[str, dict[str, Any]] = {}
             temporary_rows = _TemporaryRows(self.root)
+            sessions_root = self.root / "sessions"
+            use_fast_binding = (
+                read_session_attachment is _DEFAULT_READ_SESSION_ATTACHMENT
+                and _resume_mod.read_session_attachment is _DEFAULT_READ_SESSION_ATTACHMENT
+                and _resume_mod._load_session_attachment_file
+                is _resume_mod._DEFAULT_LOAD_SESSION_ATTACHMENT_FILE
+            )
             for entry in (*page_entries, *extra_entries):
                 row = entry.row._asdict()
                 # ``SessionRow.team``/``agent`` carry a PEER row's binding into the
@@ -13630,7 +14068,12 @@ class DesktopSessions:
                 # local row's binding is read from its own attachment below, and
                 # publishing a top-level ``null`` would change every local row.
                 row.pop("team_attached", None)
-                stored = read_session_attachment(self.root / "sessions" / entry.id)
+                if use_fast_binding:
+                    bound_team, bound_agent = _catalog_memoized_binding(sessions_root, entry.id)
+                else:
+                    stored = read_session_attachment(sessions_root / entry.id)
+                    bound_team = stored.team if stored else ""
+                    bound_agent = stored.agent if stored else ""
                 # Read once per row: the ownership stamp is the durable carrier of
                 # placement, and its ABSENCE is the statement "no mesh has ever
                 # governed this session" — which is the value the row publishes
@@ -13646,11 +14089,11 @@ class DesktopSessions:
                         # the row already, from ``_asdict``.
                         "background_work": entry.row.background_work,
                         "binding": {
-                            "agent": stored.agent or None if stored else None,
-                            "team": stored.team or None if stored else None,
+                            "agent": bound_agent or None,
+                            "team": bound_team or None,
                         },
                         # Picture identity for the row (see ``SessionRow.agent_id``).
-                        **session_row_fields(self.root, entry.id, stored.agent if stored else ""),
+                        **session_row_fields(self.root, entry.id, bound_agent),
                         "preview": session_preview(self.root / "sessions" / entry.id),
                         # WHEN THE PERSON LAST SENT THIS SESSION A MESSAGE, for
                         # the Running section's order — and computed ONLY for
@@ -13792,30 +14235,43 @@ class DesktopSessions:
                 remote=(remote_session_rows(self.root, pins=pins) if include_peers else []),
             )
 
-        # EPOCH-FENCED SINGLE-FLIGHT COALESCING: concurrent sidebar refreshes
-        # with identical parameters share one ``catalogue_page`` scan only when
-        # no desktop write has bumped ``_list_mutation_epoch`` since that scan
-        # started. A write after scan start forces the next read onto a fresh
-        # scan so write-then-read never observes pre-mutation rows.
+        # EPOCH-FENCED SINGLE-FLIGHT COALESCING + SHORT-TTL VALIDATED CACHE:
+        # Decouple ``status_stamps`` per-session revisions from ``list_key`` so
+        # concurrent refreshes share one scan even across feed ticks, while
+        # preserving the producing scan's pre-scan ``status_stamps`` on every
+        # returned page (never overwriting stale rows with a newer revision).
+        # Bypass the short-TTL cache when ``workspace_rest_ids`` or
+        # ``include_peers`` is active.
         loop = asyncio.get_running_loop()
         start_epoch = self._list_mutation_epoch
+        status_epoch = status_stamps[0] if status_stamps is not None else None
+        scope_key = (scope.kind, scope.name) if scope is not None else None
+        excluded_key = frozenset(excluded_drafts)
+        cacheable = (not workspace_rest_ids) and (not include_peers)
+        cache_key = (
+            limit,
+            status_epoch,
+            bool(include_archived),
+            bool(include_temporary),
+            scope_key,
+            cursor,
+            bool(with_counts),
+            sort,
+            excluded_key,
+        )
         list_key = (
             limit,
-            (
-                (status_stamps[0], tuple(sorted(status_stamps[1].items())))
-                if status_stamps is not None
-                else None
-            ),
+            status_epoch,
             frozenset(workspace_rest_ids),
             workspace_rest_epoch,
             bool(include_archived),
             bool(include_temporary),
             bool(include_peers),
-            (scope.kind, scope.name) if scope is not None else None,
+            scope_key,
             cursor,
             bool(with_counts),
             sort,
-            frozenset(excluded_drafts),
+            excluded_key,
         )
         existing_flight = self._inflight_lists.get(list_key)
         if existing_flight is not None:
@@ -13823,8 +14279,96 @@ class DesktopSessions:
             if flight_epoch == start_epoch and flight_loop is loop and not flight_task.done():
                 return _copy_session_page(await asyncio.shield(flight_task))
 
+        bridges_sig = tuple((sid, bridge.sequence) for sid, bridge in sorted(self.bridges.items()))
+        cached_candidate: _CachedListPage | None = None
+        if cacheable:
+            entry_cached = self._list_page_cache.get(cache_key)
+            if (
+                entry_cached is not None
+                and (time.monotonic() - entry_cached.cached_at) < _LIST_PAGE_CACHE_TTL_S
+                and entry_cached.base_validator[0] == start_epoch
+                and entry_cached.base_validator[1] == bridges_sig
+            ):
+                cached_candidate = entry_cached
+
+        def rows_with_cache() -> tuple[SessionPage, _CachedListPage | None]:
+            if cached_candidate is not None:
+                current_base = self._list_base_validator(
+                    mutation_epoch=start_epoch, bridges_sig=bridges_sig
+                )
+                if (
+                    current_base is not None
+                    and current_base == cached_candidate.base_validator
+                    and _watched_sessions_sig(self.root, cached_candidate.watched_sessions)
+                    == cached_candidate.sessions_sig
+                    and _watched_agents_sig(self.root, cached_candidate.watched_agents)
+                    == cached_candidate.agents_sig
+                ):
+                    return cached_candidate.page, None
+
+            pre_validator = (
+                self._list_base_validator(mutation_epoch=start_epoch, bridges_sig=bridges_sig)
+                if cacheable
+                else None
+            )
+            computed = rows()
+            if not cacheable or pre_validator is None:
+                return computed, None
+            # Never cache a degraded page so transient store errors retry immediately.
+            all_rows = (*computed.rows, *computed.off_page)
+            if any(row.get("degraded") for row in all_rows):
+                return computed, None
+            # Watch all active/running/bridged rows plus up to the first 64 rows
+            # on the page so transcript appends or sidecar edits invalidate
+            # immediately without waiting out the 1.5 s TTL.
+            watched_list: list[str] = []
+            seen_ids: set[str] = set()
+            agent_list: list[str] = []
+            seen_agents: set[str] = set()
+            bridge_ids = {sid for sid, _ in bridges_sig}
+            for idx, row in enumerate(all_rows):
+                sid = row.get("id")
+                if isinstance(sid, str) and sid and sid not in seen_ids:
+                    is_live = (
+                        bool(row.get("active"))
+                        or bool(row.get("background_work"))
+                        or sid in bridge_ids
+                    )
+                    if is_live or idx < _LIST_PAGE_WATCHED_ROWS_CAP:
+                        seen_ids.add(sid)
+                        watched_list.append(sid)
+                aid = row.get("agent_id")
+                if isinstance(aid, str) and aid and aid not in seen_agents:
+                    seen_agents.add(aid)
+                    agent_list.append(aid)
+            for sid in bridge_ids:
+                if sid not in seen_ids:
+                    seen_ids.add(sid)
+                    watched_list.append(sid)
+            watched_sessions = tuple(watched_list)
+            watched_agents = tuple(agent_list)
+            new_entry = _CachedListPage(
+                page=computed,
+                cached_at=time.monotonic(),
+                base_validator=pre_validator,
+                watched_sessions=watched_sessions,
+                sessions_sig=_watched_sessions_sig(self.root, watched_sessions),
+                watched_agents=watched_agents,
+                agents_sig=_watched_agents_sig(self.root, watched_agents),
+            )
+            return computed, new_entry
+
         async def _compute() -> SessionPage:
-            computed = await run_interactive(self._executors, rows)
+            computed, new_entry = await run_interactive(self._executors, rows_with_cache)
+            if cacheable and new_entry is not None and self._list_mutation_epoch == start_epoch:
+                self._list_page_cache[cache_key] = new_entry
+                self._list_page_cache.move_to_end(cache_key)
+                while len(self._list_page_cache) > _LIST_PAGE_CACHE_MAX:
+                    self._list_page_cache.popitem(last=False)
+            elif cacheable and cached_candidate is not None and new_entry is None:
+                # Refresh LRU position on cache hit without extending TTL.
+                if self._list_page_cache.get(cache_key) is cached_candidate:
+                    self._list_page_cache.move_to_end(cache_key)
             if computed.remote:
                 # THE PRECACHE TRIGGER (remote files parity §4): the catalogue poll already
                 # holds every remote row; active ones that moved get their media prepared
@@ -15532,6 +16076,7 @@ class DesktopSessions:
             await self._teardown_resident_pin(pin, cancel_heartbeat=True)
         inflight: list[asyncio.Task[Any]] = [task for _, _, task in self._inflight_lists.values()]
         self._inflight_lists.clear()
+        self._list_page_cache.clear()
         for fl in self._inflight_searches.values():
             fl.cancel.set()
             inflight.append(fl.task)

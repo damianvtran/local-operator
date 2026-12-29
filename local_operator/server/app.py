@@ -1688,9 +1688,9 @@ def _is_sensitive_desktop_path(path: str) -> bool:
     return path.startswith(_SENSITIVE_DESKTOP_PREFIXES)
 
 
-def _managed_boundary_refusal(request: Request) -> JSONResponse | None:
+async def _managed_boundary_refusal(request: Request) -> JSONResponse | None:
     try:
-        require_desktop(request)
+        await require_desktop(request)
     except HTTPException as error:
         return JSONResponse(status_code=error.status_code, content={"detail": error.detail})
     return None
@@ -1722,7 +1722,7 @@ class ManagedDesktopBoundaryMiddleware:
         # mutation bypass open on exactly the daemon the app had just attached
         # to, which is the half of the bug the design's option A exists to close.
         if legacy_control and desktop_posture().enabled:
-            refusal = _managed_boundary_refusal(Request(scope))
+            refusal = await _managed_boundary_refusal(Request(scope))
             if refusal is not None:
                 await refusal(scope, receive, send)
                 return
@@ -1745,7 +1745,7 @@ async def managed_desktop_boundary(request: Request, call_next):
     sensitive = _is_sensitive_desktop_path(path)
     legacy_control = _legacy_desktop_gated(path, request.method)
     if legacy_control and desktop_posture().enabled:
-        refusal = _managed_boundary_refusal(request)
+        refusal = await _managed_boundary_refusal(request)
         if refusal is not None:
             return refusal
     response = await call_next(request)
