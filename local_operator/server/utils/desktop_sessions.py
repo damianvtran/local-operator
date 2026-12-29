@@ -524,10 +524,23 @@ PASSIVE_LIVE_DWELL_S = 300.0
 #: in the field), so building the likely-next sessions in the background moves
 #: that work off the click. Bounded because each warm facade holds its
 #: restored frontend state; an entry is dropped (and its facade disposed) as
-#: soon as a viewer acquires it, and the oldest is discarded past this cap.
-#: Eight slots cover a full desktop pinned section plus the first visible idle
-#: conversations, while keeping each warm facade's restored state bounded.
+#: soon as a viewer acquires it, and a candidate may replace a lower-priority
+#: entry at this cap. The head is bounded: the sidebar's pin store holds up to
+#: ``PINS_LIMIT`` (50) rows and the candidate window is
+#: ``WARM_FACADE_CANDIDATE_LIMIT`` (16), so this covers the first bounded
+#: pinned/visible slice, not an unbounded pin list.
 WARM_FACADE_LIMIT = 8
+
+#: How many vacant warm slots may be PROTECTED for user-action focus entries
+#: (last-viewed / cold click). Half the LRU always stays available to
+#: sidebar-list candidates: without this cap, viewing enough sessions fills
+#: every slot with protected focus entries and silently starves the list.
+WARM_FACADE_FOCUS_LIMIT = WARM_FACADE_LIMIT // 2
+
+#: How long after becoming focus-protected a warm entry keeps that priority.
+#: Older viewed entries are demoted to list priority (still warm, now
+#: evictable by a current list candidate) instead of pinning the slot forever.
+WARM_FACADE_FOCUS_TTL_S = 120.0
 
 #: How many ordered session ids one schedule request may contribute (the warm
 #: LRU's capacity plus a bounded look-ahead so resident/running rows skipped by
@@ -3426,6 +3439,7 @@ class DesktopSessionBridge:
             built_facade_here = False
             warm_hit = False
             prewarm_stale = False
+            joined_prewarm = False
             session_missing = False
             async with self.lock:
                 if open_timing is not None:
@@ -3478,7 +3492,13 @@ class DesktopSessionBridge:
                     # THE FACADE BUILD IS SINGLE-FLIGHT AND RUNS OUTSIDE THIS
                     # LOCK (awaited below): holding the bridge lock across a cold
                     # build made every same-session open wait the whole build.
-                    # A click that races a prewarm JOINS the prewarm's task here.
+                    # A click that races a prewarm JOINS the prewarm's task here:
+                    # record that so it is a prewarm hit/wait, not a cold miss.
+                    joined_prewarm = (
+                        self._facade_prewarmed
+                        and self._facade_task is not None
+                        and not self._facade_task.done()
+                    )
                     self._facade_prewarmed = False
                     facade_task = self._start_facade_build_locked(
                         phase_times=phases, trace_span=trace_id
@@ -3512,10 +3532,18 @@ class DesktopSessionBridge:
                     # prewarm hit rate is trackable live (the ``[open-slow]``
                     # line only fires on slow opens, which a warm hit never
                     # is). Numbers and ids only, never conversation content.
-                    open_timing.facade_cold_open = facade_task is not None
+                    # A click that joined an IN-FLIGHT prewarm is a prewarm
+                    # hit/wait, not a cold miss, and queues no cold-click
+                    # follow-up (the facade is already being warmed for it).
+                    open_timing.facade_cold_open = facade_task is not None and not joined_prewarm
                     if warm_hit:
                         logger.info(
                             "[facade-prewarm] decision=hit reason=prewarm session=%s",
+                            self.session_id,
+                        )
+                    elif joined_prewarm:
+                        logger.info(
+                            "[facade-prewarm] decision=hit reason=prewarm-join session=%s",
                             self.session_id,
                         )
                     elif prewarm_stale:
@@ -12689,8 +12717,13 @@ class DesktopSessions:
         self._warm_facades: OrderedDict[str, DesktopSessionBridge] = OrderedDict()
         #: Priority of each warm entry: 0 for user-action FOCUS candidates
         #: (last-viewed / cold click), 1 for sidebar-list candidates. A list
-        #: candidate never evicts a focus-warmed entry.
+        #: candidate never evicts a focus-warmed entry (up to
+        #: ``WARM_FACADE_FOCUS_LIMIT``; older focus entries demote).
         self._warm_priorities: dict[str, int] = {}
+        #: When a warm entry became focus-protected, used both to demote the
+        #: oldest focus entries past ``WARM_FACADE_FOCUS_LIMIT`` and to demote
+        #: any focus entry past ``WARM_FACADE_FOCUS_TTL_S``.
+        self._warm_focus_at: dict[str, float] = {}
         #: Recently opened interactive ``/events`` sessions, monotonic stamp of
         #: last view. ``_note_facade_detached`` uses it to decide whether a
         #: facade that just went idle is worth rebuilding ahead of the next
@@ -15300,6 +15333,7 @@ class DesktopSessions:
         del self.bridges[victim.session_id]
         self._warm_facades.pop(victim.session_id, None)
         self._warm_priorities.pop(victim.session_id, None)
+        self._warm_focus_at.pop(victim.session_id, None)
         return victim
 
     def _retire_bridge(self, victim: DesktopSessionBridge) -> None:
@@ -15933,6 +15967,7 @@ class DesktopSessions:
         """Drop every prewarm decision recorded for a forgotten session."""
         self._warm_facades.pop(session_id, None)
         self._warm_priorities.pop(session_id, None)
+        self._warm_focus_at.pop(session_id, None)
         self._recent_views.pop(session_id, None)
         self._cold_open_focus.pop(session_id, None)
         self._prewarm_reasons.pop(session_id, None)
@@ -16063,8 +16098,43 @@ class DesktopSessions:
         """Drop one warm entry and dispose its facade without closing its bridge."""
         bridge = self._warm_facades.pop(session_id, None)
         self._warm_priorities.pop(session_id, None)
+        self._warm_focus_at.pop(session_id, None)
         if bridge is not None:
             self._discard_warm_bridge(bridge)
+
+    def _mark_warm_focus(self, session_id: str) -> None:
+        """Mark a warm entry focus-protected, capped and timestamped.
+
+        Protection is bounded in COUNT (``WARM_FACADE_FOCUS_LIMIT`` keeps at
+        least half the LRU reachable by list candidates) and in TIME (an entry
+        older than ``WARM_FACADE_FOCUS_TTL_S`` demotes to list priority).
+        """
+        self._warm_priorities[session_id] = 0
+        self._warm_focus_at[session_id] = time.monotonic()
+        self._trim_focus_protection()
+
+    def _trim_focus_protection(self) -> None:
+        """Demote the oldest focus entries beyond ``WARM_FACADE_FOCUS_LIMIT``."""
+        focus = [sid for sid in self._warm_facades if self._warm_priorities.get(sid) == 0]
+        if len(focus) <= WARM_FACADE_FOCUS_LIMIT:
+            return
+        order = {sid: index for index, sid in enumerate(self._warm_facades)}
+        focus.sort(key=lambda sid: (self._warm_focus_at.get(sid, 0.0), order.get(sid, 0)))
+        for sid in focus[: len(focus) - WARM_FACADE_FOCUS_LIMIT]:
+            self._warm_priorities[sid] = 1
+            self._warm_focus_at.pop(sid, None)
+
+    def _effective_warm_priority(self, session_id: str) -> int:
+        """Current priority of a warm entry, demoting an expired focus entry."""
+        prio = self._warm_priorities.get(session_id, 1)
+        if prio != 0:
+            return prio
+        stamped = self._warm_focus_at.get(session_id)
+        if stamped is not None and (time.monotonic() - stamped) <= WARM_FACADE_FOCUS_TTL_S:
+            return 0
+        self._warm_priorities[session_id] = 1
+        self._warm_focus_at.pop(session_id, None)
+        return 1
 
     def _select_warm_victim(self, ranked: dict[str, int], current_prio: int) -> str | None:
         """Pick the warm entry a new candidate at ``current_prio`` may replace.
@@ -16083,14 +16153,14 @@ class DesktopSessions:
         worst_key: tuple[int, int, int, int] | None = None
         for order, sid in enumerate(self._warm_facades):
             if sid in ranked:
-                prio = ranked[sid]
+                prio = self._effective_warm_priority(sid)
                 if prio <= current_prio:
                     continue
                 key = (0, 1 - prio, 0, -order)
             else:
-                prio = self._warm_priorities.get(sid, 1)
+                prio = self._effective_warm_priority(sid)
                 if prio < current_prio:
-                    continue  # a user-action warm entry is never evicted by a list head
+                    continue  # a protected focus entry is never evicted by a list head
                 index = remaining.get(sid)
                 if index is None:
                     key = (2, 1 - prio, 0, -order)
@@ -16128,9 +16198,10 @@ class DesktopSessions:
                     # this pass, so a later candidate cannot treat it as stale
                     # and churn it out (and a repeat list poll builds nothing).
                     self._warm_facades.move_to_end(session_id)
-                    self._warm_priorities[session_id] = min(
-                        self._warm_priorities.get(session_id, 1), prio
-                    )
+                    if prio == 0:
+                        self._mark_warm_focus(session_id)
+                    else:
+                        self._warm_priorities.setdefault(session_id, 1)
                     ranked[session_id] = prio
                     skipped += 1
                     continue
@@ -16147,22 +16218,34 @@ class DesktopSessions:
                 if session_id in self.drafts:
                     skipped += 1
                     continue
+                victim: str | None = None
                 if len(self._warm_facades) >= WARM_FACADE_LIMIT:
                     victim = self._select_warm_victim(ranked, prio)
                     if victim is None:
+                        logger.debug(
+                            "[facade-prewarm] decision=skip reason=priority session=%s",
+                            session_id,
+                        )
                         skipped += 1
                         continue
-                    self._drop_warm_facade(victim)
-                    evicted += 1
-                    logger.info(
-                        "[facade-prewarm] decision=evict reason=cap session=%s",
-                        victim,
-                    )
+                victim_was_warm = victim is not None and victim in self._warm_facades
                 built_at = time.monotonic()
-                ok = await self.prewarm_facade(session_id)
+                # The victim is NOT dropped until the replacement facade is
+                # built and registered: a failed build must leave the existing
+                # warm LRU untouched.
+                ok = await self.prewarm_facade(session_id, replace=victim)
                 if ok:
                     warmed += 1
-                    self._warm_priorities[session_id] = prio
+                    if victim is not None and victim_was_warm and victim not in self._warm_facades:
+                        evicted += 1
+                        logger.info(
+                            "[facade-prewarm] decision=evict reason=cap session=%s",
+                            victim,
+                        )
+                    if prio == 0:
+                        self._mark_warm_focus(session_id)
+                    else:
+                        self._warm_priorities.setdefault(session_id, 1)
                     ranked[session_id] = prio
                     logger.info(
                         "[facade-prewarm] decision=warm reason=%s session=%s " "warm=%d/%d ms=%.1f",
@@ -16197,7 +16280,7 @@ class DesktopSessions:
             if self._prewarm_task is asyncio.current_task():
                 self._prewarm_task = None
 
-    async def prewarm_facade(self, session_id: str) -> bool:
+    async def prewarm_facade(self, session_id: str, *, replace: str | None = None) -> bool:
         """Build and keep an idle cold facade for ``session_id`` in the warm LRU.
 
         Returns True only when a warm entry was registered. Never raises and
@@ -16206,6 +16289,9 @@ class DesktopSessions:
         work for a background optimization. The build goes through the SAME
         door (``session``) and the SAME single-flight task a click would join,
         under a handout so pool eviction cannot take the bridge mid-build.
+        ``replace`` names the warm entry this registration may evict at the
+        cap; it is dropped only AFTER the new facade is built and ready, so a
+        failed build leaves the previous warm entry in place.
         """
         if self._closed or self.retiring_probe() or not SESSION_ID.fullmatch(session_id):
             return False
@@ -16222,9 +16308,15 @@ class DesktopSessions:
             return False
         if bridge is None:
             return False
-        return self._register_warm_facade(session_id, bridge)
+        return self._register_warm_facade(session_id, bridge, replace=replace)
 
-    def _register_warm_facade(self, session_id: str, bridge: DesktopSessionBridge) -> bool:
+    def _register_warm_facade(
+        self,
+        session_id: str,
+        bridge: DesktopSessionBridge,
+        *,
+        replace: str | None = None,
+    ) -> bool:
         """Record ``bridge`` as an idle warm facade, enforcing the LRU bound."""
         if self._closed or self.retiring_probe():
             return False
@@ -16242,8 +16334,16 @@ class DesktopSessions:
         if session_id in self._warm_facades:
             self._warm_facades.move_to_end(session_id)
         else:
+            if replace is not None and replace != session_id:
+                self._drop_warm_facade(replace)
             while len(self._warm_facades) >= WARM_FACADE_LIMIT:
-                self._drop_oldest_warm_facade()
+                # Queue registrations pass the priority-selected victim; direct
+                # callers fall back to the lowest-priority/oldest entry.
+                victim = self._select_warm_victim({}, 1)
+                if victim is None:
+                    self._drop_oldest_warm_facade()
+                else:
+                    self._drop_warm_facade(victim)
                 if len(self._warm_facades) >= WARM_FACADE_LIMIT:
                     return False
             self._warm_facades[session_id] = bridge
@@ -16265,12 +16365,14 @@ class DesktopSessions:
             ):
                 self._warm_facades.pop(sid, None)
                 self._warm_priorities.pop(sid, None)
+                self._warm_focus_at.pop(sid, None)
 
     def _drop_oldest_warm_facade(self) -> None:
         if not self._warm_facades:
             return
         sid, bridge = self._warm_facades.popitem(last=False)
         self._warm_priorities.pop(sid, None)
+        self._warm_focus_at.pop(sid, None)
         self._discard_warm_bridge(bridge)
 
     def _discard_warm_bridge(self, bridge: DesktopSessionBridge) -> None:
@@ -17239,6 +17341,7 @@ class DesktopSessions:
         self._listed_ids = ()
         self._warm_facades.clear()
         self._warm_priorities.clear()
+        self._warm_focus_at.clear()
         self._recent_views.clear()
         prewarm_task = self._prewarm_task
         self._prewarm_task = None
