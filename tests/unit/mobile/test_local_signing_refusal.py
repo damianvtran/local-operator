@@ -1036,13 +1036,33 @@ async def test_desktop_route_bridge_decide_signer_failure_422_not_409_and_card_o
                 base_url="http://localhost",
                 headers={"Authorization": "Bearer decide-token"},
             ) as http:
+                from local_operator.server.routes.desktop_answer_intents import (
+                    ensure_answer_applier,
+                )
+
+                applier = ensure_answer_applier(app)
+
+                async def _refusal(response: Any) -> tuple[int, Any]:
+                    """The refusal the POST answered: synchronously inside the
+                    grace, or recorded on the durable intent (202 acceptance)."""
+                    if response.status_code != 202:
+                        return response.status_code, response.json()["detail"]
+                    settled = await applier.wait_settled(
+                        sid, response.json()["result"]["intent_id"], 5.0
+                    )
+                    assert settled is not None and settled["state"] == "failed", settled
+                    return (
+                        int(settled["detail"]["http_status"]),
+                        settled["detail"]["detail"],
+                    )
+
                 url = f"/v1/desktop/sessions/{sid}/answers"
                 refused = await http.post(
                     url,
                     json={"ask_id": "a-site", "answers": {"site-access": [word]}},
                 )
-                assert refused.status_code == 422, refused.text
-                detail = refused.json()["detail"]
+                status, detail = await _refusal(refused)
+                assert status == 422, (refused.text, detail)
                 assert detail["code"] == "operator_signer_unavailable", detail
                 assert detail["still_pending"] is True, detail
                 assert detail["text"] == DECISION_SIGNER_UNAVAILABLE_NOTICE
@@ -1064,8 +1084,9 @@ async def test_desktop_route_bridge_decide_signer_failure_422_not_409_and_card_o
                     url,
                     json={"ask_id": "a-site", "answers": {"site-access": [word]}},
                 )
-                assert ordinary.status_code == 409, ordinary.text
-                assert ordinary.json()["detail"] == "already answered by desktop."
+                status, detail = await _refusal(ordinary)
+                assert status == 409, (ordinary.text, detail)
+                assert detail == "already answered by desktop."
     finally:
         await pool.close()
         if remote is not None:

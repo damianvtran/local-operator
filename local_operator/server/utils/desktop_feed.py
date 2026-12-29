@@ -2686,6 +2686,19 @@ class DesktopFeed:
             session_id=session_id,
         )
 
+    def publish_answer_intent(self, session_id: str, intent: dict[str, Any]) -> None:
+        """Announce one durable answer intent reaching a terminal state.
+
+        Pushed by the background applier (``server/utils/answer_intents.py``)
+        when an answer accepted with 202 has been APPLIED or has terminally
+        FAILED, so a UI that already painted the answer as sent can reconcile
+        without polling. LIVE-ONLY, like ``settings_intent``: the missed-frame
+        baseline is ``GET /v1/desktop/answer-intents``. ``intent`` is already
+        the public (body-less) projection — it never carries an answer body,
+        which may hold secret values or image bytes.
+        """
+        self._publish("answer_intent", {"intent": intent}, session_id=session_id)
+
     def publish_team_bridge_authorize(self, payload: dict[str, Any]) -> None:
         """Announce a batch approvals confirmation (``team_bridge_authorize``).
 

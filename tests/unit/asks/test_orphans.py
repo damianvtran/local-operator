@@ -1,5 +1,5 @@
 """Asks and inbox rows whose conversation is gone (``asks/orphans.py``) and the
-answers route's doorless arms (``routes/desktop_sessions._with_doorless_ask_arms``).
+answers route's doorless arms (``routes/desktop_sessions.apply_answer_anywhere``).
 
 THE REPORT THESE REPRODUCE (operator, 2026-11-24): a "Waiting on you" ask on the
 Notifications page, titled from "Untitled conversation", that answered
