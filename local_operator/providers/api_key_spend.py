@@ -510,7 +510,9 @@ def _fold_sql_aggregated_range(
     ref_params: list[Any] = []
     if refs:
         ref_placeholders = ", ".join("?" for _ in refs)
-        ref_sql = f" AND account_ref IN ({ref_placeholders})"
+        # Match ``AnalyticsStore.sweep_metered_spend_hourly`` normalization so
+        # padded account refs read identically on raw and rollup paths.
+        ref_sql = f" AND COALESCE(NULLIF(TRIM(account_ref), ''), '') IN ({ref_placeholders})"
         ref_params = list(refs)
     id_sql = ""
     id_params: list[Any] = []
@@ -533,7 +535,7 @@ def _fold_sql_aggregated_range(
         "FROM calls "
         "WHERE ts_ms >= ? AND ts_ms < ? "
         "AND typeof(ts_ms) = 'integer' AND ts_ms >= 0 "
-        f"AND provider IN ({placeholders}) "
+        f"AND LOWER(TRIM(provider)) IN ({placeholders}) "
         "AND billing_basis = ? "
         "AND cost_known = 1 "
         "AND typeof(cost_micro) = 'integer' AND cost_micro >= 0"
@@ -589,7 +591,7 @@ def _fold_sql_aggregated_range(
         f"{_RAW_CALL_SELECT}"
         "WHERE ts_ms >= ? AND ts_ms < ? "
         "AND typeof(ts_ms) = 'integer' AND ts_ms >= 0 "
-        f"AND provider IN ({placeholders}) "
+        f"AND LOWER(TRIM(provider)) IN ({placeholders}) "
         f"{rem_basis_sql}{ref_sql}{id_sql}"
     )
     rem_params: list[Any] = [
@@ -643,10 +645,14 @@ def _read_via_hourly_rollup(
         basis_sql = "AND billing_basis = ?"
         basis_params = [BASIS_BILLED]
     ref_sql = ""
+    calls_ref_sql = ""
     ref_params: list[Any] = []
     if refs:
         ref_placeholders = ", ".join("?" for _ in refs)
         ref_sql = f" AND account_ref IN ({ref_placeholders})"
+        # ``metered_spend_hourly`` stores trimmed/coalesced ``account_ref``;
+        # raw ``calls`` slices apply the exact same normalization for parity.
+        calls_ref_sql = f" AND COALESCE(NULLIF(TRIM(account_ref), ''), '') IN ({ref_placeholders})"
         ref_params = list(refs)
 
     lo_35d_hr = (max(0, lo_ms) // HOUR_MS) * HOUR_MS
@@ -712,15 +718,16 @@ def _read_via_hourly_rollup(
                 acc.last_24h_micro += c_hr
 
     # Step 2: boundary hours, pruned partial hour, and unpriced interior hours
-    # restricted to ``id <= watermark_id``. Prefixing ``+provider`` forces
-    # SQLite to use ``idx_calls_ts`` on narrow 1-hour slices instead of scanning
-    # every historical row for a provider via single-column ``idx_calls_provider``.
+    # restricted to ``id <= watermark_id``. Wrapping ``provider`` in
+    # ``LOWER(TRIM(provider))`` matches ``metered_spend_hourly`` normalization
+    # and prevents SQLite from choosing single-column ``idx_calls_provider``,
+    # while ``+id <= ?`` guarantees ``idx_calls_ts`` is chosen for narrow slices.
     merged_fallbacks = _merge_intervals(fallback_ranges)
     narrow_sql = (
         f"{_RAW_CALL_SELECT}"
-        "WHERE ts_ms >= ? AND ts_ms < ? AND id <= ? "
-        f"AND +provider IN ({placeholders}) "
-        f"{basis_sql}{ref_sql}"
+        "WHERE ts_ms >= ? AND ts_ms < ? AND +id <= ? "
+        f"AND LOWER(TRIM(provider)) IN ({placeholders}) "
+        f"{basis_sql}{calls_ref_sql}"
     )
     for s, e in merged_fallbacks:
         if (e - s) <= 48 * HOUR_MS or (
@@ -769,8 +776,8 @@ def _read_via_hourly_rollup(
             tail_sql = (
                 f"{_RAW_CALL_SELECT}"
                 "WHERE id > ? AND +ts_ms >= ? AND +ts_ms < ? "
-                f"AND +provider IN ({placeholders}) "
-                f"{basis_sql}{ref_sql}"
+                f"AND LOWER(TRIM(provider)) IN ({placeholders}) "
+                f"{basis_sql}{calls_ref_sql}"
             )
             tail_rows = conn.execute(
                 tail_sql,
@@ -888,6 +895,9 @@ def read_metered_ledger_spend(
 
         # Short-TTL read-through memo ONLY for live wall-clock timestamps so
         # deterministic historical-timestamp tests never hit a bucketed cache.
+        # Capture the DB/WAL stat signature BEFORE opening/BEGINning the read
+        # snapshot so any concurrent commit after our snapshot starts produces a
+        # distinct stat signature on the next read and never serves a stale memo.
         use_memo = abs(time.time() * 1000.0 - t_ref_f) < _LEDGER_MEMO_LIVE_WINDOW_MS
         memo_key: tuple[Any, ...] | None = None
         if use_memo:
@@ -921,9 +931,16 @@ def read_metered_ledger_spend(
         conn: sqlite3.Connection | None = None
         try:
             uri = f"{resolved.as_uri()}?mode=ro"
-            conn = sqlite3.connect(uri, uri=True, timeout=0.5)
+            # ``isolation_level=None`` + explicit ``BEGIN`` pins a single SQLite
+            # MVCC WAL read snapshot across ``metered_spend_meta``,
+            # ``metered_spend_hourly``, boundary/unpriced ``calls`` slices, and
+            # the ``id > watermark_id`` live tail so concurrent background
+            # ``sweep_metered_spend_hourly()`` or ``prune()`` commits cannot
+            # double-count rows or tear the watermark boundary mid-read.
+            conn = sqlite3.connect(uri, uri=True, timeout=0.5, isolation_level=None)
             conn.execute("PRAGMA query_only = ON")
             conn.execute("PRAGMA busy_timeout = 500")
+            conn.execute("BEGIN")
 
             meta: dict[str, str] = {}
             try:
@@ -992,6 +1009,11 @@ def read_metered_ledger_spend(
                 )
         finally:
             if conn is not None:
+                try:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
                 conn.close()
 
         result: MeteredLedgerSpend | None

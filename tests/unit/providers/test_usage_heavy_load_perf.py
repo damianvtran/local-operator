@@ -108,14 +108,17 @@ def _reference_raw_read(
     ref_sql = ""
     ref_params: list[Any] = []
     if refs:
-        ref_sql = f" AND account_ref IN ({', '.join('?' for _ in refs)})"
+        ref_sql = (
+            f" AND COALESCE(NULLIF(TRIM(account_ref), ''), '') IN ({', '.join('?' for _ in refs)})"
+        )
         ref_params = list(refs)
 
     sql = (
         "SELECT provider, model_id, ts_ms, cost_micro, cost_known, billing_basis, "
         "input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, "
         "cache_write_1h_tokens, openai_service_tier, openai_long_context "
-        f"FROM calls WHERE ts_ms >= ? AND ts_ms < ? AND provider IN ({placeholders}) "
+        "FROM calls WHERE ts_ms >= ? AND ts_ms < ? "
+        f"AND LOWER(TRIM(provider)) IN ({placeholders}) "
         f"{basis_sql}{ref_sql}"
     )
     conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
@@ -671,9 +674,10 @@ def test_explain_query_plans_use_expected_indexes(tmp_path: Path) -> None:
             for r in conn.execute(
                 "EXPLAIN QUERY PLAN "
                 "SELECT provider, ts_ms FROM calls "
-                "WHERE ts_ms >= ? AND ts_ms < ? AND id <= ? "
-                "AND +provider IN (?) AND billing_basis = ?",
-                (T_REF_ALIGNED - HOUR_MS, T_REF_ALIGNED, 1, "deepseek", BASIS_BILLED),
+                "WHERE ts_ms >= ? AND ts_ms < ? AND +id <= ? "
+                "AND LOWER(TRIM(provider)) IN (?) AND billing_basis = ? "
+                "AND COALESCE(NULLIF(TRIM(account_ref), ''), '') IN (?)",
+                (T_REF_ALIGNED - HOUR_MS, T_REF_ALIGNED, 1, "deepseek", BASIS_BILLED, "k1"),
             ).fetchall()
         )
         assert "idx_calls_ts" in boundary_plan
@@ -685,8 +689,16 @@ def test_explain_query_plans_use_expected_indexes(tmp_path: Path) -> None:
                 "EXPLAIN QUERY PLAN "
                 "SELECT provider, ts_ms FROM calls "
                 "WHERE id > ? AND +ts_ms >= ? AND +ts_ms < ? "
-                "AND +provider IN (?) AND billing_basis = ?",
-                (1, T_REF_ALIGNED - LEDGER_LOOKBACK_MS, T_REF_ALIGNED, "deepseek", BASIS_BILLED),
+                "AND LOWER(TRIM(provider)) IN (?) AND billing_basis = ? "
+                "AND COALESCE(NULLIF(TRIM(account_ref), ''), '') IN (?)",
+                (
+                    1,
+                    T_REF_ALIGNED - LEDGER_LOOKBACK_MS,
+                    T_REF_ALIGNED,
+                    "deepseek",
+                    BASIS_BILLED,
+                    "k1",
+                ),
             ).fetchall()
         )
         assert "PRIMARY KEY" in tail_plan or "rowid>?" in tail_plan
@@ -694,6 +706,272 @@ def test_explain_query_plans_use_expected_indexes(tmp_path: Path) -> None:
         assert "idx_calls_ts" not in tail_plan
     finally:
         conn.close()
+
+
+def test_concurrent_sweep_and_prune_mid_read_never_double_counts_or_tears_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``BEGIN`` read transaction pins a single MVCC WAL snapshot across
+    ``metered_spend_meta``, ``metered_spend_hourly``, and ``calls`` so
+    concurrent ``sweep_metered_spend_hourly()`` never double-counts ``(W1, W2]``
+    and concurrent ``prune()`` never tears the prune boundary mid-read."""
+    _clear_ledger_spend_memo()
+
+    # Case A: Concurrent sweep commits (W1=1, W2=2] right after meta is read.
+    db_path = tmp_path / "concurrent_sweep.db"
+    writer = AnalyticsStore(db_path, retention_days=40)
+    t_ref = int(time.time() * 1000)
+    _record_snapshot(
+        writer,
+        ts_ms=t_ref - 48 * HOUR_MS,
+        provider="openai",
+        cost_micro=1_000_000,
+        account_ref="key:c",
+    )
+    assert writer.sweep_metered_spend_hourly() == 1
+    # Unswept tail row (id=2) in an interior hour.
+    _record_snapshot(
+        writer,
+        ts_ms=t_ref - 36 * HOUR_MS,
+        provider="openai",
+        cost_micro=5_000_000,
+        account_ref="key:c",
+    )
+
+    real_read_rollup = api_key_spend._read_via_hourly_rollup
+    swept_mid_read = False
+
+    def sweep_mid_read_hook(*args: Any, **kwargs: Any) -> None:
+        nonlocal swept_mid_read
+        if not swept_mid_read:
+            swept_mid_read = True
+            assert kwargs["watermark_id"] == 1
+            # Commit id=2 into metered_spend_hourly on a separate connection
+            # while the reader holds its pinned WAL snapshot.
+            assert writer.sweep_metered_spend_hourly() == 1
+        return real_read_rollup(*args, **kwargs)
+
+    monkeypatch.setattr(api_key_spend, "_read_via_hourly_rollup", sweep_mid_read_hook)
+    # Without BEGIN snapshot pinning, id=2 ($5) would appear in BOTH the newly
+    # swept rollup AND the id > 1 tail, returning $11.00 instead of $6.00!
+    res = read_metered_ledger_spend(["openai"], t_ref, db_path=db_path, account_ref="key:c")
+    assert swept_mid_read
+    assert res is not None
+    assert res.total_usd == pytest.approx(6.0)
+
+    # Next live read after a new write must see updated DB/WAL stat (never stuck
+    # on pre-sweep memo) and include the new $2.00 call cleanly -> $8.00.
+    monkeypatch.setattr(api_key_spend, "_read_via_hourly_rollup", real_read_rollup)
+    _record_snapshot(
+        writer,
+        ts_ms=t_ref - 2 * HOUR_MS,
+        provider="openai",
+        cost_micro=2_000_000,
+        account_ref="key:c",
+    )
+    after_write = read_metered_ledger_spend(["openai"], t_ref, db_path=db_path, account_ref="key:c")
+    assert after_write is not None
+    assert after_write.total_usd == pytest.approx(8.0)
+    writer.close()
+
+    # Case B: Concurrent mid-hour prune runs right after meta is read.
+    prune_db = tmp_path / "concurrent_prune.db"
+    prune_writer = AnalyticsStore(prune_db, retention_days=10)
+    prune_ref = T_REF_ALIGNED
+    prune_now = prune_ref + 30 * 60_000
+    cutoff_ms = prune_now - 10 * UTC_DAY_MS
+    cut_hour = (cutoff_ms // HOUR_MS) * HOUR_MS
+
+    _record_snapshot(
+        prune_writer,
+        ts_ms=cut_hour + 10 * 60_000,  # deleted by prune
+        provider="openai",
+        cost_micro=5_000_000,
+        account_ref="key:cp",
+    )
+    _record_snapshot(
+        prune_writer,
+        ts_ms=cut_hour + 45 * 60_000,  # survives prune
+        provider="openai",
+        cost_micro=2_000_000,
+        account_ref="key:cp",
+    )
+    _record_snapshot(
+        prune_writer,
+        ts_ms=prune_ref - 4 * UTC_DAY_MS + 1_000,
+        provider="openai",
+        cost_micro=3_000_000,
+        account_ref="key:cp",
+    )
+    assert prune_writer.sweep_metered_spend_hourly() == 3
+
+    pruned_mid_read = False
+
+    def prune_mid_read_hook(*args: Any, **kwargs: Any) -> None:
+        nonlocal pruned_mid_read
+        if not pruned_mid_read:
+            pruned_mid_read = True
+            assert kwargs["pruned_through_hour_ms"] == -1
+            assert prune_writer.prune(now_ms=prune_now) == 1
+        return real_read_rollup(*args, **kwargs)
+
+    monkeypatch.setattr(api_key_spend, "_read_via_hourly_rollup", prune_mid_read_hook)
+    in_flight = read_metered_ledger_spend(
+        ["openai"], prune_ref, db_path=prune_db, account_ref="key:cp"
+    )
+    assert pruned_mid_read
+    assert in_flight is not None
+    # Pinned pre-prune snapshot is self-consistent ($5 + $2 + $3 = $10).
+    assert in_flight.total_usd == pytest.approx(10.0)
+    assert in_flight.first_activity_ms == cut_hour + 10 * 60_000
+
+    # Immediate follow-up read observes the post-prune snapshot ($2 + $3 = $5).
+    monkeypatch.setattr(api_key_spend, "_read_via_hourly_rollup", real_read_rollup)
+    post_prune = read_metered_ledger_spend(
+        ["openai"], prune_ref, db_path=prune_db, account_ref="key:cp"
+    )
+    assert post_prune is not None
+    assert post_prune.total_usd == pytest.approx(5.0)
+    assert post_prune.first_activity_ms == cut_hour + 45 * 60_000
+    prune_writer.close()
+
+
+def test_mixed_case_and_padded_provider_and_account_ref_parity(tmp_path: Path) -> None:
+    """Mixed-case/padded ``provider`` (``" OpenAI "``) and ``account_ref``
+    (``" k1 "``) produce bit-exact parity across unswept cold reads, swept
+    rollup reads, 24h/7d/30d boundary slices, unpriced-hour ``narrow_sql``
+    fallbacks, and ``id > watermark_id`` live-tail reads."""
+    db_path = tmp_path / "norm_parity.db"
+    store = AnalyticsStore(db_path, retention_days=40)
+    assert store.sweep_metered_spend_hourly() == 0
+
+    t_ref = T_REF_MID_HOUR
+    interior_ts = t_ref - 3 * UTC_DAY_MS + 10_000
+    with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
+        # Interior hour ($2.00)
+        _insert_call(
+            conn,
+            ts_ms=interior_ts,
+            provider=" OpenAI ",
+            cost_micro=2_000_000,
+            cost_known=1,
+            account_ref=" k1 ",
+        )
+        # 24h boundary hour ($3.00 inside 24h window)
+        _insert_call(
+            conn,
+            ts_ms=t_ref - UTC_DAY_MS + 5_000,
+            provider="OpenAI",
+            cost_micro=3_000_000,
+            cost_known=1,
+            account_ref=" k1 ",
+        )
+        # 7d boundary hour ($4.00 inside 7d window)
+        _insert_call(
+            conn,
+            ts_ms=t_ref - 7 * UTC_DAY_MS + 5_000,
+            provider="OPENAI",
+            cost_micro=4_000_000,
+            cost_known=1,
+            account_ref="k1 ",
+        )
+        # 30d boundary hour ($5.00 inside 30d window)
+        _insert_call(
+            conn,
+            ts_ms=t_ref - 30 * UTC_DAY_MS + 5_000,
+            provider=" openai",
+            cost_micro=5_000_000,
+            cost_known=1,
+            account_ref=" k1",
+        )
+        # Other/blank/NULL account_refs that MUST NOT match account_ref="k1"
+        _insert_call(
+            conn,
+            ts_ms=t_ref - 2 * UTC_DAY_MS,
+            provider="OpenAI",
+            cost_micro=9_000_000,
+            cost_known=1,
+            account_ref=" k2 ",
+        )
+        _insert_call(
+            conn,
+            ts_ms=t_ref - 2 * UTC_DAY_MS + 1_000,
+            provider="OpenAI",
+            cost_micro=7_000_000,
+            cost_known=1,
+            account_ref="   ",
+        )
+        _insert_call(
+            conn,
+            ts_ms=t_ref - 2 * UTC_DAY_MS + 2_000,
+            provider="OpenAI",
+            cost_micro=6_000_000,
+            cost_known=1,
+            account_ref=None,
+        )
+        conn.commit()
+
+    def _assert_all_filters_match() -> None:
+        for ref_arg in ("k1", " k1 ", [" k1 "], None):
+            expected = _reference_raw_read(db_path, ["openai"], t_ref, account_ref=ref_arg)
+            actual = read_metered_ledger_spend(
+                ["openai"], t_ref, db_path=db_path, account_ref=ref_arg
+            )
+            _assert_bit_exact(actual, expected)
+
+    # Stage 1: Unswept cold SQL-aggregate path.
+    _assert_all_filters_match()
+    s1 = read_metered_ledger_spend(["openai"], t_ref, db_path=db_path, account_ref="k1")
+    assert s1 is not None
+    assert s1.total_usd == pytest.approx(14.0)
+    assert s1.last_24h_usd == pytest.approx(3.0)
+    assert s1.last_7d_usd == pytest.approx(9.0)
+    assert s1.last_30d_usd == pytest.approx(14.0)
+
+    # Stage 2: Swept hourly rollup path (interior from rollup + 24h/7d/30d from narrow_sql).
+    assert store.sweep_metered_spend_hourly() == 7
+    _assert_all_filters_match()
+    s2 = read_metered_ledger_spend(["openai"], t_ref, db_path=db_path, account_ref="k1")
+    _assert_bit_exact(s2, s1)
+
+    # Stage 3: Add 1 unpriced call into the $2.00 interior hour and sweep so
+    # that hour triggers ``narrow_sql`` fallback — must NOT drop the $2.00 call!
+    with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
+        _insert_call(
+            conn,
+            ts_ms=interior_ts + 20_000,
+            provider=" OpenAI ",
+            model_id="gpt-4o",
+            cost_micro=0,
+            cost_known=0,
+            account_ref=" k1 ",
+            input_tokens=100_000,
+            output_tokens=20_000,
+        )
+        conn.commit()
+    assert store.sweep_metered_spend_hourly() == 1
+    _assert_all_filters_match()
+    s3 = read_metered_ledger_spend(["openai"], t_ref, db_path=db_path, account_ref="k1")
+    assert s3 is not None and s3.total_usd > 14.0
+
+    # Stage 4: Add 1 unswept live-tail row (id > watermark_id) with mixed-case
+    # provider & padded account_ref — must appear identically via ``tail_sql``.
+    with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
+        _insert_call(
+            conn,
+            ts_ms=t_ref - 4 * HOUR_MS,
+            provider=" OPENAI ",
+            cost_micro=1_500_000,
+            cost_known=1,
+            account_ref=" k1 ",
+        )
+        conn.commit()
+    _assert_all_filters_match()
+    s4 = read_metered_ledger_spend(["openai"], t_ref, db_path=db_path, account_ref="k1")
+    assert s4 is not None
+    assert s4.total_usd == pytest.approx(s3.total_usd + 1.5)
+    assert s4.last_24h_usd == pytest.approx(s3.last_24h_usd + 1.5)
+    store.close()
 
 
 def test_read_metered_ledger_spend_is_strictly_readonly_and_live_memo_invalidates(
