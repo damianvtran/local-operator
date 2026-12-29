@@ -65,6 +65,7 @@ from local_operator.harness.types import (
 )
 from local_operator.i18n.keys import wire_errors_desktop as _wd
 from local_operator.resume import (
+    GOAL_SIDECAR_NAME,
     ORIGIN_AGENT_CONFIG,
     ORIGIN_COMPUTER_COPILOT,
     ORIGIN_SUBAGENT,
@@ -225,6 +226,7 @@ from local_operator.session.page_cache import load_transcript_page
 from local_operator.session.placement import local_placement, read_stamp
 from local_operator.session.restored_rows import record_field
 from local_operator.session.retention import (
+    ATTACHMENT_SIDECAR_FILENAME,
     COMPUTER_SHAPE,
     DESKTOP_MARKER_NAME,
     DESKTOP_PURPOSE_KEY,
@@ -233,6 +235,7 @@ from local_operator.session.retention import (
     read_desktop_shape,
     session_activity,
 )
+from local_operator.session.roster_sidecar import SUBAGENT_ROSTER_SIDECAR
 from local_operator.session.row_clip import (
     bound_history_entries,
     canonical_row_bytes,
@@ -514,6 +517,25 @@ RECONNECT_DWELL_S = 20.0
 #: (enabling zero-snapshot ``delta_resume=1``) while staying evictable under
 #: ``BRIDGE_COUNT`` LRU pressure. Disabled whenever ``RECONNECT_DWELL_S <= 0``.
 PASSIVE_LIVE_DWELL_S = 300.0
+
+#: How many idle cold desktop facades the pool keeps built AHEAD of the next
+#: open (bounded LRU, most-recently-relevant first). A cold facade is the
+#: single largest stage of a cold open's preheader (``facade_ms`` 475-1,170 ms
+#: in the field), so building the likely-next sessions in the background moves
+#: that work off the click. Bounded because each warm facade holds its
+#: restored frontend state; an entry is dropped (and its facade disposed) as
+#: soon as a viewer acquires it, and the oldest is discarded past this cap.
+WARM_FACADE_LIMIT = 4
+
+#: Settle delay before a background prewarm builds: the sidebar list response
+#: and the detaching stream that scheduled it must land first, and the first
+#: paint must stay uncontested.
+WARM_FACADE_DELAY_S = 0.25
+
+#: How long after an interactive ``/events`` open a session still counts as
+#: recently viewed for the after-detach warm rebuild. Covers the reconnect
+#: dwell (``RECONNECT_DWELL_S``) with room for a slow teardown.
+WARM_FACADE_VIEW_WINDOW_S = 120.0
 
 #: Maximum unread journal suffix scanned to bridge a ``[cold_snapshot, bind]``
 #: gap or same-inode append during snapshot assembly.
@@ -2579,6 +2601,9 @@ class _DetachWork:
     disposals: tuple[asyncio.Task[Any], ...]
     attention_task: asyncio.Task[Any] | None
     attention_refresh: asyncio.Task[Any] | None
+    #: Whether this detach may schedule a bounded warm rebuild for a recently
+    #: viewed session (false for a warm-eviction discard: that must not loop).
+    allow_rewarm: bool = False
 
 
 @dataclass(eq=False)
@@ -2753,6 +2778,7 @@ class DesktopSessionBridge:
         executors: Any = None,
         attention_coordinator: AttentionCoordinator | None = None,
         on_computer_escalation: Callable[[dict[str, Any]], None] | None = None,
+        on_facade_detached: Callable[[str], None] | None = None,
     ) -> None:
         self.root, self.session_id, self.cwd = root, session_id, cwd
         # Attention, companion facts and the opening-cut check can outlive their
@@ -2763,6 +2789,21 @@ class DesktopSessionBridge:
         self._open_worker = functools.partial(run_snapshot, executors)
         self._attention_coordinator: AttentionCoordinator | None = attention_coordinator
         self._on_computer_escalation = on_computer_escalation
+        #: Pool hook told when this bridge's facade finishes detaching with
+        #: ``allow_rewarm`` (see ``_DetachWork``). ``None`` for direct bridge
+        #: constructions (tests, reduced apps) — they schedule no prewarm.
+        self._on_facade_detached = on_facade_detached
+        #: Whether the installed cold facade was built AHEAD of a viewer by
+        #: :meth:`prewarm_facade` (so the next acquire must validate it against
+        #: the journal/marker it was built from before serving it).
+        self._facade_prewarmed: bool = False
+        #: The source fingerprint captured when the current facade build
+        #: STARTED (before it read anything). Compared at first real acquire
+        #: so a prewarmed facade can never serve a journal that moved since.
+        self._facade_source_sig: tuple[Any, ...] | None = None
+        #: Set by :meth:`discard_idle_facade` so the detach it triggers (pool
+        #: LRU eviction of a warm entry) never schedules another prewarm.
+        self._warm_discarding: bool = False
         self._refresh_watch_task: asyncio.Task[None] | None = None
         self._refresh_watch_pending: bool = False
         #: A ``resume.SessionRow`` when ANOTHER DEVICE holds this conversation,
@@ -3157,6 +3198,11 @@ class DesktopSessionBridge:
         running = self._facade_task
         if running is not None and not running.done():
             return running
+        # Captured BEFORE the build reads anything: a journal that changes
+        # while the build runs must be seen as a mismatch at the next validate
+        # (never masked), so a prewarmed facade can be rebuilt rather than
+        # serving state that predates the change.
+        self._facade_source_sig = _facade_source_signature(self.root, self.session_id)
         coro = (
             self._ensure_facade(phase_times=phase_times, trace_span=trace_span)
             if phase_times is not None
@@ -3176,6 +3222,64 @@ class DesktopSessionBridge:
 
         task.add_done_callback(settle)
         return task
+
+    async def prewarm_facade(self) -> AttachedSession | None:
+        """Build (or join) this bridge's cold facade ahead of any viewer.
+
+        The AHEAD-OF-TIME half of the F3 prewarm: the heavy work runs where the
+        cold path already runs it (``_ensure_facade`` off the event loop in
+        its own tasks), the single-flight ``_facade_task`` is the SAME task a
+        racing click's ``acquire`` joins via ``_start_facade_build_locked``, so
+        a click during the build never constructs a second facade. This does
+        NOT take a user reference and does NOT bound an owner: a prewarmed
+        facade is the ordinary cold one, only built earlier. ``_facade_prewarmed``
+        marks it so the first real acquire validates the source fingerprint
+        before serving it.
+        """
+        async with self.lock:
+            if self._closing:
+                return None
+            if self.remote is not None:
+                return self.remote
+            running = self._facade_task
+            if running is not None and not running.done():
+                task = running
+            else:
+                self._facade_prewarmed = True
+                task = self._start_facade_build_locked()
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if task.cancelled():
+                # The single-flight build was cancelled by this bridge's own
+                # teardown (close/eviction): not our caller asking to stop, so
+                # the prewarm queue keeps its next candidates.
+                return None
+            raise
+        except Exception:  # noqa: BLE001 — a failed prewarm is just a cold open later
+            logger.debug("facade prewarm failed for %s", self.session_id, exc_info=True)
+            return None
+
+    async def discard_idle_facade(self) -> None:
+        """Drop a prewarmed facade from an idle bridge (pool LRU eviction).
+
+        Runs the same lock-free detach the ordinary teardown uses and marks
+        ``_warm_discarding`` so the detach's completion hook does not schedule
+        another prewarm for the entry just evicted.
+        """
+        detach_task: asyncio.Task[None] | None = None
+        async with self.lock:
+            if self._closing or self.users > 0 or self.dwelling or self.remote is None:
+                return
+            self._facade_prewarmed = False
+            self._warm_discarding = True
+            detach_task = self._start_detach_locked()
+        if detach_task is not None:
+            await asyncio.shield(detach_task)
+
+    def _facade_signature_current(self) -> bool:
+        """Whether the current facade was built from what is on disk NOW."""
+        return self._facade_source_sig == _facade_source_signature(self.root, self.session_id)
 
     def _start_detach_locked(self) -> asyncio.Task[None]:
         """Quiesce the bridge state under the lock and start its teardown task.
@@ -3304,6 +3408,8 @@ class DesktopSessionBridge:
             facade_task: asyncio.Task[AttachedSession] | None = None
             remote: AttachedSession | None = None
             built_facade_here = False
+            warm_hit = False
+            session_missing = False
             async with self.lock:
                 if open_timing is not None:
                     open_timing.bridge_lock_s = time.monotonic() - timing_lock_at
@@ -3319,11 +3425,43 @@ class DesktopSessionBridge:
                 self.users += 1
                 self.touched = time.monotonic()
                 self._cancel_passive_dwell()
+                self._warm_discarding = False
                 built_facade_here = self.remote is None
+                if not built_facade_here and self._facade_prewarmed:
+                    if (
+                        self.remote_row is None
+                        and not (self.root / "sessions" / self.session_id).is_dir()
+                    ):
+                        # EXTERNALLY DELETED: fail closed exactly as the cold
+                        # path's directory re-check does, rather than rebuilding
+                        # an empty facade over the missing directory. Raised
+                        # after the lock so the reference is still released.
+                        self._facade_prewarmed = False
+                        self._start_detach_locked()
+                        session_missing = True
+                    elif self._facade_signature_current():
+                        # PREWARM HIT: the facade built ahead of the click is
+                        # still built from exactly what is on disk now. It is
+                        # claimed by this real open (no longer a warm entry) and
+                        # the open's facade stage is the (microsecond) handoff.
+                        warm_hit = True
+                        self._facade_prewarmed = False
+                    else:
+                        # STALE WARM FACADE: the journal, marker or a folded
+                        # sidecar moved after the prewarm read it. Discard it
+                        # exactly as a teardown would and rebuild cold from
+                        # today's bytes, so the open is byte-identical to a
+                        # cold one (facade_ms real).
+                        self._facade_prewarmed = False
+                        self._start_detach_locked()
+                        remote = None
+                        built_facade_here = True
                 if built_facade_here:
                     # THE FACADE BUILD IS SINGLE-FLIGHT AND RUNS OUTSIDE THIS
                     # LOCK (awaited below): holding the bridge lock across a cold
                     # build made every same-session open wait the whole build.
+                    # A click that races a prewarm JOINS the prewarm's task here.
+                    self._facade_prewarmed = False
                     facade_task = self._start_facade_build_locked(
                         phase_times=phases, trace_span=trace_id
                     )
@@ -3332,16 +3470,28 @@ class DesktopSessionBridge:
                 if phases is not None:
                     phases["lock_held_ms"] = (time.monotonic() - lock_at) * 1000
             try:
+                if session_missing:
+                    raise KeyError("Unknown session")
+                facade_at = time.monotonic() if phases is not None else 0.0
+                timing_facade_at = time.monotonic() if open_timing is not None else 0.0
                 if facade_task is not None:
-                    facade_at = time.monotonic() if phases is not None else 0.0
-                    timing_facade_at = time.monotonic() if open_timing is not None else 0.0
                     remote = await asyncio.shield(facade_task)
                     if phases is not None:
                         phases["facade_ms"] = (time.monotonic() - facade_at) * 1000
                     if open_timing is not None:
                         open_timing.facade_s = time.monotonic() - timing_facade_at
+                elif warm_hit:
+                    # A prewarmed facade answered this open: the build happened
+                    # ahead of the click, so the open's own facade stage is the
+                    # handoff (near zero). The field is still emitted with its
+                    # real near-zero work; a cold build still reports all of it.
+                    if phases is not None:
+                        phases["facade_ms"] = max(0.0, (time.monotonic() - facade_at) * 1000)
+                    if open_timing is not None:
+                        open_timing.facade_s = max(0.0, time.monotonic() - timing_facade_at)
                 assert remote is not None
                 built_cold_here = built_facade_here and bool(getattr(remote, "is_cold", False))
+                warm_cold_here = warm_hit and bool(getattr(remote, "is_cold", False))
                 timing_attach_at = time.monotonic() if (read and open_timing is not None) else 0.0
                 if read:
                     # A SHORT lock section only to register the single-flight
@@ -3405,7 +3555,7 @@ class DesktopSessionBridge:
                         # envelope keep the grace unchanged: a healthy owner's
                         # attach must still land in the first frame.
                         skip_grace = (
-                            built_cold_here
+                            (built_cold_here or warm_cold_here)
                             and self.remote_row is None
                             and not self._local_owner_claim_possible()
                         )
@@ -4547,6 +4697,19 @@ class DesktopSessionBridge:
         self.unsubscribers = []
         remote = self.remote
         self.remote = None
+        # A VIEWED FACADE GOING IDLE IS THE "LAST VIEWED" PREWARM TRIGGER: the
+        # pool is told once the disposal below finishes so it can rebuild a
+        # bounded warm entry for a session the user just switched away from.
+        # A warm-eviction discard (``discard_idle_facade``) sets
+        # ``_warm_discarding``: that detach must not schedule its own rebuild.
+        allow_rewarm = (
+            remote is not None
+            and self.stream_ended_at is not None
+            and not self._warm_discarding
+            and not self._closing
+        )
+        self._warm_discarding = False
+        self._facade_prewarmed = False
         disposals = tuple(self._disposals)
         attention_task = self.attention_task
         self.attention_task = None
@@ -4579,6 +4742,7 @@ class DesktopSessionBridge:
             disposals=disposals,
             attention_task=attention_task,
             attention_refresh=attention_refresh,
+            allow_rewarm=allow_rewarm,
         )
 
     async def _finish_detach(self, work: "_DetachWork") -> None:
@@ -4637,6 +4801,14 @@ class DesktopSessionBridge:
         if work.attention_refresh is not None and work.attention_refresh is not current:
             with contextlib.suppress(BaseException):
                 await work.attention_refresh
+        if work.allow_rewarm:
+            # The facade is fully disposed now, so the bounded warm rebuild the
+            # pool may schedule cannot double-hold it. Best-effort: a hook
+            # failure must never fail a teardown.
+            detached = self._on_facade_detached
+            if detached is not None:
+                with contextlib.suppress(Exception):
+                    detached(self.session_id)
 
     async def close(self, *, terminal_frame: tuple[str, dict[str, Any]] | None = None) -> None:
         self._closing = True
@@ -12321,6 +12493,33 @@ def _stat_sig(path: Path) -> tuple[int, int, int, int] | None:
     return (st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
 
 
+def _facade_source_signature(root: Path, session_id: str) -> tuple[Any, ...]:
+    """Fingerprint of the durable inputs a cold facade is built from.
+
+    The journal's PHYSICAL source (plain file or archive, resolved exactly as
+    the cold reader resolves it) and the desktop marker (birth model selection)
+    are what a change after a prewarm would make the built facade stale:
+    a moved journal invalidates the deferred record/restored roster, a changed
+    marker changes the seeded model. A few stats, no reads, no writes.
+    """
+    directory = root / "sessions" / session_id
+    try:
+        transcript, _codec = compression.transcript_source(directory)
+    except OSError:
+        transcript = directory / TRANSCRIPT_FILENAME
+    return (
+        _stat_sig(transcript),
+        _stat_sig(directory / DESKTOP_MARKER_NAME),
+        # Sidecars AttachedSession.cold folds into the facade state as well
+        # (attachment/goal via ``_cold_goal``, roster via
+        # ``_restore_cold_subagents``); an absent file is a valid state and
+        # stats as ``None`` both times.
+        _stat_sig(directory / ATTACHMENT_SIDECAR_FILENAME),
+        _stat_sig(directory / GOAL_SIDECAR_NAME),
+        _stat_sig(directory / SUBAGENT_ROSTER_SIDECAR),
+    )
+
+
 def _watched_sessions_sig(root: Path, session_ids: Sequence[str]) -> tuple[Any, ...]:
     """Stat signature of each watched session's directory and transcript file."""
     sessions_dir = root / "sessions"
@@ -12436,6 +12635,30 @@ class DesktopSessions:
         self._resident_pins: dict[str, _ResidentPin] = {}
         self._resident_lock = asyncio.Lock()
         self._closed: bool = False
+        #: Bounded LRU of idle cold facades kept built AHEAD of the next open
+        #: (``session_id -> bridge``), most recently warmed last. An entry is
+        #: only a warm CACHE: it holds no user reference, blocks no retirement
+        #: (users/leases/warm tasks are all zero) and is dropped the moment a
+        #: viewer acquires the bridge, a session is forgotten, or the pool
+        #: needs room. Every entry's bridge is also in ``self.bridges``; the
+        #: map is what bounds how many are kept warm and in what order.
+        self._warm_facades: OrderedDict[str, DesktopSessionBridge] = OrderedDict()
+        #: Recently opened interactive ``/events`` sessions, monotonic stamp of
+        #: last view. ``_note_facade_detached`` uses it to decide whether a
+        #: facade that just went idle is worth rebuilding ahead of the next
+        #: click (a recently viewed conversation is the likeliest switch-back).
+        self._recent_views: OrderedDict[str, float] = OrderedDict()
+        #: Pending prewarm session ids, most likely next open first.
+        self._prewarm_candidates: list[str] = []
+        #: The sidebar head ids last listed, remembered while no desktop feed
+        #: is attached (see :meth:`note_listed_sessions`).
+        self._listed_ids: tuple[str, ...] = ()
+        #: The single background prewarm queue task and its settle timer.
+        self._prewarm_task: asyncio.Task[None] | None = None
+        self._prewarm_timer: asyncio.TimerHandle | None = None
+        #: Idle-facade discards triggered by warm-LRU eviction, tracked so
+        #: ``close`` awaits them and nothing drops a task mid-flight.
+        self._warm_disposals: set[asyncio.Task[None]] = set()
 
     def bump_list_epoch(self) -> int:
         """Advance the write epoch so subsequent ``list()`` calls never join pre-write scans."""
@@ -15017,6 +15240,7 @@ class DesktopSessions:
             return None
         victim = min(idle, key=lambda b: b.touched)
         del self.bridges[victim.session_id]
+        self._warm_facades.pop(victim.session_id, None)
         return victim
 
     def _retire_bridge(self, victim: DesktopSessionBridge) -> None:
@@ -15616,6 +15840,258 @@ class DesktopSessions:
         async with self.lock:
             return self.bridges.get(session_id)
 
+    def note_viewed(self, session_id: str) -> None:
+        """Record that a viewer opened ``session_id``'s stream (last viewed).
+
+        Loop-only, no lock and no await: the map is a small bounded recency
+        list read by ``_note_facade_detached`` after a view ends. Loop-only
+        mutation never crosses an await, so no lock is needed.
+        """
+        if self._closed:
+            return
+        self._recent_views[session_id] = time.monotonic()
+        self._recent_views.move_to_end(session_id)
+        while len(self._recent_views) > 64:
+            self._recent_views.popitem(last=False)
+
+    def note_listed_sessions(self, session_ids: Sequence[str]) -> None:
+        """Remember the sidebar head's local ids for a later prewarm.
+
+        Called by the list route when no desktop feed is attached yet (a bare
+        API/CLI read, or the app's list arriving before its feed): a read must
+        not start heavy background work or its cold-cache writes for a surface
+        nobody has opened. :meth:`activate_listed_facade_prewarm` consumes the
+        remembered ids the moment a desktop feed subscribes — whichever of the
+        list or the feed arrives first, the head is warmed once both exist.
+        """
+        if self._closed:
+            return
+        clean: list[str] = []
+        seen: set[str] = set()
+        for raw in session_ids:
+            if not isinstance(raw, str) or raw in seen or not SESSION_ID.fullmatch(raw):
+                continue
+            seen.add(raw)
+            clean.append(raw)
+            if len(clean) >= WARM_FACADE_LIMIT:
+                break
+        self._listed_ids = tuple(clean)
+
+    def activate_listed_facade_prewarm(self) -> None:
+        """Queue the remembered sidebar head now that a desktop feed exists."""
+        listed = self._listed_ids
+        self._listed_ids = ()
+        if listed:
+            self.schedule_facade_prewarm(listed)
+
+    def schedule_facade_prewarm(
+        self,
+        session_ids: Sequence[str],
+        *,
+        delay_s: float | None = None,
+    ) -> None:
+        """Queue bounded AHEAD-OF-TIME cold facade builds for likely next opens.
+
+        The sidebar list calls this with its head rows (most-recently-active
+        first) and a detaching, recently viewed bridge calls it with its own
+        session. Builds run one at a time on the event loop in the same
+        offloading lanes the cold path uses (``_ensure_facade``), bounded by
+        ``WARM_FACADE_LIMIT`` and deferred ``WARM_FACADE_DELAY_S`` so neither
+        the list response nor the first paint competes with them. A session
+        already resident or being viewed is skipped by the queue.
+        """
+        if self._closed or self.retiring_probe():
+            return
+        fresh: list[str] = []
+        seen: set[str] = set()
+        for raw in session_ids:
+            if not isinstance(raw, str) or raw in seen or not SESSION_ID.fullmatch(raw):
+                continue
+            seen.add(raw)
+            fresh.append(raw)
+            if len(fresh) >= WARM_FACADE_LIMIT:
+                break
+        if not fresh:
+            return
+        merged = fresh + [sid for sid in self._prewarm_candidates if sid not in seen]
+        self._prewarm_candidates = merged[: WARM_FACADE_LIMIT * 2]
+        if self._prewarm_task is not None and not self._prewarm_task.done():
+            return
+        if self._prewarm_timer is not None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        delay = WARM_FACADE_DELAY_S if delay_s is None else max(0.0, delay_s)
+        self._prewarm_timer = loop.call_later(delay, self._start_facade_prewarm_task)
+
+    def _start_facade_prewarm_task(self) -> None:
+        self._prewarm_timer = None
+        if self._closed or self.retiring_probe() or not self._prewarm_candidates:
+            return
+        if self._prewarm_task is not None and not self._prewarm_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._prewarm_task = loop.create_task(self._run_facade_prewarm())
+
+    async def _run_facade_prewarm(self) -> None:
+        """Build queued cold facades one at a time, largest-likelihood first."""
+        try:
+            while self._prewarm_candidates:
+                if self._closed or self.retiring_probe():
+                    return
+                session_id = self._prewarm_candidates.pop(0)
+                self._prune_warm_facades()
+                bridge = self.bridges.get(session_id)
+                if bridge is not None and (
+                    bridge.remote is not None
+                    or bridge._facade_task is not None
+                    or bridge.users > 0
+                    or bridge.dwelling
+                    or bridge._closing
+                ):
+                    continue
+                if session_id in self._warm_facades or session_id in self.drafts:
+                    continue
+                # At the cap this STILL builds: ``_register_warm_facade`` drops
+                # the oldest entry before inserting this one, which is what
+                # lets a new sidebar head or a last-viewed re-warm replace an
+                # old warm entry instead of being dropped by the queue.
+                await self.prewarm_facade(session_id)
+                # Yield to foreground work between cold builds: each one is a
+                # journal parse and state synthesis that must never run
+                # back-to-back against a click or a stream frame.
+                await asyncio.sleep(0)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 — a warm-up must never be the failure
+            logger.debug("desktop facade prewarm queue failed", exc_info=True)
+        finally:
+            if self._prewarm_task is asyncio.current_task():
+                self._prewarm_task = None
+
+    async def prewarm_facade(self, session_id: str) -> bool:
+        """Build and keep an idle cold facade for ``session_id`` in the warm LRU.
+
+        Returns True only when a warm entry was registered. Never raises and
+        changes no user-visible state: an unknown/refused session, a retiring
+        daemon, a draft, a peer conversation or a failed build is simply no
+        work for a background optimization. The build goes through the SAME
+        door (``session``) and the SAME single-flight task a click would join,
+        under a handout so pool eviction cannot take the bridge mid-build.
+        """
+        if self._closed or self.retiring_probe() or not SESSION_ID.fullmatch(session_id):
+            return False
+        if session_id in self.drafts:
+            return False
+        bridge: DesktopSessionBridge | None = None
+        try:
+            async with self.session(session_id, prewarm=True) as opened:
+                bridge = opened
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 — a prewarm failure is just a cold open later
+            logger.debug("desktop facade prewarm failed for %s", session_id, exc_info=True)
+            return False
+        if bridge is None:
+            return False
+        return self._register_warm_facade(session_id, bridge)
+
+    def _register_warm_facade(self, session_id: str, bridge: DesktopSessionBridge) -> bool:
+        """Record ``bridge`` as an idle warm facade, enforcing the LRU bound."""
+        if self._closed or self.retiring_probe():
+            return False
+        if self.bridges.get(session_id) is not bridge:
+            return False
+        if (
+            bridge.remote is None
+            or bridge.users > 0
+            or bridge.dwelling
+            or bridge._closing
+            or not bridge._facade_prewarmed
+        ):
+            return False
+        self._prune_warm_facades()
+        if session_id in self._warm_facades:
+            self._warm_facades.move_to_end(session_id)
+        else:
+            while len(self._warm_facades) >= WARM_FACADE_LIMIT:
+                self._drop_oldest_warm_facade()
+                if len(self._warm_facades) >= WARM_FACADE_LIMIT:
+                    return False
+            self._warm_facades[session_id] = bridge
+        bridge.touched = time.monotonic()
+        return True
+
+    def _prune_warm_facades(self) -> None:
+        """Drop warm entries that are no longer idle warm facades."""
+        for sid in list(self._warm_facades):
+            bridge = self._warm_facades[sid]
+            if (
+                self.bridges.get(sid) is not bridge
+                or bridge.remote is None
+                or bridge.users > 0
+                or bridge.dwelling
+                or bridge._closing
+                or not bridge._facade_prewarmed
+            ):
+                self._warm_facades.pop(sid, None)
+
+    def _drop_oldest_warm_facade(self) -> None:
+        if not self._warm_facades:
+            return
+        _sid, bridge = self._warm_facades.popitem(last=False)
+        self._discard_warm_bridge(bridge)
+
+    def _discard_warm_bridge(self, bridge: DesktopSessionBridge) -> None:
+        """Dispose an evicted warm entry's facade without closing its bridge.
+
+        The bridge stays in ``self.bridges`` (an idle, evictable shell that
+        still remembers its resolved cwd), so the next open of that session
+        pays neither a locate nor a close/reopen round trip — only the cold
+        build it would have paid anyway.
+        """
+        if bridge.users > 0 or bridge.dwelling or bridge._closing:
+            return
+        try:
+            task = asyncio.create_task(bridge.discard_idle_facade())
+        except RuntimeError:
+            return
+
+        def settled(done: asyncio.Task[None]) -> None:
+            self._warm_disposals.discard(done)
+            if not done.cancelled():
+                done.exception()
+
+        self._warm_disposals.add(task)
+        task.add_done_callback(settled)
+
+    def _note_facade_detached(self, session_id: str) -> None:
+        """Rebuild a bounded warm facade for a recently viewed session gone idle.
+
+        Called by the bridge once a facade that a real viewer had opened has
+        finished detaching (dwell expiry or idle release). Only recent views
+        qualify (``WARM_FACADE_VIEW_WINDOW_S``); a session the user left long
+        ago, or one gone from the pool, is left cold.
+        """
+        if self._closed or self.retiring_probe():
+            return
+        if session_id not in self.bridges:
+            # Forgotten or evicted: rebuilding would resurrect a bridge the
+            # pool let go of (the reason forget pops ``_recent_views`` too).
+            return
+        viewed_at = self._recent_views.get(session_id)
+        if viewed_at is None:
+            return
+        if (time.monotonic() - viewed_at) > WARM_FACADE_VIEW_WINDOW_S:
+            self._recent_views.pop(session_id, None)
+            return
+        self.schedule_facade_prewarm([session_id])
+
     @contextlib.asynccontextmanager
     async def session(
         self,
@@ -15625,6 +16101,7 @@ class DesktopSessions:
         allow_draft: bool = False,
         control_only: bool = False,
         join_warm: bool = False,
+        prewarm: bool = False,
         ingress_trace: open_trace.DesktopEventsIngressTrace | None = None,
         interactive_open: bool = False,
         timing: OpenFrameTiming | None = None,
@@ -15634,6 +16111,11 @@ class DesktopSessions:
         ``control_only`` skips only display attachment at acquisition, not
         lookup, draft exclusion, retirement, or the bridge reference lifetime.
         The durable ask transport authenticates separately against its owner.
+
+        ``prewarm`` is the pool's AHEAD-OF-TIME cold facade build (F3): same
+        door, same single-flight build task a real open joins, but it takes no
+        user reference (no ``acquire``/``release``) and skips peer sessions.
+        Callers want :meth:`DesktopSessions.prewarm_facade`, not this directly.
 
         ``read`` says the caller is READING state (``snapshot``, ``history``,
         ``events``, the ``/watch`` presence beat), and it is threaded down to
@@ -15730,7 +16212,7 @@ class DesktopSessions:
         # read that would cold-build yields to an /events open's first frame.
         # Keyed on ``interactive_open`` -- the flag the /events route passes --
         # never on ``ingress_trace``, which exists only when tracing is on.
-        if read and not interactive_open:
+        if (read or prewarm) and not interactive_open:
             await self._yield_to_interactive_opens(session_id)
         bridge: DesktopSessionBridge | None = None
         flight: asyncio.Task[_LocatedSession] | None = None
@@ -15811,16 +16293,37 @@ class DesktopSessions:
                     # Refused below, where the owed close can run outside this lock.
                     pass
                 elif bridge is not None:
-                    # Asked on the WARM path too, and that is not redundancy: the cache
-                    # is a cache of the same door, so without this a refusal would be
-                    # one a client could walk past by never having gone cold.
-                    self.assert_admitting()
-                    if bridge.remote_row is not None:
-                        # This is a new ID-only admission, not a continuation
-                        # of the stream already bound to the resident bridge.
-                        flight = self._locate_flight(
-                            session_id, functools.partial(self._locate, session_id)
-                        )
+                    if (
+                        bridge.draft is None
+                        and bridge.remote_row is None
+                        and bridge.remote is None
+                        and not (self.root / "sessions" / session_id).is_dir()
+                    ):
+                        # A RESIDENT SHELL WHOSE DIRECTORY IS GONE: an external
+                        # delete (another process, the temporary sweep) must
+                        # fail closed like the cold locate path's re-check,
+                        # never rebuild an empty facade over the gap. Dropped
+                        # here and closed outside the lock (``doomed``'s rule).
+                        self.bridges.pop(session_id, None)
+                        self._locate_flights.pop(session_id, None)
+                        self._warm_facades.pop(session_id, None)
+                        self._recent_views.pop(session_id, None)
+                        self._prewarm_candidates = [
+                            sid for sid in self._prewarm_candidates if sid != session_id
+                        ]
+                        doomed, bridge = bridge, None
+                    else:
+                        # Asked on the WARM path too, and that is not redundancy: the
+                        # cache is a cache of the same door, so without this a refusal
+                        # would be one a client could walk past by never having gone
+                        # cold.
+                        self.assert_admitting()
+                        if bridge.remote_row is not None:
+                            # This is a new ID-only admission, not a continuation
+                            # of the stream already bound to the resident bridge.
+                            flight = self._locate_flight(
+                                session_id, functools.partial(self._locate, session_id)
+                            )
                 elif draft is not None:
                     # THE DRAFT'S OWN BUILD, under the pool lock and with no I/O
                     # at all: mint writes no directory, and once the engage has
@@ -15846,6 +16349,7 @@ class DesktopSessions:
                         executors=self._executors,
                         attention_coordinator=self.attention_coordinator,
                         on_computer_escalation=self._schedule_computer_escalation_announce,
+                        on_facade_detached=self._note_facade_detached,
                     )
                     self.bridges[session_id] = bridge
                 else:
@@ -15969,6 +16473,7 @@ class DesktopSessions:
                                 executors=self._executors,
                                 attention_coordinator=self.attention_coordinator,
                                 on_computer_escalation=self._schedule_computer_escalation_announce,
+                                on_facade_detached=self._note_facade_detached,
                             )
                             self.bridges[session_id] = bridge
             assert bridge is not None  # resolved above: either found or built
@@ -15984,7 +16489,14 @@ class DesktopSessions:
             if timing is not None:
                 timing.locate_s = time.monotonic() - locate_at
             with open_io.use_worker(worker):
-                if ingress_trace is not None:
+                if prewarm:
+                    # Build (or join) the cold facade without taking a user
+                    # reference or dialling an owner. Skipped for a peer
+                    # conversation: its facade is a different, network-bound
+                    # seam and not the local journal parse this warms.
+                    if bridge.remote_row is None:
+                        await bridge.prewarm_facade()
+                elif ingress_trace is not None:
                     await bridge.acquire(
                         read=read,
                         control_only=control_only,
@@ -16003,6 +16515,10 @@ class DesktopSessions:
             # acquire/release maintain) is what says whether anyone is using it.
             if taken:
                 self._end_handout(session_id)
+            # A warm entry is consumed by this open (users > 0) or invalidated
+            # by its failure (facade discarded/None): drop it here instead of
+            # leaving it counted against the LRU until the next prune.
+            self._prune_warm_facades()
             if evicted is not None:
                 # AFTER THE POOL LOCK, AND NOT ONE LINE EARLIER. ``close()``
                 # awaits the bridge's own lock and the owner connection's
@@ -16041,8 +16557,9 @@ class DesktopSessions:
                 await self._bound_retiring()
             yield bridge
         finally:
-            with CancelScope(shield=True):
-                await bridge.release()
+            if not prewarm:
+                with CancelScope(shield=True):
+                    await bridge.release()
 
     def _checkpoint_row(self, session_id: str) -> SessionRow | None:
         """The manifest's placement, without the door's unused cwd reconstruction.
@@ -16434,6 +16951,9 @@ class DesktopSessions:
         place would hand its answer to a later caller.
         """
         await self._unpin_resident_session(session_id)
+        self._warm_facades.pop(session_id, None)
+        self._recent_views.pop(session_id, None)
+        self._prewarm_candidates = [sid for sid in self._prewarm_candidates if sid != session_id]
         async with self.lock:
             bridge = self.bridges.pop(session_id, None)
             self._locate_flights.pop(session_id, None)
@@ -16472,6 +16992,24 @@ class DesktopSessions:
 
     async def close(self) -> None:
         self._closed = True
+        timer = self._prewarm_timer
+        self._prewarm_timer = None
+        if timer is not None:
+            timer.cancel()
+        self._prewarm_candidates.clear()
+        self._listed_ids = ()
+        self._warm_facades.clear()
+        self._recent_views.clear()
+        prewarm_task = self._prewarm_task
+        self._prewarm_task = None
+        if prewarm_task is not None and prewarm_task is not asyncio.current_task():
+            prewarm_task.cancel()
+            with contextlib.suppress(BaseException):
+                await prewarm_task
+        disposals = list(self._warm_disposals)
+        self._warm_disposals.clear()
+        if disposals:
+            await asyncio.gather(*disposals, return_exceptions=True)
         async with self._resident_lock:
             pins = list(self._resident_pins.values())
             self._resident_pins.clear()
