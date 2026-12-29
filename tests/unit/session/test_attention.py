@@ -2782,3 +2782,101 @@ def test_snapshot_cache_compaction_preserves_cached_heads_with_zero_flush(
     finally:
         store.close()
         close_read_cache(db_path)
+
+
+def test_snapshot_cache_invalidates_on_same_inode_rebuild_and_read_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Triple defense against Linux ext4/tmpfs inode reuse on unlink+recreate:
+    1) RO read ``sqlite3.Error`` drops the cached snapshot entry;
+    2) ``_connect()`` fresh ``_create_schema`` drops any prior cached entry;
+    3) ``head_token`` mismatch detects silent external same-inode rebuilds even
+       when ``(inode_pair, schema_version, revision)`` collide identically."""
+    from local_operator.session import attention as attn_mod
+    from local_operator.session.attention import close_read_cache
+
+    db_path = tmp_path / "attention.db"
+    path_key = os.path.abspath(os.fspath(db_path))
+    store = AttentionStore(db_path)
+    # Simulate Linux ext4/tmpfs reusing the exact same (st_dev, st_ino) after unlink+recreate.
+    monkeypatch.setattr(AttentionStore, "_stat_inode_pair", lambda self: (1, 1))
+    try:
+        tok_1 = str(uuid.uuid4())
+        store.publish("conv/a", tok_1, "anc-1", "complete")
+        s1 = store.state_many(["conv/a"])
+        assert s1["conv/a"]["completion_token"] == tok_1
+        assert path_key in attn_mod._SNAPSHOT_CACHE
+
+        # Defense 1: DB error during RO read drops cached entry before re-raising.
+        with closing(sqlite3.connect(str(db_path))) as bad:
+            bad.execute("DROP TABLE completions")
+            bad.commit()
+        with pytest.raises(sqlite3.Error):
+            store.state_many(["conv/a"])
+        assert path_key not in attn_mod._SNAPSHOT_CACHE
+
+        # Re-seed and warm cache at revision (1, 0, 0) on same constant inode (1, 1).
+        for suffix in ("", "-wal", "-shm"):
+            Path(f"{db_path}{suffix}").unlink(missing_ok=True)
+        tok_2 = str(uuid.uuid4())
+        store.publish("conv/a", tok_2, "anc-2", "complete")
+        s2 = store.state_many(["conv/a"])
+        assert s2["conv/a"]["completion_token"] == tok_2
+        assert path_key in attn_mod._SNAPSHOT_CACHE
+
+        # Defense 2: Unlink + recreate via AttentionStore._connect() drops cache immediately
+        # even with identical (inode_pair, schema_version, revision == (1, 0, 0)).
+        for suffix in ("", "-wal", "-shm"):
+            Path(f"{db_path}{suffix}").unlink(missing_ok=True)
+        tok_3 = str(uuid.uuid4())
+        store.publish("conv/a", tok_3, "anc-3", "complete")
+        s3 = store.state_many(["conv/a"])
+        assert s3["conv/a"]["completion_token"] == tok_3
+
+        # Defense 3: Silent external raw SQLite rebuild (NO read error, NO AttentionStore._connect!)
+        # colliding on (inode_pair=(1,1), schema_version, revision=(1,0,0)).
+        schema_sql_rows = []
+        with closing(sqlite3.connect(str(db_path))) as src:
+            schema_sql_rows = [
+                row[0]
+                for row in src.execute(
+                    "SELECT sql FROM sqlite_master "
+                    "WHERE sql IS NOT NULL AND name != 'sqlite_sequence' ORDER BY rowid"
+                ).fetchall()
+            ]
+        for suffix in ("", "-wal", "-shm"):
+            Path(f"{db_path}{suffix}").unlink(missing_ok=True)
+        tok_4 = str(uuid.uuid4())
+        with closing(sqlite3.connect(str(db_path))) as ext:
+            for stmt in schema_sql_rows:
+                ext.execute(stmt)
+            ext.execute(
+                "INSERT INTO completions(conversation, token, anchor, kind) "
+                "VALUES ('conv/a', ?, 'anc-4', 'complete')",
+                (tok_4,),
+            )
+            ext.commit()
+        s4 = store.state_many(["conv/a"])
+        assert s4["conv/a"]["completion_token"] == tok_4
+        assert s4["conv/a"]["anchor_id"] == "anc-4"
+
+        # Defense 3b: Silent external rebuild colliding on max_seq=1 with higher sum_ack=1.
+        for suffix in ("", "-wal", "-shm"):
+            Path(f"{db_path}{suffix}").unlink(missing_ok=True)
+        tok_5 = str(uuid.uuid4())
+        with closing(sqlite3.connect(str(db_path))) as ext:
+            for stmt in schema_sql_rows:
+                ext.execute(stmt)
+            ext.execute(
+                "INSERT INTO completions(conversation, token, anchor, kind) "
+                "VALUES ('conv/a', ?, 'anc-5', 'complete')",
+                (tok_5,),
+            )
+            ext.execute("INSERT INTO receipts(conversation, acknowledged) VALUES ('conv/a', 1)")
+            ext.commit()
+        s5 = store.state_many(["conv/a"])
+        assert s5["conv/a"]["completion_token"] == tok_5
+        assert s5["conv/a"]["unseen"] is False
+    finally:
+        store.close()
+        close_read_cache(db_path)
