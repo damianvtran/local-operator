@@ -3414,6 +3414,7 @@ class DesktopSessionBridge:
             if task is not None and task is not asyncio.current_task():
                 task.cancel()
         self._settle_replace_pending = False
+        self._cancel_frontend_drain()
         self._wire_inflight = None
         self._order_pending.clear()
         self.attention, self.attention_poll_key = {}, None
@@ -3887,6 +3888,10 @@ class DesktopSessionBridge:
         # from a pool entry a later open has rebuilt, and assert presence for a
         # viewer nobody can reach. `close()` routes through here too.
         self._cancel_dwells()
+        cancelled_frontend_drain = self._cancel_frontend_drain()
+        if cancelled_frontend_drain is not None:
+            with contextlib.suppress(BaseException):
+                await cancelled_frontend_drain
         passive_task = self._passive_dwell_task
         self._passive_dwell_task = None
         self._passive_dwell_until = 0.0
@@ -3999,6 +4004,7 @@ class DesktopSessionBridge:
 
     async def close(self, *, terminal_frame: tuple[str, dict[str, Any]] | None = None) -> None:
         self._closing = True
+        cancelled_frontend_drain = self._cancel_frontend_drain()
         self._order_pending.clear()
         if self._order_correction is not None:
             self._order_correction.cancel()
@@ -4020,6 +4026,9 @@ class DesktopSessionBridge:
         for sub in self.subscribers.values():
             self._disconnect(sub, terminal=encoded_terminal)
         self._cancel_dwells()
+        if cancelled_frontend_drain is not None:
+            with contextlib.suppress(BaseException):
+                await cancelled_frontend_drain
         async with self.lock:
             await self._detach()
 
@@ -4974,7 +4983,26 @@ class DesktopSessionBridge:
     #: so large rosters never stall MainThread while preserving frame ordering.
     _FRONTEND_OFFLOAD_JOB_THRESHOLD = 32
 
+    def _cancel_frontend_drain(self) -> asyncio.Task[None] | None:
+        """Clear queued frontend rollovers and cancel any active drain task."""
+        pending: deque[Any] | None = getattr(self, "_frontend_pending", None)
+        if pending is not None:
+            pending.clear()
+        task: asyncio.Task[None] | None = getattr(self, "_frontend_drain_task", None)
+        self._frontend_drain_task = None
+        if task is not None and not task.done():
+            try:
+                current = asyncio.current_task()
+            except RuntimeError:
+                current = None
+            if task is not current:
+                task.cancel()
+                return task
+        return None
+
     def _frontend(self, update: FrontendUpdate) -> None:
+        if self._closing:
+            return
         # Keep the runtime's field deltas, not a full snapshot per streamed token.
         # Large roster/usage fields still pass through the shared wire budget; the
         # two trajectory fields below are the exception and are handled there.
@@ -4991,9 +5019,9 @@ class DesktopSessionBridge:
             and isinstance(raw_jobs, (list, tuple))
             and len(raw_jobs) > self._FRONTEND_OFFLOAD_JOB_THRESHOLD
         )
-        pending: deque[tuple[FrontendUpdate, dict[str, Any], frozenset[str], Any, bool]] | None = (
-            getattr(self, "_frontend_pending", None)
-        )
+        pending: (
+            deque[tuple[FrontendUpdate, dict[str, Any], frozenset[str], Any, bool, str]] | None
+        ) = getattr(self, "_frontend_pending", None)
         drain_task: asyncio.Task[None] | None = getattr(self, "_frontend_drain_task", None)
         has_queued = bool(pending) or (drain_task is not None and not drain_task.done())
         if is_large_rollover or has_queued:
@@ -5006,7 +5034,16 @@ class DesktopSessionBridge:
                 if pending is None:
                     pending = deque()
                     self._frontend_pending = pending
-                pending.append((update, cold_fields, watched_jobs, wire_capture, is_large_rollover))
+                pending.append(
+                    (
+                        update,
+                        cold_fields,
+                        watched_jobs,
+                        wire_capture,
+                        is_large_rollover,
+                        self.epoch,
+                    )
+                )
                 if drain_task is None or drain_task.done():
                     self._frontend_drain_task = loop.create_task(self._drain_frontend_updates())
                 return
@@ -5147,37 +5184,54 @@ class DesktopSessionBridge:
             )
 
     async def _drain_frontend_updates(self) -> None:
-        pending: deque[tuple[FrontendUpdate, dict[str, Any], frozenset[str], Any, bool]] | None = (
-            getattr(self, "_frontend_pending", None)
-        )
-        while pending:
-            update, cold_fields, watched_jobs, wire_capture, off_loop = pending.popleft()
-            try:
-                if off_loop:
-                    payload = await run_snapshot(
-                        self._executors,
-                        self._build_frontend_payload,
-                        update,
-                        cold_fields=cold_fields,
-                        watched_jobs=watched_jobs,
-                        wire_capture=wire_capture,
-                    )
-                else:
-                    payload = self._build_frontend_payload(
-                        update,
-                        cold_fields=cold_fields,
-                        watched_jobs=watched_jobs,
-                        wire_capture=None,
-                    )
-                self._emit_frontend_payload(payload)
-            except asyncio.CancelledError:
-                raise
-            except Exception:  # noqa: BLE001 — one bad update must not stall later frames
-                logger.warning(
-                    "desktop bridge failed to publish frontend update for %s",
-                    self.session_id,
-                    exc_info=True,
+        pending: (
+            deque[tuple[FrontendUpdate, dict[str, Any], frozenset[str], Any, bool, str]] | None
+        ) = getattr(self, "_frontend_pending", None)
+        current = asyncio.current_task()
+        try:
+            while pending:
+                if self._closing:
+                    pending.clear()
+                    break
+                update, cold_fields, watched_jobs, wire_capture, off_loop, item_epoch = (
+                    pending.popleft()
                 )
+                if item_epoch != self.epoch:
+                    continue
+                try:
+                    if off_loop:
+                        payload = await run_snapshot(
+                            self._executors,
+                            self._build_frontend_payload,
+                            update,
+                            cold_fields=cold_fields,
+                            watched_jobs=watched_jobs,
+                            wire_capture=wire_capture,
+                        )
+                    else:
+                        payload = self._build_frontend_payload(
+                            update,
+                            cold_fields=cold_fields,
+                            watched_jobs=watched_jobs,
+                            wire_capture=None,
+                        )
+                    if self._closing:
+                        pending.clear()
+                        break
+                    if item_epoch != self.epoch:
+                        continue
+                    self._emit_frontend_payload(payload)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:  # noqa: BLE001 — one bad update must not stall later frames
+                    logger.warning(
+                        "desktop bridge failed to publish frontend update for %s",
+                        self.session_id,
+                        exc_info=True,
+                    )
+        finally:
+            if getattr(self, "_frontend_drain_task", None) is current:
+                self._frontend_drain_task = None
 
     async def refresh_attention(self) -> dict[str, Any]:
         state = await self._read_attention()

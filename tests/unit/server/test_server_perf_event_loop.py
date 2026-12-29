@@ -653,6 +653,277 @@ async def test_frontend_skips_state_snapshot_when_job_deltas_present_and_offload
 
 
 @pytest.mark.asyncio
+async def test_frontend_drain_cancelled_on_close_never_advances_past_terminal_frame(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Closing a bridge mid-rollover cancels _frontend_drain_task and freezes sequence."""
+    jobs = freeze_raw_jobs(
+        [
+            {"id": f"j-{i}", "type": "subagent", "status": "running", "description": f"job {i}"}
+            for i in range(40)
+        ]
+    )
+    state = FrontendSessionState(
+        session_id="s-close", epoch="ep-close", sequence=1, jobs=list(jobs)
+    )
+
+    class FakeRemote:
+        is_cold = False
+        verified_at = 1.0
+        cold_reason = None
+        attaching = False
+        frontend_state = state
+
+        def frontend_state_reference(self) -> tuple[Any, FrontendSessionState]:
+            return None, state
+
+        async def dispose(self) -> None:
+            return None
+
+    executors = ServerExecutors()
+    worker_entered = threading.Event()
+    release_worker = threading.Event()
+    try:
+        bridge = desktop_sessions_utils.DesktopSessionBridge(
+            tmp_path,
+            "s-close",
+            cwd=str(tmp_path),
+            retiring=lambda: False,
+            executors=executors,
+        )
+        bridge.remote = FakeRemote()  # type: ignore[assignment]
+        published: list[tuple[str, dict[str, Any]]] = []
+        orig_publish = bridge.publish
+        orig_build = bridge._build_frontend_payload
+
+        def _spy_publish(kind: str, payload: dict[str, Any], **kw: Any) -> None:
+            published.append((kind, payload))
+            orig_publish(kind, payload, **kw)
+
+        def _slow_build(update: FrontendUpdate, **kwargs: Any) -> dict[str, Any]:
+            worker_entered.set()
+            release_worker.wait(timeout=5.0)
+            return orig_build(update, **kwargs)
+
+        monkeypatch.setattr(bridge, "publish", _spy_publish)
+        monkeypatch.setattr(bridge, "_build_frontend_payload", _slow_build)
+
+        bridge._frontend(
+            FrontendUpdate(
+                epoch="ep-close",
+                sequence=2,
+                changes={"jobs": [_job_summary(job) for job in jobs]},
+            )
+        )
+        drain_task = getattr(bridge, "_frontend_drain_task", None)
+        assert drain_task is not None
+        assert await asyncio.to_thread(worker_entered.wait, 5.0)
+
+        await bridge.close(terminal_frame=("session.deleted", {"session_id": "s-close"}))
+        assert bridge._closing is True
+        assert getattr(bridge, "_frontend_drain_task", None) is None
+        assert drain_task.done()
+        assert bridge.sequence == 1
+
+        # Let the worker thread finish and yield to the loop; stale frame must not emit.
+        release_worker.set()
+        await asyncio.sleep(0.05)
+        assert published == []
+        assert bridge.sequence == 1
+
+        # Calling _frontend after close is a silent no-op and spawns no task.
+        bridge._frontend(
+            FrontendUpdate(
+                epoch="ep-close",
+                sequence=3,
+                changes={"jobs": [_job_summary(job) for job in jobs]},
+            )
+        )
+        assert getattr(bridge, "_frontend_drain_task", None) is None
+        assert published == []
+        assert bridge.sequence == 1
+    finally:
+        release_worker.set()
+        executors.shutdown(wait=True, cancel_futures=True)
+
+
+@pytest.mark.asyncio
+async def test_frontend_drain_drops_stale_epoch_frames_on_detach_and_epoch_rotation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """_detach(), _forget_remote_view(), and epoch rotation never leak epoch-A into epoch-B."""
+    jobs = freeze_raw_jobs(
+        [
+            {"id": f"j-{i}", "type": "subagent", "status": "running", "description": f"job {i}"}
+            for i in range(40)
+        ]
+    )
+    state = FrontendSessionState(session_id="s-epoch", epoch="ep-a", sequence=1, jobs=list(jobs))
+
+    class FakeRemote:
+        is_cold = False
+        verified_at = 1.0
+        cold_reason = None
+        attaching = False
+        frontend_state = state
+
+        def frontend_state_reference(self) -> tuple[Any, FrontendSessionState]:
+            return None, state
+
+        async def dispose(self) -> None:
+            return None
+
+    executors = ServerExecutors()
+    try:
+        # Case A: _detach() cancels in-flight rollover + clears queued follow-up.
+        worker_entered = threading.Event()
+        release_worker = threading.Event()
+        bridge = desktop_sessions_utils.DesktopSessionBridge(
+            tmp_path,
+            "s-epoch-detach",
+            cwd=str(tmp_path),
+            retiring=lambda: False,
+            executors=executors,
+        )
+        bridge.remote = FakeRemote()  # type: ignore[assignment]
+        bridge.epoch = "epoch-A"
+        published: list[tuple[str, int]] = []
+        orig_build = bridge._build_frontend_payload
+
+        def _slow_build(update: FrontendUpdate, **kwargs: Any) -> dict[str, Any]:
+            if kwargs.get("wire_capture") is not None:
+                worker_entered.set()
+                release_worker.wait(timeout=5.0)
+            return orig_build(update, **kwargs)
+
+        monkeypatch.setattr(bridge, "_build_frontend_payload", _slow_build)
+        monkeypatch.setattr(
+            bridge,
+            "publish",
+            lambda kind, payload, **kw: published.append((bridge.epoch, payload["sequence"])),
+        )
+
+        bridge._frontend(
+            FrontendUpdate(
+                epoch="ep-a",
+                sequence=2,
+                changes={"jobs": [_job_summary(job) for job in jobs]},
+            )
+        )
+        bridge._frontend(FrontendUpdate(epoch="ep-a", sequence=3, changes={"streaming": True}))
+        drain_task = getattr(bridge, "_frontend_drain_task", None)
+        assert drain_task is not None
+        assert await asyncio.to_thread(worker_entered.wait, 5.0)
+
+        await bridge._detach()
+        bridge.epoch = "epoch-B"
+        release_worker.set()
+        await asyncio.sleep(0.05)
+        assert drain_task.done()
+        assert getattr(bridge, "_frontend_drain_task", None) is None
+        assert not getattr(bridge, "_frontend_pending", None)
+        assert published == [], f"pre-detach epoch-A frames leaked into epoch-B: {published}"
+
+        # Case B: _forget_remote_view() cancels in-flight rollover & rotates epoch.
+        worker_entered_b = threading.Event()
+        release_worker_b = threading.Event()
+        bridge_b = desktop_sessions_utils.DesktopSessionBridge(
+            tmp_path,
+            "s-epoch-forget",
+            cwd=str(tmp_path),
+            retiring=lambda: False,
+            remote_row=object(),  # type: ignore[arg-type]
+            executors=executors,
+        )
+        bridge_b.remote = FakeRemote()  # type: ignore[assignment]
+        bridge_b.epoch = "epoch-A"
+        published_b: list[tuple[str, int]] = []
+        orig_build_b = bridge_b._build_frontend_payload
+
+        def _slow_build_b(update: FrontendUpdate, **kwargs: Any) -> dict[str, Any]:
+            if kwargs.get("wire_capture") is not None:
+                worker_entered_b.set()
+                release_worker_b.wait(timeout=5.0)
+            return orig_build_b(update, **kwargs)
+
+        monkeypatch.setattr(bridge_b, "_build_frontend_payload", _slow_build_b)
+        monkeypatch.setattr(
+            bridge_b,
+            "publish",
+            lambda kind, payload, **kw: published_b.append((bridge_b.epoch, payload["sequence"])),
+        )
+
+        bridge_b._frontend(
+            FrontendUpdate(
+                epoch="ep-a",
+                sequence=2,
+                changes={"jobs": [_job_summary(job) for job in jobs]},
+            )
+        )
+        drain_task_b = getattr(bridge_b, "_frontend_drain_task", None)
+        assert drain_task_b is not None
+        assert await asyncio.to_thread(worker_entered_b.wait, 5.0)
+
+        bridge_b._forget_remote_view()
+        assert bridge_b.epoch != "epoch-A"
+        release_worker_b.set()
+        await asyncio.sleep(0.05)
+        assert drain_task_b.done()
+        assert getattr(bridge_b, "_frontend_drain_task", None) is None
+        assert published_b == [], f"pre-forget epoch-A frames leaked: {published_b}"
+        if bridge_b._disposals:
+            await asyncio.gather(*bridge_b._disposals, return_exceptions=True)
+
+        # Case C: Direct epoch rotation while rollover is in flight drops stale frame.
+        worker_entered_c = threading.Event()
+        release_worker_c = threading.Event()
+        bridge_c = desktop_sessions_utils.DesktopSessionBridge(
+            tmp_path,
+            "s-epoch-rotate",
+            cwd=str(tmp_path),
+            retiring=lambda: False,
+            executors=executors,
+        )
+        bridge_c.remote = FakeRemote()  # type: ignore[assignment]
+        bridge_c.epoch = "epoch-A"
+        published_c: list[tuple[str, int]] = []
+        orig_build_c = bridge_c._build_frontend_payload
+
+        def _slow_build_c(update: FrontendUpdate, **kwargs: Any) -> dict[str, Any]:
+            if kwargs.get("wire_capture") is not None:
+                worker_entered_c.set()
+                release_worker_c.wait(timeout=5.0)
+            return orig_build_c(update, **kwargs)
+
+        monkeypatch.setattr(bridge_c, "_build_frontend_payload", _slow_build_c)
+        monkeypatch.setattr(
+            bridge_c,
+            "publish",
+            lambda kind, payload, **kw: published_c.append((bridge_c.epoch, payload["sequence"])),
+        )
+
+        bridge_c._frontend(
+            FrontendUpdate(
+                epoch="ep-a",
+                sequence=2,
+                changes={"jobs": [_job_summary(job) for job in jobs]},
+            )
+        )
+        drain_task_c = getattr(bridge_c, "_frontend_drain_task", None)
+        assert drain_task_c is not None
+        assert await asyncio.to_thread(worker_entered_c.wait, 5.0)
+
+        # Rotate epoch without calling _detach; epoch check must drop stale frame.
+        bridge_c.epoch = "epoch-B"
+        release_worker_c.set()
+        await asyncio.wait_for(drain_task_c, timeout=5.0)
+        assert getattr(bridge_c, "_frontend_drain_task", None) is None
+        assert published_c == [], f"stale epoch-A frame emitted into epoch-B: {published_c}"
+    finally:
+        executors.shutdown(wait=True, cancel_futures=True)
+
+
+@pytest.mark.asyncio
 async def test_assert_resident_watch_and_warm_bounds_wedged_update_watch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

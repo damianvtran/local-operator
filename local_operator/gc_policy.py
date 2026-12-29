@@ -183,8 +183,7 @@ def reset_for_tests() -> None:
     _tuned_pid = None
     _slow_pause_ms = SLOW_GC_PAUSE_MS
     _gc_starts.clear()
-    while _slow_gc_callback in gc.callbacks:
-        gc.callbacks.remove(_slow_gc_callback)
+    gc.callbacks[:] = [cb for cb in gc.callbacks if cb is not _slow_gc_callback]
     if _original_thresholds is not None:
         gc.set_threshold(*_original_thresholds)
         _original_thresholds = None

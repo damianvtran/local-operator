@@ -804,64 +804,33 @@ class DisplayBodyStore:
                 "is_root": is_root,
             }
 
-        try:
-            with self._connect_readonly() as conn:
-                if conn is None:
-                    return ([], "cold_start")
-                items: list[dict[str, Any]] = []
-                if norm_thread_root is not None:
-                    if max_items <= 0:
-                        return ([], "cold_start")
-                    root_row = conn.execute(
-                        "SELECT message_id, body_sha256, conversation_seq, sender_account_id, "
-                        "sender_kind, source, body, admitted_at FROM display_bodies "
-                        "WHERE owner_key = ? AND conversation_id = ? AND message_id = ? "
-                        "AND admitted_at >= ? AND sender_kind IN ('human', 'agent')"
-                        f"{seq_clause} LIMIT 1",
-                        (owner_key, conversation_id, norm_thread_root, ttl_floor, *seq_param),
-                    ).fetchone()
-                    root_item = (
-                        _row_to_item(root_row, is_root=True) if root_row is not None else None
-                    )
-                    reply_limit = max_items - 1 if root_item is not None else max_items
-                    reply_items: list[dict[str, Any]] = []
-                    if reply_limit > 0:
-                        reply_rows = conn.execute(
-                            "SELECT message_id, body_sha256, conversation_seq, "
-                            "sender_account_id, sender_kind, source, body, admitted_at "
-                            "FROM display_bodies "
-                            "WHERE owner_key = ? AND conversation_id = ? "
-                            "AND thread_root_id = ? AND message_id != ? "
-                            "AND admitted_at >= ? AND sender_kind IN ('human', 'agent')"
-                            f"{seq_clause} "
-                            "ORDER BY (conversation_seq IS NULL) ASC, "
-                            "conversation_seq DESC, admitted_at DESC, message_id DESC "
-                            "LIMIT ?",
-                            (
-                                owner_key,
-                                conversation_id,
-                                norm_thread_root,
-                                norm_thread_root,
-                                ttl_floor,
-                                *seq_param,
-                                int(reply_limit),
-                            ),
-                        ).fetchall()
-                        for row in reversed(reply_rows):
-                            mapped = _row_to_item(row, is_root=False)
-                            if mapped is not None:
-                                reply_items.append(mapped)
-                    if root_item is not None:
-                        items.append(root_item)
-                    items.extend(reply_items)
-                else:
-                    if max_room_items <= 0:
-                        return ([], "cold_start")
-                    room_floor = max(ttl_floor, stamp - max(0.0, float(room_max_age_s)))
-                    room_rows = conn.execute(
-                        "SELECT message_id, body_sha256, conversation_seq, sender_account_id, "
-                        "sender_kind, source, body, admitted_at FROM display_bodies "
+        if norm_thread_root is not None:
+            if max_items <= 0:
+                return ([], "cold_start")
+        elif max_room_items <= 0:
+            return ([], "cold_start")
+
+        def _fetch_context(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+            fetched: list[dict[str, Any]] = []
+            if norm_thread_root is not None:
+                root_row = conn.execute(
+                    "SELECT message_id, body_sha256, conversation_seq, sender_account_id, "
+                    "sender_kind, source, body, admitted_at FROM display_bodies "
+                    "WHERE owner_key = ? AND conversation_id = ? AND message_id = ? "
+                    "AND admitted_at >= ? AND sender_kind IN ('human', 'agent')"
+                    f"{seq_clause} LIMIT 1",
+                    (owner_key, conversation_id, norm_thread_root, ttl_floor, *seq_param),
+                ).fetchone()
+                root_item = _row_to_item(root_row, is_root=True) if root_row is not None else None
+                reply_limit = max_items - 1 if root_item is not None else max_items
+                reply_items: list[dict[str, Any]] = []
+                if reply_limit > 0:
+                    reply_rows = conn.execute(
+                        "SELECT message_id, body_sha256, conversation_seq, "
+                        "sender_account_id, sender_kind, source, body, admitted_at "
+                        "FROM display_bodies "
                         "WHERE owner_key = ? AND conversation_id = ? "
+                        "AND thread_root_id = ? AND message_id != ? "
                         "AND admitted_at >= ? AND sender_kind IN ('human', 'agent')"
                         f"{seq_clause} "
                         "ORDER BY (conversation_seq IS NULL) ASC, "
@@ -870,15 +839,65 @@ class DisplayBodyStore:
                         (
                             owner_key,
                             conversation_id,
-                            room_floor,
+                            norm_thread_root,
+                            norm_thread_root,
+                            ttl_floor,
                             *seq_param,
-                            int(max_room_items),
+                            int(reply_limit),
                         ),
                     ).fetchall()
-                    for row in reversed(room_rows):
+                    for row in reversed(reply_rows):
                         mapped = _row_to_item(row, is_root=False)
                         if mapped is not None:
-                            items.append(mapped)
+                            reply_items.append(mapped)
+                if root_item is not None:
+                    fetched.append(root_item)
+                fetched.extend(reply_items)
+            else:
+                room_floor = max(ttl_floor, stamp - max(0.0, float(room_max_age_s)))
+                room_rows = conn.execute(
+                    "SELECT message_id, body_sha256, conversation_seq, sender_account_id, "
+                    "sender_kind, source, body, admitted_at FROM display_bodies "
+                    "WHERE owner_key = ? AND conversation_id = ? "
+                    "AND admitted_at >= ? AND sender_kind IN ('human', 'agent')"
+                    f"{seq_clause} "
+                    "ORDER BY (conversation_seq IS NULL) ASC, "
+                    "conversation_seq DESC, admitted_at DESC, message_id DESC "
+                    "LIMIT ?",
+                    (
+                        owner_key,
+                        conversation_id,
+                        room_floor,
+                        *seq_param,
+                        int(max_room_items),
+                    ),
+                ).fetchall()
+                for row in reversed(room_rows):
+                    mapped = _row_to_item(row, is_root=False)
+                    if mapped is not None:
+                        fetched.append(mapped)
+            return fetched
+
+        items: list[dict[str, Any]] = []
+        try:
+            needs_upgrade = False
+            with self._connect_readonly() as conn:
+                if conn is None:
+                    return ([], "cold_start")
+                try:
+                    items = _fetch_context(conn)
+                except sqlite3.OperationalError as col_err:
+                    if "no such column" not in str(col_err).lower():
+                        raise
+                    needs_upgrade = True
+            if needs_upgrade:
+                # Legacy pre-v10 DB missing additive context columns: upgrade
+                # once via the write path (matching ``bodies()``) so every
+                # later read stays strictly read-only.
+                with self._connect_write(create=False) as conn:
+                    if conn is None:
+                        return ([], "cold_start")
+                    items = _fetch_context(conn)
         except (sqlite3.Error, OSError) as failure:
             logger.debug("bridge display: context load failed (%s)", type(failure).__name__)
             return ([], "cold_start")

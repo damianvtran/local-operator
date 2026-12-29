@@ -338,6 +338,57 @@ def test_display_bodies_wal_and_readonly_invariants(tmp_path: Path) -> None:
         assert probe.execute("PRAGMA schema_version").fetchone()[0] == schema_before
 
 
+def test_display_bodies_load_screening_context_upgrades_legacy_pre_v10_db(
+    tmp_path: Path,
+) -> None:
+    """m1: load_screening_context lazily migrates legacy pre-v10 DBs on first call."""
+    db = display_db_path(tmp_path)
+    db.parent.mkdir(parents=True, exist_ok=True)
+    now = 1_750_000_000.0
+    body = "prior outbound agent reply"
+    digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+    # Seed a legacy 8-column display_bodies table lacking thread_root_id,
+    # conversation_seq, and sender_account_id (before bodies() is ever called).
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute(
+            "CREATE TABLE display_bodies ("
+            "owner_key TEXT NOT NULL, message_id TEXT NOT NULL, "
+            "conversation_id TEXT NOT NULL, body TEXT NOT NULL, body_sha256 TEXT NOT NULL, "
+            "sender_kind TEXT NOT NULL, admitted_at REAL NOT NULL, source TEXT NOT NULL, "
+            "PRIMARY KEY (owner_key, message_id))"
+        )
+        conn.execute(
+            "INSERT INTO display_bodies VALUES (?,?,?,?,?,?,?,?)",
+            ("owner-legacy", "bcmsg_out_1", "conv-legacy", body, digest, "agent", now, "outbound"),
+        )
+
+    store = DisplayBodyStore(tmp_path)
+    items, continuity = store.load_screening_context(
+        "owner-legacy",
+        "conv-legacy",
+        thread_root_id=None,
+        before_seq=None,
+        self_account_id="acc-self",
+        sender_account_id="acc-other",
+        now=now + 5.0,
+    )
+    assert len(items) == 1
+    assert items[0]["message_id"] == "bcmsg_out_1"
+    assert items[0]["speaker"] == "self_agent"
+    assert items[0]["body"] == body
+    assert continuity == "ongoing_bidirectional"
+
+    # Legacy DB was upgraded in place: WAL mode, additive columns, indexes, and 0600 perms.
+    assert _journal_mode(db) == "wal"
+    assert (os.stat(db).st_mode & 0o777) == 0o600
+    with closing(sqlite3.connect(db)) as conn:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(display_bodies)").fetchall()}
+        indexes = {r[1] for r in conn.execute("PRAGMA index_list(display_bodies)").fetchall()}
+    assert {"thread_root_id", "conversation_seq", "sender_account_id"} <= cols
+    assert {"idx_display_bodies_thread", "idx_display_bodies_conv_seq"} <= indexes
+
+
 def test_provenance_and_removals_wal_and_readonly_invariants(tmp_path: Path) -> None:
     state_root = tmp_path / "state"
     created_dir = tmp_path / "owned_dir"

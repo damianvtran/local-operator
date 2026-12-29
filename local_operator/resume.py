@@ -2712,6 +2712,11 @@ _DEFAULT_TEMPORARY_MARK_PRESENT = _temporary_mark_present
 #:
 #: All stored values are immutable scalars and tuples (zero GC-tracked dicts/
 #: sets/lists). Disabled on Windows where directory ``ctime`` semantics differ.
+#: Minimum quiet age (2.0 s) before a directory's POSIX ``(mtime_ns, ctime_ns)``
+#: signature is trusted in :data:`_DIR_PRESENCE_MEMO`. Prevents same-tick stale
+#: hits on coarse-timer filesystems (Linux ext4/tmpfs ~4 ms jiffies, 1 s mounts)
+#: and refuses future-skewed timestamps.
+_DIR_PRESENCE_QUIET_NS = 2_000_000_000
 _DIR_PRESENCE_MEMO_MAX = 8192
 _DIR_PRESENCE_MEMO_LOCK = threading.Lock()
 _DIR_PRESENCE_MEMO: dict[
@@ -3027,7 +3032,7 @@ def _scan_sessions_with_unlisted(
         _scan_temporary_mark is _DEFAULT_SCAN_TEMPORARY_MARK
         and _temporary_mark_present is _DEFAULT_TEMPORARY_MARK_PRESENT
     )
-    fast_side = is_side is _side_mod.is_side
+    fast_side = is_side is getattr(_side_mod, "_DEFAULT_IS_SIDE", None)
     default_activity_fn = (
         getattr(session_activity_path, "__module__", "") == "local_operator.session.retention"
         and getattr(session_activity_path, "__qualname__", "") == "session_activity_path"
@@ -3035,7 +3040,9 @@ def _scan_sessions_with_unlisted(
     # Use the POSIX directory-presence memo on steady-state polls (``not
     # revalidate and not cold_start``), while still populating it on cold start
     # and revalidation passes so the very next poll drops from 7+ stats/dir to
-    # 2 syscalls/dir (1 ``lstat(dir)`` + 1 ``stat(transcript.jsonl)``).
+    # 2 syscalls/dir (1 ``lstat(dir)`` + 1 ``stat(transcript.jsonl)``). Only
+    # quiet directories (unchanged for >= ``_DIR_PRESENCE_QUIET_NS`` and not
+    # future-dated) read or write the memo, eliminating coarse-timer races.
     use_presence_write = (
         _DIR_PRESENCE_ENABLED
         and search_scan is None
@@ -3044,6 +3051,7 @@ def _scan_sessions_with_unlisted(
         and default_activity_fn
     )
     use_presence_read = use_presence_write and not revalidate and not cold_start
+    now_ns = time.time_ns() if use_presence_write else 0
     presence_memo = _DIR_PRESENCE_MEMO
     presence_updates: dict[
         str, tuple[tuple[int, int, int, int], bool, bool, bool, tuple[str, ...]]
@@ -3126,16 +3134,20 @@ def _scan_sessions_with_unlisted(
                 except OSError:
                     dir_st = None
                 if dir_st is not None and stat.S_ISDIR(dir_st.st_mode):
-                    dir_sig = (
-                        dir_st.st_dev,
-                        dir_st.st_ino,
-                        dir_st.st_mtime_ns,
-                        dir_st.st_ctime_ns,
-                    )
-                    if use_presence_read:
-                        cached_p = presence_memo.get(entry_path)
-                        if cached_p is not None and cached_p[0] == dir_sig:
-                            presence_hit = cached_p
+                    latest_ns = max(dir_st.st_mtime_ns, dir_st.st_ctime_ns)
+                    if latest_ns <= now_ns and (now_ns - latest_ns) >= _DIR_PRESENCE_QUIET_NS:
+                        dir_sig = (
+                            dir_st.st_dev,
+                            dir_st.st_ino,
+                            dir_st.st_mtime_ns,
+                            dir_st.st_ctime_ns,
+                        )
+                        if use_presence_read:
+                            cached_p = presence_memo.get(entry_path)
+                            if cached_p is not None and cached_p[0] == dir_sig:
+                                presence_hit = cached_p
+                    elif entry_path in presence_memo:
+                        presence_drops.append(entry_path)
 
             # ---- ORDER OF THE TWO GATES IS A MEASURED CHOICE ----------------
             # A row must pass BOTH "has activity" and "is user-visible". That

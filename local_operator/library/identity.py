@@ -73,7 +73,7 @@ def _resolve_realpath(absolute: str, realpath_cache: dict[str, str] | None) -> s
             # ``os.path.realpath(absolute)`` appends ``name`` verbatim.
             realpath_cache[absolute] = candidate
             return candidate
-        except OSError:
+        except (OSError, ValueError):
             pass
         else:
             if not stat.S_ISLNK(info.st_mode):

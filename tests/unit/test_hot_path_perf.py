@@ -553,7 +553,27 @@ def test_resume_dir_presence_memo_drops_warm_syscalls_and_preserves_exact_freshn
         tfile.write_text("{}\n", encoding="utf-8")
         os.utime(tfile, (1000.0 + i, 1000.0 + i))
 
-    # Cold scan populates _DIR_PRESENCE_MEMO; second scan warms steady-state.
+    # (a0) Fresh directories within the 2 s quiet window must NEVER read or write
+    # _DIR_PRESENCE_MEMO — even if a stale memo entry carries the exact same
+    # stat signature (protecting coarse-timer POSIX filesystems against same-tick
+    # writes).
+    target0 = sessions_dir / "user00000000"
+    t0_st = os.lstat(target0)
+    spoof_sig = (t0_st.st_dev, t0_st.st_ino, t0_st.st_mtime_ns, t0_st.st_ctime_ns)
+    with resume_mod._DIR_PRESENCE_MEMO_LOCK:
+        # Pretend target0 has no activity; a fresh dir (<2 s old) must ignore it.
+        resume_mod._DIR_PRESENCE_MEMO[os.fspath(target0)] = (spoof_sig, False, False, False, ())
+    rows_fresh, _, _ = resume_mod._scan_sessions_with_unlisted(tmp_path)
+    assert len(rows_fresh) == count
+    assert "user00000000" in {r[0] for r in rows_fresh}
+    assert os.fspath(target0) not in resume_mod._DIR_PRESENCE_MEMO
+
+    # Now advance clock past the 2 s quiet window (simulating quiet directories on disk).
+    real_time_ns = time.time_ns
+    clock_offset_ns = 10_000_000_000
+    monkeypatch.setattr(resume_mod.time, "time_ns", lambda: real_time_ns() + clock_offset_ns)
+
+    # First quiet scan populates _DIR_PRESENCE_MEMO; next scan hits it warm.
     rows1, _hidden, _unlisted = resume_mod._scan_sessions_with_unlisted(tmp_path)
     assert len(rows1) == count
 
@@ -586,7 +606,6 @@ def test_resume_dir_presence_memo_drops_warm_syscalls_and_preserves_exact_freshn
     monkeypatch.setattr(os, "lstat", real_lstat)
 
     # (b) Appending to transcript.jsonl updates activity mtime immediately on the next scan.
-    target0 = sessions_dir / "user00000000"
     with (target0 / "transcript.jsonl").open("a", encoding="utf-8") as handle:
         handle.write("{}\n")
     os.utime(target0 / "transcript.jsonl", (9999.0, 9999.0))
@@ -624,6 +643,40 @@ def test_resume_dir_presence_memo_drops_warm_syscalls_and_preserves_exact_freshn
     (target3 / side_conversations._MARK).write_text("{}", encoding="utf-8")
     rows_side, _, _ = resume_mod._scan_sessions_with_unlisted(tmp_path)
     assert "user00000003" not in {r[0] for r in rows_side}
+
+
+def test_resume_scan_honors_monkeypatched_side_conversations_is_side(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Monkeypatching ``side_conversations.is_side`` must not be bypassed by ``fast_side``."""
+    from local_operator import resume as resume_mod
+    from local_operator.session import side_conversations
+
+    sdir = tmp_path / "sessions" / "user000000aa"
+    sdir.mkdir(parents=True)
+    (sdir / "transcript.jsonl").write_text("{}\n", encoding="utf-8")
+
+    seen: list[str] = []
+
+    def fake_is_side(directory: str | Path) -> bool:
+        seen.append(Path(directory).name)
+        return True
+
+    monkeypatch.setattr(side_conversations, "is_side", fake_is_side)
+    rows, _, _ = resume_mod._scan_sessions_with_unlisted(tmp_path)
+    assert seen == ["user000000aa"]
+    assert rows == []
+
+
+def test_library_identity_realpath_cache_handles_nul_byte_like_uncached() -> None:
+    """Embedded NUL byte paths must not raise unhandled ValueError when realpath_cache is set."""
+    from local_operator.library import identity
+
+    bad_path = "/tmp/dir/bad\x00name.txt"
+    expected = identity.path_key(bad_path)
+    cache: dict[str, str] = {}
+    assert identity.path_key(bad_path, realpath_cache=cache) == expected
+    assert identity.path_key(bad_path, realpath_cache=cache) == expected
 
 
 # ---------------------------------------------------------------------------
