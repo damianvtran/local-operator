@@ -378,15 +378,28 @@ def test_delegated_retention_caches_git_hazard_and_invalidates_on_changes(
     assert h3 == h1
     assert git_calls > calls_after_first
 
-    # Clean pushed repo: cached while unchanged, invalidated immediately on working-tree edit!
+    # Clean pushed repo is NEVER cached as clean/deletable:
+    # (a) nested branch refs under refs/heads/feat/sub/unpushed are always detected,
+    # (b) untracked files under SCRATCH_SKIP_DIRS (node_modules/) are always detected,
+    # (c) pushing/cleaning a nested ref invalidates a cached KEEP verdict immediately!
     clean_sdir = _make_old_subagent(tmp_path, "sessclean")
     clean_repo = _init_git_repo(clean_sdir / "scratchpad" / "repo", dirty=False, pushed=True)
-    # Remove the sibling bare remote out of scratchpad/ so it doesn't count as a repo inside pad.
     bare_in_pad = clean_sdir / "scratchpad" / "repo-origin.git"
     bare_outside = tmp_path / "repo-origin.git"
     os.replace(bare_in_pad, bare_outside)
+    git_env = {
+        **os.environ,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_SYSTEM": "/dev/null",
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": "test@example.com",
+    }
     subprocess.run(
         ["git", "-C", str(clean_repo), "remote", "set-url", "origin", str(bare_outside)],
+        env=git_env,
         check=True,
     )
 
@@ -394,15 +407,104 @@ def test_delegated_retention_caches_git_hazard_and_invalidates_on_changes(
     assert dr.scratchpad_git_hazard(clean_sdir) is None
     assert git_calls > calls_before_clean
 
+    # Second call on a clean repo STILL runs git (never caches False / clean!).
     calls_after_clean = git_calls
     assert dr.scratchpad_git_hazard(clean_sdir) is None
-    assert git_calls == calls_after_clean
-
-    # Modifying an existing tracked file WITHOUT touching .git/index MUST invalidate immediately!
-    (clean_repo / "file.txt").write_text("uncommitted edit!\n", encoding="utf-8")
-    hazard_now = dr.scratchpad_git_hazard(clean_sdir)
-    assert hazard_now is not None and "uncommitted/unpushed work" in hazard_now
     assert git_calls > calls_after_clean
+
+    # (a) Creating an untracked dirty file inside node_modules/ is detected immediately.
+    nm_file = clean_repo / "node_modules" / "uncommitted.js"
+    nm_file.parent.mkdir(parents=True, exist_ok=True)
+    nm_file.write_text("console.log('dirty');\n", encoding="utf-8")
+    hazard_nm = dr.scratchpad_git_hazard(clean_sdir)
+    assert hazard_nm is not None and "uncommitted/unpushed work" in hazard_nm
+    nm_file.unlink()
+    nm_file.parent.rmdir()
+    assert dr.scratchpad_git_hazard(clean_sdir) is None
+
+    # (b) Creating an unpushed nested branch ref/heads/feat/sub/unpushed is detected
+    # immediately, cached as KEEP while unchanged, and invalidated once pushed!
+    subprocess.run(
+        ["git", "-C", str(clean_repo), "checkout", "-qb", "feat/sub/unpushed"],
+        env=git_env,
+        check=True,
+    )
+    (clean_repo / "nested.txt").write_text("nested commit\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(clean_repo), "add", "nested.txt"], env=git_env, check=True)
+    subprocess.run(
+        ["git", "-C", str(clean_repo), "commit", "-qm", "nested"], env=git_env, check=True
+    )
+    hazard_nested = dr.scratchpad_git_hazard(clean_sdir)
+    assert hazard_nested is not None and "uncommitted/unpushed work" in hazard_nested
+
+    # Unchanged dirty nested branch hits KEEP cache (0 repeat git calls).
+    calls_nested_keep = git_calls
+    assert dr.scratchpad_git_hazard(clean_sdir) == hazard_nested
+    assert git_calls == calls_nested_keep
+
+    # Pushing the nested branch updates refs/remotes/origin/feat/sub/unpushed,
+    # invalidating the cached KEEP entry immediately so the repo now reads clean!
+    subprocess.run(
+        ["git", "-C", str(clean_repo), "push", "-q", "origin", "feat/sub/unpushed"],
+        env=git_env,
+        check=True,
+    )
+    assert dr.scratchpad_git_hazard(clean_sdir) is None
+    assert git_calls > calls_nested_keep
+
+
+def test_shared_project_registry_detail_list_coherence_and_chmod_recovery(
+    tmp_path: Path,
+) -> None:
+    """Wave 1 MAJOR-1: detail reads invalidate stale list snapshots & chmod 000->700 recovers."""
+    reg_writer = ProjectRegistry(tmp_path)
+    p1 = reg_writer.create_project(ProjectEdit(name="coherent", description="initial"))
+
+    shared = inbox.SharedProjectRegistry(tmp_path)
+    try:
+        shared.close()
+        shared._thread.join(timeout=5.0)
+        assert shared.registry_for_read().get_project(p1.id).description == "initial"
+
+        # 1. In-place edit (does not bump projects/ dir mtime): reading detail via
+        # project_for_read() observes the new file stat and invalidates the shared
+        # listing snapshot so registry_for_read() stays immediately coherent!
+        target = tmp_path / "projects" / f"{p1.id}.json"
+        raw = json.loads(target.read_text(encoding="utf-8"))
+        raw["description"] = "updated-in-place"
+        target.write_text(json.dumps(raw), encoding="utf-8")
+
+        _reg, detail = shared.project_for_read(p1.id)
+        assert detail is not None and detail.description == "updated-in-place"
+
+        listed = {row.id: row for row in shared.registry_for_read().list_projects()}
+        assert listed[p1.id].description == "updated-in-place"
+    finally:
+        shared.close()
+
+    # 2. chmod 0o000 -> 0o700 recovery (bumps st_ctime_ns, NOT st_mtime_ns):
+    if os.name == "posix" and os.geteuid() != 0:
+        unreadable_root = tmp_path / "chmod-recovery"
+        ProjectRegistry(unreadable_root).create_project(ProjectEdit(name="recovered"))
+        projects_dir = unreadable_root / "projects"
+        os.chmod(projects_dir, 0o000)
+        shared_bad: inbox.SharedProjectRegistry | None = None
+        try:
+            shared_bad = inbox.SharedProjectRegistry(unreadable_root)
+            shared_bad.close()
+            shared_bad._thread.join(timeout=5.0)
+            assert shared_bad.registry_for_read().list_projects() == []
+
+            os.chmod(projects_dir, 0o700)
+            recovered = shared_bad.registry_for_read().list_projects()
+            assert [row.name for row in recovered] == ["recovered"]
+        finally:
+            try:
+                os.chmod(projects_dir, 0o700)
+            except OSError:
+                pass
+            if shared_bad is not None:
+                shared_bad.close()
 
 
 def test_delegated_retention_cross_process_dirty_cache_and_warning_dedupe(

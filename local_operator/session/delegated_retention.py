@@ -1314,18 +1314,20 @@ def _git(repo: str, *args: str, timeout: float = GIT_TIMEOUT_S) -> subprocess.Co
 
 _DEFAULT_GIT = _git
 
-#: Bounded in-process stat-validated cache for ``_repo_has_unsaved_work`` results
-#: keyed by ``(repo_path, id(_git))`` -> ``(full_stat_sig, has_unsaved_work)``.
+#: Bounded in-process stat-validated cache for DIRTY (``unsaved=True`` / KEEP)
+#: verdicts from ``_repo_has_unsaved_work``, keyed by ``(repo_path, id(_git))``
+#: -> ``meta_sig``. Clean (``unsaved=False`` / deletable) verdicts are NEVER
+#: cached so an unindexed working-tree edit, untracked file under a skipped
+#: directory (e.g. ``node_modules/``), or ref update can never authorize an
+#: unsafe deletion.
 _GIT_HAZARD_CACHE_MAX = 2048
 _GIT_HAZARD_CACHE_LOCK = threading.Lock()
-_GIT_HAZARD_CACHE: OrderedDict[tuple[str, int], tuple[tuple[Any, ...], bool]] = OrderedDict()
+_GIT_HAZARD_CACHE: OrderedDict[tuple[str, int], tuple[Any, ...]] = OrderedDict()
 
-#: Working-tree stat cap for caching ``False`` (clean/deletable) verdicts in
-#: process memory. Above this entry count, only ``True`` (dirty/keep) verdicts
-#: are cached so an unindexed edit deep inside a huge repo can never authorise
-#: an unsafe deletion.
-_GIT_WORKTREE_STAT_CAP = 256
-_GIT_REFS_STAT_CAP = 64
+#: Bounded cap for recursive ``refs/heads`` and ``refs/remotes`` stat walks.
+#: Exceeding this cap marks the signature uncacheable (returns ``None``) so
+#: the caller always runs live ``git`` rather than trusting a partial walk.
+_GIT_REFS_STAT_CAP = 512
 
 #: Cross-process dirty-repo hazard cache & warning deduplication store under
 #: ``<config_dir>/cache/delegated-git-hazards.json``. Only ``unsaved=True``
@@ -1351,23 +1353,37 @@ def _path_stat_sig(
     return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
 
 
-def _dir_entries_stat_sig(
+def _recursive_refs_stat_sig(
     directory: str, *, cap: int = _GIT_REFS_STAT_CAP
 ) -> tuple[Any, ...] | None:
-    """Stat sorted immediate entries of ``directory`` up to ``cap`` (``None`` if over cap)."""
-    try:
-        with os.scandir(directory) as it:
-            rows: list[tuple[str, int, int, int, int]] = []
-            for entry in it:
-                if len(rows) >= cap:
-                    return None
-                try:
-                    st = entry.stat(follow_symlinks=False)
-                except OSError:
-                    continue
-                rows.append((entry.name, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size))
-    except OSError:
+    """Recursively stat all entries under a git refs subtree up to ``cap``.
+
+    Returns ``()`` when ``directory`` does not exist, a sorted tuple of
+    ``(rel_path, ino, mtime_ns, ctime_ns, size)`` on complete walk, or ``None``
+    when the subtree exceeds ``cap`` or hits an unreadable entry (signaling the
+    caller that the repo must not be cached).
+    """
+    if not os.path.exists(directory):
         return ()
+    rows: list[tuple[str, int, int, int, int]] = []
+    stack = [directory]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                for entry in it:
+                    if len(rows) >= cap:
+                        return None
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        return None
+                    rel = os.path.relpath(entry.path, directory)
+                    rows.append((rel, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size))
+                    if stat.S_ISDIR(st.st_mode):
+                        stack.append(entry.path)
+        except OSError:
+            return None
     rows.sort(key=lambda item: item[0])
     return tuple(rows)
 
@@ -1401,11 +1417,12 @@ def _resolve_git_dirs(repo: str) -> tuple[str, str | None] | None:
     return None
 
 
-def _repo_git_stat_sig(scratchpad_root: str, repo: str) -> tuple[tuple[Any, ...], str, bool] | None:
-    """Stat signature for ``repo``'s git state and bounded working tree.
+def _repo_git_stat_sig(scratchpad_root: str, repo: str) -> tuple[tuple[Any, ...], str] | None:
+    """Stat signature for ``repo``'s git metadata (including recursive refs).
 
-    Returns ``(full_sig, meta_digest, worktree_complete)`` or ``None`` when
-    ``.git`` metadata is missing/unusable (caller falls through to live git).
+    Returns ``(meta_sig, meta_digest)`` or ``None`` when ``.git`` metadata is
+    missing, unreadable, or overflows :data:`_GIT_REFS_STAT_CAP` (caller skips
+    caching and runs live ``git``).
     """
     resolved = _resolve_git_dirs(repo)
     if resolved is None:
@@ -1413,9 +1430,15 @@ def _repo_git_stat_sig(scratchpad_root: str, repo: str) -> tuple[tuple[Any, ...]
     gitdir, common = resolved
     dot_git = os.path.join(repo, ".git")
 
-    def _gitdir_parts(base: str) -> tuple[Any, ...]:
+    def _gitdir_parts(base: str) -> tuple[Any, ...] | None:
         refs_heads = os.path.join(base, "refs", "heads")
         refs_remotes = os.path.join(base, "refs", "remotes")
+        heads_sig = _recursive_refs_stat_sig(refs_heads)
+        if heads_sig is None:
+            return None
+        remotes_sig = _recursive_refs_stat_sig(refs_remotes)
+        if remotes_sig is None:
+            return None
         return (
             _path_stat_sig(base),
             _path_stat_sig(os.path.join(base, "HEAD")),
@@ -1423,57 +1446,28 @@ def _repo_git_stat_sig(scratchpad_root: str, repo: str) -> tuple[tuple[Any, ...]
             _path_stat_sig(os.path.join(base, "packed-refs")),
             _path_stat_sig(os.path.join(base, "logs", "HEAD")),
             _path_stat_sig(refs_heads),
-            _dir_entries_stat_sig(refs_heads),
+            heads_sig,
             _path_stat_sig(refs_remotes),
-            _dir_entries_stat_sig(refs_remotes),
+            remotes_sig,
             _path_stat_sig(os.path.join(base, "refs", "stash")),
         )
+
+    gitdir_sig = _gitdir_parts(gitdir)
+    if gitdir_sig is None:
+        return None
+    common_sig = _gitdir_parts(common) if common is not None else None
+    if common is not None and common_sig is None:
+        return None
 
     meta_sig: tuple[Any, ...] = (
         _path_stat_sig(scratchpad_root),
         _path_stat_sig(repo),
         _path_stat_sig(dot_git, follow_symlinks=False),
-        _gitdir_parts(gitdir),
-        _gitdir_parts(common) if common is not None else None,
+        gitdir_sig,
+        common_sig,
     )
     meta_digest = hashlib.sha256(repr(meta_sig).encode("utf-8")).hexdigest()[:24]
-
-    # Walk working tree (skipping .git and dependency dirs) up to cap so edits
-    # to any tracked/untracked file invalidate cached clean verdicts too.
-    wt_rows: list[tuple[str, int, int, int, int]] = []
-    wt_complete = True
-    stack = [repo]
-    while stack:
-        current = stack.pop()
-        try:
-            with os.scandir(current) as it:
-                for entry in it:
-                    name = entry.name
-                    if name == ".git" or name in SCRATCH_SKIP_DIRS:
-                        continue
-                    if len(wt_rows) >= _GIT_WORKTREE_STAT_CAP:
-                        wt_complete = False
-                        stack.clear()
-                        break
-                    try:
-                        st = entry.stat(follow_symlinks=False)
-                    except OSError:
-                        wt_complete = False
-                        stack.clear()
-                        break
-                    rel = os.path.relpath(entry.path, repo)
-                    wt_rows.append((rel, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size))
-                    if stat.S_ISDIR(st.st_mode):
-                        stack.append(entry.path)
-        except OSError:
-            wt_complete = False
-            break
-    if wt_complete:
-        wt_rows.sort(key=lambda item: item[0])
-        full_sig: tuple[Any, ...] = (meta_sig, tuple(wt_rows))
-    else:
-        full_sig = (meta_sig, None)
-    return full_sig, meta_digest, wt_complete
+    return meta_sig, meta_digest
 
 
 def _hazard_disk_path(config_dir: Path) -> Path:
@@ -1563,45 +1557,49 @@ def _repo_has_unsaved_work_cached(
     config_dir: Path | None = None,
     persist: bool = False,
 ) -> bool:
-    """Stat-cached wrapper around :func:`_repo_has_unsaved_work`.
+    """Dirty-only stat-cached wrapper around :func:`_repo_has_unsaved_work`.
 
-    Eliminates repeated ``git`` subprocess spawns on unchanged scratchpads
-    (in-process and across processes for dirty KEEP verdicts) while guaranteeing
-    immediate invalidation whenever ``.git`` metadata or working-tree files
-    change. Never caches clean/deletable verdicts across processes or for huge
-    trees above :data:`_GIT_WORKTREE_STAT_CAP`.
+    Caches ONLY ``unsaved=True`` (KEEP) verdicts — both in-process and across
+    processes — keyed on the scratchpad + ``.git`` metadata signature (with
+    recursive ``refs/heads`` and ``refs/remotes`` walks). Clean/deletable
+    verdicts (``False``) are NEVER cached, so an unindexed file edit, an
+    untracked file under a skipped directory (e.g. ``node_modules/``), or any
+    nested ref update can never authorise an unsafe deletion.
     """
     sig_info = _repo_git_stat_sig(scratchpad_root, repo)
     if sig_info is None:
         return _repo_has_unsaved_work(repo)
-    full_sig, meta_digest, wt_complete = sig_info
+    meta_sig, meta_digest = sig_info
     cache_key = (repo, id(_git))
     with _GIT_HAZARD_CACHE_LOCK:
-        cached = _GIT_HAZARD_CACHE.get(cache_key)
-        if cached is not None and cached[0] == full_sig:
+        cached_sig = _GIT_HAZARD_CACHE.get(cache_key)
+        if cached_sig is not None and cached_sig == meta_sig:
             _GIT_HAZARD_CACHE.move_to_end(cache_key)
-            return cached[1]
+            return True
 
     # Cross-process cache: ONLY for dirty (KEEP) verdicts with un-monkeypatched _git.
     if config_dir is not None and _git is _DEFAULT_GIT:
         disk = _read_hazard_disk(config_dir)
         if disk["dirty"].get(repo) == meta_digest:
             with _GIT_HAZARD_CACHE_LOCK:
-                _GIT_HAZARD_CACHE[cache_key] = (full_sig, True)
+                _GIT_HAZARD_CACHE[cache_key] = meta_sig
                 _GIT_HAZARD_CACHE.move_to_end(cache_key)
                 while len(_GIT_HAZARD_CACHE) > _GIT_HAZARD_CACHE_MAX:
                     _GIT_HAZARD_CACHE.popitem(last=False)
             return True
 
     unsaved = _repo_has_unsaved_work(repo)
-    if unsaved or wt_complete:
+    if unsaved:
         with _GIT_HAZARD_CACHE_LOCK:
-            _GIT_HAZARD_CACHE[cache_key] = (full_sig, unsaved)
+            _GIT_HAZARD_CACHE[cache_key] = meta_sig
             _GIT_HAZARD_CACHE.move_to_end(cache_key)
             while len(_GIT_HAZARD_CACHE) > _GIT_HAZARD_CACHE_MAX:
                 _GIT_HAZARD_CACHE.popitem(last=False)
-    if unsaved and persist and config_dir is not None and _git is _DEFAULT_GIT:
-        _update_hazard_disk(config_dir, dirty_entry=(repo, meta_digest))
+        if persist and config_dir is not None and _git is _DEFAULT_GIT:
+            _update_hazard_disk(config_dir, dirty_entry=(repo, meta_digest))
+    else:
+        with _GIT_HAZARD_CACHE_LOCK:
+            _GIT_HAZARD_CACHE.pop(cache_key, None)
     return unsaved
 
 

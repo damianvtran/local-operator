@@ -1600,7 +1600,7 @@ class PeerGate:
             # already buffered (e.g. client wrote GET then called close() while
             # reading was paused). Close quietly instead of burning 2 full PID
             # rescans and emitting a bogus 503 peer_uid_unknown.
-            if peer_eof is not None and peer_eof():
+            if (peer_gone is not None and peer_gone()) or (peer_eof is not None and peer_eof()):
                 return Decision(False)
             # Not found on first pass: an fd being passed, an exec in flight, or
             # transient socket-table visibility under heavy host load. Bound to
@@ -1608,8 +1608,6 @@ class PeerGate:
             # ``peer_uid_unknown``; exits immediately on match, foreign uid,
             # lookup error, or closed peer.
             for pause_s in (NOT_FOUND_RESCAN_S, NOT_FOUND_RESCAN_S * 4):
-                if (peer_gone is not None and peer_gone()) or (peer_eof is not None and peer_eof()):
-                    return Decision(False)  # the client is gone: nobody to refuse
                 await asyncio.sleep(pause_s)
                 if (peer_gone is not None and peer_gone()) or (peer_eof is not None and peer_eof()):
                     return Decision(False)  # it closed during the rescan pause
@@ -1618,13 +1616,13 @@ class PeerGate:
                     return Decision(False)
                 if not ok or uid is not None:
                     break
+                if (peer_gone is not None and peer_gone()) or (peer_eof is not None and peer_eof()):
+                    return Decision(False)  # it closed during the rescan
         if not ok:
             return self._refuse_on_error()
         if self._admits(uid):
             return Decision(True)
         if uid is None:
-            if (peer_gone is not None and peer_gone()) or (peer_eof is not None and peer_eof()):
-                return Decision(False)  # it closed during the rescan
             self._log_refusal(
                 "unknown",
                 f"client {client[0]}:{client[1]} is not owned by uid {self._uid} "
@@ -1847,6 +1845,7 @@ def _peer_eof_probe(transport: Any) -> Callable[[], bool] | None:
     kq_ev_add: int | None = getattr(select, "KQ_EV_ADD", None)
     kq_ev_oneshot: int | None = getattr(select, "KQ_EV_ONESHOT", None)
     kq_ev_eof: int | None = getattr(select, "KQ_EV_EOF", None)
+    kq_ev_error = int(getattr(select, "KQ_EV_ERROR", 0))
     use_kqueue = (
         callable(kq_ctor)
         and callable(kevent_ctor)
@@ -1905,7 +1904,15 @@ def _peer_eof_probe(transport: Any) -> Callable[[], bool] | None:
                 return False
             try:
                 evs = kq.control([kevent_ctor(fd, filter=kq_filter_read, flags=kq_flags)], 1, 0)
-                return bool(evs and (evs[0].flags & kq_ev_eof))
+                if not evs:
+                    return False
+                ev = evs[0]
+                # On macOS/BSD, kevent() reports per-event errors (including
+                # EBADF on a raced-closed fd) via KQ_EV_ERROR + ev.data rather
+                # than raising OSError.
+                if kq_ev_error and (ev.flags & kq_ev_error):
+                    return ev.data == errno.EBADF
+                return bool(ev.flags & kq_ev_eof)
             except OSError as exc:
                 return exc.errno == errno.EBADF
             except Exception:  # noqa: BLE001

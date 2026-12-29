@@ -19,11 +19,14 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import errno
+import itertools
 import logging
 import os
 import socket
 import sys
 import time
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -436,3 +439,116 @@ def test_peer_eof_probe_platform_is_supported() -> None:
     finally:
         client.close()
         server.close()
+
+
+def test_peer_eof_probe_handles_kq_ev_error_ebadf_vs_other_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``kq.control`` returning ``KQ_EV_ERROR`` reports ``True`` ONLY when
+    ``ev.data == errno.EBADF`` and ``False`` for non-EBADF errors (even if the
+    EOF flag bit is also present)."""
+    kq_ev_error = 0x4000
+    kq_ev_eof = 0x8000
+    returned_events: list[Any] = []
+    closed_count = 0
+
+    class _FakeKqueue:
+        def control(self, _changelist: Any, _max_events: int, _timeout: Any) -> list[Any]:
+            return list(returned_events)
+
+        def close(self) -> None:
+            nonlocal closed_count
+            closed_count += 1
+
+    fake_select = SimpleNamespace(
+        kqueue=lambda: _FakeKqueue(),
+        kevent=lambda fd, filter=0, flags=0: (fd, filter, flags),
+        KQ_FILTER_READ=-1,
+        KQ_EV_ADD=0x1,
+        KQ_EV_ONESHOT=0x10,
+        KQ_EV_EOF=kq_ev_eof,
+        KQ_EV_ERROR=kq_ev_error,
+    )
+    monkeypatch.setattr(pc, "select", fake_select)
+
+    class _FakeSock:
+        def fileno(self) -> int:
+            return 42
+
+    class _FakeTransport:
+        def is_closing(self) -> bool:
+            return False
+
+        def get_extra_info(self, name: str, default: Any = None) -> Any:
+            return _FakeSock() if name == "socket" else default
+
+    probe = pc._peer_eof_probe(_FakeTransport())
+    assert probe is not None
+
+    # KQ_EV_ERROR + EBADF -> True (fd raced closed).
+    returned_events[:] = [SimpleNamespace(flags=kq_ev_error, data=errno.EBADF)]
+    assert probe() is True
+
+    # KQ_EV_ERROR + non-EBADF -> False (even if KQ_EV_EOF bit were also set).
+    returned_events[:] = [SimpleNamespace(flags=kq_ev_error | kq_ev_eof, data=errno.EINVAL)]
+    assert probe() is False
+
+    returned_events[:] = [SimpleNamespace(flags=kq_ev_error, data=errno.ENOMEM)]
+    assert probe() is False
+
+    # Normal KQ_EV_EOF without KQ_EV_ERROR -> True.
+    returned_events[:] = [SimpleNamespace(flags=kq_ev_eof, data=0)]
+    assert probe() is True
+
+    assert closed_count == 4
+
+
+@pytest.mark.asyncio
+async def test_open_unattributed_socket_does_not_call_peer_eof_back_to_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On an open unattributed socket, ``PeerGate.check`` never invokes
+    ``peer_eof()`` back-to-back before sleeping or after the final rescan."""
+    trace: list[str] = []
+    real_sleep = asyncio.sleep
+
+    async def recording_sleep(delay: float, *args: Any, **kwargs: Any) -> None:
+        trace.append("sleep")
+        await real_sleep(0, *args, **kwargs)
+
+    monkeypatch.setattr(pc.asyncio, "sleep", recording_sleep)
+
+    def lookup_fn(_call_num: int) -> None:
+        trace.append("scan")
+
+    def peer_eof() -> bool:
+        trace.append("eof")
+        return False
+
+    lookup = _CountingLookup(lookup_fn)
+    gate = _enforcing_gate(lookup)
+    try:
+        decision = await gate.check(
+            pc.normalize_endpoint("127.0.0.1", 50001),
+            pc.normalize_endpoint("127.0.0.1", 1111),
+            peer_gone=lambda: False,
+            peer_eof=peer_eof,
+        )
+    finally:
+        _shutdown_gate(gate)
+
+    assert decision.admit is False
+    assert decision.response == pc._RESPONSE_503_UNKNOWN
+    assert trace == [
+        "scan",
+        "eof",
+        "sleep",
+        "eof",
+        "scan",
+        "eof",
+        "sleep",
+        "eof",
+        "scan",
+        "eof",
+    ]
+    assert not any(a == "eof" and b == "eof" for a, b in itertools.pairwise(trace))
