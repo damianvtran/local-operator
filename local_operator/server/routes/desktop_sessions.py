@@ -9341,7 +9341,10 @@ def _log_slow_open(session_id: str, timing: OpenFrameTiming, now: float) -> None
     logger.warning(
         "[open-slow] session=%s chars=%d open_ms=%.1f preheader_ms=%.1f "
         "pool_queue_ms=%.1f attention_ms=%.1f history_ms=%.1f rest_ms=%.1f "
-        "snap_total_ms=%.1f gen_snapshot_ms=%.1f encode_ms=%.1f",
+        "snap_total_ms=%.1f gen_snapshot_ms=%.1f encode_ms=%.1f "
+        "locate_ms=%.1f bridge_lock_ms=%.1f facade_ms=%.1f attach_ms=%.1f "
+        "subscribe_ms=%.1f fork_ms=%.1f header_ms=%.1f offload_queue_ms=%.1f "
+        "history_worker_ms=%.1f history_resume_ms=%.1f",
         session_id,
         timing.chars or 0,
         open_s * 1000.0,
@@ -9353,6 +9356,16 @@ def _log_slow_open(session_id: str, timing: OpenFrameTiming, now: float) -> None
         ms(snap_total_s),
         ms(timing.gen_snapshot_s),
         ms(timing.encode_s),
+        ms(timing.locate_s),
+        ms(timing.bridge_lock_s),
+        ms(timing.facade_s),
+        ms(timing.attach_s),
+        ms(timing.subscribe_s),
+        ms(timing.fork_s),
+        ms(timing.header_s),
+        ms(timing.offload_queue_s),
+        ms(timing.history_worker_s),
+        ms(timing.history_resume_s),
     )
 
 
@@ -9448,7 +9461,12 @@ async def events(
         {} if ingress_trace is None else {"ingress_trace": ingress_trace}
     )
     context = pool.session(
-        session_id, read=True, allow_draft=True, interactive_open=True, **session_options
+        session_id,
+        read=True,
+        allow_draft=True,
+        interactive_open=True,
+        timing=open_timing,
+        **session_options,
     )
     try:
         async with errors(request):
@@ -9467,6 +9485,7 @@ async def events(
                 # replay -- so an older renderer never meets the family. The rows
                 # themselves are journaled either way; this gates the live carriage,
                 # not the record.
+                subscribe_at = time.monotonic()
                 sub = bridge.subscribe(
                     frontend_replace=bool(frontend_replace),
                     supplements=bool(supplements),
@@ -9483,6 +9502,7 @@ async def events(
                     ),
                     inline_ui_image_grid_requested=bool(inline_ui_image_grid),
                 )
+                open_timing.subscribe_s = time.monotonic() - subscribe_at
             except LegacySubscriberDuringMove as error:
                 await context.__aexit__(None, None, None)
                 raise HTTPException(409, str(error)) from None

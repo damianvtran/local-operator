@@ -8451,14 +8451,14 @@ async def test_a_bridge_awaiting_its_first_acquire_is_not_evicted(tmp_path, monk
     # ``read`` is the door's envelope (``session(read=...)``): the stub
     # accepts and FORWARDS it rather than swallowing it, so a caller parked
     # here is still the caller the route's own signature would have made.
-    async def parked_acquire(self: Any, *, read: bool = False) -> Any:
+    async def parked_acquire(self: Any, *, read: bool = False, **kwargs: Any) -> Any:
         if self.session_id == first_sid:
             entered.set()
             # Parked BEFORE ``users`` moves: the bridge is resident and resolved
             # by a caller, and no one has attached to it yet.
             if not await asyncio.to_thread(release.wait, _POOL_BACKSTOP_S):
                 raise AssertionError("the test never released the parked acquire")
-        return await real_acquire(self, read=read)
+        return await real_acquire(self, read=read, **kwargs)
 
     monkeypatch.setattr(module.DesktopSessionBridge, "acquire", parked_acquire)
 
@@ -8499,12 +8499,12 @@ async def test_a_failed_open_leaves_no_reservation_behind(tmp_path, monkeypatch)
     # ``read`` is the door's envelope (``session(read=...)``): the stub
     # accepts and FORWARDS it rather than swallowing it, so a caller parked
     # here is still the caller the route's own signature would have made.
-    async def parked_acquire(self: Any, *, read: bool = False) -> Any:
+    async def parked_acquire(self: Any, *, read: bool = False, **kwargs: Any) -> Any:
         if self.session_id == first_sid:
             entered.set()
             if not await asyncio.to_thread(release.wait, _POOL_BACKSTOP_S):
                 raise AssertionError("the test never released the parked acquire")
-        return await real_acquire(self, read=read)
+        return await real_acquire(self, read=read, **kwargs)
 
     monkeypatch.setattr(module.DesktopSessionBridge, "acquire", parked_acquire)
 

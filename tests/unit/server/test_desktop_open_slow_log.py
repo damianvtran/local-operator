@@ -34,8 +34,11 @@ from local_operator.server.utils.desktop_sessions import (
     DesktopSessions,
     OpenFrameTiming,
 )
+from local_operator.session import index_read_model
+from local_operator.session import transcript_index as ti
 from local_operator.session.attached import AttachedSession
 from local_operator.session.frontend_state import FrontendSessionState
+from local_operator.session.transcript import TRANSCRIPT_FILENAME, TranscriptEntry
 
 _NUMERIC_FIELD = re.compile(r"(\w+)=(-?\d+(?:\.\d+)?)")
 _STAGE_FIELDS = {
@@ -49,6 +52,30 @@ _STAGE_FIELDS = {
     "snap_total_ms",
     "gen_snapshot_ms",
     "encode_ms",
+    "locate_ms",
+    "bridge_lock_ms",
+    "facade_ms",
+    "attach_ms",
+    "subscribe_ms",
+    "fork_ms",
+    "header_ms",
+    "offload_queue_ms",
+    "history_worker_ms",
+    "history_resume_ms",
+}
+_PREHEADER_SUBSTAGES = {
+    "locate_ms",
+    "bridge_lock_ms",
+    "facade_ms",
+    "attach_ms",
+    "subscribe_ms",
+}
+_HISTORY_SUBSTAGES = {
+    "fork_ms",
+    "header_ms",
+    "offload_queue_ms",
+    "history_worker_ms",
+    "history_resume_ms",
 }
 
 
@@ -59,13 +86,14 @@ def _app(tmp_path: Path) -> FastAPI:
     return app
 
 
-async def _first_snapshot(app: FastAPI, session_id: str) -> str:
+async def _first_snapshot(app: FastAPI, session_id: str, **kwargs: Any) -> str:
     """One real ``GET /events`` response, consumed through its snapshot frame."""
     response: Any = await routes.events(
         session_id,
         cast(Any, SimpleNamespace(app=app)),
         epoch=None,
         after_seq=0,
+        **kwargs,
     )
     iterator = response.body_iterator
     chunk: Any = ""
@@ -118,8 +146,13 @@ async def test_a_slow_open_logs_one_line_with_every_stage(
     assert fields["chars"] == len(chunk)
     assert fields["open_ms"] > routes.OPEN_SLOW_THRESHOLD_S * 1000.0
     assert fields["snap_total_ms"] > routes.OPEN_SLOW_THRESHOLD_S * 1000.0
-    for name in _STAGE_FIELDS - {"chars", "open_ms", "snap_total_ms"}:
+    for name in _STAGE_FIELDS - {"chars", "open_ms", "snap_total_ms"} - _HISTORY_SUBSTAGES:
         assert fields[name] >= 0.0, (name, fields[name])
+    # A non-condensed first open never runs the condensed-page history split:
+    # unrun stages print the -1.0 sentinel.
+    for name in _HISTORY_SUBSTAGES:
+        assert fields[name] == -1.0, (name, fields[name])
+    assert _PREHEADER_SUBSTAGES <= _STAGE_FIELDS
     assert fields["rest_ms"] <= fields["snap_total_ms"]
 
 
@@ -155,6 +188,16 @@ def test_the_helper_ignores_a_fast_open_and_formats_numbers_only(
     timing.gen_snapshot_s = 0.030
     timing.encode_s = 0.005
     timing.chars = 1234
+    timing.locate_s = 0.003
+    timing.bridge_lock_s = 0.001
+    timing.facade_s = 0.004
+    timing.attach_s = 0.002
+    timing.subscribe_s = 0.001
+    timing.fork_s = 0.0005
+    timing.header_s = 0.0015
+    timing.offload_queue_s = 0.002
+    timing.history_worker_s = 0.003
+    timing.history_resume_s = 0.0005
     with caplog.at_level(logging.WARNING, logger=routes.logger.name):
         routes._log_slow_open("sess-1", timing, now=100.1)  # 100 ms: under threshold
         assert _open_slow_lines(caplog) == []
@@ -164,6 +207,35 @@ def test_the_helper_ignores_a_fast_open_and_formats_numbers_only(
     assert "session=sess-1 chars=1234 open_ms=500.0 preheader_ms=10.0" in message
     assert "pool_queue_ms=0.0 attention_ms=2.0 history_ms=4.0 rest_ms=16.0" in message
     assert "snap_total_ms=20.0 gen_snapshot_ms=30.0 encode_ms=5.0" in message
+    assert "locate_ms=3.0 bridge_lock_ms=1.0 facade_ms=4.0 attach_ms=2.0" in message
+    assert "subscribe_ms=1.0 fork_ms=0.5 header_ms=1.5 offload_queue_ms=2.0 " in message
+    assert "history_worker_ms=3.0 history_resume_ms=0.5" in message
+    # Existing fields stay at the original front of the line: byte-compatible.
+    fields = [key for key, _value in _NUMERIC_FIELD.findall(message)]
+    assert fields[:9] == [
+        "chars",
+        "open_ms",
+        "preheader_ms",
+        "pool_queue_ms",
+        "attention_ms",
+        "history_ms",
+        "rest_ms",
+        "snap_total_ms",
+        "gen_snapshot_ms",
+    ]
+    assert fields[9:] == [
+        "encode_ms",
+        "locate_ms",
+        "bridge_lock_ms",
+        "facade_ms",
+        "attach_ms",
+        "subscribe_ms",
+        "fork_ms",
+        "header_ms",
+        "offload_queue_ms",
+        "history_worker_ms",
+        "history_resume_ms",
+    ]
 
 
 @pytest.mark.asyncio
@@ -270,3 +342,89 @@ async def test_a_delta_resume_open_does_not_log_a_later_resync_snapshot(
     kinds = [json.loads(chunk.removeprefix("data: ").strip())["type"] for chunk in chunks]
     assert kinds == ["open", "snapshot"]
     assert _open_slow_lines(caplog) == []
+
+
+def _journal_line(entry_id: str, ts: float, etype: str, payload: dict[str, Any]) -> bytes:
+    return (
+        TranscriptEntry(id=entry_id, ts=ts, type=etype, payload=payload).to_json() + "\n"
+    ).encode("utf-8")
+
+
+def _indexed_marker_session(root: Path, sid: str) -> None:
+    sdir = root / "sessions" / sid
+    sdir.mkdir(parents=True, exist_ok=True)
+    lines: list[bytes] = []
+    for i in range(3):
+        t = 1_700_000_000.0 + i * 100.0
+        lines.extend(
+            [
+                _journal_line(
+                    f"u-{i}",
+                    t,
+                    "message",
+                    {"role": "user", "content": [{"type": "text", "text": f"Task {i}"}]},
+                ),
+                _journal_line(
+                    f"att-s-{i}",
+                    t + 0.1,
+                    "custom",
+                    {
+                        "custom_type": "attention_started",
+                        "details": {"token": f"tok{i}"},
+                    },
+                ),
+                _journal_line(
+                    f"ans-{i}",
+                    t + 60.0,
+                    "message",
+                    {"role": "assistant", "content": [{"type": "text", "text": f"Answer {i}"}]},
+                ),
+                _journal_line(
+                    f"att-e-{i}",
+                    t + 60.5,
+                    "custom",
+                    {
+                        "custom_type": "completion_attention",
+                        "details": {"anchor": f"ans-{i}", "kind": "closed", "token": f"tok{i}"},
+                    },
+                ),
+            ]
+        )
+    (sdir / TRANSCRIPT_FILENAME).write_bytes(b"".join(lines))
+    index = ti.refresh_index(root, sid)
+    assert index is not None
+    assert index_read_model.publish(root, sid, index)
+    ti._reset_for_tests()
+    index_read_model.reset_for_tests()
+
+
+@pytest.mark.asyncio
+async def test_a_condensed_open_records_every_history_sub_stage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A condensed first snapshot fills the history split (fork/header/offload/worker/resume)."""
+    app = _app(tmp_path)
+    pool = cast(DesktopSessions, app.state.desktop_sessions)
+    monkeypatch.setattr(routes, "OPEN_SLOW_THRESHOLD_S", 0.0)
+    try:
+        sid = await pool.create(str(tmp_path))
+        _indexed_marker_session(tmp_path, sid)
+        with caplog.at_level(logging.WARNING, logger=routes.logger.name):
+            chunk = await _first_snapshot(app, sid, open_frame=1, condensed=1, journal_order=1)
+        assert json.loads(chunk.removeprefix("data: ").strip())["type"] == "snapshot"
+    finally:
+        await pool.close()
+        ti._reset_for_tests()
+        index_read_model.reset_for_tests()
+
+    [record] = _open_slow_lines(caplog)
+    fields = {
+        key: float(value)
+        for key, value in _NUMERIC_FIELD.findall(record.getMessage())
+        if key != "session"
+    }
+    assert _STAGE_FIELDS <= set(fields), sorted(_STAGE_FIELDS - set(fields))
+    for name in _PREHEADER_SUBSTAGES | _HISTORY_SUBSTAGES:
+        assert fields[name] >= 0.0, (name, fields[name])
+    assert fields["preheader_ms"] >= 0.0
+    assert fields["history_ms"] >= 0.0

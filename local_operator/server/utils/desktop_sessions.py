@@ -123,6 +123,7 @@ from local_operator.session.catalog import (
 from local_operator.session.cleanup import delete_session
 from local_operator.session.cold_model import resolve_birth_effort
 from local_operator.session.condensed_page_cache import (
+    CondensedPageMeta,
     condensed_page_cache,
     size_condensed_page,
 )
@@ -479,6 +480,11 @@ PASSIVE_LIVE_DWELL_S = 300.0
 #: gap or same-inode append during snapshot assembly.
 COLD_GAP_MAX_BYTES: Final = 4 * 1024 * 1024
 
+#: Cache-key suffix for a stale-witness condensed page kept in the append slot.
+#: Its witness is the journal signature in the page's own append anchor, so the
+#: next stale read of the same request can reuse or extend it across an append.
+_APPEND_CACHE_KEY: Final = "__condensed-append__"
+
 #: How often the dwell re-reads the module clock before it lets go.
 #:
 #: The dwell is deadline-driven rather than one ``asyncio.sleep`` precisely so
@@ -585,6 +591,17 @@ class OpenFrameTiming:
     snapshot; the route logs ONE warning line from it only when the open
     crosses its slow threshold. Fields are seconds; ``None`` means the stage
     ran nowhere on this open.
+
+    The preheader split is ``locate_s`` (session context enter -> bridge
+    acquire: pool lock, cold lookup flight, cwd confirmation hop, retired-bridge
+    wait), ``bridge_lock_s`` (waiting on the bridge's own lock in ``acquire``),
+    ``facade_s`` (``_ensure_facade``), ``attach_s`` (the read-attach attempt
+    from ``_start_read_attach`` through its grant wait) and ``subscribe_s``
+    (``bridge.subscribe`` in the route). The history split is ``fork_s``
+    (``_fork_metadata``), ``header_s`` (index header + companion stat),
+    ``offload_queue_s`` (page-read submission -> worker start),
+    ``history_worker_s`` (worker execution) and ``history_resume_s`` (worker
+    completion -> coroutine resume on the loop).
     """
 
     __slots__ = (
@@ -597,6 +614,16 @@ class OpenFrameTiming:
         "gen_snapshot_s",
         "encode_s",
         "chars",
+        "locate_s",
+        "bridge_lock_s",
+        "facade_s",
+        "attach_s",
+        "subscribe_s",
+        "fork_s",
+        "header_s",
+        "offload_queue_s",
+        "history_worker_s",
+        "history_resume_s",
     )
 
     def __init__(self, route_at: float) -> None:
@@ -609,6 +636,16 @@ class OpenFrameTiming:
         self.gen_snapshot_s: float | None = None
         self.encode_s: float | None = None
         self.chars: int | None = None
+        self.locate_s: float | None = None
+        self.bridge_lock_s: float | None = None
+        self.facade_s: float | None = None
+        self.attach_s: float | None = None
+        self.subscribe_s: float | None = None
+        self.fork_s: float | None = None
+        self.header_s: float | None = None
+        self.offload_queue_s: float | None = None
+        self.history_worker_s: float | None = None
+        self.history_resume_s: float | None = None
 
 
 @dataclass(slots=True)
@@ -675,7 +712,9 @@ def _read_condensed_sized(
     patching it still observes the real call.
     """
     result = read_condensed_page(directory, **kwargs)
-    return result, size_condensed_page(result) if want_size else None
+    if want_size and result is not kwargs.get("append_previous"):
+        return result, size_condensed_page(result)
+    return result, None
 
 
 @dataclass(slots=True)
@@ -2742,6 +2781,7 @@ class DesktopSessionBridge:
         control_only: bool = False,
         join_warm: bool = False,
         ingress_trace: open_trace.DesktopEventsIngressTrace | None = None,
+        open_timing: OpenFrameTiming | None = None,
     ) -> AttachedSession:
         """Take one reference on this bridge, binding the owner if it is cold.
 
@@ -2814,7 +2854,10 @@ class DesktopSessionBridge:
         completed = False
         try:
             lock_wait_at = time.monotonic() if phases is not None else 0.0
+            timing_lock_at = time.monotonic() if open_timing is not None else 0.0
             async with self.lock:
+                if open_timing is not None:
+                    open_timing.bridge_lock_s = time.monotonic() - timing_lock_at
                 lock_at = time.monotonic() if phases is not None else 0.0
                 if phases is not None:
                     phases["lock_wait_ms"] = (lock_at - lock_wait_at) * 1000
@@ -2823,6 +2866,7 @@ class DesktopSessionBridge:
                 self._cancel_passive_dwell()
                 try:
                     facade_at = time.monotonic() if phases is not None else 0.0
+                    timing_facade_at = time.monotonic() if open_timing is not None else 0.0
                     built_facade_here = self.remote is None
                     remote = (
                         await self._ensure_facade(phase_times=phases, trace_span=trace_id)
@@ -2832,11 +2876,14 @@ class DesktopSessionBridge:
                     built_cold_here = built_facade_here and bool(getattr(remote, "is_cold", False))
                     if phases is not None:
                         phases["facade_ms"] = (time.monotonic() - facade_at) * 1000
+                    if open_timing is not None:
+                        open_timing.facade_s = time.monotonic() - timing_facade_at
                 except BaseException:
                     self.users -= 1
                     if self.users == 0 and not self.dwelling:
                         await self._detach()
                     raise
+                timing_attach_at = time.monotonic() if (read and open_timing is not None) else 0.0
                 if read:
                     if owner_lookup_trace is not None:
                         # Materialization can clear this marker after we yield
@@ -2931,6 +2978,8 @@ class DesktopSessionBridge:
                             attach_landed = bool(done)
                             if not done:
                                 self.read_attach_outran.add(task)
+                    if open_timing is not None:
+                        open_timing.attach_s = time.monotonic() - timing_attach_at
                 elif not control_only:
                     # Only skip the bounded ``attach_existing`` probe when an
                     # active warm/engage is spawning a brand-new local runtime
@@ -5949,6 +5998,7 @@ class DesktopSessionBridge:
                 **cast("DiffBindingReadOptions", {"diff_bindings": True} if diff_bindings else {}),
                 deadline=started + OPEN_FRAME_SNAPSHOT_BUDGET_S,
                 _opening_cut=opening_cut,
+                open_timing=open_timing,
                 **inline_ui_opt_in(inline_ui),
                 **inline_ui_provider_login_opt_in(inline_ui_provider_login),
                 **inline_ui_image_grid_opt_in(inline_ui_image_grid),
@@ -6494,6 +6544,7 @@ class DesktopSessionBridge:
         inline_ui_image_grid: bool = False,
         snapshot_budget: bool,
         opening_cut: _OpeningHistoryCut | None,
+        open_timing: OpenFrameTiming | None = None,
     ) -> dict[str, Any]:
         """Serve one condensed page via ``session.condensed_reader.read_condensed_page``.
 
@@ -6510,7 +6561,10 @@ class DesktopSessionBridge:
             tail_live = await open_io.offload(self._is_tail_live)
         else:
             tail_live = self._is_tail_live()
+        fork_at = time.monotonic() if open_timing is not None else 0.0
         origin = await self._fork_metadata()
+        if open_timing is not None:
+            open_timing.fork_s = time.monotonic() - fork_at
         # Condensed reads bound the *whole* page. Reserve the added field and
         # its comma, not the two braces of a standalone object.
         budget = None
@@ -6527,11 +6581,32 @@ class DesktopSessionBridge:
         # journal + publication identity (the cache key's own witness, see
         # ``condensed_page_cache``) returns the assembled page instead of
         # decoding/stripping/bounding it again. Any append, compaction or new
-        # companion changes the witness and misses, so the cache never needs a
-        # writer callback.
+        # companion changes the witness and misses; an APPEND-ONLY miss can
+        # reuse the cached page's older runs (``append_candidate`` ->
+        # ``CondensedAppendBase``) and rebuild only the newest run(s).
         cache = condensed_page_cache()
+        request_key = (
+            str(self.root),
+            self.session_id,
+            before_id,
+            around_id,
+            limit_turns,
+            display_mode,
+            hide_cross_session,
+            tail_live,
+            journal_order,
+            tuple(order_ids) if order_ids is not None else None,
+            effective_supplements,
+            diff_bindings,
+            inline_ui,
+            inline_ui_provider_login,
+            inline_ui_image_grid,
+            snapshot_budget,
+            budget,
+        )
         cache_key: tuple[Any, ...] | None = None
         publication_signature: tuple[int, int, float] | None = None
+        header_at = time.monotonic() if open_timing is not None else 0.0
         head = index_read_model.header(self.root, self.session_id)
         if head.state == "ready":
             pub = head.value
@@ -6541,24 +6616,7 @@ class DesktopSessionBridge:
             except OSError:
                 companion = None
             if companion is not None:
-                cache_key = (
-                    str(self.root),
-                    self.session_id,
-                    before_id,
-                    around_id,
-                    limit_turns,
-                    display_mode,
-                    hide_cross_session,
-                    tail_live,
-                    journal_order,
-                    tuple(order_ids) if order_ids is not None else None,
-                    effective_supplements,
-                    diff_bindings,
-                    inline_ui,
-                    inline_ui_provider_login,
-                    inline_ui_image_grid,
-                    snapshot_budget,
-                    budget,
+                cache_key = request_key + (
                     pub.signature,
                     pub.token_id,
                     pub.identity,
@@ -6569,39 +6627,84 @@ class DesktopSessionBridge:
                         companion.st_mtime_ns,
                     ),
                 )
+        if open_timing is not None:
+            open_timing.header_s = time.monotonic() - header_at
         result = cache.get(cache_key) if cache_key is not None else None
+        result_size: int | None = None
         if result is None:
-            result, result_size = await open_io.offload(
-                _read_condensed_sized,
-                self.root / "sessions" / self.session_id,
-                want_size=cache_key is not None,
-                before_id=before_id,
-                around_id=around_id,
-                limit_turns=limit_turns,
-                display_mode=display_mode,
-                hide_cross_session=hide_cross_session,
-                live=tail_live,
-                session_id=self.session_id,
-                journal_order=journal_order,
-                order_ids=order_ids,
-                supplements=effective_supplements,
-                diff_bindings=diff_bindings,
-                inline_ui=inline_ui,
-                inline_ui_provider_login=inline_ui_provider_login,
-                inline_ui_image_grid=inline_ui_image_grid,
-                snapshot_budget=snapshot_budget,
-                max_wire_bytes=budget,
-            )
+            candidate: tuple[Any, CondensedPageMeta] | None = None
+            if cache_key is None and head.state == "stale":
+                candidate = cache.append_candidate(request_key)
+            previous = candidate[0] if candidate is not None else None
+            candidate_base = candidate[1].append_base if candidate is not None else None
+            submitted_at = time.monotonic()
+            timing_marks: list[float] = []
+
+            def _read_worker() -> tuple[Any, int | None, Any]:
+                # Worker-side stamp of the page-read start, so the slow-open
+                # line separates the shared-lane queue wait from the read.
+                timing_marks.append(time.monotonic() - submitted_at)
+                try:
+                    base_out: list[Any] = []
+                    read_result, read_size = _read_condensed_sized(
+                        self.root / "sessions" / self.session_id,
+                        want_size=True,
+                        before_id=before_id,
+                        around_id=around_id,
+                        limit_turns=limit_turns,
+                        display_mode=display_mode,
+                        hide_cross_session=hide_cross_session,
+                        live=tail_live,
+                        session_id=self.session_id,
+                        journal_order=journal_order,
+                        order_ids=order_ids,
+                        supplements=effective_supplements,
+                        diff_bindings=diff_bindings,
+                        inline_ui=inline_ui,
+                        inline_ui_provider_login=inline_ui_provider_login,
+                        inline_ui_image_grid=inline_ui_image_grid,
+                        snapshot_budget=snapshot_budget,
+                        max_wire_bytes=budget,
+                        append_base_out=base_out,
+                        **(
+                            {"append_base": candidate_base, "append_previous": previous}
+                            if candidate_base is not None
+                            else {}
+                        ),
+                    )
+                    return read_result, read_size, (base_out[0] if base_out else None)
+                finally:
+                    timing_marks.append(time.monotonic())
+
+            result, result_size, result_base = await open_io.offload(_read_worker)
+            resumed_at = time.monotonic()
+            if open_timing is not None and len(timing_marks) >= 2:
+                open_timing.offload_queue_s = timing_marks[0]
+                open_timing.history_worker_s = timing_marks[1] - (submitted_at + timing_marks[0])
+                open_timing.history_resume_s = max(0.0, resumed_at - timing_marks[1])
             if (
-                cache_key is not None
+                result is not previous
                 and result_size is not None
                 and result.condensed_state == "indexed"
-                and not result.needs_index_refresh
                 and result.source_is_plain is True
-                and publication_signature is not None
-                and result.source_signature == publication_signature
+                and result.source_signature is not None
             ):
-                cache.put_sized(cache_key, result, result_size)
+                base_meta = CondensedPageMeta(request_key=request_key, append_base=result_base)
+                if (
+                    cache_key is not None
+                    and not result.needs_index_refresh
+                    and publication_signature is not None
+                    and result.source_signature == publication_signature
+                ):
+                    cache.put_sized(cache_key, result, result_size, meta=base_meta)
+                elif result_base is not None:
+                    # A stale-witness page (append-prefix or extension result)
+                    # is cached in the request's append slot keyed by its own
+                    # verified source anchor, so the next stale read is a hit
+                    # and the next append extends from these runs.
+                    cache.put_sized(
+                        request_key + (_APPEND_CACHE_KEY,), result, result_size, meta=base_meta
+                    )
         if opening_cut is not None:
             opening_cut.attempted = True
             opening_cut.absent = result.source_absent
@@ -6759,6 +6862,7 @@ class DesktopSessionBridge:
         inline_ui_provider_login: bool = False,
         inline_ui_image_grid: bool = False,
         _opening_cut: _OpeningHistoryCut | None = None,
+        open_timing: OpenFrameTiming | None = None,
     ) -> dict[str, Any]:
         """One page of the durable journal.
 
@@ -6904,6 +7008,7 @@ class DesktopSessionBridge:
                 inline_ui_image_grid=inline_ui_image_grid,
                 snapshot_budget=snapshot_budget,
                 opening_cut=_opening_cut,
+                open_timing=open_timing,
             )
         if open_frame:
             # A PEER'S FRAME IS BUILT BY ITS OWNER, AND THE FLAG NOW TRAVELS WITH
@@ -14685,6 +14790,7 @@ class DesktopSessions:
         join_warm: bool = False,
         ingress_trace: open_trace.DesktopEventsIngressTrace | None = None,
         interactive_open: bool = False,
+        timing: OpenFrameTiming | None = None,
     ) -> AsyncIterator[DesktopSessionBridge]:
         """Hand out this session's bridge — or refuse, once the daemon has LATCHED.
 
@@ -14779,6 +14885,7 @@ class DesktopSessions:
         """
         if ingress_trace is not None:
             ingress_trace.mark("desktop.events.pool")
+        locate_at = time.monotonic() if timing is not None else 0.0
         if not SESSION_ID.fullmatch(session_id):
             raise KeyError("Unknown session")
         await self._refuse_deleted_temporary(session_id)
@@ -15037,17 +15144,22 @@ class DesktopSessions:
             # operation. A peer lookup can block on the network, so leave it off
             # the local snapshot lane. Do not lend this scope to the route body.
             worker = bridge._open_worker if bridge.remote_row is None else None
+            if timing is not None:
+                timing.locate_s = time.monotonic() - locate_at
             with open_io.use_worker(worker):
                 if ingress_trace is not None:
                     await bridge.acquire(
-                        read=read, control_only=control_only, ingress_trace=ingress_trace
+                        read=read,
+                        control_only=control_only,
+                        ingress_trace=ingress_trace,
+                        open_timing=timing,
                     )
                 elif control_only:
-                    await bridge.acquire(read=read, control_only=True)
+                    await bridge.acquire(read=read, control_only=True, open_timing=timing)
                 elif join_warm:
-                    await bridge.acquire(read=read, join_warm=True)
+                    await bridge.acquire(read=read, join_warm=True, open_timing=timing)
                 else:
-                    await bridge.acquire(read=read)
+                    await bridge.acquire(read=read, open_timing=timing)
         finally:
             # The window closes when acquire() returns, success or failure: from
             # here on the bridge is an ordinary resident one, and ``users`` (which
