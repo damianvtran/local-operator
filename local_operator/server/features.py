@@ -1551,12 +1551,24 @@ def live_feature_flags() -> dict[str, Any]:
     # precedents the guard names are ``routes.desktop_profiles`` (imports
     # ``tools.agent_tool`` per profile write) and ``routes.auth`` (imports
     # ``tunnels.report`` per request).
+    # Read from the pure-stdlib ``references_flag`` and lightweight
+    # ``team_bridge.batch_ready`` leaves so cold ``GET /v1/capabilities`` never
+    # pulls in ``tools.builtin``, ``references``, or ``team_bridge.hold_release``
+    # (which transitively loads ``store`` / ``model_boundary`` / ``types``).
+    import sys
+
     from local_operator.community import community_enabled
-    from local_operator.references import at_references_enabled
+    from local_operator.references_flag import at_references_enabled
     from local_operator.remote_compute import is_enabled as remote_compute_enabled
 
     try:
-        from local_operator.team_bridge.hold_release import batch_writer_ready
+        # Honor monkeypatches on ``hold_release.batch_writer_ready`` when that
+        # module is already loaded without ever importing it on cold startup.
+        hold_release_mod = sys.modules.get("local_operator.team_bridge.hold_release")
+        if hold_release_mod is not None and hasattr(hold_release_mod, "batch_writer_ready"):
+            batch_writer_ready = hold_release_mod.batch_writer_ready
+        else:
+            from local_operator.team_bridge.batch_ready import batch_writer_ready
 
         hold_batch_release = batch_writer_ready()
     except Exception:  # noqa: BLE001 — a capability probe must never break feature flags

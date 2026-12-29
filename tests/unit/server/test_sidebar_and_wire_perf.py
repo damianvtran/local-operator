@@ -291,15 +291,15 @@ def test_attention_state_many_caches_invalidates_and_isolates(
         assert len(fresh["session/a"]["revision"]) == 2
         assert fresh["session/a"]["human_unread"]["kind"] == "complete"
 
-        # In-process acknowledge invalidates immediately.
+        # In-process acknowledge incrementally invalidates ONLY the acknowledged session.
         store.acknowledge("session/a", tok_a)
         after_ack = store.state_many(["session/a", "session/b"])
         assert len(queried_batches) == 3
-        assert queried_batches[-1] == ["session/a", "session/b"]
+        assert queried_batches[-1] == ["session/a"]
         assert after_ack["session/a"]["unseen"] is False
         assert after_ack["session/b"]["unseen"] is True
 
-        # External process write + WAL checkpoint/reuse invalidates immediately.
+        # External process write + WAL checkpoint/reuse incrementally invalidates ONLY session/c.
         tok_c = str(uuid.uuid4())
         script = (
             "import sqlite3, sys; "
@@ -312,7 +312,7 @@ def test_attention_state_many_caches_invalidates_and_isolates(
         subprocess.run([sys.executable, "-c", script, str(db_path), tok_c], check=True)
         after_ext = store.state_many(["session/a", "session/b", "session/c"])
         assert len(queried_batches) == 4
-        assert queried_batches[-1] == ["session/a", "session/b", "session/c"]
+        assert queried_batches[-1] == ["session/c"]
         assert after_ext["session/c"]["unseen"] is True
         assert after_ext["session/c"]["completion_token"] == tok_c
 
@@ -440,6 +440,76 @@ def test_attention_snapshot_cache_is_bounded_and_leaves_wal_clean(tmp_path: Path
     finally:
         close_read_cache()
         assert len(attn_mod._SNAPSHOT_CACHE) == 0
+
+
+def test_attention_incremental_delta_publish_ack_and_compaction_on_200_sessions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Publishing 1 completion, acknowledging 1 session, or compacting history on a
+    200-session store never triggers a full 200-row cache flush."""
+    db_path = tmp_path / "attention.db"
+    store = AttentionStore(db_path)
+    try:
+        all_ids = [f"session/s{idx:03d}" for idx in range(200)]
+        tokens: dict[str, str] = {}
+        for cid in all_ids:
+            tok = str(uuid.uuid4())
+            tokens[cid] = tok
+            store.publish(cid, tok, f"anc-{cid}", "complete", human_at_ms=1_700_000_000_000)
+
+        queried_batches: list[list[str]] = []
+        real_states_on = AttentionStore._states_on
+
+        def spy_states_on(
+            conn: sqlite3.Connection, identities: list[str], **kwargs: Any
+        ) -> dict[str, dict[str, Any]]:
+            if not kwargs.get("current_schema"):
+                queried_batches.append(list(identities))
+            return real_states_on(conn, identities, **kwargs)
+
+        monkeypatch.setattr(AttentionStore, "_states_on", staticmethod(spy_states_on))
+
+        # Cold warm-up loads all 200 once.
+        warm, rev0 = store.state_many_and_revision(all_ids)
+        assert len(queried_batches) == 1 and len(queried_batches[0]) == 200
+        assert all(warm[cid]["unseen"] is True for cid in all_ids)
+
+        # Publish 1 new completion on s007: only s007 is re-queried (1 != 200!).
+        tok_new = str(uuid.uuid4())
+        store.publish("session/s007", tok_new, "anc-new", "complete", human_at_ms=1_700_000_005_000)
+        after_pub, rev1 = store.state_many_and_revision(all_ids)
+        assert rev1[0] > rev0[0]
+        assert queried_batches[-1] == ["session/s007"]
+        assert after_pub["session/s007"]["completion_token"] == tok_new
+        assert after_pub["session/s000"]["completion_token"] == tokens["session/s000"]
+
+        # Publish on an unrequested session: advances cache with ZERO _states_on calls.
+        store.publish("session/unlisted", str(uuid.uuid4()), "anc-u", "complete")
+        before_count = len(queried_batches)
+        _ = store.state_many(all_ids)
+        assert len(queried_batches) == before_count
+
+        # Acknowledge s007: only s007 is re-queried.
+        store.acknowledge("session/s007", tok_new)
+        after_ack = store.state_many(all_ids)
+        assert queried_batches[-1] == ["session/s007"]
+        assert after_ack["session/s007"]["unseen"] is False
+        assert after_ack["session/s008"]["unseen"] is True
+
+        # Compaction preserves heads and keeps 0-query cache hits intact.
+        for extra in range(10):
+            store.publish("session/s000", str(uuid.uuid4()), f"anc-extra-{extra}", "complete")
+        _ = store.state_many(all_ids)
+        deleted = store.compact_completions(keep_tail_sequences=5)
+        assert deleted > 0
+        before_compact_read = len(queried_batches)
+        after_compact = store.state_many(all_ids)
+        assert len(queried_batches) == before_compact_read
+        assert after_compact["session/s007"]["unseen"] is False
+        assert after_compact["session/s000"]["unseen"] is True
+    finally:
+        store.close()
+        close_read_cache(db_path)
 
 
 # ---------------------------------------------------------------------------

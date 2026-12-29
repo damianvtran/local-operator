@@ -83,6 +83,7 @@ from local_operator.server.utils.attention_coordinator import AttentionCoordinat
 from local_operator.server.utils.executors import (
     run_background,
     run_interactive,
+    run_mesh,
     run_open_meta,
     run_search,
     run_snapshot,
@@ -12689,18 +12690,117 @@ _LIST_PAGE_WATCHED_ROWS_CAP: Final[int] = 64
 class _CachedListPage:
     """Short-TTL validated sidebar base-page cache entry.
 
-    ``page`` already carries the ``status_stamps`` captured BEFORE the producing
-    scan began; joining callers and cache hits always receive those pre-scan
-    stamps (never overwritten with a newer caller's revisions).
+    ``page`` is always local-only (``remote=[]``) and carries the
+    ``status_stamps`` captured BEFORE the producing scan began; joining callers
+    and cache hits always receive those pre-scan stamps (never overwritten with
+    a newer caller's revisions). ``pins`` preserves the exact pin snapshot from
+    that scan so ``include_peers=True`` projects remote rows against the same
+    pin set without a second ``read_pins`` call.
     """
 
     page: SessionPage
+    pins: frozenset[str]
     cached_at: float
     base_validator: tuple[Any, ...]
     watched_sessions: tuple[str, ...]
     sessions_sig: tuple[Any, ...]
     watched_agents: tuple[str, ...]
     agents_sig: tuple[Any, ...]
+
+
+class _DesktopPeerRowsRefresher:
+    """Stale-while-revalidate peer listing refresher for desktop sidebar lists.
+
+    Mirrors ``mobile/daemon.py::_PeerRowsRefresher`` while routing blocking
+    ``peer_rows.read_listing(root, ttl_s=0)`` onto the dedicated ``mesh``
+    executor lane (``lop-io-mesh``) so slow peer relay ``socket.recv()`` calls
+    never starve ``lop-io-fast``, ``lop-io-bg``, or ``lop-io-default``.
+    """
+
+    def __init__(self, root: Path, *, executors: Any = None) -> None:
+        self._root = root
+        self._executors = executors
+        self._flight: tuple[asyncio.AbstractEventLoop, asyncio.Task[bool]] | None = None
+
+    def _start(self) -> asyncio.Task[bool]:
+        loop = asyncio.get_running_loop()
+        flight = self._flight
+        if flight is not None and flight[0] is loop and not flight[1].done():
+            return flight[1]
+
+        async def _run() -> bool:
+            from local_operator.session import peer_rows
+
+            try:
+                await run_mesh(self._executors, peer_rows.read_listing, self._root, ttl_s=0)
+                return True
+            except Exception:  # noqa: BLE001 — peer refresh is best-effort
+                logger.debug("desktop list: peer listing refresh failed", exc_info=True)
+                return False
+
+        task = loop.create_task(_run(), name="desktop-peer-rows-refresh")
+
+        def _cleanup(done: asyncio.Task[bool]) -> None:
+            if self._flight is not None and self._flight[1] is done:
+                self._flight = None
+            if not done.cancelled():
+                done.exception()
+
+        task.add_done_callback(_cleanup)
+        self._flight = (loop, task)
+        return task
+
+    def kick(self, *, force: bool = False) -> asyncio.Task[bool] | None:
+        """Start one single-flight background refresh on ``mesh`` without waiting.
+
+        When ``force`` is False (the default, used by boot warmup), returns
+        ``None`` without dialling if ``peer_rows`` already holds a fresh
+        listing (``age < LISTING_TTL_S``).
+        """
+        if not force:
+            from local_operator.session import peer_rows
+
+            age = peer_rows.listing_age_s(self._root)
+            if age is not None and age < peer_rows.LISTING_TTL_S:
+                return None
+        try:
+            return self._start()
+        except RuntimeError:
+            return None
+
+    async def ensure_warm(self) -> None:
+        """Ensure ``peer_rows`` cache is populated without blocking warm/stale reads.
+
+        - Warm (``age < LISTING_TTL_S``): returns immediately (0 ms).
+        - Stale (``age >= LISTING_TTL_S``): kicks ONE single-flight background
+          refresh on ``mesh`` and returns immediately.
+        - Cold (``age is None`` or non-finite, e.g. seeded-only entry): awaits
+          the single-flight ``mesh`` refresh (shielded so a disconnecting
+          caller cannot cancel a shared fan-out). Any refresh failure is
+          absorbed here; callers project strictly with ``cached_only=True`` so
+          the event loop never dials and any seeded row stays intact.
+        """
+        from local_operator.session import peer_rows
+
+        age = peer_rows.listing_age_s(self._root)
+        if age is None or not math.isfinite(age):
+            with contextlib.suppress(Exception):
+                await asyncio.shield(self._start())
+            return
+        if age >= peer_rows.LISTING_TTL_S:
+            self._start()
+
+    async def close(self) -> None:
+        """Cancel and await any in-flight refresh task during shutdown."""
+        flight = self._flight
+        self._flight = None
+        if flight is None:
+            return
+        _loop, task = flight
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(BaseException):
+                await task
 
 
 def _stat_sig(path: Path) -> tuple[int, int, int, int] | None:
@@ -12784,13 +12884,16 @@ class DesktopSessions:
         self._list_mutation_epoch: int = 0
         self._inflight_lists: dict[
             tuple[Any, ...],
-            tuple[int, asyncio.AbstractEventLoop, asyncio.Task[SessionPage]],
+            tuple[int, asyncio.AbstractEventLoop, asyncio.Task[tuple[SessionPage, frozenset[str]]]],
         ] = {}
-        #: Short-TTL (1.5 s, max 8 entries) validated base-page cache for
-        #: ``list()``. Invalidated by ``_list_mutation_epoch``, filesystem
-        #: doorbells/dirs/index files, ``AttentionStore`` revision, active
-        #: bridges, and watched session transcripts.
+        #: Short-TTL (1.5 s, max 8 entries) validated local base-page cache for
+        #: ``list()`` (shared by ``include_peers=False`` and ``include_peers=True``).
+        #: Invalidated by ``_list_mutation_epoch``, filesystem doorbells/dirs/index
+        #: files, ``AttentionStore`` revision, active bridges, and watched session
+        #: transcripts.
         self._list_page_cache: OrderedDict[tuple[Any, ...], _CachedListPage] = OrderedDict()
+        #: Stale-while-revalidate peer listing refresher on the ``mesh`` lane.
+        self._peer_refresher = _DesktopPeerRowsRefresher(root, executors=executors)
         self._inflight_searches: dict[tuple[Any, ...], _SearchFlight] = {}
         #: Session ids with at least one caller inside the HANDOUT window — from
         #: the moment this pool resolves a bridge for them to the moment that
@@ -14765,13 +14868,7 @@ class DesktopSessions:
         # and the scan describe one moment.
         excluded_drafts = self._draft_listing_exclusions()
 
-        def rows() -> SessionPage:
-            # IMPORTED HERE, not at module scope: the desktop's mesh reads pull the
-            # network package onto every ``lop serve`` boot, and a listing that did
-            # not ask for peers must not pay for it (the same rule ``routes/auth.py``
-            # states for its own lazy imports).
-            from local_operator.server.utils.desktop_mesh import remote_session_rows
-
+        def rows() -> tuple[SessionPage, frozenset[str]]:
             rest_fence = None
             if workspace_rest_ids and workspace_rest_epoch:
                 from local_operator.server.utils.workspace_rest import (
@@ -15077,43 +15174,44 @@ class DesktopSessions:
                     workspace_rest_epoch,
                     rest_fence,
                 )
-            return SessionPage(
-                rows=[projected[entry.id] for entry in page_entries],
-                off_page=[projected[entry.id] for entry in extra_entries],
-                # MORE ROWS THAN THE PAGE, which is the original question and is
-                # still the right one -- and it IS ``next_cursor``: the catalogue
-                # answers "is there more" once, as the position that more can be
-                # read from, because a boolean beside it would state one fact in
-                # two fields and they could then be stated two ways. What this
-                # field is for is the CLIENT's question ("has history run out?"),
-                # and the invariant the model documents ties the two together on
-                # every answer.
-                truncated=page.next_cursor is not None,
-                next_cursor=page.next_cursor,
-                cursor_missing=page.cursor_missing,
-                counts=_counts_payload(page.counts),
-                # THE PEER HALF, read in THIS worker thread and only when asked:
-                # the projection dials this device's relay, which is a socket read
-                # the request's own loop must not pay, and a listing that did not
-                # ask for peers costs nothing at all — not even the module import.
-                # ``pins`` is the request's own read, so a remote row's pin and a
-                # local row's pin come from one snapshot.
-                remote=(remote_session_rows(self.root, pins=pins) if include_peers else []),
+            return (
+                SessionPage(
+                    rows=[projected[entry.id] for entry in page_entries],
+                    off_page=[projected[entry.id] for entry in extra_entries],
+                    # MORE ROWS THAN THE PAGE, which is the original question and is
+                    # still the right one -- and it IS ``next_cursor``: the catalogue
+                    # answers "is there more" once, as the position that more can be
+                    # read from, because a boolean beside it would state one fact in
+                    # two fields and they could then be stated two ways. What this
+                    # field is for is the CLIENT's question ("has history run out?"),
+                    # and the invariant the model documents ties the two together on
+                    # every answer.
+                    truncated=page.next_cursor is not None,
+                    next_cursor=page.next_cursor,
+                    cursor_missing=page.cursor_missing,
+                    counts=_counts_payload(page.counts),
+                    # Local scan is ALWAYS peer-free so ``include_peers=False`` and
+                    # ``include_peers=True`` share one local cache and one single-
+                    # flight scan; peer rows are warmed on ``mesh`` and overlaid
+                    # below from the same ``pins`` snapshot.
+                    remote=[],
+                ),
+                frozenset(pins),
             )
 
         # EPOCH-FENCED SINGLE-FLIGHT COALESCING + SHORT-TTL VALIDATED CACHE:
-        # Decouple ``status_stamps`` per-session revisions from ``list_key`` so
-        # concurrent refreshes share one scan even across feed ticks, while
-        # preserving the producing scan's pre-scan ``status_stamps`` on every
-        # returned page (never overwriting stale rows with a newer revision).
-        # Bypass the short-TTL cache when ``workspace_rest_ids`` or
-        # ``include_peers`` is active.
+        # Decouple ``status_stamps`` per-session revisions AND ``include_peers``
+        # from the local cache/flight keys so ``include_peers=False`` and
+        # ``include_peers=True`` share ONE local scan and ONE validated cache
+        # entry, while preserving the producing scan's pre-scan
+        # ``status_stamps`` on every returned page. Only ``workspace_rest_ids``
+        # bypasses the short-TTL cache.
         loop = asyncio.get_running_loop()
         start_epoch = self._list_mutation_epoch
         status_epoch = status_stamps[0] if status_stamps is not None else None
         scope_key = (scope.kind, scope.name) if scope is not None else None
         excluded_key = frozenset(excluded_drafts)
-        cacheable = (not workspace_rest_ids) and (not include_peers)
+        cacheable = not workspace_rest_ids
         cache_key = (
             limit,
             status_epoch,
@@ -15132,131 +15230,176 @@ class DesktopSessions:
             workspace_rest_epoch,
             bool(include_archived),
             bool(include_temporary),
-            bool(include_peers),
             scope_key,
             cursor,
             bool(with_counts),
             sort,
             excluded_key,
         )
+        local_task: asyncio.Task[tuple[SessionPage, frozenset[str]]] | None = None
         existing_flight = self._inflight_lists.get(list_key)
         if existing_flight is not None:
             flight_epoch, flight_loop, flight_task = existing_flight
             if flight_epoch == start_epoch and flight_loop is loop and not flight_task.done():
-                return _copy_session_page(await asyncio.shield(flight_task))
+                local_task = flight_task
 
-        bridges_sig = tuple((sid, bridge.sequence) for sid, bridge in sorted(self.bridges.items()))
-        cached_candidate: _CachedListPage | None = None
-        if cacheable:
-            entry_cached = self._list_page_cache.get(cache_key)
-            if (
-                entry_cached is not None
-                and (time.monotonic() - entry_cached.cached_at) < _LIST_PAGE_CACHE_TTL_S
-                and entry_cached.base_validator[0] == start_epoch
-                and entry_cached.base_validator[1] == bridges_sig
-            ):
-                cached_candidate = entry_cached
-
-        def rows_with_cache() -> tuple[SessionPage, _CachedListPage | None]:
-            if cached_candidate is not None:
-                current_base = self._list_base_validator(
-                    mutation_epoch=start_epoch, bridges_sig=bridges_sig
-                )
-                if (
-                    current_base is not None
-                    and current_base == cached_candidate.base_validator
-                    and _watched_sessions_sig(self.root, cached_candidate.watched_sessions)
-                    == cached_candidate.sessions_sig
-                    and _watched_agents_sig(self.root, cached_candidate.watched_agents)
-                    == cached_candidate.agents_sig
-                ):
-                    return cached_candidate.page, None
-
-            pre_validator = (
-                self._list_base_validator(mutation_epoch=start_epoch, bridges_sig=bridges_sig)
-                if cacheable
-                else None
+        if local_task is None:
+            bridges_sig = tuple(
+                (sid, bridge.sequence) for sid, bridge in sorted(self.bridges.items())
             )
-            computed = rows()
-            if not cacheable or pre_validator is None:
-                return computed, None
-            # Never cache a degraded page so transient store errors retry immediately.
-            all_rows = (*computed.rows, *computed.off_page)
-            if any(row.get("degraded") for row in all_rows):
-                return computed, None
-            # Watch all active/running/bridged rows plus up to the first 64 rows
-            # on the page so transcript appends or sidecar edits invalidate
-            # immediately without waiting out the 1.5 s TTL.
-            watched_list: list[str] = []
-            seen_ids: set[str] = set()
-            agent_list: list[str] = []
-            seen_agents: set[str] = set()
-            bridge_ids = {sid for sid, _ in bridges_sig}
-            for idx, row in enumerate(all_rows):
-                sid = row.get("id")
-                if isinstance(sid, str) and sid and sid not in seen_ids:
-                    is_live = (
-                        bool(row.get("active"))
-                        or bool(row.get("background_work"))
-                        or sid in bridge_ids
+            cached_candidate: _CachedListPage | None = None
+            if cacheable:
+                entry_cached = self._list_page_cache.get(cache_key)
+                if (
+                    entry_cached is not None
+                    and (time.monotonic() - entry_cached.cached_at) < _LIST_PAGE_CACHE_TTL_S
+                    and entry_cached.base_validator[0] == start_epoch
+                    and entry_cached.base_validator[1] == bridges_sig
+                ):
+                    cached_candidate = entry_cached
+
+            def rows_with_cache() -> tuple[SessionPage, frozenset[str], _CachedListPage | None]:
+                if cached_candidate is not None:
+                    current_base = self._list_base_validator(
+                        mutation_epoch=start_epoch, bridges_sig=bridges_sig
                     )
-                    if is_live or idx < _LIST_PAGE_WATCHED_ROWS_CAP:
+                    if (
+                        current_base is not None
+                        and current_base == cached_candidate.base_validator
+                        and _watched_sessions_sig(self.root, cached_candidate.watched_sessions)
+                        == cached_candidate.sessions_sig
+                        and _watched_agents_sig(self.root, cached_candidate.watched_agents)
+                        == cached_candidate.agents_sig
+                    ):
+                        return cached_candidate.page, cached_candidate.pins, None
+
+                pre_validator = (
+                    self._list_base_validator(mutation_epoch=start_epoch, bridges_sig=bridges_sig)
+                    if cacheable
+                    else None
+                )
+                computed, local_pins = rows()
+                if not cacheable or pre_validator is None:
+                    return computed, local_pins, None
+                # Never cache a degraded page so transient store errors retry immediately.
+                all_rows = (*computed.rows, *computed.off_page)
+                if any(row.get("degraded") for row in all_rows):
+                    return computed, local_pins, None
+                # Watch all active/running/bridged rows plus up to the first 64 rows
+                # on the page so transcript appends or sidecar edits invalidate
+                # immediately without waiting out the 1.5 s TTL.
+                watched_list: list[str] = []
+                seen_ids: set[str] = set()
+                agent_list: list[str] = []
+                seen_agents: set[str] = set()
+                bridge_ids = {sid for sid, _ in bridges_sig}
+                for idx, row in enumerate(all_rows):
+                    sid = row.get("id")
+                    if isinstance(sid, str) and sid and sid not in seen_ids:
+                        is_live = (
+                            bool(row.get("active"))
+                            or bool(row.get("background_work"))
+                            or sid in bridge_ids
+                        )
+                        if is_live or idx < _LIST_PAGE_WATCHED_ROWS_CAP:
+                            seen_ids.add(sid)
+                            watched_list.append(sid)
+                    aid = row.get("agent_id")
+                    if isinstance(aid, str) and aid and aid not in seen_agents:
+                        seen_agents.add(aid)
+                        agent_list.append(aid)
+                for sid in bridge_ids:
+                    if sid not in seen_ids:
                         seen_ids.add(sid)
                         watched_list.append(sid)
-                aid = row.get("agent_id")
-                if isinstance(aid, str) and aid and aid not in seen_agents:
-                    seen_agents.add(aid)
-                    agent_list.append(aid)
-            for sid in bridge_ids:
-                if sid not in seen_ids:
-                    seen_ids.add(sid)
-                    watched_list.append(sid)
-            watched_sessions = tuple(watched_list)
-            watched_agents = tuple(agent_list)
-            new_entry = _CachedListPage(
-                page=computed,
-                cached_at=time.monotonic(),
-                base_validator=pre_validator,
-                watched_sessions=watched_sessions,
-                sessions_sig=_watched_sessions_sig(self.root, watched_sessions),
-                watched_agents=watched_agents,
-                agents_sig=_watched_agents_sig(self.root, watched_agents),
-            )
-            return computed, new_entry
+                watched_sessions = tuple(watched_list)
+                watched_agents = tuple(agent_list)
+                new_entry = _CachedListPage(
+                    page=computed,
+                    pins=local_pins,
+                    cached_at=time.monotonic(),
+                    base_validator=pre_validator,
+                    watched_sessions=watched_sessions,
+                    sessions_sig=_watched_sessions_sig(self.root, watched_sessions),
+                    watched_agents=watched_agents,
+                    agents_sig=_watched_agents_sig(self.root, watched_agents),
+                )
+                return computed, local_pins, new_entry
 
-        async def _compute() -> SessionPage:
-            computed, new_entry = await run_interactive(self._executors, rows_with_cache)
-            if cacheable and new_entry is not None and self._list_mutation_epoch == start_epoch:
-                self._list_page_cache[cache_key] = new_entry
-                self._list_page_cache.move_to_end(cache_key)
-                while len(self._list_page_cache) > _LIST_PAGE_CACHE_MAX:
-                    self._list_page_cache.popitem(last=False)
-            elif cacheable and cached_candidate is not None and new_entry is None:
-                # Refresh LRU position on cache hit without extending TTL.
-                if self._list_page_cache.get(cache_key) is cached_candidate:
+            async def _compute() -> tuple[SessionPage, frozenset[str]]:
+                computed, local_pins, new_entry = await run_interactive(
+                    self._executors, rows_with_cache
+                )
+                if cacheable and new_entry is not None and self._list_mutation_epoch == start_epoch:
+                    self._list_page_cache[cache_key] = new_entry
                     self._list_page_cache.move_to_end(cache_key)
-            if computed.remote:
-                # THE PRECACHE TRIGGER (remote files parity §4): the catalogue poll already
-                # holds every remote row; active ones that moved get their media prepared
-                # in the background (bounded, one pull per owner, never on this request).
-                from local_operator.remote_files import precache
+                    while len(self._list_page_cache) > _LIST_PAGE_CACHE_MAX:
+                        self._list_page_cache.popitem(last=False)
+                elif cacheable and cached_candidate is not None and new_entry is None:
+                    # Refresh LRU position on cache hit without extending TTL.
+                    if self._list_page_cache.get(cache_key) is cached_candidate:
+                        self._list_page_cache.move_to_end(cache_key)
+                return computed, local_pins
 
-                precache.for_root(self.root).observe(computed.remote)
-            return computed
+            local_task = loop.create_task(_compute())
+            self._inflight_lists[list_key] = (start_epoch, loop, local_task)
 
-        task = loop.create_task(_compute())
-        self._inflight_lists[list_key] = (start_epoch, loop, task)
+            def _cleanup(done_task: asyncio.Task[tuple[SessionPage, frozenset[str]]]) -> None:
+                current = self._inflight_lists.get(list_key)
+                if current is not None and current[2] is done_task:
+                    self._inflight_lists.pop(list_key, None)
+                if not done_task.cancelled():
+                    # Consume any unretrieved exception if every waiter cancelled.
+                    done_task.exception()
 
-        def _cleanup(done_task: asyncio.Task[SessionPage]) -> None:
-            current = self._inflight_lists.get(list_key)
-            if current is not None and current[2] is done_task:
-                self._inflight_lists.pop(list_key, None)
-            if not done_task.cancelled():
-                # Consume any unretrieved exception if every waiter cancelled.
-                done_task.exception()
+            local_task.add_done_callback(_cleanup)
 
-        task.add_done_callback(_cleanup)
-        return _copy_session_page(await asyncio.shield(task))
+        if not include_peers:
+            local_page, _local_pins = await asyncio.shield(local_task)
+            return _copy_session_page(local_page)
+
+        # IMPORTED HERE, not at module scope: a listing with ``include_peers=False``
+        # must never import the network stack or touch any mesh socket.
+        from local_operator.server.utils.desktop_mesh import (
+            has_any_network,
+            remote_session_rows,
+        )
+
+        if not has_any_network(self.root):
+            local_page, _local_pins = await asyncio.shield(local_task)
+            return _copy_session_page(local_page)
+
+        # Run the shared local scan and the peer-cache warm concurrently on
+        # separate pools (``interactive`` + ``mesh``): warm/stale listings return
+        # immediately while refreshing in the background, and cold listings pay
+        # max(local, remote) instead of local + remote without parking
+        # ``lop-io-fast`` in blocking relay socket reads.
+        (local_page, local_pins), _ = await asyncio.gather(
+            asyncio.shield(local_task),
+            self._peer_refresher.ensure_warm(),
+        )
+        # ``cached_only=True`` guarantees this event-loop projection NEVER dials
+        # the relay even when a seeded ``started=-inf`` snapshot remains after a
+        # failed mesh refresh or ``peer_rows._CACHE`` clears concurrently.
+        remote = remote_session_rows(self.root, pins=local_pins, cached_only=True)
+        copied = _copy_session_page(local_page)
+        if remote:
+            copied = SessionPage(
+                rows=copied.rows,
+                off_page=copied.off_page,
+                truncated=copied.truncated,
+                next_cursor=copied.next_cursor,
+                cursor_missing=copied.cursor_missing,
+                counts=copied.counts,
+                remote=remote,
+            )
+            # THE PRECACHE TRIGGER (remote files parity §4): the catalogue poll already
+            # holds every remote row; active ones that moved get their media prepared
+            # in the background (bounded, one pull per owner, never on this request).
+            from local_operator.remote_files import precache
+
+            precache.for_root(self.root).observe(remote)
+        return copied
 
     async def search(
         self,
@@ -17529,6 +17672,7 @@ class DesktopSessions:
         inflight: list[asyncio.Task[Any]] = [task for _, _, task in self._inflight_lists.values()]
         self._inflight_lists.clear()
         self._list_page_cache.clear()
+        await self._peer_refresher.close()
         for fl in self._inflight_searches.values():
             fl.cancel.set()
             inflight.append(fl.task)

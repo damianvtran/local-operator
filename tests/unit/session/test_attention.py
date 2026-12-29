@@ -2529,3 +2529,354 @@ def test_a_corroborated_deliberate_stop_outranks_an_unattributed_receipt(tmp_pat
     assert result is not None
     assert (result[0], result[1]) == ("interrupted", "user-stop"), result
     assert "SIGTERM received" not in result[2], result[2]
+
+
+# ---------------------------------------------------------------------------
+# Incremental delta-invalidation for AttentionStore._SNAPSHOT_CACHE
+# ---------------------------------------------------------------------------
+
+
+def _spy_states_on_batches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[list[str]]:
+    queried: list[list[str]] = []
+    real_states_on = AttentionStore._states_on
+
+    def spy(
+        conn: sqlite3.Connection, identities: list[str], **kwargs: Any
+    ) -> dict[str, dict[str, Any]]:
+        if not kwargs.get("current_schema"):
+            queried.append(list(identities))
+        return real_states_on(conn, identities, **kwargs)
+
+    monkeypatch.setattr(AttentionStore, "_states_on", staticmethod(spy))
+    return queried
+
+
+def test_snapshot_cache_incremental_publish_queries_only_dirty_conversation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Publishing 1 completion on a 200-conversation store re-queries ONLY that
+    1 conversation (and first completion on a cached ``None`` sentinel re-queries
+    ONLY that sentinel)."""
+    from local_operator.session.attention import close_read_cache
+
+    db_path = tmp_path / "attention.db"
+    store = AttentionStore(db_path)
+    try:
+        all_ids = [f"conv/{i:03d}" for i in range(200)]
+        tokens: dict[str, str] = {}
+        for cid in all_ids:
+            tok = str(uuid.uuid4())
+            tokens[cid] = tok
+            store.publish(cid, tok, f"anc-{cid}", "complete")
+
+        queried = _spy_states_on_batches(monkeypatch)
+        query_set = [*all_ids, "conv/missing"]
+
+        initial = store.state_many(query_set)
+        assert len(queried) == 1 and len(queried[0]) == 201
+        assert initial["conv/missing"]["unseen"] is False
+
+        # Publish 1 new completion on conv/042 -> ONLY conv/042 is queried.
+        new_tok = str(uuid.uuid4())
+        store.publish("conv/042", new_tok, "anc-042-v2", "complete", human_at_ms=1_700_000_001_000)
+        after_one = store.state_many(query_set)
+        assert queried[-1] == ["conv/042"]
+        assert after_one["conv/042"]["completion_token"] == new_tok
+        assert after_one["conv/042"]["anchor_id"] == "anc-042-v2"
+        assert after_one["conv/042"]["human_unread"] is not None
+        assert after_one["conv/000"]["completion_token"] == tokens["conv/000"]
+        assert after_one["conv/199"]["completion_token"] == tokens["conv/199"]
+
+        # First completion on previously-cached None sentinel conv/missing -> ONLY conv/missing.
+        missing_tok = str(uuid.uuid4())
+        store.publish("conv/missing", missing_tok, "anc-missing", "complete")
+        after_missing = store.state_many(query_set)
+        assert queried[-1] == ["conv/missing"]
+        assert after_missing["conv/missing"]["unseen"] is True
+        assert after_missing["conv/missing"]["completion_token"] == missing_tok
+    finally:
+        store.close()
+        close_read_cache(db_path)
+
+
+def test_snapshot_cache_incremental_supersede_evicts_only_healed_conversation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An in-place provisional supersede heal evicts ONLY the healed conversation
+    via ``supersede_log`` instead of flushing all cached sessions."""
+    from local_operator.session.attention import close_read_cache, provisional_anchor
+
+    db_path = tmp_path / "attention.db"
+    store = AttentionStore(db_path)
+    try:
+        all_ids = [f"conv/{i:02d}" for i in range(50)]
+        healed_tok = str(uuid.uuid4())
+        for cid in all_ids:
+            if cid == "conv/17":
+                store.publish(cid, healed_tok, provisional_anchor(healed_tok), "complete")
+            else:
+                store.publish(cid, str(uuid.uuid4()), f"anc-{cid}", "complete")
+
+        queried = _spy_states_on_batches(monkeypatch)
+        warm = store.state_many(all_ids)
+        assert len(queried) == 1 and len(queried[0]) == 50
+        assert warm["conv/17"]["anchor_id"] == provisional_anchor(healed_tok)
+
+        # Supersede conv/17 in place -> moves mutations.supersedes + supersede_log only.
+        store.publish("conv/17", healed_tok, "real-anchor-17", "complete")
+        after_heal = store.state_many(all_ids)
+        assert queried[-1] == ["conv/17"]
+        assert after_heal["conv/17"]["anchor_id"] == "real-anchor-17"
+        assert after_heal["conv/00"]["anchor_id"] == "anc-conv/00"
+        assert after_heal["conv/49"]["anchor_id"] == "anc-conv/49"
+    finally:
+        store.close()
+        close_read_cache(db_path)
+
+
+def test_snapshot_cache_supersede_log_overflow_falls_back_to_full_flush(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """More than ``_SUPERSEDE_LOG_RETENTION`` (256) supersedes between reads
+    falls back cleanly to a full flush (zero stale reads), then resumes
+    incremental invalidation on subsequent supersedes."""
+    from local_operator.session.attention import (
+        _SUPERSEDE_LOG_RETENTION,
+        close_read_cache,
+        provisional_anchor,
+    )
+
+    db_path = tmp_path / "attention.db"
+    store = AttentionStore(db_path)
+    try:
+        all_ids = [f"conv/{i:02d}" for i in range(30)]
+        prov_tokens: list[tuple[str, str]] = []
+        # Seed 30 conversations, with > 256 provisional tokens across them.
+        for idx in range(_SUPERSEDE_LOG_RETENTION + 6):
+            cid = all_ids[idx % len(all_ids)]
+            tok = str(uuid.uuid4())
+            prov_tokens.append((cid, tok))
+            store.publish(cid, tok, provisional_anchor(tok), "complete")
+
+        queried = _spy_states_on_batches(monkeypatch)
+        _ = store.state_many(all_ids)
+        assert len(queried) == 1 and len(queried[0]) == 30
+
+        # Perform _SUPERSEDE_LOG_RETENTION + 5 supersedes (exceeding 256 retention).
+        for idx in range(_SUPERSEDE_LOG_RETENTION + 5):
+            cid, tok = prov_tokens[idx]
+            store.publish(cid, tok, f"healed-{idx}", "complete")
+
+        after_overflow = store.state_many(all_ids)
+        # Must full-flush all 30 identities (never silently miss pruned entries).
+        assert len(queried) == 2 and len(queried[-1]) == 30
+        last_cid, _ = prov_tokens[_SUPERSEDE_LOG_RETENTION + 4]
+        assert after_overflow[last_cid]["anchor_id"] == f"healed-{_SUPERSEDE_LOG_RETENTION + 4}"
+
+        # Next single supersede resumes incremental 1-identity invalidation.
+        extra_cid, extra_tok = prov_tokens[_SUPERSEDE_LOG_RETENTION + 5]
+        store.publish(extra_cid, extra_tok, "healed-after-reset", "complete")
+        after_one_more = store.state_many(all_ids)
+        assert queried[-1] == [extra_cid]
+        assert after_one_more[extra_cid]["anchor_id"] == "healed-after-reset"
+    finally:
+        store.close()
+        close_read_cache(db_path)
+
+
+def test_snapshot_cache_incremental_acknowledge_in_process_and_external(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both in-process ``acknowledge()`` and external SQLite ``receipts`` updates
+    evict ONLY the acknowledged conversation; external receipt deletion (sum_ack
+    decrease) triggers a safe full flush."""
+    from local_operator.session.attention import close_read_cache
+
+    db_path = tmp_path / "attention.db"
+    store = AttentionStore(db_path)
+    try:
+        all_ids = [f"conv/{i:02d}" for i in range(50)]
+        tokens: dict[str, str] = {}
+        for cid in all_ids:
+            tok = str(uuid.uuid4())
+            tokens[cid] = tok
+            store.publish(cid, tok, f"anc-{cid}", "complete")
+
+        queried = _spy_states_on_batches(monkeypatch)
+        warm = store.state_many(all_ids)
+        assert len(queried) == 1 and len(queried[0]) == 50
+        assert warm["conv/05"]["unseen"] is True
+        assert warm["conv/12"]["unseen"] is True
+
+        # 1. In-process acknowledge -> only conv/05 is re-queried.
+        store.acknowledge("conv/05", tokens["conv/05"])
+        after_inproc = store.state_many(all_ids)
+        assert queried[-1] == ["conv/05"]
+        assert after_inproc["conv/05"]["unseen"] is False
+        assert after_inproc["conv/12"]["unseen"] is True
+
+        # 2. External SQLite receipts upsert for conv/12 -> only conv/12 is re-queried.
+        seq_12 = warm["conv/12"]["revision"][0]
+        with closing(sqlite3.connect(str(db_path))) as ext:
+            ext.execute(
+                "INSERT INTO receipts(conversation, acknowledged) VALUES(?, ?) "
+                "ON CONFLICT(conversation) DO UPDATE SET acknowledged = excluded.acknowledged",
+                ("conv/12", seq_12),
+            )
+            ext.commit()
+        after_ext = store.state_many(all_ids)
+        assert queried[-1] == ["conv/12"]
+        assert after_ext["conv/12"]["unseen"] is False
+        assert after_ext["conv/05"]["unseen"] is False
+        assert after_ext["conv/00"]["unseen"] is True
+
+        # 3. External receipt deletion lowers sum_ack -> safe full flush restores unseen=True.
+        with closing(sqlite3.connect(str(db_path))) as ext:
+            ext.execute("DELETE FROM receipts WHERE conversation = ?", ("conv/05",))
+            ext.commit()
+        after_del = store.state_many(all_ids)
+        assert len(queried[-1]) == 50
+        assert after_del["conv/05"]["unseen"] is True
+        assert after_del["conv/12"]["unseen"] is False
+    finally:
+        store.close()
+        close_read_cache(db_path)
+
+
+def test_snapshot_cache_compaction_preserves_cached_heads_with_zero_flush(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``compact_completions()`` preserves latest and latest human-unread heads
+    and keeps cached ``state_many`` hits valid with zero full flush."""
+    from local_operator.session.attention import close_read_cache
+
+    db_path = tmp_path / "attention.db"
+    store = AttentionStore(db_path)
+    try:
+        all_ids = [f"conv/{i:02d}" for i in range(30)]
+        for cid in all_ids:
+            # Older human completion, superseded background completions, and latest completion.
+            store.publish(cid, str(uuid.uuid4()), f"h1-{cid}", "complete", human_at_ms=1000)
+            store.publish(cid, str(uuid.uuid4()), f"bg1-{cid}", "complete", human_at_ms=0)
+            store.publish(cid, str(uuid.uuid4()), f"h2-{cid}", "complete", human_at_ms=2000)
+            store.publish(cid, str(uuid.uuid4()), f"bg2-{cid}", "complete", human_at_ms=0)
+
+        queried = _spy_states_on_batches(monkeypatch)
+        before = store.state_many(all_ids)
+        assert len(queried) == 1 and len(queried[0]) == 30
+
+        deleted = store.compact_completions(keep_tail_sequences=5)
+        assert deleted > 0
+
+        # Zero _states_on queries after compaction!
+        after_cached = store.state_many(all_ids)
+        assert len(queried) == 1
+        assert after_cached == before
+
+        # Cross-check against a cold uncached read after compaction: bit-identical!
+        close_read_cache(db_path)
+        after_cold = store.state_many(all_ids)
+        assert after_cold == before
+    finally:
+        store.close()
+        close_read_cache(db_path)
+
+
+def test_snapshot_cache_invalidates_on_same_inode_rebuild_and_read_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Triple defense against Linux ext4/tmpfs inode reuse on unlink+recreate:
+    1) RO read ``sqlite3.Error`` drops the cached snapshot entry;
+    2) ``_connect()`` fresh ``_create_schema`` drops any prior cached entry;
+    3) ``head_token`` mismatch detects silent external same-inode rebuilds even
+       when ``(inode_pair, schema_version, revision)`` collide identically."""
+    from local_operator.session import attention as attn_mod
+    from local_operator.session.attention import close_read_cache
+
+    db_path = tmp_path / "attention.db"
+    path_key = os.path.abspath(os.fspath(db_path))
+    store = AttentionStore(db_path)
+    # Simulate Linux ext4/tmpfs reusing the exact same (st_dev, st_ino) after unlink+recreate.
+    monkeypatch.setattr(AttentionStore, "_stat_inode_pair", lambda self: (1, 1))
+    try:
+        tok_1 = str(uuid.uuid4())
+        store.publish("conv/a", tok_1, "anc-1", "complete")
+        s1 = store.state_many(["conv/a"])
+        assert s1["conv/a"]["completion_token"] == tok_1
+        assert path_key in attn_mod._SNAPSHOT_CACHE
+
+        # Defense 1: DB error during RO read drops cached entry before re-raising.
+        with closing(sqlite3.connect(str(db_path))) as bad:
+            bad.execute("DROP TABLE completions")
+            bad.commit()
+        with pytest.raises(sqlite3.Error):
+            store.state_many(["conv/a"])
+        assert path_key not in attn_mod._SNAPSHOT_CACHE
+
+        # Re-seed and warm cache at revision (1, 0, 0) on same constant inode (1, 1).
+        for suffix in ("", "-wal", "-shm"):
+            Path(f"{db_path}{suffix}").unlink(missing_ok=True)
+        tok_2 = str(uuid.uuid4())
+        store.publish("conv/a", tok_2, "anc-2", "complete")
+        s2 = store.state_many(["conv/a"])
+        assert s2["conv/a"]["completion_token"] == tok_2
+        assert path_key in attn_mod._SNAPSHOT_CACHE
+
+        # Defense 2: Unlink + recreate via AttentionStore._connect() drops cache immediately
+        # even with identical (inode_pair, schema_version, revision == (1, 0, 0)).
+        for suffix in ("", "-wal", "-shm"):
+            Path(f"{db_path}{suffix}").unlink(missing_ok=True)
+        tok_3 = str(uuid.uuid4())
+        store.publish("conv/a", tok_3, "anc-3", "complete")
+        s3 = store.state_many(["conv/a"])
+        assert s3["conv/a"]["completion_token"] == tok_3
+
+        # Defense 3: Silent external raw SQLite rebuild (NO read error, NO AttentionStore._connect!)
+        # colliding on (inode_pair=(1,1), schema_version, revision=(1,0,0)).
+        schema_sql_rows = []
+        with closing(sqlite3.connect(str(db_path))) as src:
+            schema_sql_rows = [
+                row[0]
+                for row in src.execute(
+                    "SELECT sql FROM sqlite_master "
+                    "WHERE sql IS NOT NULL AND name != 'sqlite_sequence' ORDER BY rowid"
+                ).fetchall()
+            ]
+        for suffix in ("", "-wal", "-shm"):
+            Path(f"{db_path}{suffix}").unlink(missing_ok=True)
+        tok_4 = str(uuid.uuid4())
+        with closing(sqlite3.connect(str(db_path))) as ext:
+            for stmt in schema_sql_rows:
+                ext.execute(stmt)
+            ext.execute(
+                "INSERT INTO completions(conversation, token, anchor, kind) "
+                "VALUES ('conv/a', ?, 'anc-4', 'complete')",
+                (tok_4,),
+            )
+            ext.commit()
+        s4 = store.state_many(["conv/a"])
+        assert s4["conv/a"]["completion_token"] == tok_4
+        assert s4["conv/a"]["anchor_id"] == "anc-4"
+
+        # Defense 3b: Silent external rebuild colliding on max_seq=1 with higher sum_ack=1.
+        for suffix in ("", "-wal", "-shm"):
+            Path(f"{db_path}{suffix}").unlink(missing_ok=True)
+        tok_5 = str(uuid.uuid4())
+        with closing(sqlite3.connect(str(db_path))) as ext:
+            for stmt in schema_sql_rows:
+                ext.execute(stmt)
+            ext.execute(
+                "INSERT INTO completions(conversation, token, anchor, kind) "
+                "VALUES ('conv/a', ?, 'anc-5', 'complete')",
+                (tok_5,),
+            )
+            ext.execute("INSERT INTO receipts(conversation, acknowledged) VALUES ('conv/a', 1)")
+            ext.commit()
+        s5 = store.state_many(["conv/a"])
+        assert s5["conv/a"]["completion_token"] == tok_5
+        assert s5["conv/a"]["unseen"] is False
+    finally:
+        store.close()
+        close_read_cache(db_path)

@@ -25,6 +25,9 @@ shutdown:
   ``/health`` and saturated fallback workers cannot time out buildwatch.
 * ``search`` (``lop-io-search``): conversation store search, isolated from
   interactive sidebar/history reads so search storms never starve them.
+* ``mesh`` (``lop-io-mesh``): blocking mesh relay control-socket calls and peer
+  listing fan-outs, isolated from interactive/background/default pools so a slow
+  or black-holed peer relay cannot stall sidebar, health, or warmup traffic.
 
 Standalone unit tests that construct routers or helper objects without running
 the full ``lifespan`` pass ``None`` (or an app without ``state.executors``) and
@@ -80,6 +83,7 @@ class ServerExecutors:
         # both the loop and the heavy parse queue.
         meta_workers: int = 4,
         search_workers: int = 2,
+        mesh_workers: int = 2,
     ) -> None:
         interactive_count = (
             _default_interactive_workers()
@@ -90,6 +94,7 @@ class ServerExecutors:
         snapshot_count = max(1, int(snapshot_workers))
         meta_count = max(1, int(meta_workers))
         search_count = max(1, int(search_workers))
+        mesh_count = max(1, int(mesh_workers))
 
         self.interactive = ThreadPoolExecutor(
             max_workers=interactive_count,
@@ -118,6 +123,7 @@ class ServerExecutors:
         self.search = ThreadPoolExecutor(
             max_workers=search_count, thread_name_prefix="lop-io-search"
         )
+        self.mesh = ThreadPoolExecutor(max_workers=mesh_count, thread_name_prefix="lop-io-mesh")
         self._lock = threading.Lock()
         self._closed = False
 
@@ -141,6 +147,7 @@ class ServerExecutors:
             self.health,
             self.buildwatch,
             self.search,
+            self.mesh,
         ):
             try:
                 pool.shutdown(wait=wait, cancel_futures=cancel_futures)
@@ -270,4 +277,16 @@ async def run_search(
     """Run conversation searches on the ``search`` pool (fallback: ``to_thread``)."""
     executors = get_executors(target)
     pool = executors.search if executors is not None else None
+    return await _run_on_pool(pool, fn, *args, **kwargs)
+
+
+async def run_mesh(
+    target: Any,
+    fn: Callable[_P, _T],
+    *args: _P.args,
+    **kwargs: _P.kwargs,
+) -> _T:
+    """Run blocking mesh relay I/O on the ``mesh`` pool (fallback: ``to_thread``)."""
+    executors = get_executors(target)
+    pool = executors.mesh if executors is not None else None
     return await _run_on_pool(pool, fn, *args, **kwargs)

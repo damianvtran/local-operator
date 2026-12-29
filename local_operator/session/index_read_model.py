@@ -86,6 +86,15 @@ def _readable_schemas() -> tuple[int, ...]:
 #: Chunk size for SQLite ``executemany`` so background builds yield cleanly to
 #: open paints on the GIL without dropping transaction throughput.
 _INSERT_CHUNK = 4096
+#: Smaller chunk size for tables whose rows run ``to_payload()`` + ``json.dumps``
+#: + ``zlib.compress`` in Python so multi-thousand-row builds release the GIL
+#: frequently instead of holding it across 4,096 compressed JSON payloads.
+_PACKED_INSERT_CHUNK = 512
+#: Cooperative GIL yield between full ``_exec_chunked`` batches so background
+#: ``read-model-<sid>`` builds cannot monopolize CPython's GIL and starve
+#: ``MainThread`` even when no conversation paint hold is active. Single-chunk
+#: (small) builds never sleep.
+_CHUNK_YIELD_S = 0.002
 
 #: Maximum companion size eligible for non-CoW ``shutil.copyfile`` incremental
 #: cloning when the filesystem lacks ``clonefile(2)`` / ``FICLONE``.
@@ -880,17 +889,25 @@ def _exec_chunked(
     sql: str,
     rows: Iterable[tuple[Any, ...]],
     yield_to: Callable[[], None],
+    *,
+    chunk_size: int = _INSERT_CHUNK,
 ) -> None:
-    """Execute ``executemany`` in bounded chunks, yielding to open paints between chunks."""
+    """Execute ``executemany`` in bounded chunks, yielding the GIL between chunks."""
     batch: list[tuple[Any, ...]] = []
+    chunks = 0
     for row in rows:
         batch.append(row)
-        if len(batch) >= _INSERT_CHUNK:
+        if len(batch) >= chunk_size:
             db.executemany(sql, batch)
             batch.clear()
+            chunks += 1
             yield_to()
+            if _CHUNK_YIELD_S > 0:
+                time.sleep(_CHUNK_YIELD_S)
     if batch:
         db.executemany(sql, batch)
+        if chunks > 0:
+            yield_to()
 
 
 def _apply_temp_build_pragmas(db: sqlite3.Connection, *, fresh: bool) -> None:
@@ -980,6 +997,7 @@ def _fresh_build(
                 for n, r in enumerate(index.runs)
             ),
             yield_to,
+            chunk_size=_PACKED_INSERT_CHUNK,
         )
         _exec_chunked(
             db,
@@ -989,12 +1007,14 @@ def _fresh_build(
                 for n, cr in enumerate(index.condensed_runs)
             ),
             yield_to,
+            chunk_size=_PACKED_INSERT_CHUNK,
         )
         _exec_chunked(
             db,
             "INSERT INTO checkpoints VALUES (?,?,?,?)",
             ((n, c.id, c.seq, _packed(c.to_payload())) for n, c in enumerate(index.checkpoints)),
             yield_to,
+            chunk_size=_PACKED_INSERT_CHUNK,
         )
         yield_to()
         # Create all secondary indexes AFTER bulk load for sequential B-tree builds.
@@ -1113,6 +1133,7 @@ def _update_suffix_table(
             insert_sql,
             (encode(n, items[n]) for n in range(cut, total)),
             yield_to,
+            chunk_size=_PACKED_INSERT_CHUNK,
         )
 
 
@@ -1443,7 +1464,16 @@ def _publish_when_idle(key: tuple[str, str], sid: str) -> None:
         return
     with _MEMO_LOCK:
         already_building = key in _BUILDING
-    if already_building or key in ti._IN_FLIGHT or not _MATERIALIZE_SLOTS.acquire(blocking=False):
+    # Defer background ``read-model-<sid>`` builds while any conversation open
+    # or startup paint hold is young so ``json.dumps``/``zlib``/SQLite writes
+    # never contend for the GIL with first-frame painting. ``_arm`` re-fires
+    # once the hold clears (or passes ``_YIELD_HOLD_STALE_S``).
+    if (
+        already_building
+        or key in ti._IN_FLIGHT
+        or ti._young_hold_besides(None)
+        or not _MATERIALIZE_SLOTS.acquire(blocking=False)
+    ):
         _queue_pending(key, entry)
         _arm(key, sid, loop)
         return

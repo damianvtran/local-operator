@@ -1410,6 +1410,11 @@ _VERIFIED_INODES: OrderedDict[tuple[str, int, int], int] = OrderedDict()
 #: ``sqlite_master`` reads inside :meth:`AttentionStore._states_on`.
 _COMPLETION_HUMAN_INDEX_MEMO: OrderedDict[tuple[tuple[str, int, int], int], bool] = OrderedDict()
 _COMPLETION_HUMAN_INDEX_MEMO_MAXSIZE = 64
+#: Bounded memo of whether ``supersede_log`` exists on ``(inode_key, schema_version)``.
+#: Keyed identically to :data:`_COMPLETION_HUMAN_INDEX_MEMO` so additive migrations
+#: or file replacements automatically invalidate without per-call ``sqlite_master`` reads.
+_SUPERSEDE_LOG_TABLE_MEMO: OrderedDict[tuple[tuple[str, int, int], int], bool] = OrderedDict()
+_SUPERSEDE_LOG_TABLE_MEMO_MAXSIZE = 64
 
 
 def _verified_inode_get(key: tuple[str, int, int]) -> int | None:
@@ -1451,6 +1456,24 @@ def _completion_human_index_set(
         _COMPLETION_HUMAN_INDEX_MEMO.move_to_end(memo_key)
         while len(_COMPLETION_HUMAN_INDEX_MEMO) > _COMPLETION_HUMAN_INDEX_MEMO_MAXSIZE:
             _COMPLETION_HUMAN_INDEX_MEMO.popitem(last=False)
+
+
+def _supersede_log_table_get(key: tuple[str, int, int], schema_version: int) -> bool | None:
+    memo_key = (key, schema_version)
+    with _VERIFIED_INODES_LOCK:
+        present = _SUPERSEDE_LOG_TABLE_MEMO.get(memo_key)
+        if present is not None:
+            _SUPERSEDE_LOG_TABLE_MEMO.move_to_end(memo_key)
+        return present
+
+
+def _supersede_log_table_set(key: tuple[str, int, int], schema_version: int, present: bool) -> None:
+    memo_key = (key, schema_version)
+    with _VERIFIED_INODES_LOCK:
+        _SUPERSEDE_LOG_TABLE_MEMO[memo_key] = present
+        _SUPERSEDE_LOG_TABLE_MEMO.move_to_end(memo_key)
+        while len(_SUPERSEDE_LOG_TABLE_MEMO) > _SUPERSEDE_LOG_TABLE_MEMO_MAXSIZE:
+            _SUPERSEDE_LOG_TABLE_MEMO.popitem(last=False)
 
 
 _WRITE_GEN_LOCK = threading.Lock()
@@ -1496,10 +1519,14 @@ _SNAPSHOT_IDENTITY_MAXSIZE = 4096
 class _SnapshotCacheEntry:
     """Revision-validated per-identity attention cache for one store.
 
-    Validated on every read by ``(inode_pair, schema_version, revision,
-    write_gen)`` from a real ``mode=ro`` ``BEGIN`` snapshot (never bare WAL
-    ``mtime``/``size``), so external writes, in-place WAL reuse, file
-    replacements, and in-process writes all invalidate immediately.
+    Validated on every read by ``(inode_pair, schema_version, revision)`` from
+    a real ``mode=ro`` ``BEGIN`` snapshot (never bare WAL ``mtime``/``size``).
+    When ``revision`` advances monotonically, only conversations touched by new
+    completions (``completions.sequence > old_max_seq``), supersede heals
+    (``supersede_log.seq > supersede_log_seq``), or updated acknowledgements
+    (``receipts.acknowledged`` diff over cached non-``None`` entries) are
+    evicted in place instead of flushing the whole working set. ``write_gen``
+    guards only against an older read clobbering a newer in-process write.
 
     Caches ONLY identities actually queried at this revision (up to
     :data:`_SNAPSHOT_IDENTITY_MAXSIZE`) via indexed ``_states_on`` lookups
@@ -1513,7 +1540,11 @@ class _SnapshotCacheEntry:
     schema_version: int
     revision: tuple[int, int, int]
     write_gen: int
+    supersede_log_seq: int
+    has_supersede_log: bool
     states: OrderedDict[str, dict[str, Any] | None]
+    head_token: str = ""
+    states_gen: int = 0
 
 
 #: Bounded LRU keyed by ``os.path.abspath(path)`` (pure string key — zero
@@ -1521,38 +1552,82 @@ class _SnapshotCacheEntry:
 _SNAPSHOT_CACHE: OrderedDict[str, _SnapshotCacheEntry] = OrderedDict()
 
 
-def _lookup_snapshot_cache(
-    path_key: str,
-    inode_pair: tuple[int, int],
-    schema_version: int,
-    revision: tuple[int, int, int],
-    write_gen: int,
+def _lookup_from_entry(
+    entry: _SnapshotCacheEntry,
     identities: list[str],
 ) -> tuple[dict[str, dict[str, Any]], list[str]]:
-    """Split ``identities`` into cached hits (excl. ``None`` sentinels) and misses."""
+    """Split ``identities`` against ``entry.states`` (caller holds ``_SNAPSHOT_CACHE_LOCK``)."""
+    hits: dict[str, dict[str, Any]] = {}
+    missing: list[str] = []
+    states = entry.states
+    for identity in identities:
+        if identity in states:
+            cached = states[identity]
+            states.move_to_end(identity)
+            if cached is not None:
+                hits[identity] = cached
+        else:
+            missing.append(identity)
+    return hits, missing
+
+
+def _advance_snapshot_cache(
+    path_key: str,
+    entry: _SnapshotCacheEntry,
+    inode_pair: tuple[int, int],
+    schema_version: int,
+    old_rev: tuple[int, int, int],
+    new_rev: tuple[int, int, int],
+    write_gen: int,
+    new_log_seq: int,
+    head_token: str,
+    dirty: set[str],
+    identities: list[str],
+    *,
+    snap_states_gen: int,
+    ack_checked_keys: set[str] | None,
+) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    """Atomically advance ``entry`` from ``old_rev`` to ``new_rev`` by evicting ``dirty``.
+
+    Collects any evicted state dicts and drops them AFTER releasing
+    ``_SNAPSHOT_CACHE_LOCK``. If another thread concurrently merged new keys
+    into ``entry.states`` while an ack diff was in flight, those unchecked
+    non-``None`` keys are also evicted so no stale receipt can survive.
+    """
+    evicted: list[Any] = []
     with _SNAPSHOT_CACHE_LOCK:
-        entry = _SNAPSHOT_CACHE.get(path_key)
-        if (
-            entry is None
-            or entry.inode_pair != inode_pair
-            or entry.schema_version != schema_version
-            or entry.revision != revision
-            or entry.write_gen != write_gen
+        existing = _SNAPSHOT_CACHE.get(path_key)
+        if existing is not None and existing is entry and existing.revision == old_rev:
+            states = existing.states
+            if ack_checked_keys is not None and existing.states_gen != snap_states_gen:
+                for key, val in states.items():
+                    if val is not None and key not in ack_checked_keys:
+                        dirty.add(key)
+            for key in dirty:
+                if key in states:
+                    removed = states.pop(key)
+                    if removed is not None:
+                        evicted.append(removed)
+            existing.revision = new_rev
+            existing.supersede_log_seq = new_log_seq
+            existing.head_token = head_token
+            if write_gen > existing.write_gen:
+                existing.write_gen = write_gen
+            _SNAPSHOT_CACHE.move_to_end(path_key)
+            hits, missing = _lookup_from_entry(existing, identities)
+        elif (
+            existing is not None
+            and existing.inode_pair == inode_pair
+            and existing.schema_version == schema_version
+            and existing.revision == new_rev
+            and existing.head_token == head_token
         ):
-            return {}, list(identities)
-        _SNAPSHOT_CACHE.move_to_end(path_key)
-        hits: dict[str, dict[str, Any]] = {}
-        missing: list[str] = []
-        states = entry.states
-        for identity in identities:
-            if identity in states:
-                cached = states[identity]
-                states.move_to_end(identity)
-                if cached is not None:
-                    hits[identity] = cached
-            else:
-                missing.append(identity)
-        return hits, missing
+            _SNAPSHOT_CACHE.move_to_end(path_key)
+            hits, missing = _lookup_from_entry(existing, identities)
+        else:
+            hits, missing = {}, list(identities)
+    del evicted
+    return hits, missing
 
 
 def _merge_snapshot_cache(
@@ -1562,6 +1637,12 @@ def _merge_snapshot_cache(
     revision: tuple[int, int, int],
     write_gen: int,
     fetched: dict[str, dict[str, Any] | None],
+    *,
+    has_supersede_log: bool = False,
+    supersede_log_seq: int = 0,
+    head_token: str = "",
+    replaced_rev: tuple[int, int, int] | None = None,
+    replaced_head_token: str | None = None,
 ) -> None:
     """Merge newly queried identities at the same revision or install a fresh entry.
 
@@ -1572,27 +1653,47 @@ def _merge_snapshot_cache(
     evicted: list[Any] = []
     with _SNAPSHOT_CACHE_LOCK:
         existing = _SNAPSHOT_CACHE.get(path_key)
+        same_db_replace = (
+            existing is not None
+            and replaced_rev is not None
+            and existing.revision == replaced_rev
+            and (replaced_head_token is None or existing.head_token == replaced_head_token)
+        )
         if (
             existing is not None
             and existing.inode_pair == inode_pair
             and existing.schema_version == schema_version
             and existing.revision == revision
-            and existing.write_gen == write_gen
+            and existing.head_token == head_token
         ):
             states = existing.states
             for key, value in fetched.items():
                 states[key] = value
                 states.move_to_end(key)
+            if fetched:
+                existing.states_gen += 1
+            if write_gen > existing.write_gen:
+                existing.write_gen = write_gen
             while len(states) > _SNAPSHOT_IDENTITY_MAXSIZE:
                 evicted.append(states.popitem(last=False))
             _SNAPSHOT_CACHE.move_to_end(path_key)
         elif (
             existing is not None
             and existing.inode_pair == inode_pair
-            and existing.write_gen > write_gen
+            and existing.schema_version == schema_version
+            and not same_db_replace
+            and (
+                existing.write_gen > write_gen
+                or (
+                    existing.revision[0] >= revision[0]
+                    and existing.revision[1] >= revision[1]
+                    and existing.revision[2] >= revision[2]
+                    and (existing.revision != revision or existing.head_token == head_token)
+                )
+            )
         ):
-            # A strictly newer in-process write already populated the cache;
-            # leave it intact rather than replacing it with an older read.
+            # A strictly newer write or newer revision already populated the
+            # cache; leave it intact rather than replacing it with an older read.
             pass
         else:
             new_states: OrderedDict[str, dict[str, Any] | None] = OrderedDict()
@@ -1608,7 +1709,10 @@ def _merge_snapshot_cache(
                 schema_version=schema_version,
                 revision=revision,
                 write_gen=write_gen,
+                supersede_log_seq=supersede_log_seq,
+                has_supersede_log=has_supersede_log,
                 states=new_states,
+                head_token=head_token,
             )
             _SNAPSHOT_CACHE.move_to_end(path_key)
             while len(_SNAPSHOT_CACHE) > _SNAPSHOT_CACHE_MAXSIZE:
@@ -1719,6 +1823,7 @@ class AttentionStore:
             # 771.5 ms blocked behind a sibling's write lock while doing
             # nothing. Now an established store validates with lock-free reads,
             # and only a create or an upgrade opens the transaction.
+            created_fresh = False
             if self._uninitialized(conn):
                 with conn:
                     conn.execute("BEGIN IMMEDIATE")
@@ -1730,9 +1835,15 @@ class AttentionStore:
                     # schema predates this one.
                     if self._uninitialized(conn):
                         self._create_schema(conn)
+                        created_fresh = True
                     else:
                         self._probe_existing_schema(conn)
                         self._apply_additive_migrations(conn)
+                if created_fresh:
+                    # On ext4/tmpfs, unlink + recreate can reuse the exact same
+                    # ``(st_dev, st_ino)`` and ``schema_version``; drop any
+                    # cached snapshot entry from the prior DB immediately.
+                    _drop_snapshot_cache_entry(self.path)
             else:
                 # Missing tables/columns in an established database are
                 # corruption, not permission to rebuild an empty watermark; the
@@ -2168,6 +2279,26 @@ class AttentionStore:
             _completion_human_index_set(inode_key, schema_version, present)
         return present
 
+    def _has_supersede_log_table(
+        self,
+        conn: sqlite3.Connection,
+        inode_key: tuple[str, int, int] | None,
+        schema_version: int,
+    ) -> bool:
+        if inode_key is not None and schema_version > 0:
+            cached = _supersede_log_table_get(inode_key, schema_version)
+            if cached is not None:
+                return cached
+        present = (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='supersede_log'"
+            ).fetchone()
+            is not None
+        )
+        if inode_key is not None and schema_version > 0:
+            _supersede_log_table_set(inode_key, schema_version, present)
+        return present
+
     def _stat_inode_pair(self) -> tuple[int, int] | None:
         """Return ``(st_dev, st_ino)`` with one ``os.stat`` and zero ``realpath`` walks."""
         try:
@@ -2182,13 +2313,14 @@ class AttentionStore:
         identities: list[str] | None,
         need_revision: bool,
     ) -> tuple[dict[str, dict[str, Any]], tuple[int, int, int] | None]:
-        """Serve ``state_many`` / ``revision`` via a targeted per-identity cache.
+        """Serve ``state_many`` / ``revision`` via an incremental per-identity cache.
 
-        Opens one short-lived ``mode=ro`` connection per call (closed at rest so
+        Opens ONE short-lived ``mode=ro`` connection per call (closed at rest so
         SQLite WAL checkpoints cleanly remove sidecars and zero FDs linger),
-        checks ``(inode_pair, schema_version, revision, write_gen)`` inside one
-        ``BEGIN`` snapshot, and queries ONLY uncached ``missing_ids`` via
-        indexed :meth:`_states_on` lookups instead of scanning the full table.
+        checks ``(inode_pair, schema_version, revision)`` inside one ``BEGIN``
+        snapshot, incrementally evicts only dirty conversations when the
+        revision advances monotonically, and queries ONLY dirty/uncached
+        ``missing_ids`` via indexed :meth:`_states_on` lookups.
         """
         inode_pair = self._stat_inode_pair()
         if inode_pair is None:
@@ -2199,38 +2331,216 @@ class AttentionStore:
         inode_memo_key = (path_key, inode_pair[0], inode_pair[1])
         # Capture write_gen BEFORE opening the SQLite snapshot so any concurrent
         # in-process write that commits after our BEGIN strictly exceeds this
-        # generation on the next read.
+        # generation and cannot be clobbered by our later cache merge.
         write_gen = _get_write_gen(inode_pair)
 
         cached_hits: dict[str, dict[str, Any]] = {}
+        missing_ids: list[str] = []
         found: dict[str, dict[str, Any]] = {}
         fetched: dict[str, dict[str, Any] | None] | None = None
         schema_version = 0
         revision: tuple[int, int, int] = (0, 0, 0)
+        head_token = ""
+        has_supersede_log = False
+        supersede_log_seq = 0
+        replaced_rev: tuple[int, int, int] | None = None
+        replaced_head_token: str | None = None
 
-        with closing(self._connect_read_only()) as conn:
-            conn.execute("BEGIN")
-            schema_version = int(conn.execute("PRAGMA schema_version").fetchone()[0])
-            if (
-                schema_version == 0
-                and conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone() is None
-            ):
-                _drop_snapshot_cache_entry(self.path)
-                return {}, ((0, 0, 0) if need_revision else None)
-            revision = self._revision_on(conn)
-            if not identities:
-                return {}, (revision if need_revision else None)
-            cached_hits, missing_ids = _lookup_snapshot_cache(
-                path_key, inode_pair, schema_version, revision, write_gen, identities
-            )
-            if missing_ids:
-                has_human = self._has_completion_human_index(conn, inode_memo_key, schema_version)
-                found = self._states_on(conn, missing_ids, has_human_index=has_human)
-                fetched = {identity: found.get(identity) for identity in missing_ids}
+        try:
+            with closing(self._connect_read_only()) as conn:
+                conn.execute("BEGIN")
+                schema_version = int(conn.execute("PRAGMA schema_version").fetchone()[0])
+                if (
+                    schema_version == 0
+                    and conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone() is None
+                ):
+                    _drop_snapshot_cache_entry(self.path)
+                    return {}, ((0, 0, 0) if need_revision else None)
+                revision = self._revision_on(conn)
+                if not identities:
+                    return {}, (revision if need_revision else None)
+
+                # Rightmost-leaf PK seek for the newest completion token; stays
+                # immutable whenever ``max_seq`` is unchanged (supersede heals
+                # update in place by ``WHERE token=?`` and compaction preserves
+                # ``MAX(sequence)``), so a mismatch detects silent same-inode
+                # external DB rebuilds even when ``(inode_pair, schema_version,
+                # revision)`` collide on ext4/tmpfs.
+                head_row = conn.execute(
+                    "SELECT COALESCE((SELECT token FROM completions "
+                    "ORDER BY sequence DESC LIMIT 1), '')"
+                ).fetchone()
+                head_token = str(head_row[0]) if head_row is not None else ""
+
+                new_max_seq, new_sum_ack, new_supersedes = revision
+                entry_ref: _SnapshotCacheEntry | None = None
+                old_rev: tuple[int, int, int] = (0, 0, 0)
+                old_log_seq = 0
+                old_has_log = False
+                snap_states_gen = 0
+                cached_acks: list[tuple[str, int]] = []
+                mode = "full_flush"
+
+                with _SNAPSHOT_CACHE_LOCK:
+                    existing = _SNAPSHOT_CACHE.get(path_key)
+                    if (
+                        existing is not None
+                        and existing.inode_pair == inode_pair
+                        and existing.schema_version == schema_version
+                    ):
+                        if existing.revision == revision:
+                            if existing.head_token == head_token:
+                                _SNAPSHOT_CACHE.move_to_end(path_key)
+                                cached_hits, missing_ids = _lookup_from_entry(existing, identities)
+                                mode = "hit"
+                            else:
+                                replaced_rev = existing.revision
+                                replaced_head_token = existing.head_token
+                                mode = "full_flush"
+                        elif (
+                            new_max_seq >= existing.revision[0]
+                            and new_sum_ack >= existing.revision[1]
+                            and new_supersedes >= existing.revision[2]
+                            and (
+                                new_max_seq > existing.revision[0]
+                                or existing.head_token == head_token
+                            )
+                        ):
+                            entry_ref = existing
+                            old_rev = existing.revision
+                            old_log_seq = existing.supersede_log_seq
+                            old_has_log = existing.has_supersede_log
+                            snap_states_gen = existing.states_gen
+                            if new_sum_ack > old_rev[1]:
+                                cached_acks = [
+                                    (conv, int(state["revision"][1]))
+                                    for conv, state in existing.states.items()
+                                    if state is not None
+                                ]
+                            mode = "delta"
+                        else:
+                            # A revision component decreased or ``head_token``
+                            # changed at the same ``max_seq`` (external rebuild/
+                            # reset): fail safe with a full flush.
+                            replaced_rev = existing.revision
+                            replaced_head_token = existing.head_token
+                            mode = "full_flush"
+
+                if mode == "delta" and entry_ref is not None:
+                    dirty: set[str] = set()
+                    new_log_seq = old_log_seq
+                    delta_ok = True
+
+                    if new_max_seq > old_rev[0]:
+                        for row in conn.execute(
+                            "SELECT DISTINCT conversation FROM completions WHERE sequence > ?",
+                            (old_rev[0],),
+                        ):
+                            dirty.add(row[0])
+
+                    if new_supersedes > old_rev[2]:
+                        delta_supersedes = new_supersedes - old_rev[2]
+                        if not old_has_log or delta_supersedes > _SUPERSEDE_LOG_RETENTION:
+                            delta_ok = False
+                        else:
+                            bounds = conn.execute(
+                                "SELECT MIN(seq), MAX(seq) FROM supersede_log"
+                            ).fetchone()
+                            min_seq = None if bounds is None else bounds[0]
+                            max_seq = None if bounds is None else bounds[1]
+                            if min_seq is None or max_seq is None or min_seq > old_log_seq + 1:
+                                delta_ok = False
+                            else:
+                                log_rows = conn.execute(
+                                    "SELECT conversation FROM supersede_log WHERE seq > ?",
+                                    (old_log_seq,),
+                                ).fetchall()
+                                if len(log_rows) < delta_supersedes:
+                                    delta_ok = False
+                                else:
+                                    for log_row in log_rows:
+                                        dirty.add(log_row[0])
+                                    new_log_seq = int(max_seq)
+
+                    ack_checked_keys: set[str] | None = None
+                    if delta_ok and new_sum_ack > old_rev[1]:
+                        ack_checked_keys = {conv for conv, _ in cached_acks}
+                        check_acks = [(conv, ack) for conv, ack in cached_acks if conv not in dirty]
+                        if check_acks:
+                            live_acks: dict[str, int] = {}
+                            for start in range(0, len(check_acks), 500):
+                                chunk = [conv for conv, _ in check_acks[start : start + 500]]
+                                placeholders = ",".join("?" for _ in chunk)
+                                for ack_row in conn.execute(
+                                    f"SELECT conversation, acknowledged FROM receipts "
+                                    f"WHERE conversation IN ({placeholders})",
+                                    chunk,
+                                ):
+                                    live_acks[ack_row[0]] = int(ack_row[1])
+                            for conv, cached_ack in check_acks:
+                                if live_acks.get(conv, 0) != cached_ack:
+                                    dirty.add(conv)
+
+                    if delta_ok:
+                        has_supersede_log = old_has_log
+                        supersede_log_seq = new_log_seq
+                        cached_hits, missing_ids = _advance_snapshot_cache(
+                            path_key,
+                            entry_ref,
+                            inode_pair,
+                            schema_version,
+                            old_rev,
+                            revision,
+                            write_gen,
+                            new_log_seq,
+                            head_token,
+                            dirty,
+                            identities,
+                            snap_states_gen=snap_states_gen,
+                            ack_checked_keys=ack_checked_keys,
+                        )
+                    else:
+                        mode = "full_flush"
+
+                if mode == "full_flush":
+                    has_supersede_log = self._has_supersede_log_table(
+                        conn, inode_memo_key, schema_version
+                    )
+                    supersede_log_seq = (
+                        int(
+                            conn.execute(
+                                "SELECT COALESCE(MAX(seq), 0) FROM supersede_log"
+                            ).fetchone()[0]
+                        )
+                        if has_supersede_log
+                        else 0
+                    )
+                    cached_hits = {}
+                    missing_ids = list(identities)
+
+                if missing_ids:
+                    has_human = self._has_completion_human_index(
+                        conn, inode_memo_key, schema_version
+                    )
+                    found = self._states_on(conn, missing_ids, has_human_index=has_human)
+                    fetched = {identity: found.get(identity) for identity in missing_ids}
+        except sqlite3.Error:
+            _drop_snapshot_cache_entry(self.path)
+            raise
 
         if fetched is not None:
             _merge_snapshot_cache(
-                path_key, inode_pair, schema_version, revision, write_gen, fetched
+                path_key,
+                inode_pair,
+                schema_version,
+                revision,
+                write_gen,
+                fetched,
+                has_supersede_log=has_supersede_log,
+                supersede_log_seq=supersede_log_seq,
+                head_token=head_token,
+                replaced_rev=replaced_rev,
+                replaced_head_token=replaced_head_token,
             )
         result: dict[str, dict[str, Any]] = {}
         for identity, state in cached_hits.items():

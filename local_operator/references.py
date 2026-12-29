@@ -118,6 +118,7 @@ from local_operator.harness.approval import (
 # guards. Imported directly rather than through ``builtin``'s namespace because
 # a re-export that happens to exist is not a contract.
 from local_operator.media import sniff_image_file
+from local_operator.references_flag import AT_REFERENCES_ENV, at_references_enabled
 
 # ``at_token``/``split_token`` are re-exported (see ``__all__``) because they
 # were this module's public surface before the grammar moved to its correct
@@ -218,15 +219,6 @@ class ExpansionResult(NamedTuple):
 REFERENCE_BLOCK_OPEN = "<operator-references>"
 REFERENCE_BLOCK_CLOSE = "</operator-references>"
 
-#: Kill switch, read PER CALL and never cached at import. Two precedents, and
-#: both are deliberate: ``LOCAL_OPERATOR_CONTEXT_FILES``
-#: (``context_files.py:404``) supplies the exact string vocabulary matched
-#: below, and ``_internal_read_limit`` (``builtin.py:2638-2654``) supplies the
-#: per-call discipline — its docstring says why, "so the override can be set
-#: after this module is imported". Env-only by design: neither precedent is in
-#: the ``/settings`` registry, and that rule governs config keys.
-AT_REFERENCES_ENV = "LOCAL_OPERATOR_AT_REFERENCES"
-
 #: Whole-block ceiling, four tool results' worth. The per-reference caps bound
 #: one file; this bounds a message that names twenty. References past it are
 #: listed BY PATH ONLY with a line saying so, which keeps the worst case
@@ -305,15 +297,6 @@ SENSITIVE_DIR_PARTS = frozenset({".ssh", ".gnupg", ".credentials", ".aws", ".kub
 #: named rather than shown. A directory reference is an orientation aid, not a
 #: recursive dump; the agent has ``glob`` for the rest.
 _DIRECTORY_ENTRY_LIMIT = 200
-
-
-def at_references_enabled() -> bool:
-    """Whether ``@`` expansion runs at all.
-
-    Read per call. See :data:`AT_REFERENCES_ENV` for both precedents and why
-    caching this at import would be wrong.
-    """
-    return os.environ.get(AT_REFERENCES_ENV, "1").strip() not in ("0", "false", "no")
 
 
 def _sensitive_name(name: str) -> bool:

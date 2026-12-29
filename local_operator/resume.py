@@ -5145,6 +5145,47 @@ def _text_from_fragment(fragment: str) -> str:
 
 
 _PREVIEW_CACHE: StatFileCache[str] = StatFileCache(maxsize=4096)
+_DEFAULT_READ_TAIL_WINDOW = compression.read_tail_window
+
+
+def _plain_transcript_preview(plain_path: Path, max_chars: int, size: int) -> str:
+    """Read only the tail of a plain transcript and stop at the newest assistant text.
+
+    Avoids the redundant ``archive_path``/``transcript_source`` probes and avoids
+    JSON-parsing dozens of large tool-result lines that precede the newest
+    assistant reply on cold sidebar loads, while staying byte-identical to
+    :func:`_preview_from_entries` + :func:`_tail_entries`.
+    """
+    budget = PREVIEW_SCAN_BYTES
+    if budget <= 0:
+        return ""
+    try:
+        with plain_path.open("rb") as handle:
+            if size > budget:
+                handle.seek(size - budget)
+            window = handle.read(budget)
+    except OSError:
+        return ""
+    if size > budget:
+        _, _, window = window.partition(b"\n")
+    for line in reversed(window.decode("utf-8", "replace").splitlines()):
+        line = line.strip()
+        if not line:
+            continue
+        # Lossless fast pre-filter: skip tool results / user lines without
+        # invoking JSON parsing unless ``assistant`` (or a ``\u`` escape) is present.
+        if "assistant" not in line and "\\u" not in line:
+            continue
+        entry = load_json_tolerant(line)
+        if not isinstance(entry, dict) or entry.get("type") != "message":
+            continue
+        payload = entry.get("payload")
+        if not isinstance(payload, dict) or payload.get("role") != "assistant":
+            continue
+        text = _first_text(payload.get("content"))
+        if text.strip():
+            return _condense(text, max_chars)
+    return ""
 
 
 def session_preview(session_dir: Path, *, max_chars: int = PREVIEW_MAX_CHARS) -> str:
@@ -5198,12 +5239,23 @@ def session_preview(session_dir: Path, *, max_chars: int = PREVIEW_MAX_CHARS) ->
     except OSError:
         plain_stat = None
     if plain_stat is not None:
-        cached = _PREVIEW_CACHE.get_or_load(
-            plain,
-            lambda _path: _preview_from_entries(_tail_entries(directory), max_chars),
-            extra_key=max_chars,
-            stat_result=plain_stat,
-        )
+        if (
+            _tail_entries is _DEFAULT_TAIL_ENTRIES
+            and compression.read_tail_window is _DEFAULT_READ_TAIL_WINDOW
+        ):
+            cached = _PREVIEW_CACHE.get_or_load(
+                plain,
+                lambda _path: _plain_transcript_preview(plain, max_chars, plain_stat.st_size),
+                extra_key=max_chars,
+                stat_result=plain_stat,
+            )
+        else:
+            cached = _PREVIEW_CACHE.get_or_load(
+                plain,
+                lambda _path: _preview_from_entries(_tail_entries(directory), max_chars),
+                extra_key=max_chars,
+                stat_result=plain_stat,
+            )
         return cached if cached is not None else ""
 
     # 2. Compressed archive: prefer the listing sidecar when present and its cap
@@ -5454,6 +5506,9 @@ def _tail_entries(session_dir: Path) -> list[dict[str, Any]]:
         if compression.read_listing_preview(session_dir) is None:
             compression.write_listing_preview(session_dir, window, truncated=truncated)
     return entries
+
+
+_DEFAULT_TAIL_ENTRIES = _tail_entries
 
 
 def _entries_from_window(window: bytes, truncated: bool) -> list[dict[str, Any]]:

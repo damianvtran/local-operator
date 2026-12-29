@@ -67,6 +67,7 @@ from local_operator.server.utils.desktop_mesh import (
     transfer_receipt,
 )
 from local_operator.server.utils.desktop_receipts import Unclaimed
+from local_operator.server.utils.executors import run_mesh
 
 router = APIRouter(tags=["Desktop mesh"], dependencies=[Depends(require_desktop)])
 
@@ -94,11 +95,11 @@ def _refusal(error: MeshRefusal) -> dict[str, Any]:
 
 
 async def _mesh(request: Request, work: Any) -> Any:
-    """Run one blocking mesh call through the route ladder, off the event loop.
+    """Run one blocking mesh call through the route ladder, on the ``mesh`` lane.
 
-    EVERY call here can block on a loopback socket read, so they all go to a worker
-    thread: the desktop's event loop is the one serving a streaming turn, and a
-    listing that fans out to peers must not park it.
+    EVERY call here can block on a loopback socket read (up to 12 s on a slow or
+    black-holed peer relay), so they run on the dedicated ``lop-io-mesh`` pool
+    rather than starving ``lop-io-fast``, ``lop-io-default``, or ``lop-io-bg``.
 
     ``has_any_network`` is checked inside every read for the same reason: a machine in
     no network answers without opening a socket — the zero-peer property, enforced at
@@ -106,7 +107,7 @@ async def _mesh(request: Request, work: Any) -> Any:
     """
     async with errors(request):
         try:
-            return await asyncio.to_thread(work)
+            return await run_mesh(request, work)
         except MeshRefusal as error:
             raise _http_refusal(error) from None
 

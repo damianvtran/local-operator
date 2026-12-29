@@ -921,22 +921,23 @@ def _read_attachment_agent(config_root: Path, session_id: str) -> str:
 
 def _aida_session_id(config_root: Path) -> str:
     """Stat-cached ``session_id`` from ``<config>/aida/state.json``."""
-    path = config_root / "aida" / "state.json"
-    key = str(path)
+    sep = os.sep
+    key = f"{os.fspath(config_root)}{sep}aida{sep}state.json"
     try:
-        st = os.stat(path)
+        st = os.stat(key)
     except OSError:
-        with _aida_state_lock:
-            _aida_state_cache.pop(key, None)
+        if key in _aida_state_cache:
+            with _aida_state_lock:
+                _aida_state_cache.pop(key, None)
         return ""
     sig = (st.st_ino, st.st_mtime_ns, st.st_size)
-    with _aida_state_lock:
-        cached = _aida_state_cache.get(key)
-        if cached is not None and cached[:3] == sig:
-            _aida_state_cache.move_to_end(key)
-            return cached[3]
+    # Lock-free read fast path for warm sidebar projection (called for every
+    # unbound row in a page).
+    cached = _aida_state_cache.get(key)
+    if cached is not None and cached[:3] == sig:
+        return cached[3]
     try:
-        raw = path.read_text(encoding="utf-8", errors="replace")
+        raw = Path(key).read_text(encoding="utf-8", errors="replace")
         payload = json.loads(raw)
     except (OSError, ValueError):
         return ""
