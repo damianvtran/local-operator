@@ -903,7 +903,11 @@ def test_every_python_tree_scan_in_tests_unit_is_placed_or_reviewed() -> None:
 #: rglob("*") snapshots a synthetic helper bundle built under tmp_path, and
 #: :343/:345 list generations_dir() / rglob(ATTEMPT_NAME) under an isolated
 #: tmp_path LOCAL_OPERATOR_CONFIG_DIR. None scans product code.
-_UNSEEN_WALKS = 539
+#: 539 -> 541 with PR #6056 (2026-12-29): two test-only walks in
+#: tests/unit/tools/test_bash_heavy_queue_spill.py (:108, :343) list
+#: `lease_env / "queue"` under tmp_path/cfg to confirm the queue is empty after a
+#: queued command; neither scans product code.
+_UNSEEN_WALKS = 541
 
 
 def test_the_unseen_walks_in_tests_unit_are_pinned() -> None:
