@@ -242,9 +242,7 @@ async def test_small_queued_notice_is_byte_identical(
 
 
 @pytest.mark.asyncio
-async def test_oversized_queued_heredoc_spills_losslessly(
-    lease_env: Path, tmp_path: Path
-) -> None:
+async def test_oversized_queued_heredoc_spills_losslessly(lease_env: Path, tmp_path: Path) -> None:
     marker = "MIDDLE-HEREDOC-MARKER-QUEUED"
     command, elided_rows = _heredoc_command(9_650, marker)
     assert 9_000 < len(command) < 10_500
