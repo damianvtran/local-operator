@@ -507,6 +507,128 @@ def test_shared_project_registry_detail_list_coherence_and_chmod_recovery(
                 shared_bad.close()
 
 
+def test_shared_project_registry_concurrent_read_waits_for_inflight_reload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Mid-reload invalidation race: concurrent reads wait for an in-flight reload."""
+    reg_writer = ProjectRegistry(tmp_path)
+    p1 = reg_writer.create_project(ProjectEdit(name="alpha", description="v1"))
+
+    shared = inbox.SharedProjectRegistry(tmp_path)
+    try:
+        shared.close()
+        shared._thread.join(timeout=5.0)
+        assert shared.registry_for_read().get_project(p1.id).description == "v1"
+
+        # Rewrite in place so projects/ dir_sig does NOT move; invalidate() is
+        # the sole signal telling readers that a reload is in progress.
+        target = tmp_path / "projects" / f"{p1.id}.json"
+        raw = json.loads(target.read_text(encoding="utf-8"))
+        raw["description"] = "v2-reloaded"
+        target.write_text(json.dumps(raw), encoding="utf-8")
+
+        entered_refresh = threading.Event()
+        release_refresh = threading.Event()
+        refresh_calls = 0
+        real_refresh = shared._registry.refresh
+
+        def paused_refresh() -> None:
+            nonlocal refresh_calls
+            refresh_calls += 1
+            entered_refresh.set()
+            assert release_refresh.wait(timeout=5.0)
+            real_refresh()
+
+        monkeypatch.setattr(shared._registry, "refresh", paused_refresh)
+
+        shared.invalidate()
+        reloader = threading.Thread(target=shared._reload, daemon=True)
+        reloader.start()
+        assert entered_refresh.wait(timeout=5.0)
+
+        reader_done = threading.Event()
+        observed: list[str] = []
+
+        def read_worker() -> None:
+            reg = shared.registry_for_read()
+            observed.extend(row.description for row in reg.list_projects())
+            reader_done.set()
+
+        reader = threading.Thread(target=read_worker, daemon=True)
+        reader.start()
+
+        # Reader must block waiting for the in-flight reload rather than
+        # slipping past a prematurely cleared _invalidated flag and seeing v1.
+        assert not reader_done.wait(timeout=0.05)
+
+        release_refresh.set()
+        reloader.join(timeout=5.0)
+        reader.join(timeout=5.0)
+        assert reader_done.is_set()
+        assert observed == ["v2-reloaded"]
+        assert refresh_calls == 1, "waiting reader must reuse completed reload without rescanning"
+    finally:
+        shared.close()
+
+
+def test_shared_project_registry_heals_transient_torn_read_immediately(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Transient torn reads (refused > 0) self-heal on next read without 30 s stall."""
+    reg_writer = ProjectRegistry(tmp_path)
+    p1 = reg_writer.create_project(ProjectEdit(name="legacy", description="ok"))
+    target = tmp_path / "projects" / f"{p1.id}.json"
+    valid_json = target.read_text(encoding="utf-8")
+
+    # Simulate an in-place write_text() caught mid-O_TRUNC (0 bytes) during load.
+    target.write_text("", encoding="utf-8")
+
+    shared = inbox.SharedProjectRegistry(tmp_path)
+    try:
+        shared.close()
+        shared._thread.join(timeout=5.0)
+        assert shared._registry._counts.refused == 1
+        assert shared._registry.list_projects() == []
+
+        # Complete the in-place write (dir_sig unchanged, no invalidate()).
+        target.write_text(valid_json, encoding="utf-8")
+
+        healed = shared.registry_for_read()
+        assert [row.name for row in healed.list_projects()] == ["legacy"]
+        assert healed._counts.refused == 0
+
+        # A persistently corrupt row confirms once, then avoids full scandir
+        # thrash while unchanged, and still heals immediately once repaired.
+        target.write_text("{corrupt", encoding="utf-8")
+        shared.invalidate()
+        r_corrupt_1 = shared.registry_for_read()
+        assert r_corrupt_1._counts.refused == 1
+        # One confirmation recheck transitions _refused_rechecked to True.
+        r_corrupt_2 = shared.registry_for_read()
+        assert r_corrupt_2._counts.refused == 1
+
+        scandirs = 0
+        real_scandir = os.scandir
+
+        def spy_scandir(*args: Any, **kwargs: Any):
+            nonlocal scandirs
+            scandirs += 1
+            return real_scandir(*args, **kwargs)
+
+        monkeypatch.setattr(os, "scandir", spy_scandir)
+        assert shared.registry_for_read().list_projects() == []
+        assert scandirs == 0, "confirmed corrupt file must check per-file stat, not scandir"
+
+        # Repairing the corrupt file in place changes its stat -> heals immediately.
+        target.write_text(valid_json, encoding="utf-8")
+        repaired = shared.registry_for_read()
+        assert [row.name for row in repaired.list_projects()] == ["legacy"]
+        assert repaired._counts.refused == 0
+        assert scandirs == 1
+    finally:
+        shared.close()
+
+
 def test_delegated_retention_cross_process_dirty_cache_and_warning_dedupe(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:

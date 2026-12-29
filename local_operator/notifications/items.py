@@ -348,7 +348,14 @@ class SharedProjectRegistry:
         self.config_dir = Path(config_dir)
         self._projects_dir = self.config_dir / "projects"
         self._reload_lock = threading.Lock()
-        self._invalidated = False
+        # Monotonic invalidation generations: ``invalidate()`` advances
+        # ``_invalidate_gen`` and ``_reload()`` advances ``_completed_gen``
+        # ONLY AFTER ``self._registry.refresh()`` and all snapshot fields are
+        # committed. A concurrent ``registry_for_read()`` therefore never slips
+        # past an in-flight background reload and observes stale or empty rows.
+        self._gen_lock = threading.Lock()
+        self._invalidate_gen = 0
+        self._completed_gen = 0
         dir_sig = self._dir_sig()
         row_sigs = self._scan_row_sigs()
         self._snapshot_max_rows = int(getattr(projects_mod, "_MAX_ROWS", 0))
@@ -379,6 +386,15 @@ class SharedProjectRegistry:
         self._row_sig_by_name: dict[str, tuple[str, int, int, int, int]] = (
             {item[0]: item for item in row_sigs} if row_sigs is not None else {}
         )
+        #: Stat signatures of any rows refused by the last load (e.g. a
+        #: transient torn ``write_text()`` truncate). Checked cheaply via
+        #: per-file ``stat()`` so torn reads self-heal immediately on the next
+        #: read without rescanning all project files on a persistently corrupt
+        #: row.
+        self._refused_sigs: tuple[tuple[str, int, int, int, int], ...] = self._compute_refused_sigs(
+            row_sigs, self._snapshot_max_rows
+        )
+        self._refused_rechecked = False
         self._last_full_scan = loaded_at
         self._last_read = loaded_at
         self._wake = threading.Event()
@@ -430,8 +446,68 @@ class SharedProjectRegistry:
         entries.sort(key=lambda item: item[0])
         return tuple(entries)
 
+    @property
+    def _invalidated(self) -> bool:
+        return self._completed_gen < self._invalidate_gen
+
+    @_invalidated.setter
+    def _invalidated(self, value: bool) -> None:
+        with self._gen_lock:
+            if value:
+                self._invalidate_gen += 1
+            else:
+                self._completed_gen = self._invalidate_gen
+
+    def _has_refused_rows(self) -> bool:
+        counts = getattr(self._registry, "_counts", None)
+        return bool(counts is not None and getattr(counts, "refused", 0) > 0)
+
+    def _compute_refused_sigs(
+        self,
+        row_sigs: tuple[tuple[str, int, int, int, int], ...] | None,
+        max_rows: int,
+    ) -> tuple[tuple[str, int, int, int, int], ...]:
+        if not self._has_refused_rows() or not row_sigs:
+            return ()
+        row_cache = getattr(self._registry, "_row_cache", None)
+        if not isinstance(row_cache, dict):
+            return ()
+        page_sigs = (
+            sorted(row_sigs, key=lambda item: (-item[1], item[0]))[:max_rows]
+            if max_rows > 0 and len(row_sigs) > max_rows
+            else row_sigs
+        )
+        return tuple(item for item in page_sigs if item[0] not in row_cache)
+
+    def _refused_files_changed(self) -> bool:
+        """Return ``True`` when a transient torn read needs a retry or a refused file moved."""
+        if not self._has_refused_rows():
+            return False
+        if not self._refused_rechecked:
+            return True
+        refused_sigs = self._refused_sigs
+        if not refused_sigs:
+            return False
+        for name, mtime_ns, ctime_ns, size, ino in refused_sigs:
+            try:
+                st = os.stat(self._projects_dir / name)
+            except OSError:
+                return True
+            if (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino) != (
+                mtime_ns,
+                ctime_ns,
+                size,
+                ino,
+            ):
+                return True
+        return False
+
     def _due(self, now: float) -> bool:
-        if self._invalidated or getattr(self._registry, "_load_error", None) is not None:
+        if (
+            self._completed_gen < self._invalidate_gen
+            or getattr(self._registry, "_load_error", None) is not None
+            or self._refused_files_changed()
+        ):
             return True
         _rows, dir_sig, loaded_at = self._snapshot
         if self._dir_sig() != dir_sig:
@@ -441,7 +517,8 @@ class SharedProjectRegistry:
 
     def invalidate(self) -> None:
         """Mark the shared snapshot dirty and wake the background refresher."""
-        self._invalidated = True
+        with self._gen_lock:
+            self._invalidate_gen += 1
         self._wake.set()
 
     def registry_for_read(self, *, force_scan: bool = False) -> Any:
@@ -455,15 +532,20 @@ class SharedProjectRegistry:
         moved, trusts the directory signature (1 ``stat()``, 0 ``os.scandir``/
         ``lstat`` walks) until :data:`_INPLACE_FALLBACK_TTL_S` elapses or
         ``force_scan=True`` is requested. Atomic core writes, ``chmod``
-        recovery, and ``invalidate()`` are observed immediately. Creates nothing
-        when ``projects/`` does not exist.
+        recovery, transient torn reads, and ``invalidate()`` are observed
+        immediately. Creates nothing when ``projects/`` does not exist.
         """
         from local_operator import projects as projects_mod
 
         now = time.monotonic()
         self._last_read = now
-        if self._invalidated or getattr(self._registry, "_load_error", None) is not None:
-            self._reload()
+        target_gen = self._invalidate_gen
+        has_error = getattr(self._registry, "_load_error", None) is not None
+        refused_changed = self._refused_files_changed()
+        if self._completed_gen < target_gen or has_error or refused_changed:
+            self._reload(
+                required_gen=None if (has_error or refused_changed) else target_gen,
+            )
             return self._registry
         current_dir_sig = self._dir_sig()
         if current_dir_sig != self._snapshot[1]:
@@ -511,7 +593,11 @@ class SharedProjectRegistry:
                     )
                 except OSError:
                     file_sig = None
-                if file_sig is None or self._row_sig_by_name.get(filename) != file_sig:
+                if (
+                    file_sig is None
+                    or self._row_sig_by_name.get(filename) != file_sig
+                    or any(item[0] == filename for item in self._refused_sigs)
+                ):
                     self.invalidate()
                 return self._registry, found
         registry = self.registry_for_read()
@@ -539,15 +625,28 @@ class SharedProjectRegistry:
         *,
         pre_scanned: tuple[tuple[str, int, int, int, int], ...] | None = None,
         pre_dir_sig: tuple[int, int] | None = None,
+        required_gen: int | None = None,
     ) -> None:
         from local_operator import projects as projects_mod
 
         with self._reload_lock:
-            # Clear the invalidation flag BEFORE reading disk so a concurrent
-            # mutation arriving mid-reload re-sets it and triggers a follow-up
-            # refresh rather than being lost.
-            was_invalidated = self._invalidated
-            self._invalidated = False
+            if (
+                required_gen is not None
+                and self._completed_gen >= required_gen
+                and getattr(self._registry, "_load_error", None) is None
+                and not self._refused_files_changed()
+            ):
+                # An in-flight reload we waited on already satisfied
+                # ``required_gen`` cleanly; avoid a redundant rescan.
+                return
+            # Capture the invalidation generation BEFORE reading disk, and only
+            # advance ``_completed_gen`` AFTER ``refresh()`` and all snapshot
+            # fields are committed. Any invalidation arriving mid-reload leaves
+            # ``_completed_gen < _invalidate_gen`` so a follow-up reload runs,
+            # and any concurrent reader waits on ``_reload_lock`` instead of
+            # observing the pre-reload snapshot.
+            target_gen = self._invalidate_gen
+            was_invalidated = self._completed_gen < target_gen
             dir_sig = self._dir_sig()
             if pre_scanned is not None and dir_sig == pre_dir_sig:
                 row_sigs: tuple[tuple[str, int, int, int, int], ...] | None = pre_scanned
@@ -557,6 +656,7 @@ class SharedProjectRegistry:
             if (
                 not was_invalidated
                 and getattr(self._registry, "_load_error", None) is None
+                and not self._refused_files_changed()
                 and dir_sig == self._snapshot[1]
                 and max_rows == self._snapshot_max_rows
                 and row_sigs == self._row_sigs
@@ -566,6 +666,9 @@ class SharedProjectRegistry:
                 scanned_at = time.monotonic()
                 self._snapshot = (self._snapshot[0], dir_sig, scanned_at)
                 self._last_full_scan = scanned_at
+                with self._gen_lock:
+                    if target_gen > self._completed_gen:
+                        self._completed_gen = target_gen
                 return
             try:
                 # Stage the single scan we already took so ``refresh()`` does
@@ -575,21 +678,36 @@ class SharedProjectRegistry:
                     self._registry.stage_row_sigs(row_sigs)
                 self._registry.refresh()
             except Exception:
-                self._invalidated = True
+                with self._gen_lock:
+                    self._invalidate_gen = max(self._invalidate_gen, target_gen + 1)
                 raise
             finally:
                 self._registry.stage_row_sigs(None)
             rows = tuple(self._registry.list_projects())
             self._by_session = projects_mod._build_by_session(rows)
             scanned_at = time.monotonic()
+            prev_row_sigs = self._row_sigs
+            prev_refused_sigs = self._refused_sigs
             self._snapshot = (rows, dir_sig, scanned_at)
             self._row_sigs = row_sigs
             self._row_sig_by_name = (
                 {item[0]: item for item in row_sigs} if row_sigs is not None else {}
             )
+            if self._has_refused_rows():
+                new_refused_sigs = self._compute_refused_sigs(row_sigs, max_rows)
+                self._refused_sigs = new_refused_sigs
+                self._refused_rechecked = (
+                    row_sigs == prev_row_sigs and new_refused_sigs == prev_refused_sigs
+                )
+            else:
+                self._refused_sigs = ()
+                self._refused_rechecked = False
             self._last_full_scan = scanned_at
             self._snapshot_max_rows = max_rows
             self.refreshes += 1
+            with self._gen_lock:
+                if target_gen > self._completed_gen:
+                    self._completed_gen = target_gen
 
     def _run(self) -> None:
         while not self._stop.is_set():
