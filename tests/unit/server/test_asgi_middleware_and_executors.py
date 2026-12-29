@@ -396,7 +396,7 @@ async def test_server_executors_lane_isolation_contextvars_and_fallback() -> Non
 
         # Saturate ALL background workers and verify interactive completes immediately.
         bg_workers = executors.background._max_workers
-        assert bg_workers == 2
+        assert bg_workers == 4
         assert executors.snapshot._max_workers == 4
         all_blocked = threading.Barrier(bg_workers + 1)
         release = threading.Event()

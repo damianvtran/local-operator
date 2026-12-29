@@ -959,11 +959,15 @@ def _ensure_stamp_column(conn: sqlite3.Connection) -> None:
 
 
 def _connect(
-    path: Path, *, create: bool, timeout: float = _DB_TIMEOUT_S
+    path: Path,
+    *,
+    create: bool = True,
+    readonly: bool = False,
+    timeout: float = _DB_TIMEOUT_S,
 ) -> sqlite3.Connection | None:
-    if not create:
-        if not path.exists():
-            return None
+    if not create and not path.exists():
+        return None
+    if readonly and not create:
         inode_key, non_empty = _ledger_inode_key(path)
         if inode_key is not None and not non_empty:
             _verified_ledger_discard(inode_key)
@@ -1032,7 +1036,8 @@ def _connect(
             raise
         return conn
 
-    path.parent.mkdir(parents=True, exist_ok=True)
+    if create:
+        path.parent.mkdir(parents=True, exist_ok=True)
     inode_key, non_empty = _ledger_inode_key(path)
     if inode_key is not None and not non_empty:
         _verified_ledger_discard(inode_key)
@@ -1049,17 +1054,19 @@ def _connect(
                     return conn
                 _verified_ledger_discard(inode_key)
         wal_ok = False
-        try:
-            wal_row = conn.execute("PRAGMA journal_mode=WAL").fetchone()
-            wal_ok = wal_row is not None and str(wal_row[0]).lower() == "wal"
-        except sqlite3.OperationalError:
-            wal_ok = False
+        if create:
+            try:
+                wal_row = conn.execute("PRAGMA journal_mode=WAL").fetchone()
+                wal_ok = wal_row is not None and str(wal_row[0]).lower() == "wal"
+            except sqlite3.OperationalError:
+                wal_ok = False
         conn.execute(_SCHEMA)
-        conn.execute(_PATH_INDEX)
+        if create:
+            conn.execute(_PATH_INDEX)
         _ensure_stamp_column(conn)
         if conn.in_transaction:
             conn.commit()
-        if wal_ok:
+        if create and wal_ok:
             verified_key, verified_non_empty = _ledger_inode_key(path)
             if verified_key is not None and verified_non_empty:
                 schema_version = int(conn.execute("PRAGMA schema_version").fetchone()[0])
@@ -1187,7 +1194,7 @@ def owned_record(
         # main. Include each covering directory's .git companion so a root
         # ctime change keeps #3987's generation proof available on Linux.
         prefixes += [_gitfile(prefix) for prefix in prefixes]
-        conn = _connect(ledger_path(state_root), create=False)
+        conn = _connect(ledger_path(state_root), create=False, readonly=True)
         if conn is None:
             return None
         try:
@@ -1286,7 +1293,7 @@ def exact_record(
     try:
         real = _real(path)
         gitfile = _gitfile(real)
-        conn = _connect(ledger_path(state_root), create=False)
+        conn = _connect(ledger_path(state_root), create=False, readonly=True)
         if conn is None:
             return None
         try:
@@ -1574,7 +1581,10 @@ class ForeignCreations:
             self._tried = True
             try:
                 self._conn = _connect(
-                    ledger_path(self.state_root), create=False, timeout=_DB_READ_TIMEOUT_S
+                    ledger_path(self.state_root),
+                    create=False,
+                    readonly=True,
+                    timeout=_DB_READ_TIMEOUT_S,
                 )
             except (OSError, sqlite3.Error):
                 logger.debug("guardrail ledger unreadable", exc_info=True)
@@ -1962,7 +1972,7 @@ def owned_link(
     if identity is None:
         return None
     try:
-        conn = _connect(ledger_path(state_root), create=False)
+        conn = _connect(ledger_path(state_root), create=False, readonly=True)
         if conn is None:
             return None
         try:
@@ -2082,7 +2092,7 @@ def _foreign_inside(
     """
     prefix = real.rstrip("/") + "/"
     try:
-        conn = _connect(ledger_path(state_root), create=False)
+        conn = _connect(ledger_path(state_root), create=False, readonly=True)
         if conn is None:
             return False
         try:
@@ -6359,7 +6369,7 @@ def recorded_creators(
     """
     try:
         real = _real(path)
-        conn = _connect(ledger_path(state_root), create=False)
+        conn = _connect(ledger_path(state_root), create=False, readonly=True)
         if conn is None:
             return []
         try:
@@ -6391,7 +6401,7 @@ def recorded_descendant_paths(
     """
     sep = _ledger_sep()
     try:
-        conn = _connect(ledger_path(state_root), create=False)
+        conn = _connect(ledger_path(state_root), create=False, readonly=True)
         if conn is None:
             return []
         try:
@@ -6994,7 +7004,7 @@ def worktree_creators(real: str, *, strict: bool = True) -> frozenset[str]:
     creators: set[str] = set()
     try:
         path = ledger_path()
-        conn = _connect(path, create=False)
+        conn = _connect(path, create=False, readonly=True)
         if conn is None and strict:
             # Path.exists() can swallow I/O errors, and follows symlinks. On
             # a strict read only an actually absent ledger means no records.
@@ -7048,7 +7058,7 @@ def worktrees_created_by(
     """
     wanted = [c for c in dict.fromkeys(creators) if c]
     path = ledger_path(state_root)
-    conn = _connect(path, create=False)
+    conn = _connect(path, create=False, readonly=True)
     if conn is None:
         # Same distinction as ``worktree_creators``: ``exists()`` is also False for a
         # ledger behind an unreadable directory or a dangling link.
@@ -7577,7 +7587,7 @@ def _creators_inside(real: str) -> set[str] | None:
     """
     root, sep, column = hostpath.native(real), _ledger_sep(), _path_column(real)
     try:
-        conn = _connect(ledger_path(), create=False)
+        conn = _connect(ledger_path(), create=False, readonly=True)
         if conn is None:
             return None
         try:

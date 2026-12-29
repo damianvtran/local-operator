@@ -412,7 +412,7 @@ def test_provenance_and_removals_wal_and_readonly_invariants(tmp_path: Path) -> 
     assert _journal_mode(ledger) == "wal"
 
     # Read-only connect has query_only=ON and refuses writes.
-    ro_conn = prov._connect(ledger, create=False)
+    ro_conn = prov._connect(ledger, create=False, readonly=True)
     assert ro_conn is not None
     try:
         assert ro_conn.execute("PRAGMA query_only").fetchone()[0] == 1
@@ -420,6 +420,14 @@ def test_provenance_and_removals_wal_and_readonly_invariants(tmp_path: Path) -> 
             ro_conn.execute("DELETE FROM created")
     finally:
         ro_conn.close()
+
+    # Default create=False (readonly=False) returns a writable handle for existing ledgers.
+    rw_conn = prov._connect(ledger, create=False)
+    assert rw_conn is not None
+    try:
+        assert rw_conn.execute("PRAGMA query_only").fetchone()[0] == 0
+    finally:
+        rw_conn.close()
     assert prov.owned_record(str(created_dir), "sess-a", state_root=state_root) is not None
 
     # Removal audit write -> WAL mode adopted.
@@ -450,7 +458,7 @@ def test_provenance_and_removals_wal_and_readonly_invariants(tmp_path: Path) -> 
     assert hist[0]["acting_session"] == "sess-a"
 
 
-def test_guard_consent_wal_and_readonly_invariants(tmp_path: Path) -> None:
+def test_guard_consent_delete_journal_and_readonly_invariants(tmp_path: Path) -> None:
     store = guard_consent.GuardConsentStore(tmp_path)
     host = guard_consent.GuardConsentHost(tmp_path)
 
@@ -459,12 +467,15 @@ def test_guard_consent_wal_and_readonly_invariants(tmp_path: Path) -> None:
     assert host.pending() == []
     assert not store.path.exists()
 
-    # Write open initializes schema + WAL mode.
+    # Write open initializes schema in DELETE journal mode with no WAL sidecars.
     conn = store.connect()
     conn.close()
-    assert _journal_mode(store.path) == "wal"
+    assert _journal_mode(store.path) == "delete"
+    assert sorted(p.name for p in store.path.parent.iterdir()) == ["consent.sqlite3"]
 
-    # Read-only connection sets query_only=ON and refuses mutation.
+    # Read-only connection sets query_only=ON, skips DDL/chmod, and refuses mutation.
+    with closing(sqlite3.connect(store.path)) as probe:
+        schema_before = probe.execute("PRAGMA schema_version").fetchone()[0]
     ro = store.connect_readonly()
     assert ro is not None
     try:
@@ -473,6 +484,9 @@ def test_guard_consent_wal_and_readonly_invariants(tmp_path: Path) -> None:
             ro.execute("DELETE FROM prompts")
     finally:
         ro.close()
+    assert sorted(p.name for p in store.path.parent.iterdir()) == ["consent.sqlite3"]
+    with closing(sqlite3.connect(store.path)) as probe:
+        assert probe.execute("PRAGMA schema_version").fetchone()[0] == schema_before
 
 
 # ---------------------------------------------------------------------------

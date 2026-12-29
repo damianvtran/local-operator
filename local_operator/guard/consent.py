@@ -713,13 +713,11 @@ class GuardConsentStore:
 
     def _restrict_permissions(self) -> None:
         os.chmod(self._path.parent, 0o700)
-        for suffix in ("", "-wal", "-shm"):
-            side = self._path.with_name(self._path.name + suffix) if suffix else self._path
-            try:
-                if side.exists():
-                    os.chmod(side, 0o600)
-            except OSError:
-                pass
+        try:
+            if self._path.exists():
+                os.chmod(self._path, 0o600)
+        except OSError:
+            pass
 
     def connect_readonly(self) -> sqlite3.Connection | None:
         """Read-only URI connection over an EXISTING current store, or ``None`` if absent.
@@ -909,12 +907,9 @@ class GuardConsentStore:
                     "consent_store_damaged",
                     "the Guard consent store has an unknown schema generation; refusing it",
                 )
-            wal_ok = False
-            try:
-                wal_row = conn.execute("PRAGMA journal_mode = WAL").fetchone()
-                wal_ok = wal_row is not None and str(wal_row[0]).lower() == "wal"
-            except sqlite3.OperationalError:
-                wal_ok = False
+            # Keep default DELETE journal mode (no ``-wal``/``-shm`` sidecars
+            # beside ``consent.sqlite3``; namespace-reset directory checks pin
+            # that only ``consent.sqlite3`` exists under ``guard/``).
             self._restrict_permissions()
             verified_key, verified_non_empty = self._inode_key()
             if verified_key is not None and verified_non_empty:
@@ -923,12 +918,11 @@ class GuardConsentStore:
                     _consent_memo_set(
                         _VERIFIED_CONSENT_READ_INODES, verified_key, (schema_version, int(version))
                     )
-                    if wal_ok:
-                        _consent_memo_set(
-                            _VERIFIED_CONSENT_WRITE_INODES,
-                            verified_key,
-                            (schema_version, int(version)),
-                        )
+                    _consent_memo_set(
+                        _VERIFIED_CONSENT_WRITE_INODES,
+                        verified_key,
+                        (schema_version, int(version)),
+                    )
         except BaseException:
             if inode_key is not None:
                 _consent_memo_discard(inode_key)

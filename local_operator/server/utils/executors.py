@@ -52,10 +52,12 @@ class ServerExecutors:
         self,
         *,
         interactive_workers: int | None = None,
-        # Pollers and deferred boot warmups never need 4 concurrent GIL-heavy
-        # threads; 2 workers keep background latency bounded without starving
-        # the event loop.
-        background_workers: int = 2,
+        # Concurrent cold session opens fan out bounded optional reads
+        # (``AttentionStore.state``, ``index_read_model.summary``) and
+        # ``_OpeningHistoryCut.invalidated`` onto ``background``; 4 workers
+        # ensure two stalled/abandoned reads cannot starve concurrent first
+        # frames.
+        background_workers: int = 4,
         # One snapshot() open fans out short off-loop reads (history, attention,
         # cold asks, stored title) plus frame encoding; 4 workers still prevent
         # self-queueing while halving GIL contention vs 8.

@@ -50,7 +50,7 @@ def test_server_executors_right_sized_default_worker_counts() -> None:
     try:
         assert executors.interactive._max_workers == expected_interactive
         assert executors.snapshot._max_workers == 4
-        assert executors.background._max_workers == 2
+        assert executors.background._max_workers == 4
         assert executors.search._max_workers == 2
         assert executors.health._max_workers == 1
     finally:
