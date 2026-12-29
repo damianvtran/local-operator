@@ -92,7 +92,7 @@ async def test_injected_phases_are_distinct(rig, monkeypatch, phase):
         summary.finish("synthetic")
         return remote
 
-    monkeypatch.setattr(module.open_io, "offload", birth)
+    monkeypatch.setattr(module, "run_open_meta", birth)
     monkeypatch.setattr(module.AttachedSession, "cold", cold)
     gate = asyncio.Event()
 

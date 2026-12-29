@@ -76,6 +76,7 @@ from local_operator.server.utils.attention_coordinator import AttentionCoordinat
 from local_operator.server.utils.executors import (
     run_background,
     run_interactive,
+    run_open_meta,
     run_search,
     run_snapshot,
 )
@@ -3548,7 +3549,9 @@ class DesktopSessionBridge:
                 if self.draft is not None:
                     birth = self.draft.model
                 else:
-                    birth = await open_io.offload(draft_birth_selection, self.root, self.session_id)
+                    birth = await run_open_meta(
+                        self._executors, draft_birth_selection, self.root, self.session_id
+                    )
                 if phase_times is not None:
                     phase_times["birth_await_ms"] = (time.monotonic() - birth_at) * 1000
                 cold_at = time.monotonic() if phase_times is not None else 0.0
@@ -6523,7 +6526,9 @@ class DesktopSessionBridge:
         # A peer's id may also exist on this disk; never consult that copy.
         if self.remote_row is not None:
             return {}
-        instant = await open_io.offload(fork_instant, self.root / "sessions" / self.session_id)
+        instant = await run_open_meta(
+            self._executors, fork_instant, self.root / "sessions" / self.session_id
+        )
         return {"forked_at": instant} if instant is not None else {}
 
     async def _condensed_history(
@@ -6558,7 +6563,7 @@ class DesktopSessionBridge:
         """
         remote = self.remote
         if remote is not None and getattr(remote, "is_cold", False):
-            tail_live = await open_io.offload(self._is_tail_live)
+            tail_live = await run_open_meta(self._executors, self._is_tail_live)
         else:
             tail_live = self._is_tail_live()
         fork_at = time.monotonic() if open_timing is not None else 0.0
@@ -14432,8 +14437,11 @@ class DesktopSessions:
 
         async def resolve() -> _LocatedSession:
             # Markerless sessions can require a whole journal walk. Keep it off
-            # the fast lane, but don't pin snapshot workers waiting for peers.
-            local = await run_snapshot(self._executors, locate)
+            # the loop and off the shared snapshot pool (another session's page
+            # build must never queue a cold lookup behind seconds of parse);
+            # the open-metadata lane is for this read, and a peer lookup goes
+            # to ``to_thread`` because it can block on the network.
+            local = await run_open_meta(self._executors, locate)
             if local is not None:
                 return local
             return await asyncio.to_thread(self._locate_peer, session_id)
@@ -15077,7 +15085,7 @@ class DesktopSessions:
                     # lock, because it is I/O on the path this method exists to
                     # shorten. Only reached when this caller is the one that builds
                     # the bridge (or lost the race to build it).
-                    unconfirmed = await run_snapshot(
+                    unconfirmed = await run_open_meta(
                         self._executors,
                         _cwd_is_unconfirmed,
                         self.root,

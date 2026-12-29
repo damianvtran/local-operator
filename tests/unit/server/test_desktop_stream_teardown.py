@@ -110,8 +110,10 @@ async def _teardown(response: Any) -> dict[str, Any]:
     return opened
 
 
-async def test_cold_lookup_and_snapshot_encode_use_snapshot_workers(tmp_path, monkeypatch):
-    """The cold lookup flight and snapshot encoding run on snapshot workers."""
+async def test_cold_lookup_uses_meta_lane_and_snapshot_encode_uses_snapshot_workers(
+    tmp_path, monkeypatch
+):
+    """F4: the cold lookup rides the open-metadata lane; snapshot encode stays heavy."""
     import threading
 
     from local_operator.server.utils.executors import ServerExecutors
@@ -140,11 +142,68 @@ async def test_cold_lookup_and_snapshot_encode_use_snapshot_workers(tmp_path, mo
         try:
             frames = await _first_frames(response, 2)
             assert [f["type"] for f in frames] == ["open", "snapshot"]
-            assert called["lookup"].startswith("lop-io-snap")
+            assert called["lookup"].startswith("lop-io-meta")
             assert called["snapshot"].startswith("lop-io-snap")
         finally:
             await response.body_iterator.aclose()
     finally:
+        await pool.close()
+        lanes.shutdown()
+
+
+async def test_cold_locate_does_not_queue_behind_a_saturated_snapshot_pool(tmp_path, monkeypatch):
+    """F4 regression: saturating ``lop-io-snap`` must not delay a cold open's lookup.
+
+    Every snapshot worker is occupied (another session's page build); a cold
+    session still resolves its locate and builds its bridge promptly. The facade
+    build is stubbed to the cold-facade seam so the snapshot lane is touched ONLY
+    by the saturation blocker, proving the pool-level locate + cwd confirmation
+    hop runs on the open-metadata lane.
+    """
+    import threading
+
+    from local_operator.server.utils import desktop_sessions as module
+    from local_operator.server.utils.executors import ServerExecutors
+
+    lanes = ServerExecutors(snapshot_workers=1)
+    pool = DesktopSessions(tmp_path, executors=lanes)
+    called: dict[str, str] = {}
+    locate = pool._locate
+
+    def lookup(sid):
+        called["lookup"] = threading.current_thread().name
+        return locate(sid)
+
+    async def cold(*args, **kwargs):
+        return SimpleNamespace(
+            is_cold=False,
+            set_refresh_callback=lambda callback: None,
+            set_local_cwd_callback=lambda callback: None,
+            subscribe=lambda callback: lambda: None,
+            subscribe_frontend=lambda callback: SimpleNamespace(unsubscribe=lambda: None),
+            dispose=lambda: asyncio.sleep(0),
+        )
+
+    monkeypatch.setattr(pool, "_locate", lookup)
+    monkeypatch.setattr(module.AttachedSession, "cold", cold)
+    entered = threading.Event()
+    release = threading.Event()
+
+    def block_snapshot() -> None:
+        entered.set()
+        assert release.wait(timeout=10.0)
+
+    busy = lanes.snapshot.submit(block_snapshot)
+    try:
+        assert await asyncio.to_thread(entered.wait, 5.0)
+        sid = await pool.create(str(tmp_path))
+        async with asyncio.timeout(2.0):
+            async with pool.session(sid, read=True) as bridge:
+                assert bridge.remote is not None
+        assert called["lookup"].startswith("lop-io-meta")
+    finally:
+        release.set()
+        busy.result(timeout=5.0)
         await pool.close()
         lanes.shutdown()
 

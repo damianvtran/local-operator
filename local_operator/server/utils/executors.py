@@ -14,6 +14,10 @@ shutdown:
 * ``interactive`` (``lop-io-fast``): foreground HTTP handlers only.
 * ``background`` (``lop-io-bg``): periodic pollers and deferred boot warmups.
 * ``snapshot`` (``lop-io-snap``): heavy transcript/history snapshot reads.
+* ``meta`` (``lop-io-meta``): small cold-open metadata reads (session locate,
+  facade birth selection, fork instant, tail-live flag) that sit on the
+  first-frame path of every open; isolated from heavy parses so a busy
+  snapshot pool never queues an open behind another session's page build.
 * ``health`` (``lop-io-health``): the single-flight install identity read.
 * ``search`` (``lop-io-search``): conversation store search, isolated from
   interactive sidebar/history reads so search storms never starve them.
@@ -62,6 +66,15 @@ class ServerExecutors:
         # cold asks, stored title) plus frame encoding; 4 workers still prevent
         # self-queueing while halving GIL contention vs 8.
         snapshot_workers: int = 4,
+        # Cold-open metadata (session locate, birth selection, fork instant,
+        # tail-live flag) is milliseconds of marker/stat work on the first-frame
+        # path of EVERY open. It used to share ``snapshot`` with whole-journal
+        # parses and page builds, so one busy session could queue another
+        # session's open behind seconds of work (live v0.135.12 at host load
+        # ~600: locate_ms 16,267.8 while snapshot workers were saturated). Its
+        # own small lane, sized for concurrent opens, keeps those reads off
+        # both the loop and the heavy parse queue.
+        meta_workers: int = 4,
         search_workers: int = 2,
     ) -> None:
         interactive_count = (
@@ -71,6 +84,7 @@ class ServerExecutors:
         )
         background_count = max(1, int(background_workers))
         snapshot_count = max(1, int(snapshot_workers))
+        meta_count = max(1, int(meta_workers))
         search_count = max(1, int(search_workers))
 
         self.interactive = ThreadPoolExecutor(
@@ -84,6 +98,10 @@ class ServerExecutors:
         self.snapshot = ThreadPoolExecutor(
             max_workers=snapshot_count,
             thread_name_prefix="lop-io-snap",
+        )
+        self.meta = ThreadPoolExecutor(
+            max_workers=meta_count,
+            thread_name_prefix="lop-io-meta",
         )
         # A single lazy worker: probes join one read and should never queue
         # behind a burst of session work, even on the default executor.
@@ -106,7 +124,14 @@ class ServerExecutors:
                 return
             self._closed = True
         first_error: BaseException | None = None
-        for pool in (self.interactive, self.background, self.snapshot, self.health, self.search):
+        for pool in (
+            self.interactive,
+            self.background,
+            self.snapshot,
+            self.meta,
+            self.health,
+            self.search,
+        ):
             try:
                 pool.shutdown(wait=wait, cancel_futures=cancel_futures)
             except BaseException as exc:  # pragma: no cover - defensive teardown
@@ -199,6 +224,25 @@ async def run_snapshot(
     """Run heavy snapshot reads on the ``snapshot`` pool (fallback: ``to_thread``)."""
     executors = get_executors(target)
     pool = executors.snapshot if executors is not None else None
+    return await _run_on_pool(pool, fn, *args, **kwargs)
+
+
+async def run_open_meta(
+    target: Any,
+    fn: Callable[_P, _T],
+    *args: _P.args,
+    **kwargs: _P.kwargs,
+) -> _T:
+    """Run a latency-critical cold-open metadata read on the ``meta`` lane.
+
+    These reads (session locate, facade birth selection, fork instant, tail-live
+    flag) are short marker/stat work on the first-frame path of every open.
+    They must never queue on ``snapshot`` behind another session's whole-journal
+    parse or page build: live at host load ~600 a cold ``locate_ms`` was
+    16,267.8 ms while the shared snapshot pool was busy. Fallback: ``to_thread``.
+    """
+    executors = get_executors(target)
+    pool = executors.meta if executors is not None else None
     return await _run_on_pool(pool, fn, *args, **kwargs)
 
 

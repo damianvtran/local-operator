@@ -70,10 +70,10 @@ def make_bridge(tmp_path, monkeypatch):
         async def cold(*args: Any, **kwargs: Any) -> Any:
             return remote
 
-        async def birth(*args: Any) -> None:
+        async def birth(*args: Any, **kwargs: Any) -> None:
             return None
 
-        monkeypatch.setattr(module.open_io, "offload", birth)
+        monkeypatch.setattr(module, "run_open_meta", birth)
         monkeypatch.setattr(module.AttachedSession, "cold", cold)
         bridge = module.DesktopSessionBridge(tmp_path, SID, str(tmp_path))
         bridge.attention_task = asyncio.current_task()
