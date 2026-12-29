@@ -121,11 +121,6 @@ class CondensedPageCache:
             self.hits += 1
             return cached[0]
 
-    def get_meta(self, key: Any) -> CondensedPageMeta | None:
-        """Provenance stored with ``key``, if resident."""
-        with self._lock:
-            return self._meta.get(key)
-
     def append_candidate(self, request_key: Any) -> tuple[Any, CondensedPageMeta] | None:
         """Newest cached page of ``request_key`` carrying an append base.
 

@@ -6682,11 +6682,9 @@ class DesktopSessionBridge:
                 open_timing.offload_queue_s = timing_marks[0]
                 open_timing.history_worker_s = timing_marks[1] - (submitted_at + timing_marks[0])
                 open_timing.history_resume_s = max(0.0, resumed_at - timing_marks[1])
-            if result is previous:
-                # Unchanged witness: the cached page is already the answer.
-                result_size = None
-            elif (
-                result_size is not None
+            if (
+                result is not previous
+                and result_size is not None
                 and result.condensed_state == "indexed"
                 and result.source_is_plain is True
                 and result.source_signature is not None

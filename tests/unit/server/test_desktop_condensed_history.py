@@ -2244,3 +2244,48 @@ async def test_append_anchor_witness_mismatch_never_serves_stale_rows(
     assert calls, "a tampered witness must rebuild, not reuse the cached page"
     texts = _entry_texts(third)
     assert "Edited 2" in texts and "Answer 2" not in texts
+
+
+@pytest.mark.asyncio
+async def test_append_base_locate_is_bounded_on_large_journals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A tail-page cache miss never does an unbounded byte pass to find its anchor.
+
+    ``_append_base_for_page`` only accepts a suffix within
+    ``_TAIL_ANCHOR_MAX_SUFFIX_BYTES`` of EOF; when the oldest window run lies
+    beyond that bound it must answer ``None`` after one bounded locate, not
+    fall back to scanning the whole journal on every miss.
+    """
+    from local_operator.session import condensed_page_cache as condensed_cache
+    from local_operator.session import condensed_reader
+
+    condensed_cache.reset_condensed_page_cache()
+    sid = "c0de0000d001"
+    _make_dense_journal(tmp_path, sid, turns=6, tools_per_turn=2)
+    _index_session(tmp_path, sid)
+
+    bound = 1024
+    monkeypatch.setattr(condensed_reader, "_TAIL_ANCHOR_MAX_SUFFIX_BYTES", bound)
+    windows: list[int | None] = []
+    real_locate = condensed_reader._locate_cursor_row_in_bytes
+
+    def spy_locate(
+        handle: Any,
+        end_of_file: int,
+        cursor_id: str,
+        window: int | None,
+        *,
+        want_start: bool = False,
+    ) -> int | None:
+        windows.append(window)
+        return real_locate(handle, end_of_file, cursor_id, window, want_start=want_start)
+
+    monkeypatch.setattr(condensed_reader, "_locate_cursor_row_in_bytes", spy_locate)
+    bridge = DesktopSessionBridge(tmp_path, sid, str(tmp_path))
+    page = await bridge.history(condensed=True, limit=12, journal_order=True)
+    assert page["condensed_state"] == "indexed"
+    # The journal is much larger than the 1024-byte bound, so the oldest run's
+    # first row is outside it: exactly one bounded locate, and no unbounded one.
+    assert windows == [bound], windows
+    assert (tmp_path / "sessions" / sid / TRANSCRIPT_FILENAME).stat().st_size > bound

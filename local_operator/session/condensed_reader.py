@@ -96,6 +96,7 @@ from local_operator.session.transcript import (
     TranscriptEntry,
     _iter_complete_lines_backward,
     _locate_cursor_row,
+    _locate_cursor_row_in_bytes,
     _resolved_transcript_path,
     _tail_digest,
 )
@@ -234,7 +235,6 @@ class CondensedAppendAnchor:
     """
 
     source_signature: tuple[int, int, float]
-    covered_rows: int
     suffix_start: int
     size: int
     digest: bytes
@@ -1666,7 +1666,6 @@ def _append_base_for_page(
     journal: Path,
     *,
     runs: Sequence[CondensedRunSummary],
-    covered_rows: int,
     live_source: tuple[int, int, float],
 ) -> CondensedAppendBase | None:
     """Anchor the journal suffix covered by ``runs`` for a later append-only move.
@@ -1690,8 +1689,18 @@ def _append_base_for_page(
             st = os.fstat(handle.fileno())
             if (st.st_ino, st.st_size, st.st_mtime) != live_source:
                 return None
-            start = _locate_cursor_row(handle, size, runs[0].first_id, want_start=True)
-            if start is None or start >= size or size - start > _TAIL_ANCHOR_MAX_SUFFIX_BYTES:
+            # Bounded locate only: the anchor rejects any suffix larger than
+            # ``_TAIL_ANCHOR_MAX_SUFFIX_BYTES``, so an occurrence beyond that
+            # window can never yield a base. Never fall back to an unbounded
+            # pass over the whole journal here -- this runs on every cache miss.
+            start = _locate_cursor_row_in_bytes(
+                handle,
+                size,
+                runs[0].first_id,
+                _TAIL_ANCHOR_MAX_SUFFIX_BYTES,
+                want_start=True,
+            )
+            if start is None or start >= size:
                 return None
             handle.seek(start)
             suffix = handle.read(size - start)
@@ -1706,7 +1715,6 @@ def _append_base_for_page(
         runs=tuple(runs),
         anchor=CondensedAppendAnchor(
             source_signature=live_source,
-            covered_rows=covered_rows,
             suffix_start=start,
             size=size,
             digest=_tail_digest(suffix),
@@ -1720,17 +1728,23 @@ def _non_tail_normalization_is_noop(run: CondensedRunSummary, display_mode: str)
     Becoming a non-tail run only normalizes a trailing open segment's
     ``segment_key`` (``qg:`` -> ``seg:``) and closes its ``group.open`` flag.
     A summary with neither already projects identically in both positions, so
-    its cached wire projection can be reused verbatim.
+    its cached wire projection can be reused verbatim. ``display_mode`` matters
+    because a fresh non-tail projection drops any legacy ``segments_by_response``
+    override: reusing one under ``by-response`` would serve rows the full rebuild
+    falls back to ``by-turn`` for. Under ``by-turn`` only ``segments_by_turn`` is
+    read; under ``by-response`` a missing override falls back to it too.
     """
-    for segs in (run.segments_by_turn, run.segments_by_response):
-        if segs is None:
-            continue
-        for seg in segs:
-            grp = seg.group
-            if grp is not None and grp.get("open"):
-                return False
-            if seg.segment_key.startswith("qg:"):
-                return False
+    if display_mode == "by-response" and run.segments_by_response is not None:
+        return False
+    segs = run.segments_by_turn
+    if segs is None:
+        return True
+    for seg in segs:
+        grp = seg.group
+        if grp is not None and grp.get("open"):
+            return False
+        if seg.segment_key.startswith("qg:"):
+            return False
     return True
 
 
@@ -2440,7 +2454,6 @@ def _assemble_indexed_page(
     has_newer = selection.has_newer
     needs_refresh = selection.is_prefix
     appended_entries: dict[int, TranscriptEntry] = {}
-    total_covered_rows = selection.covered_rows
     cursor_seq = selection.cursor_seq
     target_seq = selection.target_seq
     # Deferred older runs (``condensed_window(defer_older_runs=True)``): ``runs``
@@ -2481,7 +2494,6 @@ def _assemble_indexed_page(
                 live_inode=live_inode,
                 live_size=live_size,
             )
-            total_covered_rows += len(suffix_entries)
             for s, e, bstart, bend in suffix_entries:
                 appended_entries[s] = e
                 node_ranges[s] = (e.id, bstart, bend)
@@ -3283,7 +3295,6 @@ def _assemble_indexed_page(
             append_out = _append_base_for_page(
                 journal,
                 runs=runs,
-                covered_rows=total_covered_rows,
                 live_source=live_source,
             )
         append_base_out.append(append_out)
