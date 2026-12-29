@@ -41,7 +41,7 @@ from local_operator.server.routes.desktop_sessions import (
 from local_operator.server.utils.desktop_auth import DesktopAuth
 from local_operator.server.utils.desktop_commands import command_catalogue
 from local_operator.server.utils.desktop_sessions import facade_of
-from local_operator.server.utils.executors import run_interactive
+from local_operator.server.utils.executors import get_executors, run_interactive
 from local_operator.server.utils.lazy_import import import_off_loop
 from local_operator.slash_commands import slash_command_for
 from local_operator.stat_cache import StatFileCache, StatSig, clone_json, stat_sig
@@ -59,6 +59,10 @@ _CONFIG_VALUES_CACHE: StatFileCache[dict[str, Any]] = StatFileCache(maxsize=16)
 _CATALOGUE_SNAPSHOT_LOCK = threading.RLock()
 _CATALOGUE_SNAPSHOT_MAX = 16
 _CATALOGUE_SNAPSHOTS: OrderedDict[Any, tuple[tuple[Any, ...], bool]] = OrderedDict()
+# Single-flight guard for background ``metered_spend_hourly`` rollup warmup
+# triggered by ``GET /v1/desktop/usage?live=true``, keyed by resolved DB path.
+_ANALYTICS_SWEEP_LOCK = threading.Lock()
+_ANALYTICS_SWEEP_IN_FLIGHT: set[str] = set()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -867,29 +871,179 @@ def _usage_result(reports: list[Any], *, live: bool) -> dict[str, Any]:
     return {"reports": rows, "source": "live" if live else "cached", "fetched_at": now}
 
 
+def _resolve_analytics_db_path(auth: DesktopAuth) -> pathlib.Path:
+    cfg = getattr(auth, "config_dir", None)
+    if cfg:
+        return pathlib.Path(cfg) / "analytics.db"
+    from local_operator.paths import config_dir as default_config_dir
+
+    return default_config_dir() / "analytics.db"
+
+
+def _analytics_watermark_behind(db_path: pathlib.Path) -> bool:
+    """Cheap read-only check whether ``metered_spend_hourly`` lags ``calls``."""
+    conn: sqlite3.Connection | None = None
+    try:
+        uri = f"{db_path.resolve().as_uri()}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=0.25)
+        conn.execute("PRAGMA query_only = ON")
+        conn.execute("PRAGMA busy_timeout = 250")
+        max_row = conn.execute("SELECT MAX(id) FROM calls").fetchone()
+        if max_row is None or max_row[0] is None:
+            return False
+        max_id = int(max_row[0])
+        try:
+            meta_rows = conn.execute(
+                "SELECT key, value FROM metered_spend_meta "
+                "WHERE key IN ('watermark_id', 'schema_v')"
+            ).fetchall()
+        except sqlite3.OperationalError:
+            # Legacy database without ``metered_spend_meta``: needs migration + sweep.
+            return True
+        meta = {str(k): str(v) for k, v in meta_rows}
+        schema_v = meta.get("schema_v")
+        if schema_v is not None and schema_v != "1":
+            return False
+        watermark = int(meta.get("watermark_id", "0") or 0)
+        return max_id > watermark
+    except Exception:  # noqa: BLE001 — unreadable DB skips background warmup
+        return False
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def _schedule_metered_spend_sweep(request: Request, db_path: pathlib.Path) -> bool:
+    """Schedule a non-blocking single-flight ``metered_spend_hourly`` sweep on
+    ``executors.background`` so large ledgers catch up automatically without
+    ever blocking ``GET /v1/desktop/usage`` responses.
+    """
+    try:
+        key = str(db_path.resolve())
+    except OSError:
+        key = str(db_path)
+    with _ANALYTICS_SWEEP_LOCK:
+        if key in _ANALYTICS_SWEEP_IN_FLIGHT:
+            return False
+        _ANALYTICS_SWEEP_IN_FLIGHT.add(key)
+
+    def _run_sweep() -> None:
+        try:
+            if not db_path.is_file() or not _analytics_watermark_behind(db_path):
+                return
+            from local_operator.analytics.store import AnalyticsStore
+
+            store = AnalyticsStore(db_path)
+            try:
+                store.sweep_metered_spend_hourly(batch_rows=50_000, max_batches=10)
+            finally:
+                store.close()
+        except Exception:  # noqa: BLE001 — best-effort background warmup
+            pass
+        finally:
+            with _ANALYTICS_SWEEP_LOCK:
+                _ANALYTICS_SWEEP_IN_FLIGHT.discard(key)
+
+    executors = get_executors(request.app)
+    if executors is not None and not executors.closed:
+        try:
+            executors.background.submit(_run_sweep)
+            return True
+        except RuntimeError:
+            with _ANALYTICS_SWEEP_LOCK:
+                _ANALYTICS_SWEEP_IN_FLIGHT.discard(key)
+            return False
+    try:
+        loop = asyncio.get_running_loop()
+        loop.run_in_executor(None, _run_sweep)
+        return True
+    except RuntimeError:
+        with _ANALYTICS_SWEEP_LOCK:
+            _ANALYTICS_SWEEP_IN_FLIGHT.discard(key)
+        return False
+
+
 @router.get("/v1/desktop/usage", response_model=CRUDResponse[UsageReports])
 async def usage(
+    request: Request,
     provider: str | None = Query(default=None, max_length=64),
     live: bool = False,
     refresh: bool = False,
     auth: DesktopAuth = Depends(get_desktop_auth),
 ):
-    controller = auth.controller()
+    if not live:
+
+        def _read_cached() -> dict[str, Any]:
+            controller = auth.controller()
+            try:
+                if provider and controller.provider(provider) is None:
+                    raise HTTPException(422, _wd.unknown_provider().envelope())
+                if refresh:
+                    raise HTTPException(422, _wd.refresh_requires_live().envelope())
+                reports = controller.cached_usage_reports(provider)
+                result = _usage_result(reports, live=False)
+                if provider is None and any(row.provider == "google-ai-ultra" for row in reports):
+                    result["probe_available"] = any(
+                        target not in PASSIVE_USAGE_PROVIDERS
+                        for target in controller.usage_reportable_providers()
+                    )
+                return result
+            finally:
+                controller.close()
+
+        return reply(await run_interactive(request.app, _read_cached))
+
+    def _prepare_live() -> tuple[Any, list[str] | None, list[str] | None, pathlib.Path | None]:
+        controller = auth.controller()
+        try:
+            if provider and controller.provider(provider) is None:
+                raise HTTPException(422, _wd.unknown_provider().envelope())
+            reportable: list[str] | None = None
+            targets: list[str] | None
+            if provider:
+                targets = [provider]
+            else:
+                reportable_fn = getattr(controller, "usage_reportable_providers", None)
+                if callable(reportable_fn) and not getattr(
+                    controller, "_persisted_usage_only", False
+                ):
+                    raw_reportable: Any = reportable_fn()
+                    reportable = list(raw_reportable)
+                    dedupe_fn = getattr(controller, "_dedupe_targets", None)
+                    raw_targets: Any = dedupe_fn(reportable) if callable(dedupe_fn) else reportable
+                    targets = list(raw_targets)
+                else:
+                    resolve_fn = getattr(controller, "resolve_usage_targets", None)
+                    if callable(resolve_fn):
+                        raw_resolved: Any = resolve_fn(None)
+                        targets = list(raw_resolved)
+                    else:
+                        targets = None
+            analytics_db = _resolve_analytics_db_path(auth)
+            sweep_target = analytics_db if analytics_db.is_file() else None
+            return controller, targets, reportable, sweep_target
+        except BaseException:
+            controller.close()
+            raise
+
+    controller, targets, reportable, sweep_target = await run_interactive(
+        request.app, _prepare_live
+    )
     try:
-        if provider and controller.provider(provider) is None:
-            raise HTTPException(422, _wd.unknown_provider().envelope())
-        if refresh and not live:
-            raise HTTPException(422, _wd.refresh_requires_live().envelope())
-        reports = (
-            await controller.fetch_usage([provider] if provider else None, force_refresh=refresh)
-            if live
-            else controller.cached_usage_reports(provider)
-        )
-        result = _usage_result(reports, live=live)
+        if sweep_target is not None:
+            _schedule_metered_spend_sweep(request, sweep_target)
+        if targets is not None and len(targets) == 0:
+            reports = []
+        else:
+            reports = await controller.fetch_usage(targets, force_refresh=refresh)
+        result = _usage_result(reports, live=True)
         if provider is None and any(row.provider == "google-ai-ultra" for row in reports):
+            if reportable is None:
+                reportable = await run_interactive(
+                    request.app, controller.usage_reportable_providers
+                )
             result["probe_available"] = any(
-                target not in PASSIVE_USAGE_PROVIDERS
-                for target in controller.usage_reportable_providers()
+                target not in PASSIVE_USAGE_PROVIDERS for target in reportable
             )
         return reply(result)
     finally:

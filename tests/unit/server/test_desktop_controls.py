@@ -3,6 +3,7 @@
 import asyncio
 import dataclasses
 import json
+import time
 from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any
@@ -144,15 +145,30 @@ async def desktop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         await app.state.desktop_auth.close()
 
 
-async def wait_for_state(client: AsyncClient, operation_id: str, *states: str) -> dict[str, Any]:
-    # The host publishes state on event-loop turns. Do not turn this into a
-    # sleep calibrated to one developer's machine; the bound only catches hangs.
-    for _ in range(1000):
+async def wait_for_state(
+    client: AsyncClient, operation_id: str, *states: str, timeout_s: float = 10.0
+) -> dict[str, Any]:
+    # Pure event-loop transitions finish within a few turns, so yield with
+    # ``sleep(0)`` first for 0 ms latency. Finishing login also awaits
+    # ``asyncio.to_thread(apply_desktop_login_defaults, ...)`` before setting
+    # ``succeeded``; with async FastAPI dependencies (zero AnyIO threadpool
+    # hops), a tight ``sleep(0)`` loop can burn 1,000 iterations in ~150-250 ms
+    # and starve that worker thread on loaded CI runners, so back off to short
+    # 5 ms sleeps up to ``timeout_s``.
+    deadline = time.monotonic() + timeout_s
+    last_state: Any = None
+    turns = 0
+    while True:
         data = (await client.get(f"/v1/auth/operations/{operation_id}")).json()["result"]
-        if data["state"] in states:
+        last_state = data.get("state")
+        if last_state in states:
             return data
-        await asyncio.sleep(0)
-    pytest.fail(f"Login did not reach {states}")
+        if time.monotonic() >= deadline:
+            pytest.fail(
+                f"Login did not reach {states} within {timeout_s:.1f}s (last_state={last_state!r})"
+            )
+        turns += 1
+        await asyncio.sleep(0 if turns <= 5 else 0.005)
 
 
 async def test_desktop_token_origin_and_unconfigured_fail_closed(desktop, monkeypatch):

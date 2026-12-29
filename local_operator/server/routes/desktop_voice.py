@@ -1639,7 +1639,7 @@ def _socket_request(websocket: WebSocket) -> Request:
     return Request({**websocket.scope, "type": "http", "method": "GET"})
 
 
-def _socket_admitted(websocket: WebSocket) -> bool:
+async def _socket_admitted(websocket: WebSocket) -> bool:
     """The desktop plane's handshake rules, applied to a WebSocket upgrade.
 
     ``HostAdmissionMiddleware`` and the router dependency both skip WebSocket
@@ -1654,7 +1654,7 @@ def _socket_admitted(websocket: WebSocket) -> bool:
     if not host_is_acceptable(websocket.headers.get("host"), announced[0] if announced else None):
         return False
     try:
-        require_desktop(_socket_request(websocket))
+        await require_desktop(_socket_request(websocket))
     except HTTPException:
         return False
     return True
@@ -2566,7 +2566,7 @@ async def voice_live(websocket: WebSocket) -> None:
     """
     from local_operator.stt import radient_live
 
-    if not _socket_admitted(websocket):
+    if not await _socket_admitted(websocket):
         await websocket.close(code=1008)  # before accept: the client sees HTTP 403
         return
     app = websocket.app

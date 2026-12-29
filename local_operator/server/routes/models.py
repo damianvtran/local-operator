@@ -211,12 +211,12 @@ async def list_providers(
         # removes account evidence, not access to the public catalogue.
         provider_auth_store = None
         try:
-            require_desktop(request)
+            await require_desktop(request)
         except HTTPException:
             pass
         else:
             provider_auth_store = (
-                await get_desktop_auth(request, get_config_manager(request))
+                await get_desktop_auth(request, await get_config_manager(request))
             ).store
         # The same URL can return a private, account-derived suggestion.
         response.headers["Cache-Control"] = "private, no-store"

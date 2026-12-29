@@ -384,7 +384,7 @@ class SignResponse(BaseModel):
     exp: int
 
 
-def _require_sign_auth(request: Request) -> None:
+async def _require_sign_auth(request: Request) -> None:
     """The sign endpoint's door: the local access token OR the desktop bearer.
 
     Token first -- it is the Phase A credential any surface reads from the
@@ -398,7 +398,7 @@ def _require_sign_auth(request: Request) -> None:
     if supplied and local_tokens.process_keys().token_status(supplied) == "valid":
         return
     try:
-        require_desktop(request)
+        await require_desktop(request)
     except HTTPException as exc:
         raise HTTPException(401, _wf.sign_auth().envelope()) from exc
 

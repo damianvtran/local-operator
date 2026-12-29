@@ -53,10 +53,11 @@ logger = logging.getLogger("local_operator.gc_policy")
 
 #: Target CPython cyclic-GC thresholds for long-lived server/runtime/relay
 #: processes. Reference counting still frees acyclic objects immediately; raising
-#: Gen-1/Gen-2 thresholds from the defaults (``(2000, 10, 10)`` on 3.14+,
-#: ``(700, 10, 10)`` on 3.12-3.13) cuts full-heap Gen-2 sweeps 5x-10x without
-#: leaking true cycles.
-SERVE_GC_THRESHOLDS: tuple[int, int, int] = (2000, 20, 50)
+#: Gen-0 (25x above CPython 3.14's default ``2000``) alongside Gen-1/Gen-2
+#: thresholds from the defaults (``(2000, 10, 10)`` on 3.14+, ``(700, 10, 10)``
+#: on 3.12-3.13) lets refcounting reclaim short-lived request/JSON transients
+#: before cyclic GC wakes up while still collecting true cycles cleanly.
+SERVE_GC_THRESHOLDS: tuple[int, int, int] = (50_000, 50, 50)
 
 #: Log a diagnostic WARNING when any single cyclic-GC pause reaches this many
 #: milliseconds so future heap regressions surface with ground-truth telemetry.
@@ -103,7 +104,7 @@ def tune_serve_gc(
     force: bool = False,
     slow_pause_ms: float = SLOW_GC_PAUSE_MS,
 ) -> bool:
-    """Raise Gen-1/Gen-2 GC thresholds and install the slow-GC pause logger.
+    """Raise Gen-0/Gen-1/Gen-2 GC thresholds and install the slow-GC pause logger.
 
     Idempotent per process (compared by PID so forked children re-apply safely).
     Never lowers caller-configured higher thresholds and never re-enables a
@@ -144,12 +145,13 @@ def freeze_startup_heap(*, force: bool = False) -> bool:
     """Move the objects currently alive to the permanent generation and tune GC.
 
     Runs one full collection first, then ``gc.freeze()``, then installs
-    :func:`tune_serve_gc` (raised Gen-1/Gen-2 thresholds and slow-GC pause
-    warnings) so long-lived server, runtime, and relay processes avoid frequent
-    full-heap sweeps. Returns ``True`` when the freeze actually ran, ``False``
-    when it had already run in this process (or was skipped). Never raises: a
-    collector failure must not fail a process boot; the failure is logged at
-    warning level and the process continues with the default collector.
+    :func:`tune_serve_gc` (raised Gen-0/Gen-1/Gen-2 thresholds and slow-GC pause
+    warnings) so long-lived server, runtime, and relay processes let refcounting
+    reclaim short-lived transients and avoid frequent full-heap sweeps. Returns
+    ``True`` when the freeze actually ran, ``False`` when it had already run in
+    this process (or was skipped). Never raises: a collector failure must not
+    fail a process boot; the failure is logged at warning level and the process
+    continues with the default collector.
 
     Args:
         force: run even if this process already froze its startup heap. Tests

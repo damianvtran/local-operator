@@ -9,35 +9,37 @@ from local_operator.providers.auth_store import AuthStore
 from local_operator.scheduler_service import SchedulerService
 from local_operator.server.utils.event_broker import EventBroker
 
-# Dependency functions to inject managers into route handlers
+# Dependency functions to inject managers into route handlers.
+# All pure in-memory app.state getters are ``async def`` so FastAPI resolves
+# them directly on the event loop without hopping through AnyIO's threadpool.
 
 
-def get_config_manager(request: Request) -> ConfigManager:
+async def get_config_manager(request: Request) -> ConfigManager:
     """Get the config manager from the application state."""
     return request.app.state.config_manager
 
 
-def get_agent_registry(request: Request) -> AgentRegistry:
+async def get_agent_registry(request: Request) -> AgentRegistry:
     """Get the agent registry from the application state."""
     return request.app.state.agent_registry
 
 
-def get_job_manager(request: Request) -> JobManager:
+async def get_job_manager(request: Request) -> JobManager:
     """Get the job manager from the application state."""
     return request.app.state.job_manager
 
 
-def get_event_broker(request: Request) -> EventBroker:
+async def get_event_broker(request: Request) -> EventBroker:
     """Get the SSE event broker from the application state."""
     return request.app.state.event_broker
 
 
-def get_env_config(request: Request) -> EnvConfig:
+async def get_env_config(request: Request) -> EnvConfig:
     """Get the environment configuration from the application state."""
     return request.app.state.env_config
 
 
-def get_scheduler_service(request: Request) -> SchedulerService:
+async def get_scheduler_service(request: Request) -> SchedulerService:
     """Get the scheduler service from the application state."""
     return request.app.state.scheduler_service
 
@@ -61,7 +63,7 @@ async def get_provider_auth_store(
     # of the environment here is how this dependency would quietly stay shut
     # on a claimed daemon.
     if desktop_posture().enabled:
-        require_desktop(request)
+        await require_desktop(request)
     # Passed explicitly: `get_desktop_auth` is invoked as a plain function here,
     # so its own `Depends(...)` defaults would arrive as `Depends` objects
     # rather than resolving themselves.
@@ -72,8 +74,8 @@ async def get_radient_client(request: Request) -> RadientClient:
     """Use canonical credential precedence without duplicating a refresh store."""
     from local_operator.providers.radient_credentials import resolve_radient_credential
 
-    config_manager = get_config_manager(request)
-    env_config = get_env_config(request)
+    config_manager = await get_config_manager(request)
+    env_config = await get_env_config(request)
     store = await get_provider_auth_store(request)
     api_key = await resolve_radient_credential(
         config_manager.config_dir, env_config.radient_api_base_url, store=store

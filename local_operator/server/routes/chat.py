@@ -628,7 +628,7 @@ def _read_edit_workspace_file(workspace: str | None, file_path: str) -> tuple[Fi
         raise HTTPException(status_code=500, detail="Error reading file")
 
 
-def _edit_caller_is_unauthenticated_managed(http_request: Request) -> bool:
+async def _edit_caller_is_unauthenticated_managed(http_request: Request) -> bool:
     """Whether this inline-edit call is the managed-mode, bearer-less exception.
 
     ``POST /v1/chat/agents/{agent_id}/edit`` is the one ``/v1/chat*`` route the
@@ -653,7 +653,7 @@ def _edit_caller_is_unauthenticated_managed(http_request: Request) -> bool:
     if not desktop_posture().enabled:
         return False
     try:
-        require_desktop(http_request)
+        await require_desktop(http_request)
         return False
     except HTTPException:
         pass
@@ -741,7 +741,7 @@ async def edit_file_with_agent(
     """
     # Decided before the agent lookup so a refused caller learns nothing, not
     # even whether the agent id exists.
-    unauthenticated = _edit_caller_is_unauthenticated_managed(http_request)
+    unauthenticated = await _edit_caller_is_unauthenticated_managed(http_request)
     if unauthenticated and request.file_content is None:
         # Without a buffer the route reads the file from the agent's workspace;
         # the renderer always sends its buffer, so only a caller probing for

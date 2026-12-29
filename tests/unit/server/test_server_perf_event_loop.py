@@ -389,6 +389,7 @@ def test_mac_libproc_lookup_hint_lru_size_and_defers_self_pid() -> None:
     lookup._local = threading.local()
 
     self_pid = os.getpid()
+    ppid = os.getppid()
     other_pid = self_pid + 1000
     target_pair = (
         pc.normalize_endpoint("127.0.0.1", 51000),
@@ -406,8 +407,10 @@ def test_mac_libproc_lookup_hint_lru_size_and_defers_self_pid() -> None:
     lookup._pid_tcp_pairs = fake_pairs  # type: ignore[method-assign]
     uids = lookup.owner_uids([target_pair])
     assert uids == [lookup._uid]
-    # Because other_pid matched, os.getpid() was deferred and never walked at all!
-    assert walked == [other_pid]
+    # Parent pid (when > 1) is prioritized first; os.getpid() is deferred and
+    # never walked because other_pid matched first.
+    expected_prefix = [ppid] if ppid > 1 and ppid != self_pid else []
+    assert walked == [*expected_prefix, other_pid]
 
     # When no other pid matches, os.getpid() IS walked as the final fallback.
     walked.clear()
@@ -421,7 +424,7 @@ def test_mac_libproc_lookup_hint_lru_size_and_defers_self_pid() -> None:
     lookup._pid_tcp_pairs = fake_pairs_self_only  # type: ignore[method-assign]
     uids_self = lookup.owner_uids([target_pair])
     assert uids_self == [lookup._uid]
-    assert walked == [other_pid, self_pid]
+    assert walked == [*expected_prefix, other_pid, self_pid]
 
 
 def test_off_loop_crud_json_encoding_matches_fastapi_byte_for_byte() -> None:

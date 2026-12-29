@@ -28,7 +28,6 @@ from local_operator.harness_import.types import (
     display_sessions,
     display_sources,
 )
-from local_operator.server.dependencies import get_config_manager
 from local_operator.server.desktop import require_desktop
 from local_operator.server.models.schemas import CRUDResponse
 
@@ -124,7 +123,7 @@ def service_for_app(app: FastAPI, config: Path) -> HarnessImportService:
 
 
 def service_for(request: Request) -> HarnessImportService:
-    return service_for_app(request.app, get_config_manager(request).config_dir)
+    return service_for_app(request.app, request.app.state.config_manager.config_dir)
 
 
 @router.get("/sources")

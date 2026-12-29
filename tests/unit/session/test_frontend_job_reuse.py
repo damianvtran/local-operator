@@ -14,18 +14,28 @@ AGENTS.md "Timing, flakes": no wall-clock bound appears here.
 
 from __future__ import annotations
 
+import gc
+import json
+from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
+import pytest
+
+from local_operator.harness.types import Usage
 from local_operator.session import frontend_state as module
+from local_operator.session.attached import AttachedSession
 from local_operator.session.frontend_state import (
     FrontendSessionState,
     FrontendStateStore,
+    FrontendSync,
     FrontendUpdate,
     JobState,
     SnapshotJobs,
     SnapshotSubagentComms,
+    sync_wire_payload,
 )
+from local_operator.session.roster_sidecar import SUBAGENT_ROSTER_SIDECAR
 
 
 def _row(job_id: str, **fields: Any) -> dict[str, Any]:
@@ -274,13 +284,195 @@ def test_the_jobs_facade_redetaches_only_rows_whose_canonical_object_moved() -> 
     store.apply_update(_delta(store, jobs=roster))
     with patch.object(module, "_public_job", wraps=module._public_job) as detach:
         jobs.replace(store._state.jobs)
-    assert detach.call_count == 1
+    # Canonical frozen rows are stored directly without eager _public_job copies;
+    # detachment happens lazily per read in get()/list().
+    assert detach.call_count == 0
+    assert [row is canonical for row, canonical in zip(jobs._values, store._state.jobs)] == [
+        True,
+        True,
+        True,
+    ]
     # Callers still get their own detached copy per read, and the moved row's
     # new content.
     first, second = jobs.get("c0"), jobs.get("c0")
     assert first is not None and second is not None and first is not second
     moved = jobs.get("c1")
     assert moved is not None and moved.result_text == "moved"
+
+
+def test_snapshot_jobs_freezes_unfrozen_inputs_and_isolates_external_mutation() -> None:
+    raw = JobState(
+        id="raw-1",
+        type="task",
+        label="initial",
+        usage=Usage(provider="anthropic", model_id="claude", input_tokens=42),
+        launch_prompts={"m1": "hello"},
+    )
+    jobs = SnapshotJobs([raw])
+    # Mutating the original unfrozen JobState's nested dicts cannot poison _values.
+    raw.launch_prompts["m1"] = "mutated"
+    fetched = jobs.get("raw-1")
+    assert fetched is not None
+    assert fetched.launch_prompts == {"m1": "hello"}
+    # Backwards-compat shims stay harmless no-ops.
+    assert SnapshotJobs.detach([raw]) == {}
+    jobs.prime({})
+
+
+@pytest.mark.asyncio
+async def test_cold_attached_session_retains_single_job_state_copy_per_job(tmp_path: Path) -> None:
+    """AttachedSession.cold must retain 1x canonical JobState objects, not 3x."""
+    for sid, count in (("s-a", 12), ("s-b", 15)):
+        sdir = tmp_path / "sessions" / sid
+        sdir.mkdir(parents=True)
+        sidecar = {
+            "version": 1,
+            "generation": 1,
+            "jobs": [
+                {
+                    **_row(f"{sid}-{i}"),
+                    "usage": {
+                        "provider": "anthropic",
+                        "model_id": "claude-opus-4-6",
+                        "input_tokens": 1000 + i,
+                        "context_tokens": 2000 + i,
+                        "cost_components": [
+                            {
+                                "provider": "anthropic",
+                                "model_id": "claude-opus-4-6",
+                                "input_tokens": 500,
+                            },
+                            {
+                                "provider": "anthropic",
+                                "model_id": "claude-opus-4-6",
+                                "input_tokens": 500,
+                            },
+                        ],
+                    },
+                }
+                for i in range(count)
+            ],
+            "records": [],
+        }
+        (sdir / SUBAGENT_ROSTER_SIDECAR).write_text(json.dumps(sidecar), encoding="utf-8")
+
+    async def never() -> Any:
+        raise AssertionError("no takeover expected")
+
+    gc.collect()
+    baseline = {id(obj) for obj in gc.get_objects() if isinstance(obj, JobState)}
+
+    first = await AttachedSession.cold(
+        "s-a", config_dir=tmp_path, cwd=str(tmp_path), takeover_factory=never, surface="desktop"
+    )
+    second = await AttachedSession.cold(
+        "s-b", config_dir=tmp_path, cwd=str(tmp_path), takeover_factory=never, surface="desktop"
+    )
+    gc.collect()
+
+    assert first._frontend_store is not None and second._frontend_store is not None
+    for facade in (first, second):
+        assert facade._frontend_store is not None
+        canonical = facade._frontend_store._state.jobs
+        assert len(facade.jobs._values) == len(canonical)
+        assert all(a is b for a, b in zip(facade.jobs._values, canonical, strict=True))
+        assert all(facade._subagent_comms._node_sources[job.id][0] is job for job in canonical)
+
+    retained = [
+        obj for obj in gc.get_objects() if isinstance(obj, JobState) and id(obj) not in baseline
+    ]
+    assert len(retained) == 12 + 15
+
+
+def test_sync_wire_payload_desktop_skips_usage_folding_while_tui_keeps_full_usage() -> None:
+    usage = Usage(
+        provider="anthropic",
+        model_id="claude-opus-4-6",
+        input_tokens=4000,
+        context_tokens=9000,
+        cost_components=[
+            Usage(provider="anthropic", model_id="claude-opus-4-6", input_tokens=1500),
+            Usage(provider="anthropic", model_id="claude-opus-4-6", input_tokens=2500),
+        ],
+    )
+    state = FrontendSessionState(
+        session_id="s-wire",
+        epoch="e1",
+        jobs=[
+            JobState(
+                id="j1",
+                type="task",
+                status="completed",
+                usage=usage,
+                descendant_usage=[
+                    module.FrontendUsage(
+                        provider="anthropic", model_id="claude-sonnet-4-6", input_tokens=300
+                    ),
+                    module.FrontendUsage(
+                        provider="anthropic", model_id="claude-sonnet-4-6", input_tokens=700
+                    ),
+                ],
+            )
+        ],
+    )
+    store = FrontendStateStore(state)
+    sync = FrontendSync(epoch="e1", sequence=0, snapshot=store.state)
+
+    with patch.object(
+        module, "_fold_job_usage_in_place", wraps=module._fold_job_usage_in_place
+    ) as fold:
+        desktop_payload = sync_wire_payload(sync, desktop=True)
+        assert fold.call_count == 0
+
+        tui_payload = sync_wire_payload(sync, desktop=False)
+        assert fold.call_count == 1
+
+    desktop_row = desktop_payload["snapshot"]["jobs"][0]
+    assert desktop_row["usage"]["context_tokens"] == 9000
+    assert desktop_row["usage"]["input_tokens"] == 4000
+    assert desktop_row["usage"]["cost_components"] == []
+    assert desktop_row["descendant_usage"] == []
+
+    # TUI/runtime socket framing (desktop=False) still folds and retains receipts.
+    tui_row = tui_payload["snapshot"]["jobs"][0]
+    assert len(tui_row["usage"]["cost_components"]) == 1
+    assert tui_row["usage"]["cost_components"][0]["input_tokens"] == 4000
+    assert len(tui_row["descendant_usage"]) == 1
+    assert tui_row["descendant_usage"][0]["input_tokens"] == 1000
+
+
+def test_replace_and_notify_skips_snapshot_dump_without_subscribers() -> None:
+    store = _store(4)
+    replacement = FrontendSessionState(
+        session_id="parent",
+        epoch="owner",
+        sequence=store._state.sequence + 5,
+        jobs=[JobState(**_row(f"c{i}")) for i in range(4)],
+    )
+    with patch.object(store, "_fan_out_snapshot", wraps=store._fan_out_snapshot) as fanout:
+        store.replace_and_notify(replacement)
+    assert fanout.call_count == 0
+    assert store._state.sequence == replacement.sequence
+
+
+def test_mutate_and_apply_update_avoid_redundant_roster_refreeze() -> None:
+    store = _store(6)
+    canonical_jobs = store._state.jobs
+    assert type(canonical_jobs) is module._FrozenSequence
+
+    # Scalar mutation preserves the exact _FrozenSequence object (no re-wrap).
+    store.mutate(streaming=True)
+    assert store._state.jobs is canonical_jobs
+
+    # Single-job mutation freezes only the changed row, never walking unchanged rows.
+    changed = list(canonical_jobs)
+    changed[0] = changed[0].model_copy(update={"result_text": "updated"})
+    with patch.object(module, "_freeze_job", wraps=module._freeze_job) as freeze_job:
+        update = store.mutate(jobs=changed)
+    assert update is not None
+    assert freeze_job.call_count == 1
+    assert type(store._state.jobs) is module._FrozenSequence
+    assert all(a is b for a, b in zip(store._state.jobs[1:], canonical_jobs[1:], strict=True))
 
 
 def test_the_comms_facade_reuses_a_node_only_when_it_reads_no_disk() -> None:
