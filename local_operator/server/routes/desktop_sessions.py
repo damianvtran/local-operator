@@ -2872,7 +2872,7 @@ async def _queue_cold_first_prompt(
         session_id=session_id,
         command_ids=[body.request_id],
     )
-    logger.info(
+    logger.warning(
         "desktop message %s queued inbox-first for cold/not-ready session %s",
         body.request_id,
         session_id,
@@ -3022,10 +3022,11 @@ async def _queue_or_refuse(
                 session_id=session_id,
                 command_ids=[body.request_id],
             )
-        logger.info(
-            "desktop message %s queued for booting/transition session %s",
+        logger.warning(
+            "desktop message %s queued for booting/transition session %s (receipt %s)",
             body.request_id,
             session_id,
+            SPOOL_RECEIPT_PROMPT,
         )
         return {
             "status": "queued",
@@ -3034,11 +3035,12 @@ async def _queue_or_refuse(
             "detail": SPOOL_RECEIPT_PROMPT,
         }
 
-    logger.info(
-        "desktop message %s queued for busy session %s (owner pid %s)",
+    logger.warning(
+        "desktop message %s queued for busy session %s (owner pid %s, receipt %s)",
         body.request_id,
         session_id,
         getattr(owner, "pid", "?"),
+        SPOOL_RECEIPT_LIVE,
     )
     return {
         "status": "queued",
