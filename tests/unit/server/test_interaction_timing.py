@@ -80,3 +80,47 @@ async def test_timing_is_redacted_off_loop_and_once_per_interaction(tmp_path, mo
         ("switch", 200),
         ("switch", 499),
     ]
+
+
+@pytest.mark.asyncio
+async def test_annotate_merges_bounded_scalars_into_the_tracked_row(tmp_path, monkeypatch):
+    monkeypatch.setattr(timing, "log_dir", lambda: tmp_path)
+    base = "/v1/desktop/sessions"
+
+    async def app(scope, receive, send):
+        if scope["type"] == "lifespan":
+            return
+        timing.annotate(None, {"ignored": 1})
+        timing.annotate(
+            scope,
+            {
+                "session": "s-1",
+                "open_ms": 512.34,
+                "chars": 42,
+                "nan": float("nan"),
+                "inf": float("inf"),
+                "flag": True,
+                "too_long": "x" * 200,
+            },
+        )
+        await send({"type": "http.response.start", "status": 200})
+        timing.painted(scope)
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    middleware = timing.InteractionTiming(app)
+    route = base + "/{session_id}/events"
+    scope = {
+        "type": "http",
+        "path": route.replace("{session_id}", "s-1"),
+        "route": SimpleNamespace(path=route),
+        "query_string": b"open_frame=1",
+        "method": "GET",
+    }
+    await middleware(scope, AsyncMock(), AsyncMock())
+    await middleware({"type": "lifespan"}, AsyncMock(), AsyncMock())
+    [row] = [json.loads(line) for line in (tmp_path / timing.LOG_NAME).read_text().splitlines()]
+    assert row["op"] == "switch" and row["status"] == 200
+    assert set(row) == {"op", "ms", "status", "at", "session", "open_ms", "chars"}
+    assert row["session"] == "s-1"
+    assert row["open_ms"] == 512.3
+    assert row["chars"] == 42

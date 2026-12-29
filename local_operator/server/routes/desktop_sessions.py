@@ -9443,21 +9443,24 @@ def _sse_data(frame: Any) -> str:
 OPEN_SLOW_THRESHOLD_S: Final[float] = 0.3
 
 
-def _log_slow_open(session_id: str, timing: OpenFrameTiming, now: float) -> None:
-    """Emit the ``[open-slow]`` stage breakdown when the open crossed the threshold.
+def _slow_open_fields(
+    session_id: str, timing: OpenFrameTiming, now: float
+) -> dict[str, Any] | None:
+    """The ``[open-slow]`` stage breakdown, or ``None`` when the open was fast.
 
-    Stages are milliseconds; ``-1.0`` marks a stage that did not run on this
-    open. ``preheader_ms`` is route entry -> response start (gate waits, pool
-    acquire, cold facade build, read-attach grace), ``pool_queue_ms`` is the
-    wait for a ``_snapshot_pool`` worker to start the wire build,
-    ``attention_ms``/``history_ms`` are the parallel snapshot reads,
-    ``rest_ms`` is the snapshot total less the longer of those two (capture,
-    wire build, overhead), ``gen_snapshot_ms`` is generator start -> snapshot
-    frame built, and ``encode_ms`` is the SSE encode (``_sse_data``).
+    Stages are raw milliseconds (the warning formats them with ``%.1f``);
+    ``-1.0`` marks a stage that did not run on this open. ``preheader_ms`` is
+    route entry -> response start (gate waits, pool acquire, cold facade build,
+    read-attach grace), ``pool_queue_ms`` is the wait for a ``_snapshot_pool``
+    worker to start the wire build, ``attention_ms``/``history_ms`` are the
+    parallel snapshot reads, ``rest_ms`` is the snapshot total less the longer
+    of those two (capture, wire build, overhead), ``gen_snapshot_ms`` is
+    generator start -> snapshot frame built, and ``encode_ms`` is the SSE
+    encode (``_sse_data``).
     """
     open_s = now - timing.route_at
     if open_s <= OPEN_SLOW_THRESHOLD_S:
-        return
+        return None
 
     def ms(seconds: float | None) -> float:
         return -1.0 if seconds is None else seconds * 1000.0
@@ -9465,6 +9468,43 @@ def _log_slow_open(session_id: str, timing: OpenFrameTiming, now: float) -> None
     snap_total_s = timing.snap_total_s
     parallel_s = max(timing.attention_s or 0.0, timing.history_s or 0.0)
     rest_s = None if snap_total_s is None else max(0.0, snap_total_s - parallel_s)
+    return {
+        "session": session_id,
+        "chars": timing.chars or 0,
+        "open_ms": open_s * 1000.0,
+        "preheader_ms": ms(timing.preheader_s),
+        "pool_queue_ms": ms(timing.pool_queue_s),
+        "attention_ms": ms(timing.attention_s),
+        "history_ms": ms(timing.history_s),
+        "rest_ms": ms(rest_s),
+        "snap_total_ms": ms(snap_total_s),
+        "gen_snapshot_ms": ms(timing.gen_snapshot_s),
+        "encode_ms": ms(timing.encode_s),
+        "locate_ms": ms(timing.locate_s),
+        "bridge_lock_ms": ms(timing.bridge_lock_s),
+        "facade_ms": ms(timing.facade_s),
+        "attach_ms": ms(timing.attach_s),
+        "subscribe_ms": ms(timing.subscribe_s),
+        "fork_ms": ms(timing.fork_s),
+        "header_ms": ms(timing.header_s),
+        "offload_queue_ms": ms(timing.offload_queue_s),
+        "history_worker_ms": ms(timing.history_worker_s),
+        "history_resume_ms": ms(timing.history_resume_s),
+    }
+
+
+def _log_slow_open(session_id: str, timing: OpenFrameTiming, now: float) -> dict[str, Any] | None:
+    """Emit the ``[open-slow]`` stage breakdown when the open crossed the threshold.
+
+    Returns those same stage fields (``None`` when the open was fast) so the
+    route can also attach them to the durable interaction-timing row: the
+    warning rides the serve process's stderr pipe, which can lose its reader,
+    while ``desktop-interactions.log`` keeps the diagnosis. The warning line
+    itself is unchanged.
+    """
+    stages = _slow_open_fields(session_id, timing, now)
+    if stages is None:
+        return None
     logger.warning(
         "[open-slow] session=%s chars=%d open_ms=%.1f preheader_ms=%.1f "
         "pool_queue_ms=%.1f attention_ms=%.1f history_ms=%.1f rest_ms=%.1f "
@@ -9472,28 +9512,29 @@ def _log_slow_open(session_id: str, timing: OpenFrameTiming, now: float) -> None
         "locate_ms=%.1f bridge_lock_ms=%.1f facade_ms=%.1f attach_ms=%.1f "
         "subscribe_ms=%.1f fork_ms=%.1f header_ms=%.1f offload_queue_ms=%.1f "
         "history_worker_ms=%.1f history_resume_ms=%.1f",
-        session_id,
-        timing.chars or 0,
-        open_s * 1000.0,
-        ms(timing.preheader_s),
-        ms(timing.pool_queue_s),
-        ms(timing.attention_s),
-        ms(timing.history_s),
-        ms(rest_s),
-        ms(snap_total_s),
-        ms(timing.gen_snapshot_s),
-        ms(timing.encode_s),
-        ms(timing.locate_s),
-        ms(timing.bridge_lock_s),
-        ms(timing.facade_s),
-        ms(timing.attach_s),
-        ms(timing.subscribe_s),
-        ms(timing.fork_s),
-        ms(timing.header_s),
-        ms(timing.offload_queue_s),
-        ms(timing.history_worker_s),
-        ms(timing.history_resume_s),
+        stages["session"],
+        stages["chars"],
+        stages["open_ms"],
+        stages["preheader_ms"],
+        stages["pool_queue_ms"],
+        stages["attention_ms"],
+        stages["history_ms"],
+        stages["rest_ms"],
+        stages["snap_total_ms"],
+        stages["gen_snapshot_ms"],
+        stages["encode_ms"],
+        stages["locate_ms"],
+        stages["bridge_lock_ms"],
+        stages["facade_ms"],
+        stages["attach_ms"],
+        stages["subscribe_ms"],
+        stages["fork_ms"],
+        stages["header_ms"],
+        stages["offload_queue_ms"],
+        stages["history_worker_ms"],
+        stages["history_resume_ms"],
     )
+    return stages
 
 
 @router.get("/v1/desktop/sessions/{session_id}/events")
@@ -9803,7 +9844,16 @@ async def events(
                                 text = await run_snapshot(request.app, _sse_data, frame)
                                 open_timing.encode_s = time.monotonic() - encode_at
                                 open_timing.chars = len(text)
-                                _log_slow_open(session_id, open_timing, time.monotonic())
+                                slow_stages = _log_slow_open(
+                                    session_id, open_timing, time.monotonic()
+                                )
+                                if slow_stages is not None:
+                                    # Durable copy of the [open-slow] breakdown:
+                                    # the warning rides stderr, whose reader can
+                                    # be lost when the spawning host restarts;
+                                    # this switch row in desktop-interactions.log
+                                    # keeps the diagnosis. Fast opens add nothing.
+                                    interaction_timing.annotate(scope, slow_stages)
                             else:
                                 text = await run_snapshot(request.app, _sse_data, frame)
                         else:
