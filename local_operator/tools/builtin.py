@@ -3718,9 +3718,7 @@ def _queue_as_job(
             f"cancel this and pass memory_mb={heavy_lease.SMALL_JOB_MB} (enforced)."
         )
     )
-    return _text(
-        tool_call_id,
-        "bash",
+    full_text = (
         f"job {job_id}: QUEUED, not started yet. It is a heavy job ({heavy.reason}): {place}"
         f"behind {heavy_lease.describe_holders(queued.holders)}. It starts by itself when "
         "admitted, on the files as they are then, and its result auto-delivers. Do other "
@@ -3728,8 +3726,24 @@ def _queue_as_job(
         "the result: then it may not have run. "
         f"jobs(op='cancel') withdraws it. {limit}Only for a production fix or incident, "
         f'`lop services heavy first {queued.ticket.id} "<reason>"` puts it first in line.'
-        f"{hint}\ncommand: {params.command}",
-        details={"job_id": job_id, "backgrounded": True, "heavy_job_queued": True},
+        f"{hint}\ncommand: {params.command}"
+    )
+    # A queued heavy call often carries a multi-KB heredoc; echoing it whole had
+    # no length bound and no recovery route (the same defect the detach handoff
+    # had). Bound inline display through the shared spill path: a small notice
+    # passes through byte-identically and keeps `details` intact, while an
+    # oversized one stays lossless behind `spill://`.
+    text, spill_details = spill_truncate(full_text, "bash", context)
+    return _text(
+        tool_call_id,
+        "bash",
+        text,
+        details={
+            "job_id": job_id,
+            "backgrounded": True,
+            "heavy_job_queued": True,
+            **(spill_details or {}),
+        },
     )
 
 
