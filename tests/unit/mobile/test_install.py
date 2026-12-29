@@ -12,7 +12,9 @@ from unittest.mock import patch
 
 import pytest
 
+from local_operator import supervisors
 from local_operator.mobile import install
+from tests.unit.schtasks_fake import FakeWindowsHost
 
 
 def _steps(result: dict[str, object]) -> list[str]:
@@ -1337,3 +1339,200 @@ def test_mobile_status_prints_the_stale_build_line_bare(
 
     assert asked == [("mobile", "lop mobile restart")]
     assert "\nSTALE-LINE\n" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------------------
+# Windows Task Scheduler restart / stop / uninstall (#6084)
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def win_mobile(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> FakeWindowsHost:
+    from local_operator.mobile import fdlimit
+
+    monkeypatch.setattr(supervisors, "supervisor", lambda: supervisors.SCHTASKS)
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
+    log_file = tmp_path / "logs" / "mobile.log"
+    record = tmp_path / "supervisor" / "mobile-task.xml"
+    monkeypatch.setattr(install, "log_path", lambda: log_file)
+    monkeypatch.setattr(install, "task_record_path", lambda: record)
+    record.parent.mkdir(parents=True, exist_ok=True)
+    record.write_text(
+        "<Arguments>-m local_operator.mobile.service --port 4098</Arguments>",
+        encoding="utf-8",
+    )
+    fdlimit.limits_path().parent.mkdir(parents=True, exist_ok=True)
+
+    host = FakeWindowsHost(
+        module="local_operator.mobile.service",
+        task_name=install.TASK_NAME,
+        port=4098,
+        log_path=str(log_file),
+    )
+    host.install(monkeypatch)
+    return host
+
+
+def test_windows_restart_replaces_orphaned_child_and_frees_log(win_mobile: FakeWindowsHost) -> None:
+    """The exact #6084 regression: /End kills cmd.exe only, old python must die first."""
+    win_mobile.add_running_daemon(pid=500, cmd_pid=490)
+
+    result = install.service_action("restart")
+
+    assert result["ok"] is True, result
+    assert win_mobile.last_task_result != 1, "LastTaskResult must not be 1 after restart"
+    assert 500 not in win_mobile.processes, "old daemon pid must be gone after restart"
+    new_pids = win_mobile.live_daemon_pids()
+    assert new_pids and 500 not in new_pids, "a NEW daemon pid must be serving"
+    # Ground truth that /Run happened only AFTER the old child released the log.
+    assert win_mobile.old_alive_at_run == [False]
+    assert "/End" in win_mobile.schtasks_verbs and "/Run" in win_mobile.schtasks_verbs
+    assert win_mobile.schtasks_verbs.index("/End") < win_mobile.schtasks_verbs.index("/Run")
+
+
+def test_windows_restart_failure_exits_nonzero_without_ok_banner(
+    win_mobile: FakeWindowsHost, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """When the new run hits LastTaskResult=1, lop mobile restart must fail."""
+    from local_operator.cli import build_cli_parser, mobile_command
+
+    win_mobile.add_running_daemon(pid=500, cmd_pid=490)
+    win_mobile.run_mode = "exit_one"
+
+    rc = mobile_command(build_cli_parser().parse_args(["mobile", "restart"]))
+
+    out = capsys.readouterr().out
+    assert rc != 0, f"expected non-zero CLI exit, got {rc} with stdout {out!r}"
+    assert "mobile daemon restart ok" not in out
+    assert "LastTaskResult" in out
+
+
+def test_windows_restart_success_cli_exits_zero(
+    win_mobile: FakeWindowsHost, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from local_operator.cli import build_cli_parser, mobile_command
+
+    win_mobile.add_running_daemon(pid=500, cmd_pid=490)
+
+    rc = mobile_command(build_cli_parser().parse_args(["mobile", "restart"]))
+
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    assert "mobile daemon restart ok" in out
+    assert 500 not in win_mobile.processes
+
+
+def test_windows_restart_fails_cleanly_when_old_child_refuses_to_die(
+    win_mobile: FakeWindowsHost,
+) -> None:
+    win_mobile.add_running_daemon(pid=500, cmd_pid=490)
+    win_mobile.unkillable_pids.add(500)
+
+    result = install.service_action("restart")
+
+    assert result["ok"] is False
+    assert "500" in _error(result)
+    assert "/Run" not in win_mobile.schtasks_verbs, "must not /Run into a locked log"
+    assert 500 in win_mobile.processes
+
+
+def test_windows_restart_times_out_when_run_never_produces_daemon(
+    win_mobile: FakeWindowsHost,
+) -> None:
+    win_mobile.add_running_daemon(pid=500, cmd_pid=490)
+    win_mobile.run_mode = "never_starts"
+
+    result = install.service_action("restart")
+
+    assert result["ok"] is False
+    assert "LastTaskResult" in _error(result)
+    assert str(win_mobile.log_path) in _error(result)
+
+
+def test_windows_restart_stale_pidfile_never_kills_unrelated_process(
+    win_mobile: FakeWindowsHost,
+) -> None:
+    from local_operator.mobile import fdlimit
+
+    win_mobile.add_running_daemon(pid=500, cmd_pid=490)
+    # Stale daemon-limits.json pid reused by notepad.exe, plus an unrelated python.
+    win_mobile.add_process(4242, "notepad.exe", r'"C:\Windows\notepad.exe" "C:\notes.txt"')
+    win_mobile.add_process(4243, "python.exe", r'"C:\Python312\python.exe" -m other.thing')
+    pid_file = fdlimit.limits_path()
+    pid_file.parent.mkdir(parents=True, exist_ok=True)
+    pid_file.write_text('{"pid": 4242}', encoding="utf-8")
+
+    result = install.service_action("restart")
+
+    assert result["ok"] is True, result
+    assert 4242 in win_mobile.processes
+    assert 4243 in win_mobile.processes
+    assert 500 not in win_mobile.processes
+    assert win_mobile.live_daemon_pids() and win_mobile.live_daemon_pids() != [500]
+    killed = {int(c[c.index("/PID") + 1]) for c in win_mobile.taskkill_calls}
+    assert killed.isdisjoint({4242, 4243})
+
+
+def test_windows_stop_and_restart_tolerate_localized_not_running(
+    win_mobile: FakeWindowsHost,
+) -> None:
+    # Idle German task: /End exits 1 with German text, Status is "Bereit".
+    win_mobile.task_running = False
+    win_mobile.status_word = "Bereit"
+
+    stopped = install.service_action("stop")
+    assert stopped["ok"] is True, stopped
+
+    restarted = install.service_action("restart")
+    assert restarted["ok"] is True, restarted
+    assert win_mobile.live_daemon_pids()
+
+
+def test_windows_start_from_stopped_state_verifies_running_daemon(
+    win_mobile: FakeWindowsHost,
+) -> None:
+    win_mobile.task_running = False
+
+    result = install.service_action("start")
+
+    assert result["ok"] is True, result
+    assert win_mobile.live_daemon_pids()
+
+
+def test_windows_uninstall_terminates_daemon_child_before_delete(
+    win_mobile: FakeWindowsHost,
+) -> None:
+    win_mobile.add_running_daemon(pid=500, cmd_pid=490)
+
+    result = install.uninstall()
+
+    assert result["ok"] is True, result
+    assert 500 not in win_mobile.processes, "uninstall must not leave an orphaned daemon"
+    assert win_mobile.task_registered is False
+    assert win_mobile.old_alive_at_delete == [False]
+    assert win_mobile.schtasks_verbs.index("/End") < win_mobile.schtasks_verbs.index("/Delete")
+
+
+def test_windows_uninstall_refuses_to_delete_while_daemon_survives(
+    win_mobile: FakeWindowsHost,
+) -> None:
+    win_mobile.add_running_daemon(pid=500, cmd_pid=490)
+    win_mobile.unkillable_pids.add(500)
+
+    result = install.uninstall()
+
+    assert result["ok"] is False
+    assert win_mobile.task_registered is True
+    assert "/Delete" not in win_mobile.schtasks_verbs
+
+
+def test_mobile_windows_supervised_pid_and_listening_pids_use_windows_tools(
+    win_mobile: FakeWindowsHost,
+) -> None:
+    win_mobile.add_running_daemon(pid=500, cmd_pid=490)
+    win_mobile.netstat_stdout = (
+        "  TCP    127.0.0.1:4098         0.0.0.0:0              LISTENING       500\n"
+    )
+
+    assert install._supervised_pid() == 500
+    assert install._listening_pids(4098) == {"500"}

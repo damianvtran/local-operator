@@ -31,6 +31,7 @@ import pytest
 from local_operator import supervisors
 from local_operator.tunnels import cli as tunnel_cli
 from local_operator.tunnels import install as tunnel_install
+from tests.unit.schtasks_fake import FakeWindowsHost
 
 
 def _completed(args: list[str], code: int = 0, stdout: str = "", stderr: str = "") -> object:
@@ -294,3 +295,86 @@ def test_the_task_verbs_map_onto_schtasks(monkeypatch: pytest.MonkeyPatch, tmp_p
 
     assert runs[0][0] == "/End"
     assert runs[1][0] == "/Run"
+
+
+# ---------------------------------------------------------------------------
+# Windows Task Scheduler verified restart / stop / uninstall (#6084)
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def win_tunnel(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> FakeWindowsHost:
+    monkeypatch.setattr(supervisors, "supervisor", lambda: supervisors.SCHTASKS)
+    monkeypatch.setattr(tunnel_install.config, "directory", lambda base=None: tmp_path)
+    host = FakeWindowsHost(
+        module="local_operator.tunnels.service",
+        task_name=tunnel_install.TASK_NAME,
+        port=None,
+        log_path=str(tmp_path / "service.log"),
+    )
+    host.install(monkeypatch)
+    return host
+
+
+def test_tunnel_windows_restart_terminates_child_before_run(win_tunnel: FakeWindowsHost) -> None:
+    win_tunnel.add_running_daemon(pid=500, cmd_pid=490)
+
+    tunnel_install.action("restart")
+
+    assert 500 not in win_tunnel.processes
+    assert win_tunnel.live_daemon_pids() and 500 not in win_tunnel.live_daemon_pids()
+    assert win_tunnel.old_alive_at_run == [False]
+    assert win_tunnel.last_task_result != 1
+
+
+def test_tunnel_windows_restart_raises_when_new_run_fails(win_tunnel: FakeWindowsHost) -> None:
+    win_tunnel.add_running_daemon(pid=500, cmd_pid=490)
+    win_tunnel.run_mode = "exit_one"
+
+    with pytest.raises(ValueError) as caught:
+        tunnel_install.action("restart")
+
+    assert "LastTaskResult=1" in str(caught.value)
+
+
+def test_tunnel_windows_restart_raises_and_skips_run_when_child_wont_die(
+    win_tunnel: FakeWindowsHost,
+) -> None:
+    win_tunnel.add_running_daemon(pid=500, cmd_pid=490)
+    win_tunnel.unkillable_pids.add(500)
+
+    with pytest.raises(ValueError):
+        tunnel_install.action("restart")
+
+    assert "/Run" not in win_tunnel.schtasks_verbs
+
+
+def test_tunnel_windows_uninstall_kills_daemon_child_before_delete(
+    win_tunnel: FakeWindowsHost, tmp_path: Path
+) -> None:
+    win_tunnel.add_running_daemon(pid=500, cmd_pid=490)
+    record = tmp_path / "service-task.xml"
+    record.parent.mkdir(parents=True, exist_ok=True)
+    record.write_text("<Task/>", encoding="utf-8")
+
+    tunnel_install.uninstall()
+
+    assert 500 not in win_tunnel.processes
+    assert win_tunnel.task_registered is False
+    assert not record.exists()
+
+
+def test_tunnel_heal_restart_failure_is_reported_as_refusal(
+    win_tunnel: FakeWindowsHost, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    win_tunnel.add_running_daemon(pid=500, cmd_pid=490)
+    win_tunnel.unkillable_pids.add(500)
+    monkeypatch.setattr(supervisors, "config_lives_in_real_home", lambda _b: True)
+    monkeypatch.setattr(supervisors, "task_scheduler_is_addressable", lambda _b: True)
+    declined: list[str] = []
+
+    note = tunnel_install._kick_connector("schtasks", restart=True, declined=declined)
+
+    assert "could not be restarted" in note
+    assert declined == [tunnel_install.HEAL_RESTART_REFUSED]
+    assert "/Run" not in win_tunnel.schtasks_verbs

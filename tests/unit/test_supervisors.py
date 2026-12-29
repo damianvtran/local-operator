@@ -27,6 +27,7 @@ from pathlib import Path
 import pytest
 
 from local_operator import supervisors
+from tests.unit.schtasks_fake import FakeWindowsHost
 
 _NS = "{http://schemas.microsoft.com/windows/2004/02/mit/task}"
 
@@ -657,3 +658,308 @@ def test_systemd_analyze_accepts_the_escaped_unit_and_rejects_the_raw_one(tmp_pa
     assert "specifier" not in good.stderr.lower(), good.stderr
     bad = verify(f"{image} -V", [f"StandardOutput=append:{log}"])
     assert "not executable" in bad.stderr or bad.returncode != 0, bad.stderr
+
+
+# ---------------------------------------------------------------------------
+# Windows scheduled-task stop/start/restart verification (#6084)
+# ---------------------------------------------------------------------------
+
+
+def _win_host(**kwargs: object) -> FakeWindowsHost:
+    opts: dict[str, object] = {
+        "module": "local_operator.mobile.service",
+        "task_name": "Local Operator Mobile",
+        "port": 4098,
+    }
+    opts.update(kwargs)
+    return FakeWindowsHost(**opts)  # type: ignore[arg-type]
+
+
+def test_shared_stop_task_kills_child_after_end_and_waits_for_real_exit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    host = _win_host()
+    host.install(monkeypatch)
+    host.add_running_daemon(pid=500, cmd_pid=490)
+    host.exit_delay_s = 0.6  # process needs several polls to disappear
+
+    outcome = supervisors.stop_task(
+        host.task_name,
+        identity=supervisors.TaskDaemonIdentity(module=host.module, port=4098, kill_tree=True),
+        timeout=5.0,
+        interval=0.2,
+    )
+
+    assert outcome.ok is True, outcome.detail
+    assert 500 not in host.processes
+    assert 490 not in host.processes
+    # `/End` was still issued, and no poll returned before the child exited.
+    assert host.schtasks_verbs[0] == "/End"
+    assert host.clock.now() >= 10_000.0 + 0.6
+    killed_pids = [c[c.index("/PID") + 1] for c in host.taskkill_calls]
+    assert "500" in killed_pids
+    for call in host.taskkill_calls:
+        assert "/F" in call and "/T" in call
+
+
+def test_shared_stop_task_kill_tree_false_leaves_session_child_alone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    host = _win_host(module="local_operator.team_bridge.connector", port=None, uses_log=False)
+    host.install(monkeypatch)
+    host.add_running_daemon(pid=500, cmd_pid=0, session_child=600)
+
+    outcome = supervisors.stop_task(
+        host.task_name,
+        identity=supervisors.TaskDaemonIdentity(module=host.module, kill_tree=False),
+        timeout=5.0,
+        interval=0.2,
+    )
+
+    assert outcome.ok is True, outcome.detail
+    assert 500 not in host.processes
+    assert 600 in host.processes, "session runtime child must survive a non-tree stop"
+    assert all("/T" not in call for call in host.taskkill_calls)
+
+
+def test_shared_stop_task_fails_at_bounded_timeout_when_child_wont_die(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    host = _win_host()
+    host.install(monkeypatch)
+    host.add_running_daemon(pid=500, cmd_pid=490)
+    host.unkillable_pids.add(500)
+
+    outcome = supervisors.stop_task(
+        host.task_name,
+        identity=supervisors.TaskDaemonIdentity(module=host.module, port=4098),
+        log_hint="C:/logs/mobile.log",
+        timeout=2.0,
+        interval=0.25,
+    )
+
+    assert outcome.ok is False
+    assert "500" in outcome.detail and "mobile.log" in outcome.detail
+    assert host.clock.now() - 10_000.0 <= 3.0, "timeout must be bounded on the fake clock"
+    assert "/Run" not in host.schtasks_verbs
+
+
+@pytest.mark.parametrize(
+    "candidate",
+    [
+        (777, "notepad.exe", r'"C:\Windows\notepad.exe" "C:\notes.txt"'),
+        (778, "python.exe", r'"C:\Python312\python.exe" -m some.unrelated.module'),
+        # Module text as a filename in another program's argv still is not it.
+        (779, "notepad.exe", r'"C:\Windows\notepad.exe" "C:\local_operator.mobile.service.txt"'),
+        # Right module, WRONG port: a different instance is not ours to kill.
+        (
+            780,
+            "python.exe",
+            r'"C:\Python312\python.exe" -m local_operator.mobile.service --port 9999',
+        ),
+    ],
+)
+def test_shared_helpers_never_kill_unrelated_or_reused_pids(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    candidate: tuple[int, str, str],
+) -> None:
+    host = _win_host()
+    host.install(monkeypatch)
+    pid_file = tmp_path / "daemon-limits.json"
+    pid_file.write_text('{"pid": %d}' % candidate[0], encoding="utf-8")
+    host.add_process(*candidate)
+    host.add_running_daemon(pid=500, cmd_pid=490)
+
+    outcome = supervisors.restart_task(
+        host.task_name,
+        identity=supervisors.TaskDaemonIdentity(
+            module=host.module, port=4098, kill_tree=True, pid_file=pid_file
+        ),
+        stop_timeout=5.0,
+        start_timeout=5.0,
+        interval=0.2,
+    )
+
+    assert outcome.ok is True, outcome.detail
+    assert candidate[0] in host.processes, "unrelated / reused-pid process must never die"
+    assert 500 not in host.processes
+    assert host.live_daemon_pids() and 500 not in host.live_daemon_pids()
+    killed = {int(c[c.index("/PID") + 1]) for c in host.taskkill_calls}
+    assert candidate[0] not in killed
+
+
+@pytest.mark.parametrize("pidfile_body", [None, "not json", '{"pid": "bad"}'])
+def test_shared_stop_task_handles_missing_or_corrupt_pidfile_by_cmdline(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pidfile_body: str | None,
+) -> None:
+    host = _win_host()
+    host.install(monkeypatch)
+    pid_file = tmp_path / "daemon-limits.json"
+    if pidfile_body is not None:
+        pid_file.write_text(pidfile_body, encoding="utf-8")
+    host.add_running_daemon(pid=500, cmd_pid=490)
+
+    outcome = supervisors.stop_task(
+        host.task_name,
+        identity=supervisors.TaskDaemonIdentity(module=host.module, port=4098, pid_file=pid_file),
+        timeout=5.0,
+        interval=0.2,
+    )
+
+    assert outcome.ok is True, outcome.detail
+    assert 500 not in host.processes
+
+
+def test_shared_start_task_fails_fast_on_last_task_result_1_despite_run_rc_0(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    host = _win_host()
+    host.install(monkeypatch)
+    host.run_mode = "exit_one"
+
+    outcome = supervisors.start_task(
+        host.task_name,
+        identity=supervisors.TaskDaemonIdentity(module=host.module, port=4098),
+        log_hint="C:/logs/mobile.log",
+        timeout=10.0,
+        interval=0.2,
+    )
+
+    assert outcome.ok is False
+    assert "LastTaskResult=1" in outcome.detail
+    assert "mobile.log" in outcome.detail
+    assert "/Run" in host.schtasks_verbs
+    # Failed fast rather than sitting out the whole timeout.
+    assert host.clock.now() - 10_000.0 < 2.0
+
+
+def test_shared_start_task_does_not_accept_cmd_wrapper_as_running_daemon(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    host = _win_host()
+    host.install(monkeypatch)
+    # Only cmd.exe present after /Run (e.g. child never launched yet or died):
+    # start_task must not treat the wrapper's command line as the daemon.
+    host.run_mode = "never_starts"
+    original_schtasks = host.schtasks
+
+    def run_then_add_wrapper(*args: str, **kw: object) -> subprocess.CompletedProcess[str]:
+        result = original_schtasks(*args, **kw)
+        if args[0] == "/Run":
+            host.add_process(300, "cmd.exe", host.wrapper_cmdline())
+        return result
+
+    monkeypatch.setattr(supervisors, "schtasks", run_then_add_wrapper)
+    outcome = supervisors.start_task(
+        host.task_name,
+        identity=supervisors.TaskDaemonIdentity(module=host.module, port=4098),
+        timeout=2.0,
+        interval=0.25,
+    )
+
+    assert outcome.ok is False
+    assert "LastTaskResult" in outcome.detail
+
+
+def test_shared_start_task_accepts_scheduler_success_codes_and_new_pid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    host = _win_host()
+    host.install(monkeypatch)
+    host.add_running_daemon(pid=500, cmd_pid=490)
+
+    outcome = supervisors.restart_task(
+        host.task_name,
+        identity=supervisors.TaskDaemonIdentity(module=host.module, port=4098),
+        stop_timeout=5.0,
+        start_timeout=5.0,
+        interval=0.2,
+    )
+
+    assert outcome.ok is True, outcome.detail
+    assert outcome.pids and outcome.pids != (500,)
+    # While a daemon runs, LastTaskResult is SCHED_S_TASK_RUNNING (0x41301),
+    # which must never be misread as a failure.
+    assert host.last_task_result == 0x41301
+
+
+def test_shared_helpers_off_windows_do_not_invoke_windows_tools(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(supervisors, "_on_windows", lambda: False, raising=False)
+
+    def forbidden(*args: object, **kw: object) -> object:
+        pytest.fail("Windows tool invoked off Windows")
+
+    monkeypatch.setattr(supervisors, "_run_windows_command", forbidden, raising=False)
+    calls: list[tuple[str, ...]] = []
+    monkeypatch.setattr(
+        supervisors,
+        "schtasks",
+        lambda *a: calls.append(a) or _completed(list(a), 0, "", ""),
+    )
+
+    outcome = supervisors.restart_task(
+        "Some task",
+        identity=supervisors.TaskDaemonIdentity(module="local_operator.mobile.service"),
+    )
+    assert outcome.ok is True
+    assert calls == [("/End", "/TN", "Some task"), ("/Run", "/TN", "Some task")]
+
+
+def test_windows_listening_pids_parses_netstat_without_lsof(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    host = _win_host()
+    host.install(monkeypatch)
+    host.netstat_stdout = (
+        "Active Connections\n\n"
+        "  Proto  Local Address          Foreign Address        State           PID\n"
+        "  TCP    127.0.0.1:4098         0.0.0.0:0              LISTENING       4242\n"
+        "  TCP    [::1]:4098             [::]:0                 LISTENING       4242\n"
+        "  TCP    127.0.0.1:40980        0.0.0.0:0              LISTENING       8888\n"
+        "  TCP    127.0.0.1:4098         10.0.0.5:1234          TIME_WAIT       7777\n"
+        "  UDP    0.0.0.0:4098           *:*                                    9999\n"
+    )
+    assert supervisors.windows_listening_pids(4098) == {"4242"}
+
+
+def test_shared_helpers_accept_utf8_bom_from_powershell(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Windows PowerShell 5.1 may emit a UTF-8 BOM on redirected stdout."""
+    host = _win_host()
+    host.install(monkeypatch)
+    host.add_running_daemon(pid=500, cmd_pid=490)
+    inner = host.run_windows_command
+
+    def with_bom(argv: list[str], timeout: float = 20.0) -> subprocess.CompletedProcess[str]:
+        result = inner(argv, timeout)
+        if "powershell" in argv[0].lower() and result.returncode == 0:
+            return subprocess.CompletedProcess(
+                result.args, 0, "\ufeff" + result.stdout, result.stderr
+            )
+        return result
+
+    monkeypatch.setattr(supervisors, "_run_windows_command", with_bom, raising=False)
+    outcome = supervisors.restart_task(
+        host.task_name,
+        identity=supervisors.TaskDaemonIdentity(module=host.module, port=4098),
+        stop_timeout=5.0,
+        start_timeout=5.0,
+        interval=0.2,
+    )
+    assert outcome.ok is True, outcome.detail
+    assert outcome.pids and outcome.pids != (500,)
+
+
+def test_task_port_from_record_reads_custom_port_or_default(tmp_path: Path) -> None:
+    record = tmp_path / "task.xml"
+    record.write_text("<Arguments>-m x --port 4099</Arguments>", encoding="utf-8")
+    assert supervisors.task_port_from_record(record, 4098) == 4099
+    assert supervisors.task_port_from_record(tmp_path / "missing.xml", 4098) == 4098
+    record.write_text("<Arguments>-m x</Arguments>", encoding="utf-8")
+    assert supervisors.task_port_from_record(record, 4098) == 4098

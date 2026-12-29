@@ -44,6 +44,18 @@ def task_record_path() -> Path:
     return config.directory() / "service-task.xml"
 
 
+def _task_identity() -> supervisors.TaskDaemonIdentity:
+    """Windows process identity for the tunnel connector daemon."""
+    return supervisors.TaskDaemonIdentity(
+        module="local_operator.tunnels.service",
+        kill_tree=True,
+    )
+
+
+def _task_log_hint() -> str:
+    return str(config.directory() / "service.log")
+
+
 def service_path() -> Path:
     kind = supervisors.supervisor()
     if kind == supervisors.LAUNCHCTL:
@@ -502,15 +514,18 @@ def _kick_connector(kind: str, *, restart: bool, declined: list[str] | None = No
             if restart:
                 # A RUNNING task must end first: `/Run` on a running task is a
                 # no-op, and the point of a restart is that the connector
-                # re-reads `tunnel/config.json`. "not running" is the parked
-                # case, where there is nothing to end.
-                ended = supervisors.schtasks(*supervisors.task_end_args(TASK_NAME))
-                detail = ((ended.stderr or ended.stdout) or "").lower()
-                if ended.returncode and "running" not in detail:
-                    raise ValueError(detail.strip()[:200])
-            started = supervisors.schtasks(*supervisors.task_run_args(TASK_NAME))
-            if started.returncode:
-                raise ValueError(((started.stderr or started.stdout) or "").strip()[:200])
+                # re-reads `tunnel/config.json`. On Windows `/End` alone leaves
+                # the Python child holding service.log, so use the shared
+                # terminate-and-wait + verified restart (#6084).
+                outcome = supervisors.restart_task(
+                    TASK_NAME, identity=_task_identity(), log_hint=_task_log_hint()
+                )
+            else:
+                outcome = supervisors.start_task(
+                    TASK_NAME, identity=_task_identity(), log_hint=_task_log_hint()
+                )
+            if not outcome.ok:
+                raise ValueError(outcome.detail)
             return "The Radient tunnel connector is starting again."
         path = service_path()
         if not path.exists():
@@ -1015,11 +1030,13 @@ def install() -> str:
         ok, detail = supervisors.create_task(TASK_NAME, xml)
         if not ok:
             raise ValueError(f"schtasks could not register the tunnel service: {detail}")
-        started = supervisors.schtasks(*supervisors.task_run_args(TASK_NAME))
-        if started.returncode:
+        started = supervisors.start_task(
+            TASK_NAME, identity=_task_identity(), log_hint=_task_log_hint()
+        )
+        if not started.ok:
             raise ValueError(
                 "the tunnel task was registered but could not be started: "
-                f"{((started.stderr or started.stdout) or '').strip()[:200]}"
+                f"{started.detail[:200]}"
             )
     return ""
 
@@ -1072,14 +1089,16 @@ def action(name: str) -> None:
     elif kind == supervisors.SYSTEMCTL:
         _run(["systemctl", "--user", name, path.name])
     else:  # schtasks
-        if name in ("stop", "restart"):
-            ended = supervisors.schtasks(*supervisors.task_end_args(TASK_NAME))
-            if ended.returncode and "running" not in ((ended.stderr or ended.stdout) or "").lower():
-                raise ValueError(((ended.stderr or ended.stdout) or "").strip()[:200])
-        if name in ("start", "restart"):
-            started = supervisors.schtasks(*supervisors.task_run_args(TASK_NAME))
-            if started.returncode:
-                raise ValueError(((started.stderr or started.stdout) or "").strip()[:200])
+        identity = _task_identity()
+        hint = _task_log_hint()
+        if name == "stop":
+            outcome = supervisors.stop_task(TASK_NAME, identity=identity, log_hint=hint)
+        elif name == "restart":
+            outcome = supervisors.restart_task(TASK_NAME, identity=identity, log_hint=hint)
+        else:
+            outcome = supervisors.start_task(TASK_NAME, identity=identity, log_hint=hint)
+        if not outcome.ok:
+            raise ValueError(outcome.detail)
 
 
 def uninstall() -> None:
@@ -1129,9 +1148,17 @@ def _uninstall_task() -> None:
     ``/End`` before ``/Delete`` for the same reason ``mobile``'s arm sends it:
     ``schtasks /Delete`` deregisters the task without interrupting the program
     it runs, so the connector would keep serving after ``lop tunnel uninstall``
-    reported it removed.
+    reported it removed. ``stop_task`` also terminates the Python child that
+    survives ``/End`` on Windows (#6084).
     """
-    supervisors.schtasks(*supervisors.task_end_args(TASK_NAME))
+    stopped = supervisors.stop_task(
+        TASK_NAME,
+        identity=_task_identity(),
+        log_hint=_task_log_hint(),
+        ignore_end_failure=True,
+    )
+    if not stopped.ok:
+        raise ValueError(stopped.detail)
     supervisors.delete_task(TASK_NAME)
     task_record_path().unlink(missing_ok=True)
 

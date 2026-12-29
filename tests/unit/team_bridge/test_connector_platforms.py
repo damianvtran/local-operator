@@ -42,6 +42,7 @@ import pytest
 from local_operator import launchd, procname, supervisors
 from local_operator.team_bridge.connector import install
 from local_operator.team_bridge.store import OwnerReceipt, OwnerSnapshot, Store
+from tests.unit.schtasks_fake import FakeWindowsHost
 
 OWNER = OwnerSnapshot(
     credential_id=1,
@@ -927,3 +928,126 @@ def test_task_hidden_and_per_user(windows, monkeypatch, tmp_path):
     first = install.task_name()
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "another-user"))
     assert first != install.task_name()
+
+
+# ---------------------------------------------------------------------------
+# Native-Windows process stop verification (#6084 sibling audit)
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def win_connector(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[FakeWindowsHost, Path]:
+    store = tmp_path / "store"
+    store.mkdir()
+    monkeypatch.setattr(supervisors, "supervisor", lambda: supervisors.SCHTASKS)
+    monkeypatch.setattr(install, "_is_windows", lambda: True)
+    monkeypatch.setattr(install, "_image", lambda: str(tmp_path / "pythonw.exe"))
+    monkeypatch.setattr(install, "task_name", lambda: "Local Operator bridge connector-test")
+    monkeypatch.setattr(install, "_ownership_refusal", lambda _c: None)
+    monkeypatch.setattr(install, "_source_checkout_refusal", lambda: None)
+    monkeypatch.setattr(supervisors, "task_scheduler_is_addressable", lambda _c: True)
+
+    host = FakeWindowsHost(
+        module=install.MODULE,
+        task_name="Local Operator bridge connector-test",
+        port=None,
+        config_dir=store,
+        uses_log=False,
+        windowless=True,
+    )
+    host.install(monkeypatch)
+    monkeypatch.setattr(install, "_schtasks", host.schtasks)
+    return host, store
+
+
+def test_connector_windows_stop_kills_pythonw_but_spares_session_child(
+    win_connector: tuple[FakeWindowsHost, Path],
+) -> None:
+    host, store = win_connector
+    host.add_running_daemon(pid=500, cmd_pid=0, session_child=600)
+
+    outcome = install._stop_task(store)
+
+    assert outcome is None, getattr(outcome, "detail", None)
+    assert 500 not in host.processes
+    assert 600 in host.processes, "KillMode=process parity: runtime children survive"
+
+
+def test_connector_windows_remove_waits_for_delayed_child_exit_before_delete(
+    win_connector: tuple[FakeWindowsHost, Path],
+) -> None:
+    host, store = win_connector
+    record = install.task_record_path(store)
+    record.parent.mkdir(parents=True, exist_ok=True)
+    record.write_text(install.render_task_xml(store), encoding="utf-8")
+    host.add_running_daemon(pid=500, cmd_pid=0)
+    host.exit_delay_s = 0.75
+
+    outcome = install._remove_task(store)
+
+    assert outcome.code == install.CODE_REMOVED, outcome.detail
+    assert 500 not in host.processes
+    assert host.old_alive_at_delete == [False]
+    assert host.schtasks_verbs.index("/End") < host.schtasks_verbs.index("/Delete")
+
+
+def test_connector_windows_stop_fails_and_keeps_task_when_child_wont_die(
+    win_connector: tuple[FakeWindowsHost, Path],
+) -> None:
+    host, store = win_connector
+    record = install.task_record_path(store)
+    record.parent.mkdir(parents=True, exist_ok=True)
+    record.write_text(install.render_task_xml(store), encoding="utf-8")
+    host.add_running_daemon(pid=500, cmd_pid=0)
+    host.unkillable_pids.add(500)
+
+    stopped = install._stop_task(store)
+    assert stopped is not None and stopped.code == install.CODE_FAILED
+
+    removed = install._remove_task(store)
+    assert removed.code == install.CODE_FAILED
+    assert host.task_registered is True
+    assert "/Delete" not in host.schtasks_verbs
+
+
+def test_connector_windows_never_kills_other_store_connector(
+    win_connector: tuple[FakeWindowsHost, Path], tmp_path: Path
+) -> None:
+    host, store = win_connector
+    other_store = tmp_path / "other-store"
+    other_store.mkdir()
+    host.add_process(
+        700,
+        "pythonw.exe",
+        rf'"C:\Python312\pythonw.exe" -m {install.MODULE} --config-dir "{other_store}"',
+    )
+    host.add_running_daemon(pid=500, cmd_pid=0)
+
+    outcome = install._stop_task(store)
+
+    assert outcome is None, getattr(outcome, "detail", None)
+    assert 500 not in host.processes
+    assert 700 in host.processes, "another store's connector must never be terminated"
+
+
+def test_connector_windows_start_failure_after_create_is_not_registered_success(
+    win_connector: tuple[FakeWindowsHost, Path],
+) -> None:
+    host, store = win_connector
+    host.run_mode = "exit_one"
+
+    outcome = install._install_task(store)
+
+    assert outcome.code == install.CODE_FAILED, outcome
+    assert "LastTaskResult" in outcome.detail
+
+
+def test_connector_windows_start_healthy_daemon_after_create_is_verified(
+    win_connector: tuple[FakeWindowsHost, Path],
+) -> None:
+    host, store = win_connector
+
+    outcome = install._install_task(store)
+
+    assert outcome.code == install.CODE_INSTALLED, outcome
+    assert host.live_daemon_pids(), "start must have launched a verified connector process"
