@@ -602,7 +602,11 @@ def session_activity(directory: Path) -> float | None:
 
 
 def session_activity_path(
-    directory: str, seen: dict[str, os.stat_result] | None = None, *, complete_only: bool = False
+    directory: str,
+    seen: dict[str, os.stat_result] | None = None,
+    *,
+    complete_only: bool = False,
+    only_files: tuple[str, ...] | None = None,
 ) -> float | None:
     """:func:`session_activity` taking a plain path string. THE clock's body.
 
@@ -612,8 +616,8 @@ def session_activity_path(
     fixed names is pure overhead there: profiling the poll against a
     1,946-directory store attributed 1.21 s of a 6.47 s run to ``pathlib``
     plumbing (``__fspath__``, ``__str__``, ``drive``, ``with_segments``) that
-    exists only to reach ``posix.stat``. ``os.stat(os.path.join(...))`` reaches
-    the same syscall with none of it.
+    exists only to reach ``posix.stat``. ``os.stat(f"{directory}{os.sep}{name}")``
+    reaches the same syscall with none of it.
 
     **This is deliberately the ONLY body, with the ``Path`` form delegating to
     it, rather than a faster copy for the hot caller.** The clock is shared
@@ -635,11 +639,19 @@ def session_activity_path(
     a failed probe other than absence invalidates the entire observation:
     search must not mistake an inaccessible plain file for permission to
     reuse an older archive. The ranking clock itself is unchanged.
+
+    ``only_files``, when supplied by a caller that has already validated the
+    directory's POSIX ``(dev, ino, mtime_ns, ctime_ns)`` entry set, narrows the
+    stat loop to the subset of :data:`_ACTIVITY_FILES` known to exist in this
+    directory (still re-statting each of them on every call so in-place appends
+    update the ranking clock immediately).
     """
     newest: float | None = None
-    for name in _ACTIVITY_FILES:
+    sep = os.sep
+    names = _ACTIVITY_FILES if only_files is None else only_files
+    for name in names:
         try:
-            info = os.stat(os.path.join(directory, name))
+            info = os.stat(f"{directory}{sep}{name}")
         except OSError as error:
             if complete_only and seen is not None and not isinstance(error, FileNotFoundError):
                 seen.clear()

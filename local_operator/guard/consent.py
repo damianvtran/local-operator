@@ -52,8 +52,10 @@ import os
 import re
 import secrets
 import sqlite3
+import threading
 import time
 import uuid
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -647,13 +649,49 @@ class _BoundRevoke:
     action_id: str
 
 
+_VERIFIED_CONSENT_LOCK = threading.Lock()
+_VERIFIED_CONSENT_MAXSIZE = 32
+_VERIFIED_CONSENT_WRITE_INODES: OrderedDict[tuple[str, int, int], tuple[int, int]] = OrderedDict()
+_VERIFIED_CONSENT_READ_INODES: OrderedDict[tuple[str, int, int], tuple[int, int]] = OrderedDict()
+
+
+def _consent_memo_get(
+    memo: OrderedDict[tuple[str, int, int], tuple[int, int]], key: tuple[str, int, int]
+) -> tuple[int, int] | None:
+    with _VERIFIED_CONSENT_LOCK:
+        value = memo.get(key)
+        if value is not None:
+            memo.move_to_end(key)
+        return value
+
+
+def _consent_memo_set(
+    memo: OrderedDict[tuple[str, int, int], tuple[int, int]],
+    key: tuple[str, int, int],
+    versions: tuple[int, int],
+) -> None:
+    if versions[0] <= 0:
+        return
+    with _VERIFIED_CONSENT_LOCK:
+        memo[key] = versions
+        memo.move_to_end(key)
+        while len(memo) > _VERIFIED_CONSENT_MAXSIZE:
+            memo.popitem(last=False)
+
+
+def _consent_memo_discard(key: tuple[str, int, int]) -> None:
+    with _VERIFIED_CONSENT_LOCK:
+        _VERIFIED_CONSENT_WRITE_INODES.pop(key, None)
+        _VERIFIED_CONSENT_READ_INODES.pop(key, None)
+
+
 class GuardConsentStore:
     """The queue and the sticky state. Every method opens one short connection.
 
     Same house rules as ``guard/outbox.py``: construction does no I/O, the
-    directory is re-asserted 0700 and the file 0600 on every open, a file
-    with an unknown schema generation -- or one that is not SQLite at all -- is
-    refused as damaged rather than re-created.
+    directory is 0700 and the file (plus WAL sidecars) 0600 on creation/setup,
+    and a file with an unknown schema generation -- or one that is not SQLite
+    at all -- is refused as damaged rather than re-created.
     """
 
     def __init__(self, config_dir: Path | str) -> None:
@@ -666,14 +704,136 @@ class GuardConsentStore:
     def exists(self) -> bool:
         return self._path.is_file()
 
-    def connect(self) -> sqlite3.Connection:
-        self._path.parent.mkdir(parents=True, exist_ok=True)
+    def _inode_key(self) -> tuple[tuple[str, int, int] | None, bool]:
+        try:
+            st = os.stat(self._path)
+        except OSError:
+            return None, False
+        return (os.path.realpath(os.fspath(self._path)), st.st_dev, st.st_ino), st.st_size > 0
+
+    def _restrict_permissions(self) -> None:
         os.chmod(self._path.parent, 0o700)
-        existed = self._path.exists() and self._path.stat().st_size > 0
+        for suffix in ("", "-wal", "-shm"):
+            side = self._path.with_name(self._path.name + suffix) if suffix else self._path
+            try:
+                if side.exists():
+                    os.chmod(side, 0o600)
+            except OSError:
+                pass
+
+    def connect_readonly(self) -> sqlite3.Connection | None:
+        """Read-only URI connection over an EXISTING current store, or ``None`` if absent.
+
+        Skips DDL, ``chmod``, and WAL mode switches on already-current stores.
+        Legacy pre-migration stores delegate once to :meth:`connect` so upgrade
+        paths remain transparent; damaged or unknown-version files fail closed
+        without mutating the database.
+        """
+        if not self.exists():
+            return None
+        inode_key, non_empty = self._inode_key()
+        if inode_key is None:
+            return None
+        if not non_empty:
+            _consent_memo_discard(inode_key)
+            return self.connect()
+        conn = sqlite3.connect(
+            f"{self._path.absolute().as_uri()}?mode=ro",
+            uri=True,
+            timeout=_BUSY_TIMEOUT_S,
+            isolation_level=None,
+        )
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute(f"PRAGMA busy_timeout = {int(_BUSY_TIMEOUT_S * 1000)}")
+            conn.execute("PRAGMA query_only = ON")
+            conn.execute("PRAGMA temp_store = MEMORY")
+            try:
+                user_version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+                schema_version = int(conn.execute("PRAGMA schema_version").fetchone()[0])
+            except sqlite3.DatabaseError as exc:
+                _consent_memo_discard(inode_key)
+                raise GuardConsentRefused(
+                    "consent_store_damaged", "the Guard consent store is not a database"
+                ) from exc
+
+            cached = _consent_memo_get(_VERIFIED_CONSENT_READ_INODES, inode_key)
+            if cached == (schema_version, user_version) and schema_version > 0:
+                return conn
+
+            if user_version in (
+                0,
+                1,
+                _NAMESPACE_SCHEMA_WITHOUT_BOUND_STOPS,
+                _NAMESPACE_SCHEMA_WITHOUT_OPTIONAL,
+            ):
+                _consent_memo_discard(inode_key)
+                conn.close()
+                return self.connect()
+            if user_version not in (GUARD_CONSENT_SCHEMA_VERSION, _NAMESPACE_SCHEMA_VERSION):
+                _consent_memo_discard(inode_key)
+                raise GuardConsentRefused(
+                    "consent_store_damaged",
+                    "the Guard consent store has an unknown schema generation; refusing it",
+                )
+
+            def needs_binding(table: str) -> bool:
+                return not any(
+                    r[1] == "account_binding" for r in conn.execute(f"PRAGMA table_info({table})")
+                )
+
+            if needs_binding("prompts") or (
+                user_version == _NAMESPACE_SCHEMA_VERSION and needs_binding("guard_optional_cards")
+            ):
+                _consent_memo_discard(inode_key)
+                conn.close()
+                return self.connect()
+            if schema_version > 0:
+                _consent_memo_set(
+                    _VERIFIED_CONSENT_READ_INODES, inode_key, (schema_version, user_version)
+                )
+        except BaseException:
+            conn.close()
+            raise
+        return conn
+
+    def connect(self) -> sqlite3.Connection:
+        inode_key, non_empty = self._inode_key()
+        if inode_key is not None and not non_empty:
+            _consent_memo_discard(inode_key)
+        if inode_key is None:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            os.chmod(self._path.parent, 0o700)
+        existed = inode_key is not None and non_empty
         conn = sqlite3.connect(self._path, timeout=_BUSY_TIMEOUT_S, isolation_level=None)
         conn.row_factory = sqlite3.Row
         try:
-            os.chmod(self._path, 0o600)
+            conn.execute(f"PRAGMA busy_timeout = {int(_BUSY_TIMEOUT_S * 1000)}")
+            conn.execute("PRAGMA temp_store = MEMORY")
+            try:
+                conn.execute("PRAGMA synchronous = NORMAL")
+            except sqlite3.DatabaseError as exc:
+                if inode_key is not None:
+                    _consent_memo_discard(inode_key)
+                raise GuardConsentRefused(
+                    "consent_store_damaged", "the Guard consent store is not a database"
+                ) from exc
+            if existed and inode_key is not None:
+                cached = _consent_memo_get(_VERIFIED_CONSENT_WRITE_INODES, inode_key)
+                if cached is not None:
+                    try:
+                        schema_version = int(conn.execute("PRAGMA schema_version").fetchone()[0])
+                        user_version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+                    except sqlite3.DatabaseError as exc:
+                        _consent_memo_discard(inode_key)
+                        raise GuardConsentRefused(
+                            "consent_store_damaged", "the Guard consent store is not a database"
+                        ) from exc
+                    if cached == (schema_version, user_version) and schema_version > 0:
+                        return conn
+                    _consent_memo_discard(inode_key)
+
+            self._restrict_permissions()
             try:
                 version = conn.execute("PRAGMA user_version").fetchone()[0]
             except sqlite3.DatabaseError as exc:
@@ -749,7 +909,29 @@ class GuardConsentStore:
                     "consent_store_damaged",
                     "the Guard consent store has an unknown schema generation; refusing it",
                 )
+            wal_ok = False
+            try:
+                wal_row = conn.execute("PRAGMA journal_mode = WAL").fetchone()
+                wal_ok = wal_row is not None and str(wal_row[0]).lower() == "wal"
+            except sqlite3.OperationalError:
+                wal_ok = False
+            self._restrict_permissions()
+            verified_key, verified_non_empty = self._inode_key()
+            if verified_key is not None and verified_non_empty:
+                schema_version = int(conn.execute("PRAGMA schema_version").fetchone()[0])
+                if schema_version > 0:
+                    _consent_memo_set(
+                        _VERIFIED_CONSENT_READ_INODES, verified_key, (schema_version, int(version))
+                    )
+                    if wal_ok:
+                        _consent_memo_set(
+                            _VERIFIED_CONSENT_WRITE_INODES,
+                            verified_key,
+                            (schema_version, int(version)),
+                        )
         except BaseException:
+            if inode_key is not None:
+                _consent_memo_discard(inode_key)
             conn.close()
             raise
         return conn
@@ -772,9 +954,9 @@ class GuardConsentStore:
         return _NamespaceState(row[0], bool(row[1]))
 
     def _has_namespace(self) -> bool:
-        if not self.exists():
+        conn = self.connect_readonly()
+        if conn is None:
             return False
-        conn = self.connect()
         try:
             return self._namespace(conn) is not None
         finally:
@@ -1144,9 +1326,9 @@ class GuardConsentHost:
         )
 
     def pending(self) -> list[PromptRow]:
-        if not self._store.exists():
+        conn = self._store.connect_readonly()
+        if conn is None:
             return []
-        conn = self._store.connect()
         try:
             conn.execute("BEGIN")
             state = self._store._namespace(conn)
@@ -1160,9 +1342,9 @@ class GuardConsentHost:
             conn.close()
 
     def prompt(self, tenant: str, collection_rev: int) -> PromptRow | None:
-        if not self._store.exists():
+        conn = self._store.connect_readonly()
+        if conn is None:
             return None
-        conn = self._store.connect()
         try:
             conn.execute("BEGIN")
             state = self._store._namespace(conn)
@@ -1184,9 +1366,9 @@ class GuardConsentHost:
         return set(self._column("SELECT scope FROM declined_scopes WHERE tenant = ?", (tenant,)))
 
     def consent(self, tenant: str) -> dict[str, Any] | None:
-        if not self._store.exists():
+        conn = self._store.connect_readonly()
+        if conn is None:
             return None
-        conn = self._store.connect()
         try:
             conn.execute("BEGIN")
             state = self._store._namespace(conn)
@@ -1207,9 +1389,9 @@ class GuardConsentHost:
     def notices(self, *, unshown_only: bool = True) -> list[dict[str, Any]]:
         """The receipt notices (§5.7c / §15.4' C3) for a surface to render."""
 
-        if not self._store.exists():
+        conn = self._store.connect_readonly()
+        if conn is None:
             return []
-        conn = self._store.connect()
         try:
             conn.execute("BEGIN")
             state = self._store._namespace(conn)
@@ -1233,9 +1415,9 @@ class GuardConsentHost:
     def observed_namespace_epoch(self) -> int | None:
         """The cleanly observed namespace epoch (>= 1), else ``None``."""
 
-        if not self._store.exists():
+        conn = self._store.connect_readonly()
+        if conn is None:
             return None
-        conn = self._store.connect()
         try:
             conn.execute("BEGIN")
             state = self._store._namespace(conn)
@@ -1248,9 +1430,9 @@ class GuardConsentHost:
     def namespace_reset_pending(self) -> bool:
         """True iff a namespace reset was observed and cleanup has not finished."""
 
-        if not self._store.exists():
+        conn = self._store.connect_readonly()
+        if conn is None:
             return False
-        conn = self._store.connect()
         try:
             conn.execute("BEGIN")
             state = self._store._namespace(conn)
@@ -1273,9 +1455,9 @@ class GuardConsentHost:
         while ``reset_pending`` is set are excluded).
         """
 
-        if not self._store.exists():
+        conn = self._store.connect_readonly()
+        if conn is None:
             return []
-        conn = self._store.connect()
         try:
             conn.execute("BEGIN")
             state = self._store._namespace(conn)
@@ -1317,9 +1499,9 @@ class GuardConsentHost:
     def enrolled_install_id(self) -> str | None:
         """This install's id once the server has enrolled its key, else ``None``. No writes."""
 
-        if not self._store.exists():
+        conn = self._store.connect_readonly()
+        if conn is None:
             return None
-        conn = self._store.connect()
         try:
             found = conn.execute("SELECT install_id, enrolled FROM install WHERE id = 1").fetchone()
         finally:
@@ -1339,9 +1521,9 @@ class GuardConsentHost:
         server's per-account answer -- the fail-safe A2 documents.
         """
 
-        if not self._store.exists():
+        conn = self._store.connect_readonly()
+        if conn is None:
             return None
-        conn = self._store.connect()
         try:
             found = conn.execute("SELECT install_id FROM install WHERE id = 1").fetchone()
         finally:
@@ -1445,18 +1627,18 @@ class GuardConsentHost:
         self._exec("UPDATE notices SET shown = 1 WHERE id = ?", (notice_id,))
 
     def refusals(self) -> list[dict[str, Any]]:
-        if not self._store.exists():
+        conn = self._store.connect_readonly()
+        if conn is None:
             return []
-        conn = self._store.connect()
         try:
             return [dict(r) for r in conn.execute("SELECT * FROM refusals ORDER BY id")]
         finally:
             conn.close()
 
     def _scalar(self, sql: str, args: tuple[Any, ...]) -> Any:
-        if not self._store.exists():
+        conn = self._store.connect_readonly()
+        if conn is None:
             return None
-        conn = self._store.connect()
         try:
             found = conn.execute(sql, args).fetchone()
             return found[0] if found is not None else None
@@ -1464,9 +1646,9 @@ class GuardConsentHost:
             conn.close()
 
     def _column(self, sql: str, args: tuple[Any, ...]) -> list[Any]:
-        if not self._store.exists():
+        conn = self._store.connect_readonly()
+        if conn is None:
             return []
-        conn = self._store.connect()
         try:
             return [r[0] for r in conn.execute(sql, args).fetchall()]
         finally:
@@ -2976,9 +3158,9 @@ class GuardConsentHost:
     ) -> OptionalCardDescriptor | None:
         """Return a pending optional offer card for ``tenant``, respecting local decline/stop."""
 
-        if not self._store.exists():
+        conn = self._store.connect_readonly()
+        if conn is None:
             return None
-        conn = self._store.connect()
         try:
             conn.execute("BEGIN")
             state = self._store._namespace(conn)
@@ -3034,9 +3216,9 @@ class GuardConsentHost:
     ) -> OptionalCardDescriptor | None:
         """Return a standalone optional withdrawal descriptor (available even when paused/off)."""
 
-        if not self._store.exists():
+        conn = self._store.connect_readonly()
+        if conn is None:
             return None
-        conn = self._store.connect()
         try:
             conn.execute("BEGIN")
             state = self._store._namespace(conn)
@@ -3055,9 +3237,9 @@ class GuardConsentHost:
     def optional_withdraw_pending(self, tenant: str, card_key: str = OFFER_WORK_SAFETY_V1) -> bool:
         """True when a local optional withdrawal is committed and awaiting server delivery."""
 
-        if not self._store.exists():
+        conn = self._store.connect_readonly()
+        if conn is None:
             return False
-        conn = self._store.connect()
         try:
             conn.execute("BEGIN")
             state = self._store._namespace(conn)
@@ -3081,9 +3263,9 @@ class GuardConsentHost:
     ) -> str | None:
         """Return the live 32-hex ``grant_gen`` witness for ``(tenant, card_key)``, or ``None``."""
 
-        if not self._store.exists():
+        conn = self._store.connect_readonly()
+        if conn is None:
             return None
-        conn = self._store.connect()
         try:
             conn.execute("BEGIN")
             state = self._store._namespace(conn)
@@ -3827,9 +4009,9 @@ class GuardConsentHost:
                 logger.debug("guard consent mirror could not be withdrawn", exc_info=True)
 
     def _rows(self, sql: str, args: tuple[Any, ...]) -> list[tuple[Any, ...]]:
-        if not self._store.exists():
+        conn = self._store.connect_readonly()
+        if conn is None:
             return []
-        conn = self._store.connect()
         try:
             return [tuple(r) for r in conn.execute(sql, args).fetchall()]
         finally:

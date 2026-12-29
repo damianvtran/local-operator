@@ -3687,6 +3687,53 @@ _SESSION_PAGE_LIMIT = 500
 _WorkspaceRestID = Annotated[str, Field(pattern=BULK_RECEIPT_SESSION_ID_PATTERN)]
 
 
+@functools.lru_cache(maxsize=1)
+def _session_list_crud_adapter() -> Any:
+    from pydantic import TypeAdapter
+
+    return TypeAdapter(CRUDResponse[SessionList])
+
+
+@functools.lru_cache(maxsize=1)
+def _snapshot_crud_adapter() -> Any:
+    from pydantic import TypeAdapter
+
+    return TypeAdapter(CRUDResponse[SessionSnapshot])
+
+
+@functools.lru_cache(maxsize=1)
+def _history_crud_adapter() -> Any:
+    from pydantic import TypeAdapter
+
+    return TypeAdapter(CRUDResponse[HistoryPage])
+
+
+def _encode_crud_json(adapter: Any, result: Any) -> bytes:
+    """Validate and JSON-encode ``CRUDResponse[...]`` off the event loop.
+
+    Returning ``Response(content=..., media_type="application/json")`` keeps
+    each route's ``response_model=CRUDResponse[...]`` OpenAPI contract intact
+    while bypassing FastAPI's synchronous MainThread ``serialize_response`` /
+    ``json.dumps`` on multi-MB session list, snapshot, and history payloads.
+    Uses Pydantic's compiled Rust serializer directly to UTF-8 bytes so the
+    wire output (including ``exclude_if``, validators, and defaults) is
+    byte-for-byte identical to FastAPI's default path.
+    """
+    from fastapi.exceptions import ResponseValidationError
+    from pydantic import ValidationError
+
+    envelope = {
+        "status": 200,
+        "message": "Desktop session result.",
+        "result": result,
+    }
+    try:
+        validated = adapter.validate_python(envelope)
+    except ValidationError as exc:
+        raise ResponseValidationError(errors=exc.errors(), body=envelope) from exc
+    return cast(bytes, adapter.dump_json(validated))
+
+
 @router.get("/v1/desktop/sessions", response_model=CRUDResponse[SessionList])
 async def list_sessions(
     request: Request,
@@ -3809,29 +3856,31 @@ async def list_sessions(
         # the marker answers "was every read behind this row the one that
         # produced it" — a listing can be fully stamped and still be degraded.
         degraded = sorted({source for row in sessions for source in row.get("degraded") or ()})
-        return reply(
-            {
-                "sessions": sessions,
-                "truncated": page.truncated,
-                "limit": limit,
-                "degraded": degraded,
-                # THE FOUR PAGING FIELDS, always present and defaulted (see
-                # ``SessionList``): the position to resume this scope from, whether
-                # the cursor the client sent could be used, an echo of the scope
-                # this page answers, and the census when it was asked for.
-                #
-                # ``scope`` is echoed from the REQUEST rather than read off the
-                # answer's rows, because a page may land after the operator
-                # collapsed the group that asked for it: the client must be able to
-                # attribute an answer to the request that produced it without
-                # relying on the ordering of its own promises.
-                "next_cursor": page.next_cursor,
-                "cursor_missing": page.cursor_missing,
-                "scope": None if scope is None else {"kind": scope.kind, "name": scope.name},
-                "counts": page.counts,
-                "delegated_cleanup_notice": await _delegated_cleanup_notice(request),
-            }
-        )
+        list_result = {
+            "sessions": sessions,
+            "truncated": page.truncated,
+            "limit": limit,
+            "degraded": degraded,
+            # THE FOUR PAGING FIELDS, always present and defaulted (see
+            # ``SessionList``): the position to resume this scope from, whether
+            # the cursor the client sent could be used, an echo of the scope
+            # this page answers, and the census when it was asked for.
+            #
+            # ``scope`` is echoed from the REQUEST rather than read off the
+            # answer's rows, because a page may land after the operator
+            # collapsed the group that asked for it: the client must be able to
+            # attribute an answer to the request that produced it without
+            # relying on the ordering of its own promises.
+            "next_cursor": page.next_cursor,
+            "cursor_missing": page.cursor_missing,
+            "scope": None if scope is None else {"kind": scope.kind, "name": scope.name},
+            "counts": page.counts,
+            "delegated_cleanup_notice": await _delegated_cleanup_notice(request),
+        }
+    encoded = await run_interactive(
+        request, _encode_crud_json, _session_list_crud_adapter(), list_result
+    )
+    return Response(content=encoded, media_type="application/json")
 
 
 @router.get("/v1/desktop/sessions/search", response_model=CRUDResponse[SessionSearch])
@@ -4751,24 +4800,28 @@ async def snapshot(
                         "DiffBindingReadOptions", {"diff_bindings": True} if diff_bindings else {}
                     ),
                 ),
-                asyncio.to_thread(RowProjector(pool.root).info, session_id),
+                run_interactive(request, RowProjector(pool.root).info, session_id),
             )
             provider_login_capable = _provider_login_read_capable(
                 inline_ui, inline_ui_provider_login, bridge
             )
+            image_grid_capable = _image_grid_read_capable(inline_ui, inline_ui_image_grid, bridge)
+
+        def _finish_snapshot() -> bytes:
+            out_frame = frame
             if inline_ui:
-                frame = filter_desktop_provider_login(frame, capable=provider_login_capable)
-                frame = filter_desktop_image_grid(
-                    frame,
-                    capable=_image_grid_read_capable(inline_ui, inline_ui_image_grid, bridge),
-                )
+                out_frame = filter_desktop_provider_login(out_frame, capable=provider_login_capable)
+                out_frame = filter_desktop_image_grid(out_frame, capable=image_grid_capable)
             # The temporary-chat object rides on the snapshot so an open chat shows
             # its pill and countdown without a list read. ``null`` for every other
             # conversation (a peer's id has no local mark, so it reads ``null`` too).
-            payload = frame.get("payload") if isinstance(frame, dict) else None
+            payload = out_frame.get("payload") if isinstance(out_frame, dict) else None
             if isinstance(payload, dict):
                 payload["temporary"] = temporary_info
-            return reply(frame)
+            return _encode_crud_json(_snapshot_crud_adapter(), out_frame)
+
+        encoded = await run_snapshot(request, _finish_snapshot)
+        return Response(content=encoded, media_type="application/json")
     finally:
         if release_paint_hold is not None:
             release_paint_hold()
@@ -4799,7 +4852,7 @@ async def _remote_open_refusal(request: Request, session_id: str) -> None:
     """
     from local_operator.server.utils.desktop_mesh import remote_owner
 
-    owner = await asyncio.to_thread(remote_owner, host(request).root, session_id)
+    owner = await run_interactive(request, remote_owner, host(request).root, session_id)
     if owner is None:
         return
     device_id, device_name = owner
@@ -4916,14 +4969,21 @@ async def history(
         provider_login_capable = _provider_login_read_capable(
             inline_ui, inline_ui_provider_login, bridge
         )
+        image_grid_capable = _image_grid_read_capable(inline_ui, inline_ui_image_grid, bridge)
+
+    def _finish_history() -> bytes:
+        out_answer = answer
         if inline_ui:
-            answer = strip_durable_inline_ui_nulls(
+            out_answer = strip_durable_inline_ui_nulls(
                 filter_image_grid_carrier(
-                    filter_provider_login(answer, capable=provider_login_capable),
-                    capable=_image_grid_read_capable(inline_ui, inline_ui_image_grid, bridge),
+                    filter_provider_login(out_answer, capable=provider_login_capable),
+                    capable=image_grid_capable,
                 )
             )
-        return reply(answer)
+        return _encode_crud_json(_history_crud_adapter(), out_answer)
+
+    encoded = await run_snapshot(request, _finish_history)
+    return Response(content=encoded, media_type="application/json")
 
 
 @router.get(

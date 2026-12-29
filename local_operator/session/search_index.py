@@ -81,6 +81,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -328,7 +330,51 @@ def _digest_archive_head(session_dir: Path) -> tuple[str, bool]:
 # A picker uses one store at a time. Keep only its last parsed, multi-MB
 # document; other stores may evict it, never borrow it. The file's identity is
 # checked on every lookup, including after another process replaces the index.
+# Idle-expired after ``_INDEX_CACHE_IDLE_S`` so parsed digest dicts do not stay
+# resident indefinitely between searches.
 _INDEX_CACHE: StatFileCache[dict[str, Any]] = StatFileCache(maxsize=1)
+_INDEX_CACHE_IDLE_S = 120.0
+_INDEX_CACHE_TIMER_MIN_ENTRIES = 64
+_INDEX_CACHE_LOCK = threading.Lock()
+_INDEX_CACHE_LAST_USED = 0.0
+_INDEX_CACHE_TIMER: threading.Timer | None = None
+
+
+def _schedule_index_cache_trim_locked(delay: float | None = None) -> None:
+    global _INDEX_CACHE_TIMER
+    if _INDEX_CACHE_TIMER is not None:
+        return
+    wait = _INDEX_CACHE_IDLE_S if delay is None else max(0.05, delay)
+    timer = threading.Timer(wait, _trim_index_cache_if_idle)
+    timer.daemon = True
+    timer.name = "lop-search-index-cache-trim"
+    _INDEX_CACHE_TIMER = timer
+    timer.start()
+
+
+def _trim_index_cache_if_idle() -> None:
+    global _INDEX_CACHE_TIMER
+    with _INDEX_CACHE_LOCK:
+        _INDEX_CACHE_TIMER = None
+        if not len(_INDEX_CACHE):
+            return
+        remaining = _INDEX_CACHE_IDLE_S - (time.monotonic() - _INDEX_CACHE_LAST_USED)
+        if remaining > 0.05:
+            _schedule_index_cache_trim_locked(remaining)
+            return
+        _INDEX_CACHE.clear()
+
+
+def clear_index_cache_if_idle(*, now: float | None = None) -> bool:
+    """Clear ``_INDEX_CACHE`` if untouched for at least ``_INDEX_CACHE_IDLE_S``."""
+    with _INDEX_CACHE_LOCK:
+        if not len(_INDEX_CACHE):
+            return False
+        current = time.monotonic() if now is None else now
+        if current - _INDEX_CACHE_LAST_USED < _INDEX_CACHE_IDLE_S:
+            return False
+        _INDEX_CACHE.clear()
+        return True
 
 
 def _read_index(path: Path) -> dict[str, Any] | None:
@@ -347,7 +393,20 @@ def _read_index(path: Path) -> dict[str, Any] | None:
 
 def _load(path: Path) -> dict[str, Any]:
     """Read-only snapshot, empty on failure. Both writers replace entries, never mutate them."""
-    return _INDEX_CACHE.get_or_load(path, _read_index) or {}
+    global _INDEX_CACHE_LAST_USED
+    with _INDEX_CACHE_LOCK:
+        now = time.monotonic()
+        if len(_INDEX_CACHE) and (now - _INDEX_CACHE_LAST_USED) >= _INDEX_CACHE_IDLE_S:
+            _INDEX_CACHE.clear()
+        _INDEX_CACHE_LAST_USED = now
+    loaded = _INDEX_CACHE.get_or_load(path, _read_index)
+    if loaded is not None:
+        with _INDEX_CACHE_LOCK:
+            _INDEX_CACHE_LAST_USED = time.monotonic()
+            if len(loaded) >= _INDEX_CACHE_TIMER_MIN_ENTRIES:
+                _schedule_index_cache_trim_locked()
+        return loaded
+    return {}
 
 
 def _save(path: Path, entries: dict[str, Any]) -> None:
@@ -686,6 +745,34 @@ def _within_edit_distance(a: str, b: str, max_distance: int) -> bool:
     return previous[-1] <= max_distance
 
 
+#: Maximum cached query-token resolutions per :class:`SoftSearchIndex`.
+#: Cleared whenever the vocabulary rebuilds or the index clears.
+_RESOLVE_CACHE_MAX = 256
+
+
+def _char_mask(word: str) -> int:
+    """63-bit character presence bitmask for exact edit-distance <= 2 pruning.
+
+    Each Levenshtein edit (insert, delete, substitute) removes at most 1
+    distinct character from ``a`` and introduces at most 1 distinct character
+    into ``b``. Therefore ``edit_distance(a, b) <= 2`` implies both
+    ``(mask_a & ~mask_b).bit_count() <= 2`` and
+    ``(mask_b & ~mask_a).bit_count() <= 2`` (and thus
+    ``(mask_a ^ mask_b).bit_count() <= 4``). Mapping non-ASCII characters via
+    ``ord(c) % 27`` can only reduce differing bits, never cause a false negative.
+    """
+    mask = 0
+    for ch in word:
+        code = ord(ch)
+        if 97 <= code <= 122:
+            mask |= 1 << (code - 97)
+        elif 48 <= code <= 57:
+            mask |= 1 << (code - 22)
+        else:
+            mask |= 1 << (36 + (code % 27))
+    return mask
+
+
 def _token_soft_matches(needle_token: str, haystack_tokens: set[str]) -> bool:
     """True when ``needle_token`` softly matches any token in the haystack.
 
@@ -753,25 +840,78 @@ class SoftSearchIndex:
     """
 
     def __init__(self) -> None:
-        # sid -> (digest_string, frozenset_of_tokens). Keyed on the digest
-        # string so a re-digested session (new string) is re-tokenised, and
-        # pruned to the live sids on each sync so it cannot grow unbounded.
-        self._tokens: dict[str, tuple[str, frozenset[str]]] = {}
-        # Deduplicated view of every token across the cached digests, plus the
-        # buckets that bound the DP candidate list. ``None`` marks them stale
-        # (a token-cache change or the first search), so they rebuild lazily.
-        self._vocab: set[str] | None = None
-        self._by_len: dict[int, set[str]] = {}
-        self._by_first: dict[str, list[str]] = {}
+        # sid -> (digest_string, untracked_tuple_of_unique_tokens). Keyed on
+        # the digest string so a re-digested session (new string) is
+        # re-tokenised, and pruned to the live sids on each sync so it cannot
+        # grow unbounded. Stored as tuples of strings (not frozensets) so
+        # CPython untracks every value from cyclic GC.
+        self._tokens: dict[str, tuple[str, tuple[str, ...]]] = {}
+        # Buckets and compact integer-doc-id postings derived from ``_tokens``
+        # without retaining a separate ``_vocab`` set. All values are tuples of
+        # strings or ints (GC-untracked after collection).
+        self._vocab_ready: bool = False
+        self._by_len: dict[int, tuple[str, ...]] = {}
+        #: Parallel untracked ``int`` bitmasks aligned with ``_by_len[length]``
+        #: so ``_resolve`` prunes impossible edit-distance candidates before DP
+        #: without allocating per-word 2-tuples.
+        self._by_len_masks: dict[int, tuple[int, ...]] = {}
+        self._by_first: dict[str, tuple[str, ...]] = {}
+        self._doc_ids: tuple[str, ...] = ()
+        self._postings: dict[str, tuple[int, ...]] = {}
+        #: Bounded query-token resolution cache (``needle_token -> tuple[str, ...]``,
+        #: GC-untracked) cleared whenever the vocabulary changes.
+        self._resolve_cache: dict[str, tuple[str, ...]] = {}
+        self._approx_bytes: int = 0
+        self._last_used: float = 0.0
+
+    @staticmethod
+    def _entry_bytes(sid: str, digest: str, tokens: tuple[str, ...]) -> int:
+        # Approximate heap weight for byte-budgeted LRU caches (e.g.
+        # transcript_find._SOFT_LRU): digest text + unique token refs + postings.
+        return 128 + len(sid) + len(digest) + len(tokens) * 64
+
+    def touch(self, *, now: float | None = None) -> None:
+        """Record recent access time for idle-TTL expiration."""
+        self._last_used = time.monotonic() if now is None else now
+
+    def estimated_bytes(self) -> int:
+        """Approximate retained memory in bytes (O(1))."""
+        return self._approx_bytes
+
+    def clear(self) -> None:
+        """Drop all cached document tokens, vocabulary buckets, and postings."""
+        self._tokens.clear()
+        self._vocab_ready = False
+        self._by_len.clear()
+        self._by_len_masks.clear()
+        self._by_first.clear()
+        self._doc_ids = ()
+        self._postings.clear()
+        self._resolve_cache.clear()
+        self._approx_bytes = 0
+
+    def clear_if_idle(self, idle_s: float, *, now: float | None = None) -> bool:
+        """Clear cached state when untouched for at least ``idle_s`` seconds."""
+        if not self._tokens:
+            return False
+        current = time.monotonic() if now is None else now
+        if current - self._last_used < idle_s:
+            return False
+        self.clear()
+        return True
 
     def _sync(self, digests: dict[str, str]) -> None:
         """Reconcile the token cache with ``digests``; rebuild vocab if it moved."""
+        self._last_used = time.monotonic()
         changed = False
         # Drop entries for sessions that are no longer listed. This is what
         # keeps the cache bounded by the live store rather than by the number
         # of distinct digests seen over the picker's life.
         for sid in [sid for sid in self._tokens if sid not in digests]:
-            del self._tokens[sid]
+            old_digest, old_tokens = self._tokens.pop(sid)
+            self._approx_bytes = max(
+                0, self._approx_bytes - self._entry_bytes(sid, old_digest, old_tokens)
+            )
             changed = True
         for sid, digest in digests.items():
             cached = self._tokens.get(sid)
@@ -779,33 +919,47 @@ class SoftSearchIndex:
             # re-digest after a rename/append), so freshness is honoured without
             # re-tokenising unchanged digests every keystroke.
             if cached is None or cached[0] != digest:
-                self._tokens[sid] = (digest, frozenset(_tokenize(digest)))
+                if cached is not None:
+                    self._approx_bytes = max(
+                        0, self._approx_bytes - self._entry_bytes(sid, cached[0], cached[1])
+                    )
+                tokens = tuple(dict.fromkeys(_tokenize(digest)))
+                self._tokens[sid] = (digest, tokens)
+                self._approx_bytes += self._entry_bytes(sid, digest, tokens)
                 changed = True
-        if changed or self._vocab is None:
+        if changed or not self._vocab_ready:
             self._rebuild_vocab()
 
     def _rebuild_vocab(self) -> None:
-        """Recompute the deduplicated vocabulary and its DP-narrowing buckets."""
-        vocab: set[str] = set()
-        for _digest, tokens in self._tokens.values():
-            vocab |= tokens
-        by_len: dict[int, set[str]] = {}
-        by_first: dict[str, list[str]] = {}
-        for word in vocab:
-            by_len.setdefault(len(word), set()).add(word)
-            by_first.setdefault(word[0], []).append(word)
-        self._vocab = vocab
-        self._by_len = by_len
-        self._by_first = by_first
+        """Recompute compact integer-doc-id postings and DP-narrowing buckets."""
+        doc_ids: list[str] = []
+        postings_mut: dict[str, list[int]] = {}
+        for doc_id, (sid, (_digest, tokens)) in enumerate(self._tokens.items()):
+            doc_ids.append(sid)
+            for word in tokens:
+                postings_mut.setdefault(word, []).append(doc_id)
+        by_len_mut: dict[int, list[str]] = {}
+        by_len_masks_mut: dict[int, list[int]] = {}
+        by_first_mut: dict[str, list[str]] = {}
+        for word in postings_mut:
+            length = len(word)
+            by_len_mut.setdefault(length, []).append(word)
+            if length >= _SOFT_MIN_TOKEN:
+                by_len_masks_mut.setdefault(length, []).append(_char_mask(word))
+            by_first_mut.setdefault(word[0], []).append(word)
+        self._doc_ids = tuple(doc_ids)
+        self._postings = {word: tuple(ids) for word, ids in postings_mut.items()}
+        self._by_len = {length: tuple(words) for length, words in by_len_mut.items()}
+        self._by_len_masks = {length: tuple(masks) for length, masks in by_len_masks_mut.items()}
+        self._by_first = {first: tuple(words) for first, words in by_first_mut.items()}
+        self._resolve_cache.clear()
+        self._vocab_ready = True
 
-    def _resolve(self, needle_token: str) -> set[str]:
-        """Vocabulary words this query token softly matches (see :func:`_token_soft_matches`).
-
-        The per-vocabulary equivalent of :func:`_token_soft_matches`: instead of
-        asking "does this token match any word in one digest", it computes, once,
-        the set of ALL vocabulary words the token matches, so every digest is then
-        answered by a set intersection. Same three tiers, same bounds.
-        """
+    def _resolve_tuple(self, needle_token: str) -> tuple[str, ...]:
+        """Cached, GC-untracked tuple of vocabulary words matching ``needle_token``."""
+        cached = self._resolve_cache.get(needle_token)
+        if cached is not None:
+            return cached
         matches: set[str] = set()
         # Prefix (which subsumes exact): a vocabulary word beginning with the
         # query token shares its first letter, so only that bucket can contain a
@@ -813,24 +967,58 @@ class SoftSearchIndex:
         for word in self._by_first.get(needle_token[0], ()):
             if word.startswith(needle_token):
                 matches.add(word)
-        # Edit distance <=2, both tokens >=4 chars. A word within two edits can
-        # differ in length by at most two, so only those length buckets can hold
-        # a fuzzy hit \u2014 this is what turns the DP from ~180k runs into ~a few
-        # hundred. The length and bound checks match _token_soft_matches exactly.
+        # Edit distance <=2, both tokens >=4 chars. Narrowed by length +/-2 and
+        # exact character-bitmask lower bounds before running the DP.
         if len(needle_token) >= _SOFT_MIN_TOKEN:
-            for length in range(
-                len(needle_token) - _SOFT_MAX_DISTANCE,
-                len(needle_token) + _SOFT_MAX_DISTANCE + 1,
-            ):
-                for word in self._by_len.get(length, ()):
-                    if len(word) >= _SOFT_MIN_TOKEN and _within_edit_distance(
-                        needle_token, word, _SOFT_MAX_DISTANCE
+            needle_mask = _char_mask(needle_token)
+            min_len = max(_SOFT_MIN_TOKEN, len(needle_token) - _SOFT_MAX_DISTANCE)
+            max_len = len(needle_token) + _SOFT_MAX_DISTANCE
+            max_diff_bits = _SOFT_MAX_DISTANCE * 2
+            for length in range(min_len, max_len + 1):
+                words = self._by_len.get(length)
+                if not words:
+                    continue
+                masks = self._by_len_masks[length]
+                for word, word_mask in zip(words, masks):
+                    diff = needle_mask ^ word_mask
+                    if (
+                        diff.bit_count() > max_diff_bits
+                        or (diff & needle_mask).bit_count() > _SOFT_MAX_DISTANCE
+                        or (diff & word_mask).bit_count() > _SOFT_MAX_DISTANCE
+                        or word in matches
                     ):
+                        continue
+                    if _within_edit_distance(needle_token, word, _SOFT_MAX_DISTANCE):
                         matches.add(word)
-        return matches
+        result = tuple(matches)
+        if len(self._resolve_cache) >= _RESOLVE_CACHE_MAX:
+            del self._resolve_cache[next(iter(self._resolve_cache))]
+        self._resolve_cache[needle_token] = result
+        return result
+
+    def _resolve(self, needle_token: str) -> set[str]:
+        """Vocabulary words this query token softly matches (see :func:`_token_soft_matches`).
+
+        The per-vocabulary equivalent of :func:`_token_soft_matches`: instead of
+        asking "does this token match any word in one digest", it computes, once,
+        the set of ALL vocabulary words the token matches, so every digest is then
+        answered via compact inverted postings. Same three tiers, same bounds.
+        """
+        return set(self._resolve_tuple(needle_token))
+
+    def matching_doc_ids(self, resolved_words: set[str] | tuple[str, ...]) -> set[str]:
+        """Document ids containing at least one word in ``resolved_words``."""
+        if not resolved_words:
+            return set()
+        postings = self._postings
+        hits: set[int] = set()
+        for word in resolved_words:
+            hits.update(postings.get(word, ()))
+        doc_ids = self._doc_ids
+        return {doc_ids[doc_id] for doc_id in hits}
 
     def search(self, digests: dict[str, str], query: str) -> set[str]:
-        """Ids whose body SOFTLY matches ``query`` \u2014 prefix, typo, or word-order.
+        """Ids whose body SOFTLY matches ``query`` — prefix, typo, or word-order.
 
         Identical result to :func:`soft_search_digests`; see this class's
         docstring for why it is dramatically cheaper across repeated calls over
@@ -841,21 +1029,31 @@ class SoftSearchIndex:
         needle_tokens = _tokenize(query)
         if not needle_tokens:
             return set()
-        # Resolve each query token to the vocabulary words it matches, once. A
-        # query token that matches nothing in the whole store yields an empty
-        # set here, which makes the AND below reject every digest \u2014 the same
-        # "excludes rather than ranks" bound the stateless version relied on.
-        resolved = [self._resolve(token) for token in needle_tokens]
-        matched: set[str] = set()
-        for sid, (_digest, tokens) in self._tokens.items():
-            if not tokens:
-                continue
-            # Order-independent AND: every query token must have a resolved word
-            # present in this digest's token set. Set intersection replaces the
-            # per-token DP the stateless version ran here.
-            if all(tokens & words for words in resolved):
-                matched.add(sid)
-        return matched
+        # Resolve each query token to the vocabulary words it matches, once, and
+        # intersect their integer-doc-id postings. A query token that matches
+        # nothing in the whole store returns immediately — the same "excludes
+        # rather than ranks" bound the stateless version relied on.
+        postings = self._postings
+        matched_ids: set[int] | None = None
+        for token in needle_tokens:
+            words = self._resolve_tuple(token)
+            if not words:
+                return set()
+            hits: set[int] = set()
+            for word in words:
+                hits.update(postings.get(word, ()))
+            if not hits:
+                return set()
+            if matched_ids is None:
+                matched_ids = hits
+            else:
+                matched_ids &= hits
+                if not matched_ids:
+                    return set()
+        if not matched_ids:
+            return set()
+        doc_ids = self._doc_ids
+        return {doc_ids[doc_id] for doc_id in matched_ids}
 
 
 def soft_search_digests(digests: dict[str, str], query: str) -> set[str]:

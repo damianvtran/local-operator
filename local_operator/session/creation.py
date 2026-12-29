@@ -64,11 +64,8 @@ def _stored(directory: Path) -> float | None:
         return None
 
 
-def session_created_at(directory: Path) -> float:
-    """Read canonical birth, then legacy fork provenance/filesystem birth, or zero."""
-    stored = _stored(directory)
-    if stored is not None:
-        return stored
+def _fallback_created_at(directory: Path) -> float:
+    """Legacy fork provenance or filesystem birth fallback when ``created_at.json`` is unusable."""
     try:
         origin = json.loads((directory / "origin.json").read_text(encoding="utf-8"))
         forked = _timestamp(origin.get("forked_at")) if isinstance(origin, dict) else None
@@ -80,6 +77,14 @@ def session_created_at(directory: Path) -> float:
         return _timestamp(getattr(directory.stat(), "st_birthtime", None)) or 0.0
     except OSError:
         return 0.0
+
+
+def session_created_at(directory: Path) -> float:
+    """Read canonical birth, then legacy fork provenance/filesystem birth, or zero."""
+    stored = _stored(directory)
+    if stored is not None:
+        return stored
+    return _fallback_created_at(directory)
 
 
 def ensure_session_created_at(directory: Path, proposed: float) -> float:

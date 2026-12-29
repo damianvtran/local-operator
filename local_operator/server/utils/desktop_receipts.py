@@ -42,6 +42,13 @@ _WAL_ATTEMPTS = 6
 _WAL_RETRY_BACKOFF_S = 0.05
 _WAL_BUSY_TIMEOUT_MS = 250
 
+#: Retention cap for completed rows in ``receipts`` (by ``rowid``, zero schema
+#: migration). Pending rows (``result IS NULL``) are never pruned.
+_MAX_COMPLETED_RECEIPTS = 2000
+#: Opportunistically prune completed receipts and run a passive WAL checkpoint
+#: once every N committed receipt writes.
+_MAINTENANCE_WRITE_INTERVAL = 200
+
 
 def _adopt_wal(db: sqlite3.Connection) -> None:
     """Convert the receipts store to WAL: bounded retry, short window, optional.
@@ -190,6 +197,7 @@ class DesktopReceipts:
         self._conn: sqlite3.Connection | None = None
         self._conn_key: tuple[int, int] | None = None
         self._conn_finalizer: weakref.finalize[Any, Any] | None = None
+        self._writes_since_maintenance = 0
 
     def _checked_identity(
         self,
@@ -280,7 +288,31 @@ class DesktopReceipts:
     def _stat_key(self) -> tuple[int, int] | None:
         return self._checked_identity(self.path, create=False, missing_ok=True)
 
-    def _check_sidecars_safety_locked(self) -> None:
+    def _check_sidecar_lstat(self, path: Path) -> None:
+        """Verify one WAL/SHM sidecar via ``lstat`` without ``open``/``fstat``/``close``.
+
+        Preserves every sidecar safety invariant (non-symlink, owned by current
+        user, regular file, directory classified as ``SQLITE_CANTOPEN``) without
+        burning 3 extra fd syscalls per sidecar on hot reads.
+        """
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return
+        except OSError as error:
+            classified = _classify_path_oserror(error, path)
+            if classified is error:
+                raise
+            raise classified from error
+        if stat_is_link(info):
+            raise ReceiptStoreSafetyError(f"receipt path is a symlink: {path}")
+        _check_owner(info, path)
+        if stat.S_ISDIR(info.st_mode):
+            raise _cantopen_error(path)
+        if not stat.S_ISREG(info.st_mode):
+            raise ReceiptStoreSafetyError(f"receipt path is not a regular file: {path}")
+
+    def _check_sidecars_safety_locked(self, *, fast: bool = False) -> None:
         """Verify WAL/SHM sidecars are safe paths when present — never pin their inodes.
 
         SQLite legitimately unlinks and recreates ``-wal``/``-shm`` across
@@ -288,7 +320,10 @@ class DesktopReceipts:
         inodes would cause false-positive identity failures.
         """
         for path in (Path(f"{self.path}-wal"), Path(f"{self.path}-shm")):
-            self._checked_identity(path, create=False, missing_ok=True)
+            if fast:
+                self._check_sidecar_lstat(path)
+            else:
+                self._checked_identity(path, create=False, missing_ok=True)
 
     def _check_parent_locked(self, *, create: bool, missing_ok: bool = False) -> bool:
         parent = self.path.parent
@@ -321,10 +356,12 @@ class DesktopReceipts:
             if cur.fetchone() is None:
                 raise ReceiptStoreIdentityError("receipts table is absent")
 
-    def _verify_main_identity_locked(self, expected_key: tuple[int, int]) -> None:
+    def _verify_main_identity_locked(
+        self, expected_key: tuple[int, int], *, fast_sidecars: bool = False
+    ) -> None:
         if self._checked_identity(self.path, create=False, missing_ok=False) != expected_key:
             raise ReceiptStoreIdentityError("receipt database was replaced")
-        self._check_sidecars_safety_locked()
+        self._check_sidecars_safety_locked(fast=fast_sidecars)
 
     def _close_locked(self) -> None:
         finalizer = self._conn_finalizer
@@ -360,7 +397,7 @@ class DesktopReceipts:
                     if expected_identity is not None and current_key != expected_identity:
                         self._close_locked()
                         raise ReceiptStoreIdentityError("receipt database identity changed")
-                    self._check_sidecars_safety_locked()
+                    self._check_sidecars_safety_locked(fast=True)
                     if expected_identity is not None:
                         self._require_receipts_table(self._conn)
                     return self._conn
@@ -393,6 +430,8 @@ class DesktopReceipts:
             # COMMIT -- the same mechanism as the 2026-09 attention incident,
             # one database over.
             db.execute(f"PRAGMA busy_timeout={_RECEIPT_BUSY_TIMEOUT_MS}")
+            db.execute("PRAGMA synchronous=NORMAL")
+            db.execute("PRAGMA temp_store=MEMORY")
             if expected_identity is not None:
                 self._require_receipts_table(db)
             else:
@@ -405,6 +444,17 @@ class DesktopReceipts:
                     db.execute(
                         "CREATE TABLE IF NOT EXISTS receipts (id TEXT PRIMARY KEY, fingerprint "
                         "TEXT NOT NULL, result TEXT)"
+                    )
+                with closing(
+                    db.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='stt_receipts'"
+                    )
+                ) as cur:
+                    has_stt = cur.fetchone() is not None
+                if has_stt:
+                    db.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_stt_receipts_session_delivered "
+                        "ON stt_receipts(session_id, delivered)"
                     )
             db.commit()
             self._verify_main_identity_locked(conn_key)
@@ -457,6 +507,10 @@ class DesktopReceipts:
                     "CREATE TABLE IF NOT EXISTS stt_receipts (id TEXT PRIMARY KEY, "
                     "record_id TEXT UNIQUE NOT NULL, details TEXT NOT NULL, session_id TEXT, "
                     "delivered INTEGER NOT NULL DEFAULT 0)"
+                )
+                db.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_stt_receipts_session_delivered "
+                    "ON stt_receipts(session_id, delivered)"
                 )
                 db.execute(
                     "INSERT OR IGNORE INTO stt_receipts(id, record_id, details) VALUES (?, ?, ?)",
@@ -621,7 +675,7 @@ class DesktopReceipts:
                         self._close_locked()
                         raise ReceiptStoreIdentityError("receipt database identity changed")
                     try:
-                        self._check_sidecars_safety_locked()
+                        self._check_sidecars_safety_locked(fast=True)
                         with closing(self._conn.execute(sql, parameters)) as cur:
                             return cur.fetchone()
                     except sqlite3.OperationalError as error:
@@ -646,7 +700,7 @@ class DesktopReceipts:
             if expected_identity is not None and key != expected_identity:
                 raise ReceiptStoreIdentityError("receipt database identity changed")
             try:
-                self._check_sidecars_safety_locked()
+                self._check_sidecars_safety_locked(fast=True)
             except sqlite3.OperationalError as error:
                 operational(error)
                 return None
@@ -656,7 +710,7 @@ class DesktopReceipts:
                         self.path.absolute().as_uri() + "?mode=ro", uri=True, timeout=10
                     )
                 ) as db:
-                    self._verify_main_identity_locked(key)
+                    self._verify_main_identity_locked(key, fast_sidecars=True)
                     with closing(db.execute(sql, parameters)) as cur:
                         return cur.fetchone()
             except sqlite3.OperationalError as error:
@@ -752,6 +806,69 @@ class DesktopReceipts:
         )
         return state(row)
 
+    @staticmethod
+    def _prune_completed_locked(
+        db: sqlite3.Connection, *, max_completed: int = _MAX_COMPLETED_RECEIPTS
+    ) -> int:
+        """Delete completed ``receipts`` older than the newest ``max_completed`` by ``rowid``.
+
+        Pending rows (``result IS NULL``) are never deleted. Zero schema migration.
+        """
+        keep = max(0, int(max_completed))
+        if keep == 0:
+            cursor = db.execute("DELETE FROM receipts WHERE result IS NOT NULL")
+            return int(cursor.rowcount or 0)
+        cutoff = db.execute(
+            "SELECT rowid FROM receipts WHERE result IS NOT NULL "
+            "ORDER BY rowid DESC LIMIT 1 OFFSET ?",
+            (keep - 1,),
+        ).fetchone()
+        if cutoff is None:
+            return 0
+        cursor = db.execute(
+            "DELETE FROM receipts WHERE result IS NOT NULL AND rowid < ?",
+            (int(cutoff[0]),),
+        )
+        return int(cursor.rowcount or 0)
+
+    def prune_completed(self, *, max_completed: int = _MAX_COMPLETED_RECEIPTS) -> int:
+        """Prune completed ``receipts`` beyond ``max_completed`` and passively checkpoint WAL."""
+        with self._lock:
+            if not self.path.exists():
+                return 0
+            db = self._ensure_conn_locked()
+            try:
+                deleted = self._prune_completed_locked(db, max_completed=max_completed)
+                if db.in_transaction:
+                    db.commit()
+                if deleted > 0:
+                    try:
+                        db.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchall()
+                    except sqlite3.Error:
+                        pass
+                return deleted
+            except BaseException:
+                try:
+                    if db.in_transaction:
+                        db.rollback()
+                except sqlite3.Error:
+                    pass
+                raise
+
+    def _maybe_maintain_locked(self, db: sqlite3.Connection) -> None:
+        """Best-effort periodic prune + passive WAL checkpoint after committed writes."""
+        try:
+            self._prune_completed_locked(db)
+            if db.in_transaction:
+                db.commit()
+            db.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchall()
+        except sqlite3.Error:
+            try:
+                if db.in_transaction:
+                    db.rollback()
+            except sqlite3.Error:
+                pass
+
     def _write_locked(
         self,
         sql: str,
@@ -767,7 +884,7 @@ class DesktopReceipts:
                 raise ReceiptStoreIdentityError("receipt connection has no identity")
             conn_key = self._conn_key
             try:
-                self._verify_main_identity_locked(conn_key)
+                self._verify_main_identity_locked(conn_key, fast_sidecars=True)
                 db.execute(sql, parameters)
                 db.commit()
             except BaseException:
@@ -776,6 +893,10 @@ class DesktopReceipts:
                 except sqlite3.Error:
                     pass
                 raise
+            self._writes_since_maintenance += 1
+            if self._writes_since_maintenance >= _MAINTENANCE_WRITE_INTERVAL:
+                self._writes_since_maintenance = 0
+                self._maybe_maintain_locked(db)
 
     def _release(self, key: str, *, expected_identity: tuple[int, int] | None = None) -> None:
         """Delete an UNFINISHED claim on ``key``, so the same id may run again.

@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import stat
 from typing import Final
 
 ASSET_ID_PREFIX: Final = "la_"
@@ -35,7 +36,59 @@ def is_asset_id(value: str) -> bool:
     return bool(value) and _ASSET_ID_RE.match(value) is not None
 
 
-def path_key(path: str) -> str:
+def _resolve_realpath(absolute: str, realpath_cache: dict[str, str] | None) -> str:
+    """Resolve ``absolute`` with optional per-pass exact + parent-dir memoization.
+
+    When ``realpath_cache`` is supplied, exact repeated paths cost 0 syscalls
+    and siblings inside an already-canonicalized parent directory cost 1
+    ``os.lstat`` on the leaf (verifying it is not a symlink) instead of walking
+    every ancestor component from ``/``. Symlink leaves fall back to full
+    ``os.path.realpath``, preserving identical handling for symlinks and
+    dangling links with zero cross-pass staleness.
+    """
+    if realpath_cache is None:
+        try:
+            return os.path.realpath(absolute)
+        except (OSError, ValueError):
+            return absolute
+
+    cached = realpath_cache.get(absolute)
+    if cached is not None:
+        return cached
+
+    parent, name = os.path.split(absolute)
+    if parent and name and parent != absolute:
+        resolved_parent = realpath_cache.get(parent)
+        if resolved_parent is None:
+            try:
+                resolved_parent = os.path.realpath(parent)
+            except (OSError, ValueError):
+                resolved_parent = parent
+            realpath_cache[parent] = resolved_parent
+        candidate = os.path.join(resolved_parent, name)
+        try:
+            info = os.lstat(candidate)
+        except (FileNotFoundError, NotADirectoryError):
+            # Parent is already canonical and the leaf does not exist, so
+            # ``os.path.realpath(absolute)`` appends ``name`` verbatim.
+            realpath_cache[absolute] = candidate
+            return candidate
+        except OSError:
+            pass
+        else:
+            if not stat.S_ISLNK(info.st_mode):
+                realpath_cache[absolute] = candidate
+                return candidate
+
+    try:
+        resolved = os.path.realpath(absolute)
+    except (OSError, ValueError):
+        resolved = absolute
+    realpath_cache[absolute] = resolved
+    return resolved
+
+
+def path_key(path: str, *, realpath_cache: dict[str, str] | None = None) -> str:
     """``p:<realpath>`` for a path the scanner recorded.
 
     ``realpath`` is best-effort and deliberately never raises: a dangling
@@ -45,10 +98,7 @@ def path_key(path: str) -> str:
     if not path:
         raise ValueError("an empty path has no asset key")
     absolute = os.path.abspath(path)
-    try:
-        resolved = os.path.realpath(absolute)
-    except (OSError, ValueError):
-        resolved = absolute
+    resolved = _resolve_realpath(absolute, realpath_cache)
     return f"p:{resolved}"
 
 
@@ -58,7 +108,12 @@ def digest_key(digest: str) -> str:
     return f"a:{digest}"
 
 
-def key_for(path: str | None, digest: str | None) -> str:
+def key_for(
+    path: str | None,
+    digest: str | None,
+    *,
+    realpath_cache: dict[str, str] | None = None,
+) -> str:
     """The canonical key for a scanned reference. Digest wins when both exist.
 
     A record never carries both today (a path row has no digest, an artifact
@@ -68,7 +123,7 @@ def key_for(path: str | None, digest: str | None) -> str:
     if digest:
         return digest_key(digest)
     if path:
-        return path_key(path)
+        return path_key(path, realpath_cache=realpath_cache)
     raise ValueError("a reference needs a path or a digest")
 
 

@@ -578,3 +578,105 @@ def test_notification_store_recovers_from_same_inode_schema_reset(tmp_path: Path
     assert outcome.action == "created"
     assert store.counts()[0] == 1
     assert store.counts_and_ref_states([ask_ref(SID, "a1")])[0] == 1
+
+
+def test_shared_project_registry_lite_mode_detail_fidelity_o1_sessions_and_zero_mutation_loss(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SharedProjectRegistry uses lite=True, O(1) by_session, single-scan reload, full detail."""
+    import os
+
+    from local_operator.projects import MilestoneEdit
+
+    attachment_src = tmp_path / "evidence.txt"
+    attachment_src.write_text("proof bytes", encoding="utf-8")
+
+    writer = ProjectRegistry(tmp_path)
+    p1 = writer.create_project(
+        ProjectEdit(name="alpha-proj", progress="initial update one"),
+        sessions=[SID],
+    )
+    writer.update_project(
+        p1.id,
+        ProjectEdit(progress="second update with evidence"),
+        attachments=[attachment_src],
+    )
+    p2 = writer.create_project(
+        ProjectEdit(name="beta-proj", progress="beta update"),
+        coordination_sessions=[SID],
+    )
+
+    shared = inbox.shared_project_registry(tmp_path)
+    try:
+        shared.close()
+        shared._thread.join(timeout=5.0)
+        reg = shared.registry_for_read()
+        assert reg._lite is True
+
+        # Listing rows are lite (updates omitted) while retaining search text.
+        listed = {p.id: p for p in reg.list_projects()}
+        assert listed[p1.id]._updates_omitted is True
+        assert listed[p1.id].updates == []
+        assert "initial update one" in listed[p1.id]._updates_search_text
+        assert "second update with evidence" in listed[p1.id]._updates_search_text
+
+        # O(1) by_session lookup returns sorted projects for both work & coordination links.
+        assert [p.name for p in shared.projects_for_session(SID)] == ["alpha-proj", "beta-proj"]
+        assert [p.name for p in reg.projects_for_session(SID)] == ["alpha-proj", "beta-proj"]
+        assert SID in shared._by_session
+
+        # Full detail via get_project, get_project_by_name, and project_for_read includes
+        # complete updates + attachments, and project_for_read skips scanning projects/.
+        scandirs = 0
+        real_scandir = os.scandir
+
+        def count_scandir(*args: Any, **kwargs: Any):
+            nonlocal scandirs
+            scandirs += 1
+            return real_scandir(*args, **kwargs)
+
+        monkeypatch.setattr(os, "scandir", count_scandir)
+        _r, via_fast = shared.project_for_read(p1.id)
+        assert via_fast is not None
+        assert scandirs == 0, "id-addressed project_for_read must not scan projects/"
+        assert via_fast._updates_omitted is False
+        assert len(via_fast.updates) == 2
+        assert len(via_fast.updates[1].attachments) == 1
+        assert via_fast.updates[1].attachments[0].name == "evidence.txt"
+
+        via_id = reg.get_project(p1.id)
+        assert len(via_id.updates) == 2 and len(via_id.updates[1].attachments) == 1
+        via_name = reg.get_project_by_name("alpha-proj")
+        assert via_name is not None and len(via_name.updates) == 2
+
+        # Mutations on the lite registry must NEVER drop existing updates/attachments.
+        reg.update_project(p1.id, ProjectEdit(description="mutated via lite registry"))
+        reg.link_session(p1.id, "b2" * 6)
+        reg.set_milestone(p1.id, MilestoneEdit(name="m1"))
+        reloaded = ProjectRegistry(tmp_path).get_project(p1.id)
+        assert reloaded.description == "mutated via lite registry"
+        assert len(reloaded.updates) == 2
+        assert len(reloaded.updates[1].attachments) == 1
+        assert "b2" * 6 in reloaded.sessions
+        assert [m.name for m in reloaded.milestones] == ["m1"]
+
+        # Direct save of a lite projection is refused by _save_project_locked.
+        lite_row = reg.list_projects()[0]
+        assert lite_row._updates_omitted is True
+        with pytest.raises(ValueError, match="lite project projection"):
+            with reg._persistence_lock():
+                reg._save_project_locked(lite_row)
+
+        # Single-scan dirty reload: an external in-place edit scans projects/ ONCE (not 3x).
+        shared.invalidate()
+        shared.registry_for_read()
+        target = tmp_path / "projects" / f"{p2.id}.json"
+        raw = json.loads(target.read_text(encoding="utf-8"))
+        raw["description"] = "external edit triggering single scan reload"
+        target.write_text(json.dumps(raw), encoding="utf-8")
+
+        scandirs = 0
+        shared.registry_for_read()
+        assert scandirs == 1, f"expected 1 directory scan on dirty reload, got {scandirs}"
+    finally:
+        shared.close()

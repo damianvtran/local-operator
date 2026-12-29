@@ -8,10 +8,12 @@ from __future__ import annotations
 
 import re
 import threading
+import time
 import unicodedata
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import IntEnum
+from typing import Any
 
 from local_operator.resume import SessionRow, fork_haystack
 from local_operator.session.search_index import TITLE_HEADROOM
@@ -167,11 +169,20 @@ class _Document:
     digest: str
     title: str
     body: str
-    words: set[str]
+    # Stored as an untracked tuple (not a GC-tracked set) so retained search
+    # state does not add thousands of containers to cyclic-GC traversal.
+    words: tuple[str, ...]
 
 
-# (best field, best match in that field), one vote per distinct query term.
-_Evidence = tuple[_Field, _Quality]
+# (best field int, best match in that field), one vote per distinct query term.
+_Evidence = tuple[int, _Quality]
+
+# Plain int copies of _Field values so flat posting tuples hold only exact
+# ``str`` and ``int`` elements (CPython untracks them in a single GC pass,
+# whereas IntEnum subclasses stay GC-tracked).
+_FIELD_BODY = int(_Field.BODY)
+_FIELD_OPENING = int(_Field.OPENING)
+_FIELD_TITLE = int(_Field.TITLE)
 
 
 def _edit(term: str, word: str) -> int:
@@ -204,29 +215,75 @@ class _Index:
     Reuse requires *both* input strings to agree, not just the id or the
     identity of a dictionary. Thus two stores can even have the same ids and
     timestamps without sharing an answer. Sync and consult under the same lock.
+
+    Postings and prefix/suffix buckets are stored as flat GC-untracked tuples
+    of exact ``str`` and ``int`` values rather than per-word ``dict``/``set``
+    containers so idle or warm search state does not stall cyclic GC.
     """
 
     def __init__(self) -> None:
         self.docs: dict[str, _Document] = {}
-        self.postings: dict[str, dict[str, _Field]] = {}
-        self.starts: dict[str, set[str]] = {}
-        self.ends: dict[str, set[str]] = {}
+        #: word -> flat alternating ``(sid0, field_int0, sid1, field_int1, ...)``
+        #: tuple (exact ``str``/``int`` only -> untracked by CPython GC).
+        self.postings: dict[str, tuple[Any, ...]] = {}
+        self.starts: dict[str, tuple[str, ...]] = {}
+        self.ends: dict[str, tuple[str, ...]] = {}
 
-    def _drop(self, sid: str) -> None:
+    def clear(self) -> None:
+        """Drop all retained documents, postings, and prefix/suffix buckets."""
+        self.docs.clear()
+        self.postings.clear()
+        self.starts.clear()
+        self.ends.clear()
+
+    def _unpack_posting(self, word: str, dirty: dict[str, dict[str, int]]) -> dict[str, int]:
+        mapping = dirty.get(word)
+        if mapping is None:
+            existing = self.postings.get(word)
+            if existing:
+                it = iter(existing)
+                mapping = dict(zip(it, it))
+            else:
+                mapping = {}
+            dirty[word] = mapping
+        return mapping
+
+    def _unpack_bucket(
+        self,
+        buckets: dict[str, tuple[str, ...]],
+        dirty: dict[str, set[str]],
+        key: str,
+    ) -> set[str]:
+        bucket = dirty.get(key)
+        if bucket is None:
+            bucket = set(buckets.get(key, ()))
+            dirty[key] = bucket
+        return bucket
+
+    def _drop_dirty(
+        self,
+        sid: str,
+        dirty_postings: dict[str, dict[str, int]],
+        dirty_starts: dict[str, set[str]],
+        dirty_ends: dict[str, set[str]],
+    ) -> None:
         for word in self.docs.pop(sid).words:
-            del self.postings[word][sid]
-            if not self.postings[word]:
-                del self.postings[word]
-                for buckets, key in ((self.starts, word[:2]), (self.ends, word[-2:])):
-                    bucket = buckets[key]
-                    assert word in bucket  # each posting owns both prefix and suffix entries
-                    bucket.discard(word)
-                    if not bucket:
-                        del buckets[key]
+            posting = self._unpack_posting(word, dirty_postings)
+            posting.pop(sid, None)
+            if not posting:
+                self._unpack_bucket(self.starts, dirty_starts, word[:2]).discard(word)
+                self._unpack_bucket(self.ends, dirty_ends, word[-2:]).discard(word)
 
     def sync(self, rows: Sequence[SessionRow], digests: dict[str, str]) -> None:
-        for sid in self.docs.keys() - {row.id for row in rows}:
-            self._drop(sid)
+        live_ids = {row.id for row in rows}
+        removed = [sid for sid in self.docs if sid not in live_ids]
+        dirty_postings: dict[str, dict[str, int]] = {}
+        dirty_starts: dict[str, set[str]] = {}
+        dirty_ends: dict[str, set[str]] = {}
+
+        for sid in removed:
+            self._drop_dirty(sid, dirty_postings, dirty_starts, dirty_ends)
+
         for row in rows:
             sid = row.id
             name = fork_haystack(row)
@@ -235,24 +292,44 @@ class _Index:
             if old is not None:
                 if old.name == name and old.digest == digest:
                     continue
-                self._drop(sid)
+                self._drop_dirty(sid, dirty_postings, dirty_starts, dirty_ends)
             title = _fold(name)
             body = _fold(digest)
-            fields = dict.fromkeys(_WORD.findall(body), _Field.BODY)
+            fields: dict[str, int] = dict.fromkeys(_WORD.findall(body), _FIELD_BODY)
             # Only boost complete words. Slicing an opening mid-token must not
             # create a new term that never occurred in the transcript.
             for match in _WORD.finditer(body):
                 if match.start() >= TITLE_HEADROOM:
                     break
-                fields[match[0]] = _Field.OPENING
-            fields.update(dict.fromkeys(_WORD.findall(title), _Field.TITLE))
-            self.docs[sid] = _Document(name, digest, title, body, set(fields))
+                fields[match[0]] = _FIELD_OPENING
+            fields.update(dict.fromkeys(_WORD.findall(title), _FIELD_TITLE))
+            self.docs[sid] = _Document(name, digest, title, body, tuple(fields))
             for word, field in fields.items():
-                if word not in self.postings:
-                    self.postings[word] = {}
-                    self.starts.setdefault(word[:2], set()).add(word)
-                    self.ends.setdefault(word[-2:], set()).add(word)
-                self.postings[word][sid] = field
+                posting = self._unpack_posting(word, dirty_postings)
+                if not posting:
+                    self._unpack_bucket(self.starts, dirty_starts, word[:2]).add(word)
+                    self._unpack_bucket(self.ends, dirty_ends, word[-2:]).add(word)
+                posting[sid] = field
+
+        for word, mapping in dirty_postings.items():
+            if not mapping:
+                self.postings.pop(word, None)
+            else:
+                flat: list[str | int] = []
+                for sid, field in mapping.items():
+                    flat.append(sid)
+                    flat.append(field)
+                self.postings[word] = tuple(flat)
+        for key, bucket in dirty_starts.items():
+            if bucket:
+                self.starts[key] = tuple(bucket)
+            else:
+                self.starts.pop(key, None)
+        for key, bucket in dirty_ends.items():
+            if bucket:
+                self.ends[key] = tuple(bucket)
+            else:
+                self.ends.pop(key, None)
 
     def _corrections(self, term: str, *, confident_only: bool) -> set[str]:
         if len(term) < 4 or not term.isalpha() or literal_s(term):
@@ -280,8 +357,13 @@ class _Index:
         found: dict[str, _Evidence] = {}
 
         def add(word: str, quality: _Quality, *, title_only: bool = False) -> None:
-            for sid, field in self.postings.get(word, {}).items():
-                if title_only and field != _Field.TITLE:
+            posting = self.postings.get(word)
+            if not posting:
+                return
+            for i in range(0, len(posting), 2):
+                sid: str = posting[i]
+                field: int = posting[i + 1]
+                if title_only and field != _FIELD_TITLE:
                     continue
                 if sid not in found or found[sid] < (field, quality):
                     found[sid] = field, quality
@@ -304,7 +386,7 @@ class _Index:
         # title. But only correct to a *title* when there is other evidence;
         # otherwise a common query starts dragging in unrelated bodies.
         if not any(
-            field == _Field.TITLE and kind >= _Quality.PREFIX for field, kind in found.values()
+            field == _FIELD_TITLE and kind >= _Quality.PREFIX for field, kind in found.values()
         ):
             title_only = bool(found)
             corrections = self._corrections(term, confident_only=title_only)
@@ -323,6 +405,52 @@ class _Index:
 
 _INDEX = _Index()
 _LOCK = threading.Lock()
+#: Drop the process-wide relevance postings after 5 minutes of no search so
+#: long-lived server processes do not retain search memory indefinitely.
+#: Only arm a background timer once the index holds at least
+#: ``_IDLE_TIMER_MIN_DOCS`` sessions (small/test corpora skip spawning a timer
+#: thread and still expire lazily on the next access or ``clear_if_idle``).
+_IDLE_TTL_S = 300.0
+_IDLE_TIMER_MIN_DOCS = 64
+_LAST_USED = 0.0
+_IDLE_TIMER: threading.Timer | None = None
+
+
+def _schedule_idle_trim_locked(delay: float | None = None) -> None:
+    global _IDLE_TIMER
+    if _IDLE_TIMER is not None:
+        return
+    wait = _IDLE_TTL_S if delay is None else max(0.05, delay)
+    timer = threading.Timer(wait, _trim_if_idle)
+    timer.daemon = True
+    timer.name = "lop-search-relevance-trim"
+    _IDLE_TIMER = timer
+    timer.start()
+
+
+def _trim_if_idle() -> None:
+    global _IDLE_TIMER
+    with _LOCK:
+        _IDLE_TIMER = None
+        if not _INDEX.docs:
+            return
+        remaining = _IDLE_TTL_S - (time.monotonic() - _LAST_USED)
+        if remaining > 0.05:
+            _schedule_idle_trim_locked(remaining)
+            return
+        _INDEX.clear()
+
+
+def clear_if_idle(*, now: float | None = None) -> bool:
+    """Clear ``_INDEX`` if untouched for at least ``_IDLE_TTL_S`` seconds."""
+    with _LOCK:
+        if not _INDEX.docs:
+            return False
+        current = time.monotonic() if now is None else now
+        if current - _LAST_USED < _IDLE_TTL_S:
+            return False
+        _INDEX.clear()
+        return True
 
 
 def ranked_matches(
@@ -333,11 +461,18 @@ def ranked_matches(
     extra: set[str],
 ) -> list[SessionMatch]:
     """Rank without any filesystem work, preserving input order on an exact tie."""
+    global _LAST_USED
     needle = _fold(query.strip())
     terms = query_terms(query)
     phrase = " ".join(terms)
     with _LOCK:
+        now = time.monotonic()
+        if _INDEX.docs and (now - _LAST_USED) >= _IDLE_TTL_S:
+            _INDEX.clear()
+        _LAST_USED = now
         _INDEX.sync(rows, digests)
+        if len(_INDEX.docs) >= _IDLE_TIMER_MIN_DOCS:
+            _schedule_idle_trim_locked()
         postings = [_INDEX.evidence(term) for term in terms]
         hits: list[tuple[tuple[int, ...], float, SessionMatch]] = []
         for row in rows:

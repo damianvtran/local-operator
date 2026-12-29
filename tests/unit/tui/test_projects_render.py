@@ -803,6 +803,101 @@ def test_truncate_row_caps_cells_not_characters() -> None:
     assert len(capped) == 80
 
 
+def test_truncate_row_ascii_fast_path_and_span_parity(monkeypatch) -> None:
+    """ASCII fast path avoids cell_len and matches char-by-char semantics across all edge cases."""
+    from rich.cells import cell_len
+
+    import local_operator.projects as projects_mod
+    from local_operator.projects import truncate_row
+    from local_operator.variables import IDENTIFIER_SPAN_CLOSE as CLOSE
+    from local_operator.variables import IDENTIFIER_SPAN_OPEN as OPEN
+
+    def reference(row: str, cap: int) -> str:
+        total = 0
+        idx = 0
+        while idx < len(row):
+            if row[idx] == OPEN:
+                end = row.find(CLOSE, idx + 1)
+                if end < 0:
+                    idx += 1
+                    continue
+                colon = row.find(":", idx + 1, end)
+                total += cell_len(row[(colon + 1 if colon != -1 else idx + 1) : end])
+                idx = end + 1
+                continue
+            total += cell_len(row[idx])
+            idx += 1
+        if total <= cap:
+            return row
+        clipped = ""
+        cells = 0
+        idx = 0
+        capped = False
+        while idx < len(row):
+            if row[idx] == OPEN:
+                end = row.find(CLOSE, idx + 1)
+                if end < 0:
+                    break
+                colon = row.find(":", idx + 1, end)
+                content = row[(colon + 1 if colon != -1 else idx + 1) : end]
+                content_cells = cell_len(content)
+                if capped:
+                    clipped += " " + row[idx : end + 1]
+                elif cells + content_cells > cap - 1:
+                    clipped += row[idx : end + 1]
+                    cells += content_cells
+                    capped = True
+                else:
+                    clipped += row[idx : end + 1]
+                    cells += content_cells
+                idx = end + 1
+                continue
+            if capped:
+                idx += 1
+                continue
+            cells += cell_len(row[idx])
+            if cells > cap - 1:
+                capped = True
+                idx += 1
+                continue
+            clipped += row[idx]
+            idx += 1
+        return clipped.rstrip() + "…"
+
+    cases = [
+        "",
+        "a",
+        "short ascii description",
+        "x" * 200,
+        "abc   def   ghi   jkl",
+        "line1\nline2\n\tindented\r\n" + "z" * 200,
+        "\n\n\n\n\n",
+        "\x00abc",
+        "a\x00bc",
+        "ab\x00",
+        "日本語テスト" * 20,
+        "café naïve über straße " * 15,
+        "cafe\u0301 " * 40,
+        f"- {OPEN}tok:alpha-key{CLOSE} ordinary prose " * 5,
+        f"- title {OPEN}tok:crossing-span-value{CLOSE} trailing prose {OPEN}tok:later-key{CLOSE}",
+        f"prefix {OPEN}unclosed-span-text",
+        f"{OPEN}no-colon-span{CLOSE} " + "a" * 80 + f" {OPEN}second-span{CLOSE}",
+        "🚀✨👍🏽 " * 30,
+    ]
+    for row in cases:
+        for cap in (-1, 0, 1, 2, 5, 10, 20, 60, 160):
+            assert truncate_row(row, cap=cap) == reference(row, cap), (cap, row[:40])
+
+    # ASCII fast path must not invoke cell_len at all.
+    def fail_cell_len(_text: str) -> int:
+        raise AssertionError("cell_len called on ASCII fast path")
+
+    monkeypatch.setattr(projects_mod, "_TRUNCATE_DEPS", (fail_cell_len, OPEN, CLOSE))
+    assert truncate_row("short printable ascii", cap=160) == "short printable ascii"
+    assert truncate_row("abcdef   ghijkl", cap=8) == "abcdef…"
+    assert truncate_row("line1\nline2\n" + "a" * 200, cap=20).endswith("…")
+
+
 # -- the round-2 footer deltas -------------------------------------------------
 
 

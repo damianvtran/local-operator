@@ -4969,10 +4969,63 @@ class DesktopSessionBridge:
             return cast(Callable[[], None], updates(self._frontend))
         return cast(Callable[[], None], remote.subscribe_frontend(self._frontend).unsubscribe)
 
+    #: Full-roster rollovers above this size offload ``update.model_dump`` and
+    #: snapshot bounding to ``executors.snapshot`` via a per-bridge FIFO queue
+    #: so large rosters never stall MainThread while preserving frame ordering.
+    _FRONTEND_OFFLOAD_JOB_THRESHOLD = 32
+
     def _frontend(self, update: FrontendUpdate) -> None:
         # Keep the runtime's field deltas, not a full snapshot per streamed token.
         # Large roster/usage fields still pass through the shared wire budget; the
         # two trajectory fields below are the exception and are handled there.
+        #
+        # Capture lightweight loop-thread metadata at arrival time so an
+        # offloaded rollover still reflects this exact point on the bridge.
+        cold_fields = self._cold_fields()
+        self._drop_counts_from_a_replaced_connection()
+        watched_jobs = frozenset(self._trajectory_watches)
+        raw_jobs = update.changes.get("jobs") if "jobs" in update.changes else None
+        is_large_rollover = (
+            "jobs" in update.changes
+            and not update.job_deltas
+            and isinstance(raw_jobs, (list, tuple))
+            and len(raw_jobs) > self._FRONTEND_OFFLOAD_JOB_THRESHOLD
+        )
+        pending: deque[tuple[FrontendUpdate, dict[str, Any], frozenset[str], Any, bool]] | None = (
+            getattr(self, "_frontend_pending", None)
+        )
+        drain_task: asyncio.Task[None] | None = getattr(self, "_frontend_drain_task", None)
+        has_queued = bool(pending) or (drain_task is not None and not drain_task.done())
+        if is_large_rollover or has_queued:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+            if loop is not None:
+                wire_capture = self._capture_wire_state() if is_large_rollover else None
+                if pending is None:
+                    pending = deque()
+                    self._frontend_pending = pending
+                pending.append((update, cold_fields, watched_jobs, wire_capture, is_large_rollover))
+                if drain_task is None or drain_task.done():
+                    self._frontend_drain_task = loop.create_task(self._drain_frontend_updates())
+                return
+        payload = self._build_frontend_payload(
+            update,
+            cold_fields=cold_fields,
+            watched_jobs=watched_jobs,
+            wire_capture=None,
+        )
+        self._emit_frontend_payload(payload)
+
+    def _build_frontend_payload(
+        self,
+        update: FrontendUpdate,
+        *,
+        cold_fields: dict[str, Any],
+        watched_jobs: frozenset[str],
+        wire_capture: _WireCapture | None,
+    ) -> dict[str, Any]:
         payload = update.model_dump(mode="json")
         # THE COLD PAIR RIDES THIS FRAME TOO, and it is the frame that makes the
         # difference: a read that attached cold and retained its dial learns the
@@ -4982,7 +5035,7 @@ class DesktopSessionBridge:
         # cold/attaching row over a live conversation for the rest of its life.
         # Additive: the same three fields the snapshot carries, so a renderer that
         # knows the pair reads it here and one that does not ignores them.
-        payload.update(self._cold_fields())
+        payload.update(cold_fields)
         # Receipt revisions outlive a runtime epoch. Only the independent durable
         # projection below may update them; a delayed runtime delta must not undo
         # a read made through another process while this stream stays mounted.
@@ -4993,32 +5046,7 @@ class DesktopSessionBridge:
         # reading stays byte-identical to the one this bridge has always
         # published — the unconditional emptiness was a deliberate guarantee and
         # it survives as a filter rather than as a constant.
-        #
-        # NO BOUNDING IS ADDED HERE, deliberately. The owner already scopes and
-        # byte-bounds these rows for THIS connection (``filter_update_
-        # trajectories``, per its ``watched_jobs``), keeping the newest rows
-        # against a per-frame byte share and naming in ``replacements`` every job
-        # that lost one; a second copy of that arithmetic here would restate a
-        # floor/ceiling rule this side cannot reproduce, and the two would drift.
-        #
-        # The replacements list is filtered the same way and never dropped
-        # wholesale: the marker is what says the window is a REPLACEMENT rather
-        # than a suffix, so shipping the rows without it would leave a hole in
-        # the follower's list permanently.
-        #
-        # The filter runs over the DUMPED payload rather than over the update's
-        # own fields, so what goes back on the wire is exactly what
-        # ``model_dump`` produced: nothing here can reintroduce a value JSON
-        # cannot write, and the frame an unwatched session publishes is
-        # byte-identical to the one this bridge has always published.
-        #
-        # The counts are bound to the connection they were taken on first, so a
-        # frame published after the owner was replaced stops passing a job the
-        # NEW connection was never asked to watch. This is the path where a
-        # stale count would matter most: it is the only thing standing between
-        # the runtime's rows and every subscriber's frame.
-        self._drop_counts_from_a_replaced_connection()
-        watched = self._trajectory_watches.__contains__
+        watched = watched_jobs.__contains__
         payload["job_trajectory_appends"] = {
             job_id: rows
             for job_id, rows in (payload.get("job_trajectory_appends") or {}).items()
@@ -5029,11 +5057,34 @@ class DesktopSessionBridge:
             for job_id in (payload.get("job_trajectory_replacements") or [])
             if watched(job_id)
         ]
+        job_deltas = payload.get("job_deltas")
         if "jobs" in update.changes:
-            bounded = self.state()["snapshot"]
-            for key in ("jobs", "usage_components"):
-                if key in payload["changes"]:
-                    payload["changes"][key] = bounded[key]
+            if isinstance(job_deltas, dict) and job_deltas:
+                # Non-rollover update with ``job_deltas`` already present:
+                # never rebuild ``self.state()["snapshot"]`` on MainThread.
+                changed_jobs = payload["changes"].get("jobs")
+                if isinstance(changed_jobs, list) and changed_jobs:
+                    roster_size = job_deltas.get("roster_size")
+                    if not isinstance(roster_size, int) or roster_size < 1:
+                        if self.remote is not None:
+                            roster_size = len(getattr(self._canonical_state(), "jobs", None) or ())
+                        else:
+                            roster_size = len(self.state()["snapshot"].get("jobs") or ())
+                        roster_size = roster_size or len(changed_jobs)
+                    bound_delta_rows_in_place(changed_jobs, roster_size=roster_size)
+                if "usage_components" in payload["changes"] and isinstance(
+                    payload["changes"].get("usage_components"), list
+                ):
+                    bound_usage_delta_in_place(payload)
+            else:
+                bounded = (
+                    _wire_state_of(wire_capture)["snapshot"]
+                    if wire_capture is not None
+                    else self.state()["snapshot"]
+                )
+                for key in ("jobs", "usage_components"):
+                    if key in payload["changes"]:
+                        payload["changes"][key] = bounded[key]
         elif "usage_components" in update.changes:
             # A usage-only delta needs the same two bounds the snapshot applies
             # to ``usage_components`` — capping and (only when the complete
@@ -5048,28 +5099,25 @@ class DesktopSessionBridge:
                 payload["changes"]["usage_components"] = self.state()["snapshot"][
                     "usage_components"
                 ]
-        # A PER-ROW DELTA IS NOT RE-INFLATED. This used to replace
-        # ``changes["jobs"]`` with the bridge's full bounded snapshot, because
-        # the runtime's delta carried the whole roster and the snapshot's bounds
-        # were what kept it on the wire. That is now backwards: the runtime
-        # sends only the rows that moved (``job_deltas``), so substituting the
-        # 185-row snapshot put ~715 KB back on a frame that carried one row —
-        # measured on session 17cd3e74c66f's checkpoint. Bound the CHANGED ROWS
-        # instead, with the same roster share the snapshot and the runtime use,
-        # so an older runtime's unbounded rows still leave here bounded.
-        job_deltas = payload.get("job_deltas")
+        # A PER-ROW DELTA IS NOT RE-INFLATED. Bound the CHANGED ROWS instead,
+        # with the same roster share the snapshot and the runtime use, so an
+        # older runtime's unbounded rows still leave here bounded.
         if isinstance(job_deltas, dict):
             upserted = job_deltas.get("upserted")
             if isinstance(upserted, list) and upserted:
-                # The producer sends the divisor as a scalar. Rebuilding the
-                # snapshot just to COUNT its rows would re-create the per-tick
-                # cost this delta removes — and this branch runs on every tick.
-                # The fallback is for a runtime older than the scalar, which
-                # still needs a correct share.
+                # The producer sends the divisor as a scalar. When absent on an
+                # older runtime, read ``len(jobs)`` by reference instead of
+                # cloning and serializing ``self.state()["snapshot"]``.
                 roster_size = job_deltas.get("roster_size")
                 if not isinstance(roster_size, int) or roster_size < 1:
-                    roster_size = len(self.state()["snapshot"].get("jobs") or ())
+                    if self.remote is not None:
+                        roster_size = len(getattr(self._canonical_state(), "jobs", None) or ())
+                    else:
+                        roster_size = len(self.state()["snapshot"].get("jobs") or ())
                 bound_delta_rows_in_place(upserted, roster_size=roster_size)
+        return payload
+
+    def _emit_frontend_payload(self, payload: dict[str, Any]) -> None:
         self.publish("frontend.update", payload)
         # If a cold snapshot was served earlier and this rollover flipped the
         # local facade live (e.g. retained late sync or warm/engage), flush any
@@ -5097,6 +5145,39 @@ class DesktopSessionBridge:
                 sr if isinstance(sr, dict) else None,
                 settings_results=srs if isinstance(srs, dict) else None,
             )
+
+    async def _drain_frontend_updates(self) -> None:
+        pending: deque[tuple[FrontendUpdate, dict[str, Any], frozenset[str], Any, bool]] | None = (
+            getattr(self, "_frontend_pending", None)
+        )
+        while pending:
+            update, cold_fields, watched_jobs, wire_capture, off_loop = pending.popleft()
+            try:
+                if off_loop:
+                    payload = await run_snapshot(
+                        self._executors,
+                        self._build_frontend_payload,
+                        update,
+                        cold_fields=cold_fields,
+                        watched_jobs=watched_jobs,
+                        wire_capture=wire_capture,
+                    )
+                else:
+                    payload = self._build_frontend_payload(
+                        update,
+                        cold_fields=cold_fields,
+                        watched_jobs=watched_jobs,
+                        wire_capture=None,
+                    )
+                self._emit_frontend_payload(payload)
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 — one bad update must not stall later frames
+                logger.warning(
+                    "desktop bridge failed to publish frontend update for %s",
+                    self.session_id,
+                    exc_info=True,
+                )
 
     async def refresh_attention(self) -> dict[str, Any]:
         state = await self._read_attention()
@@ -15047,6 +15128,10 @@ class DesktopSessions:
             }
         return await transcript_index.checkpoints_view(self.root, session_id)
 
+    #: Short upper bound on resident watch RPCs so a wedged runtime cannot hold
+    #: ``bridge.watch_lock`` or stall ``_resident_heartbeat`` across beats.
+    _RESIDENT_WATCH_TIMEOUT_S = 2.5
+
     async def _assert_resident_watch_and_warm(
         self, bridge: DesktopSessionBridge
     ) -> Literal["warm", "warming"]:
@@ -15059,7 +15144,18 @@ class DesktopSessions:
             # 15 s resident heartbeat never clobbers remote._desktop_visible to False.
             live = bridge._live_leases(include_dwelling=True)
             visible = any(sub.visible and not sub.dwelling for sub in live)
-            await remote.update_desktop_watch(visible=visible, can_notify=True)
+            try:
+                await asyncio.wait_for(
+                    remote.update_desktop_watch(visible=visible, can_notify=True),
+                    timeout=self._RESIDENT_WATCH_TIMEOUT_S,
+                )
+            except TimeoutError:
+                logger.debug(
+                    "resident watch update timed out after %.1fs for %s",
+                    self._RESIDENT_WATCH_TIMEOUT_S,
+                    bridge.session_id,
+                )
+                return "warming" if remote.is_cold else "warm"
         if not remote.is_cold:
             return "warm"
         if not await remote.session_was_stopped():
@@ -15087,7 +15183,10 @@ class DesktopSessions:
             )
             if not has_live_watch:
                 with contextlib.suppress(Exception):
-                    await remote.withdraw_desktop_watch()
+                    await asyncio.wait_for(
+                        remote.withdraw_desktop_watch(),
+                        timeout=self._RESIDENT_WATCH_TIMEOUT_S,
+                    )
         with contextlib.suppress(Exception):
             await pin.stack.aclose()
 

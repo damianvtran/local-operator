@@ -68,6 +68,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -89,7 +90,7 @@ LEDGER_FILENAME = "created.sqlite"
 #: sqlite busy wait. Rows are tiny and written once per creating bash call;
 #: a held lock past this is a stuck writer, and the guard degrades to "no
 #: provenance" (the old ranking) rather than stalling a turn.
-_DB_TIMEOUT_S = 2.0
+_DB_TIMEOUT_S = 5.0
 #: Busy wait for the foreign-ledger lookup (``ForeignCreations``), which runs
 #: on every LOW delete classify. Readers only wait on an EXCLUSIVE writer
 #: (rollback journal: RESERVED/PENDING never block a reader's shared lock
@@ -897,31 +898,176 @@ _SCHEMA = (
 _PATH_INDEX = "CREATE INDEX IF NOT EXISTS created_path ON created (path)"
 
 
+_VERIFIED_LEDGER_LOCK = threading.Lock()
+_VERIFIED_LEDGER_MAXSIZE = 32
+_VERIFIED_LEDGER_INODES: OrderedDict[tuple[str, int, int], int] = OrderedDict()
+_VERIFIED_LEDGER_READ_INODES: OrderedDict[tuple[str, int, int], int] = OrderedDict()
+
+
+def _ledger_inode_key(path: Path) -> tuple[tuple[str, int, int] | None, bool]:
+    # Use ``Path.stat`` / ``Path.resolve`` directly rather than module-level
+    # ``os`` because unit tests monkeypatch ``provenance.os`` with a minimal
+    # ``SimpleNamespace(sep=..., stat=...)`` to simulate platform separators.
+    try:
+        st = path.stat()
+    except OSError:
+        return None, False
+    return (str(path.resolve()), st.st_dev, st.st_ino), st.st_size > 0
+
+
+def _verified_ledger_get(
+    memo: OrderedDict[tuple[str, int, int], int], key: tuple[str, int, int]
+) -> int | None:
+    with _VERIFIED_LEDGER_LOCK:
+        version = memo.get(key)
+        if version is not None:
+            memo.move_to_end(key)
+        return version
+
+
+def _verified_ledger_set(
+    memo: OrderedDict[tuple[str, int, int], int], key: tuple[str, int, int], schema_version: int
+) -> None:
+    if schema_version <= 0:
+        return
+    with _VERIFIED_LEDGER_LOCK:
+        memo[key] = schema_version
+        memo.move_to_end(key)
+        while len(memo) > _VERIFIED_LEDGER_MAXSIZE:
+            memo.popitem(last=False)
+
+
+def _verified_ledger_discard(key: tuple[str, int, int]) -> None:
+    with _VERIFIED_LEDGER_LOCK:
+        _VERIFIED_LEDGER_INODES.pop(key, None)
+        _VERIFIED_LEDGER_READ_INODES.pop(key, None)
+
+
+def _ensure_stamp_column(conn: sqlite3.Connection) -> None:
+    # A ledger written before the stamp column existed: add it (old rows
+    # keep NULL and so never match — fail closed).
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(created)")}
+    if columns and "stamp" not in columns:
+        try:
+            conn.execute("ALTER TABLE created ADD COLUMN stamp INTEGER")
+        except sqlite3.OperationalError:
+            # Two processes migrating at once: the loser sees "duplicate
+            # column". Re-check rather than fail the whole record/lookup.
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(created)")}
+            if "stamp" not in columns:
+                raise
+
+
 def _connect(
     path: Path, *, create: bool, timeout: float = _DB_TIMEOUT_S
 ) -> sqlite3.Connection | None:
-    if not create and not path.exists():
-        return None
-    if create:
-        path.parent.mkdir(parents=True, exist_ok=True)
+    if not create:
+        if not path.exists():
+            return None
+        inode_key, non_empty = _ledger_inode_key(path)
+        if inode_key is not None and not non_empty:
+            _verified_ledger_discard(inode_key)
+        # Read-only URI: zero DDL, zero PRAGMA table_info, zero journal mutation
+        # on already-current ledgers. ``timeout`` propagates directly into
+        # SQLite's ``busy_timeout`` so callers like ``ForeignCreations`` keep
+        # their bounded read wait.
+        conn = sqlite3.connect(f"{path.absolute().as_uri()}?mode=ro", uri=True, timeout=timeout)
+        try:
+            conn.execute("PRAGMA query_only=ON")
+            conn.execute("PRAGMA temp_store=MEMORY")
+            try:
+                schema_version = int(conn.execute("PRAGMA schema_version").fetchone()[0])
+            except sqlite3.OperationalError as err:
+                if "readonly" not in str(err).lower():
+                    raise
+                # A WAL-mode ledger inside a read-only directory (no ``-shm``)
+                # cannot create shared-memory sidecars; fall back to immutable=1
+                # only when no non-empty ``-wal`` file is present.
+                wal_path = path.with_name(path.name + "-wal")
+                try:
+                    wal_non_empty = wal_path.exists() and wal_path.stat().st_size > 0
+                except OSError:
+                    wal_non_empty = True
+                if wal_non_empty:
+                    raise
+                conn.close()
+                conn = sqlite3.connect(
+                    f"{path.absolute().as_uri()}?mode=ro&immutable=1",
+                    uri=True,
+                    timeout=timeout,
+                )
+                conn.execute("PRAGMA query_only=ON")
+                conn.execute("PRAGMA temp_store=MEMORY")
+                schema_version = int(conn.execute("PRAGMA schema_version").fetchone()[0])
+            if inode_key is not None and non_empty and schema_version > 0:
+                cached_version = _verified_ledger_get(_VERIFIED_LEDGER_READ_INODES, inode_key)
+                if cached_version == schema_version:
+                    return conn
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(created)")}
+            if columns and "stamp" not in columns:
+                # Legacy pre-stamp ledger: attempt a one-time additive migration
+                # on a writable handle (matching NotificationStore's read-upgrade
+                # pattern) so every later read stays strictly read-only.
+                conn.close()
+                try:
+                    migrator = sqlite3.connect(str(path), timeout=timeout)
+                    try:
+                        _ensure_stamp_column(migrator)
+                        if migrator.in_transaction:
+                            migrator.commit()
+                    finally:
+                        migrator.close()
+                except sqlite3.OperationalError:
+                    pass
+                conn = sqlite3.connect(
+                    f"{path.absolute().as_uri()}?mode=ro", uri=True, timeout=timeout
+                )
+                conn.execute("PRAGMA query_only=ON")
+                conn.execute("PRAGMA temp_store=MEMORY")
+                schema_version = int(conn.execute("PRAGMA schema_version").fetchone()[0])
+            if inode_key is not None and non_empty and schema_version > 0 and columns:
+                _verified_ledger_set(_VERIFIED_LEDGER_READ_INODES, inode_key, schema_version)
+        except BaseException:
+            conn.close()
+            raise
+        return conn
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    inode_key, non_empty = _ledger_inode_key(path)
+    if inode_key is not None and not non_empty:
+        _verified_ledger_discard(inode_key)
     conn = sqlite3.connect(str(path), timeout=timeout)
     try:
+        conn.execute(f"PRAGMA busy_timeout={int(round(timeout * 1000))}")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA temp_store=MEMORY")
+        if inode_key is not None and non_empty:
+            cached_version = _verified_ledger_get(_VERIFIED_LEDGER_INODES, inode_key)
+            if cached_version is not None:
+                current_version = int(conn.execute("PRAGMA schema_version").fetchone()[0])
+                if current_version == cached_version and current_version > 0:
+                    return conn
+                _verified_ledger_discard(inode_key)
+        wal_ok = False
+        try:
+            wal_row = conn.execute("PRAGMA journal_mode=WAL").fetchone()
+            wal_ok = wal_row is not None and str(wal_row[0]).lower() == "wal"
+        except sqlite3.OperationalError:
+            wal_ok = False
         conn.execute(_SCHEMA)
-        if create:
-            conn.execute(_PATH_INDEX)
-        # A ledger written before the stamp column existed: add it (old rows
-        # keep NULL and so never match — fail closed).
-        columns = {row[1] for row in conn.execute("PRAGMA table_info(created)")}
-        if "stamp" not in columns:
-            try:
-                conn.execute("ALTER TABLE created ADD COLUMN stamp INTEGER")
-            except sqlite3.OperationalError:
-                # Two processes migrating at once: the loser sees "duplicate
-                # column". Re-check rather than fail the whole record/lookup.
-                columns = {row[1] for row in conn.execute("PRAGMA table_info(created)")}
-                if "stamp" not in columns:
-                    raise
+        conn.execute(_PATH_INDEX)
+        _ensure_stamp_column(conn)
+        if conn.in_transaction:
+            conn.commit()
+        if wal_ok:
+            verified_key, verified_non_empty = _ledger_inode_key(path)
+            if verified_key is not None and verified_non_empty:
+                schema_version = int(conn.execute("PRAGMA schema_version").fetchone()[0])
+                _verified_ledger_set(_VERIFIED_LEDGER_INODES, verified_key, schema_version)
+                _verified_ledger_set(_VERIFIED_LEDGER_READ_INODES, verified_key, schema_version)
     except BaseException:
+        if inode_key is not None:
+            _verified_ledger_discard(inode_key)
         conn.close()  # never leak a half-set-up connection
         raise
     return conn

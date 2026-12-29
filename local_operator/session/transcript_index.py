@@ -748,7 +748,9 @@ class SourceProjectionViews:
         self.prune_seqs: dict[str, list[int]] = {}
         self.compactions: list[dict[str, Any]] = []
         self.compaction_seqs: list[int] = []
-        self.preserved_sets: dict[int, frozenset[str]] = {}
+        # Stored as GC-untracked sorted tuples of strings (not frozensets) so
+        # retained transcript indexes do not add set_traverse entries.
+        self.preserved_sets: dict[int, tuple[str, ...]] = {}
         self.opaque_causal_seqs: list[int] = []
         self.global_unknown_seqs: list[int] = []
         self.unknown_identity_seqs: list[int] = []
@@ -795,7 +797,9 @@ class SourceProjectionViews:
                 fact = rows.fact(seq)
                 self.compactions.append(fact)
                 self.compaction_seqs.append(seq)
-                self.preserved_sets[seq] = frozenset(fact.get("preserved_candidate_ids", []))
+                self.preserved_sets[seq] = tuple(
+                    sorted(set(fact.get("preserved_candidate_ids", ())))
+                )
 
     def _add_fact(self, fact: dict[str, Any], cow_lists: set[tuple[str, str]] | None) -> None:
         id_, seq = fact["id"], fact["seq"]
@@ -824,7 +828,7 @@ class SourceProjectionViews:
         if fact["source_class"] == "compaction":
             self.compactions.append(fact)
             self.compaction_seqs.append(seq)
-            self.preserved_sets[seq] = frozenset(fact.get("preserved_candidate_ids", []))
+            self.preserved_sets[seq] = tuple(sorted(set(fact.get("preserved_candidate_ids", ()))))
 
     @property
     def owners(self) -> dict[str, list[str]]:
@@ -895,6 +899,22 @@ class SourceProjectionViews:
         for seq in range(old_n, new_table.n):
             out._add_fact(new_table.fact(seq), cow_lists)
         return out
+
+    def _share_ordinals(self, journal_rows: dict[str, int]) -> None:
+        """Share ``journal_rows`` instead of retaining a duplicate 100k+ dict.
+
+        Safe only when ``origins_complete`` holds and there are no unknown
+        (empty-string) identities, in which case ``self._ordinals`` and
+        ``journal_rows`` carry the exact same ``id -> seq`` mapping.
+        """
+        if (
+            self.origins_complete
+            and not self.unknown_identity_seqs
+            and self._ordinals is not journal_rows
+            and len(self._ordinals) == len(journal_rows)
+        ):
+            self._ordinals = journal_rows
+            self.by_id = FactsById(self._rows, journal_rows)
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, SourceProjectionViews):
@@ -1337,6 +1357,7 @@ class TranscriptIndex:
             and pre[1] is self.journal_rows
         ):
             self.source_views = pre[2]
+            self.source_views._share_ordinals(self.journal_rows)
             return
         views = SourceProjectionViews.build(self.source_projection_facts)
         hint = self._origins_complete_hint
@@ -1350,6 +1371,7 @@ class TranscriptIndex:
             views.origins_complete = {
                 id_: seq for id_, seq in views._ordinals.items() if id_
             } == self.journal_rows
+        views._share_ordinals(self.journal_rows)
         self.source_views = views
 
     @property
@@ -1674,10 +1696,10 @@ _PARSED: "OrderedDict[str, _ParseMemo]" = OrderedDict()
 #: it the CHEAPEST entry (smallest :func:`_estimate_index_bytes`) is evicted
 #: first, so one expensive-to-rebuild parse is never displaced by N cheap ones.
 #: 64 covers the live runtimes a daemon hosts at once (33 measured) plus viewers.
-_PARSED_SESSIONS = 64
+_PARSED_SESSIONS = 16
 #: What ``_PARSED`` RESTS at, by :func:`_estimate_index_bytes` (always keeps at
 #: least 1 entry so a single large active session still hits memo).
-_PARSED_MAX_BYTES = 128 * 1024 * 1024
+_PARSED_MAX_BYTES = 48 * 1024 * 1024
 #: What it may hold while every entry is IN USE. One session of 278k rows (seen live)
 #: is over the resting budget by itself, so each refresh of any other session evicted
 #: it and its next append decoded the whole index again: seconds of GIL, and a larger
@@ -1686,7 +1708,7 @@ _PARSED_MAX_BYTES = 128 * 1024 * 1024
 #: index of their own (#5728), a quiet process holding one huge history has no
 #: reason to keep it past the idle window either -- the companion serves the next
 #: open. The resting budget is what is kept while in use; the ceiling is never kept.
-_PARSED_IN_USE_MAX_BYTES = 320 * 1024 * 1024
+_PARSED_IN_USE_MAX_BYTES = 96 * 1024 * 1024
 #: An entry untouched this long is not in use, and is dropped if over the resting budget.
 _PARSED_IDLE_S = 120.0
 _PARSED_SIZES: dict[str, int] = {}
@@ -1697,19 +1719,34 @@ _PARSED_TRIM: threading.Timer | None = None
 
 
 def _estimate_index_bytes(index: "TranscriptIndex") -> int:
-    """Cheap O(1) resident memory weight estimate for one ``TranscriptIndex``."""
+    """Resident memory weight estimate for one ``TranscriptIndex``."""
     # Weights follow the packed layout: journal_rows keeps the id strings and
-    # the dict (the one copy of each id), the row table holds ~19 B of columns
-    # per row plus its sparse side maps, and journal_ranges is a view with no
-    # storage of its own.
+    # the dict (shared with source_views._ordinals when origins_complete),
+    # message docs retain up to DOC_TEXT_CAP bytes of text each, the row table
+    # holds ~32 B per row, and source_views holds compaction/prune metadata plus
+    # any unshared _ordinals copy.
+    message_text_bytes = sum(len(message.text) for message in index.messages)
+    views = index.source_views
+    unshared_ordinals_bytes = (
+        0 if views._ordinals is index.journal_rows else len(views._ordinals) * 112
+    )
+    views_overhead = (
+        unshared_ordinals_bytes
+        + sum(len(items) * 64 + 64 for items in views.preserved_sets.values())
+        + len(views.compactions) * 256
+        + len(views.prunes) * 128
+        + len(views.duplicates) * 64
+    )
     return max(
         1024,
         len(index.journal_rows) * 112
-        + len(index.messages) * 320
+        + len(index.messages) * 256
+        + message_text_bytes
         + len(index.runs) * 512
         + len(index.condensed_runs) * 512
         + len(index.checkpoints) * 256
-        + len(index.source_projection_facts) * 32,
+        + len(index.source_projection_facts) * 32
+        + views_overhead,
     )
 
 
@@ -6239,8 +6276,8 @@ _RESIDENT: "OrderedDict[tuple[str, str], TranscriptIndex]" = OrderedDict()
 #: Approximate in-memory byte budget for ``_RESIDENT``. The same two budgets as the
 #: parse memo: kept above the resting budget only while in use (idle release), and
 #: never above the ceiling, single entry included.
-_RESIDENT_MAX_BYTES = 128 * 1024 * 1024
-_RESIDENT_IN_USE_MAX_BYTES = 320 * 1024 * 1024
+_RESIDENT_MAX_BYTES = 48 * 1024 * 1024
+_RESIDENT_IN_USE_MAX_BYTES = 96 * 1024 * 1024
 _RESIDENT_IDLE_S = 120.0
 _RESIDENT_SIZES: dict[tuple[str, str], int] = {}
 _RESIDENT_USED: dict[tuple[str, str], float] = {}

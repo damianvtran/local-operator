@@ -296,7 +296,13 @@ def _titles(
     return groups
 
 
-def _occurrence_rows(session_id: str, entry: dict[str, Any], title: str) -> list[dict[str, Any]]:
+def _occurrence_rows(
+    session_id: str,
+    entry: dict[str, Any],
+    title: str,
+    *,
+    realpath_cache: dict[str, str] | None = None,
+) -> list[dict[str, Any]]:
     """Flatten one scanned session (parent + proven children) into index rows.
 
     Each row carries the RECORD fragments the aggregate merges (name, size,
@@ -306,6 +312,7 @@ def _occurrence_rows(session_id: str, entry: dict[str, Any], title: str) -> list
     happened to be indexed with.
     """
     rows: list[dict[str, Any]] = []
+    cache = {} if realpath_cache is None else realpath_cache
     for child_id, label, records, group_title in _titles(entry, session_id, title):
         for record in records:
             if not isinstance(record, dict):
@@ -313,7 +320,7 @@ def _occurrence_rows(session_id: str, entry: dict[str, Any], title: str) -> list
             path = record.get("path")
             digest = record.get("digest")
             try:
-                key = identity.key_for(path, digest)
+                key = identity.key_for(path, digest, realpath_cache=cache)
             except ValueError:
                 # A record with neither path nor digest cannot be identified;
                 # ``_build_assets`` skipped those too.
@@ -529,6 +536,7 @@ class LibraryIndexer:
         self._batch_active = False
         self._observer: Any = None
         self._cwd_cache: dict[str, str] = {}
+        self._batch_realpath_cache: dict[str, str] | None = None
         self._deny: Any = None
         # Reentrant: ``start`` holds it while calling ``_start_thumb_worker``,
         # which takes it again to stay race-free with a takeover.
@@ -953,6 +961,7 @@ class LibraryIndexer:
         from local_operator.session import transcript_index
 
         scanned = 0
+        self._batch_realpath_cache = {}
         token = ledger.YIELD_TO.set(transcript_index.yield_to_any_open())
         try:
             for session_id in session_ids:
@@ -966,6 +975,7 @@ class LibraryIndexer:
                     logger.warning("library: scan failed for %s", session_id, exc_info=True)
                 self._rest(time.thread_time() - started)
         finally:
+            self._batch_realpath_cache = None
             ledger.YIELD_TO.reset(token)
         return scanned
 
@@ -1067,7 +1077,7 @@ class LibraryIndexer:
             return False
         # The resolved label: the stored title, else the scan's opening line.
         title = str(entry.get("title") or "") or title_key or session_id
-        rows = _occurrence_rows(session_id, entry, title)
+        rows = _occurrence_rows(session_id, entry, title, realpath_cache=self._batch_realpath_cache)
         assets = {row["asset_id"]: (row["key"], row["name"]) for row in rows if row["asset_id"]}
         with self.store.write() as connection:
             # Only the assets whose occurrence rows actually changed are
@@ -1453,12 +1463,16 @@ class LibraryIndexer:
                 connection, **{STATE_SESSIONS_TOTAL: _scannable(self.config_dir, visible)}
             )
         scanned = 0
-        for session_id, _mtime, title, _flag in visible:
-            session_dir = self.config_dir / "sessions" / session_id
-            if library_index._signature(session_dir) is None:
-                continue
-            if self.scan_session(session_id):
-                scanned += 1
+        self._batch_realpath_cache = {}
+        try:
+            for session_id, _mtime, title, _flag in visible:
+                session_dir = self.config_dir / "sessions" / session_id
+                if library_index._signature(session_dir) is None:
+                    continue
+                if self.scan_session(session_id):
+                    scanned += 1
+        finally:
+            self._batch_realpath_cache = None
         self._maybe_finish_backfill()
         return scanned
 

@@ -49,6 +49,7 @@ import json
 import logging
 import os
 import threading
+import time
 from collections import OrderedDict
 from collections.abc import Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
@@ -1523,11 +1524,77 @@ def journal_rows_page(
     return source.page(before_id, limit)
 
 
+_SourceIndexKey = tuple[Path, tuple[int, int, int, int, int]]
 _SourceIndex = tuple["TranscriptIndex", dict[str, list[str]]]
-_SOURCE_INDEXES: OrderedDict[tuple[Path, tuple[int, int, int, int, int]], _SourceIndex] = (
-    OrderedDict()
-)
+_SOURCE_INDEXES: OrderedDict[_SourceIndexKey, _SourceIndex] = OrderedDict()
+_SOURCE_INDEX_SIZES: dict[_SourceIndexKey, int] = {}
+_SOURCE_INDEX_USED: dict[_SourceIndexKey, float] = {}
 _SOURCE_INDEX_LOCK = threading.Lock()
+#: Tighter bounds than ``_PRUNE_CACHE_MAX``: each source index holds a full
+#: ``TranscriptIndex`` plus display map, so cap to 2 entries / 32 MiB and
+#: idle-evict after 60 s.
+_SOURCE_INDEX_MAX = 2
+_SOURCE_INDEX_MAX_BYTES = 32 * 1024 * 1024
+_SOURCE_INDEX_IDLE_S = 60.0
+_SOURCE_INDEX_TIMER_MIN_BYTES = 256 * 1024
+_SOURCE_INDEX_TIMER: threading.Timer | None = None
+
+
+def _drop_source_index_locked(key: _SourceIndexKey) -> None:
+    _SOURCE_INDEXES.pop(key, None)
+    _SOURCE_INDEX_SIZES.pop(key, None)
+    _SOURCE_INDEX_USED.pop(key, None)
+
+
+def _trim_source_indexes_locked(now: float) -> int:
+    dropped = 0
+    for key in list(_SOURCE_INDEXES):
+        if now - _SOURCE_INDEX_USED.get(key, 0.0) >= _SOURCE_INDEX_IDLE_S:
+            _drop_source_index_locked(key)
+            dropped += 1
+    while len(_SOURCE_INDEXES) > _SOURCE_INDEX_MAX:
+        _drop_source_index_locked(next(iter(_SOURCE_INDEXES)))
+        dropped += 1
+    total_bytes = sum(_SOURCE_INDEX_SIZES.values())
+    while _SOURCE_INDEXES and total_bytes > _SOURCE_INDEX_MAX_BYTES:
+        oldest = next(iter(_SOURCE_INDEXES))
+        total_bytes -= _SOURCE_INDEX_SIZES.get(oldest, 0)
+        _drop_source_index_locked(oldest)
+        dropped += 1
+    return dropped
+
+
+def _schedule_source_index_trim_locked(delay: float | None = None) -> None:
+    global _SOURCE_INDEX_TIMER
+    if _SOURCE_INDEX_TIMER is not None:
+        return
+    wait = _SOURCE_INDEX_IDLE_S if delay is None else max(0.05, delay)
+    timer = threading.Timer(wait, _trim_source_index_timer)
+    timer.daemon = True
+    timer.name = "lop-durable-source-index-trim"
+    _SOURCE_INDEX_TIMER = timer
+    timer.start()
+
+
+def _trim_source_index_timer() -> None:
+    global _SOURCE_INDEX_TIMER
+    with _SOURCE_INDEX_LOCK:
+        _SOURCE_INDEX_TIMER = None
+        if not _SOURCE_INDEXES:
+            return
+        now = time.monotonic()
+        _trim_source_indexes_locked(now)
+        if not _SOURCE_INDEXES:
+            return
+        oldest_used = min(_SOURCE_INDEX_USED.get(k, now) for k in _SOURCE_INDEXES)
+        remaining = _SOURCE_INDEX_IDLE_S - (now - oldest_used)
+        _schedule_source_index_trim_locked(max(0.05, remaining))
+
+
+def clear_source_indexes_if_idle(*, now: float | None = None) -> int:
+    """Evict idle or over-budget entries from ``_SOURCE_INDEXES``; returns count dropped."""
+    with _SOURCE_INDEX_LOCK:
+        return _trim_source_indexes_locked(time.monotonic() if now is None else now)
 
 
 class _VerifiedJournal:
@@ -1599,29 +1666,40 @@ class _VerifiedJournal:
         return found
 
     def _source_index(self) -> TranscriptIndex:
-        from local_operator.session.transcript_index import read_source_index
+        from local_operator.session.transcript_index import (
+            _estimate_index_bytes,
+            read_source_index,
+        )
 
         if self.index is not None:
             return self.index
         key = (self.path, self.stamp)
+        now = time.monotonic()
         with _SOURCE_INDEX_LOCK:
+            _trim_source_indexes_locked(now)
             found = _SOURCE_INDEXES.get(key)
             if found is not None:
                 _SOURCE_INDEXES.move_to_end(key)
+                _SOURCE_INDEX_USED[key] = now
         if found is None:
             found = read_source_index(self.path, self.stat)
-            index, _ = found
+            index, display = found
             if not index.source_views.origins_complete or index.source_views.duplicates:
                 raise OSError("journal has ambiguous retained identities")
+            est_bytes = _estimate_index_bytes(index) + len(display) * 96
+            now = time.monotonic()
             with _SOURCE_INDEX_LOCK:
                 # As with the prune cache, a replacement starts a new proof;
                 # never keep prior generations of this same path alive here.
                 for old in tuple(_SOURCE_INDEXES):
                     if old[0] == self.path and old != key:
-                        del _SOURCE_INDEXES[old]
+                        _drop_source_index_locked(old)
                 _SOURCE_INDEXES[key] = found
-                while len(_SOURCE_INDEXES) > _PRUNE_CACHE_MAX:
-                    _SOURCE_INDEXES.popitem(last=False)
+                _SOURCE_INDEX_SIZES[key] = est_bytes
+                _SOURCE_INDEX_USED[key] = now
+                _trim_source_indexes_locked(now)
+                if sum(_SOURCE_INDEX_SIZES.values()) >= _SOURCE_INDEX_TIMER_MIN_BYTES:
+                    _schedule_source_index_trim_locked()
         self.index, self.display = found
         return self.index
 

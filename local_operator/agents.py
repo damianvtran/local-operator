@@ -54,7 +54,7 @@ from local_operator.model.suggestion import (
 )
 from local_operator.optional import missing_extra_error
 from local_operator.paths import default_agent_cwd
-from local_operator.stat_cache import StatFileCache
+from local_operator.stat_cache import StatFileCache, StatSig, stat_sig
 from local_operator.types import Schedule  # Keep existing Schedule import
 from local_operator.types import (
     AgentState,
@@ -857,6 +857,7 @@ class AgentRegistry:
         # Kept so the strict path can name what to repair: the user-facing error
         # otherwise says "repair unreadable definitions" while naming none of them.
         self._incomplete_agent_dirs: List[Path] = []
+        self._scan_signature: tuple[tuple[str, StatSig], ...] | None = None
         self._last_refresh_time = time.time()
         self._refresh_interval = refresh_interval
 
@@ -940,7 +941,9 @@ class AgentRegistry:
                 return True
         return False
 
-    def _scan_agents_metadata(self) -> Tuple[Dict[str, AgentData], List[Path]]:
+    def _scan_agents_metadata(
+        self, *, reuse_if_unchanged: bool = False
+    ) -> Tuple[Dict[str, AgentData], List[Path]]:
         """Read every agent definition under ``agents_dir``.
 
         Returns the agents read and the directories that hold an agent which
@@ -976,7 +979,11 @@ class AgentRegistry:
         # has always answered "no agents" instead of raising. The strict path
         # does not accept that answer and checks the directory itself -- see
         # :meth:`require_complete_metadata`.
-        if not self.agents_dir.exists():
+        try:
+            with os.scandir(self.agents_dir) as scan:
+                raw_entries = list(scan)
+        except FileNotFoundError:
+            self._scan_signature = ()
             return agents, incomplete
 
         # ``agent.yml`` lives in a directory the agent itself can write, and this
@@ -994,42 +1001,111 @@ class AgentRegistry:
             agent_data = yaml.safe_load(_read_manifest_text(path))
             return AgentData.model_validate(agent_data)
 
-        for agent_dir in self.agents_dir.iterdir():
-            if agent_dir.name.startswith(".") or not agent_dir.is_dir():
-                continue
+        sep = os.sep
+        # Single-pass scandir + single lstat per regular agent.yml (avoiding a
+        # redundant lstat + stat pair on every directory) and stat-signature
+        # snapshot reuse on unchanged refreshes.
+        regular_candidates: List[tuple[str, StatSig, str, os.stat_result, str]] = []
+        non_regular_candidates: List[tuple[str, str]] = []
 
-            agent_config_file = agent_dir / "agent.yml"
-            if not self._claims_to_be_an_agent(agent_dir):
-                # Not an agent directory: a stray temp dir, an editor artifact,
-                # or the drained legacy nested dir. Debug rather than warning --
-                # it is discoverable when someone goes looking, but it is not a
-                # fault and must not be reported to the user as one.
-                logging.debug(
-                    "Skipping non-agent directory in agents dir (no agent.yml): %s",
-                    agent_dir,
-                )
+        for entry in raw_entries:
+            name = entry.name
+            if name.startswith("."):
                 continue
-
             try:
-                # ``os.stat`` follows symlinks (matching ``_read_manifest_text``)
-                # and never blocks on a FIFO; non-regular files still pass
-                # straight into ``_read_manifest_text`` so they land in
-                # ``incomplete`` with the exact same error.
-                info = os.stat(agent_config_file)
-                if not stat.S_ISREG(info.st_mode):
-                    agent = _load_agent_yaml(agent_config_file)
-                else:
-                    loaded_agent = _AGENT_YAML_CACHE.get_or_load(
-                        agent_config_file,
-                        _load_agent_yaml,
-                        copy_fn=_clone_agent_data,
-                        stat_result=info,
+                if not entry.is_dir():
+                    continue
+            except OSError:
+                continue
+
+            entry_path = entry.path
+            agent_config_str = f"{entry_path}{sep}agent.yml"
+            try:
+                linfo = os.lstat(agent_config_str)
+            except FileNotFoundError:
+                # Name is genuinely free: check whether agent data files remain.
+                has_data = False
+                for data_name in self._AGENT_DATA_NAMES:
+                    try:
+                        os.lstat(f"{entry_path}{sep}{data_name}")
+                        has_data = True
+                        break
+                    except FileNotFoundError:
+                        continue
+                    except OSError:
+                        has_data = True
+                        break
+                if not has_data:
+                    logging.debug(
+                        "Skipping non-agent directory in agents dir (no agent.yml): %s",
+                        entry_path,
                     )
-                    if loaded_agent is None:
-                        raise ValueError("empty agent metadata")
-                    agent = loaded_agent
+                    continue
+                non_regular_candidates.append((entry_path, agent_config_str))
+                continue
+            except OSError:
+                non_regular_candidates.append((entry_path, agent_config_str))
+                continue
+
+            if stat.S_ISLNK(linfo.st_mode):
+                try:
+                    info = os.stat(agent_config_str)
+                except OSError:
+                    non_regular_candidates.append((entry_path, agent_config_str))
+                    continue
+            else:
+                info = linfo
+
+            if not stat.S_ISREG(info.st_mode):
+                non_regular_candidates.append((entry_path, agent_config_str))
+            else:
+                regular_candidates.append(
+                    (name, stat_sig(info), agent_config_str, info, entry_path)
+                )
+
+        sig_tuple = (
+            tuple(sorted((name, sig) for name, sig, _, _, _ in regular_candidates))
+            if not non_regular_candidates
+            else None
+        )
+        if (
+            reuse_if_unchanged
+            and sig_tuple is not None
+            and self._scan_signature == sig_tuple
+            and not self._incomplete_agent_dirs
+        ):
+            return self._agents, []
+
+        for entry_path, agent_config_str in non_regular_candidates:
+            agent_dir = Path(entry_path)
+            try:
+                agent = _load_agent_yaml(Path(agent_config_str))
                 agents[agent.id] = agent
                 if not is_conforming_agent_id(agent.id):
+                    logging.warning(
+                        "Agent %r has an id that predates the current rule: it is listed "
+                        "and usable, but it cannot be mirrored to another device. Repair "
+                        "it by renaming %s and the 'id' in its agent.yml.",
+                        agent.id,
+                        agent_dir,
+                    )
+            except Exception as e:
+                incomplete.append(agent_dir)
+                logging.error(f"Invalid agent metadata in {agent_dir.name}: {str(e)}")
+
+        for name, _sig, agent_config_str, info, entry_path in regular_candidates:
+            agent_dir = Path(entry_path)
+            try:
+                loaded_agent = _AGENT_YAML_CACHE.get_or_load(
+                    agent_config_str,
+                    _load_agent_yaml,
+                    copy_fn=_clone_agent_data,
+                    stat_result=info,
+                )
+                if loaded_agent is None:
+                    raise ValueError("empty agent metadata")
+                agents[loaded_agent.id] = loaded_agent
+                if not is_conforming_agent_id(loaded_agent.id):
                     # A REPAIR SUGGESTION, NOT AN UNREADABLE DEFINITION (review round 2).
                     # An id written before the current rule (``import_agent`` preserved
                     # archive ids until 2026-09-05, #643) is still a directory under
@@ -1043,13 +1119,14 @@ class AgentRegistry:
                         "Agent %r has an id that predates the current rule: it is listed "
                         "and usable, but it cannot be mirrored to another device. Repair "
                         "it by renaming %s and the 'id' in its agent.yml.",
-                        agent.id,
+                        loaded_agent.id,
                         agent_dir,
                     )
             except Exception as e:
                 incomplete.append(agent_dir)
-                logging.error(f"Invalid agent metadata in {agent_dir.name}: {str(e)}")
+                logging.error(f"Invalid agent metadata in {name}: {str(e)}")
 
+        self._scan_signature = sig_tuple if not incomplete else None
         return agents, incomplete
 
     def _load_agents_metadata(self) -> None:
@@ -1756,7 +1833,7 @@ class AgentRegistry:
         Reload agents' metadata from agent.yml files in the agents directory.
         This is used to refresh the in-memory state with changes made by other processes.
         """
-        refreshed_agents, incomplete = self._scan_agents_metadata()
+        refreshed_agents, incomplete = self._scan_agents_metadata(reuse_if_unchanged=True)
 
         # Update the in-memory agents dictionary
         self._agents = refreshed_agents

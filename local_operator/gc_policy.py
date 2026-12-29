@@ -47,23 +47,109 @@ from __future__ import annotations
 import gc
 import logging
 import os
+import time
 
 logger = logging.getLogger("local_operator.gc_policy")
+
+#: Target CPython cyclic-GC thresholds for long-lived server/runtime/relay
+#: processes. Reference counting still frees acyclic objects immediately; raising
+#: Gen-1/Gen-2 thresholds from the defaults (``(2000, 10, 10)`` on 3.14+,
+#: ``(700, 10, 10)`` on 3.12-3.13) cuts full-heap Gen-2 sweeps 5x-10x without
+#: leaking true cycles.
+SERVE_GC_THRESHOLDS: tuple[int, int, int] = (2000, 20, 50)
+
+#: Log a diagnostic WARNING when any single cyclic-GC pause reaches this many
+#: milliseconds so future heap regressions surface with ground-truth telemetry.
+SLOW_GC_PAUSE_MS: float = 250.0
 
 #: pid whose boot heap has already been frozen; a module-level guard makes the
 #: call idempotent per process (a fork inherits the parent's module state, so
 #: compare pids rather than a bool).
 _frozen_pid: int | None = None
+#: pid whose GC thresholds and pause callback have already been installed.
+_tuned_pid: int | None = None
+#: Thresholds observed before :func:`tune_serve_gc` first modified them (used
+#: by :func:`reset_for_tests` to leave the pytest worker's GC untouched).
+_original_thresholds: tuple[int, int, int] | None = None
+#: Active slow-GC warning threshold in milliseconds.
+_slow_pause_ms: float = SLOW_GC_PAUSE_MS
+#: Stack of ``time.perf_counter_ns()`` start stamps pushed on ``"start"`` and
+#: popped on ``"stop"`` by :func:`_slow_gc_callback`.
+_gc_starts: list[int] = []
+
+
+def _slow_gc_callback(phase: str, info: dict[str, int]) -> None:
+    """Log a WARNING when any cyclic-GC pause exceeds :data:`_slow_pause_ms`."""
+    try:
+        if phase == "start":
+            _gc_starts.append(time.perf_counter_ns())
+            return
+        if phase == "stop" and _gc_starts:
+            elapsed_ms = (time.perf_counter_ns() - _gc_starts.pop()) / 1_000_000.0
+            if elapsed_ms >= _slow_pause_ms:
+                logger.warning(
+                    "slow GC pause: generation=%s collected=%s uncollectable=%s elapsed=%.1fms",
+                    info.get("generation"),
+                    info.get("collected"),
+                    info.get("uncollectable"),
+                    elapsed_ms,
+                )
+    except Exception:  # noqa: BLE001 — a GC callback must never raise into CPython GC
+        return
+
+
+def tune_serve_gc(
+    *,
+    force: bool = False,
+    slow_pause_ms: float = SLOW_GC_PAUSE_MS,
+) -> bool:
+    """Raise Gen-1/Gen-2 GC thresholds and install the slow-GC pause logger.
+
+    Idempotent per process (compared by PID so forked children re-apply safely).
+    Never lowers caller-configured higher thresholds and never re-enables a
+    disabled collector (``threshold0 == 0``). Never raises.
+    """
+    global _tuned_pid, _original_thresholds, _slow_pause_ms
+    pid = os.getpid()
+    if not force and _tuned_pid == pid:
+        return False
+    try:
+        current = gc.get_threshold()
+        if current[0] > 0:
+            if _original_thresholds is None:
+                _original_thresholds = current
+            target = (
+                max(current[0], SERVE_GC_THRESHOLDS[0]),
+                max(current[1], SERVE_GC_THRESHOLDS[1]),
+                max(current[2], SERVE_GC_THRESHOLDS[2]),
+            )
+            if target != current:
+                gc.set_threshold(*target)
+        _slow_pause_ms = float(slow_pause_ms)
+        if _slow_gc_callback not in gc.callbacks:
+            gc.callbacks.append(_slow_gc_callback)
+        _tuned_pid = pid
+        logger.debug(
+            "serve GC tuned: thresholds=%s slow_pause_ms=%.1f",
+            gc.get_threshold(),
+            _slow_pause_ms,
+        )
+        return True
+    except Exception:  # noqa: BLE001 — tuning must never fail process startup
+        logger.warning("serve GC tuning failed", exc_info=True)
+        return False
 
 
 def freeze_startup_heap(*, force: bool = False) -> bool:
-    """Move the objects currently alive to the permanent generation.
+    """Move the objects currently alive to the permanent generation and tune GC.
 
-    Runs one full collection first, then ``gc.freeze()``. Returns ``True`` when
-    the freeze actually ran, ``False`` when it had already run in this process
-    (or was skipped). Never raises: a collector failure must not fail a process
-    boot; the failure is logged at warning level and the process continues with
-    the default collector.
+    Runs one full collection first, then ``gc.freeze()``, then installs
+    :func:`tune_serve_gc` (raised Gen-1/Gen-2 thresholds and slow-GC pause
+    warnings) so long-lived server, runtime, and relay processes avoid frequent
+    full-heap sweeps. Returns ``True`` when the freeze actually ran, ``False``
+    when it had already run in this process (or was skipped). Never raises: a
+    collector failure must not fail a process boot; the failure is logged at
+    warning level and the process continues with the default collector.
 
     Args:
         force: run even if this process already froze its startup heap. Tests
@@ -79,6 +165,7 @@ def freeze_startup_heap(*, force: bool = False) -> bool:
         gc.collect()
         gc.freeze()
         _frozen_pid = pid
+        tune_serve_gc(force=force)
         logger.debug(
             "startup heap frozen: %d objects in permanent generation",
             gc.get_freeze_count(),
@@ -90,6 +177,14 @@ def freeze_startup_heap(*, force: bool = False) -> bool:
 
 
 def reset_for_tests() -> None:
-    """Forget the per-process once-guard (tests only)."""
-    global _frozen_pid
+    """Forget per-process guards, remove the GC callback, and restore thresholds."""
+    global _frozen_pid, _tuned_pid, _original_thresholds, _slow_pause_ms
     _frozen_pid = None
+    _tuned_pid = None
+    _slow_pause_ms = SLOW_GC_PAUSE_MS
+    _gc_starts.clear()
+    while _slow_gc_callback in gc.callbacks:
+        gc.callbacks.remove(_slow_gc_callback)
+    if _original_thresholds is not None:
+        gc.set_threshold(*_original_thresholds)
+        _original_thresholds = None

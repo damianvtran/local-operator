@@ -46,7 +46,14 @@ _CTX_VAR: contextvars.ContextVar[str] = contextvars.ContextVar("test_executors_c
 
 
 def _executor_threads() -> list[threading.Thread]:
-    prefixes = ("lop-io-fast", "lop-io-bg", "lop-io-snap", "lop-io-health", "lop-io-search")
+    prefixes = (
+        "lop-io-fast",
+        "lop-io-bg",
+        "lop-io-snap",
+        "lop-io-health",
+        "lop-io-search",
+        "lop-io-default",
+    )
     return [t for t in threading.enumerate() if t.name.startswith(prefixes) and t.is_alive()]
 
 
@@ -387,8 +394,11 @@ async def test_server_executors_lane_isolation_contextvars_and_fallback() -> Non
         finally:
             _CTX_VAR.reset(token)
 
-        # Saturate ALL 4 background workers and verify interactive completes immediately.
-        all_blocked = threading.Barrier(5)
+        # Saturate ALL background workers and verify interactive completes immediately.
+        bg_workers = executors.background._max_workers
+        assert bg_workers == 2
+        assert executors.snapshot._max_workers == 4
+        all_blocked = threading.Barrier(bg_workers + 1)
         release = threading.Event()
 
         def block_bg() -> str:
@@ -396,7 +406,9 @@ async def test_server_executors_lane_isolation_contextvars_and_fallback() -> Non
             assert release.wait(timeout=10.0)
             return threading.current_thread().name
 
-        bg_tasks = [asyncio.create_task(run_background(executors, block_bg)) for _ in range(4)]
+        bg_tasks = [
+            asyncio.create_task(run_background(executors, block_bg)) for _ in range(bg_workers)
+        ]
         try:
             await asyncio.to_thread(all_blocked.wait, 5.0)
             # Every background slot is now provably occupied. Interactive work
@@ -444,11 +456,12 @@ def test_lifespan_owns_executors_and_reaps_all_pool_threads_on_exit(
                 run_snapshot, app_module.app, lambda: threading.current_thread().name
             ).startswith("lop-io-snap")
             # Saturate background pool and confirm a live foreground route answers immediately.
-            all_blocked = threading.Barrier(5)
+            bg_workers = executors.background._max_workers
+            all_blocked = threading.Barrier(bg_workers + 1)
             release = threading.Event()
             bg_futs = [
                 executors.background.submit(lambda: (all_blocked.wait(5.0), release.wait(10.0)))
-                for _ in range(4)
+                for _ in range(bg_workers)
             ]
             try:
                 all_blocked.wait(timeout=5.0)

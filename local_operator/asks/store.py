@@ -72,7 +72,7 @@ def _dir_cache() -> "StatDirCache[dict[str, Any]]":
             if cache is None:
                 from local_operator.stat_cache import StatDirCache
 
-                cache = StatDirCache(maxsize=1024)
+                cache = StatDirCache()
                 _DIR_CACHE = cache
     return cache
 
@@ -1835,15 +1835,22 @@ def read_entry(config_dir: Path | str, session_id: str) -> dict[str, Any] | None
     return _dir_cache().get_entry(entry_path(config_dir, session_id), _parse_entry_file)
 
 
+_STAT_CACHE_MOD: Any = None
+
+
 def _own_copy(value: Any) -> Any:
     """A caller-owned deep copy of one shared index value.
 
-    Imported here, not at module scope, for the same pinned import closure
-    :func:`_dir_cache` keeps.
+    Imported lazily once (keeping the module reference so test monkeypatches
+    on ``stat_cache.clone_json`` remain observable) for the same pinned import
+    closure :func:`_dir_cache` keeps.
     """
-    from local_operator.stat_cache import clone_json
+    global _STAT_CACHE_MOD
+    if _STAT_CACHE_MOD is None:
+        from local_operator import stat_cache as _sc
 
-    return clone_json(value)
+        _STAT_CACHE_MOD = _sc
+    return _STAT_CACHE_MOD.clone_json(value)
 
 
 def read_index(
@@ -2236,6 +2243,8 @@ def index_asks(
     lapsed_visible_ms: int = DEFAULT_LAPSED_VISIBLE_MS,
     include_orphans: bool = False,
     unreadable: set[str] | None = None,
+    open_only: bool = False,
+    copy_rows: bool = True,
 ) -> list[dict[str, Any]]:
     """Every ask worth showing across sessions, newest-first within each status.
 
@@ -2258,6 +2267,9 @@ def index_asks(
     writes again, and a writer-side filter could not bring its rows back.
 
     ``include_orphans``: see :func:`read_index`.
+    ``open_only``: skip non-outstanding rows before copying nested payloads.
+    ``copy_rows``: set ``False`` only for read-only callers that do not mutate
+    nested ``questions``/``options`` on returned rows.
     """
     stamp = now if now is not None else now_ms()
     #: NO CROSS-SESSION CAP, deliberately (review round 1, NIT 9). The population
@@ -2273,7 +2285,16 @@ def index_asks(
         config_dir, now=stamp, include_orphans=include_orphans, unreadable=unreadable
     )
     for session_id, entry in index.items():
-        rows.extend(_shown_rows(session_id, entry, stamp, lapsed_visible_ms))
+        rows.extend(
+            _shown_rows(
+                session_id,
+                entry,
+                stamp,
+                lapsed_visible_ms,
+                open_only=open_only,
+                copy_rows=copy_rows,
+            )
+        )
     rows.sort(key=lambda row: (row.get("status") != STATUS_OPEN, -int(row.get("created_at") or 0)))
     return rows
 
@@ -2285,6 +2306,8 @@ def _shown_rows(
     lapsed_visible_ms: int = DEFAULT_LAPSED_VISIBLE_MS,
     *,
     conversation_only: bool = False,
+    open_only: bool = False,
+    copy_rows: bool = True,
 ) -> list[dict[str, Any]]:
     """One entry's asks worth showing, stamped with the session they belong to.
 
@@ -2299,6 +2322,8 @@ def _shown_rows(
             continue
         status = str(ask.get("status") or "")
         if status == STATUS_EXPIRED:
+            continue
+        if open_only and status != STATUS_OPEN:
             continue
         expires_at = int(ask.get("expires_at") or 0)
         if expires_at and stamp - expires_at > horizon_ms:
@@ -2318,6 +2343,17 @@ def _shown_rows(
             relay=bool(ask.get("relay")),
         ):
             continue
+        effective_status = (
+            STATUS_TIMED_OUT
+            if status == STATUS_OPEN and expires_at and expires_at <= stamp
+            else status
+        )
+        if open_only and effective_status != STATUS_OPEN:
+            continue
+        # After the re-derivation, so a stale ``open`` past its deadline is
+        # judged as the lapsed row it is.
+        if lapsed_hidden(effective_status, expires_at, stamp, lapsed_visible_ms):
+            continue
         row = dict(ask)
         # THE DEADLINE IS JUDGED HERE, NOT TAKEN FROM THE FILE. The index holds
         # each ask's status as the runtime last WROTE it, and a runtime stopped
@@ -2332,12 +2368,8 @@ def _shown_rows(
         # (the relay, the desktop plane, the TUI) runs on the runtime's own host.
         # ``delivered`` is left as written: it is a fact about the response
         # rows, which a deadline does not change.
-        if status == STATUS_OPEN and expires_at and expires_at <= stamp:
-            row["status"] = STATUS_TIMED_OUT
-        # After the re-derivation, so a stale ``open`` past its deadline is
-        # judged as the lapsed row it is.
-        if lapsed_hidden(row["status"], expires_at, stamp, lapsed_visible_ms):
-            continue
+        if effective_status != status:
+            row["status"] = effective_status
         if "browser_handoff" in row:
             # An index row may be stale (the runtime need not be present to
             # time out an ask). Recheck status and redaction on this wire too.
@@ -2349,8 +2381,9 @@ def _shown_rows(
         row["session_id"] = session_id
         row["cwd"] = str(entry.get("cwd") or "")
         # ``entry`` is the cache's shared value (see :func:`_scan_index`), so the
-        # nested questions and options are copied before the row leaves here.
-        rows.append(_own_copy(row))
+        # nested questions and options are copied before the row leaves here
+        # unless the caller explicitly opted into read-only sharing.
+        rows.append(_own_copy(row) if copy_rows else row)
     return rows
 
 

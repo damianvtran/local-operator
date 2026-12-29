@@ -464,7 +464,10 @@ _OFF_FADDR = 296
 _OFF_LADDR = 312
 _SOCKINFO_TCP = 2
 _INI_IPV4 = 0x1
-_HINT_LRU_SIZE = 32
+# Large enough for Electron main + renderers + CLI + TUI + ~25 active session
+# processes so routine loopback clients do not evict each other out of the fast
+# hint lane into full-process scans.
+_HINT_LRU_SIZE = 64
 # The hint pids one daemon hands the NEXT one (JSON, under the config dir's
 # cache/). A restart is when they are worth most: the new daemon knows no
 # owners yet, so an hours-old client (the desktop sits past the middle of ~490
@@ -713,13 +716,25 @@ class MacLibprocLookup:
             walk(pid)
         if unresolved:
             hinted = set(hint_pids)
+            # Defer our own pid (``lop serve`` itself holds 100+ open sockets:
+            # SSE streams, listeners, outbound pools) to the very end so normal
+            # peer lookups never burn hundreds of ``proc_pidfdinfo`` syscalls on
+            # the server's own descriptor table unless nothing else matched.
+            self_pid = os.getpid()
+            defer_self = False
             for pid in self._list_pids():
                 if not unresolved:
                     break
-                tick()
                 if pid in hinted:
                     continue
+                if pid == self_pid:
+                    defer_self = True
+                    continue
+                tick()
                 walk(pid)
+            if unresolved and defer_self:
+                tick()
+                walk(self_pid)
         for pid in dict.fromkeys(owners.values()):
             self._remember(pid)
         return [self._uid if pair in owners else None for pair in pairs]
@@ -948,6 +963,7 @@ class _QueuedScan(NamedTuple):
     future: asyncio.Future[Any]
     progress: "_AttemptProgress"
     slots: asyncio.Semaphore
+    peer_gone: Callable[[], bool] | None = None
 
 
 class _AttemptProgress:
@@ -1013,7 +1029,9 @@ class PeerGate:
         # Hint-lane batching (agent review round 2, R6): connections waiting
         # for the NEXT pass, and whether a pass is running. Touched only on the
         # event loop thread, and re-bound when the loop changes (as the slots).
-        self._hint_queue: list[tuple[tuple[Endpoint, Endpoint], asyncio.Future[Any]]] = []
+        self._hint_queue: list[
+            tuple[tuple[Endpoint, Endpoint], asyncio.Future[Any], Callable[[], bool] | None]
+        ] = []
         self._hint_pass_running = False
         self._hint_loop: asyncio.AbstractEventLoop | None = None
         # Ticked by the lane's passes, so a waiter's budget is time without a
@@ -1062,7 +1080,13 @@ class PeerGate:
             self._slots_loop = loop
         return self._slots
 
-    async def _hinted(self, client: Endpoint, server: Endpoint) -> int | None:
+    async def _hinted(
+        self,
+        client: Endpoint,
+        server: Endpoint,
+        *,
+        peer_gone: Callable[[], bool] | None = None,
+    ) -> int | None:
         """The hint lane: a same-user uid, or ``None`` to fall through to a full scan.
 
         Never an error: any fault or timeout here just means "ask the full scan",
@@ -1094,7 +1118,7 @@ class PeerGate:
             # A new loop (tests); a pass from a closed loop can never report.
             self._hint_loop, self._hint_queue, self._hint_pass_running = loop, [], False
         fut: asyncio.Future[Any] = loop.create_future()
-        self._hint_queue.append(((client, server), fut))
+        self._hint_queue.append(((client, server), fut, peer_gone))
         if not self._hint_pass_running:
             self._start_hint_pass(loop, batch)
         try:
@@ -1132,8 +1156,16 @@ class PeerGate:
     def _start_hint_pass(self, loop: asyncio.AbstractEventLoop, batch: Callable[..., Any]) -> None:
         """Hand every still-waiting queued pair to ONE hint pass (loop thread only)."""
         queued, self._hint_queue = self._hint_queue, []
-        # A waiter that timed out or was cancelled has a done future: drop it.
-        live = [(pair, f) for pair, f in queued if not f.done()]
+        # A waiter that timed out, was cancelled, or whose peer already closed
+        # is dropped before walking any hint pids.
+        live: list[tuple[tuple[Endpoint, Endpoint], asyncio.Future[Any]]] = []
+        for pair, f, peer_gone in queued:
+            if f.done():
+                continue
+            if peer_gone is not None and peer_gone():
+                f.set_result(None)
+                continue
+            live.append((pair, f))
         if not live:
             self._hint_pass_running = False
             return
@@ -1235,6 +1267,12 @@ class PeerGate:
                 # Gave up (timed out or cancelled) before any pass took it.
                 self._live_full_scans -= 1
                 scan.slots.release()
+            elif scan.peer_gone is not None and scan.peer_gone():
+                # Client closed while queued for the next pass: drop it and
+                # release its slot immediately without including it in owner_uids.
+                scan.future.set_result((True, None))
+                self._live_full_scans -= 1
+                scan.slots.release()
             else:
                 live.append(scan)
         if not live:
@@ -1312,7 +1350,13 @@ class PeerGate:
             self._scan_pass_running = False  # this pass is over: the lane is free
             self._schedule_scan_pass(loop)  # whatever queued during this pass
 
-    async def _attempt(self, client: Endpoint, server: Endpoint) -> tuple[bool, int | None]:
+    async def _attempt(
+        self,
+        client: Endpoint,
+        server: Endpoint,
+        *,
+        peer_gone: Callable[[], bool] | None = None,
+    ) -> tuple[bool, int | None]:
         """One full lookup; ``(ok, uid)`` where ``ok`` is False on ERROR/timeout.
 
         The attempt JOINS the next full-scan pass: one walk answers every
@@ -1327,6 +1371,8 @@ class PeerGate:
         that pass has really ended.
         """
         assert self.lookup is not None
+        if peer_gone is not None and peer_gone():
+            return True, None
         loop = asyncio.get_running_loop()
         slots = self._slots_for(loop)
         try:
@@ -1334,13 +1380,16 @@ class PeerGate:
         except TimeoutError:
             self._last_error = "timed out waiting for a peer lookup slot"
             return False, None
+        if peer_gone is not None and peer_gone():
+            slots.release()
+            return True, None
         if self._scan_loop is not loop:
             # A new loop (tests); a pass from a closed loop can never report.
             self._scan_loop, self._scan_queue = loop, []
             self._scan_pass_running = self._scan_pass_scheduled = False
         progress = _AttemptProgress(self._scan_progress)
         fut: asyncio.Future[Any] = loop.create_future()
-        self._scan_queue.append(_QueuedScan((client, server), fut, progress, slots))
+        self._scan_queue.append(_QueuedScan((client, server), fut, progress, slots, peer_gone))
         self._live_full_scans += 1
         self._schedule_scan_pass(loop)
         try:
@@ -1373,25 +1422,39 @@ class PeerGate:
         return uid == 0 and self.lookup is not None and self.lookup.admits_root
 
     async def _scan_with_retries(
-        self, client: Endpoint, server: Endpoint
-    ) -> tuple[bool, int | None]:
+        self,
+        client: Endpoint,
+        server: Endpoint,
+        *,
+        peer_gone: Callable[[], bool] | None = None,
+    ) -> tuple[bool, int | None, bool]:
         """One lookup, retried on ERROR (``LOOKUP_ERROR_ATTEMPTS``), fail-closed.
 
         An error is not evidence about the peer: a fault or a starved budget is
         retried after ``ERROR_RETRY_PAUSE_S``. Every attempt is still bounded
         and the caller still refuses 503 when they are spent -- retrying never
         admits a peer the lookup did not attribute.
+
+        Returns ``(ok, uid, peer_was_gone)``. When the client has already closed
+        its end (``peer_gone()``), stop immediately instead of queueing dead
+        sockets into ``_scan_queue`` or holding ``MAX_PENDING_LOOKUPS`` slots.
         """
         attempts = 0
         while True:
+            if peer_gone is not None and peer_gone():
+                return False, None, True
             attempts += 1
-            ok, uid = await self._attempt(client, server)
+            ok, uid = await self._attempt(client, server, peer_gone=peer_gone)
             if ok:
-                return True, uid
+                return True, uid, False
+            if peer_gone is not None and peer_gone():
+                return False, None, True
             if attempts >= LOOKUP_ERROR_ATTEMPTS:
                 self._last_error_attempts = attempts
-                return False, None
+                return False, None, False
             await asyncio.sleep(ERROR_RETRY_PAUSE_S)
+            if peer_gone is not None and peer_gone():
+                return False, None, True
 
     async def check(
         self,
@@ -1427,22 +1490,34 @@ class PeerGate:
         """
         if not self.enforcing:
             return Decision(True)
-        if await self._hinted(client, server) is not None:
+        # Fail-closed early exit: an already-closed client cannot be admitted
+        # and must not trigger hint walks or a 500-PID full scan.
+        if peer_gone is not None and peer_gone():
+            return Decision(False)
+        if await self._hinted(client, server, peer_gone=peer_gone) is not None:
             return Decision(True)
-        ok, uid = await self._scan_with_retries(client, server)
+        if peer_gone is not None and peer_gone():
+            return Decision(False)
+        ok, uid, gone = await self._scan_with_retries(client, server, peer_gone=peer_gone)
+        if gone:
+            return Decision(False)
         if ok and uid is None:
             if peer_gone is not None and peer_gone():
                 return Decision(False)  # the client is gone: nobody to refuse
             # Not found: an fd being passed or an exec in flight; rescan once.
             await asyncio.sleep(NOT_FOUND_RESCAN_S)
-            ok, uid = await self._scan_with_retries(client, server)
+            if peer_gone is not None and peer_gone():
+                return Decision(False)  # it closed during the rescan pause
+            ok, uid, gone = await self._scan_with_retries(client, server, peer_gone=peer_gone)
+            if gone:
+                return Decision(False)
         if not ok:
             return self._refuse_on_error()
         if self._admits(uid):
             return Decision(True)
         if uid is None:
             if peer_gone is not None and peer_gone():
-                return Decision(False)  # it closed during the rescan pause
+                return Decision(False)  # it closed during the rescan
             self._log_refusal(
                 "unknown",
                 f"client {client[0]}:{client[1]} is not owned by uid {self._uid} "
@@ -1571,36 +1646,76 @@ def _peer_gone_probe(transport: Any) -> Callable[[], bool] | None:
 
     Peeks the accepted socket without consuming a byte (the connection is paused
     until the verdict, so nothing has been read): an empty read is the client's
-    FIN, ``BlockingIOError`` is a live, silent peer. Used ONLY to close a
+    FIN, ``ConnectionResetError`` / ``OSError`` is a reset or closed descriptor,
+    and ``BlockingIOError`` is a live, silent peer. Used ONLY to close a
     connection quietly instead of answering it -- a client that has gone cannot
     be served, and its "not found" says nothing about an OS user. It never
     admits: ``None`` here just keeps the pre-existing behaviour.
     """
+    if not hasattr(socket, "MSG_PEEK") or not hasattr(socket, "MSG_DONTWAIT"):
+        return None
     try:
         sock = transport.get_extra_info("socket")
-        fd = sock.fileno() if sock is not None else None
+    except Exception:  # noqa: BLE001 -- no probe is always safe
+        return None
+    if sock is None:
+        return None
+
+    peek_flags = socket.MSG_PEEK | socket.MSG_DONTWAIT
+    # Peek directly on the transport's live socket when available (``asyncio``'s
+    # ``TransportSocket`` wraps the real socket on ``._sock``). This avoids
+    # ``socket.fromfd`` dup+close syscalls on MainThread and preserves the
+    # socket's real address family (IPv4 and ``::1`` IPv6 alike).
+    raw_sock: Any = sock if callable(getattr(sock, "recv", None)) else getattr(sock, "_sock", None)
+    if raw_sock is not None and callable(getattr(raw_sock, "recv", None)):
+
+        def peer_gone_direct() -> bool:
+            if transport.is_closing():
+                return True  # the connection is already gone on our side too
+            try:
+                return raw_sock.recv(1, peek_flags) == b""
+            except (BlockingIOError, InterruptedError):
+                return False  # alive and silent (or transient EINTR)
+            except OSError:
+                return True  # ECONNRESET / EPIPE / EBADF / ENOTCONN: gone
+
+        return peer_gone_direct
+
+    # Safe fallback for custom/mock transports that expose only ``fileno()``.
+    try:
+        fd = sock.fileno()
     except Exception:  # noqa: BLE001 -- no probe is always safe
         return None
     if not isinstance(fd, int) or fd < 0 or not hasattr(socket, "fromfd"):
         return None
+    family = getattr(sock, "family", None)
+    if not isinstance(family, int):
+        sockname = transport.get_extra_info("sockname")
+        host = str(sockname[0]) if isinstance(sockname, tuple) and sockname else ""
+        family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    sock_type = getattr(sock, "type", socket.SOCK_STREAM)
+    if not isinstance(sock_type, int):
+        sock_type = socket.SOCK_STREAM
 
-    def peer_gone() -> bool:
+    def peer_gone_fromfd() -> bool:
         if transport.is_closing():
             return True  # the connection is already gone on our side too
         try:
-            probe = socket.fromfd(fd, socket.AF_INET, socket.SOCK_STREAM)
+            probe = socket.fromfd(fd, family, sock_type)
         except OSError:
-            return False
+            return True
         try:
             # MSG_DONTWAIT rather than setblocking(False): a dup shares its file
             # description, so a blocking-flag change would hit the live transport.
-            return probe.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == b""
-        except OSError:  # BlockingIOError: alive and silent; anything else: no claim
-            return False
+            return probe.recv(1, peek_flags) == b""
+        except (BlockingIOError, InterruptedError):
+            return False  # alive and silent
+        except OSError:
+            return True
         finally:
             probe.close()
 
-    return peer_gone
+    return peer_gone_fromfd
 
 
 def make_gated_protocol(
@@ -1634,6 +1749,21 @@ def make_gated_protocol(
                 self._peer_verify(transport, fut, peername, sockname)
             )
 
+        def connection_lost(self, exc: Exception | None) -> None:
+            # Cancel any in-flight verification immediately so a closed socket
+            # never lingers in ``_scan_queue`` or holds a ``MAX_PENDING_LOOKUPS``
+            # slot after its transport is gone.
+            task = self._peer_check_task
+            self._peer_check_task = None
+            if task is not None and not task.done():
+                try:
+                    current = asyncio.current_task()
+                except RuntimeError:
+                    current = None
+                if task is not current:
+                    task.cancel()
+            super().connection_lost(exc)
+
         async def _peer_verify(
             self,
             transport: Any,
@@ -1641,17 +1771,38 @@ def make_gated_protocol(
             peername: tuple[Any, ...],
             sockname: tuple[Any, ...],
         ) -> None:
+            peer_gone = _peer_gone_probe(transport)
             try:
+                if transport.is_closing() or (peer_gone is not None and peer_gone()):
+                    if not transport.is_closing():
+                        transport.close()
+                    return
                 gate = await asyncio.wrap_future(fut)
+                if transport.is_closing() or (peer_gone is not None and peer_gone()):
+                    if not transport.is_closing():
+                        transport.close()
+                    return
                 client = normalize_endpoint(str(peername[0]), int(peername[1]))
                 server = normalize_endpoint(str(sockname[0]), int(sockname[1]))
-                decision = await gate.check(client, server, peer_gone=_peer_gone_probe(transport))
+                decision = await gate.check(client, server, peer_gone=peer_gone)
             except asyncio.CancelledError:
+                if not transport.is_closing():
+                    transport.close()
                 raise
             except Exception as exc:  # noqa: BLE001 -- fail closed on a bug after enforcing
                 logger.warning("peer-uid check: refused a connection on an internal error: %s", exc)
                 decision = Decision(False, _RESPONSE_503)
+            finally:
+                try:
+                    current = asyncio.current_task()
+                except RuntimeError:
+                    current = None
+                if self._peer_check_task is current:
+                    self._peer_check_task = None
             if transport.is_closing():
+                return
+            if peer_gone is not None and peer_gone():
+                transport.close()
                 return
             if decision.admit:
                 flow = getattr(self, "flow", None)

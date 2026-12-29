@@ -68,6 +68,7 @@ import os
 import sqlite3
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
@@ -91,6 +92,35 @@ _SENDER_KINDS = frozenset({"human", "agent", "integration", "unknown"})
 _ADMISSIBLE_CONTEXT_KINDS = frozenset({"human", "agent"})
 _FILE_MODE = 0o600
 _BUSY_TIMEOUT_S = 5.0
+_BUSY_TIMEOUT_MS = 5000
+
+_VERIFIED_INODES_LOCK = threading.Lock()
+_VERIFIED_INODES_MAXSIZE = 32
+_VERIFIED_INODES: OrderedDict[tuple[str, int, int], int] = OrderedDict()
+
+
+def _verified_inode_get(key: tuple[str, int, int]) -> int | None:
+    with _VERIFIED_INODES_LOCK:
+        version = _VERIFIED_INODES.get(key)
+        if version is not None:
+            _VERIFIED_INODES.move_to_end(key)
+        return version
+
+
+def _verified_inode_set(key: tuple[str, int, int], schema_version: int) -> None:
+    if schema_version <= 0:
+        return
+    with _VERIFIED_INODES_LOCK:
+        _VERIFIED_INODES[key] = schema_version
+        _VERIFIED_INODES.move_to_end(key)
+        while len(_VERIFIED_INODES) > _VERIFIED_INODES_MAXSIZE:
+            _VERIFIED_INODES.popitem(last=False)
+
+
+def _verified_inode_discard(key: tuple[str, int, int]) -> None:
+    with _VERIFIED_INODES_LOCK:
+        _VERIFIED_INODES.pop(key, None)
+
 
 _SCHEMA = (
     "CREATE TABLE IF NOT EXISTS display_bodies ("
@@ -213,28 +243,93 @@ class DisplayBodyStore:
     def __init__(self, config_dir: Path) -> None:
         self._path = display_db_path(config_dir)
 
+    def _inode_key(self) -> tuple[tuple[str, int, int] | None, bool]:
+        """Return ``((realpath, st_dev, st_ino), st_size > 0)`` if the DB exists."""
+        try:
+            st = os.stat(self._path)
+        except OSError:
+            return None, False
+        return (os.path.realpath(os.fspath(self._path)), st.st_dev, st.st_ino), st.st_size > 0
+
     @contextmanager
-    def _connect(self, *, create: bool) -> Iterator[sqlite3.Connection | None]:
-        if not create and not self._path.exists():
-            # A read must not create the file: an install that never admitted
-            # a body has no display store, and that stays true.
+    def _connect_readonly(self) -> Iterator[sqlite3.Connection | None]:
+        """Read-only connection over an EXISTING store: zero DDL, zero chmod, zero write txn."""
+        if not self._path.exists():
             yield None
             return
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        # Create with 0600 BEFORE sqlite opens it, so there is no window in
-        # which another local account could read a freshly created file.
-        if create and not self._path.exists():
+        conn = sqlite3.connect(
+            f"{self._path.absolute().as_uri()}?mode=ro",
+            uri=True,
+            timeout=_BUSY_TIMEOUT_S,
+        )
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute(f"PRAGMA busy_timeout = {_BUSY_TIMEOUT_MS}")
+            conn.execute("PRAGMA query_only = ON")
+            conn.execute("PRAGMA temp_store = MEMORY")
+            yield conn
+        finally:
+            conn.close()
+
+    @contextmanager
+    def _connect_write(self, *, create: bool) -> Iterator[sqlite3.Connection | None]:
+        """WAL write connection with inode + ``schema_version`` memo for DDL and ``chmod``."""
+        if not create and not self._path.exists():
+            # A conditional write (purge/delete/memo_key) must not create the file.
+            yield None
+            return
+        inode_key, non_empty = self._inode_key()
+        if inode_key is not None and not non_empty:
+            _verified_inode_discard(inode_key)
+        if create and inode_key is None:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            # Create with 0600 BEFORE sqlite opens it, so there is no window in
+            # which another local account could read a freshly created file.
             fd = os.open(self._path, os.O_CREAT | os.O_WRONLY, _FILE_MODE)
             os.close(fd)
         conn = sqlite3.connect(self._path, timeout=_BUSY_TIMEOUT_S)
+        needs_setup = True
         try:
             conn.row_factory = sqlite3.Row
-            self._ensure_schema(conn)
+            conn.execute(f"PRAGMA busy_timeout = {_BUSY_TIMEOUT_MS}")
+            conn.execute("PRAGMA synchronous = NORMAL")
+            conn.execute("PRAGMA temp_store = MEMORY")
+            if inode_key is not None and non_empty:
+                cached_version = _verified_inode_get(inode_key)
+                if cached_version is not None:
+                    current_version = int(conn.execute("PRAGMA schema_version").fetchone()[0])
+                    if current_version == cached_version and current_version > 0:
+                        needs_setup = False
+                    else:
+                        _verified_inode_discard(inode_key)
+            wal_ok = not needs_setup
+            if needs_setup:
+                wal_row = conn.execute("PRAGMA journal_mode = WAL").fetchone()
+                wal_ok = wal_row is not None and str(wal_row[0]).lower() == "wal"
+                self._ensure_schema(conn)
+                if conn.in_transaction:
+                    conn.commit()
             with conn:
                 yield conn
+            if needs_setup and wal_ok:
+                verified_key, verified_non_empty = self._inode_key()
+                if verified_key is not None and verified_non_empty:
+                    schema_version = int(conn.execute("PRAGMA schema_version").fetchone()[0])
+                    if schema_version > 0:
+                        _verified_inode_set(verified_key, schema_version)
+        except sqlite3.Error:
+            if inode_key is not None:
+                _verified_inode_discard(inode_key)
+            raise
         finally:
             conn.close()
-            self._restrict_sidecars()
+            if needs_setup:
+                self._restrict_sidecars()
+
+    @contextmanager
+    def _connect(self, *, create: bool) -> Iterator[sqlite3.Connection | None]:
+        with self._connect_write(create=create) as conn:
+            yield conn
 
     @staticmethod
     def _ensure_schema(conn: sqlite3.Connection) -> None:
@@ -304,7 +399,7 @@ class DisplayBodyStore:
         )
         ttl_floor = stamp - TTL_SECONDS
         try:
-            with self._connect(create=True) as conn:
+            with self._connect_write(create=True) as conn:
                 assert conn is not None
                 cursor = conn.execute(
                     "INSERT INTO display_bodies (owner_key, message_id, conversation_id, "
@@ -449,30 +544,48 @@ class DisplayBodyStore:
         found: dict[str, dict[str, Any]] = {}
         if not wanted:
             return found
+
+        def _fetch_bodies(conn: sqlite3.Connection) -> dict[str, dict[str, Any]]:
+            cutoff = time.time() - TTL_SECONDS
+            result: dict[str, dict[str, Any]] = {}
+            for start in range(0, len(wanted), 400):
+                chunk = wanted[start : start + 400]
+                placeholders = ",".join("?" * len(chunk))
+                for row in conn.execute(
+                    "SELECT message_id, conversation_id, body, body_sha256, sender_kind, "
+                    "admitted_at, source, thread_root_id, conversation_seq, "
+                    "sender_account_id FROM display_bodies WHERE owner_key = ? "
+                    f"AND message_id IN ({placeholders}) AND admitted_at >= ?",
+                    (owner_key, *chunk, cutoff),
+                ).fetchall():
+                    result[str(row["message_id"])] = dict(row)
+            return result
+
         try:
-            with self._connect(create=False) as conn:
+            with self._connect_readonly() as conn:
                 if conn is None:
                     return found
-                for start in range(0, len(wanted), 400):
-                    chunk = wanted[start : start + 400]
-                    for row in conn.execute(
-                        "SELECT message_id, conversation_id, body, body_sha256, sender_kind, "
-                        "admitted_at, source, thread_root_id, conversation_seq, "
-                        "sender_account_id FROM display_bodies WHERE owner_key = ? "
-                        f"AND message_id IN ({','.join('?' * len(chunk))}) AND admitted_at >= ?",
-                        (owner_key, *chunk, time.time() - TTL_SECONDS),
-                    ).fetchall():
-                        found[str(row["message_id"])] = dict(row)
+                try:
+                    return _fetch_bodies(conn)
+                except sqlite3.OperationalError as col_err:
+                    if "no such column" not in str(col_err).lower():
+                        raise
+            # Legacy pre-v10 DB missing additive context columns: upgrade once
+            # via the write path (matching NotificationStore's read-upgrade
+            # pattern) so every later read stays strictly read-only.
+            with self._connect_write(create=False) as conn:
+                if conn is None:
+                    return found
+                return _fetch_bodies(conn)
         except (sqlite3.Error, OSError) as failure:
             logger.debug("bridge display: read failed (%s)", type(failure).__name__)
             return {}
-        return found
 
     def purge(self, *, keep_owner_key: str | None = None) -> int:
         """Delete every row not owned by ``keep_owner_key`` (all rows when None)."""
 
         try:
-            with self._connect(create=False) as conn:
+            with self._connect_write(create=False) as conn:
                 if conn is None:
                     return 0
                 if keep_owner_key is None:
@@ -499,18 +612,26 @@ class DisplayBodyStore:
 
         now = time.time()
         try:
-            with self._connect(create=False) as conn:
+            with self._connect_readonly() as conn:
                 if conn is None:
                     return None
                 # Read with the TTL applied, as ``bodies`` does: a key ``_prune``
                 # has not reached yet is already expired.
-                row = conn.execute(
-                    "SELECT key FROM excerpt_memo_keys WHERE owner_key = ? AND created_at >= ?",
-                    (owner_key, now - TTL_SECONDS),
-                ).fetchone()
+                try:
+                    row = conn.execute(
+                        "SELECT key FROM excerpt_memo_keys WHERE owner_key = ? AND created_at >= ?",
+                        (owner_key, now - TTL_SECONDS),
+                    ).fetchone()
+                except sqlite3.OperationalError as table_err:
+                    if not create or "no such table" not in str(table_err).lower():
+                        raise
+                    row = None
                 if row is not None:
                     return bytes(row["key"])
                 if not create:
+                    return None
+            with self._connect_write(create=False) as conn:
+                if conn is None:
                     return None
                 # Replace only an EXPIRED key, then read back: two runtimes
                 # minting at once agree on one key instead of the later one
@@ -536,7 +657,7 @@ class DisplayBodyStore:
         if not ids:
             return 0
         try:
-            with self._connect(create=False) as conn:
+            with self._connect_write(create=False) as conn:
                 if conn is None:
                     return 0
                 cursor = conn.execute(
@@ -684,7 +805,7 @@ class DisplayBodyStore:
             }
 
         try:
-            with self._connect(create=False) as conn:
+            with self._connect_readonly() as conn:
                 if conn is None:
                     return ([], "cold_start")
                 items: list[dict[str, Any]] = []

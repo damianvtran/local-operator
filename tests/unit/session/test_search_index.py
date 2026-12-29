@@ -528,3 +528,148 @@ def test_the_index_still_invalidates_after_an_mtime_restore(tmp_path: Path):
 
     second = build_index(tmp_path, ["mtimer01"])
     assert search_digests(second, "bookkeeping era") == {"mtimer01"}
+
+
+def test_soft_search_index_stores_untracked_tuples_without_vocab_and_idle_expires(
+    tmp_path: Path,
+) -> None:
+    """SoftSearchIndex retains no _vocab set, untracks all tuple values, and idle-clears."""
+    import gc
+
+    from local_operator.session import search_index as si
+
+    index = SoftSearchIndex()
+    digests = {
+        f"s{i:04d}": f"improve classifier throughput migration checkpoint token{i}"
+        for i in range(60)
+    }
+    assert "s0005" in index.search(digests, "classifer token5")
+    assert not hasattr(index, "_vocab")
+
+    gc.collect()
+    gc.collect()
+    for entry in index._tokens.values():
+        assert not gc.is_tracked(entry)
+        assert not gc.is_tracked(entry[1])
+    for bucket in index._by_len.values():
+        assert not gc.is_tracked(bucket)
+    for bucket in index._by_len_masks.values():
+        assert not gc.is_tracked(bucket)
+    for bucket in index._by_first.values():
+        assert not gc.is_tracked(bucket)
+    for posting in index._postings.values():
+        assert not gc.is_tracked(posting)
+    for cached_words in index._resolve_cache.values():
+        assert not gc.is_tracked(cached_words)
+    assert not gc.is_tracked(index._doc_ids)
+
+    # Idle TTL helper clears SoftSearchIndex cleanly (including _resolve_cache).
+    assert index.clear_if_idle(120.0, now=index._last_used + 10.0) is False
+    assert index._tokens
+    assert index.clear_if_idle(120.0, now=index._last_used + 121.0) is True
+    assert not index._tokens and not index._postings and not index._by_len
+    assert not index._by_len_masks and not index._resolve_cache
+
+    # _INDEX_CACHE also clears on idle TTL.
+    _write(tmp_path / "sessions" / "idle01", ("user", "cached digest content"))
+    build_index(tmp_path, ["idle01"])
+    assert len(si._INDEX_CACHE) >= 1
+    assert si.clear_index_cache_if_idle(now=si._INDEX_CACHE_LAST_USED + si._INDEX_CACHE_IDLE_S + 1)
+    assert len(si._INDEX_CACHE) == 0
+
+
+def test_bitmask_pruning_matches_unpruned_edit_distance_across_ascii_and_unicode() -> None:
+    """Property test: bitmask-pruned _resolve has zero false negatives or positives."""
+    import random
+
+    from local_operator.session import search_index as si
+
+    rng = random.Random(1337)
+    ascii_words = [
+        "classifier",
+        "classifer",
+        "classifr",
+        "throughput",
+        "kubernetes",
+        "migration",
+        "abcdef",
+        "abc",
+        "abcd",
+        "abde",
+        "a1b2c3",
+        "a1b2c4",
+        "0123456789",
+        "0123456798",
+        "zzzz",
+        "zzzy",
+    ]
+    unicode_words = [
+        "café",
+        "cafe",
+        "naïve",
+        "naive",
+        "über",
+        "uber",
+        "straße",
+        "strasse",
+        "ревизия",
+        "ревизии",
+        "ревизи",
+        "настройки",
+        "настройка",
+        "東京設定",
+        "東京設",
+        "京都設定",
+        "αβγδ",
+        "αβγε",
+        "αβγδε",
+        "résumé",
+        "resume",
+        "πρστ",
+        "πρσυ",
+    ]
+    alphabet = "abcdefghijklm0123456789éüçяж東京αβ"
+    synthetic = ["".join(rng.choices(alphabet, k=rng.randint(2, 10))) for _ in range(320)]
+    all_words = list(dict.fromkeys(ascii_words + unicode_words + synthetic))
+    digests = {f"d{i:04d}": word for i, word in enumerate(all_words)}
+
+    index = SoftSearchIndex()
+    index._sync(digests)
+    vocab = set(index._postings)
+
+    # Probe exact words, 1-edit & 2-edit mutations (insert/delete/substitute), and prefixes.
+    probes: list[str] = []
+    for base in ascii_words + unicode_words + synthetic[:80]:
+        probes.append(base)
+        if len(base) >= 3:
+            probes.append(base[:-1])  # 1 delete / prefix
+        if len(base) >= 4:
+            probes.append(base[:2] + base[3:])  # middle delete
+            probes.append(base[:-2] + "xy")  # 2 substitutions
+            probes.append(base[0] + "é" + base[1:])  # 1 unicode insert
+            probes.append(base + "9z")  # 2 inserts
+
+    def unpruned_resolve(needle: str) -> set[str]:
+        out: set[str] = set()
+        for word in vocab:
+            if word.startswith(needle):
+                out.add(word)
+            elif (
+                len(needle) >= si._SOFT_MIN_TOKEN
+                and len(word) >= si._SOFT_MIN_TOKEN
+                and si._within_edit_distance(needle, word, si._SOFT_MAX_DISTANCE)
+            ):
+                out.add(word)
+        return out
+
+    for raw_probe in probes:
+        for token in si._tokenize(raw_probe):
+            got = index._resolve(token)
+            expected = unpruned_resolve(token)
+            assert got == expected, f"mismatch for token={token!r}: got={got} expected={expected}"
+
+    # Cache stays bounded at _RESOLVE_CACHE_MAX and clears when vocab rebuilds.
+    assert len(index._resolve_cache) <= si._RESOLVE_CACHE_MAX
+    assert len(index._resolve_cache) > 0
+    index._sync({**digests, "extra": "brandnewvocabword"})
+    assert index._resolve_cache == {}

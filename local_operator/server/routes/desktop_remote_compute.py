@@ -131,6 +131,7 @@ from local_operator.server.routes import desktop_radient
 from local_operator.server.routes.auth import get_desktop_auth
 from local_operator.server.routes.desktop_radient import radient_bearer
 from local_operator.server.utils.desktop_auth import DesktopAuth
+from local_operator.server.utils.executors import run_interactive
 from local_operator.tunnels.errors import LoginRequired
 
 if TYPE_CHECKING:
@@ -719,7 +720,7 @@ async def remote_compute(
     account = await _account(auth)
     # A local read, and answered whether or not Radient is reachable: the network
     # binding is this device's own record.
-    networks = await asyncio.to_thread(_networks, root)
+    networks = await run_interactive(request, _networks, root)
     capacity: list[dict[str, Any]] = []
     active: list[dict[str, Any]] = []
     offered = True
@@ -1411,7 +1412,7 @@ async def resolve_tunnel_grant(
     hostname = _tunnel_hostname(body.hostname)
     if match_tunnel_host(hostname) is None:
         raise ClientRefusal(400, CODE_INVALID_REQUEST, "Not a tunnel hostname.")
-    grant_manager = _grant_manager(credential_id, auth)
+    grant_manager = await run_interactive(request, _grant_manager, credential_id, auth)
     try:
         _headers, _origin = await grant_manager.grant_headers(hostname)
     except Exception as failure:  # noqa: BLE001 — mapped onto the surface shape
@@ -1449,7 +1450,7 @@ async def submit_step_up(
         raise ClientRefusal(
             400, CODE_INVALID_REQUEST, "Submit exactly one of code or recovery_code."
         )
-    grant_manager = _grant_manager(credential_id, auth)
+    grant_manager = await run_interactive(request, _grant_manager, credential_id, auth)
     try:
         result = await grant_manager.complete_step_up(
             hostname, code=clean_code, recovery_code=clean_recovery

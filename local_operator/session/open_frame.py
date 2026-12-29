@@ -41,7 +41,12 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Final, Literal
 
-from local_operator.harness.rows import is_harness_chrome, is_harness_injection
+from local_operator.harness.rows import (
+    is_binding_notice_row,
+    is_harness_chrome,
+    is_harness_injection,
+    is_internal_transcript_notice_row,
+)
 from local_operator.session.condensed_projection import is_video_receipt
 from local_operator.session.row_clip import clip_row, wire_size
 from local_operator.session.transcript_index import RunRecord, TranscriptIndex
@@ -193,10 +198,13 @@ def attention_started_info(entry: Mapping[str, Any]) -> tuple[str, int] | None:
     if str(entry.get("type") or "") != "custom":
         return None
     payload = entry.get("payload")
-    if not isinstance(payload, Mapping) or payload.get("custom_type") != "attention_started":
+    if (
+        not (type(payload) is dict or isinstance(payload, Mapping))
+        or payload.get("custom_type") != "attention_started"
+    ):
         return None
     details = payload.get("details")
-    if not isinstance(details, Mapping):
+    if not (type(details) is dict or isinstance(details, Mapping)):
         return ("", 1)
     opener = str(details.get("opener") or "")
     raw_count = details.get("input_count")
@@ -214,7 +222,7 @@ def is_job_result_wire_row(entry: Mapping[str, Any]) -> bool:
         return False
     payload = entry.get("payload")
     return (
-        isinstance(payload, Mapping)
+        (type(payload) is dict or isinstance(payload, Mapping))
         and str(payload.get("kind") or "") == "custom"
         and str(payload.get("custom_type") or "") == "job_result"
     )
@@ -227,7 +235,7 @@ def _assistant_has_visible_text(payload: Mapping[str, Any]) -> bool:
         return bool(content.strip())
     if isinstance(content, list):
         for block in content:
-            if isinstance(block, Mapping):
+            if type(block) is dict or isinstance(block, Mapping):
                 btype = block.get("type")
                 if btype in (None, "text"):
                     text = block.get("text")
@@ -251,14 +259,14 @@ def invocation_boundary_action(entry: Mapping[str, Any]) -> Literal["stamp", "cl
     if str(entry.get("type") or "") != "message":
         return "skip"
     payload = entry.get("payload")
-    if not isinstance(payload, Mapping):
+    if not (type(payload) is dict or isinstance(payload, Mapping)):
         return "skip"
     if str(payload.get("kind") or "") == "custom":
         ctype = str(payload.get("custom_type") or "")
         if ctype not in _INVOCATION_RECEIPT_CUSTOM_TYPES:
             return "skip"
         details = payload.get("details")
-        details_map = details if isinstance(details, Mapping) else {}
+        details_map = details if (type(details) is dict or isinstance(details, Mapping)) else {}
         if ctype == "wake_prompt":
             if details_map.get("hidden") is True or details_map.get("wake_catchup"):
                 return "skip"
@@ -295,10 +303,14 @@ def invocation_boundary_action(entry: Mapping[str, Any]) -> Literal["stamp", "cl
         return "clear"
     if role == "tool":
         provider = payload.get("provider_payload")
-        details = provider.get("details") if isinstance(provider, Mapping) else None
-        if isinstance(details, Mapping):
+        details = (
+            provider.get("details")
+            if (type(provider) is dict or isinstance(provider, Mapping))
+            else None
+        )
+        if type(details) is dict or isinstance(details, Mapping):
             gate = details.get("ask_gate")
-            if isinstance(gate, Mapping) and gate.get("hidden"):
+            if (type(gate) is dict or isinstance(gate, Mapping)) and gate.get("hidden"):
                 return "skip"
         return "stamp"
     if role == "assistant":
@@ -315,7 +327,7 @@ def _is_bookkeeping_custom_row(entry: Mapping[str, Any]) -> bool:
     if str(entry.get("type") or "") != "custom":
         return False
     payload = entry.get("payload")
-    if not isinstance(payload, Mapping):
+    if not (type(payload) is dict or isinstance(payload, Mapping)):
         return True
     ctype = str(payload.get("custom_type") or "")
     return ctype not in (_KEPT_CUSTOM_TYPE, "supplement_v1", _DIFF_BINDING_TYPE)
@@ -621,18 +633,13 @@ def strip_entry(
     removed, never renamed: every key the three clients read survives (the table
     in the PR names each read and the file it was found in).
     """
-    from local_operator.harness.rows import (
-        is_binding_notice_row,
-        is_internal_transcript_notice_row,
-    )
-
     if is_binding_notice_row(entry) or is_internal_transcript_notice_row(entry):
         # Apply the same display-only rule on direct open-frame reads as on
         # ordinary desktop/peer history. Never rewrite the stored transcript.
         return None
     etype = str(entry.get("type") or "")
     payload = entry.get("payload")
-    payload = dict(payload) if isinstance(payload, Mapping) else {}
+    payload = dict(payload) if (type(payload) is dict or isinstance(payload, Mapping)) else {}
     if etype == "custom":
         if payload.get("custom_type") == "supplement_v1" and supplements is True:
             kept = _supplement_payload(payload)
@@ -683,7 +690,7 @@ def strip_entry(
         if is_harness_injection(payload) or _is_chrome_text(payload):
             return None
     provider = payload.get("provider_payload")
-    if isinstance(provider, Mapping):
+    if type(provider) is dict or isinstance(provider, Mapping):
         trimmed = {k: v for k, v in provider.items() if k not in _DROPPED_PROVIDER_KEYS}
         if trimmed:
             payload["provider_payload"] = trimmed
@@ -925,7 +932,9 @@ def _is_chrome_text(payload: Mapping[str, Any]) -> bool:
     if not isinstance(content, list):
         return False
     for block in content:
-        if isinstance(block, Mapping) and isinstance(block.get("text"), str):
+        if (type(block) is dict or isinstance(block, Mapping)) and isinstance(
+            block.get("text"), str
+        ):
             if is_harness_chrome(block["text"]):
                 return True
     return False
@@ -941,7 +950,9 @@ def is_user_row(entry: Mapping[str, Any]) -> bool:
     caller hands it rows the strip did not see.
     """
     payload = entry.get("payload")
-    if str(entry.get("type") or "") != "message" or not isinstance(payload, Mapping):
+    if str(entry.get("type") or "") != "message" or not (
+        type(payload) is dict or isinstance(payload, Mapping)
+    ):
         return False
     if str(payload.get("role") or "") != "user":
         return False
