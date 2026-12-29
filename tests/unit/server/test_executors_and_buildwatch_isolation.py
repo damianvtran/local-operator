@@ -31,7 +31,7 @@ import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
-from local_operator import buildwatch
+from local_operator import buildwatch, gc_policy
 from local_operator.config import ConfigManager
 from local_operator.server import app as app_module
 from local_operator.server import desktop as desktop_mod
@@ -491,6 +491,8 @@ async def test_lifespan_raises_default_fallback_to_8_and_cleans_up_buildwatch(
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / ".local-operator"))
     monkeypatch.setenv("LOCAL_OPERATOR_HOME", str(tmp_path))
     monkeypatch.setenv("LOCAL_OPERATOR_NO_AIDA", "1")
+    # Never freeze or retune the pytest worker's GC heap during a lifespan test.
+    monkeypatch.setattr(gc_policy, "freeze_startup_heap", lambda *, force=False: False)
 
     loop = asyncio.get_running_loop()
     prior_pool = concurrent.futures.ThreadPoolExecutor(

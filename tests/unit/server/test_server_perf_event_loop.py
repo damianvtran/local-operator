@@ -17,6 +17,7 @@ from fastapi import FastAPI
 from fastapi.responses import Response
 from fastapi.testclient import TestClient
 
+from local_operator import gc_policy
 from local_operator.network import store as network_store
 from local_operator.network.types import NetworkRecord
 from local_operator.server import app as app_module
@@ -72,6 +73,8 @@ async def test_lifespan_installs_bounded_default_loop_executor_and_restores_on_e
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path / ".local-operator"))
     monkeypatch.setenv("LOCAL_OPERATOR_HOME", str(tmp_path))
     monkeypatch.setenv("LOCAL_OPERATOR_NO_AIDA", "1")
+    # Never freeze or retune the pytest worker's GC heap during a lifespan test.
+    monkeypatch.setattr(gc_policy, "freeze_startup_heap", lambda *, force=False: False)
 
     loop = asyncio.get_running_loop()
     prior_pool = concurrent.futures.ThreadPoolExecutor(

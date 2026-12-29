@@ -376,7 +376,12 @@ async def test_parallel_t0_ack_and_short_circuit(isolated_env: Path) -> None:
 
     # Warm up one-time lazy Python module imports across BOTH System 1 and System 2
     # in a disposable session so strict latency bounds below measure runtime dispatch
-    # rather than cold xdist imports.
+    # rather than cold xdist imports. Part 3 also invokes ``_guardrail_outcome`` on
+    # the reflex action path, whereas this warmup runs with ``tools=[]``; importing
+    # ``local_operator.guardrails.check`` here warms its regex compilation ahead of
+    # the latency assertion so a cold xdist worker does not pay ~200+ ms inside Part 3.
+    import local_operator.guardrails.check  # noqa: F401
+
     warm_dir = isolated_env / "sessions" / "part0_warmup"
     warm_dir.mkdir(parents=True)
     scenario["mode"] = "s2_emits_first"
