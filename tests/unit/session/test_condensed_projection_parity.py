@@ -37,6 +37,7 @@ from local_operator.session.condensed_projection import (
     fold_runs,
     internal_episode_boundary,
     internal_episode_pins,
+    is_trace_foldable,
     latch_folded_runs,
     normalize_intent,
     owns_material_artifact,
@@ -2135,6 +2136,54 @@ def test_stays_visible_while_collapsed_pins_ask_response_and_ask_timeout() -> No
         CondenseRecord(kind="peer", id="p-2", ts=float(_TS + 3), body="hey", sender=PeerSender()),
     ]
     assert quiet_groups_of(peer_with_timeout) == []
+
+
+def test_only_reviewable_background_proposals_are_pinned_outside_trace_folds() -> None:
+    """A caption, matching call arguments or just a picture cannot open a review action."""
+    digest = "a" * 32
+    receipt = {"attachment": digest, "target": "both", "opacity": 28}
+    details = {"key": "desktop.background", "background": receipt}
+    image = {"kind": "image", "attachment": digest, "content_type": "image/png"}
+
+    def check(
+        visible: bool,
+        *,
+        facts: dict[str, Any] = details,
+        block: dict[str, Any] = image,
+        tool: str = "setting",
+        error: bool = False,
+    ) -> None:
+        payload = {
+            "role": "tool",
+            "tool_call_id": "proposal",
+            "tool_name": tool,
+            "is_error": error,
+            "content": [{"text": json.dumps(details)}, block],
+            "provider_payload": {"details": facts},
+        }
+        row = {"id": "tool", "ts": 123.0, "type": "message", "payload": payload}
+        record = durable_record_from_entry(row, seq=1)
+        assert record is not None
+        assert stays_visible_while_collapsed(record) is visible
+        assert is_trace_foldable(record) is not visible
+
+    check(True)
+    check(False, error=True)
+    check(False, tool="read")
+    check(False, facts={**details, "__fault": "aborted"})
+    check(False, facts={**details, "key": "language"})
+    check(False, facts={"args": details})
+    check(False, block={**image, "attachment": "b" * 32})
+    check(False, block={**image, "data": "inline"})
+    check(False, block={"attachment": digest, "mime_type": "image/png"})
+    check(False, block={**image, "kind": "video"})
+    for invalid in ({"opacity": True}, {"opacity": 12.5}, {"opacity": 101}, {"target": "all"}):
+        check(False, facts={**details, "background": {**receipt, **invalid}})
+    check(
+        False,
+        facts={**details, "background": {**receipt, "attachment": "invalid"}},
+        block={**image, "attachment": "invalid"},
+    )
 
 
 def test_queued_local_and_relayed_asks_stay_visible_and_split_tool_groups() -> None:

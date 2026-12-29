@@ -4258,11 +4258,58 @@ def test_bridge_sender_name_rejects_malformed_non_string_fields(tmp_path: Path) 
     assert "receipt_sender" not in page.collapsed_segments[0]
 
 
+def test_background_review_survives_cold_and_indexed_condensed_history(tmp_path: Path) -> None:
+    """The desktop must receive the reviewable result and owner, not a thumbnail alone."""
+    sid = "1a9efacade01"
+    digest = "a" * 32
+    proposal = {"attachment": digest, "target": "both", "opacity": 28}
+    details = {"key": "desktop.background", "background": proposal}
+    args = {"op": "propose", "key": details["key"], "value": proposal}
+    call = {"id": "proposal", "name": "setting", "arguments": args}
+    result = {
+        "role": "tool",
+        "tool_name": "setting",
+        "tool_call_id": "proposal",
+        "content": [
+            {"text": json.dumps({"status": "pending", "background": proposal})},
+            {"kind": "image", "content_type": "image/png", "attachment": digest},
+        ],
+        "provider_payload": {"details": details},
+    }
+    # The surrounding tools still belong to separate collapsed groups.
+    lines = _build_turn_lines(0, num_tools=2)
+    lines[5:5] = [
+        _entry_line(
+            "owner",
+            1_700_000_002.2,
+            "message",
+            {"role": "assistant", "content": [], "tool_calls": [call]},
+        ),
+        _entry_line("review", 1_700_000_002.3, "message", result),
+    ]
+    sdir = _write_session_journal(tmp_path, sid, lines)
+    cold = condensed_reader.read_condensed_tail_streaming(
+        sdir, session_id=sid, journal_order=True, inline_ui=True, limit_turns=12
+    )
+    _build_index_and_companion(tmp_path, sid)
+    ti._reset_for_tests()
+    indexed = condensed_reader.read_condensed_page(
+        sdir, session_id=sid, journal_order=True, inline_ui=True, limit_turns=12
+    )
+    assert cold.condensed_state == "streaming" and indexed.condensed_state == "indexed"
+    for page in (cold, indexed):
+        entries = {row["id"]: row["payload"] for row in page.entries}
+        assert entries["owner"]["tool_calls"] == [call]
+        assert entries["review"] == result
+        assert "tres-0-0" not in entries and "tres-0-1" not in entries
+        assert [seg["media_count"] for seg in page.collapsed_segments] == [0, 0]
+
+
 def test_indexed_condensed_page_pins_queued_asks_and_rejects_stale_projection(
     tmp_path: Path,
 ) -> None:
     """Queued local & relayed asks stay visible (with owners) and split collapsed segments;
-    bumping ``index_read_model.PROJECTION`` rejects stale v1 companions."""
+    bumping ``index_read_model.PROJECTION`` rejects stale v2 companions."""
     sid = "sess-inline-asks"
     t = 1_700_000_000.0
     lines: list[bytes] = [
@@ -4393,7 +4440,7 @@ def test_indexed_condensed_page_pins_queued_asks_and_rejects_stale_projection(
         ),
     ]
     sdir = _write_session_journal(tmp_path, sid, lines)
-    assert index_read_model.PROJECTION == 2
+    assert index_read_model.PROJECTION == 3
     _build_index_and_companion(tmp_path, sid)
     ti._reset_for_tests()
 
@@ -4414,15 +4461,15 @@ def test_indexed_condensed_page_pins_queued_asks_and_rejects_stale_projection(
         ("ac-t2", "tr-t2"),
     ]
 
-    # Downgrade companion meta["projection"] back to stale v1 and verify rejection.
+    # Downgrade companion meta["projection"] back to stale v2 and verify rejection.
     comp_dir = index_read_model._directory(tmp_path) / sid
     sqlite_files = list(comp_dir.glob("*.sqlite"))
     assert sqlite_files
     conn = sqlite3.connect(sqlite_files[0])
     try:
         meta_obj = json.loads(conn.execute("SELECT payload FROM meta").fetchone()[0])
-        assert meta_obj["projection"] == 2
-        meta_obj["projection"] = 1
+        assert meta_obj["projection"] == 3
+        meta_obj["projection"] = 2
         conn.execute("UPDATE meta SET payload=?", (json.dumps(meta_obj),))
         conn.commit()
     finally:

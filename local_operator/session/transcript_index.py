@@ -289,7 +289,9 @@ CROSS_SESSION_TOOL_NAME = "send"
 #: notices. A frozen v16 prefix can otherwise keep offering stale notice rows.
 #: 18: hides model-switch context and routine team re-derivation records, so
 #: v17 counts and condensed rows cannot keep surfacing those internal notices.
-TRANSCRIPT_INDEX_VERSION = 18
+#: 19: retain reviewable desktop background proposals. Rebuild older frozen
+#: run summaries that may contain only a thumbnail with no review action.
+TRANSCRIPT_INDEX_VERSION = 19
 
 #: Per-doc cap on stored message text. A match beyond the cap is a stated miss.
 DOC_TEXT_CAP = 32 * 1024

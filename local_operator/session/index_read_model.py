@@ -72,7 +72,8 @@ _READABLE_SCHEMAS: tuple[int, ...] = (SCHEMA, 4)
 #: and re-project instead of serving outdated collapsed spans.
 #: 2: pin queued local and relayed ``tool(name="ask")`` rows inline so long
 #:    collapsed tool groups split at each ask site.
-PROJECTION = 2
+#: 3: keep typed background proposals beside the conversation on reopen.
+PROJECTION = 3
 
 
 def _readable_schemas() -> tuple[int, ...]:
