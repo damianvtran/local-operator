@@ -3889,14 +3889,22 @@ async def list_sessions(
         # only: a peer conversation's facade is a different, network-bound
         # seam. Best-effort and non-blocking: a scheduler failure or a test
         # double without the method changes nothing about the listing.
-        candidates = [
-            row["id"]
+        local_rows = [
+            row
             for row in sessions
             if isinstance(row, dict)
             and isinstance(row.get("id"), str)
             and row.get("locality") != "remote"
             and not row.get("archived")
             and not row.get("temporary")
+        ]
+        # PINNED FIRST: a pin is the one row the user chose rather than the
+        # recency ranking produced (the sidebar draws pins apart from the head,
+        # and off-page pins ride at the END of the concatenated array), so a
+        # pinned conversation the user keeps clicking must not be crowded out
+        # of the bounded prewarm head by running/unread rows ranked above it.
+        candidates = [row["id"] for row in local_rows if row.get("pinned")] + [
+            row["id"] for row in local_rows if not row.get("pinned")
         ]
         # Only a surface with an ATTACHED subscriber warms from a listing (the
         # feed singleton persists for the process after a connection ends, so
@@ -9549,6 +9557,14 @@ async def events(
     note_viewed = getattr(pool, "note_viewed", None)
     if callable(note_viewed):
         note_viewed(session_id)
+    # COLD-CLICK FOLLOW-UP (F3): a click that paid the cold facade build proves
+    # this is a session the user actually opens. Remember it (bounded focus
+    # marker) so once this viewer's bridge goes idle its detach re-warms THIS
+    # session ahead of the sidebar head and the next switch back is warm.
+    if getattr(open_timing, "facade_cold_open", False):
+        note_cold_open = getattr(pool, "note_facade_cold_open", None)
+        if callable(note_cold_open):
+            note_cold_open(session_id)
 
     # The bridge is acquired ABOVE, before any response exists, so that an
     # invalid session or a full subscriber table is a JSON error rather than a
@@ -9743,6 +9759,14 @@ async def events(
                     # Stamp first and the two deadlines agree in the only safe
                     # direction.
                     bridge.note_stream_ended(sub)
+                    # LAST-VIEWED recency is stamped when the view ENDS, not
+                    # only at open: a long-lived stream would otherwise age
+                    # past the after-detach warm window before its own detach.
+                    # Before release_once() (outer finally), so the detach the
+                    # release may start sees the fresh stamp.
+                    note_viewed = getattr(pool, "note_viewed", None)
+                    if callable(note_viewed):
+                        note_viewed(session_id)
         finally:
             await release_once()
 
