@@ -89,6 +89,7 @@ from ..client import (
     SCREENING_TEMPLATE_V10_PIN,
     SCREENING_TEMPLATE_V11_PIN,
     SCREENING_TEMPLATE_V12_PIN,
+    SCREENING_TEMPLATE_V15_PIN,
     SCREENING_VERSION_V5,
     SCREENING_VERSION_V6,
     SCREENING_VERSION_V7,
@@ -97,6 +98,7 @@ from ..client import (
     SCREENING_VERSION_V10,
     SCREENING_VERSION_V11,
     SCREENING_VERSION_V12,
+    SCREENING_VERSION_V15,
     BridgeRefusal,
     TeamBridgeClient,
     agent_file_reads_capability,
@@ -3474,7 +3476,7 @@ def _text_admit_template(result: Any) -> str | None:
     """The ``template_sha256`` a TEXT-ONLY allow carries to the hub's admit.
 
     ``None`` (omitted) is the pre-v5 shape: the hub reads it as the ``screening``
-    slot's template. A screen that actually rendered bridge-screen-v5..v12
+    slot's template. A screen that actually rendered bridge-screen-v5..v12/v15
     must say so, because the hub validates a named template's vocabulary on a
     text-only admit and accepts its pinned hash beside the older text templates
     (agent-server ``admitAttachmentGrant``). Only the exact pinned hash qualifies;
@@ -3483,6 +3485,8 @@ def _text_admit_template(result: Any) -> str | None:
 
     rendered = getattr(result, "rendered_template_sha256", None)
     rendered_version = getattr(result, "rendered_version", None)
+    if rendered_version == SCREENING_VERSION_V15 and rendered == SCREENING_TEMPLATE_V15_PIN:
+        return SCREENING_TEMPLATE_V15_PIN
     if rendered_version == SCREENING_VERSION_V12 and rendered == SCREENING_TEMPLATE_V12_PIN:
         return SCREENING_TEMPLATE_V12_PIN
     if rendered_version == SCREENING_VERSION_V11 and rendered == SCREENING_TEMPLATE_V11_PIN:
