@@ -12750,38 +12750,45 @@ class _DesktopPeerRowsRefresher:
         self._flight = (loop, task)
         return task
 
-    def kick(self) -> asyncio.Task[bool] | None:
-        """Start one single-flight background refresh on ``mesh`` without waiting."""
+    def kick(self, *, force: bool = False) -> asyncio.Task[bool] | None:
+        """Start one single-flight background refresh on ``mesh`` without waiting.
+
+        When ``force`` is False (the default, used by boot warmup), returns
+        ``None`` without dialling if ``peer_rows`` already holds a fresh
+        listing (``age < LISTING_TTL_S``).
+        """
+        if not force:
+            from local_operator.session import peer_rows
+
+            age = peer_rows.listing_age_s(self._root)
+            if age is not None and age < peer_rows.LISTING_TTL_S:
+                return None
         try:
             return self._start()
         except RuntimeError:
             return None
 
-    async def ensure_warm(self) -> bool:
+    async def ensure_warm(self) -> None:
         """Ensure ``peer_rows`` cache is populated without blocking warm/stale reads.
 
-        - Warm (``age < LISTING_TTL_S``): returns ``True`` immediately (0 ms).
+        - Warm (``age < LISTING_TTL_S``): returns immediately (0 ms).
         - Stale (``age >= LISTING_TTL_S``): kicks ONE single-flight background
-          refresh on ``mesh`` and returns ``True`` immediately.
+          refresh on ``mesh`` and returns immediately.
         - Cold (``age is None`` or non-finite, e.g. seeded-only entry): awaits
           the single-flight ``mesh`` refresh (shielded so a disconnecting
-          caller cannot cancel a shared fan-out). Returns ``False`` only if the
-          cold read raised an uncaught exception leaving the cache empty.
+          caller cannot cancel a shared fan-out). Any refresh failure is
+          absorbed here; callers project strictly with ``cached_only=True`` so
+          the event loop never dials and any seeded row stays intact.
         """
         from local_operator.session import peer_rows
 
         age = peer_rows.listing_age_s(self._root)
         if age is None or not math.isfinite(age):
-            try:
-                ok = await asyncio.shield(self._start())
-            except Exception:  # noqa: BLE001 — caller degrades to empty remote rows
-                ok = False
-            if not ok and peer_rows.cached_listing_snapshot(self._root) is None:
-                return False
-            return True
+            with contextlib.suppress(Exception):
+                await asyncio.shield(self._start())
+            return
         if age >= peer_rows.LISTING_TTL_S:
             self._start()
-        return True
 
     async def close(self) -> None:
         """Cancel and await any in-flight refresh task during shutdown."""
@@ -15367,11 +15374,14 @@ class DesktopSessions:
         # immediately while refreshing in the background, and cold listings pay
         # max(local, remote) instead of local + remote without parking
         # ``lop-io-fast`` in blocking relay socket reads.
-        (local_page, local_pins), warm_ok = await asyncio.gather(
+        (local_page, local_pins), _ = await asyncio.gather(
             asyncio.shield(local_task),
             self._peer_refresher.ensure_warm(),
         )
-        remote = remote_session_rows(self.root, pins=local_pins, ttl_s=math.inf) if warm_ok else []
+        # ``cached_only=True`` guarantees this event-loop projection NEVER dials
+        # the relay even when a seeded ``started=-inf`` snapshot remains after a
+        # failed mesh refresh or ``peer_rows._CACHE`` clears concurrently.
+        remote = remote_session_rows(self.root, pins=local_pins, cached_only=True)
         copied = _copy_session_page(local_page)
         if remote:
             copied = SessionPage(

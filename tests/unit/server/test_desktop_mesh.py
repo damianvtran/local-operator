@@ -2951,3 +2951,136 @@ async def test_boot_warmup_coordinator_warms_avatar_binding_and_peer_rows(
         await pool.close()
         executors.shutdown(wait=True)
         peer_rows.clear_cache()
+
+
+@pytest.mark.asyncio
+async def test_include_peers_seeded_row_survives_failed_refresh_without_main_thread_dial(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Seeded ``started=-inf`` row + failed ``mesh`` refresh must NEVER dial on MainThread."""
+    from local_operator.server.utils.executors import ServerExecutors
+    from local_operator.session import peer_rows
+
+    (tmp_path / "network" / "networks").mkdir(parents=True, exist_ok=True)
+    _seed_session(tmp_path, MINE, name="local one")
+    _join(monkeypatch)
+    peer_rows.clear_cache()
+
+    seeded = _peer_row(name="seeded remote")
+    peer_rows.seed_peer_row(tmp_path, seeded)
+    assert peer_rows.listing_age_s(tmp_path) == float("inf")
+
+    dial_threads: list[str] = []
+
+    def failing_read(root: Path | None, catalog: object | None) -> Any:
+        dial_threads.append(threading.current_thread().name)
+        raise RuntimeError("relay unavailable")
+
+    monkeypatch.setattr(peer_rows, "_read", failing_read)
+
+    executors = ServerExecutors(interactive_workers=2, mesh_workers=2)
+    pool = DesktopSessions(tmp_path, executors=executors)
+    try:
+        page = await pool.list(50, include_peers=True)
+        # Only the background mesh worker attempted the dial — zero MainThread dials.
+        assert len(dial_threads) == 1
+        assert dial_threads[0].startswith("lop-io-mesh"), dial_threads
+        assert [row["id"] for row in page.rows] == [MINE]
+        assert [row["name"] for row in page.remote] == ["seeded remote"]
+    finally:
+        await pool.close()
+        executors.shutdown(wait=True)
+        peer_rows.clear_cache()
+
+
+@pytest.mark.asyncio
+async def test_include_peers_concurrent_cache_clear_never_dials_on_main_thread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Clearing ``peer_rows._CACHE`` between ``ensure_warm`` and projection never dials inline."""
+    from local_operator.server.utils.executors import ServerExecutors
+    from local_operator.session import peer_rows
+
+    (tmp_path / "network" / "networks").mkdir(parents=True, exist_ok=True)
+    _seed_session(tmp_path, MINE, name="local one")
+    _join(monkeypatch)
+    peer_rows.clear_cache()
+
+    peer_rows._CACHE[str(tmp_path)] = peer_rows.ListingSnapshot(
+        started=time.monotonic(),
+        rows=(_peer_row(name="cached remote"),),
+        unanswered=(),
+        read_at_ms=int(time.time() * 1000),
+    )
+
+    dial_threads: list[str] = []
+
+    def spy_read(root: Path | None, catalog: object | None) -> Any:
+        dial_threads.append(threading.current_thread().name)
+        return (_peer_row(name="unexpected inline dial"),), (), frozenset({PEER})
+
+    monkeypatch.setattr(peer_rows, "_read", spy_read)
+
+    executors = ServerExecutors(interactive_workers=2, mesh_workers=2)
+    pool = DesktopSessions(tmp_path, executors=executors)
+
+    # Clear the cache right as ensure_warm() finishes, racing the projection call.
+    real_ensure_warm = pool._peer_refresher.ensure_warm
+
+    async def clearing_ensure_warm() -> None:
+        await real_ensure_warm()
+        peer_rows.clear_cache()
+
+    monkeypatch.setattr(pool._peer_refresher, "ensure_warm", clearing_ensure_warm)
+
+    try:
+        page = await pool.list(50, include_peers=True)
+        assert dial_threads == [], f"MainThread dialed relay after cache clear: {dial_threads}"
+        assert page.remote == []
+    finally:
+        await pool.close()
+        executors.shutdown(wait=True)
+        peer_rows.clear_cache()
+
+
+@pytest.mark.asyncio
+async def test_peer_refresher_kick_skips_redundant_refresh_when_fresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``kick()`` skips dialling when ``peer_rows`` already holds a fresh snapshot."""
+    from local_operator.server.utils.executors import ServerExecutors
+    from local_operator.session import peer_rows
+
+    peer_rows.clear_cache()
+    peer_rows._CACHE[str(tmp_path)] = peer_rows.ListingSnapshot(
+        started=time.monotonic(),
+        rows=(_peer_row(name="already fresh"),),
+        unanswered=(),
+        read_at_ms=int(time.time() * 1000),
+    )
+
+    dials: list[str] = []
+
+    def spy_read(root: Path | None, catalog: object | None) -> Any:
+        dials.append(threading.current_thread().name)
+        return (_peer_row(name="refreshed"),), (), frozenset({PEER})
+
+    monkeypatch.setattr(peer_rows, "_read", spy_read)
+
+    executors = ServerExecutors(interactive_workers=1, mesh_workers=2)
+    pool = DesktopSessions(tmp_path, executors=executors)
+    try:
+        # Fresh cache -> kick() is a no-op (returns None, zero dials).
+        assert pool._peer_refresher.kick() is None
+        assert dials == []
+
+        # force=True still runs a mesh refresh even when fresh.
+        forced = pool._peer_refresher.kick(force=True)
+        assert forced is not None
+        await asyncio.wait_for(forced, timeout=5.0)
+        assert len(dials) == 1
+        assert dials[0].startswith("lop-io-mesh"), dials
+    finally:
+        await pool.close()
+        executors.shutdown(wait=True)
+        peer_rows.clear_cache()

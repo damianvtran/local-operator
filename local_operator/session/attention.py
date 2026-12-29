@@ -1570,27 +1570,6 @@ def _lookup_from_entry(
     return hits, missing
 
 
-def _lookup_snapshot_cache(
-    path_key: str,
-    inode_pair: tuple[int, int],
-    schema_version: int,
-    revision: tuple[int, int, int],
-    identities: list[str],
-) -> tuple[dict[str, dict[str, Any]], list[str]]:
-    """Split ``identities`` into cached hits (excl. ``None`` sentinels) and misses."""
-    with _SNAPSHOT_CACHE_LOCK:
-        entry = _SNAPSHOT_CACHE.get(path_key)
-        if (
-            entry is None
-            or entry.inode_pair != inode_pair
-            or entry.schema_version != schema_version
-            or entry.revision != revision
-        ):
-            return {}, list(identities)
-        _SNAPSHOT_CACHE.move_to_end(path_key)
-        return _lookup_from_entry(entry, identities)
-
-
 def _advance_snapshot_cache(
     path_key: str,
     entry: _SnapshotCacheEntry,

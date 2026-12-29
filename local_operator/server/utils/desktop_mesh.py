@@ -533,6 +533,7 @@ def remote_session_rows(
     pins: set[str] | frozenset[str],
     query: str | None = None,
     ttl_s: float | None = None,
+    cached_only: bool = False,
 ) -> list[dict[str, Any]]:
     """Every session another device holds, as rows THIS desktop's list can paint.
 
@@ -558,8 +559,10 @@ def remote_session_rows(
     remote hit is never reported as a ``body_match``.
 
     ``ttl_s=None`` preserves the listing's default TTL (dialling on stale);
-    passing ``math.inf`` projects whatever is cached without dialling (used by
-    :class:`~local_operator.server.utils.desktop_sessions._DesktopPeerRowsRefresher`).
+    ``cached_only=True`` projects strictly from ``peer_rows``'s in-memory cache
+    without ever dialling the relay (even for seeded ``started=-inf`` entries or
+    a concurrently cleared cache), so event-loop callers can never block on a
+    relay socket.
     """
     from local_operator.session.peer_rows import peer_session_rows
 
@@ -567,7 +570,11 @@ def remote_session_rows(
         return []
     needle = (query or "").strip().casefold()
     rows: list[dict[str, Any]] = []
-    listing_kwargs: dict[str, Any] = {} if ttl_s is None else {"ttl_s": ttl_s}
+    listing_kwargs: dict[str, Any] = {}
+    if cached_only:
+        listing_kwargs["cached_only"] = True
+    elif ttl_s is not None:
+        listing_kwargs["ttl_s"] = ttl_s
     for row in peer_session_rows(root, **listing_kwargs):
         session_id = str(getattr(row, "id", "") or "")
         name = str(getattr(row, "name", "") or "")

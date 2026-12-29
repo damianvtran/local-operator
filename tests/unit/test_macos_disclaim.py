@@ -768,8 +768,23 @@ def test_disclaimed_wait_uses_kqueue_with_zero_sleep_and_zero_fd_leak(
     if macos_disclaim._fallback_reason() is not None:
         pytest.skip("responsibility disclaim unavailable on this host")
 
+    real_sleep = time.sleep
+    test_tid = threading.get_ident()
     sleeps: list[float] = []
-    monkeypatch.setattr(macos_disclaim.time, "sleep", lambda s: sleeps.append(s))
+    polling_calls = 0
+
+    def _spy_sleep(seconds: float) -> None:
+        if threading.get_ident() == test_tid:
+            sleeps.append(seconds)
+            return
+        real_sleep(seconds)
+
+    real_wait_polling = DisclaimedProcess._wait_polling
+
+    def _spy_wait_polling(self: DisclaimedProcess, *args: Any, **kwargs: Any) -> int:
+        nonlocal polling_calls
+        polling_calls += 1
+        return real_wait_polling(self, *args, **kwargs)
 
     def _open_fds() -> int:
         return len(os.listdir("/dev/fd"))
@@ -781,9 +796,13 @@ def test_disclaimed_wait_uses_kqueue_with_zero_sleep_and_zero_fd_leak(
         )
     try:
         assert isinstance(proc, DisclaimedProcess)
-        assert proc.wait(timeout=None) == 7
-        assert proc.poll() == 7
+        with monkeypatch.context() as mp:
+            mp.setattr(macos_disclaim.time, "sleep", _spy_sleep)
+            mp.setattr(DisclaimedProcess, "_wait_polling", _spy_wait_polling)
+            assert proc.wait(timeout=None) == 7
+            assert proc.poll() == 7
         assert sleeps == [], f"kqueue wait must not poll via time.sleep: {sleeps}"
+        assert polling_calls == 0, "kqueue wait must not fall back to _wait_polling"
     finally:
         proc.kill()
 
@@ -791,12 +810,16 @@ def test_disclaimed_wait_uses_kqueue_with_zero_sleep_and_zero_fd_leak(
         sleeper = spawn_disclaimed(["/bin/sleep", "30"], stdout=handle, stderr=handle)
     try:
         assert isinstance(sleeper, DisclaimedProcess)
-        started = time.monotonic()
-        with pytest.raises(subprocess.TimeoutExpired):
-            sleeper.wait(timeout=0.05)
-        elapsed = time.monotonic() - started
-        assert 0.03 <= elapsed < 1.5, f"unexpected timeout elapsed: {elapsed:.3f}s"
-        assert sleeps == [], f"kqueue timed wait must not poll via time.sleep: {sleeps}"
+        with monkeypatch.context() as mp:
+            mp.setattr(macos_disclaim.time, "sleep", _spy_sleep)
+            mp.setattr(DisclaimedProcess, "_wait_polling", _spy_wait_polling)
+            started = time.monotonic()
+            with pytest.raises(subprocess.TimeoutExpired):
+                sleeper.wait(timeout=0.05)
+            elapsed = time.monotonic() - started
+            assert 0.03 <= elapsed < 1.5, f"unexpected timeout elapsed: {elapsed:.3f}s"
+            assert sleeps == [], f"kqueue timed wait must not poll via time.sleep: {sleeps}"
+            assert polling_calls == 0, "kqueue timed wait must not fall back to _wait_polling"
         sleeper.kill()
         assert sleeper.wait(timeout=5.0) == -9
     finally:

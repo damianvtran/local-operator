@@ -486,7 +486,8 @@ async def _boot_warmup_coordinator(
                         else:
                             from local_operator.session import peer_rows
 
-                            if peer_rows.listing_age_s(config_dir) is None:
+                            age = peer_rows.listing_age_s(config_dir)
+                            if not (age is not None and age < peer_rows.LISTING_TTL_S):
                                 peer_warm_task = asyncio.create_task(
                                     run_mesh(
                                         executors,
