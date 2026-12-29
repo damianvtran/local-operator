@@ -4284,9 +4284,7 @@ class AttachedSession:
         # every existing caller keeps the generic 15 s envelope byte-for-byte.
         deadline: dict[str, Any] = {} if ack_timeout_s is None else {"deadline_s": ack_timeout_s}
         if steer:
-            return await client.request_ack_with_duplicate(
-                "steer", **fields, **deadline, **chat
-            )
+            return await client.request_ack_with_duplicate("steer", **fields, **deadline, **chat)
         # Non-blocking admission: when the owner advertises ``auto-steer-v1``,
         # ask it to route straight to ``steer`` when a turn is already in flight
         # in ONE loopback RTT; otherwise keep the legacy 2-RTT
@@ -4303,9 +4301,7 @@ class AttachedSession:
 
             if not isinstance(exc, TurnInFlight) and TURN_IN_FLIGHT not in str(exc):
                 raise
-        return await client.request_ack_with_duplicate(
-            "steer", **fields, **deadline, **chat
-        )
+        return await client.request_ack_with_duplicate("steer", **fields, **deadline, **chat)
 
     async def bind_runtime(
         self,

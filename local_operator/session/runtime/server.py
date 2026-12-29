@@ -5266,9 +5266,7 @@ class RuntimeServer:
         finally:
             loop.close()
 
-    def _on_operator_message_attested(
-        self, session_id: str, request_id: str, digest: str
-    ) -> None:
+    def _on_operator_message_attested(self, session_id: str, request_id: str, digest: str) -> None:
         """A signed app just attested one operator chat message (possibly late).
 
         PROMPT-BEFORE-ATTESTATION ORDER: the desktop app forwards the message

@@ -35,10 +35,19 @@ from typing import Any
 
 import pytest
 
-from local_operator.asks import app_attest, surfaces, store
-from local_operator.asks.app_attest import AttestationTable, AttestService, Verdict, message_digest
+from local_operator.asks import app_attest, store, surfaces
+from local_operator.asks.app_attest import (
+    AttestationTable,
+    AttestService,
+    Verdict,
+    message_digest,
+)
 from local_operator.asks.queue import AskQueue, _secret_not_provided
-from local_operator.harness.approval import ASK_ANSWER_OPS, OPERATOR_CHAT_OPS, mint_operator_cap
+from local_operator.harness.approval import (
+    ASK_ANSWER_OPS,
+    OPERATOR_CHAT_OPS,
+    mint_operator_cap,
+)
 from local_operator.session.runtime.server import (
     RuntimeServer,
     _ConnectionAuthority,
@@ -65,8 +74,7 @@ def _authority(**overrides: Any) -> _ConnectionAuthority:
 @pytest.mark.parametrize("surface", ["desktop", "tui"])
 def test_a_verified_local_chat_answer_takes_the_connection_surface(surface: str) -> None:
     assert (
-        surfaces.chat_answer_surface(verified_surface=surface, minted=True, quoted=True)
-        == surface
+        surfaces.chat_answer_surface(verified_surface=surface, minted=True, quoted=True) == surface
     )
 
 
@@ -172,12 +180,11 @@ def test_note_operator_chat_passes_the_verdict_and_clears_on_unproved() -> None:
 
 # -- the REAL dispatch: a valid in-memory operator-capability proof ----------
 
+from local_operator.harness.approval import request_proof  # noqa: E402
 from tests.unit.session.runtime.test_ask_answer_surface_stamp import (  # noqa: E402, F401
     _bare_server,
     _conn,
 )
-
-from local_operator.harness.approval import request_proof  # noqa: E402
 
 
 @pytest.mark.asyncio
@@ -279,7 +286,12 @@ async def test_the_message_attest_frame_records_a_single_use_request_bound_row()
     assert table.consume_message("sess-1", "11111111-1111-4111-8111-111111111111", digest) is False
     # A wrong digest or a wrong request_id each consume NOTHING of a fresh row.
     await service._frame_inner(b"tok", json.dumps(frame).encode())
-    assert table.consume_message("sess-1", "11111111-1111-4111-8111-111111111111", message_digest("other")) is False
+    assert (
+        table.consume_message(
+            "sess-1", "11111111-1111-4111-8111-111111111111", message_digest("other")
+        )
+        is False
+    )
     assert table.consume_message("sess-1", "22222222-2222-4222-8222-222222222222", digest) is False
     assert table.consume_message("sess-2", "11111111-1111-4111-8111-111111111111", digest) is False
     assert table.consume_message("sess-1", "11111111-1111-4111-8111-111111111111", digest) is True
@@ -326,7 +338,11 @@ async def test_the_message_attest_frame_records_a_single_use_request_bound_row()
             "bad-frame",
         ),
         (
-            {"op": "operator_message_attest", "session_id": "sess-1", "request_id": "11111111-1111-4111-8111-111111111111"},
+            {
+                "op": "operator_message_attest",
+                "session_id": "sess-1",
+                "request_id": "11111111-1111-4111-8111-111111111111",
+            },
             "bad-frame",
         ),
         (
@@ -406,7 +422,11 @@ def test_a_message_attestation_expires_after_its_ttl() -> None:
     table = AttestationTable(clock=lambda: now[0], ttl_s=30.0)
     digest = message_digest("yes")
     table.record(
-        "s1", "11111111-1111-4111-8111-111111111111", app_attest.MESSAGE_ACT, {app_attest.MESSAGE_DIGEST_KEY: [digest]}, []
+        "s1",
+        "11111111-1111-4111-8111-111111111111",
+        app_attest.MESSAGE_ACT,
+        {app_attest.MESSAGE_DIGEST_KEY: [digest]},
+        [],
     )
     now[0] += 31.0
     assert table.consume_message("s1", "11111111-1111-4111-8111-111111111111", digest) is False
@@ -419,7 +439,11 @@ async def test_real_dispatch_consumes_the_message_attestation_for_a_local_attach
     text = "I approve C"
     digest = message_digest(text)
     table.record(
-        "s1", "11111111-1111-4111-8111-111111111111", app_attest.MESSAGE_ACT, {app_attest.MESSAGE_DIGEST_KEY: [digest]}, []
+        "s1",
+        "11111111-1111-4111-8111-111111111111",
+        app_attest.MESSAGE_ACT,
+        {app_attest.MESSAGE_DIGEST_KEY: [digest]},
+        [],
     )
     notes: list[tuple[str, str, str]] = []
 
@@ -466,7 +490,11 @@ async def test_a_non_local_frame_never_consumes_or_qualifies_by_attestation(
     text = "I approve C"
     digest = message_digest(text)
     table.record(
-        "s1", "11111111-1111-4111-8111-111111111111", app_attest.MESSAGE_ACT, {app_attest.MESSAGE_DIGEST_KEY: [digest]}, []
+        "s1",
+        "11111111-1111-4111-8111-111111111111",
+        app_attest.MESSAGE_ACT,
+        {app_attest.MESSAGE_DIGEST_KEY: [digest]},
+        [],
     )
     notes: list[tuple[str, str, str]] = []
 
@@ -517,9 +545,7 @@ class _RecordingQueue:
         message_id: str | None = None,
         by: str = "agent",
     ) -> dict[str, Any]:
-        self.calls.append(
-            {"ask_id": ask_id, "reason": reason, "answers": answers, "by": by}
-        )
+        self.calls.append({"ask_id": ask_id, "reason": reason, "answers": answers, "by": by})
         return {"ok": True, "text": "", "details": {}}
 
 
@@ -651,12 +677,20 @@ async def test_attested_chat_message_settles_through_the_real_queue_with_proof(
     ``Session.withdraw_ask`` writes ``answered_by = {surface: desktop, proof:
     app-signature}`` through the real ``AskQueue.withdraw``."""
     queue: AskQueue = _queue(tmp_path, FakeSession())
-    ask_id = str(queue.enqueue([{"id": "q0", "question": "Which? (0)", "options": []}], None)["details"]["ask_id"])
+    ask_id = str(
+        queue.enqueue([{"id": "q0", "question": "Which? (0)", "options": []}], None)["details"][
+            "ask_id"
+        ]
+    )
     text = "I approve C"
     digest = message_digest(text)
     table = AttestationTable()
     table.record(
-        "s1", "11111111-1111-4111-8111-111111111111", app_attest.MESSAGE_ACT, {app_attest.MESSAGE_DIGEST_KEY: [digest]}, []
+        "s1",
+        "11111111-1111-4111-8111-111111111111",
+        app_attest.MESSAGE_ACT,
+        {app_attest.MESSAGE_DIGEST_KEY: [digest]},
+        [],
     )
 
     session = object.__new__(Session)
@@ -688,7 +722,11 @@ async def test_attested_chat_message_settles_through_the_real_queue_with_proof(
     }
     assert record["status"] == store.STATUS_ANSWERED
     # The same real queue with NO verified operator message stays chat.
-    ask_two = str(queue.enqueue([{"id": "q0", "question": "Which? (0)", "options": []}], None)["details"]["ask_id"])
+    ask_two = str(
+        queue.enqueue([{"id": "q0", "question": "Which? (0)", "options": []}], None)["details"][
+            "ask_id"
+        ]
+    )
     session.note_verified_operator_chat("unrelated text", "")  # clears the record
     outcome = session.withdraw_ask(ask_two, reason="answered_in_chat", answers={"q0": [text]})
     assert outcome["ok"] is True, outcome
@@ -757,9 +795,7 @@ async def test_the_attach_client_presents_the_proof_on_prompt_only_when_opted_in
 # -- zero latency, both arrival orders (attestation bound to command_id) ------
 
 
-def _chat_server(
-    table: AttestationTable, notes: list[tuple[str, str, str]]
-) -> Any:
+def _chat_server(table: AttestationTable, notes: list[tuple[str, str, str]]) -> Any:
     """A bare RuntimeServer namespace carrying the real dispatch hooks' state."""
 
     class _Handle:
@@ -814,10 +850,16 @@ async def test_prompt_before_attestation_upgrades_through_the_attest_listener() 
         _authority(operator_proved=False),
     )
     assert notes[-1] == (text, "", "")  # no attestation yet
-    assert server._operator_chat_prompt[:2] == ("11111111-1111-4111-8111-111111111111", message_digest(text))
+    assert server._operator_chat_prompt[:2] == (
+        "11111111-1111-4111-8111-111111111111",
+        message_digest(text),
+    )
     service = _message_service(server, table)
     reply = await service._frame_inner(
-        b"tok", json.dumps(_message_frame("11111111-1111-4111-8111-111111111111", message_digest(text))).encode()
+        b"tok",
+        json.dumps(
+            _message_frame("11111111-1111-4111-8111-111111111111", message_digest(text))
+        ).encode(),
     )
     assert reply == {"ok": True}
     assert notes[-1] == (text, "desktop", "app-signature")
@@ -829,7 +871,10 @@ async def test_prompt_before_attestation_upgrades_through_the_attest_listener() 
         _authority(operator_proved=False),
     )
     assert notes[-1] == (text, "", "")
-    assert table.consume_message("s1", "11111111-1111-4111-8111-111111111111", message_digest(text)) is False
+    assert (
+        table.consume_message("s1", "11111111-1111-4111-8111-111111111111", message_digest(text))
+        is False
+    )
 
 
 @pytest.mark.asyncio
@@ -840,13 +885,21 @@ async def test_a_late_attestation_for_an_older_request_does_not_upgrade_newer_pr
     await RuntimeServer._dispatch(
         server,
         "prompt",
-        {"op": "prompt", "text": "old answer", "command_id": "33333333-3333-4333-8333-333333333333"},
+        {
+            "op": "prompt",
+            "text": "old answer",
+            "command_id": "33333333-3333-4333-8333-333333333333",
+        },
         _authority(operator_proved=False),
     )
     await RuntimeServer._dispatch(
         server,
         "prompt",
-        {"op": "prompt", "text": "new answer", "command_id": "44444444-4444-4444-8444-444444444444"},
+        {
+            "op": "prompt",
+            "text": "new answer",
+            "command_id": "44444444-4444-4444-8444-444444444444",
+        },
         _authority(operator_proved=False),
     )
     assert notes[-1] == ("new answer", "", "")
@@ -869,7 +922,11 @@ async def test_identical_text_with_two_request_ids_does_not_cross_consume() -> N
     digest = message_digest(text)
     # Attestation-before-prompt order: the row names req-1, the prompt req-2.
     table.record(
-        "s1", "11111111-1111-4111-8111-111111111111", app_attest.MESSAGE_ACT, {app_attest.MESSAGE_DIGEST_KEY: [digest]}, []
+        "s1",
+        "11111111-1111-4111-8111-111111111111",
+        app_attest.MESSAGE_ACT,
+        {app_attest.MESSAGE_DIGEST_KEY: [digest]},
+        [],
     )
     await RuntimeServer._dispatch(
         server,
@@ -921,7 +978,11 @@ async def test_wrong_digest_stays_chat_attestation_before_prompt() -> None:
     await RuntimeServer._dispatch(
         server,
         "prompt",
-        {"op": "prompt", "text": "other words", "command_id": "11111111-1111-4111-8111-111111111111"},
+        {
+            "op": "prompt",
+            "text": "other words",
+            "command_id": "11111111-1111-4111-8111-111111111111",
+        },
         _authority(operator_proved=False),
     )
     assert notes[-1] == ("other words", "", "")
@@ -934,7 +995,9 @@ async def test_wrong_digest_stays_chat_attestation_before_prompt() -> None:
         int(time.time() * 1000),
         server._operator_chat_seq,
     )
-    server._on_operator_message_attested("s1", "11111111-1111-4111-8111-111111111111", message_digest("the attested words"))
+    server._on_operator_message_attested(
+        "s1", "11111111-1111-4111-8111-111111111111", message_digest("the attested words")
+    )
     assert notes[-1] == ("other words", "", "")
 
 
@@ -944,7 +1007,11 @@ def test_the_upgrade_callback_ignores_another_session_and_an_expired_prompt() ->
     server = _chat_server(table, notes)
     digest = message_digest("yes")
     table.record(
-        "s1", "11111111-1111-4111-8111-111111111111", app_attest.MESSAGE_ACT, {app_attest.MESSAGE_DIGEST_KEY: [digest]}, []
+        "s1",
+        "11111111-1111-4111-8111-111111111111",
+        app_attest.MESSAGE_ACT,
+        {app_attest.MESSAGE_DIGEST_KEY: [digest]},
+        [],
     )
     server._operator_chat_prompt = (
         "11111111-1111-4111-8111-111111111111",
@@ -954,7 +1021,9 @@ def test_the_upgrade_callback_ignores_another_session_and_an_expired_prompt() ->
         int(time.time() * 1000),
         server._operator_chat_seq,
     )
-    server._on_operator_message_attested("other", "11111111-1111-4111-8111-111111111111", digest)  # another session
+    server._on_operator_message_attested(
+        "other", "11111111-1111-4111-8111-111111111111", digest
+    )  # another session
     assert notes == []
     server._operator_chat_prompt = (
         "11111111-1111-4111-8111-111111111111",
@@ -964,7 +1033,9 @@ def test_the_upgrade_callback_ignores_another_session_and_an_expired_prompt() ->
         int(time.time() * 1000),
         server._operator_chat_seq,
     )
-    server._on_operator_message_attested("s1", "11111111-1111-4111-8111-111111111111", digest)  # too old
+    server._on_operator_message_attested(
+        "s1", "11111111-1111-4111-8111-111111111111", digest
+    )  # too old
     assert notes == []
     assert table.consume_message("s1", "11111111-1111-4111-8111-111111111111", digest) is True
 
@@ -978,7 +1049,16 @@ def test_a_fragment_of_the_operators_message_is_not_their_answer() -> None:
     queue = _RecordingQueue()
     session = _session(queue)
     session.note_verified_operator_chat("I approve C", "desktop")
-    for fragment in ("C", "c", "I approve", "I approv", "prov", "I approve C now", "C please", "yes"):
+    for fragment in (
+        "C",
+        "c",
+        "I approve",
+        "I approv",
+        "prov",
+        "I approve C now",
+        "C please",
+        "yes",
+    ):
         assert _withdraw(session, queue, {"q0": [fragment]}) == "chat", fragment
     # The whole message (whitespace collapsed, casefolded) is the operator's answer.
     assert _withdraw(session, queue, {"q0": ["  i   approve c "]}) == "desktop"
@@ -1022,7 +1102,9 @@ async def test_a_late_attestation_carries_the_prompts_own_wall_time_not_now(
     satisfy ``created_at <= at_ms``."""
     queue: AskQueue = _queue(tmp_path, FakeSession())
     ask_id = str(
-        queue.enqueue([{"id": "q0", "question": "Which? (0)", "options": []}], None)["details"]["ask_id"]
+        queue.enqueue([{"id": "q0", "question": "Which? (0)", "options": []}], None)["details"][
+            "ask_id"
+        ]
     )
     created_at = int(queue.find(ask_id)["created_at"])
     text = "I approve C"
@@ -1031,7 +1113,9 @@ async def test_a_late_attestation_carries_the_prompts_own_wall_time_not_now(
     session = _session(queue)
 
     table = AttestationTable()
-    table.record("s1", command, app_attest.MESSAGE_ACT, {app_attest.MESSAGE_DIGEST_KEY: [digest]}, [])
+    table.record(
+        "s1", command, app_attest.MESSAGE_ACT, {app_attest.MESSAGE_DIGEST_KEY: [digest]}, []
+    )
     server = RuntimeServer.__new__(RuntimeServer)
     server._handle = _SessionHandle(session)
     server._attest = types.SimpleNamespace(session_id="s1", table=table)
@@ -1090,7 +1174,11 @@ async def test_a_newer_remote_or_daemon_prompt_invalidates_a_pending_upgrade(
     await RuntimeServer._dispatch(
         server,
         "prompt",
-        {"op": "prompt", "text": "hey from elsewhere", "command_id": "22222222-2222-4222-8222-222222222222"},
+        {
+            "op": "prompt",
+            "text": "hey from elsewhere",
+            "command_id": "22222222-2222-4222-8222-222222222222",
+        },
         _authority(operator_proved=True, **overrides),
     )
     assert session._verified_operator_chat is None  # the newer message cleared it

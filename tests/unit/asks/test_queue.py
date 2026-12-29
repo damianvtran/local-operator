@@ -2677,9 +2677,7 @@ def test_an_unknown_answered_in_chat_surface_label_records_chat(tmp_path: Path, 
     or a label from another vocabulary records ``chat`` with no proof."""
     queue = _queue(tmp_path, FakeSession())
     ask_id = queue.enqueue(_questions(), None)["details"]["ask_id"]
-    outcome = queue.withdraw(
-        ask_id, reason="answered_in_chat", answers={"q0": ["yes"]}, by=bogus
-    )
+    outcome = queue.withdraw(ask_id, reason="answered_in_chat", answers={"q0": ["yes"]}, by=bogus)
     assert outcome["ok"] is True, outcome
     record = queue.find(ask_id)
     assert record is not None and record["answered_by"] == {"surface": "chat"}
@@ -2693,9 +2691,7 @@ def test_a_proof_on_a_chat_labeled_by_is_dropped(tmp_path: Path):
     queue = _queue(tmp_path, FakeSession())
     ask_id = queue.enqueue(_questions(), None)["details"]["ask_id"]
     by = surfaces.ProvenSurface("chat", "app-signature")
-    outcome = queue.withdraw(
-        ask_id, reason="answered_in_chat", answers={"q0": ["yes"]}, by=by
-    )
+    outcome = queue.withdraw(ask_id, reason="answered_in_chat", answers={"q0": ["yes"]}, by=by)
     assert outcome["ok"] is True, outcome
     record = queue.find(ask_id)
     assert record is not None and record["answered_by"] == {"surface": "chat"}
