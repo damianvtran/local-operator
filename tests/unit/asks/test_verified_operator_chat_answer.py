@@ -795,8 +795,21 @@ async def test_the_attach_client_presents_the_proof_on_prompt_only_when_opted_in
 # -- zero latency, both arrival orders (attestation bound to command_id) ------
 
 
+def _stub_server(handle: Any, table: AttestationTable) -> Any:
+    """A real ``RuntimeServer`` (its hooks are the production methods) whose
+    collaborators are test doubles, set through an ``Any`` view so pyright does
+    not police the stand-ins against the production attribute types."""
+    server: Any = RuntimeServer.__new__(RuntimeServer)
+    server._handle = handle
+    server._attest = types.SimpleNamespace(session_id="s1", table=table)
+    server._record = types.SimpleNamespace(session_id="s1")
+    server._operator_chat_prompt = None
+    server._operator_chat_seq = 0
+    return server
+
+
 def _chat_server(table: AttestationTable, notes: list[tuple[str, str, str]]) -> Any:
-    """A bare RuntimeServer namespace carrying the real dispatch hooks' state."""
+    """A stubbed RuntimeServer carrying the real dispatch hooks' state."""
 
     class _Handle:
         def note_operator_chat(
@@ -807,13 +820,7 @@ def _chat_server(table: AttestationTable, notes: list[tuple[str, str, str]]) -> 
         async def prompt(self, text: str, **fields: Any) -> str:
             return "admitted"
 
-    server = RuntimeServer.__new__(RuntimeServer)
-    server._handle = _Handle()
-    server._attest = types.SimpleNamespace(session_id="s1", table=table)
-    server._record = types.SimpleNamespace(session_id="s1")
-    server._operator_chat_prompt = None
-    server._operator_chat_seq = 0
-    return server
+    return _stub_server(_Handle(), table)
 
 
 def _message_service(server: Any, table: AttestationTable) -> AttestService:
@@ -1106,7 +1113,9 @@ async def test_a_late_attestation_carries_the_prompts_own_wall_time_not_now(
             "ask_id"
         ]
     )
-    created_at = int(queue.find(ask_id)["created_at"])
+    record = queue.find(ask_id)
+    assert record is not None
+    created_at = int(record["created_at"])
     text = "I approve C"
     digest = message_digest(text)
     command = "11111111-1111-4111-8111-111111111111"
@@ -1116,10 +1125,7 @@ async def test_a_late_attestation_carries_the_prompts_own_wall_time_not_now(
     table.record(
         "s1", command, app_attest.MESSAGE_ACT, {app_attest.MESSAGE_DIGEST_KEY: [digest]}, []
     )
-    server = RuntimeServer.__new__(RuntimeServer)
-    server._handle = _SessionHandle(session)
-    server._attest = types.SimpleNamespace(session_id="s1", table=table)
-    server._record = types.SimpleNamespace(session_id="s1")
+    server: Any = _stub_server(_SessionHandle(session), table)
     server._operator_chat_prompt = (command, digest, text, time.monotonic(), created_at - 5000, 7)
     server._operator_chat_seq = 7
 
@@ -1153,12 +1159,7 @@ async def test_a_newer_remote_or_daemon_prompt_invalidates_a_pending_upgrade(
     text = "I approve C"
     digest = message_digest(text)
     session = _session(_RecordingQueue())
-    server = RuntimeServer.__new__(RuntimeServer)
-    server._handle = _SessionHandle(session)
-    server._attest = types.SimpleNamespace(session_id="s1", table=table)
-    server._record = types.SimpleNamespace(session_id="s1")
-    server._operator_chat_prompt = None
-    server._operator_chat_seq = 0
+    server: Any = _stub_server(_SessionHandle(session), table)
 
     # The operator's own (capability-proved) local prompt arrives first.
     await RuntimeServer._dispatch(

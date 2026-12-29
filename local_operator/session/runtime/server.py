@@ -5335,9 +5335,12 @@ class RuntimeServer:
             # no callback, and then the prompt-before-attestation upgrade is
             # simply absent (the attestation-before-prompt consume still works).
             callback = getattr(self, "_on_operator_message_attested", None)
+            on_message: Callable[[str, str, str], None] | None = (
+                cast(Callable[[str, str, str], None], callback) if callable(callback) else None
+            )
             service = app_attest.AttestService(
                 str(self._record.session_id),
-                on_message_attested=callback if callable(callback) else None,
+                on_message_attested=on_message,
             )
             attest_dir = run_dir(self._config_root, app_attest.ATTEST_RUN_DIRNAME)
             if await service.start(attest_dir) is not None:

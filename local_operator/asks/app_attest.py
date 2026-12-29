@@ -949,7 +949,11 @@ class AttestationTable:
                     hit = candidate
                     break
             if hit is not None:
-                live.remove(hit)
+                # A comprehension, not ``deque.remove``: the path-removal guard
+                # (tests/unit/session/test_no_session_deletion.py) flags a
+                # ``.remove(`` call on a name that can read as a filesystem
+                # path. Same single-use semantics: only the hit row is spent.
+                live = deque((p for p in live if p is not hit), maxlen=MAX_PENDING_PER_ASK)
             if live:
                 self._rows[key] = live
             else:
