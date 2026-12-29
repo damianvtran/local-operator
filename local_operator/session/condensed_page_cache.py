@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import threading
 from collections import OrderedDict
+from dataclasses import dataclass
 from typing import Any
 
 from local_operator.session.page_cache import retained_bytes
@@ -48,11 +49,28 @@ CONDENSED_PAGE_CACHE_BYTES = 24 * 1024 * 1024
 _CACHE_ALLOWANCE = 4096
 
 
+@dataclass(frozen=True, slots=True)
+class CondensedPageMeta:
+    """Provenance of one cached assembled page.
+
+    ``request_key`` is every request argument except the source witness, so a
+    later read of the same request can find a previous page whose witness moved
+    only by an append. ``append_base`` is the reader-owned
+    :class:`~local_operator.session.condensed_reader.CondensedAppendBase` (its
+    window runs plus the verified append anchor); opaque here so this module
+    stays independent of the reader's types.
+    """
+
+    request_key: Any
+    append_base: Any = None
+
+
 class CondensedPageCache:
     """Thread-safe LRU of :class:`CondensedPageResult` values keyed by witness."""
 
     __slots__ = (
         "_entries",
+        "_meta",
         "_accounted",
         "_lock",
         "_entries_cap",
@@ -69,6 +87,7 @@ class CondensedPageCache:
         byte_cap: int = CONDENSED_PAGE_CACHE_BYTES,
     ) -> None:
         self._entries: OrderedDict[Any, tuple[Any, int]] = OrderedDict()
+        self._meta: dict[Any, CondensedPageMeta] = {}
         self._accounted = 0
         self._lock = threading.Lock()
         self._entries_cap = max(1, int(entries_cap))
@@ -102,7 +121,40 @@ class CondensedPageCache:
             self.hits += 1
             return cached[0]
 
-    def put_sized(self, key: Any, value: Any, size: int | None) -> None:
+    def get_meta(self, key: Any) -> CondensedPageMeta | None:
+        """Provenance stored with ``key``, if resident."""
+        with self._lock:
+            return self._meta.get(key)
+
+    def append_candidate(self, request_key: Any) -> tuple[Any, CondensedPageMeta] | None:
+        """Newest cached page of ``request_key`` carrying an append base.
+
+        The candidate is the one whose anchor covers the longest source witness
+        (the most recent append generation), so a chain of appends keeps
+        extending from the latest assembled page.
+        """
+        with self._lock:
+            best: tuple[Any, CondensedPageMeta] | None = None
+            best_size = -1
+            for key, cached in self._entries.items():
+                meta = self._meta.get(key)
+                if meta is None or meta.request_key != request_key or meta.append_base is None:
+                    continue
+                anchor = getattr(meta.append_base, "anchor", None)
+                size = int(getattr(anchor, "size", -1))
+                if size > best_size:
+                    best_size = size
+                    best = (cached[0], meta)
+            return best
+
+    def put_sized(
+        self,
+        key: Any,
+        value: Any,
+        size: int | None,
+        *,
+        meta: CondensedPageMeta | None = None,
+    ) -> None:
         """Admit ``value`` at a size measured off the loop (``None`` = too big)."""
         if size is None:
             with self._lock:
@@ -110,19 +162,24 @@ class CondensedPageCache:
             return
         with self._lock:
             previous = self._entries.pop(key, None)
+            self._meta.pop(key, None)
             if previous is not None:
                 self._accounted -= previous[1]
             while self._entries and (
                 len(self._entries) >= self._entries_cap or self._accounted + size > self.admit_limit
             ):
-                _evicted_key, (_, removed) = self._entries.popitem(last=False)
+                evicted_key, (_, removed) = self._entries.popitem(last=False)
+                self._meta.pop(evicted_key, None)
                 self._accounted -= removed
             self._entries[key] = (value, size)
+            if meta is not None:
+                self._meta[key] = meta
             self._accounted += size
 
     def reset(self) -> None:
         with self._lock:
             self._entries.clear()
+            self._meta.clear()
             self._accounted = 0
             self.hits = self.misses = self.oversize = 0
 
@@ -149,6 +206,7 @@ __all__ = [
     "CONDENSED_PAGE_CACHE_BYTES",
     "CONDENSED_PAGE_CACHE_ENTRIES",
     "CondensedPageCache",
+    "CondensedPageMeta",
     "condensed_page_cache",
     "reset_condensed_page_cache",
     "size_condensed_page",

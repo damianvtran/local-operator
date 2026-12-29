@@ -92,10 +92,12 @@ from local_operator.session.runtime.inline_ui_egress import (
     strip_null_inline_ui_rows,
 )
 from local_operator.session.transcript import (
+    _TAIL_ANCHOR_MAX_SUFFIX_BYTES,
     TranscriptEntry,
     _iter_complete_lines_backward,
     _locate_cursor_row,
     _resolved_transcript_path,
+    _tail_digest,
 )
 
 #: Chunk size for bounded cold backward streaming (256 KiB).
@@ -216,6 +218,34 @@ def _materialize_raw_ranges(
         raise _DeferredRedo(str(exc)) from exc
     except Exception as exc:  # noqa: BLE001 — same path as an eager range query failure
         raise _DeferredSelectFailed(str(exc)) from exc
+
+
+@dataclass(frozen=True, slots=True)
+class CondensedAppendAnchor:
+    """Verified byte suffix of the plain journal an assembled page was read from.
+
+    Same contract as :class:`~local_operator.session.transcript.TailAnchor`:
+    ``[suffix_start, size)`` spans the oldest run the page's window covers
+    through the file's end at the read, and ``digest`` is blake2b over exactly
+    those bytes. An append leaves that range byte-identical, so a later read on
+    the same inode with a longer file that still hashes to ``digest`` knows
+    every row the cached page was built from is unchanged. Any rewrite,
+    truncation, rotation or inode swap fails the check and rebuilds.
+    """
+
+    source_signature: tuple[int, int, float]
+    covered_rows: int
+    suffix_start: int
+    size: int
+    digest: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class CondensedAppendBase:
+    """The reusable half of a cached condensed page: its window runs + anchor."""
+
+    runs: tuple[CondensedRunSummary, ...]
+    anchor: CondensedAppendAnchor
 
 
 @dataclass(frozen=True)
@@ -1577,6 +1607,199 @@ def _read_appended_suffix(
     return entries_out, classified
 
 
+def _verify_append_anchor(directory: str | Path, anchor: CondensedAppendAnchor) -> str | None:
+    """Check a cached page's append anchor against the live journal.
+
+    Returns ``"unchanged"`` when the journal is the exact witness the cached
+    page was read from, ``"append"`` when it is that witness plus appended
+    complete lines on the same inode within the append-prefix bound, or ``None``
+    for any other move (rewrite, delete, rewind, rotation/compaction, archive,
+    torn tail) so the caller rebuilds normally.
+    """
+    path, codec = compression.transcript_source(Path(directory))
+    if codec is not None:
+        return None
+    try:
+        with path.open("rb") as handle:
+            opened = os.fstat(handle.fileno())
+            inode, _size, _mtime = anchor.source_signature
+            if opened.st_ino != inode or opened.st_size < anchor.size:
+                return None
+            if opened.st_size == anchor.size:
+                if (
+                    opened.st_ino,
+                    opened.st_size,
+                    opened.st_mtime,
+                ) != anchor.source_signature:
+                    return None
+                status = "unchanged"
+            else:
+                if opened.st_size - anchor.size > CONDENSED_PREFIX_MAX_BYTES:
+                    return None
+                status = "append"
+            if anchor.suffix_start >= anchor.size:
+                return None
+            suffix_len = anchor.size - anchor.suffix_start
+            handle.seek(anchor.suffix_start)
+            suffix = handle.read(suffix_len)
+            if len(suffix) != suffix_len or not suffix.endswith(b"\n"):
+                return None
+            if _tail_digest(suffix) != anchor.digest:
+                return None
+            if status == "append":
+                handle.seek(opened.st_size - 1)
+                if handle.read(1) != b"\n":
+                    return None
+            closed = os.fstat(handle.fileno())
+    except OSError:
+        return None
+    if (closed.st_ino, closed.st_size, closed.st_mtime) != (
+        opened.st_ino,
+        opened.st_size,
+        opened.st_mtime,
+    ):
+        return None
+    return status
+
+
+def _append_base_for_page(
+    journal: Path,
+    *,
+    runs: Sequence[CondensedRunSummary],
+    covered_rows: int,
+    live_source: tuple[int, int, float],
+) -> CondensedAppendBase | None:
+    """Anchor the journal suffix covered by ``runs`` for a later append-only move.
+
+    Computed in the read worker (never on the event loop): a plain-journal tail
+    page with at least one run gets a blake2b digest from the oldest window
+    run's first row through EOF, reusing :class:`~local_operator.session.transcript.TailAnchor`'s
+    byte search/digest/bound rules. Returns ``None`` for every page that is not
+    safe to extend (archive, oversized suffix, moved file).
+    """
+    if not runs:
+        return None
+    inode, size, _mtime = live_source
+    if inode <= 0 or size <= 0:
+        return None
+    path, codec = compression.transcript_source(journal.parent)
+    if codec is not None:
+        return None
+    try:
+        with path.open("rb") as handle:
+            st = os.fstat(handle.fileno())
+            if (st.st_ino, st.st_size, st.st_mtime) != live_source:
+                return None
+            start = _locate_cursor_row(handle, size, runs[0].first_id, want_start=True)
+            if start is None or start >= size or size - start > _TAIL_ANCHOR_MAX_SUFFIX_BYTES:
+                return None
+            handle.seek(start)
+            suffix = handle.read(size - start)
+            end_st = os.fstat(handle.fileno())
+    except OSError:
+        return None
+    if len(suffix) != size - start or not suffix.endswith(b"\n"):
+        return None
+    if (end_st.st_ino, end_st.st_size, end_st.st_mtime) != live_source:
+        return None
+    return CondensedAppendBase(
+        runs=tuple(runs),
+        anchor=CondensedAppendAnchor(
+            source_signature=live_source,
+            covered_rows=covered_rows,
+            suffix_start=start,
+            size=size,
+            digest=_tail_digest(suffix),
+        ),
+    )
+
+
+def _non_tail_normalization_is_noop(run: CondensedRunSummary, display_mode: str) -> bool:
+    """Whether ``project_run`` with ``is_tail_run=False`` would leave ``run`` as stored.
+
+    Becoming a non-tail run only normalizes a trailing open segment's
+    ``segment_key`` (``qg:`` -> ``seg:``) and closes its ``group.open`` flag.
+    A summary with neither already projects identically in both positions, so
+    its cached wire projection can be reused verbatim.
+    """
+    for segs in (run.segments_by_turn, run.segments_by_response):
+        if segs is None:
+            continue
+        for seg in segs:
+            grp = seg.group
+            if grp is not None and grp.get("open"):
+                return False
+            if seg.segment_key.startswith("qg:"):
+                return False
+    return True
+
+
+def _suffix_appends_new_run(
+    suffix_entries: Sequence[tuple[int, TranscriptEntry, int, int]],
+    last_run: CondensedRunSummary,
+    display_mode: str,
+) -> bool:
+    """Whether ``suffix_entries`` append cleanly as new run(s) after ``last_run``.
+
+    Guards keep the append-incremental path byte-identical to the full
+    re-projection: the suffix must open with a real user run boundary after a
+    closed, settled tail whose non-tail projection is unchanged; carry no
+    structural rewrite markers (compaction/prune); resolve its own tool calls
+    and attention markers so cross-boundary partition state cannot differ. Any
+    doubt answers False and the caller runs the ordinary rebuild.
+    """
+    if not suffix_entries:
+        return False
+    entries = [entry for _seq, entry, _bstart, _bend in suffix_entries]
+    first = entries[0]
+    if first.type != "message" or not isinstance(first.payload, Mapping):
+        return False
+    if str(first.payload.get("role") or "") != "user":
+        return False
+    starts_run, _closes, _is_start = _is_run_boundary_entry(first)
+    if not starts_run:
+        return False
+    if not last_run.settled:
+        return False
+    if last_run.closing_answer_id is None and last_run.quiet_close_id is None:
+        return False
+    if not _non_tail_normalization_is_noop(last_run, display_mode):
+        return False
+    declared_call_ids: set[str] = set()
+    started_tokens: set[str] = set()
+    completion_tokens: list[str] = []
+    for entry in entries:
+        if entry.type in ("compaction", "prune"):
+            return False
+        payload = entry.payload
+        if not isinstance(payload, Mapping):
+            continue
+        if entry.type == "message":
+            role = str(payload.get("role") or "")
+            if role == "assistant":
+                tcs = payload.get("tool_calls")
+                if isinstance(tcs, list):
+                    for tc in tcs:
+                        if isinstance(tc, Mapping) and isinstance(tc.get("id"), str):
+                            declared_call_ids.add(tc["id"])
+            elif role == "tool":
+                call_id = payload.get("tool_call_id")
+                if not isinstance(call_id, str) or call_id not in declared_call_ids:
+                    return False
+        elif entry.type == "custom":
+            ctype = payload.get("custom_type")
+            if ctype in ("attention_started", "completion_attention"):
+                details = payload.get("details")
+                token = str(details.get("token", "")) if isinstance(details, Mapping) else ""
+                if ctype == "attention_started":
+                    started_tokens.add(token)
+                else:
+                    completion_tokens.append(token)
+    if not started_tokens or not completion_tokens:
+        return False
+    return all(token in started_tokens for token in completion_tokens)
+
+
 def _is_run_boundary_entry(entry: TranscriptEntry) -> tuple[bool, bool, bool]:
     """Return ``(starts_run, closes_run, is_attention_start)`` in O(1) without full projection."""
     etype = entry.type
@@ -2205,6 +2428,8 @@ def _assemble_indexed_page(
     max_wire_bytes: int,
     inline_ui_provider_login: bool = False,
     inline_ui_image_grid: bool = False,
+    append_base: CondensedAppendBase | None = None,
+    append_base_out: list[CondensedAppendBase | None] | None = None,
 ) -> CondensedPageResult:
     """Materialize a witnessed condensed window (exact or append-prefix hybrid)."""
     live_inode, live_size, _live_mtime = live_source
@@ -2224,6 +2449,7 @@ def _assemble_indexed_page(
     # then the newest run's LOGICAL index is ``deferred_runs`` (what the eager path
     # calls it), and every index-sensitive decision below must use that.
     deferred = selection.deferred_older
+    selection_window_valid = True
     if deferred is not None and (
         around_id is not None or selection.is_prefix or len(runs) != 1 or runs[-1].settled
     ):
@@ -2265,6 +2491,21 @@ def _assemble_indexed_page(
             has_structural = any(
                 r.kind != "other" or r.condense_record is not None for r in suffix_rows
             )
+            reuse_base: CondensedAppendBase | None = None
+            fresh_suffix: list[tuple[int, TranscriptEntry, int, int]] = []
+            if (
+                append_base is not None
+                and before_id is None
+                and around_id is None
+                and runs
+                and append_base.runs
+                and live_size > append_base.anchor.size
+                and append_base.anchor.source_signature[0] == live_inode
+                and selection.source[0] == live_inode
+                and selection.covered_end <= append_base.anchor.size
+            ):
+                reuse_base = append_base
+                fresh_suffix = [se for se in suffix_entries if se[2] >= append_base.anchor.size]
             if has_structural:
                 # Fast-path for an actively growing unsettled tail: when ``live=True``
                 # on a plain tail read and no appended row opens a new user run, the
@@ -2290,6 +2531,30 @@ def _assemble_indexed_page(
                             last_id=last_e.id,
                             settled=False,
                         )
+                elif (
+                    reuse_base is not None
+                    and fresh_suffix
+                    and _suffix_appends_new_run(fresh_suffix, reuse_base.runs[-1], display_mode)
+                ):
+                    # APPEND-INCREMENTAL REUSE: the cached page's window runs are
+                    # unchanged (the appended rows open a new run after a closed,
+                    # settled tail), so only the newest appended run(s) are
+                    # partitioned. The guards above keep this byte-identical to
+                    # the full re-projection; any doubt falls to the rebuild
+                    # below.
+                    new_runs = _partition_entries_into_runs(
+                        [(s_i, e_i) for s_i, e_i, _bstart, _bend in fresh_suffix],
+                        supplements=supplements,
+                        diff_bindings=diff_bindings,
+                        older_rows_exist=True,
+                        live_tail=live,
+                        tail_at_eof=True,
+                    )
+                    combined = list(reuse_base.runs) + new_runs
+                    if len(combined) > limit_turns:
+                        has_more = True
+                        combined = combined[-limit_turns:]
+                    runs = combined
                 else:
                     # Re-project the last companion run together with the appended suffix.
                     seed_entries: list[tuple[int, TranscriptEntry]] = []
@@ -2531,6 +2796,7 @@ def _assemble_indexed_page(
                     older_runs, skipped_older = tail_suffix
                     if skipped_older:
                         batched_capped_older = True
+                        selection_window_valid = False
                 else:
                     older_runs, older_ranges = _materialize_deferred(deferred)
                     if len(older_runs) != deferred_runs:
@@ -3011,6 +3277,16 @@ def _assemble_indexed_page(
     else:
         next_before_id = _compute_next_before_id(runs, bounded.entries, bounded.collapsed_segments)
 
+    if append_base_out is not None:
+        append_out: CondensedAppendBase | None = None
+        if before_id is None and around_id is None and selection_window_valid:
+            append_out = _append_base_for_page(
+                journal,
+                runs=runs,
+                covered_rows=total_covered_rows,
+                live_source=live_source,
+            )
+        append_base_out.append(append_out)
     return CondensedPageResult(
         entries=bounded.entries,
         collapsed_segments=bounded.collapsed_segments,
@@ -3724,6 +4000,9 @@ def read_condensed_page(
     inline_ui_image_grid: bool = False,
     snapshot_budget: bool = False,
     max_wire_bytes: int | None = None,
+    append_base: CondensedAppendBase | None = None,
+    append_previous: CondensedPageResult | None = None,
+    append_base_out: list[CondensedAppendBase | None] | None = None,
 ) -> CondensedPageResult:
     """Read one condensed transcript page via SQLite companion, resident index, or streaming.
 
@@ -3733,8 +4012,22 @@ def read_condensed_page(
     :data:`CONDENSED_SNAPSHOT_MAX_WIRE_BYTES` when ``snapshot_budget=True`` and
     :data:`CONDENSED_HISTORY_MAX_WIRE_BYTES` otherwise) across every resolution
     path.
+
+    ``append_base`` is an append-incremental reuse base from a cached previous
+    page: the journal's anchored suffix is re-verified (digest, same inode,
+    append-only growth) before its older window runs can be reused, and the
+    unchanged witness answers ``append_previous`` directly.
     """
     session_dir = Path(directory)
+    verified_append: CondensedAppendBase | None = None
+    if append_base is not None:
+        # Witness contract identical to ``extend_cached_tail_page``: only a
+        # verified append-only move on the same inode may reuse cached runs.
+        status = _verify_append_anchor(session_dir, append_base.anchor)
+        if status == "unchanged" and append_previous is not None:
+            return append_previous
+        if status is not None:
+            verified_append = append_base
     limit_clamped = max(1, min(int(limit_turns), CONDENSED_MAX_LIMIT))
     wire_budget = (
         max(1, int(max_wire_bytes))
@@ -3779,6 +4072,8 @@ def read_condensed_page(
                 inline_ui_provider_login=inline_ui_provider_login,
                 inline_ui_image_grid=inline_ui_image_grid,
                 max_wire_bytes=wire_budget,
+                append_base=verified_append,
+                append_base_out=append_base_out,
             )
 
         # Path 1: SQLite companion (exact or append-prefix hybrid).

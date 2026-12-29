@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from collections.abc import MutableMapping
 from pathlib import Path
 from typing import Any
@@ -1993,3 +1994,253 @@ async def test_condensed_page_cache_serves_quiet_reopen_and_invalidates_on_appen
         )
     await bridge.history(condensed=True, limit=2)
     assert calls == 2, "an appended journal row changes the witness and misses"
+
+
+def _dense_turn_lines(turn_no: int, *, tools_per_turn: int = 2) -> list[bytes]:
+    """One journal turn matching ``_make_dense_journal``'s shape (without trailing newline join)."""
+    t = 1_700_000_000.0 + turn_no * 100.0
+    lines: list[bytes] = [
+        _line(
+            f"u-{turn_no}",
+            t,
+            "message",
+            {"role": "user", "content": [{"type": "text", "text": f"Prompt {turn_no}"}]},
+        ),
+        _line(
+            f"att-s-{turn_no}",
+            t + 0.1,
+            "custom",
+            {"custom_type": "attention_started", "details": {"turn": turn_no}},
+        ),
+    ]
+    for k in range(tools_per_turn):
+        cid = f"c-{turn_no}-{k}"
+        lines.append(
+            _line(
+                f"ac-{turn_no}-{k}",
+                t + 1.0 + k * 2.0,
+                "message",
+                {
+                    "role": "assistant",
+                    "content": [],
+                    "tool_calls": [
+                        {"id": cid, "name": "bash", "arguments": {"op": "run", "cmd": f"cmd {k}"}}
+                    ],
+                },
+            )
+        )
+        lines.append(
+            _line(
+                f"tr-{turn_no}-{k}",
+                t + 2.0 + k * 2.0,
+                "message",
+                {
+                    "role": "tool",
+                    "tool_call_id": cid,
+                    "tool_name": "bash",
+                    "content": [{"type": "text", "text": f"result {turn_no}-{k}"}],
+                    "is_error": False,
+                    "provider_payload": {"duration_s": 1.5},
+                },
+            )
+        )
+    lines.append(
+        _line(
+            f"ans-{turn_no}",
+            t + 60.0,
+            "message",
+            {"role": "assistant", "content": [{"type": "text", "text": f"Answer {turn_no}"}]},
+        )
+    )
+    lines.append(
+        _line(
+            f"att-e-{turn_no}",
+            t + 60.5,
+            "custom",
+            {
+                "custom_type": "completion_attention",
+                "details": {"anchor": f"ans-{turn_no}", "kind": "closed"},
+            },
+        )
+    )
+    return lines
+
+
+def _append_dense_turn(root: Path, sid: str, turn_no: int, *, tools_per_turn: int = 2) -> int:
+    lines = _dense_turn_lines(turn_no, tools_per_turn=tools_per_turn)
+    with (root / "sessions" / sid / TRANSCRIPT_FILENAME).open("ab") as fh:
+        fh.write(b"".join(lines))
+    return len(lines)
+
+
+def _entry_texts(page: dict[str, Any]) -> list[str]:
+    out: list[str] = []
+    for row in page["entries"]:
+        payload = row.get("payload")
+        content = payload.get("content") if isinstance(payload, dict) else None
+        if isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and isinstance(part.get("text"), str):
+                    out.append(part["text"])
+    return out
+
+
+@pytest.mark.asyncio
+async def test_append_incremental_reuses_cached_older_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An append-only move reuses the cached page's older runs and rebuilds only the newest."""
+    from local_operator.session import condensed_page_cache as condensed_cache
+    from local_operator.session import condensed_reader
+
+    condensed_cache.reset_condensed_page_cache()
+    sid = "c0de0000c001"
+    _make_dense_journal(tmp_path, sid, turns=4, tools_per_turn=2)
+    _index_session(tmp_path, sid)
+    bridge = DesktopSessionBridge(tmp_path, sid, str(tmp_path))
+    first = await bridge.history(condensed=True, limit=12, journal_order=True)
+    assert first["condensed_state"] == "indexed"
+    assert "ans-3" in [row["id"] for row in first["entries"]]
+
+    appended_rows = _append_dense_turn(tmp_path, sid, 9, tools_per_turn=2)
+    calls: list[int] = []
+    real_partition = condensed_reader._partition_entries_into_runs
+
+    def spy_partition(entries: Any, **kwargs: Any) -> Any:
+        calls.append(len(entries))
+        return real_partition(entries, **kwargs)
+
+    monkeypatch.setattr(condensed_reader, "_partition_entries_into_runs", spy_partition)
+    second = await bridge.history(condensed=True, limit=12, journal_order=True)
+    # Only the appended newest run(s) were partitioned -- never the cached older runs.
+    assert calls == [appended_rows], calls
+    ids = [row["id"] for row in second["entries"]]
+    assert "ans-9" in ids and "ans-3" in ids
+
+    # Byte-identical to a full rebuild at the same witness.
+    ti._reset_for_tests()
+    index_read_model.reset_for_tests()
+    fresh = condensed_reader.read_condensed_page(
+        tmp_path / "sessions" / sid,
+        limit_turns=12,
+        live=False,
+        session_id=sid,
+        journal_order=True,
+    )
+    assert second["entries"] == fresh.entries
+    assert second["collapsed_segments"] == fresh.collapsed_segments
+    assert second["has_more"] == fresh.has_more
+    assert second["next_before_id"] == fresh.next_before_id
+    assert second["condensed_state"] == fresh.condensed_state
+    assert second["journal_ordinals"] == fresh.journal_ordinals
+
+    # A repeated stale open serves the cached extension with no partition work.
+    calls.clear()
+    third = await bridge.history(condensed=True, limit=12, journal_order=True)
+    assert calls == []
+    assert third["entries"] == second["entries"]
+    assert third["collapsed_segments"] == second["collapsed_segments"]
+    assert third["next_before_id"] == second["next_before_id"]
+
+
+@pytest.mark.asyncio
+async def test_non_append_moves_rebuild_and_never_serve_stale_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Edit, rewind/truncate and branch (new inode) all fail the append witness and rebuild."""
+    from local_operator.session import condensed_page_cache as condensed_cache
+    from local_operator.session import condensed_reader
+
+    condensed_cache.reset_condensed_page_cache()
+    sid = "c0de0000c002"
+    sdir = _make_dense_journal(tmp_path, sid, turns=4, tools_per_turn=2)
+    _index_session(tmp_path, sid)
+    journal = sdir / TRANSCRIPT_FILENAME
+    bridge = DesktopSessionBridge(tmp_path, sid, str(tmp_path))
+    first = await bridge.history(condensed=True, limit=12, journal_order=True)
+    original = journal.read_bytes()
+    assert "Answer 2" in _entry_texts(first)
+
+    calls: list[int] = []
+    real_partition = condensed_reader._partition_entries_into_runs
+
+    def spy_partition(entries: Any, **kwargs: Any) -> Any:
+        calls.append(len(entries))
+        return real_partition(entries, **kwargs)
+
+    monkeypatch.setattr(condensed_reader, "_partition_entries_into_runs", spy_partition)
+
+    # 1. EDIT an older row in place (same inode, same length) + append: the anchor
+    # digest fails, so the full rebuild serves the edited text, never the cached rows.
+    edited = original.replace(b"Answer 2", b"Edited 2")
+    assert edited != original and len(edited) == len(original)
+    journal.write_bytes(edited)
+    appended_rows = _append_dense_turn(tmp_path, sid, 9, tools_per_turn=2)
+    second = await bridge.history(condensed=True, limit=12, journal_order=True)
+    assert calls and max(calls) > appended_rows, "an edit must trigger the full rebuild"
+    texts = _entry_texts(second)
+    assert "Edited 2" in texts and "Answer 2" not in texts
+    assert "ans-9" in [row["id"] for row in second["entries"]]
+
+    # 2. REWIND: truncate back before the appended turn. The stale page must not
+    # be served; the reader rebuilds from what is on disk.
+    journal.write_bytes(edited)
+    third = await bridge.history(condensed=True, limit=12, journal_order=True)
+    ids = [row["id"] for row in third["entries"]]
+    assert "ans-9" not in ids
+    assert "Edited 2" in _entry_texts(third)
+
+    # 3. BRANCH/compaction: replace the journal with a new inode carrying a new
+    # turn. The anchor's inode witness fails and the new content is served.
+    replaced = original + b"".join(_dense_turn_lines(10, tools_per_turn=1))
+    tmp_journal = sdir / "transcript.jsonl.branch"
+    tmp_journal.write_bytes(replaced)
+    os.replace(tmp_journal, journal)
+    fourth = await bridge.history(condensed=True, limit=12, journal_order=True)
+    texts = _entry_texts(fourth)
+    assert "Answer 10" in texts
+    assert "Answer 2" in texts and "Edited 2" not in texts
+
+
+@pytest.mark.asyncio
+async def test_append_anchor_witness_mismatch_never_serves_stale_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A same-size rewrite with restored mtime still fails the anchor digest and rebuilds."""
+    from local_operator.session import condensed_page_cache as condensed_cache
+    from local_operator.session import condensed_reader
+
+    condensed_cache.reset_condensed_page_cache()
+    sid = "c0de0000c003"
+    sdir = _make_dense_journal(tmp_path, sid, turns=4, tools_per_turn=2)
+    _index_session(tmp_path, sid)
+    journal = sdir / TRANSCRIPT_FILENAME
+    bridge = DesktopSessionBridge(tmp_path, sid, str(tmp_path))
+    await bridge.history(condensed=True, limit=12, journal_order=True)
+    _append_dense_turn(tmp_path, sid, 9, tools_per_turn=2)
+    second = await bridge.history(condensed=True, limit=12, journal_order=True)
+    assert "ans-9" in [row["id"] for row in second["entries"]]
+
+    # Tamper an EARLIER row inside the cached page's anchored suffix, keeping the
+    # exact size and restoring mtime so the file signature looks unchanged. Only
+    # the anchor digest can catch this; the tail-row witness alone would not.
+    before_stat = journal.stat()
+    data = journal.read_bytes()
+    tampered = data.replace(b"Answer 2", b"Edited 2")
+    assert tampered != data and len(tampered) == len(data)
+    journal.write_bytes(tampered)
+    os.utime(journal, ns=(before_stat.st_atime_ns, before_stat.st_mtime_ns))
+
+    calls: list[int] = []
+    real_partition = condensed_reader._partition_entries_into_runs
+
+    def spy_partition(entries: Any, **kwargs: Any) -> Any:
+        calls.append(len(entries))
+        return real_partition(entries, **kwargs)
+
+    monkeypatch.setattr(condensed_reader, "_partition_entries_into_runs", spy_partition)
+    third = await bridge.history(condensed=True, limit=12, journal_order=True)
+    # The full rebuild ran (not the cached unchanged page / incremental path).
+    assert calls, "a tampered witness must rebuild, not reuse the cached page"
+    texts = _entry_texts(third)
+    assert "Edited 2" in texts and "Answer 2" not in texts

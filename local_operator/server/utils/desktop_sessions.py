@@ -123,6 +123,7 @@ from local_operator.session.catalog import (
 from local_operator.session.cleanup import delete_session
 from local_operator.session.cold_model import resolve_birth_effort
 from local_operator.session.condensed_page_cache import (
+    CondensedPageMeta,
     condensed_page_cache,
     size_condensed_page,
 )
@@ -479,6 +480,11 @@ PASSIVE_LIVE_DWELL_S = 300.0
 #: gap or same-inode append during snapshot assembly.
 COLD_GAP_MAX_BYTES: Final = 4 * 1024 * 1024
 
+#: Cache-key suffix for a stale-witness condensed page kept in the append slot.
+#: Its witness is the journal signature in the page's own append anchor, so the
+#: next stale read of the same request can reuse or extend it across an append.
+_APPEND_CACHE_KEY: Final = "__condensed-append__"
+
 #: How often the dwell re-reads the module clock before it lets go.
 #:
 #: The dwell is deadline-driven rather than one ``asyncio.sleep`` precisely so
@@ -706,7 +712,9 @@ def _read_condensed_sized(
     patching it still observes the real call.
     """
     result = read_condensed_page(directory, **kwargs)
-    return result, size_condensed_page(result) if want_size else None
+    if want_size and result is not kwargs.get("append_previous"):
+        return result, size_condensed_page(result)
+    return result, None
 
 
 @dataclass(slots=True)
@@ -6571,11 +6579,31 @@ class DesktopSessionBridge:
         limit_turns = min(limit, CONDENSED_MAX_LIMIT)
         # A QUIET RE-OPEN COSTS A DICT LOOKUP: the same request over the same
         # journal + publication identity (the cache key's own witness, see
-        # ``condensed_page_cache``) returns an assembled page instead of
+        # ``condensed_page_cache``) returns the assembled page instead of
         # decoding/stripping/bounding it again. Any append, compaction or new
-        # companion changes the witness and misses, so the cache never needs a
-        # writer callback.
+        # companion changes the witness and misses; an APPEND-ONLY miss can
+        # reuse the cached page's older runs (``append_candidate`` ->
+        # ``CondensedAppendBase``) and rebuild only the newest run(s).
         cache = condensed_page_cache()
+        request_key = (
+            str(self.root),
+            self.session_id,
+            before_id,
+            around_id,
+            limit_turns,
+            display_mode,
+            hide_cross_session,
+            tail_live,
+            journal_order,
+            tuple(order_ids) if order_ids is not None else None,
+            effective_supplements,
+            diff_bindings,
+            inline_ui,
+            inline_ui_provider_login,
+            inline_ui_image_grid,
+            snapshot_budget,
+            budget,
+        )
         cache_key: tuple[Any, ...] | None = None
         publication_signature: tuple[int, int, float] | None = None
         header_at = time.monotonic() if open_timing is not None else 0.0
@@ -6588,24 +6616,7 @@ class DesktopSessionBridge:
             except OSError:
                 companion = None
             if companion is not None:
-                cache_key = (
-                    str(self.root),
-                    self.session_id,
-                    before_id,
-                    around_id,
-                    limit_turns,
-                    display_mode,
-                    hide_cross_session,
-                    tail_live,
-                    journal_order,
-                    tuple(order_ids) if order_ids is not None else None,
-                    effective_supplements,
-                    diff_bindings,
-                    inline_ui,
-                    inline_ui_provider_login,
-                    inline_ui_image_grid,
-                    snapshot_budget,
-                    budget,
+                cache_key = request_key + (
                     pub.signature,
                     pub.token_id,
                     pub.identity,
@@ -6619,18 +6630,25 @@ class DesktopSessionBridge:
         if open_timing is not None:
             open_timing.header_s = time.monotonic() - header_at
         result = cache.get(cache_key) if cache_key is not None else None
+        result_size: int | None = None
         if result is None:
+            candidate: tuple[Any, CondensedPageMeta] | None = None
+            if cache_key is None and head.state == "stale":
+                candidate = cache.append_candidate(request_key)
+            previous = candidate[0] if candidate is not None else None
+            candidate_base = candidate[1].append_base if candidate is not None else None
             submitted_at = time.monotonic()
             timing_marks: list[float] = []
 
-            def _read_worker() -> tuple[Any, int | None]:
+            def _read_worker() -> tuple[Any, int | None, Any]:
                 # Worker-side stamp of the page-read start, so the slow-open
                 # line separates the shared-lane queue wait from the read.
                 timing_marks.append(time.monotonic() - submitted_at)
                 try:
-                    return _read_condensed_sized(
+                    base_out: list[Any] = []
+                    read_result, read_size = _read_condensed_sized(
                         self.root / "sessions" / self.session_id,
-                        want_size=cache_key is not None,
+                        want_size=True,
                         before_id=before_id,
                         around_id=around_id,
                         limit_turns=limit_turns,
@@ -6647,26 +6665,48 @@ class DesktopSessionBridge:
                         inline_ui_image_grid=inline_ui_image_grid,
                         snapshot_budget=snapshot_budget,
                         max_wire_bytes=budget,
+                        append_base_out=base_out,
+                        **(
+                            {"append_base": candidate_base, "append_previous": previous}
+                            if candidate_base is not None
+                            else {}
+                        ),
                     )
+                    return read_result, read_size, (base_out[0] if base_out else None)
                 finally:
                     timing_marks.append(time.monotonic())
 
-            result, result_size = await open_io.offload(_read_worker)
+            result, result_size, result_base = await open_io.offload(_read_worker)
             resumed_at = time.monotonic()
             if open_timing is not None and len(timing_marks) >= 2:
                 open_timing.offload_queue_s = timing_marks[0]
                 open_timing.history_worker_s = timing_marks[1] - (submitted_at + timing_marks[0])
                 open_timing.history_resume_s = max(0.0, resumed_at - timing_marks[1])
-            if (
-                cache_key is not None
-                and result_size is not None
+            if result is previous:
+                # Unchanged witness: the cached page is already the answer.
+                result_size = None
+            elif (
+                result_size is not None
                 and result.condensed_state == "indexed"
-                and not result.needs_index_refresh
                 and result.source_is_plain is True
-                and publication_signature is not None
-                and result.source_signature == publication_signature
+                and result.source_signature is not None
             ):
-                cache.put_sized(cache_key, result, result_size)
+                base_meta = CondensedPageMeta(request_key=request_key, append_base=result_base)
+                if (
+                    cache_key is not None
+                    and not result.needs_index_refresh
+                    and publication_signature is not None
+                    and result.source_signature == publication_signature
+                ):
+                    cache.put_sized(cache_key, result, result_size, meta=base_meta)
+                elif result_base is not None:
+                    # A stale-witness page (append-prefix or extension result)
+                    # is cached in the request's append slot keyed by its own
+                    # verified source anchor, so the next stale read is a hit
+                    # and the next append extends from these runs.
+                    cache.put_sized(
+                        request_key + (_APPEND_CACHE_KEY,), result, result_size, meta=base_meta
+                    )
         if opening_cut is not None:
             opening_cut.attempted = True
             opening_cut.absent = result.source_absent
