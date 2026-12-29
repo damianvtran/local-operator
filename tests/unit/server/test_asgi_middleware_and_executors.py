@@ -36,6 +36,7 @@ from local_operator.server.utils.executors import (
     run_background,
     run_health,
     run_interactive,
+    run_open_meta,
     run_snapshot,
 )
 from local_operator.session import transcript_index
@@ -50,6 +51,7 @@ def _executor_threads() -> list[threading.Thread]:
         "lop-io-fast",
         "lop-io-bg",
         "lop-io-snap",
+        "lop-io-meta",
         "lop-io-health",
         "lop-io-search",
         "lop-io-default",
@@ -386,10 +388,12 @@ async def test_server_executors_lane_isolation_contextvars_and_fallback() -> Non
             lbl_i, ctx_i, name_i = await run_interactive(fake_request, probe_thread, label="fast")
             lbl_b, ctx_b, name_b = await run_background(fake_app, probe_thread, label="bg")
             lbl_s, ctx_s, name_s = await run_snapshot(executors, probe_thread, label="snap")
+            lbl_m, ctx_m, name_m = await run_open_meta(executors, probe_thread, label="meta")
             lbl_fb, ctx_fb, _ = await run_interactive(None, probe_thread, label="fallback")
             assert (lbl_i, ctx_i) == ("fast", "propagated") and name_i.startswith("lop-io-fast")
             assert (lbl_b, ctx_b) == ("bg", "propagated") and name_b.startswith("lop-io-bg")
             assert (lbl_s, ctx_s) == ("snap", "propagated") and name_s.startswith("lop-io-snap")
+            assert (lbl_m, ctx_m) == ("meta", "propagated") and name_m.startswith("lop-io-meta")
             assert (lbl_fb, ctx_fb) == ("fallback", "propagated")
         finally:
             _CTX_VAR.reset(token)
@@ -398,6 +402,7 @@ async def test_server_executors_lane_isolation_contextvars_and_fallback() -> Non
         bg_workers = executors.background._max_workers
         assert bg_workers == 4
         assert executors.snapshot._max_workers == 4
+        assert executors.meta._max_workers == 4
         all_blocked = threading.Barrier(bg_workers + 1)
         release = threading.Event()
 
@@ -430,6 +435,48 @@ async def test_server_executors_lane_isolation_contextvars_and_fallback() -> Non
         executors.shutdown(wait=True, cancel_futures=True)
 
 
+def test_open_meta_lane_never_queues_behind_a_saturated_snapshot_pool() -> None:
+    """F4 regression: a busy ``lop-io-snap`` must not delay open-metadata reads.
+
+    Saturate every snapshot worker the way a burst of history parses does, then
+    require the small cold-open metadata lane to answer promptly -- the queue
+    wait that produced ``locate_ms`` 16,267.8 ms live at host load ~600.
+    """
+
+    async def scenario() -> None:
+        executors = ServerExecutors(snapshot_workers=2, meta_workers=2)
+        snap_workers = executors.snapshot._max_workers
+        all_busy = threading.Barrier(snap_workers + 1)
+        release = threading.Event()
+
+        def block_snapshot() -> str:
+            all_busy.wait(timeout=5.0)
+            assert release.wait(timeout=10.0)
+            return threading.current_thread().name
+
+        blockers = [
+            asyncio.create_task(run_snapshot(executors, block_snapshot))
+            for _ in range(snap_workers)
+        ]
+        try:
+            await asyncio.to_thread(all_busy.wait, 5.0)
+            # Every snapshot slot is occupied. The metadata lane must stay free.
+            meta_thread = await asyncio.wait_for(
+                run_open_meta(executors, lambda: threading.current_thread().name),
+                timeout=2.0,
+            )
+            assert meta_thread.startswith("lop-io-meta")
+            assert not any(task.done() for task in blockers)
+            # And the fallback path (no executors) still works.
+            assert await run_open_meta(None, lambda: "fallback") == "fallback"
+        finally:
+            release.set()
+            await asyncio.wait_for(asyncio.gather(*blockers), timeout=5.0)
+            executors.shutdown(wait=True, cancel_futures=True)
+
+    asyncio.run(scenario())
+
+
 def test_lifespan_owns_executors_and_reaps_all_pool_threads_on_exit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -455,6 +502,9 @@ def test_lifespan_owns_executors_and_reaps_all_pool_threads_on_exit(
             assert portal.call(
                 run_snapshot, app_module.app, lambda: threading.current_thread().name
             ).startswith("lop-io-snap")
+            assert portal.call(
+                run_open_meta, app_module.app, lambda: threading.current_thread().name
+            ).startswith("lop-io-meta")
             # Saturate background pool and confirm a live foreground route answers immediately.
             bg_workers = executors.background._max_workers
             all_blocked = threading.Barrier(bg_workers + 1)
