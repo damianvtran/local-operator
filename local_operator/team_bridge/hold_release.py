@@ -86,6 +86,15 @@ from typing import TYPE_CHECKING, Any, Mapping, Sequence
 if TYPE_CHECKING:
     from local_operator.operator.verify import WindowGrant
 
+from local_operator.team_bridge.batch_ready import (  # noqa: F401
+    _BATCH_VERSION_RE as _BATCH_VERSION_RE,
+)
+from local_operator.team_bridge.batch_ready import (  # noqa: F401
+    _READER_MIN_VERSION as _READER_MIN_VERSION,
+)
+from local_operator.team_bridge.batch_ready import (  # noqa: F401
+    batch_writer_ready as batch_writer_ready,
+)
 from local_operator.team_bridge.model_boundary import SCREENING_EVALUATED_MODELS
 from local_operator.team_bridge.types import (
     CONVERSATION_ID_PATTERN,
@@ -1240,65 +1249,6 @@ def sign_batch_release(
     if not signed.window_cert and signed.key_id != key_id_for(spki):
         raise ReleaseSigningUnavailable("backend_unavailable")
     return signed.sig, signed.key_id, signed.window_cert
-
-
-#: Reader floor for batch proofs: ``batch-v1:`` reader shipped in v0.118.26.
-_READER_MIN_VERSION = (0, 118, 26)
-# Strict three-part release version only: pre-releases like ``0.118.26rc1`` sort
-# BEFORE ``0.118.26`` and must not pass a ``>= 0.118.26`` floor on a live receiver.
-_BATCH_VERSION_RE = re.compile(r"^\s*(\d+)\.(\d+)\.(\d+)\s*$")
-
-
-def batch_writer_ready(config_dir: Path | str | None = None) -> bool:
-    """Whether this install may write batch proofs without a legacy reader live.
-
-    A batch member's ``signature`` is a ``batch-v1:`` reference, not a v1 hex
-    signature. A connector binary older than v0.118.26 does not verify batch
-    manifests and could ignore a queued Discard or mishandle a batch row. So:
-
-    * When a connector runtime record names a PROVEN LIVE receiver for this
-      config dir (``_receiver_alive`` is ``True``), require its recorded version
-      to parse as clean three-part ``X.Y.Z`` >= ``0.118.26`` (pre-releases such
-      as ``0.118.26rc1`` are refused). Unparseable or older → ``False``.
-    * When no proven live receiver holds the store (record readable with dead
-      pid or unproven liveness), a new connector started by THIS install is
-      reader-capable → ``True``.
-    * When NO record file exists → ``True``; when a record file EXISTS but is
-      corrupt/unreadable/unparseable, return ``False`` (a live receiver may be
-      running and its build could not be proven).
-
-    Never raises. On an internal error, returns ``False`` when a runtime record
-    file exists and ``True`` when none exists.
-    """
-
-    from local_operator.paths import config_dir as default_config_dir
-
-    root = Path(config_dir) if config_dir is not None else Path(default_config_dir())
-    try:
-        from local_operator.team_bridge.connector import runtime_record
-
-        record_file = runtime_record.record_path(root)
-        record = runtime_record._read(record_file)
-        if record is None:
-            return not record_file.exists()
-        pid = record.get("pid")
-        if not isinstance(pid, int) or isinstance(pid, bool):
-            return False
-        if runtime_record._receiver_alive(pid, root) is not True:
-            return True
-        version = record.get("version")
-        match = _BATCH_VERSION_RE.match(version) if isinstance(version, str) else None
-        if match is None:
-            return False
-        parsed = (int(match.group(1)), int(match.group(2)), int(match.group(3)))
-        return parsed >= _READER_MIN_VERSION
-    except Exception:  # noqa: BLE001 — readiness is a live probe; fail safe, never raise
-        try:
-            from local_operator.team_bridge.connector import runtime_record
-
-            return not runtime_record.record_path(root).exists()
-        except Exception:  # noqa: BLE001
-            return False
 
 
 def decoded_categories(row: Mapping[str, Any]) -> list[str]:

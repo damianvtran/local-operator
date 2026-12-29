@@ -247,7 +247,12 @@ def stamp_path(config_dir: Path, session_id: str) -> Path:
     return Path(config_dir) / "sessions" / session_id / MESH_STAMP_NAME
 
 
+_DEFAULT_STAMP_PATH = stamp_path
 _STAMP_CACHE: StatFileCache[MeshStamp] = StatFileCache(maxsize=4096)
+#: Tracks paths currently present in :data:`_STAMP_CACHE` so ENOENT misses
+#: (the 99% local-only session case) return ``None`` with zero lock acquisitions.
+_STAMP_PRESENT_LOCK = threading.Lock()
+_STAMP_PRESENT_PATHS: dict[str, None] = {}
 
 
 def _copy_stamp(stamp: MeshStamp) -> MeshStamp:
@@ -293,11 +298,33 @@ def read_stamp(config_dir: Path, session_id: str) -> MeshStamp | None:
     """
     if not session_id:
         return None
-    return _STAMP_CACHE.get_or_load(
-        stamp_path(config_dir, session_id),
+    if stamp_path is _DEFAULT_STAMP_PATH:
+        sep = os.sep
+        path_str = f"{os.fspath(config_dir)}{sep}sessions{sep}{session_id}{sep}{MESH_STAMP_NAME}"
+    else:
+        path_str = os.fspath(stamp_path(config_dir, session_id))
+    try:
+        info = os.stat(path_str)
+    except OSError:
+        if path_str in _STAMP_PRESENT_PATHS:
+            with _STAMP_PRESENT_LOCK:
+                _STAMP_PRESENT_PATHS.pop(path_str, None)
+            _STAMP_CACHE.invalidate(path_str)
+        return None
+    stamp = _STAMP_CACHE.get_or_load(
+        path_str,
         _load_stamp_file,
         copy_fn=_copy_stamp,
+        stat_result=info,
     )
+    if stamp is not None and path_str not in _STAMP_PRESENT_PATHS:
+        with _STAMP_PRESENT_LOCK:
+            _STAMP_PRESENT_PATHS[path_str] = None
+            while len(_STAMP_PRESENT_PATHS) > 8192:
+                oldest = next(iter(_STAMP_PRESENT_PATHS))
+                _STAMP_PRESENT_PATHS.pop(oldest, None)
+                _STAMP_CACHE.invalidate(oldest)
+    return stamp
 
 
 def write_stamp(config_dir: Path, stamp: MeshStamp) -> Path:
@@ -341,6 +368,10 @@ def write_stamp_into(directory: Path, stamp: MeshStamp) -> Path:
 def remove_stamp(config_dir: Path, session_id: str) -> None:
     """Drop a stamp. Best effort: a missing file is the desired state."""
     path = stamp_path(config_dir, session_id)
+    path_str = os.fspath(path)
+    if path_str in _STAMP_PRESENT_PATHS:
+        with _STAMP_PRESENT_LOCK:
+            _STAMP_PRESENT_PATHS.pop(path_str, None)
     _STAMP_CACHE.invalidate(path)
     try:
         path.unlink()

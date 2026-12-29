@@ -117,7 +117,11 @@ from local_operator.server.routes import (
 )
 from local_operator.server.utils import local_tokens
 from local_operator.server.utils.event_broker import EventBroker
-from local_operator.server.utils.executors import ServerExecutors, run_background
+from local_operator.server.utils.executors import (
+    ServerExecutors,
+    run_background,
+    run_mesh,
+)
 from local_operator.server.utils.static_roots import (
     host_is_acceptable,
     is_static_path,
@@ -330,7 +334,27 @@ async def _boot_warmup_coordinator(
         except Exception:  # noqa: BLE001 — a warm-up must never be the failure
             logger.debug("tunnel setup prewarm unavailable at startup", exc_info=True)
 
+    def _run_agent_avatar_warm() -> None:
+        if cancelled.is_set():
+            return
+        try:
+            from local_operator import agent_avatar
+
+            agent_avatar.agent_index(config_dir)
+        except Exception:  # noqa: BLE001 — a warm-up must never be the failure
+            logger.debug("agent avatar prewarm unavailable at startup", exc_info=True)
+
     def _run_first_request_dispatch_warm() -> None:
+        if cancelled.is_set():
+            return
+        try:
+            from local_operator.session import catalog as session_catalog
+
+            hydrate = getattr(session_catalog, "hydrate_binding_cache", None)
+            if callable(hydrate):
+                hydrate(config_dir)
+        except Exception:  # noqa: BLE001 — a warm-up must never be the failure
+            logger.debug("binding cache hydrate unavailable at startup", exc_info=True)
         if cancelled.is_set():
             return
         try:
@@ -348,6 +372,7 @@ async def _boot_warmup_coordinator(
         except Exception:  # noqa: BLE001 — a warm-up must never be the failure
             logger.debug("first-request dispatch warm unavailable at startup", exc_info=True)
 
+    peer_warm_task: asyncio.Task[Any] | None = None
     try:
         # FIRST-REQUEST DISPATCH WARM, started NOW on its own background worker
         # and not awaited ahead of any wave. The first desktop open after a
@@ -441,9 +466,52 @@ async def _boot_warmup_coordinator(
                 await _wait_for_paint_clear(paint_cap)
                 if not cancelled.is_set():
                     await run_background(executors, _run_tunnel_setup_warm)
+            # Lightweight non-blocking Wave 2 warmups: warm agent avatar index
+            # on ``background`` (~527 ms saved on first cold list) and kick the
+            # peer listing refresher on ``mesh`` when this device belongs to a
+            # mesh so desktop/PeersCatalogueSync find peer rows already warm.
+            if not cancelled.is_set():
+                await _wait_for_paint_clear(paint_cap)
+                if not cancelled.is_set():
+                    await run_background(executors, _run_agent_avatar_warm)
+            if not cancelled.is_set():
+                try:
+                    from local_operator.server.utils.desktop_mesh import has_any_network
+
+                    if has_any_network(config_dir):
+                        pool = getattr(app.state, "desktop_sessions", None)
+                        refresher = getattr(pool, "_peer_refresher", None)
+                        if refresher is not None:
+                            refresher.kick()
+                        else:
+                            from local_operator.session import peer_rows
+
+                            if peer_rows.listing_age_s(config_dir) is None:
+                                peer_warm_task = asyncio.create_task(
+                                    run_mesh(
+                                        executors,
+                                        peer_rows.read_listing,
+                                        config_dir,
+                                        ttl_s=0,
+                                    ),
+                                    name="boot-peer-rows-warm",
+                                )
+                                app.state.boot_peer_warm_task = peer_warm_task
+
+                                def _clear_peer_warm(done: asyncio.Task[Any]) -> None:
+                                    if getattr(app.state, "boot_peer_warm_task", None) is done:
+                                        app.state.boot_peer_warm_task = None
+                                    if not done.cancelled():
+                                        done.exception()
+
+                                peer_warm_task.add_done_callback(_clear_peer_warm)
+                except Exception:  # noqa: BLE001 — a warm-up must never be the failure
+                    logger.debug("peer listing prewarm unavailable at startup", exc_info=True)
         if dispatch_warm is not None:
             await dispatch_warm
     except asyncio.CancelledError:
+        if peer_warm_task is not None and not peer_warm_task.done():
+            peer_warm_task.cancel()
         raise
     except Exception:  # noqa: BLE001 — boot warmups are strictly best-effort
         logger.debug("boot warmup coordinator failed", exc_info=True)
@@ -1100,6 +1168,11 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             boot_warmup_task.cancel()
             await asyncio.gather(boot_warmup_task, return_exceptions=True)
             app.state.boot_warmup_task = None
+        boot_peer_warm_task = getattr(app.state, "boot_peer_warm_task", None)
+        if boot_peer_warm_task is not None:
+            boot_peer_warm_task.cancel()
+            await asyncio.gather(boot_peer_warm_task, return_exceptions=True)
+            app.state.boot_peer_warm_task = None
         # Stop the settings-intent workers before the session pool closes under
         # them; an in-flight move is shielded and finishes on its own.
         if settings_intents_resume is not None:

@@ -307,3 +307,87 @@ async def test_the_update_capability_is_advertised_desktop_only(test_app_client)
     assert _features(response.json())["update"] == static_feature_flags()["update"] >= 1
     assert "update" in DESKTOP_ONLY_FEATURES
     assert "update" not in relay_feature_flags()
+
+
+def test_references_flag_and_batch_ready_reexports_and_disjoint_flags() -> None:
+    """Leaf extractions preserve exact object identity and static/live key disjointness."""
+    from local_operator import references, references_flag
+    from local_operator.server.features import live_feature_flags, static_feature_flags
+    from local_operator.team_bridge import batch_ready, hold_release
+
+    assert references.AT_REFERENCES_ENV is references_flag.AT_REFERENCES_ENV
+    assert references.at_references_enabled is references_flag.at_references_enabled
+    assert hold_release.batch_writer_ready is batch_ready.batch_writer_ready
+    assert hold_release._READER_MIN_VERSION is batch_ready._READER_MIN_VERSION
+    assert hold_release._BATCH_VERSION_RE is batch_ready._BATCH_VERSION_RE
+    assert static_feature_flags().keys().isdisjoint(live_feature_flags().keys())
+
+
+def test_batch_writer_ready_skips_ps_for_modern_version_and_memoizes_live_legacy(
+    tmp_path, monkeypatch
+) -> None:
+    """Modern records skip ``_receiver_alive``; live legacy records memoize safely."""
+    import json
+    import os
+
+    from local_operator.team_bridge import batch_ready
+    from local_operator.team_bridge.connector import reap, runtime_record
+
+    with batch_ready._ALIVE_MEMO_LOCK:
+        batch_ready._ALIVE_MEMO.clear()
+
+    rec_path = runtime_record.record_path(tmp_path)
+    rec_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # 1. Modern receiver version (>= 0.118.26) returns True without touching _receiver_alive.
+    rec_path.write_text(
+        json.dumps({"pid": os.getpid(), "version": "0.135.16", "singleton": "held"}),
+        encoding="utf-8",
+    )
+    called_alive = 0
+
+    def forbid_alive(pid: int, root: Any) -> bool:
+        nonlocal called_alive
+        called_alive += 1
+        raise AssertionError("_receiver_alive must not run when recorded version >= 0.118.26")
+
+    monkeypatch.setattr(runtime_record, "_receiver_alive", forbid_alive)
+    assert batch_ready.batch_writer_ready(tmp_path) is True
+    assert called_alive == 0
+
+    # 2. Live legacy receiver (< 0.118.26) on POSIX memoizes proven-live verdict within TTL
+    #    after os.kill(pid, 0), and evicts immediately if PID dies.
+    monkeypatch.undo()
+    if os.name == "posix":
+        with batch_ready._ALIVE_MEMO_LOCK:
+            batch_ready._ALIVE_MEMO.clear()
+        rec_path.write_text(
+            json.dumps({"pid": os.getpid(), "version": "0.118.0", "singleton": "held"}),
+            encoding="utf-8",
+        )
+        ps_reads = 0
+
+        def fake_read_process(pid: int) -> Any:
+            nonlocal ps_reads
+            ps_reads += 1
+            return SimpleNamespace(
+                pid=pid,
+                argv=f"python -m local_operator.team_bridge.connector --config-dir {tmp_path}",
+            )
+
+        monkeypatch.setattr(reap, "_is_posix", lambda: True)
+        monkeypatch.setattr(reap, "_read_process", fake_read_process)
+        monkeypatch.setattr(reap, "_is_connector", lambda argv: True)
+
+        assert batch_ready.batch_writer_ready(tmp_path) is False
+        assert ps_reads == 1
+        # Second call within TTL hits _ALIVE_MEMO after os.kill(pid, 0) -> 0 extra ps calls.
+        assert batch_ready.batch_writer_ready(tmp_path) is False
+        assert ps_reads == 1
+
+        # If PID dies, os.kill(pid, 0) rejects the cached entry immediately -> True!
+        monkeypatch.setattr(batch_ready, "_pid_exists_posix", lambda pid: False)
+        assert batch_ready.batch_writer_ready(tmp_path) is True
+        assert ps_reads == 1
+        with batch_ready._ALIVE_MEMO_LOCK:
+            assert batch_ready._ALIVE_MEMO == {}

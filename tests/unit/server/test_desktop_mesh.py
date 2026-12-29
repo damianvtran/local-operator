@@ -33,6 +33,8 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import threading
+import time
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
@@ -2652,3 +2654,300 @@ def test_the_desktop_receipt_carries_the_arrival_engagement() -> None:
     )
     assert offload["resume_requested"] == requested
     assert TransferReceipt(**offload).resume_requested == requested
+
+
+# ---------------------------------------------------------------------------
+# Phase 5 WS1: dedicated mesh executor, decoupled local list cache, SWR peers
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_mesh_route_dispatches_on_dedicated_mesh_executor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``routes/desktop_mesh.py::_mesh`` runs blocking relay reads on ``lop-io-mesh``."""
+    from local_operator.server.utils.executors import ServerExecutors
+
+    monkeypatch.setenv("LOCAL_OPERATOR_DESKTOP_TOKEN", DESKTOP_TOKEN)
+    (tmp_path / "network" / "networks").mkdir(parents=True, exist_ok=True)
+    _record(tmp_path, NET_ONE, "home", members=2)
+
+    observed_threads: list[str] = []
+
+    def spy_catalogue(root: Path) -> dict[str, Any]:
+        observed_threads.append(threading.current_thread().name)
+        return {"peers": []}
+
+    monkeypatch.setattr(desktop_mesh, "peer_catalogue", spy_catalogue)
+
+    executors = ServerExecutors(interactive_workers=2, background_workers=1, mesh_workers=2)
+    app = FastAPI()
+    app.state.config_manager = SimpleNamespace(config_dir=tmp_path)
+    app.state.executors = executors
+    app.include_router(desktop_mesh.router)
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="http://localhost",
+            headers={"Authorization": f"Bearer {DESKTOP_TOKEN}"},
+        ) as client:
+            response = await client.get("/v1/desktop/peers")
+        assert response.status_code == 200, response.text
+        assert len(observed_threads) == 1
+        assert observed_threads[0].startswith("lop-io-mesh"), observed_threads
+    finally:
+        executors.shutdown(wait=True)
+        assert executors.closed is True
+
+
+@pytest.mark.asyncio
+async def test_include_peers_reuses_local_list_page_cache_from_non_peer_list(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``include_peers=True`` reuses the validated local cache populated by ``False``."""
+    from local_operator.server.utils import desktop_sessions as ds_mod
+    from local_operator.server.utils.executors import ServerExecutors
+    from local_operator.session import peer_rows
+
+    (tmp_path / "network" / "networks").mkdir(parents=True, exist_ok=True)
+    _seed_session(tmp_path, MINE, name="local one")
+    _join(monkeypatch)
+
+    peer_rows.clear_cache()
+    # Pre-seed peer listing snapshot so no relay dial is needed.
+    peer_rows._CACHE[str(tmp_path)] = peer_rows.ListingSnapshot(
+        started=time.monotonic(),
+        rows=(_peer_row(),),
+        unanswered=(),
+        read_at_ms=int(time.time() * 1000),
+    )
+
+    real_cat = ds_mod.catalogue_page
+    cat_calls = 0
+    pin_calls = 0
+
+    def counting_cat(*args: Any, **kwargs: Any) -> Any:
+        nonlocal cat_calls
+        cat_calls += 1
+        return real_cat(*args, **kwargs)
+
+    def counting_pins(root: Path) -> list[str]:
+        nonlocal pin_calls
+        pin_calls += 1
+        return [MINE, OTHER]
+
+    monkeypatch.setattr(ds_mod, "catalogue_page", counting_cat)
+    monkeypatch.setattr(ds_mod, "read_pins", counting_pins)
+
+    executors = ServerExecutors(interactive_workers=2, mesh_workers=2)
+    pool = DesktopSessions(tmp_path, executors=executors)
+    try:
+        plain = await pool.list(50, include_peers=False)
+        assert cat_calls == 1
+        assert pin_calls == 1
+        assert [row["id"] for row in plain.rows] == [MINE]
+        assert plain.remote == []
+
+        with_peers = await pool.list(50, include_peers=True)
+        assert cat_calls == 1, "include_peers=True must reuse local cache with 0 extra scans"
+        assert pin_calls == 1, "include_peers=True must reuse cached local pins snapshot"
+        assert [row["id"] for row in with_peers.rows] == [MINE]
+        assert [row["id"] for row in with_peers.remote] == [OTHER]
+        # Remote pin state comes from the cached local pin snapshot.
+        assert with_peers.remote[0]["pinned"] is True
+    finally:
+        await pool.close()
+        executors.shutdown(wait=True)
+        peer_rows.clear_cache()
+
+
+@pytest.mark.asyncio
+async def test_include_peers_stale_while_revalidate_never_blocks_and_refreshes_on_mesh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stale peer cache returns immediately and refreshes off-path on ``lop-io-mesh``."""
+    from local_operator.server.utils.executors import ServerExecutors
+    from local_operator.session import peer_rows
+
+    (tmp_path / "network" / "networks").mkdir(parents=True, exist_ok=True)
+    _seed_session(tmp_path, MINE, name="local one")
+    _join(monkeypatch)
+    peer_rows.clear_cache()
+
+    stale_row = _peer_row(name="stale remote")
+    fresh_row = _peer_row(name="fresh remote")
+    peer_rows._CACHE[str(tmp_path)] = peer_rows.ListingSnapshot(
+        started=time.monotonic() - (peer_rows.LISTING_TTL_S + 30.0),
+        rows=(stale_row,),
+        unanswered=(),
+        read_at_ms=int(time.time() * 1000),
+    )
+
+    refresh_entered = threading.Event()
+    refresh_release = threading.Event()
+    refresh_threads: list[str] = []
+
+    def slow_read(root: Path | None, catalog: object | None) -> Any:
+        refresh_threads.append(threading.current_thread().name)
+        refresh_entered.set()
+        assert refresh_release.wait(timeout=5.0)
+        return (fresh_row,), (), frozenset({PEER})
+
+    monkeypatch.setattr(peer_rows, "_read", slow_read)
+
+    executors = ServerExecutors(interactive_workers=2, mesh_workers=2)
+    pool = DesktopSessions(tmp_path, executors=executors)
+    try:
+        # Must return immediately with stale row while slow_read_listing is blocked!
+        page1 = await asyncio.wait_for(pool.list(50, include_peers=True), timeout=2.0)
+        assert [row["name"] for row in page1.remote] == ["stale remote"]
+        # Second concurrent stale call must NOT stack a duplicate refresh.
+        page2 = await asyncio.wait_for(pool.list(50, include_peers=True), timeout=2.0)
+        assert [row["name"] for row in page2.remote] == ["stale remote"]
+
+        assert await asyncio.to_thread(refresh_entered.wait, 5.0)
+        assert len(refresh_threads) == 1
+        assert refresh_threads[0].startswith("lop-io-mesh"), refresh_threads
+
+        # Release the background refresh and confirm subsequent read gets fresh row.
+        refresh_release.set()
+        flight = pool._peer_refresher._flight
+        if flight is not None:
+            await asyncio.wait_for(flight[1], timeout=5.0)
+        page3 = await pool.list(50, include_peers=True)
+        assert [row["name"] for row in page3.remote] == ["fresh remote"]
+        assert len(refresh_threads) == 1
+    finally:
+        refresh_release.set()
+        await pool.close()
+        executors.shutdown(wait=True)
+        peer_rows.clear_cache()
+
+
+@pytest.mark.asyncio
+async def test_include_peers_cold_runs_mesh_concurrently_with_local_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cold ``include_peers=True`` runs ``mesh`` refresh in parallel with ``interactive`` scan."""
+    from local_operator.server.utils import desktop_sessions as ds_mod
+    from local_operator.server.utils.executors import ServerExecutors
+    from local_operator.session import peer_rows
+
+    (tmp_path / "network" / "networks").mkdir(parents=True, exist_ok=True)
+    _seed_session(tmp_path, MINE, name="local one")
+    _join(monkeypatch)
+    peer_rows.clear_cache()
+
+    # A 2-party barrier can only pass if local scan (lop-io-fast) and peer read
+    # (lop-io-mesh) execute genuinely concurrently on distinct executor pools.
+    barrier = threading.Barrier(2, timeout=5.0)
+    threads: dict[str, str] = {}
+    real_cat = ds_mod.catalogue_page
+    cold_row = _peer_row(name="cold remote")
+
+    def barrier_cat(*args: Any, **kwargs: Any) -> Any:
+        threads["local"] = threading.current_thread().name
+        barrier.wait()
+        return real_cat(*args, **kwargs)
+
+    def barrier_read(root: Path | None, catalog: object | None) -> Any:
+        threads["mesh"] = threading.current_thread().name
+        barrier.wait()
+        return (cold_row,), (), frozenset({PEER})
+
+    monkeypatch.setattr(ds_mod, "catalogue_page", barrier_cat)
+    monkeypatch.setattr(peer_rows, "_read", barrier_read)
+
+    executors = ServerExecutors(interactive_workers=2, mesh_workers=2)
+    pool = DesktopSessions(tmp_path, executors=executors)
+    try:
+        page = await asyncio.wait_for(pool.list(50, include_peers=True), timeout=5.0)
+        assert [row["id"] for row in page.rows] == [MINE]
+        assert [row["name"] for row in page.remote] == ["cold remote"]
+        assert threads["local"].startswith("lop-io-fast"), threads
+        assert threads["mesh"].startswith("lop-io-mesh"), threads
+    finally:
+        await pool.close()
+        executors.shutdown(wait=True)
+        peer_rows.clear_cache()
+
+
+@pytest.mark.asyncio
+async def test_boot_warmup_coordinator_warms_avatar_binding_and_peer_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Wave 2 warms ``agent_avatar.agent_index`` on ``bg`` & kicks peer refresh on ``mesh``;
+    first-request dispatch warm calls ``catalog.hydrate_binding_cache`` if present."""
+    from local_operator import agent_avatar, bytecode
+    from local_operator.compaction import tokens
+    from local_operator.library import indexer as library_indexer_mod
+    from local_operator.notifications import items as inbox_items
+    from local_operator.server import app as app_module
+    from local_operator.server.utils import first_request_warm
+    from local_operator.server.utils.executors import ServerExecutors
+    from local_operator.session import catalog as session_catalog
+    from local_operator.session import index_prewarm, peer_rows
+
+    (tmp_path / "network" / "networks").mkdir(parents=True, exist_ok=True)
+    _join(monkeypatch)
+    peer_rows.clear_cache()
+
+    called: dict[str, str] = {}
+    peer_done = threading.Event()
+
+    def fake_hydrate(root: Path) -> None:
+        assert root == tmp_path
+        called["hydrate"] = threading.current_thread().name
+
+    def fake_avatar_index(root: Path) -> dict[str, Any]:
+        assert root == tmp_path
+        called["avatar"] = threading.current_thread().name
+        return {}
+
+    def fake_read_listing(root: Path | None = None, **kwargs: Any) -> Any:
+        called["peer"] = threading.current_thread().name
+        peer_done.set()
+        return (), ()
+
+    monkeypatch.setattr(session_catalog, "hydrate_binding_cache", fake_hydrate, raising=False)
+    monkeypatch.setattr(agent_avatar, "agent_index", fake_avatar_index)
+    monkeypatch.setattr(peer_rows, "read_listing", fake_read_listing)
+    monkeypatch.setattr(app_module, "desktop_posture", lambda: SimpleNamespace(enabled=False))
+    monkeypatch.setattr(first_request_warm, "warm_first_request_dispatch", lambda *a, **kw: None)
+    monkeypatch.setattr(first_request_warm, "warm_cold_open_imports", lambda *a, **kw: None)
+    monkeypatch.setattr(inbox_items, "warm_shared_project_registry", lambda root: None)
+    monkeypatch.setattr(tokens, "_ENCODING", object())
+    monkeypatch.setattr(bytecode, "warm_bytecode_cache_in_background", lambda: None)
+    monkeypatch.setattr(index_prewarm, "start_index_prewarm", lambda root: None)
+    monkeypatch.setattr(library_indexer_mod, "is_running", lambda root: True)
+    monkeypatch.setattr(library_indexer_mod, "ensure_started", lambda root: None)
+
+    executors = ServerExecutors(interactive_workers=1, background_workers=2, mesh_workers=2)
+    probe_app = FastAPI()
+    pool = DesktopSessions(tmp_path, executors=executors)
+    probe_app.state.desktop_sessions = pool
+    cancelled = threading.Event()
+    try:
+        await asyncio.wait_for(
+            app_module._boot_warmup_coordinator(
+                probe_app,
+                tmp_path,
+                executors,
+                stagger_all=True,
+                cancelled=cancelled,
+                owned_library_indexer=[None],
+                wave1_delay_s=0.0,
+                wave2_delay_s=0.0,
+                paint_wait_cap_s=1.0,
+            ),
+            timeout=5.0,
+        )
+        assert await asyncio.to_thread(peer_done.wait, 5.0)
+        assert called["hydrate"].startswith("lop-io-bg"), called
+        assert called["avatar"].startswith("lop-io-bg"), called
+        assert called["peer"].startswith("lop-io-mesh"), called
+    finally:
+        cancelled.set()
+        await pool.close()
+        executors.shutdown(wait=True)
+        peer_rows.clear_cache()
