@@ -6807,6 +6807,78 @@ def _is_custom_anthropic_proxy_base_url(base_url: str | None) -> bool:
     return bool(host) and host != "api.anthropic.com"
 
 
+def _verified_chat_answer_surface(
+    record: tuple[str, str, str, int] | None,
+    ask_id: str,
+    answers: Mapping[str, Sequence[str]] | None,
+    queue: Any,
+) -> str:
+    """The surface an agent-recorded chat answer records (asks/surfaces).
+
+    ``chat`` unless ALL of the following hold, in which case it is the
+    proven local surface of the operator's own chat message:
+
+    * a verified operator chat message is recorded (``record`` is
+      ``(surface, proof, text, at_ms)`` from :meth:`note_verified_operator_chat`:
+      the message arrived on a proved local ``desktop``/``tui`` connection, or
+      carried a signed-app attestation of its exact text);
+    * THIS runtime process minted the ask (Part C, ``minted_here``);
+    * the message did not PREDATE the ask: ``created_at <= at_ms`` — an older
+      chat line cannot answer a question asked after it (fail-closed when the
+      ask's ``created_at`` cannot be read);
+    * every non-empty cell the model records is the operator's own words:
+      a verbatim quote (whitespace-normalised, case-insensitive) of the
+      recorded message. A paraphrase or an invented answer falls back to
+      ``chat`` — the model cannot put words in the operator's mouth.
+    The row's secret sentinel (``<not provided>``) is not the operator's
+    word for consent purposes and is skipped, as it is for any chat text.
+
+    A verified answer whose proof is named (``"app-signature"``: the signed
+    app attested this exact text) is returned as a :class:`ProvenSurface`, so
+    the queue persists ``answered_by = {"surface": …, "proof": …}`` exactly as
+    a wire answer's ``_stamp_ask_answer`` does.
+    """
+    from local_operator.asks import surfaces as ask_surfaces
+    from local_operator.asks.queue import _secret_not_provided
+
+    if not record or not answers:
+        return ask_surfaces.CHAT
+    surface, proof, text, at_ms = record
+    minted = getattr(queue, "minted_here", None)
+    minted_here = bool(minted(ask_id)) if callable(minted) else False
+    finder = getattr(queue, "find", None)
+    ask_record = finder(ask_id) if callable(finder) else None
+    created_at = ask_record.get("created_at") if isinstance(ask_record, Mapping) else None
+    after_ask = (
+        isinstance(created_at, (int, float))
+        and not isinstance(created_at, bool)
+        and int(at_ms) >= int(created_at)
+    )
+    sentinel = _secret_not_provided()
+    whole = " ".join(str(text).split()).casefold()
+    cells = [
+        " ".join(str(cell).split()).casefold()
+        for values in answers.values()
+        for cell in (values or ())
+    ]
+    quoted_cells = [cell for cell in cells if cell and cell != sentinel.casefold()]
+    # EQUALITY, never a substring (agent review round 1, R1-1): a FRAGMENT of
+    # the operator's sentence ("C", "prov", "switch to") is the model's
+    # invention, not their answer. Every non-empty, non-sentinel recorded cell
+    # must BE the operator's whole message (whitespace-collapsed, casefolded);
+    # a multi-question answer whose cells differ from the whole message fails
+    # closed to ``chat``.
+    quoted = bool(quoted_cells) and all(cell == whole for cell in quoted_cells)
+    label = ask_surfaces.chat_answer_surface(
+        verified_surface=surface, minted=minted_here and after_ask, quoted=quoted
+    )
+    if label == ask_surfaces.CHAT:
+        return label
+    if proof:
+        return ask_surfaces.ProvenSurface(label, proof)
+    return label
+
+
 class Session:
     """The session facade. Satisfies ``SessionProtocol``."""
 
@@ -8448,6 +8520,14 @@ class Session:
         self._owner_prompt_consent = bool(owner_prompt_consent)
         self._exec_profile_proposals = False
         self._owner_turn_from_local_ui = False
+        # (surface, proof, text, at_ms) of the operator's LATEST typed chat
+        # message when its prompt frame earned a prompt-free proof: the
+        # in-memory operator-capability proof on a local desktop/tui attach,
+        # or a signed-app attestation of the exact text
+        # (asks/surfaces.chat_answer_surface). None for any other message.
+        # Memory only, like the minted-here set: a transcript edit or a
+        # restart cannot forge the proof (see note_verified_operator_chat).
+        self._verified_operator_chat: tuple[str, str, str, int] | None = None
         self._workstream_profile_run: str | None = None
         self._local_plugin_setup_host = local_plugin_setup_host
         self._spawn_untrusted = bool(spawn_untrusted)
@@ -23538,6 +23618,54 @@ class Session:
             return None
         return _open_asks_reminder(rows, self.latest_user_message_at())
 
+    def note_verified_operator_chat(
+        self, text: str, surface: str, proof: str = "", at_ms: int | None = None
+    ) -> None:
+        """Remember the operator's latest typed chat message and its proof.
+
+        Called by the runtime's prompt/steer dispatch (through the serving
+        handle's ``note_operator_chat``) with ``surface`` set ONLY when THAT
+        frame earned a prompt-free proof on a LOCAL ``attach`` connection the
+        server classified as ``desktop``/``tui``, and never from anything the
+        frame says about itself:
+
+        * the in-memory operator-capability proof (``proof == ""``) — the
+          process that started the runtime (``RuntimeServer._operator_chat_surface``);
+        * a single-use signed-app attestation of this exact text
+          (``proof == "app-signature"``) — the signed desktop app's main
+          process, for a runtime the desktop backend did NOT start
+          (``RuntimeServer._attested_operator_chat`` / ``asks/app_attest``).
+
+        ``at_ms`` is the operator message's ORIGINAL wall-clock time (epoch ms)
+        when the caller knows it: a LATE attestation for a prompt already noted
+        earlier passes the prompt's arrival time, NEVER the attestation's, so
+        the ``created_at <= at_ms`` ordering guard compares the ask with when
+        the person actually typed (agent review round 1, R1-2a). ``None``
+        stamps the moment this runs.
+
+        Every other prompt calls this with ``""``, which CLEARS the record: a
+        remote, relayed, phone-daemon or unproved message is the newest
+        operator message, so an older verified one can no longer be quoted as
+        the answer to an open ask.
+
+        Memory-only state, exactly like the minted-here set (``asks/surfaces``):
+        the proof lives in the process that saw the connection, so a journal
+        row, a store edit or a restart cannot mint one. ``None`` (fresh
+        runtime, or after any unproved message) is the fail-closed value —
+        ``ask_withdraw(answered_in_chat)`` then records the agent's own
+        ``chat`` label as before.
+        """
+        label = str(surface or "")
+        if not label or not str(text or "").strip():
+            self._verified_operator_chat = None
+            return
+        when = (
+            int(at_ms)
+            if isinstance(at_ms, (int, float)) and not isinstance(at_ms, bool)
+            else int(time.time() * 1000)
+        )
+        self._verified_operator_chat = (label, str(proof or ""), str(text), when)
+
     def withdraw_ask(
         self,
         ask_id: str,
@@ -23600,7 +23728,23 @@ class Session:
             except Exception:  # noqa: BLE001 — a receipt is never worth a failed withdraw
                 logger.debug("ask: could not read the withdrawn ask's questions", exc_info=True)
         outcome = queue.withdraw(
-            ask_id, reason=reason, answers=answers, message_id=message_id, by=by
+            ask_id,
+            reason=reason,
+            answers=answers,
+            message_id=message_id,
+            # Only the agent's ``answered_in_chat`` quoting a PROVED local
+            # operator chat message is raised above "chat"; every other write
+            # keeps its own label (asks/surfaces.chat_answer_surface).
+            by=(
+                _verified_chat_answer_surface(
+                    getattr(self, "_verified_operator_chat", None),
+                    ask_id,
+                    answers,
+                    queue,
+                )
+                if reason == "answered_in_chat"
+                else by
+            ),
         )
         if outcome.get("ok") and reason == "moot":
             self._record_ask_withdrawn(ask_id, questions)

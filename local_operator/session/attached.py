@@ -227,6 +227,26 @@ def operator_ask_kwargs(method: Any) -> dict[str, Any]:
         return {}
 
 
+def operator_chat_kwargs(method: Any) -> dict[str, Any]:
+    """``{"operator_message": True}`` when ``method`` takes it, else ``{}``.
+
+    The opt-in that lets ``AttachClient`` present its capability proof on a
+    prompt/steer frame, so the runtime may record the operator's own chat
+    message as their verified surface (``asks/surfaces.chat_answer_surface``).
+    Probed like :func:`operator_ask_kwargs`: a reduced client double, or a
+    client from before the keyword, is still called with exactly the shape it
+    always took.
+    """
+    try:
+        return (
+            {"operator_message": True}
+            if "operator_message" in inspect.signature(method).parameters
+            else {}
+        )
+    except (TypeError, ValueError):
+        return {}
+
+
 def _settings_notice(message: Msg, *, kind: Literal["info", "error"]) -> NoticeEvent:
     """A viewer-local notice about this viewer's own settings switch.
 
@@ -4250,12 +4270,21 @@ class AttachedSession:
         # handle's signature) and the turn behaves exactly as before.
         if on_screen is True:
             fields["on_screen"] = True
+        # OPERATOR CHAT PROOF (asks/surfaces.chat_answer_surface): this facade IS a
+        # person's local operator surface (the desktop backend, the attached pane,
+        # the CLI), so it opts its client into presenting this process's operator-
+        # capability proof on the frame — the runtime then records a chat message
+        # typed while an ask is open as the operator's verified surface. Probed
+        # (``operator_chat_kwargs``) so a reduced client double keeps the exact
+        # call shape it always took; the phone daemon and the relayed paths never
+        # pass it.
+        chat = operator_chat_kwargs(client.request_ack_with_duplicate)
         # The caller's own ack budget, when it has one: bound to the waiter's
         # ``deadline_s`` keyword (never a frame field). Omitted when None so
         # every existing caller keeps the generic 15 s envelope byte-for-byte.
         deadline: dict[str, Any] = {} if ack_timeout_s is None else {"deadline_s": ack_timeout_s}
         if steer:
-            return await client.request_ack_with_duplicate("steer", **fields, **deadline)
+            return await client.request_ack_with_duplicate("steer", **fields, **deadline, **chat)
         # Non-blocking admission: when the owner advertises ``auto-steer-v1``,
         # ask it to route straight to ``steer`` when a turn is already in flight
         # in ONE loopback RTT; otherwise keep the legacy 2-RTT
@@ -4264,13 +4293,15 @@ class AttachedSession:
         if getattr(client, "_auto_steer_supported", False):
             prompt_kwargs["auto_steer"] = True
         try:
-            return await client.request_ack_with_duplicate("prompt", **prompt_kwargs, **deadline)
+            return await client.request_ack_with_duplicate(
+                "prompt", **prompt_kwargs, **deadline, **chat
+            )
         except RuntimeError as exc:
             from local_operator.session.errors import TURN_IN_FLIGHT, TurnInFlight
 
             if not isinstance(exc, TurnInFlight) and TURN_IN_FLIGHT not in str(exc):
                 raise
-        return await client.request_ack_with_duplicate("steer", **fields, **deadline)
+        return await client.request_ack_with_duplicate("steer", **fields, **deadline, **chat)
 
     async def bind_runtime(
         self,
@@ -12624,7 +12655,9 @@ class AttachedSession:
         try:
             # Loop iterations are queued prompt turns, never steering inferred
             # from a transient current-busy observation.
-            receipt = await client.send_command(command, streaming=False)
+            receipt = await client.send_command(
+                command, streaming=False, **operator_chat_kwargs(client.send_command)
+            )
             if receipt == SPOOL_RECEIPT_PROMPT:
                 # A DRAINING OWNER THAT QUEUED THE MESSAGE FOR ITS SUCCESSOR.
                 # The message is safe — the successor runs it (memo §4.2) — but
@@ -12772,7 +12805,9 @@ class AttachedSession:
             if message_id
             else ContinuationCommand.create(self._session_id, text, images_wire, inline_ui=True)
         )
-        return await client.send_command(command, streaming=self._streaming)
+        return await client.send_command(
+            command, streaming=self._streaming, **operator_chat_kwargs(client.send_command)
+        )
 
     async def seed_history(self, messages: list[Message]) -> None:
         # A SEED INVALIDATES A PENDING HYDRATION. Deferral says "no message list
@@ -12879,7 +12914,9 @@ class AttachedSession:
         # alternative is the silent drop this method exists to remove — and a
         # user who resends a message the owner already had is the cheaper error.
         try:
-            await client.send_command(command, streaming=True)
+            await client.send_command(
+                command, streaming=True, **operator_chat_kwargs(client.send_command)
+            )
         except Exception as error:  # noqa: BLE001 — reported, never re-raised into a task
             self._report_steer_failure(message, str(error))
             return

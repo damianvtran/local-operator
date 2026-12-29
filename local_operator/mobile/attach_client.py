@@ -59,6 +59,7 @@ if TYPE_CHECKING:
 from local_operator.asks.surfaces import StampedReceipt
 from local_operator.harness.approval import (
     ASK_ANSWER_OPS,
+    OPERATOR_CHAT_OPS,
     frame_authority,
     handshake_proof,
     handshake_proof_ok,
@@ -2216,7 +2217,15 @@ class AttachClient:
         # what it relays is a REMOTE device's answer (anyone with the portal
         # cookie), which must never be stamped as a local operator surface. Only
         # the desktop facade, the attached pane and the TUI dock pass it.
-        if op in ASK_ANSWER_OPS:
+        #
+        # THE SAME PROOF ON THE OPERATOR'S OWN CHAT (``OPERATOR_CHAT_OPS``): a
+        # prompt/steer frame from a local surface that holds the capability says
+        # "this text is the operator's own typing", so the runtime may let the
+        # model's ``ask_withdraw(answered_in_chat)`` record it as the operator's
+        # verified surface (``asks/surfaces.chat_answer_surface``). Opt-in per
+        # call again (``operator_message``); the phone daemon and every relayed
+        # path never opt in.
+        if op in ASK_ANSWER_OPS or op in OPERATOR_CHAT_OPS:
             if not operator_ask:
                 return None
         elif frame_authority({"op": op, **fields}) != "authority-increasing":
@@ -2457,7 +2466,12 @@ class AttachClient:
         return str(reply.get("detail", ""))
 
     async def request_ack_with_duplicate(
-        self, op: str, *, deadline_s: float = ACK_TIMEOUT_S, **fields: Any
+        self,
+        op: str,
+        *,
+        deadline_s: float = ACK_TIMEOUT_S,
+        operator_message: bool = False,
+        **fields: Any,
     ) -> tuple[str, bool]:
         """Send one op and report ``(detail, duplicate)`` from its ack.
 
@@ -2465,9 +2479,15 @@ class AttachClient:
         A retried errand (the sender crashed after the runtime admitted its
         row, a supervisor re-fired a wake) must not append a second copy, so
         the runtime answers ``duplicate: true`` for a ``command_id`` its
-        transcript already owns and the caller reports "already delivered"
+        transcript already owns, and the caller reports "already delivered"
         rather than delivering again. An older runtime simply omits the field,
         which reads as False — the pre-idempotency behaviour.
+
+        ``operator_message`` is the local operator surface's per-call opt-in to
+        present the operator-capability proof on a prompt/steer frame
+        (``authority_proof``): True only for a call from the desktop facade,
+        the attached pane or the TUI dock, never from the phone daemon or a
+        relayed path. It is a private frame field, popped before the wire.
 
         ``deadline_s`` is the caller's own budget for THIS acknowledgement and
         is never a frame field: the waiter raises :class:`OwnerAckTimeout` when
@@ -2476,6 +2496,8 @@ class AttachClient:
         after which the route's inbox spool answers ``queued``) can pass its
         own without changing the wire.
         """
+        if operator_message:
+            fields["_operator_message"] = True
         reply = await self._request_frame(op, deadline_s=deadline_s, **fields)
         self._raise_for_reply_error(reply)
         return str(reply.get("detail", "")), bool(reply.get("duplicate", False))
@@ -2509,9 +2531,13 @@ class AttachClient:
         # request_ack_with_duplicate directly and never passes through them:
         # an owner that did not advertise ``input-mode-v1`` must receive
         # byte-identical frames on EVERY path (agent review round 1, R1-1).
-        # A local-operator ask answer's opt-in (see ``authority_proof``): a
-        # private keyword, popped so it never reaches the wire.
-        operator_ask = bool(fields.pop("_operator_ask", False))
+        # A local-operator ask answer's or chat message's opt-in (see
+        # ``authority_proof``): private keywords, popped so they never reach the
+        # wire. Either one asks ``_present_authority`` to weigh the capability
+        # proof for THIS frame; ``authority_proof`` decides which ops that covers.
+        operator_ask = bool(fields.pop("_operator_ask", False)) or bool(
+            fields.pop("_operator_message", False)
+        )
         if (
             op in ("prompt", "steer")
             and has_image_refs(fields.get("images"))
@@ -2697,10 +2723,15 @@ class AttachClient:
         input_path: str = "",
         delivery: str = "",
         inline_ui: bool = False,
+        operator_message: bool = False,
     ) -> str:
         fields: dict[str, Any] = dict(self._annotation_fields(input_mode, input_path))
         if inline_ui is True:
             fields["inline_ui"] = True
+        if operator_message:
+            # A person's local operator surface: present the capability proof so
+            # the runtime may record a chat answer as their verified surface.
+            fields["_operator_message"] = True
         return await self._request(
             "prompt",
             command_id=command_id or str(uuid.uuid4()),
@@ -2710,7 +2741,13 @@ class AttachClient:
             **self._delivery_fields(delivery),
         )
 
-    async def send_command(self, command: ContinuationCommand, *, streaming: bool = False) -> str:
+    async def send_command(
+        self,
+        command: ContinuationCommand,
+        *,
+        streaming: bool = False,
+        operator_message: bool = False,
+    ) -> str:
         """Submit natural text using the latest owner projection.
 
         The retained command id rides both paths. If an idle projection races a
@@ -2728,6 +2765,7 @@ class AttachClient:
                 input_mode=command.input_mode,
                 input_path=command.input_path,
                 delivery=command.delivery,
+                operator_message=operator_message,
                 **inline_ui,
             )
         try:
@@ -2738,6 +2776,7 @@ class AttachClient:
                 input_mode=command.input_mode,
                 input_path=command.input_path,
                 delivery=command.delivery,
+                operator_message=operator_message,
                 **inline_ui,
             )
         except RuntimeError as exc:
@@ -2755,6 +2794,7 @@ class AttachClient:
                 input_mode=command.input_mode,
                 input_path=command.input_path,
                 delivery=command.delivery,
+                operator_message=operator_message,
                 **inline_ui,
             )
 
@@ -2768,10 +2808,14 @@ class AttachClient:
         input_path: str = "",
         delivery: str = "",
         inline_ui: bool = False,
+        operator_message: bool = False,
     ) -> str:
         fields: dict[str, Any] = dict(self._annotation_fields(input_mode, input_path))
         if inline_ui is True:
             fields["inline_ui"] = True
+        if operator_message:
+            # Same opt-in as ``prompt``: a local operator surface's own typing.
+            fields["_operator_message"] = True
         return await self._request(
             "steer",
             command_id=command_id or str(uuid.uuid4()),
