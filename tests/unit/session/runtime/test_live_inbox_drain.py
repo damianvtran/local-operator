@@ -20,6 +20,7 @@ import logging
 import time
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -737,12 +738,10 @@ async def test_a_reserved_queued_row_is_repolled_every_tick_and_wakes_when_it_cl
         # 0.4 s). Pre-fix this never reaches 3 — the unchanged-file skip parks
         # the row after the first pass for LIVE_INBOX_RECHECK_S.
         deadline = time.monotonic() + 10.0
-        while passes < 3 or not any(
-            "left in place (owner_reserved)" in m for m in caplog.messages
-        ):
-            assert time.monotonic() < deadline, (
-                f"a deferred row must be re-polled every tick, got {passes} pass(es)"
-            )
+        while passes < 3 or not any("left in place (owner_reserved)" in m for m in caplog.messages):
+            assert (
+                time.monotonic() < deadline
+            ), f"a deferred row must be re-polled every tick, got {passes} pass(es)"
             await asyncio.sleep(0.02)
         assert [r.command_id for r in peek_inbox(directory)] == ["q-14-19"]
         # The owner's admission releases the id: the watcher must wake on its
@@ -836,7 +835,7 @@ async def test_drain_reports_a_deferred_row_with_its_reason(tmp_path: Path) -> N
     try:
         assert handle._command_reservations.reserve("r-1", kind="prompt")
         append_inbox(directory, _owner_row("reserved words", "r-1"))
-        out: dict = {}
+        out: dict[str, Any] = {}
         delivered = await asyncio.wait_for(
             child_mod._drain_inbox_into(handle, live=True, out=out), 10
         )
@@ -847,7 +846,7 @@ async def test_drain_reports_a_deferred_row_with_its_reason(tmp_path: Path) -> N
         # The in-flight admission releases the id without landing the row (the
         # boundary timed out and the daemon spooled it): the next pass delivers.
         handle._command_reservations.reject("r-1")
-        out2: dict = {}
+        out2: dict[str, Any] = {}
         delivered2 = await asyncio.wait_for(
             child_mod._drain_inbox_into(handle, live=True, out=out2), 10
         )

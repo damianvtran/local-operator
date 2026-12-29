@@ -6533,10 +6533,12 @@ async def _watch_live_inbox(handle: object, stop: asyncio.Event) -> None:
                     "live inbox: %d queued row(s) left in place (%s); %s",
                     rows,
                     reason,
-                    f"retrying every {LIVE_INBOX_POLL_S:.2f}s"
-                    if self_waking
-                    else "waiting for the turn to end (unchanged-file recheck "
-                    f"{LIVE_INBOX_RECHECK_S:.0f}s)",
+                    (
+                        f"retrying every {LIVE_INBOX_POLL_S:.2f}s"
+                        if self_waking
+                        else "waiting for the turn to end (unchanged-file recheck "
+                        f"{LIVE_INBOX_RECHECK_S:.0f}s)"
+                    ),
                 )
             elif (
                 self_waking
