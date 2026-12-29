@@ -3795,7 +3795,8 @@ async def list_sessions(
         # contract an older backend's rows carry.
         engine = getattr(request.app.state, "desktop_feed", None)
         stamps = engine.status_stamps() if engine is not None else None
-        page = await host(request).list(
+        pool = host(request)
+        page = await pool.list(
             limit,
             status_stamps=stamps,
             workspace_rest_ids=frozenset(workspace_rest_id),
@@ -3880,6 +3881,35 @@ async def list_sessions(
     encoded = await run_interactive(
         request, _encode_crud_json, _session_list_crud_adapter(), list_result
     )
+    if scope is None and not cursor:
+        # AHEAD-OF-TIME FACADE PREWARM (F3): the sidebar head is the likeliest
+        # next click, so the pool builds the top rows' cold facades in the
+        # background after this response is on its way (bounded LRU, settled
+        # delay — see DesktopSessions.schedule_facade_prewarm). Local rows
+        # only: a peer conversation's facade is a different, network-bound
+        # seam. Best-effort and non-blocking: a scheduler failure or a test
+        # double without the method changes nothing about the listing.
+        candidates = [
+            row["id"]
+            for row in sessions
+            if isinstance(row, dict)
+            and isinstance(row.get("id"), str)
+            and row.get("locality") != "remote"
+            and not row.get("archived")
+            and not row.get("temporary")
+        ]
+        # Only a surface that has actually attached (its desktop feed is
+        # subscribed) warms from a listing: a bare API read leaves no cold
+        # cache writes behind, and the remembered ids activate when the feed
+        # connects (``GET /v1/desktop/events``). Whichever arrives first works.
+        if getattr(request.app.state, "desktop_feed", None) is not None:
+            schedule_prewarm = getattr(pool, "schedule_facade_prewarm", None)
+            if callable(schedule_prewarm) and candidates:
+                schedule_prewarm(candidates)
+        else:
+            remember_listed = getattr(pool, "note_listed_sessions", None)
+            if callable(remember_listed) and candidates:
+                remember_listed(candidates)
     return Response(content=encoded, media_type="application/json")
 
 
@@ -9512,6 +9542,12 @@ async def events(
     except BaseException:
         release_paint()
         raise
+    # LAST-VIEWED recency for the after-detach warm rebuild (F3): a session a
+    # viewer actually opened is the likeliest switch-back target once its
+    # stream ends and the bridge goes idle. Recording must never fail an open.
+    note_viewed = getattr(pool, "note_viewed", None)
+    if callable(note_viewed):
+        note_viewed(session_id)
 
     # The bridge is acquired ABOVE, before any response exists, so that an
     # invalid session or a full subscriber table is a JSON error rather than a
@@ -9786,6 +9822,13 @@ async def desktop_events(request: Request):
     engine = feed(request)
     if len(engine.subscribers) >= SUBSCRIBER_COUNT:
         raise HTTPException(503, _wd.feed_subscriber_limit().envelope())
+    # A desktop surface just attached: if its sidebar list arrived before this
+    # feed (or the pool remembers the last head), arm the bounded F3 prewarm
+    # now. Never builds anything when there are no remembered ids.
+    pool = getattr(request.app.state, "desktop_sessions", None)
+    activate_prewarm = getattr(pool, "activate_listed_facade_prewarm", None)
+    if callable(activate_prewarm):
+        activate_prewarm()
     # Off the loop: the connect floor's store read can wait the contention
     # budget out, and this is the route a client is waiting on (see
     # ``DesktopFeed.subscribe_off_loop``).
