@@ -287,6 +287,7 @@ def test_service_action_uses_each_platforms_own_verbs(monkeypatch) -> None:  # n
     assert fake.calls[-1] == ("restart", install.SYSTEMD_UNIT)
 
     runs: list[tuple[str, ...]] = []
+    monkeypatch.setattr(supervisors, "_on_windows", lambda: False, raising=False)
     monkeypatch.setattr(supervisors, "supervisor", lambda: "schtasks")
     monkeypatch.setattr(supervisors, "task_state", lambda _name: (True, True, "Running"))
     monkeypatch.setattr(
@@ -1530,9 +1531,67 @@ def test_mobile_windows_supervised_pid_and_listening_pids_use_windows_tools(
     win_mobile: FakeWindowsHost,
 ) -> None:
     win_mobile.add_running_daemon(pid=500, cmd_pid=490)
-    win_mobile.netstat_stdout = (
-        "  TCP    127.0.0.1:4098         0.0.0.0:0              LISTENING       500\n"
-    )
+    win_mobile.listener_pids = {500}
 
     assert install._supervised_pid() == 500
     assert install._listening_pids(4098) == {"500"}
+
+
+def test_windows_stop_fails_closed_when_cim_process_query_fails(
+    win_mobile: FakeWindowsHost,
+) -> None:
+    win_mobile.add_running_daemon(pid=500, cmd_pid=490)
+    win_mobile.fail_process_query = True
+
+    result = install.service_action("stop")
+
+    assert result["ok"] is False
+    assert "could not read Windows process table" in _error(result)
+    assert 500 in win_mobile.processes
+
+
+def test_windows_restart_fails_closed_when_cim_process_query_fails(
+    win_mobile: FakeWindowsHost,
+) -> None:
+    win_mobile.add_running_daemon(pid=500, cmd_pid=490)
+    win_mobile.fail_process_query = True
+
+    result = install.service_action("restart")
+
+    assert result["ok"] is False
+    assert "could not read Windows process table" in _error(result)
+    assert "/Run" not in win_mobile.schtasks_verbs
+
+
+def test_windows_uninstall_fails_closed_when_cim_process_query_fails(
+    win_mobile: FakeWindowsHost,
+) -> None:
+    win_mobile.add_running_daemon(pid=500, cmd_pid=490)
+    win_mobile.fail_process_query = True
+
+    result = install.uninstall()
+
+    assert result["ok"] is False
+    assert win_mobile.task_registered is True
+    assert "/Delete" not in win_mobile.schtasks_verbs
+
+
+@pytest.mark.parametrize("status_words", [("Wird ausgeführt", "Bereit"), ("実行中", "スタンバイ")])
+def test_mobile_windows_restart_survives_localized_status_and_running_lag(
+    win_mobile: FakeWindowsHost,
+    status_words: tuple[str, str],
+) -> None:
+    """Michael's German Windows: /End marks CSV Status 'Wird ausgeführt' while
+    numeric State=4 lags; IgnoreNew would eat /Run without numeric State gate."""
+    win_mobile.add_running_daemon(pid=500, cmd_pid=490)
+    win_mobile.status_words = status_words
+    win_mobile.state_lag_s = 1.5
+
+    result = install.service_action("restart")
+
+    assert result["ok"] is True, result
+    assert win_mobile.swallowed_runs == 0
+    assert 500 not in win_mobile.processes
+    assert win_mobile.live_daemon_pids()
+    assert win_mobile.last_task_result != 1
+    assert win_mobile.last_task_result != 0x41306

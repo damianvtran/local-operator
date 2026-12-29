@@ -1246,6 +1246,7 @@ def test_a_refused_registration_is_reported_verbatim(
 
 
 def test_service_action_maps_onto_schtasks(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(supervisors, "_on_windows", lambda: False, raising=False)
     recorded = _task_arm(monkeypatch, tmp_path / "isolated")
 
     assert install.service_action("restart")["ok"] is True

@@ -71,6 +71,14 @@ class FakeWindowsHost:
         self.last_task_result = 0
         self.last_run_time_ms = 1_700_000_000_000
         self.status_word: str | None = None
+        self.status_words: tuple[str, str] = ("Running", "Ready")
+        self.state_lag_s = 0.0
+        self._ended_at: float | None = None
+        self.swallow_run = False
+        self.swallow_once = False
+        self.swallowed_runs = 0
+        self.custom_spawn: list[tuple[str, str, bool]] | None = None
+        self.last_spawned_worker_pids: list[int] = []
         self.run_mode = "healthy"  # healthy | exit_one | never_starts
         self.unkillable_pids: set[int] = set()
         self.exit_delay_s = 0.0
@@ -83,7 +91,16 @@ class FakeWindowsHost:
         self.end_rc_override: int | None = None
         self.end_stderr_override = ""
         self.fail_task_info = False
-        self.netstat_stdout = ""
+        self.fail_process_query = False
+        self.listener_pids: set[int] = set()
+        self.listener_query_fails = False
+        # Localized German netstat output (ABHÖREN instead of LISTENING).
+        self.netstat_stdout = (
+            "Aktive Verbindungen\n\n"
+            "  Proto  Lokale Adresse         Remoteadresse          Status          PID\n"
+            "  TCP    127.0.0.1:4098         0.0.0.0:0              ABHÖREN         500\n"
+            "  TCP    127.0.0.1:4099         0.0.0.0:0              ABHÖREN         501\n"
+        )
 
         self.next_pid = 2000
         self.schtasks_calls: list[tuple[str, ...]] = []
@@ -189,9 +206,25 @@ class FakeWindowsHost:
                 self.processes.pop(pid, None)
                 self.log_holders.discard(pid)
 
+    def numeric_state(self) -> int:
+        """TASK_STATE int32 (4=Running, 3=Ready), including post-/End lag."""
+        if not self.task_registered:
+            return 0
+        if (
+            self._ended_at is not None
+            and self.state_lag_s > 0
+            and self.clock.now() - self._ended_at < self.state_lag_s
+        ):
+            return 4
+        return 4 if self.task_running else 3
+
     # -- schtasks seam ------------------------------------------------------
 
     def schtasks(self, *args: str, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        # When used as a unified `runner=`, non-switch args are full Windows
+        # tool argv (PowerShell / taskkill), NOT schtasks switches.
+        if args and not args[0].startswith("/"):
+            return self.run_windows_command(list(args), timeout=float(kwargs.get("timeout", 20.0)))
         self._reap_exited()
         self.schtasks_calls.append(tuple(args))
         verb = args[0]
@@ -203,7 +236,7 @@ class FakeWindowsHost:
             status = (
                 self.status_word
                 if self.status_word is not None
-                else ("Running" if self.task_running else "Ready")
+                else (self.status_words[0] if self.numeric_state() == 4 else self.status_words[1])
             )
             body = '"TaskName","Next Run Time","Status"\n'
             body += f'"\\{self.task_name}","N/A","{status}"\n'
@@ -217,6 +250,7 @@ class FakeWindowsHost:
                 code, msg = self.end_error_when_idle
                 return _done(args, code, "", msg)
             self.task_running = False
+            self._ended_at = self.clock.now()
             # Real schtasks /End stops the tracked cmd.exe wrapper and sets
             # LastTaskResult=SCHED_S_TASK_TERMINATED (0x41306), leaving the
             # child python.exe orphaned and still holding mobile.log open.
@@ -228,14 +262,25 @@ class FakeWindowsHost:
         if verb == "/Run":
             if not self.task_registered:
                 return _done(args, 1, "", "FEHLER: Aufgabe nicht gefunden.")
+            if self.swallow_once:
+                self.swallow_once = False
+                self.swallowed_runs += 1
+                return _done(args, 0, "ERFOLGREICH (IgnoreNew)", "")
+            if self.swallow_run or self.numeric_state() == 4:
+                # IgnoreNew swallows /Run on a task still marked Running: rc=0,
+                # LastRunTime and LastTaskResult unchanged, no process started.
+                self.swallowed_runs += 1
+                return _done(args, 0, "ERFOLGREICH (bereits ausgefuehrt)", "")
             self.old_alive_at_run.append(bool(self.tracked_old_pids & set(self.processes)))
             self.last_run_time_ms += 1_000
+            self._ended_at = None
             if self.run_mode == "exit_one":
                 self.last_task_result = 1
                 self.task_running = False
                 return _done(args, 0)
             if self.run_mode == "never_starts":
                 self.task_running = False
+                self.last_task_result = 0x41303
                 return _done(args, 0)
             # healthy mode, but ONLY if the old child released the log handle:
             # cmd.exe's `>>` redirect fails with exit code 1 when mobile.log is
@@ -244,18 +289,28 @@ class FakeWindowsHost:
                 self.last_task_result = 1
                 self.task_running = False
                 return _done(args, 0)
-            python_pid = self.next_pid
-            cmd_pid = python_pid - 1
-            self.next_pid += 10
-            self.add_process(
-                python_pid,
-                self.exe_name,
-                self.daemon_cmdline(),
-                parent=cmd_pid,
-                holds_log=self.uses_log,
-            )
-            if self.uses_log:
-                self.add_process(cmd_pid, "cmd.exe", self.wrapper_cmdline(), parent=4)
+            self.last_spawned_worker_pids = []
+            if self.custom_spawn is not None:
+                for name, cmdline, holds_log in self.custom_spawn:
+                    pid = self.next_pid
+                    self.next_pid += 1
+                    self.add_process(pid, name, cmdline, parent=4, holds_log=holds_log)
+                    if name.lower() != "cmd.exe":
+                        self.last_spawned_worker_pids.append(pid)
+            else:
+                python_pid = self.next_pid
+                cmd_pid = python_pid - 1
+                self.next_pid += 10
+                self.add_process(
+                    python_pid,
+                    self.exe_name,
+                    self.daemon_cmdline(),
+                    parent=cmd_pid,
+                    holds_log=self.uses_log,
+                )
+                self.last_spawned_worker_pids.append(python_pid)
+                if self.uses_log:
+                    self.add_process(cmd_pid, "cmd.exe", self.wrapper_cmdline(), parent=4)
             self.task_running = True
             self.last_task_result = 0x41301
             return _done(args, 0, "ERFOLGREICH", "")
@@ -272,7 +327,11 @@ class FakeWindowsHost:
     # -- Windows tools seam (PowerShell CIM + taskkill + netstat) ------------
 
     def run_windows_command(
-        self, argv: Sequence[str], timeout: float = 20.0
+        self,
+        argv: Sequence[str],
+        timeout: float = 20.0,
+        *,
+        runner: Any = None,
     ) -> subprocess.CompletedProcess[str]:
         self._reap_exited()
         argv = list(argv)
@@ -304,15 +363,22 @@ class FakeWindowsHost:
         # PowerShell
         script = argv[-1]
         if "Win32_Process" in script:
+            if self.fail_process_query:
+                return _done(argv, 1, "", "Get-CimInstance : Zugriff verweigert")
             # Return the full table (a superset of real PowerShell's filtered
             # fetch): Python's _matches_identity must do the real filtering.
             return _done(argv, 0, json.dumps(list(self.processes.values())), "")
+        if "Get-NetTCPConnection" in script:
+            if self.listener_query_fails:
+                return _done(argv, 1, "", "Get-NetTCPConnection : Zugriff verweigert")
+            rows = [{"OwningProcess": pid} for pid in sorted(self.listener_pids)]
+            return _done(argv, 0, json.dumps(rows), "")
         if "Get-ScheduledTaskInfo" in script:
             if not self.task_registered or self.fail_task_info:
                 return _done(argv, 1, "", "CIM query failed")
             payload = {
                 "LastTaskResult": self.last_task_result,
-                "State": 4 if self.task_running else 3,
+                "State": self.numeric_state(),
                 "LastRunTimeMs": self.last_run_time_ms,
             }
             return _done(argv, 0, json.dumps(payload), "")

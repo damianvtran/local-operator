@@ -34,6 +34,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -42,7 +43,7 @@ import pytest
 from local_operator import launchd, procname, supervisors
 from local_operator.team_bridge.connector import install
 from local_operator.team_bridge.store import OwnerReceipt, OwnerSnapshot, Store
-from tests.unit.schtasks_fake import FakeWindowsHost
+from tests.unit.schtasks_fake import FakeClock, FakeWindowsHost
 
 OWNER = OwnerSnapshot(
     credential_id=1,
@@ -108,7 +109,15 @@ class FakeSystemctl:
 
 
 class FakeSchtasks:
-    """One in-memory Task Scheduler task with the verbs the installer uses.
+    """One in-memory Windows task + process world behind ``install._schtasks``.
+
+    ``install._schtasks`` is the ONE runner seam for every external Windows
+    command our task helpers make: ``schtasks`` switches (``args[0]`` starts
+    with ``"/"``) are recorded in ``self.calls`` and mutate task state, while
+    full helper-tool argv (``powershell.exe`` / ``taskkill.exe``) is recorded in
+    ``self.os_calls`` and answered from the same simulated process table.
+    No test using this fake can ever reach real ``schtasks`` or PowerShell,
+    whether it runs on macOS/Linux or on ``windows-latest``.
 
     The ``/Query`` body is the real ``/FO CSV`` shape ``supervisors.task_state``
     parses by POSITION (header row, then a row whose first field starts with
@@ -117,17 +126,79 @@ class FakeSchtasks:
 
     def __init__(self) -> None:
         self.registered = False
-        self.running = False
+        self._running = False
         self.xml: str | None = None
         self.calls: list[tuple[str, ...]] = []
+        self.os_calls: list[tuple[str, ...]] = []
+        self.processes: dict[int, dict[str, Any]] = {}
+        self.next_pid = 700
+        self.last_task_result = 0
+        self.last_run_time_ms = 1_700_000_000_000
+        self.deny_kill = False
+
+    @property
+    def running(self) -> bool:
+        return self._running
+
+    @running.setter
+    def running(self, value: bool) -> None:
+        self._running = value
+        if not value:
+            # Setting the task idle in a test means no daemon process either.
+            self.processes.clear()
+
+    def _worker_cmdline(self) -> str:
+        import re
+
+        xml = self.xml or ""
+        m = re.search(r"<Arguments>(.*?)</Arguments>", xml, re.S)
+        fallback = f"-m {install.MODULE} --config-dir {Path.home() / '.local-operator'}"
+        args = m.group(1) if m else fallback
+        return f'"C:\\Python312\\pythonw.exe" {args}'
+
+    def _os_tool(self, args: tuple[str, ...]) -> subprocess.CompletedProcess[str]:
+        image = args[0].replace("\\", "/").rsplit("/", 1)[-1].lower()
+        if image == "taskkill.exe":
+            pid = int(args[args.index("/PID") + 1])
+            if self.deny_kill:
+                return _done(args, 1, "", "ERROR: Access is denied.")
+            if pid not in self.processes:
+                return _done(args, 128)
+            self.processes.pop(pid, None)
+            return _done(args, 0)
+        script = args[-1] if args else ""
+        if "Win32_Process" in script:
+            return _done(args, 0, json.dumps(list(self.processes.values())))
+        if "Get-NetTCPConnection" in script:
+            return _done(args, 0, "[]")
+        if "Get-ScheduledTaskInfo" in script:
+            if not self.registered:
+                return _done(args, 1, "", "task not registered")
+            return _done(
+                args,
+                0,
+                json.dumps(
+                    {
+                        "LastTaskResult": self.last_task_result,
+                        "State": 4 if self._running else 3,
+                        "LastRunTimeMs": self.last_run_time_ms,
+                    }
+                ),
+            )
+        return _done(args, 1, "", f"unexpected tool: {args[0]}")
 
     def __call__(self, *args: str) -> subprocess.CompletedProcess[str]:
+        if args and not args[0].startswith("/"):
+            self.os_calls.append(args)
+            return self._os_tool(args)
         self.calls.append(args)
         verb = args[0]
         if verb == "/Create":
             xml_path = Path(args[args.index("/XML") + 1])
             self.xml = xml_path.read_text(encoding=supervisors.TASK_XML_ENCODING)
             self.registered = True
+            self._running = False
+            self.last_task_result = 0x41303
         elif verb == "/Query":
             if not self.registered:
                 return _done(args, 1, "", "ERROR: The system cannot find the file specified.")
@@ -138,14 +209,30 @@ class FakeSchtasks:
         elif verb == "/Run":
             if not self.registered:
                 return _done(args, 1, "", "ERROR: The system cannot find the file specified.")
-            self.running = True
+            if not self._running:
+                # IgnoreNew: never spawn beside an already-running instance.
+                self._running = True
+                self.last_task_result = 0x41301
+                self.last_run_time_ms += 1_000
+                pid = self.next_pid
+                self.next_pid += 1
+                self.processes[pid] = {
+                    "ProcessId": pid,
+                    "ParentProcessId": 4,
+                    "Name": "pythonw.exe",
+                    "CommandLine": self._worker_cmdline(),
+                }
         elif verb == "/End":
+            # Real /End marks the task instance ended; stop_task must also
+            # verify the worker process is gone via taskkill if it lingers.
             self.running = False
+            self.last_task_result = 0x41306
         elif verb == "/Delete":
             if not self.registered:
                 return _done(args, 1, "", "ERROR: The system cannot find the file specified.")
             self.registered = False
-            self.running = False
+            self._running = False
+            self.processes.clear()
         return _done(args)
 
 
@@ -196,7 +283,14 @@ def windows(user_home, monkeypatch: pytest.MonkeyPatch) -> tuple[FakeSchtasks, P
 
     home, root = user_home
     fake = FakeSchtasks()
+    clock = FakeClock()
     monkeypatch.setattr(install, "_is_windows", lambda: False)  # Simulated lifecycle.
+    # Exercise the REAL Windows task-control code path on every host (including
+    # macOS CI) with all OS commands intercepted by FakeSchtasks -- on native
+    # windows-latest this guarantees zero real PowerShell/taskkill/schtasks runs.
+    monkeypatch.setattr(supervisors, "_on_windows", lambda: True, raising=False)
+    monkeypatch.setattr(time, "sleep", clock.sleep)
+    monkeypatch.setattr(time, "monotonic", clock.now)
     monkeypatch.setattr(supervisors, "supervisor", lambda: supervisors.SCHTASKS)
     monkeypatch.setattr(install, "_ownership_refusal", lambda config_dir: None)
     monkeypatch.setattr(supervisors, "task_scheduler_is_addressable", lambda config_dir: True)
@@ -882,6 +976,8 @@ def test_windows_failed_end_does_not_delete_or_replace_task(windows, monkeypatch
     original = install.task_record_path(root).read_text()
     fake.calls.clear()
 
+    fake.deny_kill = True  # access-denied host refuses taskkill as well as /End
+
     def fail_end(*args):
         if args[0] == "/End":
             return _done(args, 1, err="access denied")
@@ -1051,3 +1147,56 @@ def test_connector_windows_start_healthy_daemon_after_create_is_verified(
 
     assert outcome.code == install.CODE_INSTALLED, outcome
     assert host.live_daemon_pids(), "start must have launched a verified connector process"
+
+
+def test_connector_windows_stop_and_remove_fail_closed_when_cim_unreadable(
+    win_connector: tuple[FakeWindowsHost, Path],
+) -> None:
+    host, store = win_connector
+    record = install.task_record_path(store)
+    record.parent.mkdir(parents=True, exist_ok=True)
+    record.write_text(install.render_task_xml(store), encoding="utf-8")
+    host.add_running_daemon(pid=500, cmd_pid=0)
+    host.fail_process_query = True
+
+    stopped = install._stop_task(store)
+    assert stopped is not None and stopped.code == install.CODE_FAILED
+    assert 500 in host.processes
+
+    removed = install._remove_task(store)
+    assert removed.code == install.CODE_FAILED
+    assert host.task_registered is True
+    assert "/Delete" not in host.schtasks_verbs
+    assert 500 in host.processes
+
+
+def test_windows_connector_runner_seam_never_reaches_real_subprocess(
+    windows, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On windows-latest (or anywhere with _on_windows True), all OS tools go
+    through install._schtasks and zero real subprocess.run calls occur."""
+    fake, _home, root = windows
+    _commit(root)
+
+    def forbidden(*args: object, **kw: object) -> object:
+        raise AssertionError(f"real subprocess.run escaped runner seam: {args}")
+
+    monkeypatch.setattr(subprocess, "run", forbidden)
+    # Also remove the monkeypatched _run_windows_command if any: exercise the
+    # real supervisors._run_windows_command wrapper.
+    real_rwc = supervisors._run_windows_command
+    monkeypatch.setattr(supervisors, "_run_windows_command", real_rwc)
+
+    installed = install.sync_connector_service(root)
+    assert installed.code == install.CODE_INSTALLED, installed
+    listeners = supervisors.windows_listening_pids(4099, runner=install._schtasks)
+    assert listeners == set()
+
+    _set_enabled(root, False)
+    removed = install.sync_connector_service(root)
+    assert removed.code == install.CODE_REMOVED, removed
+    assert not fake.registered
+    # Proof OS tools went through FakeSchtasks (os_calls non-empty) while
+    # schtasks-only `calls` contains only '/' switch verbs.
+    assert fake.os_calls, "PowerShell queries must go through runner seam"
+    assert all(call[0].startswith("/") for call in fake.calls)

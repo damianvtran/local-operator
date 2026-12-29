@@ -21,6 +21,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -910,21 +911,34 @@ def test_shared_helpers_off_windows_do_not_invoke_windows_tools(
     assert calls == [("/End", "/TN", "Some task"), ("/Run", "/TN", "Some task")]
 
 
-def test_windows_listening_pids_parses_netstat_without_lsof(
+def test_windows_listening_pids_uses_locale_invariant_get_net_tcp_connection(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     host = _win_host()
     host.install(monkeypatch)
-    host.netstat_stdout = (
-        "Active Connections\n\n"
-        "  Proto  Local Address          Foreign Address        State           PID\n"
-        "  TCP    127.0.0.1:4098         0.0.0.0:0              LISTENING       4242\n"
-        "  TCP    [::1]:4098             [::]:0                 LISTENING       4242\n"
-        "  TCP    127.0.0.1:40980        0.0.0.0:0              LISTENING       8888\n"
-        "  TCP    127.0.0.1:4098         10.0.0.5:1234          TIME_WAIT       7777\n"
-        "  UDP    0.0.0.0:4098           *:*                                    9999\n"
-    )
-    assert supervisors.windows_listening_pids(4098) == {"4242"}
+    host.listener_pids = {501, 500}
+    assert supervisors.windows_listening_pids(4098) == {"500", "501"}
+    # Must query via PowerShell Get-NetTCPConnection -State Listen (no netstat,
+    # so German ABHOEREN state labels cannot zero out results).
+    assert len(host.windows_commands) >= 1
+    cmd = host.windows_commands[-1]
+    assert "powershell" in cmd[0].lower() and "Get-NetTCPConnection" in cmd[-1]
+    assert "-State Listen" in cmd[-1]
+    assert not any("netstat" in c[0].lower() for c in host.windows_commands)
+
+
+def test_windows_listening_pids_returns_none_on_query_failure_never_empty_set(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    host = _win_host()
+    host.install(monkeypatch)
+    host.listener_pids = {500}
+    host.listener_query_fails = True
+    assert supervisors.windows_listening_pids(4098) is None
+    # Empty listener result (genuine free port) is still set(), distinct from None.
+    host.listener_query_fails = False
+    host.listener_pids = set()
+    assert supervisors.windows_listening_pids(4098) == set()
 
 
 def test_shared_helpers_accept_utf8_bom_from_powershell(
@@ -936,7 +950,9 @@ def test_shared_helpers_accept_utf8_bom_from_powershell(
     host.add_running_daemon(pid=500, cmd_pid=490)
     inner = host.run_windows_command
 
-    def with_bom(argv: list[str], timeout: float = 20.0) -> subprocess.CompletedProcess[str]:
+    def with_bom(
+        argv: list[str], timeout: float = 20.0, *, runner: object = None
+    ) -> subprocess.CompletedProcess[str]:
         result = inner(argv, timeout)
         if "powershell" in argv[0].lower() and result.returncode == 0:
             return subprocess.CompletedProcess(
@@ -954,6 +970,249 @@ def test_shared_helpers_accept_utf8_bom_from_powershell(
     )
     assert outcome.ok is True, outcome.detail
     assert outcome.pids and outcome.pids != (500,)
+
+
+def test_shared_stop_task_fails_closed_when_cim_process_query_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M1: CIM returning None must never be treated as an empty process table."""
+    host = _win_host()
+    host.install(monkeypatch)
+    host.add_running_daemon(pid=500, cmd_pid=490)
+    host.fail_process_query = True
+
+    outcome = supervisors.stop_task(
+        host.task_name,
+        identity=supervisors.TaskDaemonIdentity(module=host.module, port=4098),
+        timeout=2.0,
+        interval=0.25,
+    )
+
+    assert outcome.ok is False
+    assert "could not read Windows process table to verify daemon exit" in outcome.detail
+    assert 500 in host.processes, "must not kill from guesswork when CIM is unreadable"
+    assert host.taskkill_calls == []
+
+
+@pytest.mark.parametrize("status_words", [("Wird ausgeführt", "Bereit"), ("実行中", "スタンバイ")])
+def test_shared_restart_waits_for_numeric_state_despite_localized_csv_status(
+    monkeypatch: pytest.MonkeyPatch,
+    status_words: tuple[str, str],
+) -> None:
+    """M2: German/Japanese CSV Status returns running=None in task_state; numeric
+    State=4 lag (1.5s) + IgnoreNew must NOT cause /Run to be swallowed."""
+    host = _win_host()
+    host.install(monkeypatch)
+    host.add_running_daemon(pid=500, cmd_pid=490)
+    host.status_words = status_words
+    host.state_lag_s = 1.5
+
+    outcome = supervisors.restart_task(
+        host.task_name,
+        identity=supervisors.TaskDaemonIdentity(module=host.module, port=4098),
+        stop_timeout=10.0,
+        start_timeout=10.0,
+        interval=0.2,
+    )
+
+    assert outcome.ok is True, outcome.detail
+    assert outcome.pids and 500 not in outcome.pids
+    assert 500 not in host.processes
+    assert host.swallowed_runs == 0, "IgnoreNew must not swallow /Run after stop_task"
+    assert outcome.pids == tuple(host.last_spawned_worker_pids)
+    assert host.last_task_result == 0x41301
+
+
+def test_shared_stop_task_fails_when_task_info_unreadable_while_registered(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    host = _win_host()
+    host.install(monkeypatch)
+    # No daemon process exists, task registered, task-info query fails: state
+    # unproven -> fail closed at deadline. Once unregistered -> stop succeeds.
+    host.fail_task_info = True
+    outcome = supervisors.stop_task(
+        host.task_name,
+        identity=supervisors.TaskDaemonIdentity(module=host.module, port=4098),
+        timeout=1.5,
+        interval=0.25,
+    )
+    assert outcome.ok is False
+    assert "could not verify Task Scheduler state" in outcome.detail
+
+    host.task_registered = False
+    outcome_unreg = supervisors.stop_task(
+        host.task_name,
+        identity=supervisors.TaskDaemonIdentity(module=host.module, port=4098),
+        timeout=1.5,
+        interval=0.25,
+    )
+    assert outcome_unreg.ok is True, outcome_unreg.detail
+
+
+def test_shared_start_task_retries_a_swallowed_run_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    host = _win_host()
+    host.install(monkeypatch)
+    host.last_task_result = 0x41306  # previous /End termination result
+    host.swallow_once = True
+
+    outcome = supervisors.start_task(
+        host.task_name,
+        identity=supervisors.TaskDaemonIdentity(module=host.module, port=4098),
+        timeout=10.0,
+        interval=0.2,
+    )
+
+    assert outcome.ok is True, outcome.detail
+    assert host.swallowed_runs == 1
+    assert outcome.pids == tuple(host.last_spawned_worker_pids)
+
+
+def test_windows_listening_pids_ignores_localized_netstat_output(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    host = _win_host()
+    host.install(monkeypatch)
+    host.listener_pids = {500, 501}
+    # host.netstat_stdout holds German ABHOEREN rows: netstat must never be used.
+    assert supervisors.windows_listening_pids(4098) == {"500", "501"}
+
+
+def test_patched_schtasks_runner_alone_intercepts_every_os_command(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Patching only supervisors.schtasks must prevent real PowerShell/taskkill."""
+    host = _win_host()
+    host.add_running_daemon(pid=500, cmd_pid=490)
+    monkeypatch.setattr(supervisors, "_on_windows", lambda: True, raising=False)
+    monkeypatch.setattr(supervisors, "schtasks", host.schtasks)
+    monkeypatch.setattr(time, "sleep", host.clock.sleep)
+    monkeypatch.setattr(time, "monotonic", host.clock.now)
+
+    def forbidden_subprocess(*args: object, **kw: object) -> object:
+        raise AssertionError(f"real subprocess.run reached during faked test: {args}")
+
+    monkeypatch.setattr(subprocess, "run", forbidden_subprocess)
+
+    outcome = supervisors.restart_task(
+        host.task_name,
+        identity=supervisors.TaskDaemonIdentity(module=host.module, port=4098),
+        stop_timeout=5.0,
+        start_timeout=5.0,
+        interval=0.2,
+    )
+
+    assert outcome.ok is True, outcome.detail
+    # Fake saw both schtasks switches and PowerShell/taskkill argv through `runner`.
+    assert host.schtasks_verbs == ["/End", "/Run"]
+    assert any("powershell" in c[0].lower() for c in host.windows_commands)
+    assert len(host.taskkill_calls) >= 1
+
+
+@pytest.mark.parametrize("kind", ["mobile", "tunnels", "browser", "connector", "wakes"])
+def test_identity_matches_real_rendered_task_command_lines(
+    kind: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each daemon's TaskDaemonIdentity matches the exact XML task command line,
+    including direct pythonw.exe (no cmd.exe) for connector."""
+    from collections.abc import Callable
+    from functools import partial
+
+    from local_operator.browser_bridge import install as bridge_install
+    from local_operator.mobile import install as mobile_install
+    from local_operator.team_bridge.connector import install as connector_install
+    from local_operator.tunnels import install as tunnel_install
+    from local_operator.wakes import install as wakes_install
+
+    ns = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
+    port = 4098
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(config_dir))
+
+    identity_factory: Callable[[], supervisors.TaskDaemonIdentity]
+    if kind == "mobile":
+        monkeypatch.setattr(mobile_install, "log_path", lambda: tmp_path / "logs" / "mobile.log")
+        monkeypatch.setattr(
+            mobile_install, "task_record_path", lambda: tmp_path / "mobile-task.xml"
+        )
+        xml_text = mobile_install.render_task_xml(port)
+        identity_factory = partial(mobile_install._task_identity, port)
+        host = _win_host(module="local_operator.mobile.service", port=port)
+    elif kind == "tunnels":
+        monkeypatch.setattr(tunnel_install.config, "directory", lambda base=None: tmp_path / "t")
+        xml_text = tunnel_install.render_task_xml(config_dir)
+        identity_factory = tunnel_install._task_identity
+        host = _win_host(module="local_operator.tunnels.service", port=None, uses_log=True)
+    elif kind == "browser":
+        monkeypatch.setattr(bridge_install, "log_path", lambda: tmp_path / "logs" / "b.log")
+        monkeypatch.setattr(bridge_install, "task_record_path", lambda: tmp_path / "b-task.xml")
+        xml_text = bridge_install.render_task_xml(port)
+        identity_factory = partial(bridge_install._task_identity, port)
+        host = _win_host(module="local_operator.browser_bridge.daemon", port=port)
+    elif kind == "connector":
+        image_dir = tmp_path / "bin"
+        image_dir.mkdir()
+        (image_dir / "python.exe").write_bytes(b"")
+        (image_dir / "pythonw.exe").write_bytes(b"")
+        monkeypatch.setattr(connector_install, "_image", lambda: str(image_dir / "python.exe"))
+        xml_text = connector_install.render_task_xml(config_dir)
+        identity_factory = partial(connector_install._task_identity, config_dir)
+        host = _win_host(
+            module="local_operator.team_bridge.connector",
+            port=None,
+            config_dir=config_dir,
+            uses_log=False,
+            windowless=True,
+        )
+    else:
+        xml_text = wakes_install.render_task_xml(config_dir)
+        identity_factory = wakes_install._task_identity
+        host = _win_host(module="local_operator.wakes.supervisor", port=None)
+
+    root = ET.fromstring(xml_text)
+    exec_el = root.find("t:Actions/t:Exec", ns)
+    assert exec_el is not None
+    command = (exec_el.findtext("t:Command", default="", namespaces=ns) or "").strip()
+    arguments = (exec_el.findtext("t:Arguments", default="", namespaces=ns) or "").strip()
+
+    host.install(monkeypatch)
+    custom: list[tuple[str, str, bool]] = []
+    if command.lower().endswith("cmd.exe"):
+        # cmd.exe /c <body>: wrapper holds log too; child python command line is
+        # the segment after the last `&& ` without the `>> "log" 2>&1` redirect.
+        body = arguments[3:].strip()
+        python_segment = body.split(" && ")[-1].split(" >> ")[0].strip()
+        if python_segment.startswith('"'):
+            image_name = python_segment[1:].split('"', 1)[0]
+        else:
+            image_name = python_segment.split()[0]
+        image_name = image_name.replace("/", "\\").rsplit("\\", 1)[-1]
+        custom.append(("cmd.exe", f"{command} {arguments}", True))
+        custom.append((image_name, python_segment, True))
+    else:
+        # Direct interpreter action (connector): <Command> is pythonw.exe.
+        exe_name = command.replace("/", "\\").rsplit("\\", 1)[-1]
+        custom.append((exe_name, f'"{command}" {arguments}', False))
+
+    host.custom_spawn = custom
+    outcome = supervisors.start_task(
+        host.task_name,
+        identity=identity_factory(),
+        timeout=5.0,
+        interval=0.2,
+    )
+
+    assert outcome.ok is True, f"{kind}: {outcome.detail}"
+    assert outcome.pids == tuple(host.last_spawned_worker_pids)
+    assert len(outcome.pids) == 1
+    assert outcome.pids[0] not in {
+        pid for pid, row in host.processes.items() if row["Name"] == "cmd.exe"
+    }
 
 
 def test_task_port_from_record_reads_custom_port_or_default(tmp_path: Path) -> None:

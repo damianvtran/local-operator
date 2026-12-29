@@ -431,12 +431,18 @@ def _systemctl(*args: str) -> subprocess.CompletedProcess[str]:
 
 
 def _schtasks(*args: str) -> subprocess.CompletedProcess[str]:
-    """THE Windows test seam: every ``schtasks`` call goes through here.
+    """THE Windows test seam: every supervisor OS call on Windows goes through here.
 
     Passed as ``runner=`` to ``supervisors.create_task``/``delete_task``/
-    ``task_state`` so those shared helpers address Task Scheduler through it too.
+    ``task_state`` and to the shared ``stop_task``/``start_task`` helpers. Full
+    Windows tool argv (``powershell.exe`` / ``taskkill.exe``) runs directly,
+    while ``schtasks`` switches run through ``schtasks.exe`` -- so a test that
+    patches ``install._schtasks`` intercepts every external command and never
+    reaches real PowerShell, taskkill, or Task Scheduler on a Windows host.
     """
 
+    if args and str(args[0]).lower().endswith(".exe"):
+        return supervisors._run_windows_command(args, timeout=30)
     return supervisors.schtasks(*args, timeout=30)
 
 

@@ -282,6 +282,7 @@ def test_uninstall_deregisters_the_task(monkeypatch: pytest.MonkeyPatch, tmp_pat
 
 def test_the_task_verbs_map_onto_schtasks(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     runs: list[tuple[str, ...]] = []
+    monkeypatch.setattr(supervisors, "_on_windows", lambda: False, raising=False)
     monkeypatch.setattr(supervisors, "supervisor", lambda: "schtasks")
     monkeypatch.setattr(tunnel_install.config, "directory", lambda base=None: tmp_path)
     (tmp_path / "service-task.xml").write_text("<Task/>", encoding="utf-8")

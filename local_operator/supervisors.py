@@ -918,6 +918,11 @@ def schtasks(*args: str, timeout: float = 30) -> subprocess.CompletedProcess[str
     )
 
 
+#: Bound once at import so ``_run_windows_command`` can tell the unpatched
+#: default apart from a test's patched ``supervisors.schtasks`` runner.
+_default_schtasks = schtasks
+
+
 def task_run_args(name: str) -> list[str]:
     return ["/Run", "/TN", name]
 
@@ -1154,13 +1159,28 @@ def _taskkill_exe() -> str:
 
 
 def _run_windows_command(
-    argv: Sequence[str], timeout: float = 20.0
+    argv: Sequence[str],
+    timeout: float = 20.0,
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    """One Windows helper process (PowerShell/taskkill/netstat), windowless.
+    """One Windows helper process (PowerShell/taskkill), windowless.
 
-    Single seam for tests to stand in for Windows binaries; never raises for a
-    missing binary or timeout (callers treat non-zero as an unproven probe).
+    When a caller supplies ``runner`` (a test seam, or connector's ``_schtasks``),
+    OS tool argv is dispatched through that SAME ``runner`` so one patch point
+    intercepts every external command. Only an absent runner or the default
+    ``schtasks`` function itself reaches real ``subprocess.run``.
     """
+    effective = runner
+    if effective is None and schtasks is not _default_schtasks:
+        # A test patched module-level supervisors.schtasks: route helper OS
+        # commands through that patched seam too, never real PowerShell/taskkill.
+        effective = schtasks
+    if effective is not None and effective is not _default_schtasks:
+        try:
+            return effective(*argv)
+        except (OSError, subprocess.SubprocessError) as exc:
+            return subprocess.CompletedProcess(list(argv), 1, "", str(exc))
     flags: dict[str, object] = {}
     if _on_windows():
         flags["creationflags"] = int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
@@ -1200,7 +1220,11 @@ def _recorded_candidate_pids(pid_file: Path | None) -> list[int]:
     return []
 
 
-def _query_windows_processes(identity: TaskDaemonIdentity) -> list[WindowsProcess] | None:
+def _query_windows_processes(
+    identity: TaskDaemonIdentity,
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> list[WindowsProcess] | None:
     """Matching-module and pidfile-nominated processes from CIM; None if unreadable.
 
     Uses ``Get-CimInstance Win32_Process`` with invariant property names and JSON
@@ -1235,6 +1259,7 @@ def _query_windows_processes(identity: TaskDaemonIdentity) -> list[WindowsProces
             script,
         ],
         timeout=15.0,
+        runner=runner,
     )
     if result.returncode != 0:
         return None
@@ -1319,7 +1344,12 @@ def _matches_identity(proc: WindowsProcess, identity: TaskDaemonIdentity) -> boo
     return True
 
 
-def _terminate_windows_pid(pid: int, *, kill_tree: bool) -> bool:
+def _terminate_windows_pid(
+    pid: int,
+    *,
+    kill_tree: bool,
+    runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> bool:
     if pid <= 0 or pid == os.getpid():
         return False
     argv = [_taskkill_exe(), "/PID", str(pid)]
@@ -1328,11 +1358,15 @@ def _terminate_windows_pid(pid: int, *, kill_tree: bool) -> bool:
     argv.append("/F")
     # A pythonw daemon started without a console ignores WM_CLOSE, so /F is what
     # actually stops it; rc is advisory because a concurrent exit yields 128.
-    result = _run_windows_command(argv, timeout=15.0)
+    result = _run_windows_command(argv, timeout=15.0, runner=runner)
     return result.returncode == 0
 
 
-def _query_task_info(name: str) -> _TaskSchedulerInfo | None:
+def _query_task_info(
+    name: str,
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> _TaskSchedulerInfo | None:
     """``LastTaskResult`` / ``State`` / ``LastRunTime`` via CIM cmdlet properties.
 
     ``schtasks /Query /V /FO LIST`` labels ("Last Result:", German "Letztes
@@ -1362,6 +1396,7 @@ def _query_task_info(name: str) -> _TaskSchedulerInfo | None:
             script,
         ],
         timeout=15.0,
+        runner=runner,
     )
     body = (result.stdout or "").lstrip("\ufeff").strip()
     if result.returncode != 0 or not body:
@@ -1476,22 +1511,33 @@ def stop_task(
     last_kill_at: dict[int, float] = {}
     rekill_after = max(0.5, interval * 2)
     while True:
-        procs = _query_windows_processes(identity)
-        matching = [p for p in procs if _matches_identity(p, identity)] if procs is not None else []
-        if matching:
+        procs = _query_windows_processes(identity, runner=run)
+        matching: list[WindowsProcess] = []
+        if procs is not None:
+            matching = [p for p in procs if _matches_identity(p, identity)]
             now = clock()
             for proc in matching:
                 previous = last_kill_at.get(proc.pid)
                 if previous is None or now - previous >= rekill_after:
-                    _terminate_windows_pid(proc.pid, kill_tree=identity.kill_tree)
+                    _terminate_windows_pid(proc.pid, kill_tree=identity.kill_tree, runner=run)
                     last_kill_at[proc.pid] = now
-        else:
-            # No matching daemon process exists in the live CIM table. Confirm
-            # Task Scheduler does not still have the task marked Running (an
-            # IgnoreNew /Run would otherwise be a silent no-op) without relying
-            # on localized status words: only a positive True blocks.
-            _registered, running, _state_detail = task_state(name, runner=run)
-            if running is not True:
+
+        info: _TaskSchedulerInfo | None = None
+        if procs is not None and not matching:
+            # Fail closed (M1): procs is None means the process table could NOT
+            # be read -- absence of evidence is never proof of exit.
+            #
+            # Locale-free numeric State (M2): task_state's Status word returns
+            # None on German "Wird ausgefuehrt" while Task Scheduler still marks
+            # the task Running and IgnoreNew swallows /Run. Only TASK_STATE_
+            # DISABLED (1) or TASK_STATE_READY (3) proves the task idle.
+            info = _query_task_info(name, runner=run)
+            if info is not None and info.state in (1, 3):
+                return TaskActionOutcome(True, "")
+            # Only /Query's exit code (`registered`) is locale-independent:
+            # an unregistered task has no Running flag for IgnoreNew to honour.
+            registered, _running, _qdetail = task_state(name, runner=run)
+            if not registered:
                 return TaskActionOutcome(True, "")
 
         if clock() >= deadline:
@@ -1500,8 +1546,10 @@ def stop_task(
             elif matching:
                 pids = ", ".join(str(p.pid) for p in sorted(matching, key=lambda p: p.pid))
                 reason = f"daemon process(es) still running (pid {pids})"
+            elif info is not None and info.state is not None:
+                reason = f"Task Scheduler still has task in state {info.state} after /End"
             else:
-                reason = "Task Scheduler still reports the task running after /End"
+                reason = "could not verify Task Scheduler state is idle after /End"
             suffix = ""
             if ended is not None and ended.returncode:
                 raw = ((ended.stderr or ended.stdout) or "").strip()
@@ -1546,7 +1594,7 @@ def start_task(
     if windows:
         # Captured BEFORE /Run so LastRunTime/LastTaskResult deltas describe THIS
         # run, not a stale failure from an earlier attempt (e.g. a previous 1).
-        before_info = _query_task_info(name)
+        before_info = _query_task_info(name, runner=run)
 
     try:
         started = run(*task_run_args(name))
@@ -1566,12 +1614,14 @@ def start_task(
         )
 
     excluded = {pid for pid in exclude_pids if pid > 0}
+    started_at = clock()
     deadline = clock() + max(0.0, timeout)
     saw_running = False
+    retried_run = False
     last_info: _TaskSchedulerInfo | None = before_info
 
     while True:
-        procs = _query_windows_processes(identity)
+        procs = _query_windows_processes(identity, runner=run)
         if procs is not None:
             # Only the daemon worker itself (not the transient cmd.exe wrapper)
             # proves Python launched: cmd.exe can still exit 1 right after a
@@ -1590,12 +1640,33 @@ def start_task(
 
         # No live matching daemon yet: consult LastTaskResult (invariant numeric
         # property) to fail fast on a run that already exited non-zero.
-        info = _query_task_info(name)
+        info = _query_task_info(name, runner=run)
         if info is not None:
             last_info = info
             # TASK_STATE_RUNNING = 4 in the taskScheduler schema enum.
             if info.state == 4:
                 saw_running = True
+            # Defense in depth against a swallowed /Run: LastTaskResult is
+            # SCHED_S_TASK_TERMINATED (0x41306) and LastRunTime never advanced,
+            # meaning /Run was ignored (IgnoreNew) rather than run and exited.
+            # Retry /Run ONCE after the scheduler has had time to settle.
+            if (
+                not retried_run
+                and clock() - started_at >= 2.0
+                and clock() < deadline
+                and info.last_task_result == 0x41306
+                and info.last_run_time_ms is not None
+                and before_info is not None
+                and info.last_run_time_ms == before_info.last_run_time_ms
+            ):
+                retried_run = True
+                try:
+                    retry_started = run(*task_run_args(name))
+                except (OSError, subprocess.SubprocessError):
+                    retry_started = None
+                if retry_started is not None and retry_started.returncode == 0:
+                    sleep_fn(max(0.01, interval))
+                    continue
             if (
                 info.last_task_result is not None
                 and not _is_scheduler_success_result(info.last_task_result)
@@ -1658,7 +1729,7 @@ def restart_task(
     """
     pre_pids: tuple[int, ...] = ()
     if _on_windows():
-        pre_procs = _query_windows_processes(identity)
+        pre_procs = _query_windows_processes(identity, runner=runner or schtasks)
         if pre_procs is not None:
             pre_pids = tuple(sorted({p.pid for p in pre_procs if _matches_identity(p, identity)}))
     stopped = stop_task(
@@ -1691,27 +1762,69 @@ def _with_log_hint(message: str, log_hint: str) -> str:
     return text[:400]
 
 
-def windows_listening_pids(port: int) -> set[str] | None:
-    """Pids listening on TCP ``port`` from ``netstat -ano`` on Windows, or None.
+def windows_listening_pids(
+    port: int,
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> set[str] | None:
+    """Pids listening on TCP ``port`` on Windows via ``Get-NetTCPConnection``.
 
-    ``netstat -ano`` columns are positional and ``LISTENING`` is a protocol
-    state keyword rather than a localized label; Windows ships no ``lsof``.
+    Uses PowerShell's ``-State Listen`` parameter binding (language-neutral,
+    unlike ``netstat``'s localized state column which reads ``ABHOEREN`` on
+    German Windows) and numeric ``LocalPort`` / ``OwningProcess`` properties
+    emitted as JSON. Returns ``None`` on query failure -- never ``set()`` on an
+    unreadable probe, which a caller would misread as "the port is free".
     """
-    root = os.environ.get("SystemRoot", r"C:\Windows")
-    netstat = os.path.join(root, "System32", "netstat.exe")
-    result = _run_windows_command([netstat, "-ano"], timeout=10.0)
+    script = (
+        "$OutputEncoding = New-Object System.Text.UTF8Encoding($false); "
+        "[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false); "
+        f"$rows = @(Get-NetTCPConnection -State Listen -ErrorAction Stop | "
+        f"Where-Object {{ $_.LocalPort -eq {int(port)} }} | "
+        "ForEach-Object { [PSCustomObject]@{ "
+        "OwningProcess = [int]$_.OwningProcess } }); "
+        "ConvertTo-Json -InputObject $rows -Compress"
+    )
+    result = _run_windows_command(
+        [
+            _powershell_exe(),
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            script,
+        ],
+        timeout=15.0,
+        runner=runner,
+    )
     if result.returncode != 0:
         return None
+    body = (result.stdout or "").lstrip("\ufeff").strip()
+    if not body:
+        return set()
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return None
+    if isinstance(data, dict):
+        items: list[object] = [data]
+    elif isinstance(data, list):
+        items = data
+    else:
+        return None
     pids: set[str] = set()
-    suffix = f":{int(port)}"
-    for line in (result.stdout or "").splitlines():
-        parts = line.split()
-        if len(parts) < 5 or parts[0].upper() != "TCP":
-            continue
-        if parts[3].upper() != "LISTENING" or not parts[1].endswith(suffix):
-            continue
-        if parts[4].isdigit():
-            pids.add(parts[4])
+    for item in items:
+        if not isinstance(item, dict):
+            return None
+        raw_pid = item.get("OwningProcess")
+        if isinstance(raw_pid, bool) or not isinstance(raw_pid, (int, str)):
+            return None
+        try:
+            pid = int(raw_pid)
+        except ValueError:
+            return None
+        if pid > 0:
+            pids.add(str(pid))
     return pids
 
 
@@ -1720,11 +1833,15 @@ def _is_daemon_worker(proc: WindowsProcess) -> bool:
     return image != "cmd.exe"
 
 
-def daemon_pids(identity: TaskDaemonIdentity) -> tuple[int, ...]:
+def daemon_pids(
+    identity: TaskDaemonIdentity,
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> tuple[int, ...]:
     """Live daemon worker pids matching ``identity`` on Windows (sorted, unique)."""
     if not _on_windows():
         return ()
-    procs = _query_windows_processes(identity)
+    procs = _query_windows_processes(identity, runner=runner)
     if procs is None:
         return ()
     return tuple(

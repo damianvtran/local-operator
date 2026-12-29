@@ -1854,8 +1854,9 @@ def _listening_pids(port: int) -> set[str] | None:
     """The pids listening on ``port``, or ``None`` when this box cannot be asked.
 
     ``lsof`` is the mechanism this repo already uses for exactly this question
-    (``session/runtime/control.py``); on Windows ``netstat -ano`` supplies the
-    same answer without ``lsof``. A machine where neither works answers ``None``,
+    (``session/runtime/control.py``); on Windows ``Get-NetTCPConnection -State
+    Listen`` supplies the same answer without ``lsof`` or localized ``netstat``
+    state labels. A machine where neither works answers ``None``,
     and the caller says what it could not check instead of pretending it did.
     """
     if supervisors._on_windows():
