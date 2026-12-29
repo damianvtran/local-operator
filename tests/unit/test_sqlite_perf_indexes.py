@@ -468,10 +468,12 @@ def test_guard_consent_delete_journal_and_readonly_invariants(tmp_path: Path) ->
     assert not store.path.exists()
 
     # Write open initializes schema in DELETE journal mode with no WAL sidecars.
+    guard_dir = tmp_path / "guard"
     conn = store.connect()
     conn.close()
+    assert store.path.parent == guard_dir
     assert _journal_mode(store.path) == "delete"
-    assert sorted(p.name for p in store.path.parent.iterdir()) == ["consent.sqlite3"]
+    assert sorted(p.name for p in guard_dir.iterdir()) == ["consent.sqlite3"]
 
     # Read-only connection sets query_only=ON, skips DDL/chmod, and refuses mutation.
     with closing(sqlite3.connect(store.path)) as probe:
@@ -484,7 +486,7 @@ def test_guard_consent_delete_journal_and_readonly_invariants(tmp_path: Path) ->
             ro.execute("DELETE FROM prompts")
     finally:
         ro.close()
-    assert sorted(p.name for p in store.path.parent.iterdir()) == ["consent.sqlite3"]
+    assert sorted(p.name for p in guard_dir.iterdir()) == ["consent.sqlite3"]
     with closing(sqlite3.connect(store.path)) as probe:
         assert probe.execute("PRAGMA schema_version").fetchone()[0] == schema_before
 
