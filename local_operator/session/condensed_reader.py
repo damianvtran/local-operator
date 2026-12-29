@@ -141,6 +141,15 @@ _COALESCE_GAP_BYTES = 8 * 1024
 #: and large pre-expanded segments so a multi-thousand-row unsettled turn does
 #: not pread and strip rows that cannot fit within ``max_wire_bytes``.
 _RAW_RUN_BATCH_ROWS: Final = 256
+#: Largest row span of the last companion run the append-prefix hybrid will
+#: re-project (decode every row, rebuild durable records, re-condense) just to
+#: merge an appended suffix. That rebuild costs ~0.1-0.5 ms per row (2-5 s for
+#: the multi-thousand-row active runs real journals carry), while a condensed
+#: page can only ever serve the newest ~256 KiB of wire rows -- a few hundred
+#: rows at most (``CONDENSED_SNAPSHOT_MAX_WIRE_BYTES``). Above this bound the
+#: read bails to the bounded cold tail streaming fallback instead of stalling
+#: the open; the result still requests a background index refresh.
+_APPEND_REPROJECT_MAX_ROWS: Final = 256
 #: Custom ``type:"message"`` cards whose adjacent ts-only re-append may be
 #: witnessed and skipped by :func:`_witness_adjacent_replay_hole`. Only the
 #: shape observed in the field (an inbound peer card persisted twice) is
@@ -2568,6 +2577,18 @@ def _assemble_indexed_page(
                         combined = combined[-limit_turns:]
                     runs = combined
                 else:
+                    # Bounded re-projection: merging the appended suffix into the
+                    # last companion run decodes and re-condenses every row of
+                    # that run (O(rows); seconds on a multi-thousand-row active
+                    # run) even though the page can only serve the newest ~256 KiB
+                    # of rows. Above the row bound, bail out to the bounded cold
+                    # tail streaming fallback (Path 3) and let the flagged index
+                    # refresh republish a fresh companion for the next open.
+                    if (
+                        runs
+                        and runs[-1].last_seq - runs[-1].first_seq + 1 > _APPEND_REPROJECT_MAX_ROWS
+                    ):
+                        raise _CompanionMismatch("append re-projection run exceeds row bound")
                     # Re-project the last companion run together with the appended suffix.
                     seed_entries: list[tuple[int, TranscriptEntry]] = []
                     prefix_runs = runs[:-1] if runs else []
