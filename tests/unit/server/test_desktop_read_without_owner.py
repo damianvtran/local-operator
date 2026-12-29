@@ -358,9 +358,9 @@ async def test_the_events_route_opens_for_a_silent_owner(
         acquired: list[bool] = []
         real_acquire = DesktopSessionBridge.acquire
 
-        async def spy(self: DesktopSessionBridge, *, read: bool = False) -> Any:
+        async def spy(self: DesktopSessionBridge, *, read: bool = False, **kwargs: Any) -> Any:
             acquired.append(read)
-            return await real_acquire(self, read=read)
+            return await real_acquire(self, read=read, **kwargs)
 
         async def no_frames(*args: Any, **kwargs: Any) -> AsyncIterator[dict[str, Any]]:
             if False:  # pragma: no cover — keeps this an async generator
