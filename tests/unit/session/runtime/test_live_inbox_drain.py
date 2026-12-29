@@ -16,8 +16,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import time
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -691,4 +694,167 @@ async def test_watcher_delivers_a_spooled_row_within_the_poll_bound(tmp_path: Pa
         stop.set()
         if watcher is not None:
             await asyncio.wait_for(watcher, 5)
+        await handle.dispose()
+
+
+@pytest.mark.asyncio
+async def test_a_reserved_queued_row_is_repolled_every_tick_and_wakes_when_it_clears(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """2026-12-29 14:19: a queued voice admission sat 18 s behind a reservation.
+
+    The row a ``queued`` receipt promised is left in the file by
+    ``_LeaveQueued`` while the owner's own in-flight admission still holds its
+    ``command_id``. That condition clears WITHOUT the inbox changing, so the
+    watcher must keep polling at ``LIVE_INBOX_POLL_S``; it used to record the
+    unchanged file as idle and skip it for ``LIVE_INBOX_RECHECK_S`` (30 s),
+    which is exactly the window the operator watched the HUD sit in
+    ``Thinking...`` before cancelling.
+    """
+    monkeypatch.setattr(child_mod, "LIVE_INBOX_POLL_S", 0.02)
+    directory = tmp_path / "sess"
+    stream = ScriptedStream([text_turn(f"reply {i}") for i in range(4)])
+    session = build_session(directory, stream)
+    handle = ServingSessionHandle(session, asyncio.get_running_loop(), cwd=str(tmp_path))
+    stop = asyncio.Event()
+    passes = 0
+    real = child_mod._drain_inbox_into
+
+    async def counted(*args, **kwargs):
+        nonlocal passes
+        passes += 1
+        return await real(*args, **kwargs)
+
+    watcher: asyncio.Task[None] | None = None
+    try:
+        # The owner's own admission still holds this command_id mid-flight.
+        assert handle._command_reservations.reserve("q-14-19", kind="prompt")
+        append_inbox(directory, _owner_row("Slack. Go to Slack.", "q-14-19"))
+        caplog.set_level(logging.INFO, logger=child_mod.__name__)
+        monkeypatch.setattr(child_mod, "_drain_inbox_into", counted)
+        watcher = asyncio.create_task(child_mod._watch_live_inbox(handle, stop))
+        # Wait (bounded) until the row has been DEFERRED several times: a fixed
+        # sleep is timing-sensitive on a loaded host (one run saw 1 pass in
+        # 0.4 s). Pre-fix this never reaches 3 — the unchanged-file skip parks
+        # the row after the first pass for LIVE_INBOX_RECHECK_S.
+        deadline = time.monotonic() + 10.0
+        while passes < 3 or not any("left in place (owner_reserved)" in m for m in caplog.messages):
+            assert (
+                time.monotonic() < deadline
+            ), f"a deferred row must be re-polled every tick, got {passes} pass(es)"
+            await asyncio.sleep(0.02)
+        assert [r.command_id for r in peek_inbox(directory)] == ["q-14-19"]
+        # The owner's admission releases the id: the watcher must wake on its
+        # next tick, not after LIVE_INBOX_RECHECK_S.
+        handle._command_reservations.reject("q-14-19")
+        released = time.monotonic()
+        while not _landed(directory, "q-14-19"):
+            assert time.monotonic() - released < 5.0, "the deferred row never woke"
+            await asyncio.sleep(0.02)
+        assert time.monotonic() - released < 2.0
+        await asyncio.wait_for(_idle(session, handle), 10)
+        assert any(
+            "live inbox: queued prompt q-14-19 admitted on this runtime" in m
+            for m in caplog.messages
+        )
+    finally:
+        stop.set()
+        if watcher is not None:
+            await asyncio.wait_for(watcher, 5)
+        await handle.dispose()
+
+
+@pytest.mark.asyncio
+async def test_a_turn_held_row_keeps_the_unchanged_file_skip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Review MAJOR 2: only ``owner_reserved`` clears the unchanged-file skip.
+
+    A prompt held behind a TURN is already woken by ``turn_ended`` voiding the
+    skip, so the watcher must NOT re-claim it every tick for the life of the
+    turn (claim + reader/writer locks + read + settle per tick, PR #3447 m1),
+    and an ordinary queued-during-a-turn wait must not warn: it logs once at
+    INFO. ``LIVE_INBOX_DEFER_WARN_S`` is shrunk far below the wait on purpose —
+    the skip means the deferred branch is never re-entered to warn.
+    """
+    monkeypatch.setattr(child_mod, "LIVE_INBOX_POLL_S", 0.02)
+    monkeypatch.setattr(child_mod, "LIVE_INBOX_DEFER_WARN_S", 0.05)
+    session, handle, stream = await _deliver_a_job_result_and_hold_it(tmp_path)
+    passes = 0
+    real = child_mod._drain_inbox_into
+
+    async def counted(*args, **kwargs):
+        nonlocal passes
+        passes += 1
+        return await real(*args, **kwargs)
+
+    stop = asyncio.Event()
+    watcher: asyncio.Task[None] | None = None
+    caplog.set_level(logging.INFO, logger=child_mod.__name__)
+    try:
+        append_inbox(tmp_path / "sess", _owner_row("queued while busy", "turn-1"))
+        monkeypatch.setattr(child_mod, "_drain_inbox_into", counted)
+        watcher = asyncio.create_task(child_mod._watch_live_inbox(handle, stop))
+        deadline = time.monotonic() + 10.0
+        while not any("left in place (turn_in_flight)" in m for m in caplog.messages):
+            assert time.monotonic() < deadline, "the turn-held deferral was never logged"
+            await asyncio.sleep(0.02)
+        await asyncio.sleep(0.5)  # ~25 poll ticks with the skip holding
+        assert passes == 1, f"a turn-held row must stay under the skip, got {passes} pass(es)"
+        own_warnings = [
+            record
+            for record in caplog.records
+            if record.name == child_mod.__name__ and record.levelno >= logging.WARNING
+        ]
+        assert not own_warnings, (
+            "an ordinary queued-during-a-turn wait must not warn: "
+            f"{[r.getMessage() for r in own_warnings]}"
+        )
+        stream.release.set()
+        deadline = time.monotonic() + 10.0
+        while not _landed(tmp_path / "sess", "turn-1"):
+            assert time.monotonic() < deadline, "the row never woke after the turn ended"
+            await asyncio.sleep(0.02)
+        await asyncio.wait_for(_idle(session, handle), 10)
+        assert peek_inbox(tmp_path / "sess") == []
+    finally:
+        stop.set()
+        stream.release.set()
+        if watcher is not None:
+            await asyncio.wait_for(watcher, 5)
+        await handle.dispose()
+
+
+@pytest.mark.asyncio
+async def test_drain_reports_a_deferred_row_with_its_reason(tmp_path: Path) -> None:
+    """``out`` tells a deferred row (owner still holds the id) from an idle inbox."""
+    directory = tmp_path / "sess"
+    stream = ScriptedStream([text_turn(f"reply {i}") for i in range(4)])
+    session = build_session(directory, stream)
+    handle = ServingSessionHandle(session, asyncio.get_running_loop(), cwd=str(tmp_path))
+    try:
+        assert handle._command_reservations.reserve("r-1", kind="prompt")
+        append_inbox(directory, _owner_row("reserved words", "r-1"))
+        out: dict[str, Any] = {}
+        delivered = await asyncio.wait_for(
+            child_mod._drain_inbox_into(handle, live=True, out=out), 10
+        )
+        assert delivered == 0
+        assert out.get("deferred") == 1
+        assert out.get("deferred_reason") == "owner_reserved"
+        assert [r.command_id for r in peek_inbox(directory)] == ["r-1"]
+        # The in-flight admission releases the id without landing the row (the
+        # boundary timed out and the daemon spooled it): the next pass delivers.
+        handle._command_reservations.reject("r-1")
+        out2: dict[str, Any] = {}
+        delivered2 = await asyncio.wait_for(
+            child_mod._drain_inbox_into(handle, live=True, out=out2), 10
+        )
+        assert delivered2 == 1
+        assert not out2.get("deferred")
+        await asyncio.wait_for(_idle(session, handle), 10)
+        assert _landed(directory, "r-1")
+        assert peek_inbox(directory) == []
+        assert _user_rows(directory, "reserved words") == 1
+    finally:
         await handle.dispose()
