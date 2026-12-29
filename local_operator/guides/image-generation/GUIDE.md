@@ -11,6 +11,22 @@ result to the session. You do not save files or
 move bytes around: the harness registers each image in the session's
 attachment store, surfaces render it, and the caption carries the digests.
 
+## Desktop backgrounds
+
+When the user wants a new background, offer to use a picture in this chat
+or generate a candidate. Agree on the brief before generating. Show the
+result and let the user choose the image before proposing a placement.
+Use the chosen image's attachment digest from this conversation, for example
+`setting(op="propose", key="desktop.background", value={"attachment":"<32 lower-case hex digits>","target":"both","opacity":20})`.
+Targets are `sidebar`, `newChat`, `chat` (active chats) and `both` (both chat
+screens). Opacity is a whole percentage from 0 to 100. Start low behind
+text and let the user compare themes in the preview.
+
+A pending result creates a preview in a compatible desktop app. The user
+applies it there. Never claim that the proposal changed a setting or that
+a reply in chat applied it. On an older client, direct the user to update
+or choose the image in Appearance settings.
+
 ## Which provider runs
 
 The harness walks providers in a fixed, append-only order and uses the
