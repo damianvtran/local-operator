@@ -158,6 +158,10 @@ _RAW_RUN_BATCH_ROWS: Final = 256
 #: ``CONDENSED_HISTORY_MAX_WIRE_BYTES`` = 4 MiB) keep the inline re-projection
 #: so their richer collapsed page is unchanged.
 _APPEND_REPROJECT_MAX_ROWS: Final = 256
+#: Newest-first item batch size for the deferred tail-suffix cost walk: bounds
+#: the pread/strip/segment-wire work spent proving a giant settled run already
+#: fills the remaining page wire budget (``_settled_run_tail_cost``).
+_TAIL_COST_BATCH_ITEMS: Final = 64
 #: Wall-clock budget for the append-prefix row-bound bailout's streaming read:
 #: unbounded on purpose. A wall-clock stop makes identical reads return
 #: different pages (entries / has_more / next_before_id vary with host speed);
@@ -2307,7 +2311,8 @@ def _settled_run_tail_cost(
     diff_bindings: bool,
     journal_order: bool,
     strip_memo: StripMemo,
-) -> int:
+    budget: int | None = None,
+) -> tuple[int, CondensedRunSummary | None]:
     """Conservative wire cost of one settled run for the tail-budget short-circuit.
 
     Mirrors the plain tail projection in :func:`_assemble_indexed_page` (no
@@ -2317,69 +2322,150 @@ def _settled_run_tail_cost(
     ``invocation_start`` stamp can only add bytes. If the newest runs' bound
     already reaches ``max_wire_bytes`` the older deferred runs cannot enter the
     page, so they need never be decoded, pread or stripped.
+
+    With ``budget`` set the walk runs NEWEST ITEM FIRST and stops as soon as the
+    accumulated bound reaches it: ``_bound_condensed_page`` also walks items
+    newest-first and rejects the first item the remaining budget cannot fit, so
+    once this run's newest items alone reach ``budget`` every older item of the
+    run is trimmed before it can be pread, stripped or segment-wired. Returns
+    ``(cost, trimmed_run)`` where ``trimmed_run`` keeps only those newest items
+    (``None`` when the whole run stayed under ``budget``: the eager shape). The
+    cut is only taken when no item id outgrows the page envelope's 64-byte
+    ``next_before_id`` reservation, so the trimmed page stays byte-identical.
     """
     vis_seqs = set(run.visible_seqs_by_turn)
     if display_mode == "by-response":
         vis_seqs.update(run.narration_seqs)
+    vis_list = sorted(vis_seqs)
     segs = (
         run.segments_by_response
         if (display_mode == "by-response" and run.segments_by_response is not None)
         else run.segments_by_turn
     )
-    needed: set[int] = set(vis_seqs)
-    for seg in segs:
-        needed.update(seg.media_seqs)
     node_ranges.update(fetch_ranges([run]))
-    missing = [
-        s for s in needed if s < covered_rows and s not in appended_entries and s not in node_ranges
-    ]
-    if missing:
-        node_ranges.update(
-            _fetch_seq_range_from_store(
-                root,
-                sid,
-                resident_index,
-                journal,
-                min(missing),
-                max(missing),
-                covered_end=covered_end,
-                live_inode=live_inode,
-                existing_ranges=node_ranges,
+    # Exact item order of ``_bound_condensed_page``: by seq, entry before a
+    # same-seq segment, segments in summary order. Newest-first is reversed.
+    items: list[tuple[int, int, int]] = [(s, 0, s) for s in vis_list]
+    for seg_idx, seg in enumerate(segs):
+        seg_first = seg.first_seq if seg.first_seq is not None else run.first_seq
+        items.append((seg_first, 1, seg_idx))
+    items.sort(key=lambda it: (it[0], it[1], it[2] if it[1] else 0))
+
+    trim_enabled = budget is not None
+    if trim_enabled and items:
+        # ``_bound_condensed_page`` reserves ``max(64, longest item id)`` bytes
+        # for ``next_before_id``. Trimming may only shorten that reserve when no
+        # dropped (or kept) item id outgrows the 64-byte floor.
+        max_id_wire = 0
+        for s in vis_list:
+            if s in appended_entries:
+                eid = str(appended_entries[s].id)
+            else:
+                rng = node_ranges.get(s)
+                eid = str(rng[0]) if rng is not None else ""
+            max_id_wire = max(max_id_wire, wire_size(eid))
+            if max_id_wire > 64:
+                trim_enabled = False
+                break
+        if trim_enabled:
+            for seg in segs:
+                max_id_wire = max(max_id_wire, wire_size(str(seg.span_start_id)))
+                if max_id_wire > 64:
+                    trim_enabled = False
+                    break
+
+    cost = 0
+    hi = len(items) - 1
+    while hi >= 0:
+        lo = max(0, hi - _TAIL_COST_BATCH_ITEMS + 1)
+        chunk_indices = range(hi, lo - 1, -1)  # newest item first
+        entry_seqs = [items[i][2] for i in chunk_indices if items[i][1] == 0]
+        chunk_segs = [segs[items[i][2]] for i in chunk_indices if items[i][1] == 1]
+        needed: set[int] = set(entry_seqs)
+        for seg in chunk_segs:
+            needed.update(seg.media_seqs)
+        missing = [
+            s
+            for s in needed
+            if s < covered_rows and s not in appended_entries and s not in node_ranges
+        ]
+        if missing:
+            node_ranges.update(
+                _fetch_seq_range_from_store(
+                    root,
+                    sid,
+                    resident_index,
+                    journal,
+                    min(missing),
+                    max(missing),
+                    covered_end=covered_end,
+                    live_inode=live_inode,
+                    existing_ranges=node_ranges,
+                )
             )
-        )
-    ranges_to_pread: dict[int, tuple[str, int, int]] = {}
-    for s in needed:
-        if s in appended_entries or s >= covered_rows:
-            continue
-        rng = node_ranges.get(s)
-        if rng is None:
-            raise _CompanionMismatch(f"missing byte range for seq {s}")
-        ranges_to_pread[s] = rng
-    raw_by_seq: dict[int, TranscriptEntry] = dict(appended_entries)
-    if ranges_to_pread:
-        raw_by_seq.update(
-            _pread_entries_by_seq(
-                journal, ranges_to_pread, expected_inode=live_inode, file_size=live_size
+        ranges_to_pread: dict[int, tuple[str, int, int]] = {}
+        for s in needed:
+            if s in appended_entries or s >= covered_rows:
+                continue
+            rng = node_ranges.get(s)
+            if rng is None:
+                raise _CompanionMismatch(f"missing byte range for seq {s}")
+            ranges_to_pread[s] = rng
+        raw_by_seq: dict[int, TranscriptEntry] = {
+            s: appended_entries[s] for s in needed if s in appended_entries
+        }
+        if ranges_to_pread:
+            raw_by_seq.update(
+                _pread_entries_by_seq(
+                    journal, ranges_to_pread, expected_inode=live_inode, file_size=live_size
+                )
             )
+        pairs: list[tuple[int | None, TranscriptEntry]] = [
+            (s, raw_by_seq[s]) for s in sorted(entry_seqs) if s in raw_by_seq
+        ]
+        rows, _raw, row_seqs = _strip_and_clip_entries(
+            pairs,
+            session_id=session_id,
+            journal_order=journal_order,
+            clip_reason="open_frame_cap",
+            memo=strip_memo,
         )
-    pairs: list[tuple[int | None, TranscriptEntry]] = []
-    for s in sorted(vis_seqs):
-        entry = raw_by_seq.get(s)
-        if entry is not None:
-            pairs.append((s, entry))
-    entries, _raw, _seqs = _strip_and_clip_entries(
-        pairs,
-        session_id=session_id,
-        journal_order=journal_order,
-        clip_reason="open_frame_cap",
-        memo=strip_memo,
-    )
-    cost = sum(_entry_wire_size(row, strip_memo) + 1 for row in entries)
-    for seg in segs:
-        wire_seg = _segment_to_wire(seg, raw_by_seq, hide_cross_session=False, include_seqs=True)
-        if wire_seg is not None:
-            cost += wire_size(wire_seg) + 1
-    return cost
+        row_by_seq = dict(zip(row_seqs, rows, strict=True))
+        for i in chunk_indices:
+            seq, kind, ref = items[i]
+            if kind == 0:
+                row = row_by_seq.get(seq)
+                if row is not None:
+                    cost += _entry_wire_size(row, strip_memo) + 1
+            else:
+                wire_seg = _segment_to_wire(
+                    segs[ref], raw_by_seq, hide_cross_session=False, include_seqs=True
+                )
+                if wire_seg is not None:
+                    cost += wire_size(wire_seg) + 1
+            if trim_enabled and budget is not None and cost >= budget:
+                kept = items[i:]
+                kept_entry_seqs = {it[2] for it in kept if it[1] == 0}
+                kept_seg_indices = {it[2] for it in kept if it[1] == 1}
+                trimmed_segs = tuple(
+                    seg for seg_idx, seg in enumerate(segs) if seg_idx in kept_seg_indices
+                )
+                fields: dict[str, Any] = {
+                    "visible_seqs_by_turn": tuple(
+                        s for s in run.visible_seqs_by_turn if s in kept_entry_seqs
+                    ),
+                    "narration_seqs": tuple(s for s in run.narration_seqs if s in kept_entry_seqs),
+                    "cross_session_visible_seqs": tuple(
+                        s for s in run.cross_session_visible_seqs if s in kept_entry_seqs
+                    ),
+                }
+                if display_mode == "by-response" and run.segments_by_response is not None:
+                    fields["segments_by_response"] = trimmed_segs
+                else:
+                    fields["segments_by_turn"] = trimmed_segs
+                return cost, replace(run, **fields)
+        hi = lo - 1
+    return cost, None
 
 
 def _materialize_deferred_tail_suffix(
@@ -2408,19 +2494,25 @@ def _materialize_deferred_tail_suffix(
     Decodes deferred runs newest-first and stops as soon as the lower-bound item
     cost of the kept suffix reaches ``remaining_bytes`` (the page budget left
     after the newest raw run): every older run is then guaranteed to be trimmed
-    by :func:`_bound_condensed_page`. Returns ``(selected_runs_ascending,
-    skipped_older)``, or ``None`` when the deferred rows are not all settled and
-    the caller must take the ordinary eager materialization.
+    by :func:`_bound_condensed_page`. The run whose items cross that budget is
+    also trimmed to its newest items on the same walk, so a giant settled run
+    behind a small unsettled tail is never pread, stripped or projected in full
+    for a page that keeps only its newest suffix. Returns ``(selected_runs_
+    ascending, skipped_older)`` where ``skipped_older`` is true when older runs
+    or older rows of the crossing run were skipped, or ``None`` when the deferred
+    rows are not all settled and the caller must take the ordinary eager
+    materialization.
     """
     decoded: list[CondensedRunSummary] = []
     accumulated = 0
+    trimmed_any = False
     try:
         with index_read_model.deferred_run_range_reader(deferred) as fetch_ranges:
             for _pos, blob in reversed(deferred.rows):
                 run = index_read_model.decode_deferred_run(blob)
                 if not run.settled:
                     return None
-                accumulated += _settled_run_tail_cost(
+                cost, trimmed = _settled_run_tail_cost(
                     run,
                     fetch_ranges=fetch_ranges,
                     journal=journal,
@@ -2439,7 +2531,12 @@ def _materialize_deferred_tail_suffix(
                     diff_bindings=diff_bindings,
                     journal_order=journal_order,
                     strip_memo=strip_memo,
+                    budget=max(1, remaining_bytes - accumulated),
                 )
+                accumulated += cost
+                if trimmed is not None:
+                    run = trimmed
+                    trimmed_any = True
                 decoded.append(run)
                 if accumulated >= remaining_bytes:
                     break
@@ -2450,7 +2547,7 @@ def _materialize_deferred_tail_suffix(
     except Exception as exc:  # noqa: BLE001 — same route as an eager select error
         raise _DeferredSelectFailed(str(exc)) from exc
     selected = list(reversed(decoded))
-    return selected, len(selected) < len(deferred.rows)
+    return selected, trimmed_any or len(selected) < len(deferred.rows)
 
 
 def _assemble_indexed_page(
