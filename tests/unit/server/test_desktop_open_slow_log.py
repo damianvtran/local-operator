@@ -28,6 +28,7 @@ from typing import Any, cast
 import pytest
 from fastapi import FastAPI
 
+from local_operator.server import interaction_timing
 from local_operator.server.routes import desktop_sessions as routes
 from local_operator.server.utils import desktop_sessions as module
 from local_operator.server.utils.desktop_sessions import (
@@ -428,3 +429,159 @@ async def test_a_condensed_open_records_every_history_sub_stage(
         assert fields[name] >= 0.0, (name, fields[name])
     assert fields["preheader_ms"] >= 0.0
     assert fields["history_ms"] >= 0.0
+
+
+def _events_app(tmp_path: Path) -> FastAPI:
+    """A real events route over the test pool, without the auth dependency."""
+    app = _app(tmp_path)
+    app.add_api_route("/v1/desktop/sessions/{session_id}/events", routes.events, methods=["GET"])
+    return app
+
+
+async def _open_over_asgi(
+    app: FastAPI, session_id: str, log_path: Path
+) -> tuple[list[bytes], list[dict[str, Any]]]:
+    """Drive one real ``GET /events`` open through ``InteractionTiming``.
+
+    Returns the SSE body chunks sent and the durable interaction rows written.
+    The stream disconnects only once the open's row is on disk, so the row
+    reflects the painted open on the same ASGI path a desktop client takes.
+    """
+    asgi = interaction_timing.InteractionTiming(app)
+    path = f"/v1/desktop/sessions/{session_id}/events"
+    scope: dict[str, Any] = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode(),
+        "query_string": b"open_frame=1&after_seq=0",
+        "headers": [(b"host", b"127.0.0.1:1111"), (b"accept", b"text/event-stream")],
+        "client": ("127.0.0.1", 12345),
+        "server": ("127.0.0.1", 1111),
+    }
+    snapshot_sent = asyncio.Event()
+    disconnected = asyncio.Event()
+    first_request = True
+    chunks: list[bytes] = []
+
+    async def receive() -> dict[str, Any]:
+        nonlocal first_request
+        if first_request:
+            first_request = False
+            return {"type": "http.request", "body": b"", "more_body": False}
+        await disconnected.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message: Any) -> None:
+        if message["type"] == "http.response.body":
+            body = message.get("body") or b""
+            if body:
+                chunks.append(body)
+            if b'"snapshot"' in body:
+                snapshot_sent.set()
+
+    open_task = asyncio.create_task(asgi(scope, receive, send))
+    snap_wait = asyncio.create_task(snapshot_sent.wait())
+    open_result: Any = None
+    try:
+        done, _ = await asyncio.wait(
+            {snap_wait, open_task}, timeout=10.0, return_when=asyncio.FIRST_COMPLETED
+        )
+        if open_task in done:
+            open_task.result()
+            raise AssertionError("the events stream ended before its first snapshot")
+        assert snapshot_sent.is_set(), "no snapshot frame before timeout"
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            if log_path.exists() and log_path.read_text().strip():
+                break
+            await asyncio.sleep(0.01)
+    finally:
+        snap_wait.cancel()
+        disconnected.set()
+        open_result = (await asyncio.gather(open_task, return_exceptions=True))[0]
+    if isinstance(open_result, BaseException):
+        raise open_result
+    assert log_path.exists() and log_path.read_text().strip(), "no durable interaction row"
+
+    # Flush and close the middleware's writer the way a daemon shutdown does.
+    lifecycle = iter([{"type": "lifespan.startup"}, {"type": "lifespan.shutdown"}])
+
+    async def receive_lifecycle() -> dict[str, Any]:
+        return next(lifecycle, {"type": "lifespan.shutdown"})
+
+    async def send_lifecycle(_message: Any) -> None:
+        return None
+
+    await asgi({"type": "lifespan", "asgi": {"version": "3.0"}}, receive_lifecycle, send_lifecycle)
+    rows = [json.loads(line) for line in log_path.read_text().splitlines() if line]
+    return chunks, rows
+
+
+@pytest.mark.asyncio
+async def test_a_slow_open_stages_land_in_the_durable_interaction_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The [open-slow] breakdown also lands in desktop-interactions.log."""
+    app = _events_app(tmp_path)
+    pool = cast(DesktopSessions, app.state.desktop_sessions)
+    real_wire_state = module._wire_state_of
+
+    def slow_wire_state(capture: Any) -> dict[str, Any]:
+        time.sleep(0.35)
+        return real_wire_state(capture)
+
+    monkeypatch.setattr(module, "_wire_state_of", slow_wire_state)
+    monkeypatch.setattr(interaction_timing, "log_dir", lambda: tmp_path)
+    log_path = tmp_path / interaction_timing.LOG_NAME
+    try:
+        sid = await pool.create(str(tmp_path))
+        with caplog.at_level(logging.WARNING, logger=routes.logger.name):
+            chunks, rows = await _open_over_asgi(app, sid, log_path)
+    finally:
+        await pool.close()
+
+    [line] = _open_slow_lines(caplog)
+    fields = {
+        key: float(value)
+        for key, value in _NUMERIC_FIELD.findall(line.getMessage())
+        if key != "session"
+    }
+    snapshot = next(chunk for chunk in chunks if b'"snapshot"' in chunk)
+    [row] = rows
+    assert row["op"] == "switch" and row["status"] == 200
+    assert set(row) == {"op", "ms", "status", "at", "session"} | _STAGE_FIELDS
+    assert row["session"] == sid
+    assert row["chars"] == len(snapshot.decode())
+    assert fields["chars"] == row["chars"]
+    assert row["open_ms"] > routes.OPEN_SLOW_THRESHOLD_S * 1000.0
+    for name in _STAGE_FIELDS:
+        assert row[name] == pytest.approx(fields[name], abs=1e-9), name
+    for name in _HISTORY_SUBSTAGES:
+        assert row[name] == -1.0, name
+
+
+@pytest.mark.asyncio
+async def test_a_fast_open_leaves_the_durable_interaction_row_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    app = _events_app(tmp_path)
+    pool = cast(DesktopSessions, app.state.desktop_sessions)
+    monkeypatch.setattr(routes, "OPEN_SLOW_THRESHOLD_S", 60.0)
+    monkeypatch.setattr(interaction_timing, "log_dir", lambda: tmp_path)
+    log_path = tmp_path / interaction_timing.LOG_NAME
+    try:
+        sid = await pool.create(str(tmp_path))
+        with caplog.at_level(logging.WARNING, logger=routes.logger.name):
+            chunks, rows = await _open_over_asgi(app, sid, log_path)
+    finally:
+        await pool.close()
+    assert _open_slow_lines(caplog) == []
+    assert any(b'"snapshot"' in chunk for chunk in chunks)
+    [row] = rows
+    assert set(row) == {"op", "ms", "status", "at"}
+    assert row["op"] == "switch" and row["status"] == 200
+    assert row["ms"] >= 0

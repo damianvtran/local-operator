@@ -1,16 +1,19 @@
-"""Local, bounded desktop interaction timings. Never inspect bodies, headers or IDs.
+"""Local, bounded desktop interaction timings. Never inspect bodies or headers.
 
 Time through server acknowledgement (not model work), and through the first
 usable SSE frame (not headers or stream lifetime). A host under load may drop
-diagnostics but must never wait behind its log writes.
+diagnostics but must never wait behind its log writes. The only ID a row can
+carry is the slow open's own session id, beside its stage breakdown.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextvars
+import math
 import time
 from collections import deque
+from collections.abc import Mapping
 from typing import Any
 
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -28,6 +31,7 @@ _ROUTES = {
 }
 _PICK = "local_operator.interaction_pick"
 _PAINT = "local_operator.interaction_paint"
+_FIELDS = "local_operator.interaction_fields"
 
 
 def note_pick(request: Any, kind: str) -> None:
@@ -35,6 +39,32 @@ def note_pick(request: Any, kind: str) -> None:
     scope = getattr(request, "scope", None)
     if scope is not None and kind in ("model", "effort"):
         scope[_PICK] = kind
+
+
+def annotate(scope: Scope | None, fields: Mapping[str, Any]) -> None:
+    """Attach bounded scalar fields to this interaction's durable row.
+
+    The slow-open stage breakdown (``[open-slow]``) rides here so a diagnosis
+    survives when a logging sink loses its reader, without changing the row of
+    any interaction that does not call this. Only finite numbers (rounded to
+    0.1) and short strings are kept: the row is one bounded JSON line written
+    with ``allow_nan=False``, so diagnostics must never break or bloat it.
+    """
+    if scope is None:
+        return
+    clean: dict[str, Any] = {}
+    for key, value in fields.items():
+        if isinstance(value, bool):
+            continue
+        if isinstance(value, int):
+            clean[key] = value
+        elif isinstance(value, float):
+            if math.isfinite(value):
+                clean[key] = round(value, 1)
+        elif isinstance(value, str) and len(value) <= 128:
+            clean[key] = value
+    if clean:
+        scope.setdefault(_FIELDS, {}).update(clean)
 
 
 def painted(scope: Scope | None) -> None:
@@ -64,15 +94,18 @@ class InteractionTiming:
             except OSError:
                 pass  # unavailable diagnostics must not affect the request
 
-    def _record(self, op: str, status: int, start: float) -> None:
-        self._pending.append(
-            {
-                "op": op,
-                "ms": round((time.monotonic() - start) * 1000, 1),
-                "status": status,
-                "at": round(time.time(), 3),
-            }
-        )
+    def _record(
+        self, op: str, status: int, start: float, fields: Mapping[str, Any] | None = None
+    ) -> None:
+        row: dict[str, Any] = {
+            "op": op,
+            "ms": round((time.monotonic() - start) * 1000, 1),
+            "status": status,
+            "at": round(time.time(), 3),
+        }
+        if fields:
+            row.update(fields)
+        self._pending.append(row)
         if self._writer is None or self._writer.done():
             self._writer = asyncio.create_task(self._drain(), context=contextvars.Context())
 
@@ -111,8 +144,9 @@ class InteractionTiming:
             done = True
             route = getattr(scope.get("route"), "path", "")
             op = _ROUTES.get((scope["method"], route)) or scope.get(_PICK)
+            fields = scope.pop(_FIELDS, None)
             if op and status not in (401, 403):
-                self._record(op, status, start)
+                self._record(op, status, start, fields)
 
         if events:
             scope[_PAINT] = finish
