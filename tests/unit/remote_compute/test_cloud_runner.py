@@ -1175,13 +1175,26 @@ def test_gateway_construction_lease_and_connector_lambdas(tmp_path: Path):
     asyncio.run(go())
 
 
+def _fresh_relay_body() -> dict[str, Any]:
+    """A 200 refresh body whose grant is minted when the cell actually runs.
+
+    The grant TTL is relative to mint time by contract, so a block built in the
+    ``parametrize`` list would pin ``expires_at`` to module import: a sharded
+    CI session imports the module long before a late cell executes, the ten
+    minute TTL lapses while the shard is still working, and the contract check
+    "a freshly minted grant expires in the future" turns into a wall-clock
+    race. Hand the test a factory instead and mint the block inside it.
+    """
+    return {"relay": _relay_block()}
+
+
 # -- refresh_grant contract (never None / dict on error, exact status kwarg) -
 
 
 @pytest.mark.parametrize(
     "status,body,raises,exp_status",
     [
-        (200, {"relay": _relay_block()}, False, None),
+        (200, _fresh_relay_body, False, None),
         (200, {"relay": None}, True, 200),
         (200, {}, True, 200),
         (200, {"relay": "not-a-dict"}, True, 200),
@@ -1192,6 +1205,11 @@ def test_gateway_construction_lease_and_connector_lambdas(tmp_path: Path):
     ],
 )
 def test_refresh_grant_contract(status, body, raises, exp_status):
+    # The fresh-grant cell carries a factory, not a literal body: mint it now
+    # so ``expires_at`` is measured against the moment this cell runs.
+    if callable(body):
+        body = body()
+
     class FakeControl:
         async def post(self, endpoint, body_arg=None, timeout=20.0):
             assert endpoint == "connector-refresh"
