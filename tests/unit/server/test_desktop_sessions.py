@@ -45,6 +45,7 @@ from local_operator.session.transcript import (
     TranscriptEntry,
     read_transcript_page,
 )
+from tests.unit.server.answer_outcomes import settled_answer
 
 
 async def _until(predicate: Callable[[], bool], *, why: str, timeout: float = 30.0) -> None:
@@ -8657,16 +8658,20 @@ async def test_the_command_and_answer_routes_carry_pending_refusals(
                 assert body["detail"]["code"] == "operator_authority_required", body
                 assert body["detail"]["text"] == OPERATOR_AUTHORITY_REQUIRED_NOTICE, body
 
-                answer = await client.post(
-                    f"/v1/desktop/sessions/{sid}/answers",
-                    json={
-                        "request_id": "deadbeefdeadbeef",
-                        "approved": True,
-                        # The route compares the answer's epoch with the
-                        # session's, so the refusal is reached only for an answer
-                        # to the CURRENT owner.
-                        "epoch": "epoch-1",
-                    },
+                answer = await settled_answer(
+                    app,
+                    sid,
+                    await client.post(
+                        f"/v1/desktop/sessions/{sid}/answers",
+                        json={
+                            "request_id": "deadbeefdeadbeef",
+                            "approved": True,
+                            # The route compares the answer's epoch with the
+                            # session's, so the refusal is reached only for an answer
+                            # to the CURRENT owner.
+                            "epoch": "epoch-1",
+                        },
+                    ),
                 )
                 # BOTH halves in one request: the card route must not swallow the
                 # refusal as "no longer pending".
@@ -10043,9 +10048,13 @@ async def test_a_queued_ask_answer_is_accepted_without_an_epoch(answers_api) -> 
     client, app = answers_api
     remote = _AskRemote()
     _install_ask_remote(app, remote)
-    result = await client.post(
-        "/v1/desktop/sessions/0123456789ab/answers",
-        json={"ask_id": "a-1", "answers": {"q0": ["yes"]}},
+    result = await settled_answer(
+        app,
+        "0123456789ab",
+        await client.post(
+            "/v1/desktop/sessions/0123456789ab/answers",
+            json={"ask_id": "a-1", "answers": {"q0": ["yes"]}},
+        ),
     )
     assert result.status_code == 200, result.text
     assert result.json()["result"] == {"detail": "answered", "consent_bearing": False}
@@ -10081,9 +10090,13 @@ async def test_the_answer_receipt_reports_consent_bearing_from_the_facade(
     client, app = answers_api
     remote = _ProvingAskRemote(bearing=bearing)
     _install_ask_remote(app, remote)
-    result = await client.post(
-        "/v1/desktop/sessions/0123456789ab/answers",
-        json={"ask_id": "a-1", "answers": {"q0": ["yes"]}},
+    result = await settled_answer(
+        app,
+        "0123456789ab",
+        await client.post(
+            "/v1/desktop/sessions/0123456789ab/answers",
+            json={"ask_id": "a-1", "answers": {"q0": ["yes"]}},
+        ),
     )
     assert result.status_code == 200, result.text
     assert result.json()["result"] == {"detail": "answered", "consent_bearing": bearing}
@@ -10113,9 +10126,13 @@ async def test_a_peer_conversation_answer_is_never_consent_bearing(answers_api) 
     client, app = answers_api
     remote = _ProvingAskRemote(bearing=True)
     _install_ask_remote(app, remote, remote_row=SimpleNamespace(device_id="dev-peer"))
-    result = await client.post(
-        "/v1/desktop/sessions/0123456789ab/answers",
-        json={"ask_id": "a-1", "answers": {"q0": ["yes"]}},
+    result = await settled_answer(
+        app,
+        "0123456789ab",
+        await client.post(
+            "/v1/desktop/sessions/0123456789ab/answers",
+            json={"ask_id": "a-1", "answers": {"q0": ["yes"]}},
+        ),
     )
     assert result.status_code == 200, result.text
     assert result.json()["result"]["consent_bearing"] is False
@@ -10130,8 +10147,12 @@ async def test_a_decline_receipt_never_reports_consent_bearing(answers_api) -> N
     remote = _ProvingAskRemote(bearing=True)
     remote.detail = "declined"
     _install_ask_remote(app, remote)
-    result = await client.post(
-        "/v1/desktop/sessions/0123456789ab/answers", json={"ask_id": "a-1", "decline": True}
+    result = await settled_answer(
+        app,
+        "0123456789ab",
+        await client.post(
+            "/v1/desktop/sessions/0123456789ab/answers", json={"ask_id": "a-1", "decline": True}
+        ),
     )
     assert result.status_code == 200, result.text
     assert result.json()["result"] == {"detail": "declined", "consent_bearing": None}
@@ -10197,9 +10218,13 @@ async def test_consent_bearing_is_the_runtime_stamp_not_the_cap_probe(
     remote = _StampingAskRemote(surface=surface, bearing=bearing)
     remote.detail = "revised" if revise else "answered"
     _install_ask_remote(app, remote)
-    result = await client.post(
-        "/v1/desktop/sessions/0123456789ab/answers",
-        json={"ask_id": "a-1", "answers": {"q0": ["yes"]}, "revise": revise},
+    result = await settled_answer(
+        app,
+        "0123456789ab",
+        await client.post(
+            "/v1/desktop/sessions/0123456789ab/answers",
+            json={"ask_id": "a-1", "answers": {"q0": ["yes"]}, "revise": revise},
+        ),
     )
     assert result.status_code == 200, result.text
     assert result.json()["result"] == {"detail": remote.detail, "consent_bearing": expected}
@@ -10212,9 +10237,13 @@ async def test_a_peer_answer_stamped_desktop_is_still_not_consent_bearing(answer
     client, app = answers_api
     remote = _StampingAskRemote(surface="desktop", bearing=True)
     _install_ask_remote(app, remote, remote_row=SimpleNamespace(device_id="dev-peer"))
-    result = await client.post(
-        "/v1/desktop/sessions/0123456789ab/answers",
-        json={"ask_id": "a-1", "answers": {"q0": ["yes"]}},
+    result = await settled_answer(
+        app,
+        "0123456789ab",
+        await client.post(
+            "/v1/desktop/sessions/0123456789ab/answers",
+            json={"ask_id": "a-1", "answers": {"q0": ["yes"]}},
+        ),
     )
     assert result.status_code == 200, result.text
     assert result.json()["result"]["consent_bearing"] is False
@@ -10228,8 +10257,12 @@ async def test_an_attested_decline_still_reports_no_consent(answers_api) -> None
     remote = _StampingAskRemote(surface="desktop", bearing=True)
     remote.detail = "declined"
     _install_ask_remote(app, remote)
-    result = await client.post(
-        "/v1/desktop/sessions/0123456789ab/answers", json={"ask_id": "a-1", "decline": True}
+    result = await settled_answer(
+        app,
+        "0123456789ab",
+        await client.post(
+            "/v1/desktop/sessions/0123456789ab/answers", json={"ask_id": "a-1", "decline": True}
+        ),
     )
     assert result.status_code == 200, result.text
     assert result.json()["result"] == {"detail": "declined", "consent_bearing": None}
@@ -10250,8 +10283,12 @@ async def test_a_declined_ask_answer_is_accepted(answers_api) -> None:
     client, app = answers_api
     remote = _AskRemote(detail="declined")
     _install_ask_remote(app, remote)
-    result = await client.post(
-        "/v1/desktop/sessions/0123456789ab/answers", json={"ask_id": "a-1", "decline": True}
+    result = await settled_answer(
+        app,
+        "0123456789ab",
+        await client.post(
+            "/v1/desktop/sessions/0123456789ab/answers", json={"ask_id": "a-1", "decline": True}
+        ),
     )
     assert result.status_code == 200, result.text
     assert remote.calls == [("a-1", None, True, False)]
@@ -10274,9 +10311,13 @@ async def test_a_refused_queued_ask_answer_answers_409_with_the_asks_own_sentenc
     remedy that cannot work while the owner is fine and the ask is settled."""
     client, app = answers_api
     _install_ask_remote(app, _AskRemote(refuse_with=refusal))
-    result = await client.post(
-        "/v1/desktop/sessions/0123456789ab/answers",
-        json={"ask_id": "a-1", "answers": {"q0": ["yes"]}},
+    result = await settled_answer(
+        app,
+        "0123456789ab",
+        await client.post(
+            "/v1/desktop/sessions/0123456789ab/answers",
+            json={"ask_id": "a-1", "answers": {"q0": ["yes"]}},
+        ),
     )
     assert result.status_code == 409, result.text
     assert result.json()["detail"] == refusal
@@ -10352,9 +10393,13 @@ async def test_a_cold_open_ask_is_dismissed_without_dialling_anything(answers_ap
     directory = _cold_open_ask(root)
     remote = _AskRemote()
     _install_ask_remote(app, remote)
-    result = await client.post(
-        "/v1/desktop/sessions/0123456789ab/answers",
-        json={"ask_id": "a-1", "dismiss": True, "reason": "answered_in_chat"},
+    result = await settled_answer(
+        app,
+        "0123456789ab",
+        await client.post(
+            "/v1/desktop/sessions/0123456789ab/answers",
+            json={"ask_id": "a-1", "dismiss": True, "reason": "answered_in_chat"},
+        ),
     )
     assert result.status_code == 200, result.text
     assert result.json()["result"] == {"detail": "dismissed", "consent_bearing": None}
@@ -10374,9 +10419,13 @@ async def test_a_live_owner_gets_the_live_dismiss_op(answers_api, monkeypatch) -
     monkeypatch.setattr("local_operator.resume.live_runtime_pid", lambda root, session_id: 4242)
     remote = _AskRemote(detail="dismissed")
     _install_ask_remote(app, remote)
-    result = await client.post(
-        "/v1/desktop/sessions/0123456789ab/answers",
-        json={"ask_id": "a-1", "dismiss": True, "reason": "moot"},
+    result = await settled_answer(
+        app,
+        "0123456789ab",
+        await client.post(
+            "/v1/desktop/sessions/0123456789ab/answers",
+            json={"ask_id": "a-1", "dismiss": True, "reason": "moot"},
+        ),
     )
     assert result.status_code == 200, result.text
     assert result.json()["result"] == {"detail": "dismissed", "consent_bearing": None}
@@ -10391,9 +10440,13 @@ async def test_a_peer_conversation_skips_the_local_cold_door(answers_api) -> Non
     client, app = answers_api
     remote = _AskRemote(detail="dismissed")
     _install_ask_remote(app, remote, remote_row=SimpleNamespace(owner_device="peer-1"))
-    result = await client.post(
-        "/v1/desktop/sessions/0123456789ab/answers",
-        json={"ask_id": "a-1", "dismiss": True},
+    result = await settled_answer(
+        app,
+        "0123456789ab",
+        await client.post(
+            "/v1/desktop/sessions/0123456789ab/answers",
+            json={"ask_id": "a-1", "dismiss": True},
+        ),
     )
     assert result.status_code == 200, result.text
     assert remote.dismissals == [("a-1", "desktop", None)]
@@ -10413,8 +10466,12 @@ async def test_a_door_that_refuses_without_a_sentence_still_answers_409(
     monkeypatch.setattr("local_operator.resume.live_runtime_pid", lambda root, session_id: 4242)
     remote = _AskRemote(silent_refusal=True)
     _install_ask_remote(app, remote)
-    result = await client.post(
-        "/v1/desktop/sessions/0123456789ab/answers", json={"ask_id": "a-1", "dismiss": True}
+    result = await settled_answer(
+        app,
+        "0123456789ab",
+        await client.post(
+            "/v1/desktop/sessions/0123456789ab/answers", json={"ask_id": "a-1", "dismiss": True}
+        ),
     )
     assert result.status_code == 409, result.text
     assert result.json()["detail"] == "the dismissal was refused"
@@ -10427,8 +10484,12 @@ async def test_a_refused_dismissal_answers_409_with_the_asks_own_sentence(answer
     client, app = answers_api
     remote = _AskRemote()
     _install_ask_remote(app, remote)
-    result = await client.post(
-        "/v1/desktop/sessions/0123456789ab/answers", json={"ask_id": "a-nope", "dismiss": True}
+    result = await settled_answer(
+        app,
+        "0123456789ab",
+        await client.post(
+            "/v1/desktop/sessions/0123456789ab/answers", json={"ask_id": "a-nope", "dismiss": True}
+        ),
     )
     assert result.status_code == 409, result.text
     assert "not in this session's queue" in result.json()["detail"]
@@ -10443,8 +10504,12 @@ async def test_a_live_refusal_on_the_dismissal_is_a_409_not_a_503(answers_api, m
     monkeypatch.setattr("local_operator.resume.live_runtime_pid", lambda root, session_id: 4242)
     remote = _AskRemote(refuse_with="you already dismissed this.")
     _install_ask_remote(app, remote)
-    result = await client.post(
-        "/v1/desktop/sessions/0123456789ab/answers", json={"ask_id": "a-1", "dismiss": True}
+    result = await settled_answer(
+        app,
+        "0123456789ab",
+        await client.post(
+            "/v1/desktop/sessions/0123456789ab/answers", json={"ask_id": "a-1", "dismiss": True}
+        ),
     )
     assert result.status_code == 409, result.text
     assert result.json()["detail"] == "you already dismissed this."
@@ -10499,9 +10564,13 @@ async def test_a_revision_reaches_the_runtime_as_its_own_op(answers_api) -> None
     client, app = answers_api
     remote = _AskRemote(detail="revised")
     _install_ask_remote(app, remote)
-    result = await client.post(
-        "/v1/desktop/sessions/0123456789ab/answers",
-        json={"ask_id": "a-1", "answers": {"q0": ["yes"]}, "revise": True},
+    result = await settled_answer(
+        app,
+        "0123456789ab",
+        await client.post(
+            "/v1/desktop/sessions/0123456789ab/answers",
+            json={"ask_id": "a-1", "answers": {"q0": ["yes"]}, "revise": True},
+        ),
     )
     assert result.status_code == 200, result.text
     assert result.json()["result"] == {"detail": "revised", "consent_bearing": False}
@@ -10532,9 +10601,13 @@ async def test_the_gate_body_still_needs_its_epoch(answers_api) -> None:
     remote = _AskRemote()
     remote.frontend_state = SimpleNamespace(epoch="e-new")
     _install_ask_remote(app, remote)
-    result = await client.post(
-        "/v1/desktop/sessions/0123456789ab/answers",
-        json={"epoch": "e-old", "request_id": "r1", "approved": True},
+    result = await settled_answer(
+        app,
+        "0123456789ab",
+        await client.post(
+            "/v1/desktop/sessions/0123456789ab/answers",
+            json={"epoch": "e-old", "request_id": "r1", "approved": True},
+        ),
     )
     assert result.status_code == 409
     assert "earlier session owner" in result.json()["detail"]["text"]
@@ -10786,9 +10859,13 @@ async def test_an_answer_with_images_reaches_the_facade_with_the_flat_list(answe
     remote = _Remote()
     _install_ask_remote(app, remote)
     image = _answer_image()
-    result = await client.post(
-        "/v1/desktop/sessions/0123456789ab/answers",
-        json={"ask_id": "a-1", "answers": {"q0": ["see screenshot"]}, "images": [image]},
+    result = await settled_answer(
+        app,
+        "0123456789ab",
+        await client.post(
+            "/v1/desktop/sessions/0123456789ab/answers",
+            json={"ask_id": "a-1", "answers": {"q0": ["see screenshot"]}, "images": [image]},
+        ),
     )
     assert result.status_code == 200, result.text
     assert seen["images"] == [image]
@@ -10810,9 +10887,13 @@ async def test_a_text_only_answer_calls_the_facade_without_the_images_keyword(an
             return "answered"
 
     _install_ask_remote(app, _Strict())
-    result = await client.post(
-        "/v1/desktop/sessions/0123456789ab/answers",
-        json={"ask_id": "a-1", "answers": {"q0": ["yes"]}},
+    result = await settled_answer(
+        app,
+        "0123456789ab",
+        await client.post(
+            "/v1/desktop/sessions/0123456789ab/answers",
+            json={"ask_id": "a-1", "answers": {"q0": ["yes"]}},
+        ),
     )
     assert result.status_code == 200, result.text
     assert kwargs_seen == [{"ask_id": "a-1"}]
@@ -10901,7 +10982,11 @@ async def test_eight_images_inside_the_body_cap_are_accepted(answers_api) -> Non
         "answers": {"q0": ["x"]},
         "images": [_answer_image(payload=b"\x00" * 60_000)] * 8,
     }
-    result = await client.post("/v1/desktop/sessions/0123456789ab/answers", json=body)
+    result = await settled_answer(
+        app,
+        "0123456789ab",
+        await client.post("/v1/desktop/sessions/0123456789ab/answers", json=body),
+    )
     assert result.status_code == 200, result.text
 
 
@@ -10921,9 +11006,13 @@ async def test_an_image_answer_refused_by_an_old_owner_is_a_409_with_the_sentenc
             raise ValueError(ASK_ATTACHMENTS_UNSUPPORTED)
 
     _install_ask_remote(app, _Old())
-    result = await client.post(
-        "/v1/desktop/sessions/0123456789ab/answers",
-        json={"ask_id": "a-1", "answers": {"q0": ["x"]}, "images": [_answer_image()]},
+    result = await settled_answer(
+        app,
+        "0123456789ab",
+        await client.post(
+            "/v1/desktop/sessions/0123456789ab/answers",
+            json={"ask_id": "a-1", "answers": {"q0": ["x"]}, "images": [_answer_image()]},
+        ),
     )
     assert result.status_code == 409, result.text
     assert result.json()["detail"] == ASK_ATTACHMENTS_UNSUPPORTED
@@ -11667,9 +11756,13 @@ async def test_a_signed_door_ask_is_decided_through_bridge_decide(answers_api) -
     # covers; this test is about the route branch itself.
     remote = _DecideRemote(question_id="bmsg_" + "ab" * 16)
     _install_ask_remote(app, remote)
-    result = await client.post(
-        "/v1/desktop/sessions/0123456789ab/answers",
-        json={"ask_id": "a-site", "answers": {"site-access": ["Approve"]}},
+    result = await settled_answer(
+        app,
+        "0123456789ab",
+        await client.post(
+            "/v1/desktop/sessions/0123456789ab/answers",
+            json={"ask_id": "a-site", "answers": {"site-access": ["Approve"]}},
+        ),
     )
     assert result.status_code == 200, result.text
     assert result.json()["result"] == {"detail": "decided", "consent_bearing": None}
@@ -11683,9 +11776,13 @@ async def test_a_refused_signed_decision_answers_409_with_its_sentence(answers_a
     sentence = "The node's browser refused this answer: it was not signed by your operator key."
     remote = _DecideRemote(question_id="bmsg_cd", verdict={"ok": False, "error": sentence})
     _install_ask_remote(app, remote)
-    result = await client.post(
-        "/v1/desktop/sessions/0123456789ab/answers",
-        json={"ask_id": "a-site", "answers": {"site-access": ["deny"]}},
+    result = await settled_answer(
+        app,
+        "0123456789ab",
+        await client.post(
+            "/v1/desktop/sessions/0123456789ab/answers",
+            json={"ask_id": "a-site", "answers": {"site-access": ["deny"]}},
+        ),
     )
     assert result.status_code == 409, result.text
     assert result.json()["detail"] == sentence
@@ -11697,9 +11794,13 @@ async def test_an_ordinary_ask_beside_a_signed_one_keeps_the_plain_door(answers_
     client, app = answers_api
     remote = _DecideRemote(question_id="site:v1:ef")
     _install_ask_remote(app, remote)
-    result = await client.post(
-        "/v1/desktop/sessions/0123456789ab/answers",
-        json={"ask_id": "a-other", "answers": {"q0": ["yes"]}},
+    result = await settled_answer(
+        app,
+        "0123456789ab",
+        await client.post(
+            "/v1/desktop/sessions/0123456789ab/answers",
+            json={"ask_id": "a-other", "answers": {"q0": ["yes"]}},
+        ),
     )
     assert result.status_code == 200, result.text
     assert remote.decisions == []
@@ -11746,9 +11847,13 @@ async def test_a_team_bridge_card_that_would_be_signed_takes_the_no_prompt_path(
     remote = _UnsignedCapableRemote(signature_free=False, question_id="bmsg_" + "cd" * 16)
     _install_ask_remote(app, remote)
     calls = _card_recorder(monkeypatch)
-    result = await client.post(
-        "/v1/desktop/sessions/0123456789ab/answers",
-        json={"ask_id": "a-site", "answers": {"site-access": ["Approve"]}},
+    result = await settled_answer(
+        app,
+        "0123456789ab",
+        await client.post(
+            "/v1/desktop/sessions/0123456789ab/answers",
+            json={"ask_id": "a-site", "answers": {"site-access": ["Approve"]}},
+        ),
     )
     assert result.status_code == 200, result.text
     assert result.json()["result"]["detail"] == "decided"
@@ -11769,9 +11874,13 @@ async def test_a_no_prompt_card_refusal_is_a_409_sentence(answers_api, monkeypat
         raise ValueError("this request was already decided")
 
     monkeypatch.setattr(desktop_team_bridge, "decide_request_from_card", refuse)
-    result = await client.post(
-        "/v1/desktop/sessions/0123456789ab/answers",
-        json={"ask_id": "a-site", "answers": {"site-access": ["Deny"]}},
+    result = await settled_answer(
+        app,
+        "0123456789ab",
+        await client.post(
+            "/v1/desktop/sessions/0123456789ab/answers",
+            json={"ask_id": "a-site", "answers": {"site-access": ["Deny"]}},
+        ),
     )
     assert result.status_code == 409, result.text
     assert result.json()["detail"] == "this request was already decided"
@@ -11786,9 +11895,13 @@ async def test_the_runtime_door_stays_when_no_prompt_is_needed(answers_api, monk
     remote = _UnsignedCapableRemote(signature_free=True, question_id="bmsg_ab")
     _install_ask_remote(app, remote)
     calls = _card_recorder(monkeypatch)
-    result = await client.post(
-        "/v1/desktop/sessions/0123456789ab/answers",
-        json={"ask_id": "a-site", "answers": {"site-access": ["Approve"]}},
+    result = await settled_answer(
+        app,
+        "0123456789ab",
+        await client.post(
+            "/v1/desktop/sessions/0123456789ab/answers",
+            json={"ask_id": "a-site", "answers": {"site-access": ["Approve"]}},
+        ),
     )
     assert result.status_code == 200, result.text
     assert remote.decisions == [("a-site", "bmsg_ab", "approve")]
@@ -11805,9 +11918,13 @@ async def test_a_stale_team_bridge_card_that_would_be_signed_is_refused_not_sign
     remote = _UnsignedCapableRemote(signature_free=False, question_id="bmsg_ab")
     _install_ask_remote(app, remote)
     calls = _card_recorder(monkeypatch, None)
-    result = await client.post(
-        "/v1/desktop/sessions/0123456789ab/answers",
-        json={"ask_id": "a-site", "answers": {"site-access": ["Approve"]}},
+    result = await settled_answer(
+        app,
+        "0123456789ab",
+        await client.post(
+            "/v1/desktop/sessions/0123456789ab/answers",
+            json={"ask_id": "a-site", "answers": {"site-access": ["Approve"]}},
+        ),
     )
     assert result.status_code == 409, result.text
     assert result.json()["detail"] == "this request is no longer waiting for a decision"
@@ -11816,16 +11933,39 @@ async def test_a_stale_team_bridge_card_that_would_be_signed_is_refused_not_sign
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("branch", ["recorded", "synchronous"])
 async def test_a_card_answer_that_is_not_approve_or_deny_is_refused_before_anything_is_saved(
-    answers_api, tmp_path, monkeypatch
+    answers_api, monkeypatch, branch: str
 ) -> None:
     """S-4 at the route: ``Maybe`` reaches the REAL ``decide_request_from_card``
     (lower-cased by ``bridge_decision_target``) and is refused with the runtime
-    door's sentence before any store read or intent write."""
+    door's sentence before any store read or intent write.
+
+    THE DURABLE CONTRACT (PR #6089): the refusal answers 409 synchronously when
+    the apply settles inside ``ANSWER_GRACE_S``, or the POST answers the 202
+    acceptance and the same refusal is recorded on the intent (``state ==
+    "failed"``, ``detail.http_status == 409``, the sentence in
+    ``detail.detail``). Both branches run the same apply function, so the
+    security properties below hold either way. ``branch`` forces each side
+    deterministically: the recorded one parks the would-sign probe until the
+    acceptance has been answered (standing in for the first-use i18n catalogue
+    + card crypto reads that outlast a loaded runner's grace), the synchronous
+    one gives the refusal a grace no in-process refusal can outlast.
+    """
     from local_operator.team_bridge import approvals
 
     client, app = answers_api
     remote = _UnsignedCapableRemote(signature_free=False, question_id="bmsg_ab")
+    release = asyncio.Event()
+    parked = branch == "recorded"
+
+    async def probe() -> bool:
+        if parked:
+            await release.wait()
+        return False
+
+    monkeypatch.setattr(remote, "bridge_decide_signature_free", probe)
+    monkeypatch.setattr(desktop_sessions, "ANSWER_GRACE_S", 0.005 if parked else 10.0)
     _install_ask_remote(app, remote)
     looked_up: list[Any] = []
     monkeypatch.setattr(
@@ -11835,11 +11975,27 @@ async def test_a_card_answer_that_is_not_approve_or_deny_is_refused_before_anyth
         "/v1/desktop/sessions/0123456789ab/answers",
         json={"ask_id": "a-site", "answers": {"site-access": ["Maybe"]}},
     )
-    assert result.status_code == 409, result.text
-    assert result.json()["detail"] == (
-        "that is not an answer this request accepts — choose Approve or Deny."
-    )
-    assert looked_up == []  # refused before the first store read
+    release.set()
+    sentence = "that is not an answer this request accepts — choose Approve or Deny."
+    if parked:
+        assert result.status_code == 202, result.text
+        from local_operator.server.routes.desktop_answer_intents import (
+            ensure_answer_applier,
+        )
+
+        settled = await ensure_answer_applier(app).wait_settled(
+            "0123456789ab", result.json()["result"]["intent_id"], 5.0
+        )
+        assert settled is not None and settled["state"] == "failed", settled
+        assert settled["detail"]["http_status"] == 409, settled
+        detail = settled["detail"]["detail"]
+    else:
+        assert result.status_code == 409, result.text
+        detail = result.json()["detail"]
+    assert detail == sentence
+    # Both paths run the same apply function: the refusal is raised before the
+    # first store read and before any signing/remote door is reached.
+    assert looked_up == []
     assert remote.decisions == [] and remote.calls == []
 
 
@@ -11855,9 +12011,13 @@ async def test_a_site_card_keeps_the_signed_door_even_when_it_would_be_signed(
     remote.frontend_state.asks[0].questions = [card]
     _install_ask_remote(app, remote)
     calls = _card_recorder(monkeypatch)
-    result = await client.post(
-        "/v1/desktop/sessions/0123456789ab/answers",
-        json={"ask_id": "a-site", "answers": {"site-access": ["Approve"]}},
+    result = await settled_answer(
+        app,
+        "0123456789ab",
+        await client.post(
+            "/v1/desktop/sessions/0123456789ab/answers",
+            json={"ask_id": "a-site", "answers": {"site-access": ["Approve"]}},
+        ),
     )
     assert result.status_code == 200, result.text
     assert remote.decisions == [("a-site", card["question_id"], "approve")]
@@ -11907,6 +12067,7 @@ async def test_the_desktop_route_signs_only_a_card_it_can_rebuild(answers_api, s
         json={"ask_id": "a-site", "answers": {"site-access": ["Approve"]}},
     )
     if shown == "https://evil.example":
+        result = await settled_answer(app, "0123456789ab", result)
         assert result.status_code == 200, result.text
         assert remote.decisions == [("a-site", card["question_id"], "approve")]
     else:
