@@ -22,7 +22,8 @@ JSON plan artifact:
 * **Tier 2 (`scoped-prod`)**: standard non-hub `local_operator/**` / `i18n/**`
   PRs whose depth-1 + mirror selection fits within <=250 files and <=25% of
   unit suite weight -> 1-2 dynamic unit shards + 1 fast Linux e2e smoke shard
-  ONLY when `tui/`, `session/`, `harness/`, or `mcp/` is touched.
+  ONLY when `tui/`, `session/`, `harness/`, `mcp/`, or `server/` is touched
+  (`server/` also unions the desktop HTTP/ask e2e smoke files).
 * **Tier 3A (`hub-subsystem`)**: high-churn hub files (`session/session.py`,
   `harness/types.py`, `harness/loop.py`, `tui/app.py`, `tui/local_operator.tcss`,
   `cli.py`, `session_factory.py`) or non-infra PRs with >25% fan-out -> owning
@@ -113,12 +114,19 @@ HUB_FILES: frozenset[str] = frozenset(
     }
 )
 
+#: The desktop HTTP server package: its routes (/answers, settings intents,
+#: prompts, feed) are driven by the real-HTTP tests/e2e/test_desktop*.py suite,
+#: not just by unit tests. PR #6089 touched only local_operator/server/ and
+#: tests/unit/, planned Tier 2 with e2e=skip, and broke main's tui-e2e.
+DESKTOP_SERVER_PREFIX = "local_operator/server/"
+
 #: Product subtrees whose edits arm the 1-shard Linux e2e smoke check in Tier 2.
 E2E_PROD_PREFIXES: tuple[str, ...] = (
     "local_operator/tui/",
     "local_operator/session/",
     "local_operator/harness/",
     "local_operator/mcp/",
+    DESKTOP_SERVER_PREFIX,
 )
 
 #: Single product files outside those subtrees that arm the same e2e smoke. The
@@ -217,6 +225,19 @@ CORE_E2E_SMOKE: tuple[str, ...] = (
     # could not be stopped by the 2026-12-21 failure: a removed install ending turns
     # with a raw import error.
     "tests/e2e/test_runtime_refresh_e2e.py",
+)
+
+#: Desktop HTTP/ask e2e files unioned into the Tier 2/3A Linux smoke target set
+#: whenever `local_operator/server/` changes. CORE_E2E_SMOKE's lone desktop file
+#: (`test_desktop_api.py`) never posts to `/answers`, so arming only CORE_E2E_SMOKE
+#: would still miss an `/answers` contract break (#6089). ~60 s serial on top of
+#: CORE_E2E_SMOKE; union is 16 files (< MAX_SMOKE_E2E_FILES), so 1 Linux shard.
+DESKTOP_SERVER_E2E_SMOKE: tuple[str, ...] = (
+    "tests/e2e/test_desktop_api.py",
+    "tests/e2e/test_desktop_ask_control_only.py",
+    "tests/e2e/test_desktop_ask_images.py",
+    "tests/e2e/test_desktop_controls.py",
+    "tests/e2e/test_desktop_sessions.py",
 )
 
 #: Tier 2 ceilings: above these, promote to Tier 3A (bounded subsystem + smoke).
@@ -657,12 +678,16 @@ def _plan_e2e_for_tiered(
 
     Always unions surviving changed/added ``tests/e2e/**/test_*.py`` files into
     ``e2e_targets`` (alongside ``CORE_E2E_SMOKE`` when ``include_core_smoke`` is
-    True), and escalates to ``e2e_mode="full"`` whenever any non-test helper or
-    fixture under ``tests/e2e/`` or any script in ``E2E_IMPORTED_SCRIPTS`` changed.
+    True and ``DESKTOP_SERVER_E2E_SMOKE`` when ``local_operator/server/`` changed),
+    and escalates to ``e2e_mode="full"`` whenever any non-test helper or fixture
+    under ``tests/e2e/`` or any script in ``E2E_IMPORTED_SCRIPTS`` changed.
     """
     e2e_changed: list[str] = []
     e2e_helper_changed = False
+    touches_server = False
     for rel in changed:
+        if rel.startswith(DESKTOP_SERVER_PREFIX):
+            touches_server = True
         if _is_e2e_test_file(rel):
             if (root / rel).is_file():
                 e2e_changed.append(rel)
@@ -678,6 +703,8 @@ def _plan_e2e_for_tiered(
         if not core and not targets:
             return "full", True, (0, 1), ()
         targets.update(core)
+    if touches_server:
+        targets.update(_existing(root, DESKTOP_SERVER_E2E_SMOKE))
 
     if not targets:
         return "skip", False, (0,), ()

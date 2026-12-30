@@ -35,6 +35,7 @@ from local_operator.session.errors import (
     OperatorSignerUnavailable,
     admission_error,
 )
+from tests.unit.server.answer_outcomes import settled_answer
 from tests.unit.session.runtime.test_approval_authority_seam import (
     _install_operator_key,
     _never_take_over,
@@ -610,6 +611,7 @@ async def test_desktop_http_route_loopback_422_still_pending_and_deny_200(
     live = await _serve(config_root, operator_cap=mint_operator_cap(), operator_anchor=anchor)
     remote = None
     pool = DesktopSessions(config_root)
+    app = None
     try:
         remote = await _connected_follower(config_root, live.record)
         card = await _park_a_card(live.handle)
@@ -667,9 +669,16 @@ async def test_desktop_http_route_loopback_422_still_pending_and_deny_200(
                 headers={"Authorization": "Bearer signing-refusal-token"},
             ) as http:
                 url = f"/v1/desktop/sessions/{sid}/answers"
-                refused = await http.post(
-                    url,
-                    json={"request_id": rid, "approved": True, "epoch": epoch},
+                # #6089: settle a 202 past the 75 ms grace before asserting the
+                # refusal/receipt; local card assertions run after settlement.
+                refused = await settled_answer(
+                    app,
+                    sid,
+                    await http.post(
+                        url,
+                        json={"request_id": rid, "approved": True, "epoch": epoch},
+                    ),
+                    timeout=15.0,
                 )
                 assert refused.status_code == 422, refused.text
                 detail = refused.json()["detail"]
@@ -697,14 +706,21 @@ async def test_desktop_http_route_loopback_422_still_pending_and_deny_200(
 
                 # Deny is untouched and settles through the same HTTP route (200).
                 monkeypatch.setattr(ac, "sign_challenge", real_sign)
-                denied = await http.post(
-                    url,
-                    json={"request_id": rid, "approved": False, "epoch": epoch},
+                denied = await settled_answer(
+                    app,
+                    sid,
+                    await http.post(
+                        url,
+                        json={"request_id": rid, "approved": False, "epoch": epoch},
+                    ),
+                    timeout=15.0,
                 )
                 assert denied.status_code == 200, denied.text
                 assert await asyncio.wait_for(card, timeout=5) is False
                 assert live.handle._fold.projection.pending is None
     finally:
+        if app is not None and getattr(app.state, "answer_applier", None) is not None:
+            await app.state.answer_applier.close()
         await pool.close()
         if remote is not None:
             await remote.dispose()
@@ -752,19 +768,27 @@ async def test_desktop_prv_branch_keeps_422_without_still_pending(
                 base_url="http://localhost",
                 headers={"Authorization": "Bearer prv-token"},
             ) as http:
-                resp = await http.post(
-                    f"/v1/desktop/sessions/{sid}/answers",
-                    json={
-                        "request_id": "prv_" + "A" * 32,
-                        "approved": True,
-                        "epoch": "epoch-1",
-                    },
+                resp = await settled_answer(
+                    app,
+                    sid,
+                    await http.post(
+                        f"/v1/desktop/sessions/{sid}/answers",
+                        json={
+                            "request_id": "prv_" + "A" * 32,
+                            "approved": True,
+                            "epoch": "epoch-1",
+                        },
+                    ),
+                    timeout=15.0,
                 )
                 assert resp.status_code == 422, resp.text
                 detail = resp.json()["detail"]
                 assert detail["code"] == "operator_signer_unavailable"
                 assert "still_pending" not in detail
     finally:
+        applier = getattr(app.state, "answer_applier", None)
+        if applier is not None:
+            await applier.close()
         await pool.close()
 
 

@@ -618,7 +618,10 @@ async def api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         base_url="http://localhost",
         headers={"Authorization": "Bearer token"},
     ) as http:
-        yield SimpleNamespace(http=http, root=tmp_path, client=client, engaged=engaged)
+        yield SimpleNamespace(http=http, app=app, root=tmp_path, client=client, engaged=engaged)
+        applier = getattr(app.state, "answer_applier", None)
+        if applier is not None:
+            await applier.close()
 
 
 def _url(session_id: str) -> str:
@@ -627,9 +630,18 @@ def _url(session_id: str) -> str:
 
 @pytest.mark.asyncio
 async def test_a_subagent_ask_is_dismissed_cold(api) -> None:
+    # #6089: doorless and delegated arms also run on the background applier,
+    # so a POST past the 75 ms grace answers 202; assert the settled outcome.
+    from tests.unit.server.answer_outcomes import settled_answer
+
     directory = _session(api.root, SUB, origin={"origin": "subagent", "label": "L"})
     _queue_ask(api.root, SUB, wake=False)
-    result = await api.http.post(_url(SUB), json={"ask_id": ASK, "dismiss": True})
+    result = await settled_answer(
+        api.app,
+        SUB,
+        await api.http.post(_url(SUB), json={"ask_id": ASK, "dismiss": True}),
+        timeout=10.0,
+    )
     assert result.status_code == 200, result.text
     assert result.json()["result"]["detail"] == "dismissed"
     assert ask_store.read_events(directory)[-1]["kind"] == ask_store.EVENT_DISMISSED
@@ -647,9 +659,16 @@ async def test_a_subagent_ask_is_dismissed_cold(api) -> None:
 async def test_a_subagent_ask_is_answered_through_the_engage_seam(
     api, body: dict[str, Any], call: str, consent: Any
 ) -> None:
+    from tests.unit.server.answer_outcomes import settled_answer
+
     _session(api.root, SUB, origin={"origin": "subagent", "label": "L"})
     _queue_ask(api.root, SUB, wake=False)
-    result = await api.http.post(_url(SUB), json={"ask_id": ASK, **body})
+    result = await settled_answer(
+        api.app,
+        SUB,
+        await api.http.post(_url(SUB), json={"ask_id": ASK, **body}),
+        timeout=10.0,
+    )
     assert result.status_code == 200, result.text
     assert result.json()["result"]["consent_bearing"] is consent
     assert api.engaged == [SUB]
@@ -660,17 +679,31 @@ async def test_a_subagent_ask_is_answered_through_the_engage_seam(
 @pytest.mark.asyncio
 async def test_a_subagent_without_that_indexed_ask_keeps_the_404(api) -> None:
     """The widening is per ASK: the door's hidden-origin refusal otherwise stands."""
+    from tests.unit.server.answer_outcomes import settled_answer
+
     _session(api.root, SUB, origin={"origin": "subagent", "label": "L"})
-    result = await api.http.post(_url(SUB), json={"ask_id": "a-nope", "dismiss": True})
+    result = await settled_answer(
+        api.app,
+        SUB,
+        await api.http.post(_url(SUB), json={"ask_id": "a-nope", "dismiss": True}),
+        timeout=10.0,
+    )
     assert result.status_code == 404, result.text
     assert api.engaged == []
 
 
 @pytest.mark.asyncio
 async def test_a_deleted_owners_ask_dismisses_and_declines_locally(api) -> None:
+    from tests.unit.server.answer_outcomes import settled_answer
+
     _gone_index_entry(api.root, GONE)
     for word, body in (("dismissed", {"dismiss": True}), ("declined", {"decline": True})):
-        result = await api.http.post(_url(GONE), json={"ask_id": ASK, **body})
+        result = await settled_answer(
+            api.app,
+            GONE,
+            await api.http.post(_url(GONE), json={"ask_id": ASK, **body}),
+            timeout=10.0,
+        )
         assert result.status_code == 200, result.text
         assert result.json()["result"] == {"detail": word, "consent_bearing": None}
     assert ask_store.read_entry(api.root, GONE) is None
@@ -679,8 +712,15 @@ async def test_a_deleted_owners_ask_dismisses_and_declines_locally(api) -> None:
 
 @pytest.mark.asyncio
 async def test_a_plain_answer_to_a_deleted_owner_is_refused_by_name(api) -> None:
+    from tests.unit.server.answer_outcomes import settled_answer
+
     _gone_index_entry(api.root, GONE)
-    result = await api.http.post(_url(GONE), json={"ask_id": ASK, "answers": {"q1": ["yes"]}})
+    result = await settled_answer(
+        api.app,
+        GONE,
+        await api.http.post(_url(GONE), json={"ask_id": ASK, "answers": {"q1": ["yes"]}}),
+        timeout=10.0,
+    )
     assert result.status_code == 409, result.text
     detail = result.json()["detail"]
     assert detail["code"] == "conversation_deleted"
@@ -689,9 +729,20 @@ async def test_a_plain_answer_to_a_deleted_owner_is_refused_by_name(api) -> None
 
 @pytest.mark.asyncio
 async def test_a_gate_answer_for_an_unknown_session_is_still_the_404(api) -> None:
-    result = await api.http.post(
-        _url(GONE),
-        json={"epoch": "e", "request_id": "01234567-89ab-cdef-0123-456789abcdef", "approved": True},
+    from tests.unit.server.answer_outcomes import settled_answer
+
+    result = await settled_answer(
+        api.app,
+        GONE,
+        await api.http.post(
+            _url(GONE),
+            json={
+                "epoch": "e",
+                "request_id": "01234567-89ab-cdef-0123-456789abcdef",
+                "approved": True,
+            },
+        ),
+        timeout=10.0,
     )
     assert result.status_code == 404, result.text
     assert result.json()["detail"]["code"] == "wire.errors.desktop.requested_not_found"
