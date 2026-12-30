@@ -1328,6 +1328,17 @@ _DECLARED_RAW_READS: dict[tuple[str, str, str], tuple[int, str]] = {
         "that same local attention row's reason, folded into the overview payload's "
         "failure_reason for the calling agent — never a mesh token a person reads raw",
     ),
+    # ``remote_compute/runner.py`` joined this scan through the credential-lease
+    # import of ``local_operator.network.credentials.github``. The read is the
+    # pre-existing operator-facing isolation-probe failure text for the ECS
+    # task-role check: ``reason`` is this device's own machine token from
+    # ``_probe_task_role_zero_permissions`` (``aws_sdk_unavailable``,
+    # ``client_init_error:<Exc>``, ...), never a mesh peer's reason, and the
+    # sentence is raised as ``IsolationProbeError`` to the operator only.
+    ("local_operator/remote_compute/runner.py", "run_isolation_probes", "reason"): (
+        1,
+        "local task-role probe token in the operator isolation failure text, never a peer reason",
+    ),
 }
 
 _ROOT = Path(local_operator.__file__).parent
