@@ -3325,6 +3325,17 @@ SESSION_CAPABILITY_TOOLS: tuple[str, ...] = (
     # The reference journal exists only on the live session. Append rather
     # than regrouping the music tools so the existing wire prefix stays fixed.
     "upload_music_reference",
+    # ``places`` is gated on ``places_broker_provider``, a field only the
+    # session's own per-turn context binds (``_build_tool_context`` sets it for
+    # top-level, non-child, non-confined sessions and leaves it None elsewhere)
+    # — the warm factory context carries a ``session_id`` with no broker, so the
+    # builder's B1 guard drops the tool there. Without this entry the merge in
+    # ``__init__`` never rescues it and ``places`` is advertised to NOBODY: the
+    # model never sees the tool or ``guide://places`` in any normal session.
+    # Signed-out, child, confined and job sessions stay without it because the
+    # builder still refuses there (B1 guard untouched; a child never gets a
+    # broker provider). Appended last for the same prefix reason as ``sessions``.
+    "places",
 )
 
 #: The subset of :data:`SESSION_CAPABILITY_TOOLS` whose createIf reads the

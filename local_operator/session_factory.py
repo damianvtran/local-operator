@@ -64,6 +64,11 @@ from local_operator.harness.rows import (
 )
 from local_operator.harness.types import AgentMessage, Message
 
+# Stdlib-only (``re`` and nothing else), so it is safe on this module's startup
+# path: the deterministic guide://places trigger and the memory-tail boost read
+# the same predicate instead of keeping two vocabularies in sync.
+from local_operator.location_intent import looks_location_relevant
+
 # Imported as an alias: ``config_dir`` is a parameter/local name in other
 # functions here, and a module-level import of the same spelling would read
 # like one of them.
@@ -5044,6 +5049,16 @@ _OVERVIEW_RULE = (
     "cached PRs live before claiming shipped."
 )
 
+#: Inline rule for a location-dependent question. 137 chars / 29 tokens: the
+#: three moves that actually go wrong in the wild (asking the user for a city
+#: instead of recalling memory, pricing with no location at all, learning the
+#: area and never saving it). Rendered beside ``guide://places`` so the model
+#: sees the sequence without a second read.
+_PLACES_RULE = (
+    "Location-dependent: check saved location in global memory first; else places "
+    "near='me' (consent), then save coarse area to global memory."
+)
+
 
 def _overview_recommendation(query: str, hooks: _KnowledgeHooks) -> _ClassificationCandidate | None:
     """Deterministic ``tool://overview`` trigger for cross-session status queries.
@@ -5064,6 +5079,29 @@ def _overview_recommendation(query: str, hooks: _KnowledgeHooks) -> _Classificat
         _OVERVIEW_RULE,
         "tool://overview",
     )
+
+
+def _places_recommendation(query: str, hooks: _KnowledgeHooks) -> _ClassificationCandidate | None:
+    """Deterministic ``guide://places`` trigger for location-dependent questions.
+
+    Zero always-on prompt cost: the line appears only when the message is about
+    somewhere (``looks_location_relevant``) AND this session actually holds the
+    deferred ``places`` tool. ``places`` is createIf-gated on a Radient login,
+    so the tool's presence IS the sign-in signal; a signed-out session, or a
+    bare unit-test hooks object with no inventory (``tool_names is None``),
+    fails closed — exactly like ``_guide_recommendation_eligible`` for
+    ``guide://places``. The rule is inline (``inline_description=True``) because
+    its whole point is the three-step sequence the model must see without a
+    second read: saved location in global memory first, ``places near='me'``
+    (the one-time consent prompt) only when nothing is saved, then save the
+    coarse area back to global memory.
+    """
+    if hooks.tool_names is None or "places" not in hooks.tool_names:
+        return None
+    # ``looks_location_relevant`` slices to its own 2048-char canonical window.
+    if not looks_location_relevant(query):
+        return None
+    return _ClassificationCandidate("guide", "places", _PLACES_RULE, "guide://places")
 
 
 def _code_requests_recommendation(
@@ -6247,6 +6285,19 @@ async def _select_knowledge_block(
             _DeterministicRecommendation(
                 resources=(deterministic_team_bridge,), inline_description=True
             )
+        )
+    # Location-dependent questions: deterministic ``guide://places`` rule, gated
+    # on the session actually holding the deferred ``places`` tool (Radient
+    # signed in). Last among the deterministic triggers so it never displaces a
+    # more specific one (a "remember where I live" turn still gets memory first);
+    # dedupe against a classifier/pending answer naming guide://places is the
+    # shared ``carried`` set below.
+    deterministic_places = (
+        _places_recommendation(active_routing_query, hooks) if active_routing_query else None
+    )
+    if deterministic_places is not None:
+        answers.append(
+            _DeterministicRecommendation(resources=(deterministic_places,), inline_description=True)
         )
     if peer_query is None:
         answers.extend(
