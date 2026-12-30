@@ -142,7 +142,9 @@ def _pid_state(
     return "dead" if sample.is_birth(scheme, token) is False else "live"
 
 
-def _read_claim(path: Path, *, strict_identity: bool = False) -> "Claim":
+def _read_claim(
+    path: Path, *, strict_identity: bool = False, raise_missing: bool = False
+) -> "Claim":
     """The claim's four fields, all-``None`` when it says nothing usable.
 
     ONE parser for one artifact. A second reader beside it is how two callers
@@ -174,6 +176,12 @@ def _read_claim(path: Path, *, strict_identity: bool = False) -> "Claim":
             birth_scheme=str(scheme) if scheme else None,
             birth_token=str(birth) if birth else None,
         )
+    except FileNotFoundError:
+        # Discovery alone distinguishes an absent lease from one it cannot
+        # interpret. Use this read, avoiding a separate, racy existence check.
+        if raise_missing:
+            raise
+        return Claim(None, None, None, None)
     except (OSError, ValueError, TypeError):
         return Claim(None, None, None, None)
     except RecursionError:

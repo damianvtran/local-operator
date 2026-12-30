@@ -366,19 +366,20 @@ def test_the_row_json_carries_every_required_field(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_reused_pid_is_never_dialled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    session = tmp_path / "sessions" / "s1"
-    session.mkdir(parents=True)
-    (session / ".execution-lease").write_text(
-        json.dumps(
-            dict(
-                pid=MINE,
-                generation="test",
-                birth_scheme=procstate.BIRTH_SCHEME_PROC_STARTTIME,
-                birth_token="100",
-            )
-        )
+@pytest.mark.parametrize("publication_only", [False, True])
+def test_reused_pid_is_never_dialled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, publication_only: bool
+) -> None:
+    identity = dict(
+        pid=MINE, birth_scheme=procstate.BIRTH_SCHEME_PROC_STARTTIME, birth_token="100",
     )
+    extra = {}
+    if publication_only:
+        extra["_publisher_birth"] = identity
+    else:
+        session = tmp_path / "sessions" / "s1"
+        session.mkdir(parents=True)
+        (session / ".execution-lease").write_text(json.dumps(dict(identity, generation="test")))
     monkeypatch.setattr(procstate, "birth_scheme", lambda: procstate.BIRTH_SCHEME_PROC_STARTTIME)
     monkeypatch.setattr(
         roster,
@@ -389,7 +390,7 @@ def test_reused_pid_is_never_dialled(tmp_path: Path, monkeypatch: pytest.MonkeyP
     rows = build(
         tmp_path,
         processes=[proc()],
-        fleet=view(tmp_path, records=[record(MINE, heartbeat_at=time.time() - 1800)]),
+        fleet=view(tmp_path, records=[record(MINE, heartbeat_at=time.time() - 1800, **extra)]),
         connect=lambda port, timeout: dialled.append(port) or True,
     )
     assert rows[0].state == "stale"

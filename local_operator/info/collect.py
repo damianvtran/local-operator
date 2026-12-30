@@ -296,9 +296,8 @@ def collect_sessions(
       written by an OLDER runtime lacks those fields entirely. That rule has to
       hold in both readers, or ``/info`` raises mid-table on a host that is
       mid-upgrade — the exact host ``/info`` is opened on.
-    * ``state`` is subtle: ``stale`` means ``registry.scan`` just DELETED the
-      record file, not that the session is idle. A second implementation would
-      have got the counters wrong.
+    * ``stale`` describes the original owner. The file remains when a
+      different process now holds its PID and may republish at any moment.
 
     ``scan`` / ``usage`` / ``now`` are injectable seams so the tests can pin the
     degradation matrix without a real machine's sessions under them.
@@ -329,9 +328,8 @@ def collect_sessions(
     from local_operator.mobile.resources import session_resource_usage
     from local_operator.session.runtime import registry
 
-    scan_fn = scan or registry.scan
     usage_fn = usage or session_resource_usage
-    scanned = scan_fn(root)
+    scanned = scan(root) if scan is not None else registry.scan(root, for_display=True)
     stamp = time.time() if now is None else now
     live_pids = [rec.pid for rec, state in scanned if state == "live"]
     measured = usage_fn(live_pids)

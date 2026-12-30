@@ -54,6 +54,7 @@ import threading
 import time
 from concurrent.futures import Future
 from contextlib import AbstractContextManager, nullcontext
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Literal, NamedTuple, TypeVar
 
@@ -187,10 +188,31 @@ def _admission(root: Path | None, *, busy: bool) -> AbstractContextManager[None]
     return restart_fence.shared(root) if busy else nullcontext()
 
 
+@lru_cache(maxsize=1)
+def _publisher_birth(pid: int) -> dict[str, object] | None:
+    """Sample only our own process, once even when identity is unavailable.
+
+    A fork inherits the cache, but the child's PID cannot hit the parent's
+    entry. A failed probe leaves discovery on the legacy lease-only path for
+    this process without making every heartbeat pay for another probe.
+    """
+    scheme = procstate.birth_scheme()
+    token = procstate.self_birth_token() if scheme else None
+    if not procstate.valid_birth_token(scheme, token):
+        return None
+    return {"pid": pid, "birth_scheme": scheme, "birth_token": token}
+
+
 def _write_record(pid: int, payload: dict[str, Any], root: Path | None, dirname: str) -> Path:
     """Stage one record payload into the namespace, creating it if needed."""
     directory = ensure_run_dir(root, dirname)
     target = directory / f"{pid}.json"
+    # Include the identity in the SAME atomic publication, for both direct
+    # and background writes. Never attribute a foreign record to this writer.
+    if dirname == RUN_DIRNAME and pid == os.getpid():
+        birth = _publisher_birth(pid)
+        if birth is not None:
+            payload["_publisher_birth"] = birth
     _staged_write(target, payload, prefix=f".{pid}.")
     if dirname == RUN_DIRNAME:
         _invalidate_cwd_snapshot(directory)
@@ -655,31 +677,66 @@ def zombie_probe_due(record: Any, now: float) -> bool:
     return heartbeat_age_s(record, now=now) > HEARTBEAT_INTERVAL_S * 1.5
 
 
-def _reused_session_pid(
-    record: DiscoveryRecord, root: Path, sample: procstate.ProcessSample
+def _birth_mismatch(
+    sample: procstate.ProcessSample, scheme: str | None, token: str | None
 ) -> bool:
-    """A quiet runtime's lease can prove that a live PID now belongs to a stranger.
+    """Only a pair of canonical tokens measured the same way can prove reuse."""
+    return (
+        sample.is_birth(scheme, token) is False
+        and procstate.valid_birth_token(scheme, token)
+        and procstate.valid_birth_token(scheme, sample.birth)
+    )
+
+
+def _reused_session_pid(
+    record: DiscoveryRecord, root: Path, sample: procstate.ProcessSample, *, for_display: bool
+) -> bool:
+    """A quiet runtime's birth token can prove that a PID now belongs to a stranger.
 
     Discovery files survive a crash or reboot. Reuse the kernel sample that already
     answered the zombie question and the same birth-token contract as resume. The
     heartbeat only tells us WHEN to ask. Comparing wall times here would risk
     displacing a real writer after clock changes or a coarse timestamp.
     """
-    if not isinstance(record, SessionRecord) or sample.birth is None:
+    if not isinstance(record, SessionRecord) or not isinstance(sample.birth, str):
         return False
     sid = record.session_id
     if not isinstance(sid, str) or sid in ("", ".", "..") or Path(sid).name != sid:
         return False
     from local_operator.session_lease import LEASE_NAME, _read_claim
 
-    claim = _read_claim(root / "sessions" / sid / LEASE_NAME, strict_identity=True)
+    # A successor can acquire and release the session lease while the old
+    # PID file remains. Only absence permits relying on the publisher alone.
+    # A torn, unreadable or contradictory lease leaves the owner in doubt.
+    published = None
+    if for_display and hasattr(record, "_publisher_birth"):
+        publisher = record._publisher_birth
+        if not isinstance(publisher, dict) or type(publisher.get("pid")) is not int:
+            return False
+        scheme, token = publisher.get("birth_scheme"), publisher.get("birth_token")
+        if (
+            type(record.pid) is not int
+            or record.pid <= 0
+            or publisher["pid"] != record.pid
+            or not isinstance(scheme, str)
+            or not isinstance(token, str)
+            or not _birth_mismatch(sample, scheme, token)
+        ):
+            # A matching or unprovable publication stays wedged. No lease
+            # read is needed on this path, including for a real quiet owner.
+            return False
+        published = (scheme, token)
+
+    path = root / "sessions" / sid / LEASE_NAME
+    try:
+        claim = _read_claim(path, strict_identity=True, raise_missing=published is not None)
+    except FileNotFoundError:
+        return published is not None
     if claim.pid != record.pid or not claim.generation:
         return False
-    return (
-        sample.is_birth(*claim.birth) is False
-        and procstate.valid_birth_token(claim.birth_scheme, claim.birth_token)
-        and procstate.valid_birth_token(claim.birth_scheme, sample.birth)
-    )
+    if published is not None:
+        return published == claim.birth
+    return _birth_mismatch(sample, *claim.birth)
 
 
 def classify(
@@ -690,6 +747,7 @@ def classify(
     zombie: bool | None = None,
     sample: procstate.ProcessSample | None = None,
     session_root: Path | None = None,
+    for_display: bool = False,
 ) -> Liveness:
     """The single owner of the ``live`` / ``wedged`` / ``stale`` vocabulary.
 
@@ -697,8 +755,9 @@ def classify(
 
     - ``stale`` — the original owner is gone. For a quiet session, callers
       holding a process ``sample`` and its ``session_root`` can prove PID reuse
-      against that session's lease. A missing or incomparable identity never
-      demotes a quiet owner.
+      against its lease. Only observational callers (``for_display``) can use
+      the publication alone after lease release. Automated rescue, deletion
+      and other action gates still require the previous evidence.
     - ``wedged`` — the pid exists and the owner has not written a beat inside
       ``HEARTBEAT_TIMEOUT_S``. **DEGRADED-RESPONSIVENESS EVIDENCE, and that is
       the whole of the claim.** The beat is authored by the runtime's own
@@ -752,7 +811,7 @@ def classify(
         age > HEARTBEAT_TIMEOUT_S
         and sample is not None
         and session_root is not None
-        and _reused_session_pid(record, session_root, sample)
+        and _reused_session_pid(record, session_root, sample, for_display=for_display)
     ):
         state: Literal["live", "wedged", "stale"] = "stale"
     elif age > HEARTBEAT_TIMEOUT_S:
@@ -875,9 +934,13 @@ def scan(
     reap: bool = True,
     unreadable_ttl_s: float = 0.0,
     strict: bool = False,
+    for_display: bool = False,
 ) -> list[tuple[T, str]]:
     """Read every record in one namespace, classifying each as ``live`` /
     ``wedged`` / ``stale``.
+
+    ``for_display`` enables discovery-only PID reuse evidence for listings
+    and roster probes. Never use it for action eligibility (see :func:`classify`).
 
     - ``stale``: the owner is gone. A dead PID permits moving its record
       aside. A reused live PID may publish a replacement at any time, so
@@ -1041,7 +1104,12 @@ def scan(
     for path, record in parsed:
         sample = samples.get(record.pid)
         verdict = classify(
-            record, now=now, check_zombie=check_zombie, sample=sample, session_root=session_root
+            record,
+            now=now,
+            check_zombie=check_zombie,
+            sample=sample,
+            session_root=session_root,
+            for_display=for_display,
         )
         # A birth mismatch makes the record stale, but a live holder could
         # republish between any final read and a rename of its PID path.

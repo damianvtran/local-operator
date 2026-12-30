@@ -1482,8 +1482,19 @@ def reported_subagent_count(value: Any) -> int | None:
     return value
 
 
+class _Publication:
+    """Private file metadata. A slot keeps it out of asdict(), vars() and repr.
+
+    Discovery records also supply public session data. The publisher's kernel
+    identity belongs only in the protected file, never on a wire or CLI.
+    """
+
+    __slots__ = ("_publisher_birth",)
+    _publisher_birth: object
+
+
 @dataclass
-class SessionRecord:
+class SessionRecord(_Publication):
     """The discovery record one ``lop`` process publishes for one session.
 
     Lives at ``~/.local-operator/run/mobile/<pid>.json`` — keyed by pid
@@ -1835,4 +1846,7 @@ class SessionRecord:
             fields["native_provider_ids"] = None
         if "started" not in data:
             fields["started"] = True
-        return SessionRecord(**fields)
+        record = SessionRecord(**fields)
+        if "_publisher_birth" in data:
+            record._publisher_birth = data["_publisher_birth"]
+        return record

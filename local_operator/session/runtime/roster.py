@@ -490,6 +490,7 @@ def build_roster(
                 sample=sample,
                 check_zombie=False,
                 session_root=record_roots[pid],
+                for_display=True,
             ).state
             alive[pid] = states[pid] != "stale"
         else:
