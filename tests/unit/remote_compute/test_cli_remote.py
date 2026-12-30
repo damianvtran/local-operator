@@ -16,7 +16,9 @@ and NO cancel request was sent — an interrupted watch must not kill work.
 from __future__ import annotations
 
 import json
+import logging
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -1225,7 +1227,7 @@ def test_the_override_warns_before_the_request_on_the_two_run_commands(
     )
     assert _run(command, monkeypatch) == 0
     assert len(seen) == 1
-    assert seen[0] == _WARNING.format(host="staging.example.invalid") + "\n"
+    assert _copy(seen[0]) == [_WARNING.format(host="staging.example.invalid")]
 
 
 def test_an_unusable_override_refuses_and_sends_nothing(
@@ -1346,16 +1348,56 @@ def _set_config_language(root: Path, locale: str) -> None:
     (root / "config.yml").write_text(f"values:\n  language: {locale}\n", encoding="utf-8")
 
 
-def _copy(stderr: str) -> list[str]:
-    """The lines the CLI itself wrote, without the transport's request log.
+#: A logging record in the CLI's stderr format, ``%(asctime)s - %(levelname)s - %(message)s``
+#: (see ``local_operator.logger.CLI_LOG_FORMAT``). The CLI's own copy is printed without a
+#: timestamp or level, so anything matching is ambient rather than copy.
+_LOG_RECORD = re.compile(
+    r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d{3} - (?:DEBUG|INFO|WARNING|ERROR|CRITICAL) - "
+)
 
-    ``httpx`` writes one INFO record per request to the root logger, which the
-    suite sends to stderr; it is ambient to every command in this file and
-    says nothing about the copy under test. The assertions below are about the
-    sentences, so they compare against that filter rather than against the raw
-    stream.
+
+def _copy(stderr: str) -> list[str]:
+    """The lines the CLI itself wrote, without ambient logging records.
+
+    The suite routes the root logger to stderr, so records fired during a
+    command in this file land between the copy lines: ``httpx`` writes an INFO
+    record per request, and ``local_operator.gc_policy`` writes a WARNING when
+    a collection pause is slow. Both are ambient — they say nothing about the
+    copy under test — and are dropped by the logging-record shape, not by
+    message. The assertions below compare against the sentences that remain
+    rather than against the raw stream.
     """
-    return [line for line in stderr.splitlines() if " - INFO - HTTP Request: " not in line]
+    return [line for line in stderr.splitlines() if not _LOG_RECORD.match(line)]
+
+
+def _emit_slow_gc_warning_on_language_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fire a slow GC pause WARNING during the command, as CI's GC did.
+
+    The CLI configures the root logger to stderr with the timestamped record
+    format, so the warning lands in capsys' stderr between whatever the CLI
+    itself prints — the ambient line that failed the release matrix's shard 5.
+    """
+    original = remote_cli.resolve_language
+
+    def noisy(configured: str | None) -> str:
+        logging.getLogger("local_operator.gc_policy").warning(
+            "slow GC pause: generation=1 collected=599541 uncollectable=0 elapsed=723.9ms"
+        )
+        return original(configured)
+
+    monkeypatch.setattr(remote_cli, "resolve_language", noisy)
+
+
+def test_copy_filters_ambient_log_records_but_keeps_the_cli_lines() -> None:
+    """Ambient records are dropped by shape; copy sentences survive."""
+    stderr = (
+        "2026-12-30 07:23:09,960 - WARNING - slow GC pause: generation=1 "
+        "collected=599541 uncollectable=0 elapsed=723.9ms\n"
+        '2026-12-30 07:23:09,961 - INFO - HTTP Request: GET http://x "HTTP/1.1 200 OK"\n'
+        f"{_EN_PREVIEW}\n"
+        "2026-12-30 07:23:09,962 - ERROR - an unrelated failure record\n"
+    )
+    assert _copy(stderr) == [_EN_PREVIEW]
 
 
 class _Refusing(BaseHTTPRequestHandler):
@@ -1419,6 +1461,7 @@ def test_the_override_warning_is_rendered_in_the_configured_language(
     monkeypatch.setattr(config_module, "_announced", set())
     monkeypatch.setenv("LOP_REMOTE_COMPUTE_API_URL", "http://127.0.0.1:8123")
     seen: list[str] = []
+    _emit_slow_gc_warning_on_language_lookup(monkeypatch)
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen.append(capsys.readouterr().err)
@@ -1430,7 +1473,9 @@ def test_the_override_warning_is_rendered_in_the_configured_language(
 
     monkeypatch.setattr(remote_cli, "_http_client", client)
     assert _run(["exec", "--remote-status", RUN_ID], monkeypatch) == 0
-    assert seen == [_HI_WARNING.format(host="127.0.0.1:8123") + "\n"]
+    assert len(seen) == 1
+    assert "slow GC pause" in seen[0]  # the injected ambient record really landed
+    assert _copy(seen[0]) == [_HI_WARNING.format(host="127.0.0.1:8123")]
 
 
 def test_no_language_configured_keeps_the_copy_english(
@@ -1440,9 +1485,12 @@ def test_no_language_configured_keeps_the_copy_english(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """The ordinary case, unchanged: no ``language:`` key anywhere means English."""
+    _emit_slow_gc_warning_on_language_lookup(monkeypatch)
     origin.responses.append(httpx.Response(403, json={"error": "acct_not_allowlisted"}))
     assert _run(["exec", "--remote-status", RUN_ID], monkeypatch) == 1
-    assert _copy(capsys.readouterr().err) == [_EN_PREVIEW]
+    err = capsys.readouterr().err
+    assert "slow GC pause" in err  # the injected ambient record really landed
+    assert _copy(err) == [_EN_PREVIEW]
 
 
 def test_a_resolver_that_raises_leaves_english_and_the_command_still_runs(
