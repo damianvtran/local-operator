@@ -12,18 +12,48 @@ lifespan path, not just the pool helper.
 from __future__ import annotations
 
 import asyncio
+import threading
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
 
+from local_operator import gc_policy
+from local_operator.server import app as app_module
 from local_operator.server.app import app
 from local_operator.server.utils import desktop_sessions as module
+from tests.unit.server.app_state import restored_app_state
 
 
 async def _await_task(task: asyncio.Task[Any]) -> Any:
     return await task
+
+
+def _fake_remote() -> Any:
+    async def dispose() -> None:
+        return None
+
+    async def attach_existing(*args: Any, **kwargs: Any) -> bool:
+        return False
+
+    return SimpleNamespace(
+        is_cold=True,
+        cold_reason="no-runtime",
+        attaching=False,
+        verified_at=None,
+        dispose=dispose,
+        attach_existing=attach_existing,
+        set_refresh_callback=lambda callback: None,
+        set_local_cwd_callback=lambda callback: None,
+        subscribe=lambda callback: lambda: None,
+        subscribe_frontend=lambda callback: SimpleNamespace(unsubscribe=lambda: None),
+    )
+
+
+async def _idle_attention(self: Any) -> None:
+    await asyncio.Event().wait()
 
 
 def _seed_sessions(root: Path, count: int) -> list[str]:
@@ -34,6 +64,14 @@ def _seed_sessions(root: Path, count: int) -> list[str]:
         return ids
 
     return asyncio.run(seed())
+
+
+async def _aseed_sessions(root: Path, count: int) -> list[str]:
+    pool = module.DesktopSessions(root)
+    try:
+        return [await pool.create(str(root)) for _ in range(count)]
+    finally:
+        await pool.close()
 
 
 def test_lifespan_arms_the_store_derived_listed_facade_prewarm(
@@ -133,3 +171,101 @@ def test_lifespan_boot_prewarms_the_carried_hot_session_first(
         assert isinstance(warmed["first_at"], float)
         assert warmed["ids"][0]["id"] == hot and warmed["ids"][0]["settled"] is True
     assert not module.prewarm_handoff_path(root).exists(), "the handoff was consumed"
+
+
+@pytest.mark.asyncio
+async def test_lifespan_freezes_the_heap_before_the_carried_handoff_warm_starts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The carried build must START before readiness, and AFTER the GC freeze.
+
+    Review round 1 (MAJOR 1 + MINOR 1): the boot handoff warm used to start
+    after ``freeze_startup_heap()``, so its session graph was pinned in the
+    permanent generation for the daemon's lifetime; and the eager-yield
+    mechanism that lets the warm build begin before readiness had no
+    regression test (deleting every ``_let_handoff_warm_advance`` call kept
+    the suite green). The lifespan is driven directly so ``async with`` entry
+    is EXACTLY the readiness boundary (the first ``yield``): nothing below
+    awaits before asserting, so the assertion observes the boot's last loop
+    turn before readiness, not a later portal turn.
+    """
+    root = tmp_path / ".local-operator"
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(root))
+    monkeypatch.setenv("LOCAL_OPERATOR_NO_AIDA", "1")
+    monkeypatch.setattr(module, "WARM_FACADE_DELAY_S", 60.0)
+    root.mkdir(parents=True, exist_ok=True)
+    await _aseed_sessions(root, 2)
+    hot = list(module.listed_facade_head_ids(root))[0]
+    assert module.write_prewarm_handoff(root, [hot]) == 1
+
+    order: list[str] = []
+    started: list[str] = []
+    release = threading.Event()
+
+    def spy_freeze(*, force: bool = False) -> bool:
+        order.append("freeze")
+        return False
+
+    monkeypatch.setattr(gc_policy, "freeze_startup_heap", spy_freeze)
+
+    async def slow_cold(session_id: str, *args: Any, **kwargs: Any) -> Any:
+        if session_id == hot:
+            order.append("cold")
+            started.append(session_id)
+            while not release.is_set():
+                await asyncio.sleep(0.005)
+        return _fake_remote()
+
+    monkeypatch.setattr(module.AttachedSession, "cold", slow_cold)
+    monkeypatch.setattr(module.DesktopSessionBridge, "_poll_attention", _idle_attention)
+
+    try:
+        with restored_app_state(app_module.app):
+            async with app_module.lifespan(app_module.app):
+                # Readiness boundary: no await has run since the lifespan yield.
+                assert started == [
+                    hot
+                ], "the first carried id's cold facade build must start before readiness"
+                assert order[:2] == ["freeze", "cold"], (
+                    "freeze_startup_heap must run before the handoff warm allocates "
+                    f"a session graph (order={order})"
+                )
+                release.set()
+                pool = getattr(app_module.app.state, "desktop_sessions", None)
+                assert isinstance(pool, module.DesktopSessions)
+                for _ in range(200):
+                    if hot in pool._warm_facades:
+                        break
+                    await asyncio.sleep(0.01)
+                assert hot in pool._warm_facades, "the carried build completed warm"
+    finally:
+        release.set()
+
+
+@pytest.mark.asyncio
+async def test_lifespan_without_a_handoff_starts_no_facade_build_before_readiness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The eager pre-readiness warm is the handoff's, not a general head start."""
+    root = tmp_path / ".local-operator"
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(root))
+    monkeypatch.setenv("LOCAL_OPERATOR_NO_AIDA", "1")
+    monkeypatch.setattr(module, "WARM_FACADE_DELAY_S", 60.0)
+    root.mkdir(parents=True, exist_ok=True)
+    await _aseed_sessions(root, 2)
+
+    builds: list[str] = []
+
+    async def cold(session_id: str, *args: Any, **kwargs: Any) -> Any:
+        builds.append(session_id)
+        return _fake_remote()
+
+    monkeypatch.setattr(module.AttachedSession, "cold", cold)
+    monkeypatch.setattr(module.DesktopSessionBridge, "_poll_attention", _idle_attention)
+    monkeypatch.setattr(gc_policy, "freeze_startup_heap", lambda *, force=False: False)
+
+    with restored_app_state(app_module.app):
+        async with app_module.lifespan(app_module.app):
+            assert builds == [], "no facade build may start before readiness without a handoff"

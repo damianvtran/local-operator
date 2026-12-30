@@ -612,6 +612,26 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     # Initialize AgentRegistry with a refresh interval of 3 seconds to ensure
     # changes made by child processes are quickly reflected in the parent process
     app.state.agent_registry = AgentRegistry(config_dir=config_dir, refresh_interval=3.0)
+    # RETIRE THE BOOT HEAP TO CPYTHON'S PERMANENT GENERATION BEFORE ANY WARM
+    # BUILD ALLOCATES. The imported module/route/model graph and the long-lived
+    # application state built above are process-lifetime objects; on CPython
+    # 3.14.0-3.14.4 the incremental collector's mark pass is not incremental and
+    # otherwise walks the whole reachable heap under the GIL on every automatic
+    # collection (see `local_operator.gc_policy` for the measured serve pause).
+    # One collect first frees dead boot cycles so the freeze cannot pin them.
+    # THIS MUST RUN BEFORE THE HANDOFF PREWARM BELOW: the warm build allocates
+    # session graphs (bridge, facade, parsed journal metadata) that later become
+    # unreachable and are collected normally -- freezing them into the
+    # permanent generation would leak them for the daemon's lifetime, once per
+    # serve move (review round 1, MAJOR 1). Everything allocated after this line
+    # (warm facades included) stays collectable.
+    try:
+        from local_operator.gc_policy import freeze_startup_heap
+
+        freeze_startup_heap()
+    except Exception:  # noqa: BLE001 — collector policy must never fail startup
+        logger.debug("startup GC freeze unavailable", exc_info=True)
+
     # AHEAD-OF-TIME FACADE PREWARM AT BOOT, armed as EARLY as app state allows:
     # a serve move execs a new image that shares this pid and nothing else in
     # memory, and a client can open a conversation within the first second of
@@ -1170,22 +1190,6 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     bind_hub_pool()
     remember_missing_sniffio()
     await _let_handoff_warm_advance()
-
-    # RETIRE THE BOOT HEAP TO CPYTHON'S PERMANENT GENERATION. The imported
-    # module/route/model graph and the long-lived application state built above
-    # are process-lifetime objects; on CPython 3.14.0-3.14.4 the incremental
-    # collector's mark pass is not incremental and otherwise walks the whole
-    # reachable heap under the GIL on every automatic collection (see
-    # `local_operator.gc_policy` for the measured serve pause). One collect
-    # first frees dead boot cycles so the freeze cannot pin them; anything
-    # allocated after this line (session graphs, transcript indexes, requests)
-    # stays collectable.
-    try:
-        from local_operator.gc_policy import freeze_startup_heap
-
-        freeze_startup_heap()
-    except Exception:  # noqa: BLE001 — collector policy must never fail startup
-        logger.debug("startup GC freeze unavailable", exc_info=True)
 
     await _let_handoff_warm_advance()
     # TWO-WAVE PAINT-AWARE BOOT WARMUP COORDINATOR.

@@ -2190,3 +2190,43 @@ async def test_a_rank_ordered_listing_does_not_reschedule_the_warm_head(
         assert scheduled and session_id in scheduled[-1]
     finally:
         await pool.close()
+
+
+async def test_handoff_record_writes_once_for_the_first_id_and_once_at_pass_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review round 1 NIT 1: no record rewrite per carried id on the boot loop."""
+    calls: list[dict[str, Any]] = []
+    real = module._record_prewarm_handoff_warmed
+
+    def spy(config_dir: Path, **kwargs: Any) -> None:
+        calls.append(dict(kwargs))
+        real(config_dir, **kwargs)
+
+    monkeypatch.setattr(module, "_record_prewarm_handoff_warmed", spy)
+
+    async def cold(session_id: str, *args: Any, **kwargs: Any) -> Any:
+        return _remote()
+
+    monkeypatch.setattr(module.AttachedSession, "cold", cold)
+    monkeypatch.setattr(module.DesktopSessionBridge, "_poll_attention", _idle_attention)
+    pool = module.DesktopSessions(tmp_path)
+    ids = [await pool.create(str(tmp_path)) for _ in range(3)]
+    try:
+        assert pool.seed_prewarm_handoff(ids) == 3
+        await _drain_prewarm(pool)
+        assert all(sid in pool._warm_facades for sid in ids)
+    finally:
+        await pool.close()
+
+    assert len(calls) == 2, f"expected first-id write + pass-end write, got {len(calls)}"
+    assert calls[0]["first"] == ids[0] and calls[0]["seen"] == 1
+    assert calls[1].get("first") is None and calls[1]["seen"] == 3
+    assert calls[1]["warm"] == 3
+    assert [row["id"] for row in calls[1]["entries"]] == ids
+    assert all(row["settled"] is True for row in calls[1]["entries"])
+    record = module._read_prewarm_handoff_record(tmp_path)
+    warmed = record["warmed"]
+    assert warmed["first"] == ids[0] and warmed["seen"] == 3 and warmed["warm"] == 3
+    assert [row["id"] for row in warmed["ids"]] == ids
+    assert all(row["settled"] is True for row in warmed["ids"])

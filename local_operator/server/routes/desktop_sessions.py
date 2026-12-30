@@ -1990,8 +1990,8 @@ async def arm_boot_listed_facade_prewarm(app: Any, *, carried: Sequence[str] | N
     listing the sidebar list route reads (pinned local rows first, then the
     rest of the local non-archived, non-temporary rows, bounded to
     ``WARM_FACADE_CANDIDATE_LIMIT``), so nothing is written and a fresh
-    install (no sessions, no handoff) creates no pool. The
-    ``/v1/desktop/events`` activation remains the fallback.
+    install (no sessions, no handoff) creates no pool. The ``/v1/desktop/events``
+    activation remains the fallback.
 
     ``carried`` is the handoff id tuple the lifespan already consumed and
     seeded synchronously through :func:`arm_boot_handoff_prewarm`; those ids

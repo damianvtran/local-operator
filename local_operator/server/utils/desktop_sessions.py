@@ -17712,15 +17712,21 @@ class DesktopSessions:
                     "ms": None if ms is None else round(float(ms), 1),
                 }
             )
-            _record_prewarm_handoff_warmed(
-                self.root,
-                first=session_id if first else None,
-                first_settled=ok if first else None,
-                first_ms=ms if first else None,
-                entries=handoff_entries,
-                seen=handoff_seen,
-                warm=handoff_warmed,
-            )
+            # ONE early write for the first carried id (so a crash mid-pass
+            # still leaves the headline "was the first warm, when, how long"
+            # on disk), then one batched write at pass end -- never a record
+            # rewrite per id on the boot window's event loop (review round 1,
+            # NIT 1).
+            if first:
+                _record_prewarm_handoff_warmed(
+                    self.root,
+                    first=session_id,
+                    first_settled=ok,
+                    first_ms=ms,
+                    entries=handoff_entries,
+                    seen=handoff_seen,
+                    warm=handoff_warmed,
+                )
 
         try:
             #: ``session_id -> priority`` for warm entries already settled in
