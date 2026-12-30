@@ -237,6 +237,19 @@ from local_operator.supplements.contract import (
     supplement_read_options,
 )
 
+
+def _cloud_cache():
+    from local_operator.server.utils.cloud_facade import cloud_listing_cache
+
+    return cloud_listing_cache()
+
+
+def _has_radient_login() -> bool:
+    from local_operator.remote_compute.cloud_client import has_radient_login
+
+    return has_radient_login()
+
+
 if TYPE_CHECKING:
     from typing import TypedDict
 
@@ -2245,6 +2258,33 @@ def _image_grid_read_capable(inline_ui: int, viewer: int, bridge: Any) -> bool:
     return bool(inline_ui and viewer and getattr(bridge, "inline_ui_image_grid_capable", False))
 
 
+def _search_error_response(request: Request, exc: BaseException) -> JSONResponse:
+    from fastapi import HTTPException
+
+    from local_operator.remote_compute.errors import RemoteComputeError
+    from local_operator.tunnels.errors import LoginRequired
+
+    if isinstance(exc, HTTPException):
+        status = int(exc.status_code)
+    elif isinstance(exc, LoginRequired):
+        status = 401
+    elif (
+        isinstance(exc, RemoteComputeError)
+        and isinstance(exc.status, int)
+        and not isinstance(exc.status, bool)
+    ):
+        status = max(400, min(599, exc.status))
+    else:
+        status = 503
+    headers: dict[str, str] = {}
+    ra = getattr(exc, "retry_after", None)
+    if isinstance(ra, (int, float)) and not isinstance(ra, bool) and ra >= 0:
+        headers["Retry-After"] = str(max(0, int(ra)))
+    return JSONResponse(
+        status_code=status, content={"detail": "Session search unavailable."}, headers=headers
+    )
+
+
 def reply(result: Any) -> CRUDResponse[Any]:
     return CRUDResponse(status=200, message="Desktop session result.", result=result)
 
@@ -3991,6 +4031,7 @@ async def list_sessions(
     # Only names a subset of the already authorized local page, never expands
     # membership or starts a feed. Share the page's existing cardinality bound.
     workspace_rest_id: list[_WorkspaceRestID] = Query(default=[], max_length=_SESSION_PAGE_LIMIT),
+    include_cloud: bool = Query(default=True),
 ):
     # REFUSED BEFORE THE STORE IS TOUCHED, so a malformed scope costs no scan and
     # cannot be answered by anything the store says.
@@ -4074,6 +4115,38 @@ async def list_sessions(
         # the marker answers "was every read behind this row the one that
         # produced it" — a listing can be fully stamped and still be degraded.
         degraded = sorted({source for row in sessions for source in row.get("degraded") or ()})
+        if include_cloud:
+            # Bound cloud login/cache checks like search_sessions: a slow keyring
+            # lock or multi-page upstream fetch must never hold local sidebar rows.
+            try:
+                _logged_in = await asyncio.wait_for(
+                    asyncio.to_thread(_has_radient_login), timeout=2.0
+                )
+            except Exception:  # noqa: BLE001 — cloud merge is best-effort beside local rows
+                _logged_in = False
+            _cs: list[Any] = []
+            _cdeg = False
+            if _logged_in:
+                try:
+                    _cs, _cdeg = await asyncio.wait_for(
+                        asyncio.to_thread(_cloud_cache().list_sync, limit=100), timeout=3.0
+                    )
+                except Exception:  # noqa: BLE001 — degrade to local rows on timeout/failure
+                    _cs, _cdeg = [], True
+            from local_operator.server.utils.cloud_facade import (
+                cloud_summary_to_desktop_row,
+            )
+
+            _existing = {
+                (r.get("id") if isinstance(r, dict) else getattr(r, "id", None)) for r in sessions
+            }
+            for _s in _cs:
+                _cd = cloud_summary_to_desktop_row(_s)
+                if _cd["id"] not in _existing:
+                    sessions = [*list(sessions), _cd]
+                    _existing.add(_cd["id"])
+            if _cdeg and "cloud_listing" not in degraded:
+                degraded = [*degraded, "cloud_listing"]
         list_result = {
             "sessions": sessions,
             "truncated": page.truncated,
@@ -4154,6 +4227,7 @@ async def search_sessions(
     limit: int = Query(default=100, ge=1, le=500),
     include_archived: bool = Query(default=False),
     include_peers: bool = Query(default=False),
+    include_cloud: bool = Query(default=True),
 ):
     """Past conversations matching ``q`` by name, id, or what was SAID in them.
 
@@ -4195,20 +4269,66 @@ async def search_sessions(
 
     watcher = asyncio.create_task(_watch_disconnect())
     try:
-        async with errors(request):
-            return reply(
-                {
-                    "sessions": await host(request).search(
-                        q,
-                        limit,
-                        include_archived=include_archived,
-                        include_peers=include_peers,
-                        cancel=cancel,
-                    ),
-                    "query": q,
-                    "limit": limit,
-                }
+        try:
+            _rows_s = await host(request).search(
+                q,
+                limit,
+                include_archived=include_archived,
+                include_peers=include_peers,
+                cancel=cancel,
             )
+        except Exception as exc:
+            cancel.set()
+            return _search_error_response(request, exc)
+        # Never start cloud login/listing once the caller cancelled or disconnected:
+        # local rows are already in hand and a departed client is not served cloud
+        # work. Bound each step so a slow keyring or upstream read cannot stall search.
+        _merged = list(_rows_s)
+        if include_cloud and q and not cancel.is_set():
+            try:
+                _logged_in = await asyncio.wait_for(
+                    asyncio.to_thread(_has_radient_login), timeout=2.0
+                )
+            except Exception:  # noqa: BLE001 — cloud merge degrades to local rows
+                _logged_in = False
+            if _logged_in and not cancel.is_set():
+                try:
+                    _cs, _cdeg = await asyncio.wait_for(
+                        asyncio.to_thread(_cloud_cache().list_sync, query=q, limit=limit),
+                        timeout=3.0,
+                    )
+                except Exception:  # noqa: BLE001 — cloud merge degrades to local rows
+                    _cs = []
+                if not cancel.is_set():
+                    from local_operator.server.utils.cloud_facade import (
+                        cloud_summary_to_desktop_row,
+                    )
+
+                    _existing = {
+                        (r.get("id") if isinstance(r, dict) else getattr(r, "id", None))
+                        for r in _merged
+                    }
+                    for _s in _cs:
+                        _cd = cloud_summary_to_desktop_row(_s)
+                        _cid = _cd.get("id")
+                        if _cid not in _existing:
+                            _merged.append(
+                                {
+                                    "id": _cid,
+                                    "name": _s.title or "Radient Cloud",
+                                    "mtime": float(_cd.get("mtime") or time.time()),
+                                    "rank": -1,
+                                    "pinned": bool(_cd.get("pinned", False)),
+                                    "archived": False,
+                                    "locality": "cloud",
+                                    "owner_device": "",
+                                    "owner_device_name": "Radient Cloud",
+                                    "reachable": True,
+                                }
+                            )
+                            _existing.add(_cid)
+        _capped = _merged[:limit]
+        return reply({"sessions": _capped, "query": q, "limit": limit})
     except asyncio.CancelledError:
         # Client/connection teardown cancelled the handler: signal cooperative
         # cancellation to search_store and exit without a noisy 500 traceback.
@@ -5031,6 +5151,12 @@ async def snapshot(
     # embedded page as from ``/history``, or the two frames would disagree about
     # the same rows. The flag is additive and defaults off, exactly as on
     # ``/history``.
+    if session_id.startswith("cloud:"):
+        from local_operator.server.routes.desktop_cloud_sessions import (
+            proxy_cloud_snapshot,
+        )
+
+        return await proxy_cloud_snapshot(session_id)
     pool = host(request)
     release_paint_hold = (
         transcript_index.hold_paint(pool.root, session_id)
@@ -5198,6 +5324,12 @@ async def history(
     # defaults to 0, and every row keeps today's serve-stamp and today's bytes
     # (plus the additive ``ts_source: served``, which an old reader ignores).
     # The matching feature key is ``entry_ts`` in ``GET /v1/capabilities``' ``features``.
+    if session_id.startswith("cloud:"):
+        from local_operator.server.routes.desktop_cloud_sessions import (
+            proxy_cloud_history,
+        )
+
+        return await proxy_cloud_history(session_id, before_id=before_id, limit=limit)
     async with (
         errors(request),
         host(request).session(session_id, read=True, allow_draft=True) as bridge,
@@ -6485,6 +6617,13 @@ async def prompt(session_id: str, body: Prompt, request: Request):
     on the latch and not on the record: an announced daemon is still the only
     place its client can work (``server/retire.py``).
     """
+    if session_id.startswith("cloud:"):
+        from local_operator.server.routes.desktop_cloud_sessions import (
+            proxy_cloud_prompt,
+        )
+
+        _txt = getattr(body, "text", None) or getattr(body, "message", "") or ""
+        return await proxy_cloud_prompt(session_id, str(_txt))
     # THE ACKNOWLEDGEMENT GOES OUT BEFORE THE DOOR, AND THE OUTCOME FOLLOWS IT.
     # Both positions are the whole point of this handler:
     #
@@ -8573,6 +8712,10 @@ async def pin(session_id: str, body: Pin, request: Request):
     difference between the two, and inventing a code for it would be a
     distinction with no remedy behind it.
     """
+    if session_id.startswith("cloud:"):
+        from local_operator.server.routes.desktop_cloud_sessions import proxy_cloud_pin
+
+        return await proxy_cloud_pin(session_id, body.pinned)
     async with errors(request):
         await _refuse_remote_write(request, session_id, noun="pin")
         return reply(await host(request).set_pin(session_id, body.pinned))
@@ -8708,6 +8851,15 @@ async def delete_session_route(session_id: str, body: ConfirmDeletion, request: 
     ``confirmed`` flag, which is what makes a delete without one a dry run rather
     than a deletion.
     """
+    if session_id.startswith("cloud:"):
+        from local_operator.server.routes.desktop_cloud_sessions import (
+            proxy_cloud_delete,
+        )
+
+        res = await proxy_cloud_delete(session_id)
+        if hasattr(res, "result"):
+            _bump_list_epoch(host(request))
+        return res
     async with errors(request):
         remote = await _remote_lifecycle(
             request, session_id, action="delete", confirm=bool(body.confirmed)
@@ -8747,6 +8899,10 @@ async def _release_voice_slot(request: Request, session_id: str) -> None:
 
 @router.post("/v1/desktop/sessions/{session_id}/watch", response_model=CRUDResponse[WatchReceipt])
 async def watch(session_id: str, body: Watch, request: Request):
+    if session_id.startswith("cloud:"):
+        # Cloud presence beats are answered by the cloud stream/pump lease, never
+        # by the local session pool (which 404s on `cloud:<id>`).
+        return reply({"lease_seconds": 45})  # i18n: ignore wire field keys
     # READ: this is the renderer's presence BEAT (every 15 s), not a mutation of
     # the conversation. It must never be refused because an existing owner is
     # slow to answer — a lost beat costs one lease interval, while a 503 here
@@ -8819,6 +8975,10 @@ async def warm(session_id: str, body: Warm, request: Request):
     accept any JSON at all, which is the opposite of what the empty model is
     for.
     """
+    if session_id.startswith("cloud:"):
+        # WarmReceipt is `state` in warm/warming/cold; `lease_seconds` belongs to
+        # `/watch` and previously triggered a ResponseValidationError 500 here.
+        return reply({"state": "warming"})  # i18n: ignore receipt literal
     del body
     # ``allow_draft``: THIS is the engage for a new-chat pane — the warm that
     # must fire once ``/events`` holds the bridge, and the one lifetime the
@@ -9054,6 +9214,12 @@ async def interrupt(session_id: str, body: Interrupt, request: Request):
     Origin, 503 a desktop capability that is not configured or an owner that
     cannot be reached (``ConnectionError``/``RuntimeError``/``TimeoutError``).
     """
+    if session_id.startswith("cloud:"):
+        from local_operator.server.routes.desktop_cloud_sessions import (
+            proxy_cloud_interrupt,
+        )
+
+        return await proxy_cloud_interrupt(session_id)
     async with errors(request), host(request).session(session_id) as bridge:
 
         async def execute():
@@ -9830,6 +9996,12 @@ async def events(
     # instead of receiving a truthy ``Query`` sentinel.
     delta_resume: Annotated[bool, Query()] = False,
 ):
+    if session_id.startswith("cloud:"):
+        from local_operator.server.routes.desktop_cloud_sessions import (
+            cloud_session_stream,
+        )
+
+        return await cloud_session_stream(session_id)
     # Per-open stage marks (always on, a few monotonic reads): the first
     # snapshot's slow-open warning is logged from this carrier.
     open_timing = OpenFrameTiming(time.monotonic())

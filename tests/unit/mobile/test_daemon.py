@@ -1279,6 +1279,60 @@ def test_spawn_dir_gate_allows_home_and_tmp_only(tmp_path, monkeypatch) -> None:
     assert not _spawn_dir_allowed(outside.resolve())
 
 
+def test_spawn_dir_gate_admits_cloud_workspace_only_in_cloud_runner(tmp_path, monkeypatch) -> None:
+    """Inside the cloud runner's daemon the desktop starts sessions in the
+    runner's workspace root (``/workspace``), which is neither HOME
+    (``/workspace/home``) nor TMPDIR (``/workspace/tmp``). The gate admits it —
+    and only its subtree — when the cloud-runner marker env is set; a plain
+    local daemon keeps the home/tmp gate even with LOP_CLOUD_WORKSPACE set."""
+    from pathlib import Path
+
+    from local_operator.mobile import daemon as daemon_mod
+    from local_operator.mobile.daemon import _spawn_dir_allowed
+
+    home = tmp_path / "home"
+    home.mkdir()
+    fake_tmp = tmp_path / "scratch"
+    fake_tmp.mkdir()
+    workspace = tmp_path / "workspace"
+    (workspace / "repo").mkdir(parents=True)
+    sibling = tmp_path / "workspace2"
+    sibling.mkdir()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: home))
+    monkeypatch.setattr(daemon_mod, "_tmp_dir", lambda: str(fake_tmp.resolve()))
+
+    # Not the cloud runner: LOP_CLOUD_WORKSPACE alone is just a string in the
+    # environment and must not widen the gate.
+    monkeypatch.delenv("LOP_CLOUD_SESSION_ID", raising=False)
+    monkeypatch.setenv("LOP_CLOUD_WORKSPACE", str(workspace))
+    assert not _spawn_dir_allowed(workspace.resolve())
+    assert not _spawn_dir_allowed((workspace / "repo").resolve())
+
+    # Cloud runner daemon: the workspace root and everything under it, and
+    # nothing beside it (a sibling sharing the string prefix stays refused).
+    monkeypatch.setenv("LOP_CLOUD_SESSION_ID", "cloud-session-abc")
+    assert _spawn_dir_allowed(workspace.resolve())
+    assert _spawn_dir_allowed((workspace / "repo").resolve())
+    assert not _spawn_dir_allowed(sibling.resolve())
+    assert not _spawn_dir_allowed(elsewhere.resolve())
+    # The home/tmp bounds still apply beside the cloud root.
+    assert _spawn_dir_allowed(home.resolve())
+    assert _spawn_dir_allowed(fake_tmp.resolve())
+
+    # Marker present with LOP_CLOUD_WORKSPACE unset falls back to the cloud
+    # workspace default (/workspace), not to whichever root the host happens to
+    # have: assert against the constant's own resolved path, never the host's.
+    monkeypatch.delenv("LOP_CLOUD_WORKSPACE", raising=False)
+    assert daemon_mod._CLOUD_WORKSPACE_DEFAULT == "/workspace"
+    default_root = daemon_mod._cloud_spawn_root()
+    assert default_root is not None
+    assert default_root == Path(daemon_mod._CLOUD_WORKSPACE_DEFAULT).expanduser().resolve()
+    assert _spawn_dir_allowed(default_root / "repo")
+
+
 def test_directories_endpoint_offers_tmp(monkeypatch) -> None:
     daemon = MobileDaemon(port=0, password="pw123")
     app = build_app(daemon)

@@ -4470,6 +4470,7 @@ class DesktopSessionBridge:
                 remote.subscribe(self._event),
                 self._subscribe_frontend_updates(remote),
             ]
+        assert self.remote is not None
         return self.remote
 
     async def prepare_peer_images(self, images: list[dict[str, str]]) -> list[dict[str, str]]:
@@ -18269,6 +18270,7 @@ class DesktopSessions:
         # Every bridge is gone, so no open can await a build any more; drop the
         # queued ones rather than let the interpreter's exit join run them.
         shutdown_snapshot_pool()
+
         # The lazy process-wide lanes these reads start go with the host too, so a
         # serve stop (or a closed TestClient) leaves no worker still running
         # reads nobody will await: ``open_io``'s unbound parse lane and blocking
@@ -18285,3 +18287,15 @@ class DesktopSessions:
         from local_operator.providers.auth_store import shutdown_selection_lane
 
         shutdown_selection_lane()
+
+
+async def cloud_facade_for_session(
+    session_id: str,
+    *,
+    root: Path | None = None,
+    client: Any = None,
+) -> Any:
+    """Open a cloud-backed `AttachedSession` facade (Mongo mirror hydrate only)."""
+    from local_operator.server.utils.cloud_facade import open_cloud_facade
+
+    return await open_cloud_facade(session_id, client=client, config_dir=root)

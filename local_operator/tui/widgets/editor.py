@@ -8452,7 +8452,16 @@ class Editor(TextArea):
                 self._name_choices = frozenset()
                 self._name_choices_family = None
                 self.post_message(ArgumentQueryOpened(command or ""))
-            elif command in ("mcp", "team", "teams", "project", "agent", "agents", "sound"):
+            elif command in (
+                "mcp",
+                "team",
+                "teams",
+                "project",
+                "agent",
+                "agents",
+                "sound",
+                "network",
+            ):
                 # `/mcp`, `/team`, `/project` and `/agent` are two-level: `/mcp`
                 # reserves verbs in the first argument slot and offers servers
                 # in the second; `/team` reserves the `chart` subcommand in the
@@ -8538,6 +8547,16 @@ class Editor(TextArea):
                     is_class_slot = class_second_slot == "class"
                     self._argument_subcommand = class_second_slot
                     if was_class_slot != is_class_slot:
+                        self.post_message(RefreshArgumentChoices(command, cursor))
+                elif command == "network":
+                    # `/network cloud ` crosses into the cloud subcommand slot
+                    # (`new` / `cheap` / `fast`); track that boolean boundary so
+                    # typing a space after `cloud` refills the picker.
+                    net_cloud_slot = "cloud" if (first_tok.casefold() == "cloud" and sep) else ""
+                    was_net_cloud = self._argument_subcommand == "cloud"
+                    is_net_cloud = net_cloud_slot == "cloud"
+                    self._argument_subcommand = net_cloud_slot
+                    if was_net_cloud != is_net_cloud:
                         self.post_message(RefreshArgumentChoices(command, cursor))
                 else:
                     # `/team` has exactly ONE thing that changes its choice set:

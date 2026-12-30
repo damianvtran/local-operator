@@ -118,6 +118,7 @@ class NetworkEntry:
     trust: str = ""
     stale: bool = False
     verified: bool = False
+    kind: str = "mesh"
 
     @property
     def label(self) -> str:
@@ -402,6 +403,10 @@ class NetworkCommandRequested(Message):
         self.command = command
 
 
+class NetworkCloudRequested(Message):
+    """The panel's cloud row was activated: open `/network cloud` choices."""
+
+
 class NetworkScreen(ModalScreen[None]):
     """``/network [ls|status]`` — the mesh table, pushed before its slow half."""
 
@@ -618,7 +623,11 @@ class NetworkScreen(ModalScreen[None]):
 
     def action_open_selected(self) -> None:
         entries = self._entries()
-        if not entries:
+        if not entries or not (0 <= self.selected < len(entries)):
+            return
+        if entries[self.selected].kind == "cloud":
+            self.app.post_message(NetworkCloudRequested())
+            self.dismiss(None)
             return
         network_id = entries[self.selected].network_id
         if self.detail_for == network_id and self.detail is not None:
@@ -635,7 +644,9 @@ class NetworkScreen(ModalScreen[None]):
 
     def action_request_disconnect(self) -> None:
         entries = self._entries()
-        if not entries:
+        if not entries or not (0 <= self.selected < len(entries)):
+            return
+        if entries[self.selected].kind == "cloud":
             return
         # The command is handed over UNSUBMITTED and WITHOUT its confirmation
         # word: the composer's line is the rehearsal, and the user's own Enter is
@@ -647,7 +658,9 @@ class NetworkScreen(ModalScreen[None]):
 
     def action_request_panic(self) -> None:
         entries = self._entries()
-        if not entries:
+        if not entries or not (0 <= self.selected < len(entries)):
+            return
+        if entries[self.selected].kind == "cloud":
             return
         self.post_message(
             NetworkCommandRequested(f"/network panic {entries[self.selected].network_id}")
@@ -838,11 +851,15 @@ class NetworkScreen(ModalScreen[None]):
         measurement the title uses); zero means "not measured yet" and returns the
         whole line, which is what ``compose`` renders before the first layout.
         """
-        full = " · ".join(self.HINT_SEGMENTS)
+        segments: list[str] = list(self.HINT_SEGMENTS)
+        entries = self._entries()
+        if entries and 0 <= self.selected < len(entries) and entries[self.selected].kind == "cloud":
+            segments[2] = "enter open"  # i18n: ignore key hint label
+        full = " · ".join(segments)
         if not width or len(full) <= width:
             return full
         kept: list[str] = []
-        for segment in self.HINT_SEGMENTS:
+        for segment in segments:
             candidate = " · ".join([*kept, segment])
             # +2 for the marker itself: a line that names six keys and says
             # nothing about the seventh is the defect, not the truncation.
@@ -851,15 +868,15 @@ class NetworkScreen(ModalScreen[None]):
             kept.append(segment)
         return " · ".join(kept) + " …"
 
-    def _entries(self) -> list[NetworkEntry]:
-        """The network rows on screen: the relay's when it has answered, else ours.
+    def _cloud_entry(self) -> NetworkEntry:
+        from local_operator.remote_compute.cloud_tiers import CLOUD_BRAND
 
-        ONE list, so the cursor cannot point at a row the relay replaced. The
-        relay's rows carry ``verified=True``, and that flag gates the SECTION NOTE
-        in :meth:`_networks_section` — it is read off the section, not off a row's
-        trailing column, because there is no such column in the frame (review
-        round 4, NIT 5: the docstring claimed one).
-        """
+        return NetworkEntry(  # i18n: ignore internal kind identifier
+            network_id="cloud", name=CLOUD_BRAND, kind="cloud"
+        )
+
+    def _mesh_entries(self) -> list[NetworkEntry]:
+        """Only mesh network rows (excludes the trailing Radient Cloud destination)."""
         payload = self.relay.payload() if self.relay is not None else None
         if payload is not None:
             rows = payload.get("networks")
@@ -882,6 +899,15 @@ class NetworkScreen(ModalScreen[None]):
                     )
                 return entries
         return list(self.local.networks)
+
+    def _entries(self) -> list[NetworkEntry]:
+        """Selectable rows: mesh networks first, then the Radient Cloud destination.
+
+        ONE list, so the cursor cannot point at a row the relay replaced. Cloud is
+        a real selectable entry (never plain static text) so `up`/`down`/`enter`
+        reach cloud with zero mesh networks and with mesh networks.
+        """
+        return [*self._mesh_entries(), self._cloud_entry()]
 
     def _audit_words(self) -> str:
         """The audit news row, or ``""`` when the audit has no news.
@@ -1116,20 +1142,35 @@ class NetworkScreen(ModalScreen[None]):
         # pending case, not the down one.
         return isinstance(payload, dict) and payload.get("relay_running") is False
 
+    def _cloud_network_row(self, body: Text, width: int, *, index: int) -> None:
+        from local_operator.remote_compute.cloud_tiers import CLOUD_BRAND, tier_label
+
+        cursor = "›" if self.selected == index else " "
+        self._row(  # i18n: ignore compact field labels in network table row
+            body,
+            [
+                CLOUD_BRAND,
+                "list / start",
+                f"{tier_label('cheap')} / {tier_label('fast')}",
+            ],
+            width,
+            lead=f"{cursor} ",
+        )
+
     def _networks_section(self, body: Text, width: int) -> None:
-        entries = self._entries()
+        mesh_entries = self._mesh_entries()
         if self.relay is None:
             note = (
                 "from this device's records"
                 if self._relay_known_down()
                 else "checking with the relay…"
             )
-        elif entries and not entries[0].verified:
+        elif mesh_entries and not mesh_entries[0].verified:
             note = "from this device's records"
         else:
             note = ""
         self._header(body, "Networks", note)
-        if not entries:
+        if not mesh_entries:
             # THE EMPTY STATE IS WHERE THE PAIRING PATH IS TAUGHT, and it is
             # ORDERED because the commands are: on a device with no network,
             # `/network invite` is refused (`name a network: this device is in
@@ -1212,8 +1253,9 @@ class NetworkScreen(ModalScreen[None]):
                 _hanging_row("  ", "then /network invite; join on the peer", width) + "\n",
                 style="dim",
             )
+            self._cloud_network_row(body, width, index=0)
             return
-        for index, entry in enumerate(entries):
+        for index, entry in enumerate(mesh_entries):
             cursor = "›" if index == self.selected else " "
             fields = [
                 f"{entry.label[:24]}",
@@ -1235,6 +1277,7 @@ class NetworkScreen(ModalScreen[None]):
             if entry.stale:
                 fields.append(_t(_x.network_panel_stale_tag()))
             self._row(body, fields, width, lead=f"{cursor} ")
+        self._cloud_network_row(body, width, index=len(mesh_entries))
 
     def _detail_section(self, body: Text, width: int) -> None:
         label = self._detail_label()
@@ -1355,7 +1398,7 @@ class NetworkScreen(ModalScreen[None]):
             # already computed for this same render.
             wording = (
                 "no peers yet — /network invite mints a token"
-                if self._entries()
+                if self._mesh_entries()
                 else "no peers yet — a device you pair appears here"
             )
             body.append(_hanging_row("  ", wording, width) + "\n", style="dim")

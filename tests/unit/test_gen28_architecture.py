@@ -30,6 +30,7 @@ import ast
 import base64
 import io
 import json
+import os
 import re
 import time
 import zipfile
@@ -1604,6 +1605,101 @@ async def test_gen28_remediation_major1_indirect_bash_and_gui_repair_tracking(
         assert len(r2_calls) == 1
     finally:
         await sess_b.dispose()
+
+
+@pytest.mark.asyncio
+async def test_gen28_contract_repair_credit_tolerates_coarse_inode_mtime_tick(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """New file written right after repair start counts even on the prior coarse tick.
+
+    Linux stamps inode ``st_mtime_ns`` from the coarse jiffies clock (up to one tick
+    behind ``time.time_ns()`` at HZ=100..1000). Setting the output file's mtime 4 ms
+    before ``repair_ns`` reproduces that tick phase deterministically on any OS.
+    """
+    r2_calls: list[dict[str, Any]] = []
+
+    async def _fake_r2(**kwargs: Any) -> cv.ContractVerificationOutcome:
+        r2_calls.append(kwargs)
+        cdir, h1, h2 = cv.create_contract_dir()
+        return cv.ContractVerificationOutcome(
+            merged_verdict="PASS",
+            h1=cv.H1Verdict(ran=True, verdict="PASS", outcome="pass", requests=1, cost_usd=0.01),
+            h2=None,
+            h1_had_fail_defects=False,
+            h2_had_fail_defects=False,
+            contract_dir=cdir,
+            h1_dir=h1,
+            h2_dir=h2,
+            script_path=None,
+        )
+
+    monkeypatch.setattr(cv, "run_cold_delta_recheck", _fake_r2)
+
+    ws = tmp_path / "ws_tick_lag"
+    ws.mkdir()
+    (ws / "report.json").write_text('{"ok": true}\n', encoding="utf-8")
+    sess = Session(
+        model=_TEST_MODEL,
+        stream_fn=_ForkableStream(lambda _r: _text_turn("Created output.csv via bash.")),
+        tools=[],
+        transcript=Transcript(tmp_path / "s_tick_lag"),
+        cwd=str(ws),
+        system_blocks_provider=lambda: ["stable", "env"],
+    )
+    try:
+        ledger = al.ExecutionArtifactLedger()
+        ledger.record_tool_execution("write", {"path": "report.json"}, "ok", False)
+        start_step = ledger.step_seq
+        defect = cv.ContractDefect(
+            check_name="report_ready",
+            spec_quote="generate build output",
+            expected="output.csv generated",
+            actual="missing",
+            observed_evidence="FAIL: missing",
+            target_path="report.json",
+        )
+        sess._turn_artifact_ledger = ledger
+        sess._turn_in_contract_verify_repair = True
+        sess._turn_contract_verify_h1_had_fail = True
+        sess._turn_contract_verify_h1_defects = (defect,)
+        sess._turn_contract_verify_request_text = "Build output."
+        sess._turn_contract_verify_repair_start_file_mutations = ledger.file_mutation_count
+        sess._turn_contract_verify_repair_start_gui_mutations = ledger.gui_mutation_count
+        sess._turn_contract_verify_repair_start_step_seq = start_step
+        sess._turn_contract_verify_repair_start_tool_calls = 1
+        sess._turn_contract_verify_repair_start_explicit_writes = dict(
+            ledger.explicit_write_file_seqs
+        )
+        sess._turn_contract_verify_repair_start_target_stats = (
+            sess._snapshot_contract_repair_target_stats((defect,), (), ledger)
+        )
+        repair_ns = time.time_ns()
+        sess._turn_active_repair_gate_start_ns = repair_ns
+        sess._completion_turn_ended_cleanly = lambda: True  # type: ignore[method-assign]
+
+        new_out = ws / "output.csv"
+        new_out.write_text("col\n1\n", encoding="utf-8")
+        coarse_mtime_ns = repair_ns - 4_000_000
+        os.utime(new_out, ns=(repair_ns, coarse_mtime_ns))
+        assert new_out.stat().st_mtime_ns < repair_ns
+        ledger.record_tool_execution("bash", {"command": "python3 build_output.py"}, "ok", False)
+        sess._turn_executed_tool_calls = 2
+
+        class _FakeDelta:
+            discovered_files = (str(new_out),)
+
+        async def _fake_delta(*_args: Any, **_kwargs: Any) -> Any:
+            return _FakeDelta()
+
+        monkeypatch.setattr(sess, "_snapshot_turn_workspace_delta_cached", _fake_delta)
+
+        msgs = await sess._handle_active_contract_verify_yield()
+        assert msgs == []
+        assert sess._contract_repair_edited is True
+        assert len(r2_calls) == 1
+    finally:
+        await sess.dispose()
 
 
 def test_gen28_remediation_major2_credential_guard_strict_directionality() -> None:

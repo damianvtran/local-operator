@@ -23,6 +23,12 @@
     "role": "status footer",
     "tone": "plain, terse"
   },
+  "tui.session_sidebar.location_cloud_inline": {
+    "maxCells": 24,
+    "note": "Lowercase inline location phrase for subtitles or inline clauses meaning 'on Radient Cloud'. Radient Cloud is a brand name and stays verbatim 'Radient Cloud' with its capital R and C.",
+    "role": "inline location label",
+    "tone": "plain, terse"
+  },
   "tui.session_sidebar.pinned_overflow": {
     "maxCells": 29,
     "note": "Muted note under the Pinned heading when some pinned sessions are below the visible page; tells the user to scroll to see them. {count} is the number for plural selection; {shown} is the same number pre-formatted as raw digits — insert {shown}, do not localise digits. 'scroll' is an instruction. English is 24 cells at N=99. The sidebar's content width is 29 cells by default (30-cell panel minus its border) and grows to 43 on a wide terminal; anything longer is cropped with an ellipsis, so keep it short.",
@@ -35,33 +41,15 @@
     "role": "fallback label",
     "tone": "plain, terse"
   },
-  "tui.session_sidebar.section.needs_you": {
-    "maxCells": 24,
-    "note": "Heading over conversations that actively require the operator right now (blocking approvals or questions, open queued asks, high-priority agent alerts, failed turns, or non-answering sessions). Rendered above Pinned as 'Needs you · {count}' with the count suffix painted by code outside this string. Keep short so the label survives beside ' · N' at the 24-cell narrow sidebar floor.",
-    "role": "section heading",
-    "tone": "plain, terse"
-  },
-  "tui.session_sidebar.section.unread": {
-    "maxCells": 29,
-    "note": "Conversations with an unread human reply, an explicit notification, or unanswered questions. Not the broad activity count.",
-    "role": "section heading",
-    "tone": "plain, terse"
-  },
-  "tui.session_sidebar.section.running": {
-    "maxCells": 29,
-    "note": "Conversations with work in progress or a blocking decision, not merely open conversations.",
-    "role": "section heading",
-    "tone": "plain, terse"
-  },
-  "tui.session_sidebar.section.week": {
-    "maxCells": 29,
-    "note": "The five local calendar days before yesterday, after Today and Yesterday.",
-    "role": "section heading",
-    "tone": "plain, terse"
-  },
   "tui.session_sidebar.section.active": {
     "maxCells": 29,
     "note": "Heading over sessions that are currently running/open. The sidebar's content width is 29 cells by default (30-cell panel minus its border) and grows to 43 on a wide terminal; anything longer is cropped with an ellipsis, so keep it short.",
+    "role": "section heading",
+    "tone": "plain, terse"
+  },
+  "tui.session_sidebar.section.needs_you": {
+    "maxCells": 24,
+    "note": "Heading over conversations that actively require the operator right now (blocking approvals or questions, open queued asks, high-priority agent alerts, failed turns, or non-answering sessions). Rendered above Pinned as 'Needs you · {count}' with the count suffix painted by code outside this string. Keep short so the label survives beside ' · N' at the 24-cell narrow sidebar floor.",
     "role": "section heading",
     "tone": "plain, terse"
   },
@@ -77,9 +65,27 @@
     "role": "section heading",
     "tone": "plain, terse"
   },
+  "tui.session_sidebar.section.running": {
+    "maxCells": 29,
+    "note": "Conversations with work in progress or a blocking decision, not merely open conversations.",
+    "role": "section heading",
+    "tone": "plain, terse"
+  },
   "tui.session_sidebar.section.subagent": {
     "maxCells": 27,
     "note": "Heading over sessions that were delegated to a subagent (a helper agent). The ⌥ glyph is painted before it by code and is not part of the message. The sidebar's content width is 29 cells by default (30-cell panel minus its border) and grows to 43 on a wide terminal; anything longer is cropped with an ellipsis, so keep it short.",
+    "role": "section heading",
+    "tone": "plain, terse"
+  },
+  "tui.session_sidebar.section.unread": {
+    "maxCells": 29,
+    "note": "Conversations with an unread human reply, an explicit notification, or unanswered questions. Not the broad activity count.",
+    "role": "section heading",
+    "tone": "plain, terse"
+  },
+  "tui.session_sidebar.section.week": {
+    "maxCells": 29,
+    "note": "The five local calendar days before yesterday, after Today and Yesterday.",
     "role": "section heading",
     "tone": "plain, terse"
   },
@@ -105,6 +111,12 @@
     "maxCells": 29,
     "note": "Heading painted at the top of the left session sidebar only while the list has no section headings (loading, empty or error state). The sidebar's content width is 29 cells by default (30-cell panel minus its border) and grows to 43 on a wide terminal; anything longer is cropped with an ellipsis, so keep it short.",
     "role": "panel title",
+    "tone": "plain, terse"
+  },
+  "tui.session_sidebar.tooltip.cloud_location": {
+    "maxCells": 24,
+    "note": "Tooltip location clause for a conversation running on Radient Cloud. Radient Cloud is a brand name and stays verbatim 'Radient Cloud' in every locale. Never add trailing punctuation; replaces the device-name location line.",
+    "role": "tooltip location label",
     "tone": "plain, terse"
   },
   "tui.session_sidebar.tooltip.location": {

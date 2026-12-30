@@ -79,6 +79,8 @@ ACTIONS = (
     # Mesh file transfer (docs/design/mesh-file-transfer.md, Decision 5): a group
     # whose verbs take a source and a destination path; S1 ships `pull`.
     "files",
+    # Radient Cloud account sessions run without joining a mesh network.
+    "cloud",
 )
 
 
@@ -3413,3 +3415,133 @@ def test_a_refusal_is_red_unless_no_color_is_set(
     assert "Another change was in progress." in err
     assert ("\033[" in err) is (no_color is None)
     assert "\nlop network approvals apply ap_x\n" in err
+
+
+def _fake_cloud_client(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    list_error: BaseException | None = None,
+    create_error: BaseException | None = None,
+) -> list[tuple[str, dict[str, Any]]]:
+    from types import SimpleNamespace
+
+    from local_operator.remote_compute import cloud_client as cloud_client_mod
+    from local_operator.remote_compute.cloud_client import CloudSessionSummary
+
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    class FakeCloudClient:
+        async def list_sessions(self, **kwargs: Any) -> Any:
+            calls.append(("list_sessions", kwargs))
+            if list_error is not None:
+                raise list_error
+            summary = CloudSessionSummary.from_dict(
+                {
+                    "session_id": "cs-1",
+                    "title": "Existing task",
+                    "compute_mode": "cheap",
+                    "status": "running",
+                }
+            )
+            return SimpleNamespace(sessions=[summary], next_cursor=None)
+
+        async def create_session(self, **kwargs: Any) -> dict[str, Any]:
+            calls.append(("create_session", kwargs))
+            if create_error is not None:
+                raise create_error
+            return {"session_id": "cs-2", "compute_mode": kwargs.get("compute_mode")}
+
+        async def aclose(self) -> None:
+            calls.append(("aclose", {}))
+
+    monkeypatch.setattr(cloud_client_mod, "CloudComputeClient", FakeCloudClient)
+    return calls
+
+
+def test_network_cloud_bare_lists_sessions_without_mesh(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    calls = _fake_cloud_client(monkeypatch)
+
+    def _forbid_mesh(args: Namespace) -> int:
+        raise AssertionError("network cloud must never run mesh init/join handlers")
+
+    monkeypatch.setitem(net_cli._HANDLERS, "init", _forbid_mesh)  # noqa: SLF001
+    monkeypatch.setitem(net_cli._HANDLERS, "join", _forbid_mesh)  # noqa: SLF001
+
+    parsed = _parser().parse_args(["network", "cloud"])
+    assert parsed.network_command == "cloud"
+    assert parsed.cloud_args == []
+    assert parsed.json is False
+    assert net_cli.main(parsed) == 0
+    assert [name for name, _ in calls] == ["list_sessions", "aclose"]
+    assert "cloud:cs-1" in capsys.readouterr().out
+
+
+def test_network_cloud_new_passes_mode_and_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = _fake_cloud_client(monkeypatch)
+    parsed = _parser().parse_args(["network", "cloud", "new", "cheap", "hello", "world"])
+    assert net_cli.main(parsed) == 0
+    creates = [kw for name, kw in calls if name == "create_session"]
+    assert len(creates) == 1
+    assert creates[0]["compute_mode"] == "cheap"
+    assert creates[0]["prompt"] == "hello world"
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["network", "cloud", "new", "fast", "--json", "go"],
+        ["network", "cloud", "--json", "new", "fast", "go"],
+        ["network", "cloud", "new", "fast", "go", "--json"],
+    ],
+)
+def test_network_cloud_json_flag_position_is_stable(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], argv: list[str]
+) -> None:
+    calls = _fake_cloud_client(monkeypatch)
+    parsed = _parser().parse_args(argv)
+    assert net_cli.main(parsed) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["compute_mode"] == "fast"
+    creates = [kw for name, kw in calls if name == "create_session"]
+    assert len(creates) == 1
+    assert creates[0]["compute_mode"] == "fast"
+    assert creates[0]["prompt"] == "go"
+
+
+def test_network_cloud_json_list_prints_json(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _fake_cloud_client(monkeypatch)
+    parsed = _parser().parse_args(["network", "cloud", "--json"])
+    assert net_cli.main(parsed) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["sessions"][0]["session_id"] == "cs-1"
+
+
+@pytest.mark.parametrize(
+    ("kind", "expected_rc", "needle"),
+    [("login", 2, "Sign in with Radient"), ("remote", 1, "")],
+)
+def test_network_cloud_refusal_exit_codes(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    kind: str,
+    expected_rc: int,
+    needle: str,
+) -> None:
+    from local_operator.remote_compute.errors import RemoteComputeError
+    from local_operator.tunnels.errors import LoginRequired
+
+    exc: BaseException
+    if kind == "login":
+        exc = LoginRequired("no login")
+    else:
+        exc = RemoteComputeError("insufficient credit", code="insufficient_credit", status=402)
+    calls = _fake_cloud_client(monkeypatch, list_error=exc)
+    parsed = _parser().parse_args(["network", "cloud"])
+    assert net_cli.main(parsed) == expected_rc
+    captured = capsys.readouterr()
+    assert needle in captured.err
+    assert calls[-1][0] == "aclose"

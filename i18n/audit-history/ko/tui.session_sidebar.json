@@ -2,7 +2,7 @@
   "schema": 1,
   "locale": "ko",
   "namespace": "tui.session_sidebar",
-  "history_sha256": "25b3b5d80589deea0aa1771c2aec438fb17bf13c210fb1384ef8498c30cf43a5",
+  "history_sha256": "8740c59e1466062b105799154fe7b9ebff6cb16da059cc84f9f0246be2363f5a",
   "entries": [
     {
       "locale": "ko",
@@ -22,6 +22,40 @@
       },
       "status": "passed",
       "note": "Idiomatic native audit pass for ar/ko/pt/uk expansion (session d500b4018780): translated by openrouter/anthropic/claude-sonnet-5.5; primary independent native audit by openrouter/openai/gpt-6.1-sol, all BLOCKER/MAJOR findings remediated and verified 0 verifier errors. Key parity 25 keys vs en; target sha256 2b625f08f18392c2."
+    },
+    {
+      "locale": "ko",
+      "namespace": "tui.session_sidebar",
+      "source_sha256": "8bdbb174d5b4dbc4dcf40cbb243eb81fd239bb9b9483d1bb21c835251742c23d",
+      "context_sha256": "f7e05dbd849670a260d727820ce7f40fc9596df66803edb2a44dd53c43f8f0bb",
+      "target_sha256": "97357970d0341d8215fa754059706901b652335631e465772fbddb6644ddf87a",
+      "translator": {
+        "agent": "i18n-translator (task subagent)",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "date": "2026-12-28",
+        "commit": "ddb71f7be80a56864dca2bcd59c5ead7f5d5a964",
+        "session": "0e66a8932565",
+        "fallback": "none observed"
+      },
+      "auditor": {
+        "agent": "i18n-auditor (reviewer role subagent)",
+        "session": "0a25b7fafd84",
+        "model": "openrouter/moonshotai/kimi-k3.2-flash",
+        "date": "2026-12-28",
+        "fallback": "none observed",
+        "independent_from_translator": true,
+        "result": "passed",
+        "findings": 0,
+        "unresolved_blocker_major": 0,
+        "severity_counts": {
+          "blocker": 0,
+          "major": 0,
+          "minor": 0,
+          "nit": 0
+        }
+      },
+      "status": "passed",
+      "note": "R3 independent delta audit by i18n-auditor session 0a25b7fafd84 (independent of translator session 0e66a8932565; model openrouter/moonshotai/kimi-k3.2-flash; 0 auditor edits, target bytes = translator output): 2 new keys (location_cloud_inline, tooltip.cloud_location) + full 27-key namespace parity, 0 placeholder/ICU arg deltas (check.py --catalogues-only 0 problems), brand 'Radient Cloud' verbatim Latin, maxCells 24 satisfied (measured cell_len 16-18), NFC & no bidi controls verified, 0 blocker/major/minor/nit. Locale rationale: invariant locative particle 에서 attached directly with no space after Latin brand per ko.md L121-123 explicit model 'Radient Console에서' and L663-666 Fixed-Coda/invariant rule, label fragment with no predicate ending or trailing period."
     }
   ]
 }

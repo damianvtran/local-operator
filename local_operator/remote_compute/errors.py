@@ -57,6 +57,7 @@ class RemoteComputeError(ValueError):
     status: int | None = None
     #: Seconds the server asked the caller to wait, parsed from ``Retry-After``.
     retry_after: float | None = None
+    limit: int | None = None
 
     def __init__(
         self,
@@ -65,11 +66,14 @@ class RemoteComputeError(ValueError):
         code: str | None = None,
         status: int | None = None,
         retry_after: float | None = None,
+        limit: int | None = None,
     ) -> None:
         super().__init__(message)
         self.code = code
         self.status = status
         self.retry_after = retry_after
+        # Structured server limit (e.g. `run_limit`) for `{limit}` copy interpolation.
+        self.limit = limit
 
 
 class InvalidRequest(RemoteComputeError):
@@ -83,6 +87,34 @@ class InvalidRequest(RemoteComputeError):
 
 class InsufficientCredit(RemoteComputeError):
     """402 — admission refused for credit, so no retry changes the answer."""
+
+
+class BillingExhaustedRunning(InsufficientCredit):
+    """Mid-run balance exhaustion / wake refusal (`billing_exhausted_running`).
+
+    Subclasses `InsufficientCredit` so existing balance handlers still catch it,
+    while UI copy distinguishes pre-start refusal from post-exhaustion sleep.
+    """
+
+
+class BillingInactive(RemoteComputeError):
+    """402 ``billing_inactive`` — billing account is non-active/suspended/funding-reversed.
+
+    Kept distinct from :class:`InsufficientCredit` per RFC §5: a top-up does not
+    reactivate a suspended billing account; its remedy is `Open Radient billing`,
+    not `Add credits` (§7.4 `refusal.billing_inactive`).
+    """
+
+
+class RemoteComputeRevoked(RemoteComputeError):
+    """The server refused with code ``revoked`` (run/session/token revoked).
+
+    Distinct from :class:`~local_operator.tunnels.errors.LoginRequired`: on
+    Radient Cloud a ``revoked`` answer is a revoked run token or revoked cloud
+    session segment, NOT a dead Radient OAuth login — telling the user to
+    ``lop login radient`` for a revoked session token sent them through a login
+    that could never fix the session.
+    """
 
 
 class PreviewNotEnabled(RemoteComputeError):
@@ -430,6 +462,19 @@ REFUSAL_CODES: frozenset[str] = frozenset(
         "not_configured",
         "org_mfa_enrollment_required",
         "org_mfa_reauth_required",
+        # Radient Cloud `/cloud/*` contract codes (RFC §5). Listed here so
+        # `refusal_code` recognises them and surfaces can map `code` to their
+        # locked copy key rather than losing the code or reading raw `msg`.
+        "billing_inactive",
+        "billing_exhausted_running",
+        "session_deleting",
+        "session_running",
+        "session_terminal",
+        "cloud_images_unsupported",
+        "invalid_compute_mode",
+        "invalid_size",
+        "relay_not_ready",
+        "file_too_large",
     }
 )
 
@@ -480,7 +525,7 @@ ERROR_BY_CODE: dict[str, type[RemoteComputeError] | _LoginRequiredSentinel] = {
     "name_claimed": Conflict,
     "not_found": RunNotFound,
     "run_finished": Conflict,
-    "revoked": LOGIN_REQUIRED,
+    "revoked": RemoteComputeRevoked,
     "invalid_request": InvalidRequest,
     # A key the SERVER calls invalid is a contract disagreement, not a typo: this
     # client checks shape before sending (``check_idempotency_key``), so a key it
@@ -492,6 +537,16 @@ ERROR_BY_CODE: dict[str, type[RemoteComputeError] | _LoginRequiredSentinel] = {
     "not_configured": Conflict,
     "org_mfa_enrollment_required": LOGIN_REQUIRED,
     "org_mfa_reauth_required": LOGIN_REQUIRED,
+    "billing_inactive": BillingInactive,
+    "billing_exhausted_running": BillingExhaustedRunning,
+    "session_deleting": Conflict,
+    "session_running": Conflict,
+    "session_terminal": Conflict,
+    "cloud_images_unsupported": InvalidRequest,
+    "invalid_compute_mode": InvalidRequest,
+    "invalid_size": InvalidRequest,
+    "file_too_large": InvalidRequest,
+    "relay_not_ready": CapacityUnavailable,
 }
 
 #: Status → type, one row per status the public contract names EXCEPT 401,
@@ -663,6 +718,7 @@ def refusal_for(
     message: str | None = None,
     retry_after: float | None = None,
     org_name: str | None = None,
+    limit: int | None = None,
 ) -> RemoteComputeError | LoginRequired:
     """The typed failure for an HTTP answer, by CODE first and status second.
 
@@ -688,12 +744,15 @@ def refusal_for(
     ``isinstance(error, RemoteComputeError)`` — a ``getattr`` default read would
     silently answer ``None`` for a real refusal that omitted the field.
     """
-    if status == 401:
+    error_type = _error_for(status, code=code, message=message)
+    # A `code: "revoked"` answer maps to RemoteComputeRevoked even on HTTP 401: the
+    # run/session token was revoked, not the operator's Radient OAuth login, and
+    # telling them to `lop login radient` would send them through a dead remedy.
+    if status == 401 and code != "revoked":
         return LoginRequired(
             "The Radient login was refused for this remote-compute request (HTTP 401); log in "
             "again with `lop login radient`."
         )
-    error_type = _error_for(status, code=code, message=message)
     if isinstance(error_type, _LoginRequiredSentinel):
         if code in ("org_mfa_enrollment_required", "org_mfa_reauth_required"):
             from local_operator.providers.auth_cli import org_mfa_cli_guidance
@@ -711,9 +770,19 @@ def refusal_for(
         )
     if error_type is None:
         return RemoteComputeError(
-            _sentence(status), code=code, status=status, retry_after=retry_after
+            _sentence(status),
+            code=code,
+            status=status,
+            retry_after=retry_after,
+            limit=limit,
         )
-    return error_type(_sentence(status), code=code, status=status, retry_after=retry_after)
+    return error_type(
+        _sentence(status),
+        code=code,
+        status=status,
+        retry_after=retry_after,
+        limit=limit,
+    )
 
 
 def _error_for(
@@ -752,6 +821,9 @@ __all__ = [
     "ERROR_BY_STATUS",
     "LOGIN_REQUIRED",
     "REFUSAL_CODES",
+    "BillingExhaustedRunning",
+    "BillingInactive",
+    "RemoteComputeRevoked",
     "BundleApplyFailed",
     "CapacityUnavailable",
     "Conflict",

@@ -284,13 +284,13 @@ def test_size_guard_fails_over_budget(tmp_path: Path, capsys: pytest.CaptureFixt
 def test_a_tighter_budget_fails_what_the_release_budget_passes(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """PR CI's --budget-mib 25.5 goes red before the release's 25.9 MiB would."""
-    _sized(tmp_path / "a-1.0-py3-none-any.whl", int(25.55 * SIZE["MIB"]))
+    """PR CI's --budget-mib 25.7 goes red before the release's 26.1 MiB would."""
+    _sized(tmp_path / "a-1.0-py3-none-any.whl", int(25.75 * SIZE["MIB"]))
     assert SIZE["main"]([str(tmp_path)]) == 0
-    assert SIZE["main"](["--budget-mib", "25.5", str(tmp_path)]) == 1
-    assert "over the 25.5 MiB budget" in capsys.readouterr().err
-    _sized(tmp_path / "a-1.0-py3-none-any.whl", int(25.5 * SIZE["MIB"]))
-    assert SIZE["main"](["--budget-mib", "25.5", str(tmp_path)]) == 0
+    assert SIZE["main"](["--budget-mib", "25.7", str(tmp_path)]) == 1
+    assert "over the 25.7 MiB budget" in capsys.readouterr().err
+    _sized(tmp_path / "a-1.0-py3-none-any.whl", int(25.7 * SIZE["MIB"]))
+    assert SIZE["main"](["--budget-mib", "25.7", str(tmp_path)]) == 0
     assert "over the" not in capsys.readouterr().err
 
 
@@ -307,36 +307,41 @@ def test_keyagent_overhead_covers_measured_macos_bundles() -> None:
 def test_v0133_0_pure_wheel_passes_the_pr_line_and_budget_cannot_exceed_release(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Real 0.133.0/0.134.13/0.135.10 pure wheels pass 25.5; 25.55 MiB fails PR, passes 25.9."""
+    """Real 0.133.0-0.135.28 pure wheels pass 25.7; 25.75 MiB fails PR, passes 26.1."""
     _sized(tmp_path / "local_operator-0.133.0-py3-none-any.whl", 26_075_947)
-    assert SIZE["main"](["--budget-mib", "25.5", str(tmp_path)]) == 0
+    assert SIZE["main"](["--budget-mib", "25.7", str(tmp_path)]) == 0
     assert "::error::" not in capsys.readouterr().err
 
     # Real PR #5995 pure wheel that failed --budget-mib 25.2 on 3e601383.
     _sized(tmp_path / "local_operator-0.134.13-py3-none-any.whl", 26_447_956)
-    assert SIZE["main"](["--budget-mib", "25.5", str(tmp_path)]) == 0
+    assert SIZE["main"](["--budget-mib", "25.7", str(tmp_path)]) == 0
     assert "::error::" not in capsys.readouterr().err
 
     # Real PR #6053 pure wheel that failed --budget-mib 25.3 on 5c435656d9.
     _sized(tmp_path / "local_operator-0.135.10-py3-none-any.whl", 26_558_891)
-    assert SIZE["main"](["--budget-mib", "25.5", str(tmp_path)]) == 0
+    assert SIZE["main"](["--budget-mib", "25.7", str(tmp_path)]) == 0
     assert "::error::" not in capsys.readouterr().err
 
-    # Expected macOS wheel at the 25.5 MiB PR ceiling (measured 361,034 B bundles) fits BUDGET.
+    # Real PR #6017 pure wheel that failed --budget-mib 25.5 on cac78c0b0a by 10,603 B.
+    _sized(tmp_path / "local_operator-0.135.28-py3-none-any.whl", 26_749_291)
+    assert SIZE["main"](["--budget-mib", "25.7", str(tmp_path)]) == 0
+    assert "::error::" not in capsys.readouterr().err
+
+    # Expected macOS wheel at the 25.7 MiB PR ceiling (measured 361,034 B bundles) fits BUDGET.
     mac_dir = tmp_path / "mac"
     mac_dir.mkdir()
     _sized(
         mac_dir / "local_operator-0.135.10-py3-none-macosx_11_0_universal2.whl",
-        int(25.5 * SIZE["MIB"]) + 361_034,
+        int(25.7 * SIZE["MIB"]) + 361_034,
     )
     assert SIZE["main"]([str(mac_dir)]) == 0
     assert "over the" not in capsys.readouterr().err
 
-    _sized(tmp_path / "local_operator-0.135.10-py3-none-any.whl", int(25.55 * SIZE["MIB"]))
+    _sized(tmp_path / "local_operator-0.135.10-py3-none-any.whl", int(25.75 * SIZE["MIB"]))
     assert SIZE["main"]([str(tmp_path)]) == 0
     assert "over the" not in capsys.readouterr().err
-    assert SIZE["main"](["--budget-mib", "25.5", str(tmp_path)]) == 1
-    assert "over the 25.5 MiB budget" in capsys.readouterr().err
+    assert SIZE["main"](["--budget-mib", "25.7", str(tmp_path)]) == 1
+    assert "over the 25.7 MiB budget" in capsys.readouterr().err
 
     with pytest.raises(SystemExit):
         SIZE["main"](["--budget-mib", str(SIZE["BUDGET"] / SIZE["MIB"] + 0.1), str(tmp_path)])

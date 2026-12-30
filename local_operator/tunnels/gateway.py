@@ -40,6 +40,8 @@ from local_operator.tunnels.config import validate_connection
 from local_operator.tunnels.request_log import RequestLog, note_reason
 
 MAX_BODY_BYTES = 10 * 1024 * 1024
+# Cloud workspace uploads carry base64 JSON up to 25 MiB decoded (~33.4 MiB wire).
+MAX_CLOUD_UPLOAD_BODY_BYTES = 36 * 1024 * 1024
 MAX_STREAM_SECONDS = 60
 AUTHORIZATION_LEASE_SECONDS = 30
 #: Clock-skew leeway (seconds) for the Radient-signed origin assertion
@@ -854,7 +856,15 @@ class Gateway:
         connector_ready: Callable[[], bool] | None = None,
         connector_transport: Callable[[], str] | None = None,
         cloudflared_running: Callable[[], bool] | None = None,
+        max_stream_seconds: float | None = None,
     ) -> None:
+        # Keyword-only per-stream lifetime cap. Resolve MAX_STREAM_SECONDS at
+        # construction time rather than import time so tests/operators patching the
+        # module default still take effect; default stays 60 s on device tunnels and
+        # Radient Cloud runners pass 1800 s to outlive the 1200 s SSE window (§3.2).
+        self.max_stream_seconds = float(
+            MAX_STREAM_SECONDS if max_stream_seconds is None else max_stream_seconds
+        )
         self.connection = validate_connection(connection)
         self.client = client
         self.verifier = OriginVerifier(connection["origin_auth"], client)
@@ -1087,12 +1097,17 @@ class Gateway:
         ):
             note_reason(request.scope, "cross_origin")
             return JSONResponse({"error": "same-origin request required"}, status_code=403)
+        body_limit = (
+            MAX_CLOUD_UPLOAD_BODY_BYTES
+            if request.method == "POST" and request.url.path == "/api/cloud-workspace/upload"
+            else MAX_BODY_BYTES
+        )
         body = bytearray()
         async for chunk in request.stream():
             body.extend(chunk)
-            if len(body) > MAX_BODY_BYTES:
+            if len(body) > body_limit:
                 note_reason(request.scope, "body_too_large")
-                return JSONResponse({"error": "request exceeds 10 MiB"}, status_code=413)
+                return JSONResponse({"error": "request body too large"}, status_code=413)
         if request.method in {"GET", "HEAD"} and body:
             note_reason(request.scope, "unexpected_body")
             return JSONResponse({"error": "GET/HEAD bodies are not supported"}, status_code=400)
@@ -1222,7 +1237,7 @@ class Gateway:
             # deadline gets no terminator with the old shape and a complete
             # body with this one. The deadline is unchanged; it is checked
             # before every read and bounds each wait.
-            deadline = time.monotonic() + MAX_STREAM_SECONDS
+            deadline = time.monotonic() + self.max_stream_seconds
             chunks = upstream.aiter_raw()
             try:
                 while True:
@@ -1318,7 +1333,9 @@ class Gateway:
                 tasks = [asyncio.create_task(to_origin()), asyncio.create_task(to_browser())]
                 try:
                     await asyncio.wait(
-                        tasks, timeout=MAX_STREAM_SECONDS, return_when=asyncio.FIRST_COMPLETED
+                        tasks,
+                        timeout=self.max_stream_seconds,
+                        return_when=asyncio.FIRST_COMPLETED,
                     )
                 finally:
                     for task in tasks:

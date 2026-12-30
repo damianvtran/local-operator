@@ -825,6 +825,18 @@ _AMBIENT_VARS = (
     # ``forge-agent push --device`` for the git it starts, so a suite run from a git hook of such
     # a push would inherit it and pick the wrong one of two bots.
     "LOCAL_OPERATOR_FORGE_DEVICE",
+    "LOP_CLOUD_GENERATION",
+    "LOP_CLOUD_LOG_LEVEL",
+    "LOP_CLOUD_REPO_REF",
+    "LOP_CLOUD_REPO_SHA",
+    "LOP_CLOUD_REPO_URL",
+    "LOP_CLOUD_SERVER_BASE_URL",
+    "LOP_CLOUD_SESSION_ID",
+    "LOP_CLOUD_WORKSPACE",
+    "LOP_RUNNER_REEXECED",
+    "LOP_RUN_TOKEN",
+    "LOP_RUN_TOKEN_FD",
+    "LOP_RUN_TOKEN_PARAMETER_ARN",
 )
 
 #: The two escape hatches that keep a test from reaching the developer's real

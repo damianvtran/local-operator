@@ -25,6 +25,10 @@ def footer_refresh_failed() -> Msg:
     return Msg("tui.session_sidebar.footer.refresh_failed", {})
 
 
+def location_cloud_inline() -> Msg:
+    return Msg("tui.session_sidebar.location_cloud_inline", {})
+
+
 def pinned_overflow(*, count: int | float, shown: str) -> Msg:
     return Msg("tui.session_sidebar.pinned_overflow", {"count": count, "shown": shown})
 
@@ -79,6 +83,10 @@ def state_loading() -> Msg:
 
 def title() -> Msg:
     return Msg("tui.session_sidebar.title", {})
+
+
+def tooltip_cloud_location() -> Msg:
+    return Msg("tui.session_sidebar.tooltip.cloud_location", {})
 
 
 def tooltip_location(*, device: str) -> Msg:

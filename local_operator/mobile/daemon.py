@@ -13393,6 +13393,16 @@ def build_app(daemon: MobileDaemon):
             return denied
         return await _command(request, binary=False)
 
+    async def api_cloud_workspace_upload_endpoint(request: Request) -> Response:
+        # Cloud runner upload (contract v1 §5.1): same cookie + exact Origin gate
+        # as /command, so Gateway-forwarded and loopback calls both authenticate.
+        denied = gate(request)
+        if denied is not None:
+            return denied
+        from local_operator.remote_compute.upload import api_cloud_workspace_upload
+
+        return await api_cloud_workspace_upload(request)
+
     async def _command(request: Request, *, binary: bool) -> Response:
         """Shared mutation endpoint: {op, ...} → control frame."""
         session_id = str(request.path_params["session_id"])
@@ -17747,6 +17757,11 @@ def build_app(daemon: MobileDaemon):
             api_session_supplement_file,
         ),
         Route("/api/sessions/{session_id:str}/command", api_command, methods=["POST"]),
+        Route(
+            "/api/cloud-workspace/upload",
+            api_cloud_workspace_upload_endpoint,
+            methods=["POST"],
+        ),
         Route("/api/location-consent", api_location_consent_get, methods=["GET"]),
         Route("/api/location-consent", api_location_consent_post, methods=["POST"]),
         Route(
@@ -18159,15 +18174,39 @@ def _tmp_dir() -> str:
     return str(Path(tempfile.gettempdir()).resolve())
 
 
+_CLOUD_WORKSPACE_DEFAULT = "/workspace"
+
+
+def _cloud_spawn_root() -> Path | None:
+    """The cloud runner's workspace root when this process is its daemon.
+
+    Inside a cloud runner task HOME is ``/workspace/home`` and TMPDIR is
+    ``/workspace/tmp``, while the session the desktop asks the daemon to start
+    works in the runner's workspace root (``/workspace``) — the same root the
+    supervisor clones, snapshots and defaults to. That root is neither home nor
+    tmp, so the gate would refuse every desktop start with HTTP 400
+    ``invalid_start_directory``. Admit it ONLY when this process is the cloud
+    runner's daemon, proven by the runner's own ``LOP_CLOUD_SESSION_ID`` env
+    marker; a plain local daemon keeps the home/tmp gate even when the markerless
+    ``LOP_CLOUD_WORKSPACE`` happens to be set in its environment.
+    """
+    if not str(os.environ.get("LOP_CLOUD_SESSION_ID") or "").strip():
+        return None
+    raw = str(os.environ.get("LOP_CLOUD_WORKSPACE") or "").strip()
+    return Path(raw or _CLOUD_WORKSPACE_DEFAULT).expanduser().resolve()
+
+
 def _spawn_dir_allowed(cwd_path: Path) -> bool:
     """Whether a resolved directory may host a phone-started session: anywhere
-    under the owner's home, or the system temp dir (a common scratch root).
-    Both bounds are on RESOLVED paths so a symlinked ``/tmp`` still matches."""
-    home = Path.home().resolve()
-    if cwd_path == home or home in cwd_path.parents:
-        return True
-    tmp = Path(_tmp_dir())
-    return cwd_path == tmp or tmp in cwd_path.parents
+    under the owner's home, or the system temp dir (a common scratch root); and
+    — only inside the cloud runner's daemon — the sandbox workspace root. Every
+    bound is on RESOLVED paths (no string-prefix checks) so a symlinked
+    ``/tmp`` still matches, and a non-cloud daemon admits only home and tmp."""
+    roots = [Path.home().resolve(), Path(_tmp_dir())]
+    cloud_root = _cloud_spawn_root()
+    if cloud_root is not None:
+        roots.append(cloud_root)
+    return any(cwd_path == root or root in cwd_path.parents for root in roots)
 
 
 def _recent_directories(limit: int = 8) -> list[str]:

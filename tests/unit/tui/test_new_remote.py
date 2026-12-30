@@ -65,7 +65,7 @@ def test_the_refusal_states_the_form_rather_than_listing_peers() -> None:
     spec = slash_command_for("/new")
     assert spec is not None
     refusal = command_argument_refusal(spec, "remote devon and then a sentence")
-    assert refusal == "Use /new remote <peer> — or /new for a session on this device"
+    assert refusal == "Use /new, /new remote <peer>, or /new cloud [cheap|fast] [prompt]"
 
 
 def test_peer_name_tokens_are_sorted_names_then_ids_without_duplicates(
@@ -288,10 +288,15 @@ def _peer_catalogue_is_stubbed(monkeypatch: pytest.MonkeyPatch) -> list[float]:
 
 
 @pytest.mark.asyncio
-async def test_the_picker_offers_remote_then_every_known_peer(
+async def test_the_picker_offers_cloud_then_every_known_peer(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Typed keystroke for keystroke, then the rows read off the real picker."""
+    """Typed keystroke for keystroke, then the rows read off the real picker.
+
+    P4 (RFC §7, Design/UX R3) leads with the two Radient Cloud rows (`cloud` and
+    `cloud fast`) ahead of every known mesh peer; peer rows keep their exact
+    positions, labels, and `remote <peer>` fill tokens shifted behind them.
+    """
     from local_operator.tui.widgets.editor import Editor
 
     _peers(
@@ -325,13 +330,20 @@ async def test_the_picker_offers_remote_then_every_known_peer(
         # …and the device sits in the NAME column, which is the column a reader
         # scans down, rather than in the description.
         rows = editor._picker.render_rows(70)
-        assert rows[0].plain.split()[1] == "damian-mbp", rows[0].plain
-        assert "unnamed device" in rows[1].plain, rows[1].plain
+        assert "Radient Cloud" in rows[0].plain and "Cheaper" in rows[0].plain, rows[0].plain
+        assert "Radient Cloud" in rows[1].plain and "Faster" in rows[1].plain, rows[1].plain
+        assert rows[2].plain.split()[0] == "damian-mbp", rows[2].plain
+        assert "unnamed device" in rows[3].plain, rows[3].plain
         # The row NAMES — what choosing a row puts in the buffer — are the tokens
         # the shape accepts: the two halves of ONE contract, asserted together so
         # a row that filled something the validator then refused could not pass.
         inserted = [name for name, _item in editor._picker._matches]
-        assert inserted == ["remote damian-mbp", "remote d_bbbb"], inserted
+        assert inserted == [
+            "cloud",
+            "cloud fast",
+            "remote damian-mbp",
+            "remote d_bbbb",
+        ], inserted
         spec = slash_command_for("/new")
         assert spec is not None
         for token in inserted:
@@ -349,14 +361,13 @@ async def test_the_picker_offers_remote_then_every_known_peer(
 
 @pytest.mark.asyncio
 async def test_the_picker_says_what_to_do_with_no_peers() -> None:
-    """THE STATE EVERY NEW USER STARTS IN (design round 2, D16).
+    """Zero mesh peers: no peer/bare-`remote` trap row, only runnable cloud rows.
 
-    The list used to open with ONE row — a bare ``remote`` keyword row that
-    existed "to be SEEN rather than to be RUN" — and that row was PRE-SELECTED, so
-    the first Enter a user presses ran it and landed on a red "Use /new remote
-    <peer>…". It also suppressed the notice: ``set_notice`` returns early while
-    rows are showing, so the one sentence that says how a first peer comes to
-    exist was the sentence the row hid. No row, and the notice paints.
+    P4 (Design/UX R3) always includes the two Radient Cloud rows in `/new ` so
+    `new_choices` is non-empty even with zero mesh peers — a first-time user gets
+    working cloud rows under the cursor instead of a bare `remote` row that lands
+    on a red refusal. Explicitly typing `/new remote` still offers NO rows when
+    no mesh peers exist, so no peer selection can be confirmed by accident.
     """
     from local_operator.tui.widgets.editor import Editor
 
@@ -366,11 +377,22 @@ async def test_the_picker_says_what_to_do_with_no_peers() -> None:
         await _type(pilot, "/new ")
         editor = app.query_one(Editor)
         await pilot.pause()
-        assert not editor._picker.is_open(), "a row is under the cursor with no peers to offer"
+        assert editor._picker.is_open(), "Radient Cloud rows remain runnable with no mesh peers"
+        inserted = [name for name, _item in editor._picker._matches]
+        assert inserted == ["cloud", "cloud fast"], inserted
         painted = editor._picker.render_text(70).plain
-        assert "/network invite" in painted, painted
-        # The key the notice leaves the user holding: nothing here runs, so the
-        # first Enter cannot be answered with a refusal.
+        assert "Radient Cloud" in painted, painted
+        assert "remote " not in painted, painted
+        assert not any(name.startswith("remote") for name in inserted), inserted
+        spec = slash_command_for("/new")
+        assert spec is not None
+        for token in inserted:
+            assert command_argument_is_used(spec, token)
+
+        # Asking specifically for a mesh peer still offers no peer rows at all.
+        await _type(pilot, "remote")
+        await pilot.pause()
+        assert not editor._picker.is_open(), "a peer row is offered with zero mesh peers"
         assert not editor._picker._matches
 
 

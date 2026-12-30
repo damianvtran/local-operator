@@ -122,6 +122,8 @@ _ROW_MARK_COLUMN = 2 + PIN_CELL_WIDTH
 #: in the same cell, same ink, says it AT REST with no layout shift between the
 #: two states. The pair carries the same meaning on the desktop sibling, in its
 #: own glyph register (the sibling names no glyph of its own).
+from local_operator.remote_compute.cloud_tiers import CLOUD_MARK  # noqa: E402
+
 REMOTE_MARK = "↗"
 UNREACHABLE_REMOTE_MARK = "↛"
 
@@ -2567,7 +2569,11 @@ class SessionSidebar(Widget, can_focus=True):
         # absence already avoids.
         location = ""
         unreachable = ""
-        if entry.row.is_remote or entry.row.owner_device:
+        if entry.row.locality == "cloud":
+            # Cloud rows have no owner device or mesh network; their place is the
+            # locked location sentence (`On Radient Cloud`), never a device name.
+            location = _t_ss(_ss.tooltip_cloud_location())
+        elif entry.row.is_remote or entry.row.owner_device:
             # Four whole messages rather than an `on …` stem plus appended
             # clauses: a translator must be free to reorder device, network
             # and the staleness caveat, which concatenation would forbid.
@@ -3049,7 +3055,14 @@ class SessionSidebar(Widget, can_focus=True):
                 line.append("»" if requested else "›")
             else:
                 line.append(" ")
-            if entry.row.is_remote:
+            if entry.row.locality == "cloud":
+                # Cloud locality mark (☁): distinct from mesh remote ↗, 1 cell wide.
+                mark_style = "muted" if entry.row.reachable else "danger"
+                line.append(
+                    CLOUD_MARK,
+                    style=theme_mod.semantic_color(mark_style),
+                )
+            elif entry.row.is_remote:
                 # The LOCALITY mark: `↗` (or `↛` when unreachable) occupies one
                 # cell of the slot the caret run reserved, and it never
                 # displaces the caret. Muted, like the other prefixes: it is a

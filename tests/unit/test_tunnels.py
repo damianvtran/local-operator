@@ -4346,6 +4346,23 @@ async def test_a_failed_origin_close_does_not_replace_the_cancellation_while_rea
 
 
 @pytest.mark.asyncio
+async def test_gateway_max_stream_seconds_resolves_module_default_at_construction(
+    connection, monkeypatch
+):
+    """Module-level MAX_STREAM_SECONDS patches apply to new Gateways; explicit wins."""
+    from local_operator.tunnels import gateway as gateway_module
+
+    transport = httpx.MockTransport(lambda _request: httpx.Response(200))
+    async with httpx.AsyncClient(transport=transport) as client:
+        with monkeypatch.context() as m:
+            m.setattr(gateway_module, "MAX_STREAM_SECONDS", 0.5)
+            assert Gateway(connection, client).max_stream_seconds == 0.5
+        assert Gateway(connection, client).max_stream_seconds == 60.0
+        explicit = Gateway(connection, client, max_stream_seconds=1800)
+        assert explicit.max_stream_seconds == 1800.0
+
+
+@pytest.mark.asyncio
 async def test_a_lease_ending_under_backpressure_still_completes_the_response(
     connection, signing_key, monkeypatch
 ):

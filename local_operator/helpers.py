@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
 from local_operator.optional import missing_extra_error
+from local_operator.proc_env import strip_run_credentials
 
 if TYPE_CHECKING:
     from local_operator.types import ResponseJsonSchema
@@ -993,6 +994,7 @@ def get_posix_shell_path() -> str | None:
                     executable=shell_path,
                     timeout=10,
                     stdin=subprocess.DEVNULL,
+                    env=strip_run_credentials(os.environ),
                 )
             except FileNotFoundError:
                 # The shell binary itself does not exist; the fallback
@@ -1259,7 +1261,11 @@ def setup_cross_platform_environment():
             )
             # Use check=False as the command might legitimately not be installed
             result = subprocess.run(
-                [which_cmd, test_command], capture_output=True, text=True, check=False
+                [which_cmd, test_command],
+                capture_output=True,
+                text=True,
+                check=False,
+                env=strip_run_credentials(os.environ),
             )
             if result.returncode == 0 and result.stdout.strip():
                 # On Windows, 'where' can return multiple paths, just log the first line

@@ -80,7 +80,12 @@ def name_or_id_hit(row: SessionRow, needle: str) -> bool:
     screen, so it has to be searchable, and it must not sort as a fuzzy body
     match below every incidental digest hit.
     """
-    return needle in fork_haystack(row).lower() or needle in row.id.lower()
+    if needle in fork_haystack(row).lower() or needle in row.id.lower():
+        return True
+    if getattr(row, "locality", "") == "cloud":
+        owner = (getattr(row, "owner_device_name", "") or "").lower()
+        return needle in owner or ("radient cloud" in owner and "radient cloud".startswith(needle))
+    return False
 
 
 def rank_tier(row: SessionRow, needle: str, exact_body: AbstractSet[str] | None = None) -> int:
@@ -97,6 +102,10 @@ def rank_tier(row: SessionRow, needle: str, exact_body: AbstractSet[str] | None 
         return RANK_NAME
     if needle in row.id.lower():
         return RANK_ID
+    if getattr(row, "locality", "") == "cloud":
+        owner = (getattr(row, "owner_device_name", "") or "").lower()
+        if needle in owner or ("radient cloud" in owner and "radient cloud".startswith(needle)):
+            return RANK_NAME
     if exact_body and row.id in exact_body:
         return RANK_BODY
     return RANK_SOFT

@@ -514,7 +514,10 @@ from local_operator.tui.widgets.link_picker import LinkPickerScreen
 from local_operator.tui.widgets.model_picker import PERSIST_CLAUSE_MARKER, ModelRow
 from local_operator.tui.widgets.move_picker import MovePickerScreen
 from local_operator.tui.widgets.move_workset_confirm import MoveWorkingSetConfirmScreen
-from local_operator.tui.widgets.network_panel import NetworkCommandRequested
+from local_operator.tui.widgets.network_panel import (
+    NetworkCloudRequested,
+    NetworkCommandRequested,
+)
 from local_operator.tui.widgets.notifications_view import (
     NotificationsView,
     NotificationsViewAnswerRequested,
@@ -12418,6 +12421,12 @@ class OperatorApp(App[None]):
         user aimed at.
         """
         sidebar = self._session_sidebar
+        if isinstance(target, str) and target.startswith("cloud:"):
+            self.run_worker(
+                self._toggle_cloud_pin(target, sidebar),
+                group="sidebar-pin",
+            )
+            return
 
         async def pin() -> None:
             # Repeats can overlap. Count only workers that actually start, so
@@ -12711,6 +12720,25 @@ class OperatorApp(App[None]):
             # which is what makes the notice cost no second read (design note §1).
             peer_rows, unanswered = read_listing(root)
             entries = [*entries, *(CatalogEntry(row) for row in peer_rows)]
+            # Radient Cloud rows belong to the account, not a mesh (RFC §7.2):
+            # merge them independently of peer rows into ordinary time sections.
+            # `list_sync` is TTL-cached and off-loop when a loop is running, so
+            # the 2 s sidebar poll never blocks on control-plane HTTP.
+            try:
+                from local_operator.server.utils.cloud_facade import (
+                    cloud_listing_cache,
+                    cloud_summary_to_session_row,
+                )
+
+                _cloud_items, _ = cloud_listing_cache().list_sync()
+                _seen_entry_ids = {e.id for e in entries}
+                for _cs in _cloud_items:
+                    _crow = cloud_summary_to_session_row(_cs)
+                    if _crow.id not in _seen_entry_ids:
+                        entries.append(CatalogEntry(_crow))
+                        _seen_entry_ids.add(_crow.id)
+            except Exception:
+                logger.debug("cloud sidebar merge skipped", exc_info=True)
             # The peers that said NOTHING are read but NOT painted: the
             # per-device (and heading-only) sections retired with the operator's
             # convergence, and §8.3 still drops a silent peer's ROWS — so the
@@ -19391,6 +19419,21 @@ class OperatorApp(App[None]):
 
         # Rejections go through ``_system_notice`` (see `_cmd_usage`): nothing
         # ran, so the boot composition must survive them.
+        arg_clean = (arg or "").strip()
+        if arg_clean.startswith("cloud:") and len(arg_clean) > len("cloud:"):
+            # Explicit `/resume cloud:<id>` opens the cloud viewer directly.
+            self._resume_session(arg_clean, notice)
+            return
+        if arg_clean.casefold() in ("cloud:", "cloud"):
+            self._run_session_transition(self._open_cloud_resume_picker(notice))
+            return
+        if arg_clean:
+            cached_cid = self._cached_cloud_id_for_resume(arg_clean)
+            if cached_cid is not None:
+                self._run_session_transition(
+                    self._open_cloud_session_viewer(cached_cid, config_dir())
+                )
+                return
         if self._resume_factory is None:
             self._system_notice("resume requires a resume-capable launcher — see CLI", "warning")
             return
@@ -19422,6 +19465,23 @@ class OperatorApp(App[None]):
             # ``_pool`` drops them while it is off — so the default list a user
             # sees here is the same list every other surface offers.
             rows = recent_session_rows(config_dir(), limit=None, include_archived=True)
+            try:
+                from local_operator.server.utils.cloud_facade import (
+                    cloud_listing_cache,
+                    cloud_summary_to_session_row,
+                )
+
+                _resume_cloud_summaries, _ = cloud_listing_cache().list_sync()
+                if _resume_cloud_summaries:
+                    _local_row_ids = {r.id for r in rows}
+                    _crow_list = [
+                        cloud_summary_to_session_row(s)
+                        for s in _resume_cloud_summaries
+                        if cloud_summary_to_session_row(s).id not in _local_row_ids
+                    ]
+                    rows = [*_crow_list, *rows]
+            except Exception:
+                logger.debug("resume cloud row merge skipped", exc_info=True)
             # NOT enriched with creation dates here, and that is a measured
             # decision rather than an omission. ``recent_session_rows`` leaves
             # ``created_at`` at 0.0 because it is on the CLI startup path and
@@ -19561,6 +19621,14 @@ class OperatorApp(App[None]):
         SAME composer the desktop backend answers the same state with, so one
         situation is described one way on both surfaces.
         """
+        if isinstance(session_id, str) and session_id.startswith("cloud:"):
+            self._run_session_transition(self._open_cloud_session_viewer(session_id, root))
+            return True
+        if isinstance(session_id, str) and session_id:
+            cached_cid = self._cached_cloud_id_for_resume(session_id)
+            if cached_cid is not None:
+                self._run_session_transition(self._open_cloud_session_viewer(cached_cid, root))
+                return True
         from local_operator.session.remote_open import (
             PeerSessionAmbiguous,
             remote_row_for,
@@ -19579,6 +19647,122 @@ class OperatorApp(App[None]):
             return True
         self._run_session_transition(self._open_remote_session(session_id, row, root))
         return True
+
+    @staticmethod
+    def _cached_cloud_id_for_resume(candidate: str) -> str | None:
+        """Map an already-cached cloud session id (bare or `cloud:`) to `cloud:<id>`.
+
+        Reads ONLY `CloudListingCache` memory (`find_cached`, zero network I/O) so
+        local `/resume` never blocks on a server round-trip for non-cloud ids.
+        """
+        text = (candidate or "").strip()
+        if not text or text.startswith("@") or any(ch.isspace() for ch in text):
+            return None
+        try:
+            from local_operator.server.utils.cloud_facade import (
+                cloud_listing_cache,
+                cloud_row_id,
+            )
+
+            summary = cloud_listing_cache().find_cached(text)
+            if summary is not None and summary.session_id:
+                return cloud_row_id(summary.session_id)
+        except Exception:  # noqa: BLE001 — cache lookup never breaks local resume
+            return None
+        return None
+
+    async def _open_cloud_session_viewer(self, session_id: str, root: Path) -> None:
+        """Open a `cloud:<id>` conversation through `CloudSessionFacade` (mirror read only).
+
+        Never calls mesh `open_remote_viewer` and never wakes the VM on open.
+        """
+        from local_operator.remote_compute.cloud_tiers import (
+            CLOUD_TUI_NOTICES,
+            cloud_refusal_copy_text,
+        )
+        from local_operator.server.utils.cloud_facade import open_cloud_facade
+
+        try:
+            facade = await open_cloud_facade(session_id, client=None, config_dir=root)
+            await self._adopt_built_viewer(facade)
+            self._system_notice(CLOUD_TUI_NOTICES["opened"], "info")
+        except Exception as exc:  # noqa: BLE001 — report mapped safe refusal, never raw error
+            logger.debug("cloud viewer open failed: %s", type(exc).__name__)
+            self._system_notice(cloud_refusal_copy_text(exc), "warning")
+
+    async def _open_cloud_resume_picker(self, notice: NoticeFn) -> None:
+        """Open `/resume cloud:` picker scoped to Radient Cloud rows only."""
+        from local_operator.remote_compute.cloud_tiers import cloud_listing_error_text
+        from local_operator.server.utils.cloud_facade import (
+            cloud_listing_cache,
+            cloud_summary_to_session_row,
+        )
+
+        try:
+            summaries, _ = await cloud_listing_cache().alist(force=True)
+        except Exception as exc:  # noqa: BLE001
+            self._system_notice(cloud_listing_error_text(exc), "warning")
+            return
+        cloud_rows = [cloud_summary_to_session_row(s) for s in summaries]
+        rows = self._pinned_first(cloud_rows)
+        if not rows:
+            from local_operator.remote_compute.cloud_tiers import CLOUD_TUI_NOTICES
+
+            self._system_notice(CLOUD_TUI_NOTICES["empty"], "info")
+            return
+
+        def _choose(session_id: str | None) -> None:
+            if session_id:
+                self._resume_session(session_id, notice)
+
+        picker = SessionPickerScreen(rows, time.time(), {})
+        self.push_screen(picker, _choose)
+
+    async def _toggle_cloud_pin(self, target: str, sidebar: Any) -> None:
+        """Optimistically flip a cloud pin via PATCH, reverting on refusal."""
+        from local_operator.paths import config_dir as _cfg_dir
+        from local_operator.remote_compute.cloud_client import CloudComputeClient
+        from local_operator.remote_compute.cloud_tiers import cloud_refusal_copy_text
+        from local_operator.server.utils.cloud_facade import cloud_listing_cache
+        from local_operator.tui.sidebar_pins import read_pins
+
+        root = _cfg_dir()
+        orig_pins = await asyncio.to_thread(read_pins, root)
+        was_pinned = target in orig_pins
+        new_pinned = not was_pinned
+        if new_pinned and target not in orig_pins:
+            optimistic = [target, *orig_pins]
+        else:
+            optimistic = [p for p in orig_pins if p != target]
+        try:
+            sidebar.set_pins(optimistic, toggled_id=target)
+        except Exception:  # noqa: BLE001
+            pass
+        client = CloudComputeClient()
+        try:
+            bare = target.split(":", 1)[1] if target.startswith("cloud:") else target
+            await client.patch_session(bare, pinned=new_pinned)
+            # Refresh cached cloud summaries so sidebar/sidebar_pins server-backed list agrees.
+            try:
+                import dataclasses as _dc
+
+                cache_obj = cloud_listing_cache()
+                cur_rows = cache_obj.snapshot()[0]
+                cache_obj._summaries = [
+                    _dc.replace(s, pinned=new_pinned) if getattr(s, "session_id", "") == bare else s
+                    for s in cur_rows
+                ]
+            except Exception:  # noqa: BLE001
+                pass
+            sidebar.set_pins(optimistic, toggled_id=target)
+        except Exception as exc:  # noqa: BLE001 — revert optimistic UI on server refusal
+            try:
+                sidebar.set_pins(orig_pins, toggled_id=target)
+            except Exception:  # noqa: BLE001
+                pass
+            self._system_notice(cloud_refusal_copy_text(exc, operation="patch"), "warning")
+        finally:
+            await client.aclose()
 
     async def _open_remote_session(self, session_id: str, row: Any, root: Path) -> None:
         """Build the peer's viewer and adopt it as the current session.
@@ -19625,6 +19809,20 @@ class OperatorApp(App[None]):
         AgentEvents and sends mutations over the authenticated loopback socket.
         There is no attach screen or visible mode.
         """
+        if isinstance(resume_id, str) and resume_id.startswith("cloud:"):
+            from local_operator.paths import config_dir
+
+            self._open_session_or_refuse(resume_id, config_dir())
+            return
+        if isinstance(resume_id, str) and resume_id:
+            cached_cid = self._cached_cloud_id_for_resume(resume_id)
+            if cached_cid is not None:
+                from local_operator.paths import config_dir
+
+                self._run_session_transition(
+                    self._open_cloud_session_viewer(cached_cid, config_dir())
+                )
+                return
         if self._resume_factory is None:
             self._system_notice("resume unavailable: no resume-capable launcher", "warning")
             return
@@ -21088,6 +21286,9 @@ class OperatorApp(App[None]):
             if pieces[0].casefold() == "remote":
                 self._cmd_new_remote(pieces[1] if len(pieces) > 1 else "", notice)
                 return
+            if pieces[0].casefold() == "cloud":
+                self._cmd_new_cloud(pieces[1] if len(pieces) > 1 else "", notice)
+                return
             # ``/new temporary [prompt]`` — a fresh TEMPORARY chat. The word is
             # reserved in the single-word form, like ``remote``; the mark and the
             # optional first prompt land once the new session binds.
@@ -21097,6 +21298,181 @@ class OperatorApp(App[None]):
                 )
                 return
         self._start_new_local_session(notice)
+
+    def _cmd_new_cloud(self, tail: str, notice: NoticeFn) -> None:
+        """`/new cloud [cheap|fast] [prompt]` — start a Radient Cloud conversation.
+
+        Default compute speed is `cheap` (`Cheaper`) on desktop/CLI per RFC §7.2
+        and §7.4; `fast` (`Faster`) selects on-demand. Account-scoped client uses
+        local Radient OAuth (never mesh, never local daemon required).
+        """
+        clean = tail.strip()
+        mode = "cheap"
+        first_word = clean.split(maxsplit=1)[0].casefold() if clean else ""
+        if first_word in ("cheap", "cheaper"):
+            mode = "cheap"
+            clean = clean[len(first_word) :].lstrip()
+        elif first_word in ("fast", "faster"):
+            mode = "fast"
+            clean = clean[len(first_word) :].lstrip()
+        self._run_session_transition(self._create_and_open_cloud(mode, clean, notice))
+
+    def _cmd_network_cloud(self, arg: str, notice: NoticeFn) -> None:
+        """`/network cloud [cheap|fast|new cheap|fast] [prompt]` — cloud destination in `/network`.
+
+        Reachable with zero mesh networks configured (no `network_id` or
+        `lop network init` prerequisite). Bare `/network cloud` lists account
+        cloud sessions; `cheap`/`fast` creates and opens one.
+        """
+        tail = arg.strip()[len("cloud") :].strip()
+        pieces = tail.split(maxsplit=2)
+        if tail in ("--help", "-h"):
+            help_text = (
+                "Use /network cloud to list cloud sessions, or /network cloud "
+                "[new] [cheap|fast] [prompt] to start one."
+            )
+            self._system_notice(help_text, "info")
+            return
+        if not tail:
+
+            async def _list_cloud() -> None:
+                from local_operator.remote_compute.cloud_tiers import (
+                    cloud_listing_error_text,
+                    cloud_refusal_copy_text,
+                    tui_cloud_listing_summary,
+                )
+                from local_operator.server.utils.cloud_facade import cloud_listing_cache
+                from local_operator.tunnels.errors import LoginRequired
+
+                try:
+                    summaries, degraded = await cloud_listing_cache().alist(force=True)
+                except LoginRequired as exc:
+                    self._system_notice(cloud_refusal_copy_text(exc), "warning")
+                    return
+                except Exception as exc:  # noqa: BLE001 — never leak raw code/str(exc) in TUI
+                    self._system_notice(cloud_listing_error_text(exc), "warning")
+                    return
+                w = getattr(getattr(self, "size", None), "width", None)
+                if degraded and not summaries:
+                    # Never show `Radient Cloud (0)` + `Start one` CTA when the
+                    # list read failed and the cache is empty.
+                    self._system_notice(cloud_listing_error_text(Exception()), "warning")
+                    return
+                # Size rows to the NoticeBlock's own body fold budget so STATUS/MODE
+                # never push a title's last word onto an orphan continuation line.
+                from local_operator.tui.widgets.transcript import NoticeBlock as _NB
+
+                lane = 0
+                try:
+                    for nb in self.query(_NB):
+                        if nb.size.width:
+                            lane = nb.size.width
+                            break
+                except Exception:  # noqa: BLE001 — fall back to size estimate below
+                    lane = 0
+                if not lane and isinstance(w, int) and w > 0:
+                    lane = min(max(w - 4, 12), 76)
+                list_width: int | None = None
+                if lane:
+                    body_w = _NB.body_budget(lane)
+                    # `tui_cloud_listing_summary` computes `min(width - 4, 90)`.
+                    list_width = min(body_w, 90) + 4
+                text = tui_cloud_listing_summary(summaries, width=list_width)
+                if degraded:
+                    from local_operator.remote_compute.cloud_tiers import CLOUD_COPY_EN
+
+                    text = text + "\n" + CLOUD_COPY_EN["refusal.try_again_later"]
+                self._system_notice(text, "info")
+
+            self._run_session_transition(_list_cloud())
+            return
+        first = pieces[0].casefold()
+        if first == "new":
+            self._cmd_new_cloud(tail[len("new") :].strip(), notice)
+            return
+        if first in ("cheap", "cheaper", "fast", "faster"):
+            self._cmd_new_cloud(tail, notice)
+            return
+        # `/network cloud <prompt>` defaults to Cheaper with tail as prompt.
+        self._cmd_new_cloud(tail, notice)
+
+    async def _create_and_open_cloud(self, mode: str, prompt: str, notice: NoticeFn) -> None:
+        """Create cloud session via `CloudComputeClient` then adopt its cloud facade."""
+        import uuid as _uuid
+
+        from local_operator.i18n.keys import tui_session_sidebar as _ss_keys
+        from local_operator.i18n.text import tr as _tr_i18n
+        from local_operator.paths import config_dir
+        from local_operator.remote_compute.cloud_client import CloudComputeClient
+        from local_operator.remote_compute.cloud_tiers import (
+            CLOUD_COPY_EN,
+            CLOUD_TUI_NOTICES,
+            cloud_refusal_action_hint,
+            cloud_refusal_copy_text,
+            truncate_words,
+        )
+
+        _t_ss_local = _tr_i18n("tui.session_sidebar")  # i18n: ignore i18n namespace identifier
+        from local_operator.remote_compute.errors import RemoteComputeError
+        from local_operator.server.utils.cloud_facade import open_cloud_facade
+        from local_operator.tunnels.errors import LoginRequired
+
+        model = "default"
+        m = getattr(self._session, "model", None)
+        m_provider = getattr(m, "provider", None) if m is not None else None
+        m_model_id = getattr(m, "model_id", None) if m is not None else None
+        if m_provider and m_model_id:
+            model = f"{m_provider}/{m_model_id}"
+        client = CloudComputeClient()
+        try:
+            res = await client.create_session(
+                model=model,
+                compute_mode=mode,
+                prompt=prompt or None,
+                client_request_id=str(_uuid.uuid4()),
+                idempotency_key=str(_uuid.uuid4()),
+            )
+            payload = res if isinstance(res, dict) else {}
+            _raw_s = payload.get("session")
+            nested: dict[str, Any] = _raw_s if isinstance(_raw_s, dict) else {}
+            new_id = str(payload.get("session_id") or nested.get("session_id") or "").strip()
+            if not new_id:
+                text = CLOUD_COPY_EN["refusal.generic"]
+                self._system_notice(text, "warning")
+                return
+            summary = {
+                "session_id": new_id,
+                "title": (
+                    truncate_words(prompt, 80) if prompt else _t_ss_local(_ss_keys.row_untitled())
+                ),
+                "status": payload.get("status") or "provisioning",
+                "compute_mode": payload.get("compute_mode") or mode,
+            }
+            facade = await open_cloud_facade(
+                f"cloud:{new_id}",
+                client=None,
+                config_dir=config_dir(),
+                summary=summary,
+            )
+            await self._adopt_built_viewer(facade)
+            self._system_notice(CLOUD_TUI_NOTICES["starting"], "info")
+        except LoginRequired as exc:
+            self._system_notice(cloud_refusal_copy_text(exc), "warning")
+        except RemoteComputeError as exc:
+            text = cloud_refusal_copy_text(exc, operation="create")
+            hint = cloud_refusal_action_hint(exc, operation="create")
+            if hint:
+                text = f"{text}\n{hint}"
+            self._system_notice(text, "warning")
+        except Exception as exc:  # noqa: BLE001 — network errors never crash TUI loop
+            logger.debug("cloud create failed: %s", type(exc).__name__)
+            from local_operator.remote_compute.cloud_tiers import (
+                cloud_refusal_copy_text,
+            )
+
+            self._system_notice(cloud_refusal_copy_text(exc, operation="create"), "warning")
+        finally:
+            await client.aclose()
 
     def _cmd_new_remote(self, tail: str, notice: NoticeFn) -> None:
         """``/new remote <peer> [prompt]`` — create the session on ANOTHER device.
@@ -57007,18 +57383,7 @@ class OperatorApp(App[None]):
             picker.set_notice("")
             return
         if message.command == "network":
-            # THE ROWS COME FROM THE VOCABULARY, not from a second list here: a
-            # word the picker offers that the handler refuses (or the reverse) is
-            # the drift ``NETWORK_SUBCOMMANDS`` exists to prevent, and the test
-            # that pins the two sets equal reads both through this one table.
-            # `detail` stays empty — none of these verbs has live state to show,
-            # and a column that always reads "—" teaches the eye to skip it.
-            picker.set_choices(
-                [
-                    ArgumentChoice(name=word, description=help_text)
-                    for word, help_text in network_subcommand_rows()
-                ]
-            )
+            picker.set_choices(self._network_argument_choices(editor))
             picker.set_notice("")
             return
         if message.command == "sound":
@@ -57108,8 +57473,28 @@ class OperatorApp(App[None]):
             # peer comes to exist — the sentence this surface is the only place to
             # say — reaches the screen either way, and now nothing is under the
             # cursor to run.
-            picker.set_choices(peer_choices)
-            if peer_choices:
+            from local_operator.remote_compute.cloud_tiers import (
+                CLOUD_BRAND,
+                CLOUD_LOCALITY,
+                CLOUD_NETWORK_CHOICES,
+            )
+
+            cloud_choices = [
+                ArgumentChoice(  # i18n: ignore completion value assembly
+                    name=CLOUD_LOCALITY,
+                    display=CLOUD_BRAND,
+                    description=CLOUD_NETWORK_CHOICES[1][1],
+                    aliases=(f"{CLOUD_LOCALITY} cheap",),
+                ),
+                ArgumentChoice(  # i18n: ignore completion value assembly
+                    name=f"{CLOUD_LOCALITY} fast",
+                    display=CLOUD_BRAND,
+                    description=CLOUD_NETWORK_CHOICES[2][1],
+                ),
+            ]
+            new_choices = [*cloud_choices, *peer_choices]
+            picker.set_choices(new_choices)
+            if new_choices:
                 picker.set_notice("")
             else:
                 # ``set_notice_rungs`` installs the notice itself (widest rung
@@ -57506,6 +57891,46 @@ class OperatorApp(App[None]):
             ArgumentChoice("off", "", aliases=("no", "disable", "keep")),
         ]
 
+    def _network_argument_choices(self, editor: Any) -> list[ArgumentChoice]:
+        """Rows for `/network <…>`: subcommands, then `cloud` `new`/`cheap`/`fast`.
+
+        Cloud second-slot rows carry `cloud <word>` compound `name`s because
+        `match_choices` scores the whole argument (`"cloud "`, `"cloud c"`), with
+        `display=word` so the painted name column reads `new`/`cheap`/`fast`.
+        """
+        from local_operator.remote_compute.cloud_tiers import (
+            CLOUD_LOCALITY,
+            CLOUD_NETWORK_CHOICES,
+        )
+        from local_operator.tui.widgets.command_picker import slash_argument
+
+        argument: str | None = None
+        try:
+            argument = slash_argument(
+                editor.text,
+                editor._argument_commands,
+                editor._caret_offset(),
+                editor._command_names,
+            )
+        except Exception:  # noqa: BLE001 — fall back to raw buffer tail below
+            argument = None
+        if argument is None:
+            tail = str(editor.text).split(None, 1)
+            argument = str(tail[1]) if len(tail) > 1 else ""
+        arg_str: str = argument
+        first, space, _rest = arg_str.partition(" ")
+        if first.casefold() == CLOUD_LOCALITY and space:
+            return [
+                ArgumentChoice(  # i18n: ignore completion value assembly
+                    name=f"{CLOUD_LOCALITY} {word}", description=desc, display=word
+                )
+                for word, desc in CLOUD_NETWORK_CHOICES
+            ]
+        return [
+            ArgumentChoice(name=word, description=help_text)
+            for word, help_text in network_subcommand_rows()
+        ]
+
     def on_refresh_argument_choices(self, message: RefreshArgumentChoices) -> None:
         """Refill an open argument list whose rows depend on a sub-slot.
 
@@ -57566,6 +57991,10 @@ class OperatorApp(App[None]):
             picker = editor.picker
             picker.set_notice("")
             picker.set_choices(self._project_argument_choices(editor))
+        elif message.command == "network":
+            picker = editor.picker
+            picker.set_notice("")
+            picker.set_choices(self._network_argument_choices(editor))
         elif message.command == "tag":
             # The create row's name is the typed text, so the refill and the
             # opening share one builder. The notice follows the row set: a
@@ -59371,6 +59800,9 @@ class OperatorApp(App[None]):
         """
         pieces = arg.split()
         verb = pieces[0].casefold() if pieces else "ls"
+        if verb == "cloud":
+            self._cmd_network_cloud(arg, notice)
+            return
         if verb not in NETWORK_SUBCOMMANDS:
             self._system_notice(
                 f"Use /network <{'|'.join(NETWORK_SUBCOMMANDS)}> — /network alone lists this "
@@ -59952,6 +60384,25 @@ class OperatorApp(App[None]):
         except Exception:  # noqa: BLE001 — never take the session down for a panel
             return self._system_notice("the mesh panel could not read this device", "warning")
         self.push_screen(NetworkScreen(local, scroll_to=verb))
+
+    def on_network_cloud_requested(self, message: NetworkCloudRequested) -> None:
+        """`NetworkScreen` cloud row `enter`: focus composer on `/network cloud ` choices."""
+        message.stop()
+
+        def _fill_cloud_command() -> None:
+            try:
+                editor = self._editor()
+            except Exception:  # noqa: BLE001 — composer may be mid-transition
+                return
+            from local_operator.remote_compute.cloud_tiers import CLOUD_LOCALITY
+
+            text = f"/network {CLOUD_LOCALITY} "
+            # `_set_text_and_caret` moves the caret to the end BEFORE syncing (plain
+            # `load_text` syncs with the caret still at the origin and closes it).
+            editor._set_text_and_caret(text, len(text))  # i18n: ignore internal span edit
+            editor.focus()
+
+        self.call_after_refresh(_fill_cloud_command)
 
     def on_network_command_requested(self, message: NetworkCommandRequested) -> None:
         """The panel's ``d``/``shift+P``: put the typed command in the composer.

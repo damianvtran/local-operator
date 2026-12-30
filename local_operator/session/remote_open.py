@@ -25,7 +25,6 @@ from local_operator.network.types import MeshRefusal
 
 if TYPE_CHECKING:
     from local_operator.resume import SessionRow
-    from local_operator.session.attached import AttachedSession
     from local_operator.session.peer_rows import ListingSnapshot, UnansweredPeer
 
 
@@ -243,6 +242,33 @@ def _unique_holder(
     return holders[0] if holders and listing.has_catalogue else None
 
 
+def _cloud_session_row_for_id(session_id: str) -> "SessionRow":
+    """Cached summary row or non-blocking placeholder for `cloud:<id>` (no sync HTTP)."""
+    import time as _time
+
+    from local_operator.resume import SessionRow
+    from local_operator.server.utils.cloud_facade import (
+        cloud_listing_cache,
+        cloud_summary_to_session_row,
+    )
+
+    summary = cloud_listing_cache().find_sync(session_id)
+    if summary is not None:
+        return cloud_summary_to_session_row(summary)
+    # Placeholder hydrates asynchronously in `open_remote_viewer`; never dial
+    # synchronously inside the TUI's synchronous resume guard on the UI loop.
+    return SessionRow(
+        id=session_id if session_id.startswith("cloud:") else f"cloud:{session_id}",
+        mtime=_time.time(),
+        name="Radient Cloud",
+        kind="cloud",
+        locality="cloud",
+        owner_device="",
+        owner_device_name="Radient Cloud",
+        reachable=True,
+    )
+
+
 def remote_row_and_silence(
     session_id: str, root: Path, *, owner_device: str = ""
 ) -> tuple["SessionRow | None", tuple["UnansweredPeer", ...]]:
@@ -271,6 +297,8 @@ def remote_row_and_silence(
 
     Blocking: call off the loop.
     """
+    if isinstance(session_id, str) and session_id.startswith("cloud:"):
+        return _cloud_session_row_for_id(session_id), ()
     from local_operator.session.peer_rows import (
         cached_listing_snapshot,
         read_listing_snapshot,
@@ -331,6 +359,8 @@ def remote_row_for(session_id: str, root: Path) -> "SessionRow | None":
     Blocking: call off the loop. A caller that also needs the silence from this
     read wants :func:`remote_row_and_silence` — asking twice is what R-1 was.
     """
+    if isinstance(session_id, str) and session_id.startswith("cloud:"):
+        return _cloud_session_row_for_id(session_id)
     return remote_row_and_silence(session_id, root)[0]
 
 
@@ -342,7 +372,7 @@ async def open_remote_viewer(
     row: "SessionRow | None" = None,
     surface: str = "terminal",
     slash_consumers: Sequence[str] | None = None,
-) -> "AttachedSession | None":
+) -> Any:
     """A COLD viewer whose owner is the peer, or ``None`` when the id is not remote.
 
     An ID-only lookup with multiple holders raises :class:`PeerSessionAmbiguous`
@@ -378,6 +408,12 @@ async def open_remote_viewer(
     itself rather than standing down for a viewer that will print the receipt and
     exit (review round 1, MAJOR-2).
     """
+    if (isinstance(session_id, str) and session_id.startswith("cloud:")) or (
+        row is not None and getattr(row, "locality", "") == "cloud"
+    ):
+        from local_operator.server.utils.cloud_facade import open_cloud_facade
+
+        return await open_cloud_facade(session_id, config_dir=config_dir)
     from local_operator.network.projection import PeerRow, remote_owner_for
     from local_operator.session.attached import (
         ATTACHED_SLASH_CONSUMERS,
