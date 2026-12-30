@@ -1,0 +1,324 @@
+"""First-request dispatch warm: off the loop, ahead of the request, never on it.
+
+The warm exists because a fresh ``lop serve`` builds fastapi's per-router
+``_EffectiveRouteContext`` cache (dependant + pydantic ``TypeAdapter``s) and
+imports anyio's worker-thread backend lazily inside the first request that
+needs them, on the event loop. These tests pin the three properties the fix
+relies on: the warm runs on a boot thread while the loop keeps ticking, a
+request that arrives after it finds the cache and does NOT rebuild it, and the
+boot coordinator starts it immediately without waiting for any warm wave.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import importlib
+import sys
+import threading
+from types import SimpleNamespace
+from typing import Any
+
+import httpx
+import pytest
+from fastapi import APIRouter, FastAPI, Query
+
+from local_operator.server import app as app_module
+from local_operator.server.utils import first_request_warm
+from local_operator.server.utils.executors import ServerExecutors
+from local_operator.server.utils.first_request_warm import (
+    warm_first_request_dispatch,
+    warm_route_contexts,
+    warm_threadpool_backend,
+)
+
+
+def _query_app() -> FastAPI:
+    """A real fastapi app whose router is included the way the server's are."""
+    app = FastAPI()
+    router = APIRouter(prefix="/probe", tags=["Probe"])
+
+    @router.get("/{item_id}")
+    async def item(item_id: str, limit: int = Query(default=10, ge=0)) -> dict[str, Any]:
+        return {"item_id": item_id, "limit": limit}
+
+    app.include_router(router)
+    return app
+
+
+def _included_router(app: FastAPI) -> Any:
+    """The app's included-router object — the one carrying fastapi's lazy cache."""
+    included = [
+        route
+        for route in app.router.routes
+        if callable(getattr(route, "effective_candidates", None))
+    ]
+    assert len(included) == 1, included
+    return included[0]
+
+
+def _cached_contexts(included: Any) -> list[Any]:
+    """Effective contexts the router's cached candidates already hold; builds nothing.
+
+    Reads the router's own cache instead of asking fastapi to resolve contexts, so a
+    cold candidate counts as ``None`` rather than being built by the read. Covers both
+    fastapi layouts: the cached list holds the contexts directly (<= 0.143) or holds a
+    candidate wrapper whose ``.context`` is built on first use (0.169+).
+    """
+    held_contexts: list[Any] = []
+    for candidate in list(getattr(included, "_effective_candidates", None) or []):
+        held = getattr(candidate, "context", candidate)
+        held_contexts.append(held if getattr(held, "dependant", None) is not None else None)
+    return held_contexts
+
+
+@pytest.mark.asyncio
+async def test_route_context_warm_runs_on_a_worker_thread_while_the_loop_ticks() -> None:
+    """The build happens off the event-loop thread and never blocks the loop."""
+    loop_thread = threading.get_ident()
+    build_threads: list[int] = []
+    loop = asyncio.get_running_loop()
+
+    class _SlowRouter:
+        def effective_candidates(self) -> list[Any]:
+            build_threads.append(threading.get_ident())
+            # A real router build is ~1-180 ms of pydantic work; a slow one
+            # makes "the loop kept ticking" observable without wall-clock flake.
+            threading.Event().wait(0.15)
+            return []
+
+    app = SimpleNamespace(router=SimpleNamespace(routes=[_SlowRouter()]))
+    ticks = 0
+
+    async def ticker() -> None:
+        nonlocal ticks
+        while True:
+            ticks += 1
+            await asyncio.sleep(0.01)
+
+    task = asyncio.create_task(ticker())
+    try:
+        warm_threadpool_backend()
+        built = await loop.run_in_executor(None, lambda: warm_route_contexts(app))
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    assert built == 1
+    assert build_threads and build_threads[0] != loop_thread
+    assert ticks >= 1, f"event loop starved during the warm: {ticks} ticks"
+
+
+@pytest.mark.asyncio
+async def test_route_context_warm_builds_the_real_lazy_cache_once() -> None:
+    """The warm fills fastapi's included-router cache; the cache version matches."""
+    app = _query_app()
+    builder = _included_router(app)
+    assert _cached_contexts(builder) == [], "a fresh included router must start cold"
+    assert builder._effective_candidates_version != builder.original_router._get_routes_version()
+
+    built = warm_route_contexts(app)
+
+    assert built == 1
+    assert builder._effective_candidates_version == builder.original_router._get_routes_version()
+    warmed = _cached_contexts(builder)
+    assert len(warmed) == 1 and warmed[0] is not None, "warm did not build the route context"
+    assert warmed[0].dependant is not None
+    # A second pass is a plain cache read: same build count, nothing rebuilt.
+    assert warm_route_contexts(app) == 1
+    assert _cached_contexts(builder)[0] is warmed[0]
+
+
+@pytest.mark.asyncio
+async def test_a_request_after_the_warm_does_not_rebuild_route_contexts() -> None:
+    """The warm fills fastapi's lazy cache; the request after finds it and builds nothing."""
+    app = _query_app()
+    included = _included_router(app)
+    assert warm_route_contexts(app) >= 1
+    warmed = _cached_contexts(included)
+    assert len(warmed) == 1 and warmed[0] is not None, "warm did not build the lazy route context"
+    candidates = included._effective_candidates
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://probe.test"
+    ) as client:
+        response = await client.get("/probe/abc?limit=3")
+
+    assert response.status_code == 200
+    assert response.json() == {"item_id": "abc", "limit": 3}
+    after = _cached_contexts(included)
+    assert (
+        len(after) == 1 and after[0] is warmed[0]
+    ), "the request rebuilt the route context the warm had built"
+    assert included._effective_candidates is candidates
+
+
+@pytest.mark.asyncio
+async def test_without_the_warm_the_first_request_builds_the_route_context() -> None:
+    """Negative control: cold, the same request is what builds the router's context."""
+    app = _query_app()
+    included = _included_router(app)
+    assert _cached_contexts(included) == [], "a fresh included router must start cold"
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://probe.test"
+    ) as client:
+        response = await client.get("/probe/abc?limit=3")
+
+    assert response.status_code == 200
+    built = _cached_contexts(included)
+    assert len(built) == 1 and built[0] is not None, "cold request did not build the route context"
+
+
+def test_threadpool_backend_warm_makes_anyio_asyncio_backend_resident() -> None:
+    """The warm loads the same backend anyio's loop sniff resolves to."""
+    from anyio._core import _eventloop
+
+    warm_threadpool_backend()
+
+    assert _eventloop.get_async_backend(first_request_warm._ASYNC_LIBRARY) is not None
+    assert "anyio._backends._asyncio" in sys.modules
+    assert importlib.import_module("anyio._backends._asyncio").backend_class is not None
+
+
+def test_first_request_dispatch_warm_is_inert_without_a_lazy_route_cache() -> None:
+    """An app (or framework) with no lazy route cache warms nothing and never raises."""
+    plain = SimpleNamespace(router=SimpleNamespace(routes=[object(), SimpleNamespace()]))
+    assert warm_route_contexts(plain) == 0
+    warm_first_request_dispatch(plain)
+
+
+def test_cold_open_import_warm_loads_the_first_open_graph() -> None:
+    """The first cold desktop open must find its lazy modules already imported."""
+    assert first_request_warm.warm_cold_open_imports() == len(first_request_warm._COLD_OPEN_IMPORTS)
+    for name in first_request_warm._COLD_OPEN_IMPORTS:
+        assert name in sys.modules
+
+
+def test_cold_open_import_warm_is_best_effort_and_cancellable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failing module is skipped, other modules still load, and cancel stops it."""
+    calls: list[str] = []
+    real_import = importlib.import_module
+
+    def failing_import(name: str, *args: Any, **kwargs: Any) -> Any:
+        calls.append(name)
+        if name == first_request_warm._COLD_OPEN_IMPORTS[0]:
+            raise ImportError("boom")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(importlib, "import_module", failing_import)
+    loaded = first_request_warm.warm_cold_open_imports()
+    assert loaded == len(first_request_warm._COLD_OPEN_IMPORTS) - 1
+    assert calls[0] == first_request_warm._COLD_OPEN_IMPORTS[0]
+    cancelled = threading.Event()
+    cancelled.set()
+    calls.clear()
+    assert first_request_warm.warm_cold_open_imports(cancelled=cancelled) == 0
+    assert calls == []
+
+
+def test_route_context_warm_stops_between_routers_when_cancelled() -> None:
+    """Cancellation (daemon shutdown) is honoured between routers, not after all."""
+    builds: list[str] = []
+
+    def make(name: str) -> Any:
+        class _Router:
+            def effective_candidates(self) -> list[Any]:
+                builds.append(name)
+                return []
+
+        return _Router()
+
+    cancelled = threading.Event()
+    app = SimpleNamespace(router=SimpleNamespace(routes=[make("a"), make("b"), make("c")]))
+    original = app.router.routes[0].effective_candidates
+
+    def cancel_then_build() -> list[Any]:
+        cancelled.set()
+        return original()
+
+    app.router.routes[0].effective_candidates = cancel_then_build  # type: ignore[method-assign]
+
+    assert warm_route_contexts(app, cancelled=cancelled) == 1
+    assert builds == ["a"]
+
+
+@pytest.mark.asyncio
+async def test_coordinator_starts_the_dispatch_warm_at_t0_off_the_loop(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Started immediately on the background lane, ahead of any wave delay, not awaited."""
+    ran = threading.Event()
+    seen: list[str] = []
+
+    def recording_warm(app: Any, *, cancelled: threading.Event | None = None) -> None:
+        seen.append(threading.current_thread().name)
+        ran.set()
+
+    monkeypatch.setattr(first_request_warm, "warm_first_request_dispatch", recording_warm)
+    executors = ServerExecutors()
+    cancelled = threading.Event()
+    task: asyncio.Task[None] | None = None
+    try:
+        task = asyncio.create_task(
+            app_module._boot_warmup_coordinator(
+                FastAPI(),
+                tmp_path,
+                executors,
+                stagger_all=True,
+                cancelled=cancelled,
+                owned_library_indexer=[None],
+                wave1_delay_s=30.0,
+                wave2_delay_s=30.0,
+                paint_wait_cap_s=0.0,
+            )
+        )
+        # Far sooner than the 30 s wave delay: the warm already ran, on lop-io-bg.
+        assert await asyncio.to_thread(ran.wait, 5.0), "coordinator did not start the warm at t=0"
+        assert seen and seen[0].startswith("lop-io-bg"), seen
+        assert not task.done()
+    finally:
+        cancelled.set()
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        executors.shutdown(wait=True, cancel_futures=True)
+
+
+@pytest.mark.asyncio
+async def test_unannounced_boot_does_not_start_the_dispatch_warm(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only an announced daemon warms: in-process TestClient boots stay untouched."""
+    started = threading.Event()
+    monkeypatch.setattr(
+        first_request_warm,
+        "warm_first_request_dispatch",
+        lambda app, **kwargs: started.set(),
+    )
+    executors = ServerExecutors()
+    cancelled = threading.Event()
+    task: asyncio.Task[None] | None = None
+    try:
+        task = asyncio.create_task(
+            app_module._boot_warmup_coordinator(
+                FastAPI(),
+                tmp_path,
+                executors,
+                stagger_all=False,
+                cancelled=cancelled,
+                owned_library_indexer=[None],
+                wave1_delay_s=0.0,
+                wave2_delay_s=0.0,
+                paint_wait_cap_s=0.0,
+            )
+        )
+        await asyncio.wait_for(task, timeout=10.0)
+        assert not started.is_set()
+    finally:
+        cancelled.set()
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        executors.shutdown(wait=True, cancel_futures=True)

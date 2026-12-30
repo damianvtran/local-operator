@@ -528,7 +528,12 @@ def network_topology(root: Path | None = None) -> dict[str, Any]:
 
 
 def remote_session_rows(
-    root: Path | None, *, pins: set[str], query: str | None = None
+    root: Path | None,
+    *,
+    pins: set[str] | frozenset[str],
+    query: str | None = None,
+    ttl_s: float | None = None,
+    cached_only: bool = False,
 ) -> list[dict[str, Any]]:
     """Every session another device holds, as rows THIS desktop's list can paint.
 
@@ -552,6 +557,12 @@ def remote_session_rows(
     ``query`` filters by name and id exactly as the local search does (case-folded
     substring), and never by body: a peer's transcript is not on this disk, so a
     remote hit is never reported as a ``body_match``.
+
+    ``ttl_s=None`` preserves the listing's default TTL (dialling on stale);
+    ``cached_only=True`` projects strictly from ``peer_rows``'s in-memory cache
+    without ever dialling the relay (even for seeded ``started=-inf`` entries or
+    a concurrently cleared cache), so event-loop callers can never block on a
+    relay socket.
     """
     from local_operator.session.peer_rows import peer_session_rows
 
@@ -559,7 +570,12 @@ def remote_session_rows(
         return []
     needle = (query or "").strip().casefold()
     rows: list[dict[str, Any]] = []
-    for row in peer_session_rows(root):
+    listing_kwargs: dict[str, Any] = {}
+    if cached_only:
+        listing_kwargs["cached_only"] = True
+    elif ttl_s is not None:
+        listing_kwargs["ttl_s"] = ttl_s
+    for row in peer_session_rows(root, **listing_kwargs):
         session_id = str(getattr(row, "id", "") or "")
         name = str(getattr(row, "name", "") or "")
         if needle and needle not in name.casefold() and needle not in session_id.casefold():

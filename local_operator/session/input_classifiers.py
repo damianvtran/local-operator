@@ -59,6 +59,11 @@ _PROFILE_BENIGN_INPUTS = frozenset(
         "project_reminder",
         "owed_reply_reminder",
         "profile_proposal_result",
+        # ask_withdrawn (ASK_WITHDRAWN_MESSAGE_TYPE): host or model withdrawal
+        # receipts carry no outside party words. "benign" is neutral in
+        # _note_run_input and _PrefixSink (never sets _run_owner_consent,
+        # never sets _run_untrusted_input, never clears prior taint).
+        "ask_withdrawn",
     }
 )
 

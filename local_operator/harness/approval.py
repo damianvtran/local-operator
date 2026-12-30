@@ -747,6 +747,23 @@ ASK_ANSWER_OPS = frozenset(
     {"ask_respond", "ask_revise", "ask_decline", "ask_dismiss", "ask_answer"}
 )
 
+#: The control ops that carry a PERSON'S OWN CHAT MESSAGE from a local operator
+#: surface (the desktop composer, the TUI dock, an attached pane).
+#:
+#: Like :data:`ASK_ANSWER_OPS` these are ordinary ops — the record key alone may
+#: still send them and the message still reaches the agent — but only a frame
+#: that PROVED the runtime's in-memory operator capability may let the model's
+#: ``ask_withdraw(answered_in_chat)`` record that message as the operator's own
+#: verified surface (``asks/surfaces.chat_answer_surface``). The client presents
+#: the proof on these frames ONLY via an explicit per-call opt-in from a surface
+#: that holds the capability; the phone daemon and every relayed path never pass
+#: it. Deliberately NOT authority-increasing (see :data:`AUTHORITY_OPS`).
+OPERATOR_CHAT_OPS = frozenset({"prompt", "steer"})
+
+#: Every op on which a frame may present the operator-capability proof for a
+#: LABEL only (never for admission): the ask answers plus the operator's chat.
+OPERATOR_PROOF_OPS = ASK_ANSWER_OPS | OPERATOR_CHAT_OPS
+
 
 def frame_authority(frame: dict[str, Any]) -> Authority | None:
     """The authority class of a control frame, or ``None`` for ordinary ops.

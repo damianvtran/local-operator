@@ -111,7 +111,7 @@ async def capabilities(request: Request):
         from local_operator.server.desktop import require_desktop
 
         try:
-            require_desktop(request)
+            await require_desktop(request)
         except HTTPException:
             pass  # Public negotiation still works; no account facts are added.
         else:

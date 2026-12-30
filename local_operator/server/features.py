@@ -44,6 +44,8 @@ DESKTOP_ONLY_FEATURES = frozenset(
         "notification_bulk_selection",
         "notification_bulk_ask_read",
         "profile_proposals",
+        "profile_proposal_batch",
+        "session_answer_batch",
         "plugins",  # The curated shelf and install routes belong to the desktop owner.
         # The phone relay serves no `/v1/desktop/mobile/password`; a phone
         # client must not be told it can read the portal password it signs in
@@ -1206,6 +1208,10 @@ def static_feature_flags() -> dict[str, Any]:
         # Signed profile continuations disclose/apply through the same inbox.
         "profile_approvals": 1,
         "profile_proposals": 1,
+        # Batch proposal accept/reject and batch gate answers: one HTTP round-trip
+        # for N items; separate keys so older renderers never 404 an unseen route.
+        "profile_proposal_batch": 1,
+        "session_answer_batch": 1,
         # THE ONE DIAL on the projects surface: `POST
         # /v1/desktop/projects/{key}/request-update`, which asks the linked
         # sessions for a progress update through the same peer-send core the
@@ -1545,12 +1551,24 @@ def live_feature_flags() -> dict[str, Any]:
     # precedents the guard names are ``routes.desktop_profiles`` (imports
     # ``tools.agent_tool`` per profile write) and ``routes.auth`` (imports
     # ``tunnels.report`` per request).
+    # Read from the pure-stdlib ``references_flag`` and lightweight
+    # ``team_bridge.batch_ready`` leaves so cold ``GET /v1/capabilities`` never
+    # pulls in ``tools.builtin``, ``references``, or ``team_bridge.hold_release``
+    # (which transitively loads ``store`` / ``model_boundary`` / ``types``).
+    import sys
+
     from local_operator.community import community_enabled
-    from local_operator.references import at_references_enabled
+    from local_operator.references_flag import at_references_enabled
     from local_operator.remote_compute import is_enabled as remote_compute_enabled
 
     try:
-        from local_operator.team_bridge.hold_release import batch_writer_ready
+        # Honor monkeypatches on ``hold_release.batch_writer_ready`` when that
+        # module is already loaded without ever importing it on cold startup.
+        hold_release_mod = sys.modules.get("local_operator.team_bridge.hold_release")
+        if hold_release_mod is not None and hasattr(hold_release_mod, "batch_writer_ready"):
+            batch_writer_ready = hold_release_mod.batch_writer_ready
+        else:
+            from local_operator.team_bridge.batch_ready import batch_writer_ready
 
         hold_batch_release = batch_writer_ready()
     except Exception:  # noqa: BLE001 — a capability probe must never break feature flags

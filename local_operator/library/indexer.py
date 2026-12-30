@@ -296,7 +296,13 @@ def _titles(
     return groups
 
 
-def _occurrence_rows(session_id: str, entry: dict[str, Any], title: str) -> list[dict[str, Any]]:
+def _occurrence_rows(
+    session_id: str,
+    entry: dict[str, Any],
+    title: str,
+    *,
+    realpath_cache: dict[str, str] | None = None,
+) -> list[dict[str, Any]]:
     """Flatten one scanned session (parent + proven children) into index rows.
 
     Each row carries the RECORD fragments the aggregate merges (name, size,
@@ -306,6 +312,7 @@ def _occurrence_rows(session_id: str, entry: dict[str, Any], title: str) -> list
     happened to be indexed with.
     """
     rows: list[dict[str, Any]] = []
+    cache = {} if realpath_cache is None else realpath_cache
     for child_id, label, records, group_title in _titles(entry, session_id, title):
         for record in records:
             if not isinstance(record, dict):
@@ -313,7 +320,7 @@ def _occurrence_rows(session_id: str, entry: dict[str, Any], title: str) -> list
             path = record.get("path")
             digest = record.get("digest")
             try:
-                key = identity.key_for(path, digest)
+                key = identity.key_for(path, digest, realpath_cache=cache)
             except ValueError:
                 # A record with neither path nor digest cannot be identified;
                 # ``_build_assets`` skipped those too.
@@ -383,8 +390,37 @@ def _roster_key(session_dir: Path) -> str:
     )
 
 
+#: Session-root filenames whose edits affect the Library index.
+#:
+#: Everything ``library/index.py`` and ``LibraryIndexer.scan_session`` read
+#: lives directly inside ``sessions/<sid>/``: the transcript (plain or
+#: compressed ``transcript.jsonl.*``), the subagent roster sidecar, the stored
+#: title sidecar, the session origin marker, and the desktop cwd marker.
+#: Filtering watchdog events to these depth-2 filenames (and depth-1 session
+#: directories) keeps recursive FSEvents activity inside ``scratchpad/**``,
+#: ``.git/**``, ``node_modules/**``, build trees, and non-indexed sidecars from
+#: waking the indexer thread and contending for the GIL.
+_INDEXED_SESSION_FILES: Final = frozenset(
+    {
+        library_index.ROSTER_SIDECAR,
+        resume.TITLE_SIDECAR_NAME,
+        "origin.json",
+        "desktop.json",
+    }
+)
+
+
+def _is_indexed_session_file(filename: str) -> bool:
+    """Whether a direct child filename under ``sessions/<sid>/`` can move the Library index."""
+    return (
+        filename == "transcript.jsonl"
+        or filename.startswith("transcript.jsonl.")
+        or filename in _INDEXED_SESSION_FILES
+    )
+
+
 class _JournalHandler:
-    """Map every filesystem event under ``sessions/`` to a session id.
+    """Map relevant filesystem events under ``sessions/`` to a session id.
 
     A duck-typed ``watchdog`` handler: subclassing ``FileSystemEventHandler``
     would bind the import to this module even when no observer ever starts, and
@@ -400,6 +436,14 @@ class _JournalHandler:
 
     def on_any_event(self, event: Any) -> None:
         session_id = self.session_id(event.src_path)
+        if session_id is None:
+            # Atomic ``os.replace(tmp, final)`` emits a move event whose
+            # ``src_path`` is a hidden temp file and ``dest_path`` is the
+            # indexed target (e.g. ``title.json``, ``subagent-roster.v1.json``,
+            # ``transcript.jsonl.zst``).
+            dest = getattr(event, "dest_path", None)
+            if isinstance(dest, str) and dest:
+                session_id = self.session_id(dest)
         if session_id is not None:
             self.on_session(session_id)
 
@@ -408,20 +452,28 @@ class _JournalHandler:
             relative = Path(raw).relative_to(self.root)
         except (ValueError, OSError):
             return None
-        if not relative.parts:
+        depth = len(relative.parts)
+        if depth == 0 or depth >= 3:
+            # Everything indexed lives at depth 1 (session dir) or depth 2
+            # (indexed session-root file). Drop depth >= 3 immediately so
+            # ``scratchpad/**``, ``.git/**``, ``node_modules/**``, etc. never
+            # wake the indexer or stat the filesystem.
             return None
         candidate = relative.parts[0]
-        # One directory level under ``sessions/`` is a session; anything deeper
-        # (a child journal, a roster sidecar, a thumbnail) belongs to that
-        # session. A plain FILE directly in ``sessions/`` is not a session —
-        # but a path that no longer EXISTS is: the removal event for a deleted
-        # conversation arrives after the directory is gone, and ``is_dir()``
-        # being false there is exactly the case that must still be queued, or
-        # the session's assets stay in the Library until the 6 h reconcile.
-        if len(relative.parts) == 1:
+        if depth == 1:
+            # A plain FILE directly in ``sessions/`` is not a session —
+            # but a path that no longer EXISTS is: the removal event for a
+            # deleted conversation arrives after the directory is gone, and
+            # ``is_dir()`` being false there is exactly the case that must
+            # still be queued, or the session's assets stay in the Library
+            # until the 6 h reconcile.
             path = self.root / candidate
             if not path.is_dir() and path.exists():
                 return None
+            return candidate
+        # depth == 2: only indexed session-root files can change the Library.
+        if not _is_indexed_session_file(relative.parts[1]):
+            return None
         return candidate
 
 
@@ -529,6 +581,7 @@ class LibraryIndexer:
         self._batch_active = False
         self._observer: Any = None
         self._cwd_cache: dict[str, str] = {}
+        self._batch_realpath_cache: dict[str, str] | None = None
         self._deny: Any = None
         # Reentrant: ``start`` holds it while calling ``_start_thumb_worker``,
         # which takes it again to stay race-free with a takeover.
@@ -953,6 +1006,7 @@ class LibraryIndexer:
         from local_operator.session import transcript_index
 
         scanned = 0
+        self._batch_realpath_cache = {}
         token = ledger.YIELD_TO.set(transcript_index.yield_to_any_open())
         try:
             for session_id in session_ids:
@@ -966,6 +1020,7 @@ class LibraryIndexer:
                     logger.warning("library: scan failed for %s", session_id, exc_info=True)
                 self._rest(time.thread_time() - started)
         finally:
+            self._batch_realpath_cache = None
             ledger.YIELD_TO.reset(token)
         return scanned
 
@@ -1067,7 +1122,7 @@ class LibraryIndexer:
             return False
         # The resolved label: the stored title, else the scan's opening line.
         title = str(entry.get("title") or "") or title_key or session_id
-        rows = _occurrence_rows(session_id, entry, title)
+        rows = _occurrence_rows(session_id, entry, title, realpath_cache=self._batch_realpath_cache)
         assets = {row["asset_id"]: (row["key"], row["name"]) for row in rows if row["asset_id"]}
         with self.store.write() as connection:
             # Only the assets whose occurrence rows actually changed are
@@ -1453,12 +1508,16 @@ class LibraryIndexer:
                 connection, **{STATE_SESSIONS_TOTAL: _scannable(self.config_dir, visible)}
             )
         scanned = 0
-        for session_id, _mtime, title, _flag in visible:
-            session_dir = self.config_dir / "sessions" / session_id
-            if library_index._signature(session_dir) is None:
-                continue
-            if self.scan_session(session_id):
-                scanned += 1
+        self._batch_realpath_cache = {}
+        try:
+            for session_id, _mtime, title, _flag in visible:
+                session_dir = self.config_dir / "sessions" / session_id
+                if library_index._signature(session_dir) is None:
+                    continue
+                if self.scan_session(session_id):
+                    scanned += 1
+        finally:
+            self._batch_realpath_cache = None
         self._maybe_finish_backfill()
         return scanned
 

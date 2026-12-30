@@ -4064,7 +4064,8 @@ def test_append_prefix_fast_path_unsettled_tail_vs_new_user_turn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Append-prefix hybrid extends an unsettled live tail without preading historical rows,
-    and falls back to full re-partitioning when a starts_run user row appends."""
+    and a starts_run user row after a huge tail run falls back to bounded streaming
+    instead of re-projecting the whole run inline."""
     from local_operator.session.row_clip import wire_size
 
     lines, _ = _build_unsettled_giant_lines(num_tool_pairs=600, payload_chars=2500)
@@ -4131,8 +4132,10 @@ def test_append_prefix_fast_path_unsettled_tail_vs_new_user_turn(
     # Fast-path MUST NOT re-read all 1,200+ historical rows of the unsettled run!
     assert sum(pread_counts) <= 300, f"append-prefix fast-path pread {sum(pread_counts)} rows"
 
-    # 2. Now append a closing answer + new user turn -> must take full re-partition path,
-    # settling the old run into collapsed_segments while keeping the new turn raw!
+    # 2. Now append a closing answer + new user turn -> the giant last run exceeds
+    # the inline re-projection row bound, so the read takes the bounded streaming
+    # fallback; the old run still settles into collapsed_segments while the new
+    # turn stays raw, without re-reading the giant run inline!
     pread_counts.clear()
     appended_new_turn = [
         _entry_line(
@@ -4169,8 +4172,9 @@ def test_append_prefix_fast_path_unsettled_tail_vs_new_user_turn(
         journal_order=True,
         snapshot_budget=True,
     )
-    assert split_page.condensed_state == "indexed"
+    assert split_page.condensed_state == "streaming"
     assert split_page.needs_index_refresh is True
+    assert sum(pread_counts) == 0, "bounded bailout must not pread the giant last run"
     split_ids = [e["id"] for e in split_page.entries]
     assert "ans-giant" in split_ids
     assert "u-next" in split_ids
@@ -4182,6 +4186,353 @@ def test_append_prefix_fast_path_unsettled_tail_vs_new_user_turn(
         wire_size(_wire_history_page_dict(split_page, journal_order=True))
         <= condensed_reader.CONDENSED_SNAPSHOT_MAX_WIRE_BYTES
     )
+
+
+def test_append_prefix_large_last_run_bails_to_bounded_streaming(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A last companion run above the row bound is not re-projected inline on append.
+
+    Re-projecting the last run decodes and re-condenses every row of it (seconds
+    on the multi-thousand-row runs active journals carry). Above
+    ``_APPEND_REPROJECT_MAX_ROWS`` the read bails to the bounded cold streaming
+    fallback (zero indexed preads of that run), still requests a refresh, and
+    serves the same page content the old inline re-projection returned.
+    """
+    lines = _build_turn_lines(0, num_tools=100)  # 304-row settled run (> bound)
+    sid = "sess-append-bound-large"
+    sdir = _write_session_journal(tmp_path, sid, lines)
+    _build_index_and_companion(tmp_path, sid)
+    ti._reset_for_tests()
+    journal = sdir / TRANSCRIPT_FILENAME
+    with journal.open("ab") as fh:
+        fh.write(
+            _entry_line(
+                "u-next",
+                1_700_999_000.0,
+                "message",
+                {"role": "user", "content": [{"type": "text", "text": "next"}]},
+            )
+        )
+
+    pread_counts: list[int] = []
+    orig_pread = condensed_reader._pread_entries_by_seq
+
+    def _counting_pread(*args: Any, **kwargs: Any) -> dict[int, TranscriptEntry]:
+        ranges = args[1] if len(args) > 1 else kwargs["ranges_by_seq"]
+        pread_counts.append(len(ranges))
+        return orig_pread(*args, **kwargs)
+
+    monkeypatch.setattr(condensed_reader, "_pread_entries_by_seq", _counting_pread)
+
+    page = condensed_reader.read_condensed_page(
+        sdir,
+        limit_turns=12,
+        live=True,
+        session_id=sid,
+        journal_order=True,
+        snapshot_budget=True,
+    )
+    assert page.condensed_state == "streaming"
+    assert page.needs_index_refresh is True
+    assert page.source_is_plain is True
+    assert pread_counts == [], "bounded bailout must not pread the last companion run"
+    ids = [e["id"] for e in page.entries]
+    assert ids[-1] == "u-next"
+    assert len(ids) == len(set(ids))
+    assert page.has_more is False
+    assert page.next_before_id == ids[0]
+    assert any(seg.get("run_key") == "ans-0" for seg in page.collapsed_segments)
+
+    # The old inline re-projection (bound raised) serves the same page content.
+    def _semantic(result: condensed_reader.CondensedPageResult) -> tuple[Any, ...]:
+        return (
+            [e["id"] for e in result.entries],
+            [
+                (
+                    seg.get("run_key"),
+                    seg.get("first_id"),
+                    seg.get("span_start_id"),
+                    seg.get("span_end_id"),
+                    seg.get("action_count"),
+                )
+                for seg in result.collapsed_segments
+            ],
+            result.has_more,
+            result.next_before_id,
+        )
+
+    pread_counts.clear()
+    monkeypatch.setattr(condensed_reader, "_APPEND_REPROJECT_MAX_ROWS", 10**9)
+    old = condensed_reader.read_condensed_page(
+        sdir,
+        limit_turns=12,
+        live=True,
+        session_id=sid,
+        journal_order=True,
+        snapshot_budget=True,
+    )
+    assert old.condensed_state == "indexed"
+    assert sum(pread_counts) >= 304
+    assert _semantic(page) == _semantic(old)
+
+
+def test_append_prefix_small_run_keeps_inline_reprojection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A last run below the row bound still re-projects inline and matches a fresh companion."""
+    lines: list[bytes] = []
+    for i in range(3):
+        lines.extend(_build_turn_lines(i, num_tools=2))
+    sid = "sess-append-small-reproject"
+    sdir = _write_session_journal(tmp_path, sid, lines)
+    _build_index_and_companion(tmp_path, sid)
+    ti._reset_for_tests()
+    with (sdir / TRANSCRIPT_FILENAME).open("ab") as fh:
+        fh.write(b"".join(_build_turn_lines(3, num_tools=3)))
+
+    plain = condensed_reader._plain_journal_sig(sdir)
+    assert plain is not None
+    selection = index_read_model.condensed_window(
+        tmp_path,
+        sid,
+        before_id=None,
+        around_id=None,
+        limit_turns=12,
+        display_mode="by-turn",
+        source=plain[1],
+        prefix_ok=True,
+        defer_older_runs=False,
+    ).value
+    assert selection is not None and selection.is_prefix
+    last_run = selection.runs[-1]
+    last_span = last_run.last_seq - last_run.first_seq + 1
+    assert 1 < last_span < condensed_reader._APPEND_REPROJECT_MAX_ROWS
+
+    pread_counts: list[int] = []
+    orig_pread = condensed_reader._pread_entries_by_seq
+
+    def _counting_pread(*args: Any, **kwargs: Any) -> dict[int, TranscriptEntry]:
+        ranges = args[1] if len(args) > 1 else kwargs["ranges_by_seq"]
+        pread_counts.append(len(ranges))
+        return orig_pread(*args, **kwargs)
+
+    monkeypatch.setattr(condensed_reader, "_pread_entries_by_seq", _counting_pread)
+
+    page = condensed_reader.read_condensed_page(
+        sdir,
+        limit_turns=12,
+        live=False,
+        session_id=sid,
+        journal_order=True,
+        snapshot_budget=True,
+    )
+    assert page.condensed_state == "indexed"
+    assert page.needs_index_refresh is True
+    assert pread_counts and pread_counts[0] == last_span
+    ids = [e["id"] for e in page.entries]
+    assert "u-3" in ids and "ans-3" in ids
+    seg_t3 = [seg for seg in page.collapsed_segments if seg.get("run_key") == "ans-3"]
+    assert len(seg_t3) == 1 and seg_t3[0]["action_count"] == 3
+
+    # The inline re-projection is identical in content to a fresh full companion.
+    _build_index_and_companion(tmp_path, sid)
+    ti._reset_for_tests()
+    exact = condensed_reader.read_condensed_page(
+        sdir,
+        limit_turns=12,
+        live=False,
+        session_id=sid,
+        journal_order=True,
+        snapshot_budget=True,
+    )
+    assert exact.condensed_state == "indexed"
+    assert exact.needs_index_refresh is False
+    assert page.entries == exact.entries
+    assert page.collapsed_segments == exact.collapsed_segments
+    assert page.has_more == exact.has_more
+    assert page.next_before_id == exact.next_before_id
+
+
+def test_append_prefix_reprojection_bound_is_inclusive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A last run spanning exactly the bound still re-projects; one row more bails out."""
+    lines = _build_turn_lines(0, num_tools=20)
+    sid = "sess-append-bound-edge"
+    sdir = _write_session_journal(tmp_path, sid, lines)
+    _build_index_and_companion(tmp_path, sid)
+    ti._reset_for_tests()
+    journal = sdir / TRANSCRIPT_FILENAME
+    with journal.open("ab") as fh:
+        fh.write(
+            _entry_line(
+                "u-next",
+                1_700_999_000.0,
+                "message",
+                {"role": "user", "content": [{"type": "text", "text": "next"}]},
+            )
+        )
+    plain = condensed_reader._plain_journal_sig(sdir)
+    assert plain is not None
+    selection = index_read_model.condensed_window(
+        tmp_path,
+        sid,
+        before_id=None,
+        around_id=None,
+        limit_turns=12,
+        display_mode="by-turn",
+        source=plain[1],
+        prefix_ok=True,
+        defer_older_runs=False,
+    ).value
+    assert selection is not None and selection.is_prefix
+    last_run = selection.runs[-1]
+    last_span = last_run.last_seq - last_run.first_seq + 1
+    assert last_span > 1
+
+    pread_counts: list[int] = []
+    orig_pread = condensed_reader._pread_entries_by_seq
+
+    def _counting_pread(*args: Any, **kwargs: Any) -> dict[int, TranscriptEntry]:
+        ranges = args[1] if len(args) > 1 else kwargs["ranges_by_seq"]
+        pread_counts.append(len(ranges))
+        return orig_pread(*args, **kwargs)
+
+    monkeypatch.setattr(condensed_reader, "_pread_entries_by_seq", _counting_pread)
+
+    monkeypatch.setattr(condensed_reader, "_APPEND_REPROJECT_MAX_ROWS", last_span)
+    at_bound = condensed_reader.read_condensed_page(
+        sdir,
+        limit_turns=12,
+        live=True,
+        session_id=sid,
+        journal_order=True,
+        snapshot_budget=True,
+    )
+    assert at_bound.condensed_state == "indexed"
+    assert pread_counts and pread_counts[0] == last_span
+
+    pread_counts.clear()
+    monkeypatch.setattr(condensed_reader, "_APPEND_REPROJECT_MAX_ROWS", last_span - 1)
+    over_bound = condensed_reader.read_condensed_page(
+        sdir,
+        limit_turns=12,
+        live=True,
+        session_id=sid,
+        journal_order=True,
+        snapshot_budget=True,
+    )
+    assert over_bound.condensed_state == "streaming"
+    assert pread_counts == []
+    assert [e["id"] for e in over_bound.entries] == [e["id"] for e in at_bound.entries]
+    assert over_bound.has_more == at_bound.has_more
+    assert over_bound.next_before_id == at_bound.next_before_id
+    assert over_bound.needs_index_refresh is True
+
+
+def test_append_prefix_large_run_bounded_fallback_is_deterministic(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two identical reads after a large-run append are byte-identical.
+
+    The row-bound bailout must not inherit the cold fallback's wall-clock stop:
+    the walk is bounded by the requested turns / BOF / the snapshot scan bytes,
+    so repeated reads return the same page, the same ``has_more`` and the same
+    ``next_before_id`` both when the whole journal fits and when the scan cap
+    stops mid-history (``has_more`` reflects the older rows left behind).
+    """
+    lines = _build_turn_lines(0, num_tools=100)  # 304-row settled run (> bound)
+    sid = "sess-append-bound-deterministic"
+    sdir = _write_session_journal(tmp_path, sid, lines)
+    _build_index_and_companion(tmp_path, sid)
+    ti._reset_for_tests()
+    journal = sdir / TRANSCRIPT_FILENAME
+    with journal.open("ab") as fh:
+        fh.write(
+            _entry_line(
+                "u-next",
+                1_700_999_000.0,
+                "message",
+                {"role": "user", "content": [{"type": "text", "text": "next"}]},
+            )
+        )
+
+    # 1. Whole journal fits the snapshot walk: everything is represented.
+    first = condensed_reader.read_condensed_page(
+        sdir, limit_turns=12, live=True, session_id=sid, journal_order=True, snapshot_budget=True
+    )
+    second = condensed_reader.read_condensed_page(
+        sdir, limit_turns=12, live=True, session_id=sid, journal_order=True, snapshot_budget=True
+    )
+    assert first.condensed_state == "streaming"
+    assert _page_json(first) == _page_json(second)
+    assert first.has_more is False
+    ids = [e["id"] for e in first.entries]
+    assert ids[-1] == "u-next"
+    assert len(ids) == len(set(ids))
+    assert first.next_before_id == ids[0]
+
+    # 2. Scan cap stops before BOF: the same page both times and has_more True
+    #    (older rows really remain outside the scanned window).
+    monkeypatch.setattr(condensed_reader, "CONDENSED_SNAPSHOT_BUDGET_BYTES", 4096)
+    capped_first = condensed_reader.read_condensed_page(
+        sdir, limit_turns=12, live=True, session_id=sid, journal_order=True, snapshot_budget=True
+    )
+    capped_second = condensed_reader.read_condensed_page(
+        sdir, limit_turns=12, live=True, session_id=sid, journal_order=True, snapshot_budget=True
+    )
+    assert capped_first.condensed_state == "streaming"
+    assert _page_json(capped_first) == _page_json(capped_second)
+    assert capped_first.has_more is True
+    assert capped_first.entries[-1]["id"] == "u-next"
+    covered_ids = {e["id"] for e in capped_first.entries}
+    for seg in capped_first.collapsed_segments:
+        covered_ids.update(
+            i for i in (seg.get("first_id"), seg.get("span_start_id")) if isinstance(i, str)
+        )
+    assert capped_first.next_before_id in covered_ids
+
+
+def test_append_prefix_large_run_history_budget_keeps_inline_reprojection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The row-bound bailout is gated to snapshot-budget reads; a 4 MiB history
+    budget read keeps the inline re-projection and its richer collapsed page."""
+    lines = _build_turn_lines(0, num_tools=100)
+    sid = "sess-append-bound-history-budget"
+    sdir = _write_session_journal(tmp_path, sid, lines)
+    _build_index_and_companion(tmp_path, sid)
+    ti._reset_for_tests()
+    journal = sdir / TRANSCRIPT_FILENAME
+    with journal.open("ab") as fh:
+        fh.write(
+            _entry_line(
+                "u-next",
+                1_700_999_000.0,
+                "message",
+                {"role": "user", "content": [{"type": "text", "text": "next"}]},
+            )
+        )
+
+    pread_counts: list[int] = []
+    orig_pread = condensed_reader._pread_entries_by_seq
+
+    def _counting_pread(*args: Any, **kwargs: Any) -> dict[int, TranscriptEntry]:
+        ranges = args[1] if len(args) > 1 else kwargs["ranges_by_seq"]
+        pread_counts.append(len(ranges))
+        return orig_pread(*args, **kwargs)
+
+    monkeypatch.setattr(condensed_reader, "_pread_entries_by_seq", _counting_pread)
+    page = condensed_reader.read_condensed_page(
+        sdir, limit_turns=12, live=True, session_id=sid, journal_order=True
+    )
+    assert page.condensed_state == "indexed"
+    assert page.needs_index_refresh is True
+    assert pread_counts and pread_counts[0] == 304
+    ids = [e["id"] for e in page.entries]
+    assert "u-next" in ids and "ans-0" in ids
+    assert any(seg.get("run_key") == "ans-0" for seg in page.collapsed_segments)
 
 
 def test_bridge_sender_name_rejects_malformed_non_string_fields(tmp_path: Path) -> None:
@@ -4258,11 +4609,58 @@ def test_bridge_sender_name_rejects_malformed_non_string_fields(tmp_path: Path) 
     assert "receipt_sender" not in page.collapsed_segments[0]
 
 
+def test_background_review_survives_cold_and_indexed_condensed_history(tmp_path: Path) -> None:
+    """The desktop must receive the reviewable result and owner, not a thumbnail alone."""
+    sid = "1a9efacade01"
+    digest = "a" * 32
+    proposal = {"attachment": digest, "target": "both", "opacity": 28}
+    details = {"key": "desktop.background", "background": proposal}
+    args = {"op": "propose", "key": details["key"], "value": proposal}
+    call = {"id": "proposal", "name": "setting", "arguments": args}
+    result = {
+        "role": "tool",
+        "tool_name": "setting",
+        "tool_call_id": "proposal",
+        "content": [
+            {"text": json.dumps({"status": "pending", "background": proposal})},
+            {"kind": "image", "content_type": "image/png", "attachment": digest},
+        ],
+        "provider_payload": {"details": details},
+    }
+    # The surrounding tools still belong to separate collapsed groups.
+    lines = _build_turn_lines(0, num_tools=2)
+    lines[5:5] = [
+        _entry_line(
+            "owner",
+            1_700_000_002.2,
+            "message",
+            {"role": "assistant", "content": [], "tool_calls": [call]},
+        ),
+        _entry_line("review", 1_700_000_002.3, "message", result),
+    ]
+    sdir = _write_session_journal(tmp_path, sid, lines)
+    cold = condensed_reader.read_condensed_tail_streaming(
+        sdir, session_id=sid, journal_order=True, inline_ui=True, limit_turns=12
+    )
+    _build_index_and_companion(tmp_path, sid)
+    ti._reset_for_tests()
+    indexed = condensed_reader.read_condensed_page(
+        sdir, session_id=sid, journal_order=True, inline_ui=True, limit_turns=12
+    )
+    assert cold.condensed_state == "streaming" and indexed.condensed_state == "indexed"
+    for page in (cold, indexed):
+        entries = {row["id"]: row["payload"] for row in page.entries}
+        assert entries["owner"]["tool_calls"] == [call]
+        assert entries["review"] == result
+        assert "tres-0-0" not in entries and "tres-0-1" not in entries
+        assert [seg["media_count"] for seg in page.collapsed_segments] == [0, 0]
+
+
 def test_indexed_condensed_page_pins_queued_asks_and_rejects_stale_projection(
     tmp_path: Path,
 ) -> None:
     """Queued local & relayed asks stay visible (with owners) and split collapsed segments;
-    bumping ``index_read_model.PROJECTION`` rejects stale v1 companions."""
+    bumping ``index_read_model.PROJECTION`` rejects stale v2 companions."""
     sid = "sess-inline-asks"
     t = 1_700_000_000.0
     lines: list[bytes] = [
@@ -4393,7 +4791,7 @@ def test_indexed_condensed_page_pins_queued_asks_and_rejects_stale_projection(
         ),
     ]
     sdir = _write_session_journal(tmp_path, sid, lines)
-    assert index_read_model.PROJECTION == 2
+    assert index_read_model.PROJECTION == 3
     _build_index_and_companion(tmp_path, sid)
     ti._reset_for_tests()
 
@@ -4414,15 +4812,15 @@ def test_indexed_condensed_page_pins_queued_asks_and_rejects_stale_projection(
         ("ac-t2", "tr-t2"),
     ]
 
-    # Downgrade companion meta["projection"] back to stale v1 and verify rejection.
+    # Downgrade companion meta["projection"] back to stale v2 and verify rejection.
     comp_dir = index_read_model._directory(tmp_path) / sid
     sqlite_files = list(comp_dir.glob("*.sqlite"))
     assert sqlite_files
     conn = sqlite3.connect(sqlite_files[0])
     try:
         meta_obj = json.loads(conn.execute("SELECT payload FROM meta").fetchone()[0])
-        assert meta_obj["projection"] == 2
-        meta_obj["projection"] = 1
+        assert meta_obj["projection"] == 3
+        meta_obj["projection"] = 2
         conn.execute("UPDATE meta SET payload=?", (json.dumps(meta_obj),))
         conn.commit()
     finally:
@@ -6351,7 +6749,10 @@ def test_defer_older_runs_exact_saturation_uses_logical_index(
         assert observed[0] == (budget, budget, False)
         assert mats == [] and got.has_more
     elif delta == 1:
-        assert mats == [1]
+        # Budget-aware tail suffix: the newest older run's cost already fills the
+        # one remaining byte, so older runs are skipped without eager
+        # materialization (the page must still match the eager oracle below).
+        assert mats == []
     with monkeypatch.context() as m:
         _force_eager(m)
         want = condensed_reader.read_condensed_page(
@@ -6363,6 +6764,117 @@ def test_defer_older_runs_exact_saturation_uses_logical_index(
         want.has_newer,
     )
     assert _page_json(got) == _page_json(want)
+
+
+def test_defer_older_runs_tail_budget_skips_older_runs_that_cannot_fit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A compact first-paint tail budget stops decoding once the newer runs fill it.
+
+    Six settled turns sit behind a tiny raw tail, so the newest raw run alone
+    does not saturate the budget: the budget-aware tail suffix must decode/pread
+    only the newest older runs whose wire cost reaches the budget, skip the rest,
+    and still serve bytes identical to the eager assembly.
+    """
+    sid = "sess-defer-tail-suffix"
+    sdir = _write_session_journal(
+        tmp_path, sid, _defer_lines(settled_turns=14, tail_pairs=2, payload_chars=600)
+    )
+    _build_index_and_companion(tmp_path, sid)
+    budget = 15_000
+    counters = _DeferCounters(monkeypatch)
+    got = condensed_reader.read_condensed_page(
+        sdir, limit_turns=12, session_id=sid, max_wire_bytes=budget
+    )
+    deferred = (counters.decodes, counters.materialized)
+    assert got.condensed_state == "indexed" and got.has_more
+    with monkeypatch.context() as m:
+        _force_eager(m)
+        counters.reset()
+        want = condensed_reader.read_condensed_page(
+            sdir, limit_turns=12, session_id=sid, max_wire_bytes=budget
+        )
+        eager = (counters.decodes, counters.materialized)
+    assert _page_json(got) == _page_json(want)
+    assert deferred[1] == 0, "the tail suffix never calls the eager materializer"
+    assert deferred[0] < eager[0], "older deferred runs were not decoded"
+
+
+@pytest.mark.parametrize("older_turns", [0, 2])
+@pytest.mark.parametrize("order", [False, True])
+def test_deferred_tail_suffix_trims_giant_settled_run_to_fitting_items(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    older_turns: int,
+    order: bool,
+) -> None:
+    """A giant settled run behind a small unsettled tail is never read in full.
+
+    The newest deferred run alone fills the remaining page budget, so the
+    budget-aware tail suffix trims it to the newest items that can still enter
+    ``_bound_condensed_page`` instead of preading/stripping its whole visible
+    set; the served page stays byte-identical to the eager assembly (including
+    the single-deferred-run shape, where ``older_turns == 0``).
+    """
+    sid = f"sess-defer-tail-trim-{older_turns}-{int(order)}"
+    lines: list[bytes] = []
+    for t in range(older_turns):
+        lines.extend(_defer_settled_turn(t, groups=1, base_ts=1_700_000_000.0))
+    lines.extend(_defer_settled_turn(older_turns, groups=150, base_ts=1_700_000_000.0))
+    tail, _ = _build_unsettled_giant_lines(
+        num_tool_pairs=1,
+        payload_chars=120,
+        base_ts=1_700_000_000.0 + (older_turns + 5) * 1000.0,
+    )
+    lines.extend(tail)
+    sdir = _write_session_journal(tmp_path, sid, lines)
+    _build_index_and_companion(tmp_path, sid)
+
+    stripped_rows = 0
+    pread_rows = 0
+    orig_strip = condensed_reader._strip_and_clip_entries
+    orig_pread = condensed_reader._pread_entries_by_seq
+
+    def _strip(raw_entries: Any, **kw: Any) -> Any:
+        nonlocal stripped_rows
+        stripped_rows += len(raw_entries)
+        return orig_strip(raw_entries, **kw)
+
+    def _pread(journal: Path, ranges_by_seq: Any, **kw: Any) -> Any:
+        nonlocal pread_rows
+        pread_rows += len(ranges_by_seq)
+        return orig_pread(journal, ranges_by_seq, **kw)
+
+    monkeypatch.setattr(condensed_reader, "_strip_and_clip_entries", _strip)
+    monkeypatch.setattr(condensed_reader, "_pread_entries_by_seq", _pread)
+    budget = 8_000
+    got = condensed_reader.read_condensed_page(
+        sdir,
+        limit_turns=12,
+        session_id=sid,
+        max_wire_bytes=budget,
+        journal_order=order,
+    )
+    assert got.condensed_state == "indexed" and got.has_more
+    trimmed_stripped, trimmed_pread = stripped_rows, pread_rows
+    with monkeypatch.context() as m:
+        _force_eager(m)
+        stripped_rows = 0
+        pread_rows = 0
+        want = condensed_reader.read_condensed_page(
+            sdir,
+            limit_turns=12,
+            session_id=sid,
+            max_wire_bytes=budget,
+            journal_order=order,
+        )
+    assert _page_json(got) == _page_json(want)
+    # The giant settled run holds 153 visible entries + 150 segments; the eager
+    # assembly preads/strips every visible entry of it, while the trimmed read
+    # only touches the newest batch that can still fit the 8 KiB page.
+    assert stripped_rows >= 150
+    assert trimmed_stripped < stripped_rows // 2
+    assert trimmed_pread < pread_rows // 2
 
 
 @pytest.mark.parametrize("race", ["delete", "replace", "generation"])
@@ -6496,7 +7008,11 @@ def test_defer_older_runs_unchanged_paths_never_defer(
     sdir, sid = _defer_fixture(tmp_path, "main")
     _both(sdir, sid, around_id="gtr-150", max_wire_bytes=40_000)
     _both(sdir, sid, around_id="dtr-3-1-0")
-    # Append-prefix: rows appended after the publication (same inode).
+    # Append-prefix: rows appended after the publication (same inode). The
+    # fixture's last run exceeds the snapshot-budget re-projection row bound, so
+    # raise the bound here: this test pins the append-prefix selection parity
+    # (older runs never defer); the row-bound streaming bailout is covered by
+    # the dedicated append-prefix tests instead.
     with (sdir / TRANSCRIPT_FILENAME).open("ab") as fh:
         fh.write(
             _entry_line(
@@ -6506,8 +7022,10 @@ def test_defer_older_runs_unchanged_paths_never_defer(
                 {"role": "assistant", "content": [{"type": "text", "text": "late"}]},
             )
         )
-    _both(sdir, sid, max_wire_bytes=40_000)
-    _both(sdir, sid, live=True, max_wire_bytes=40_000)
+    with monkeypatch.context() as bound_ctx:
+        bound_ctx.setattr(condensed_reader, "_APPEND_REPROJECT_MAX_ROWS", 10**9)
+        _both(sdir, sid, max_wire_bytes=40_000)
+        _both(sdir, sid, live=True, max_wire_bytes=40_000)
     assert selections[0].is_prefix
     # A settled newest run (with and without ``force_tail_raw``).
     sid2 = "sess-defer-settled"

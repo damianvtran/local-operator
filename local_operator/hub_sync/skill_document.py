@@ -80,6 +80,12 @@ def _large(message: str) -> SkillValidationError:
     return SkillValidationError("skill-too-large", message)
 
 
+#: Control characters disallowed in skill v1 text: 0x00-0x1f except \t (0x09),
+#: \n (0x0a), \r (0x0d), plus DEL (0x7f). Compiled C regex avoids a per-char
+#: Python generator over MB-sized skill files.
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
 def _text_bytes(value: Any) -> bytes:
     if not isinstance(value, str):
         raise _invalid("skill content must be UTF-8 text")
@@ -87,7 +93,7 @@ def _text_bytes(value: Any) -> bytes:
         result = value.encode("utf-8", errors="strict")
     except UnicodeError:
         raise _invalid("skill content must be UTF-8 text") from None
-    if any(ord(c) < 32 and c not in "\n\r\t" or ord(c) == 127 for c in value):
+    if _CONTROL_CHAR_RE.search(value) is not None:
         raise _invalid("binary or control content is unsupported in skill v1")
     return result
 

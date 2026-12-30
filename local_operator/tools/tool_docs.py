@@ -124,6 +124,18 @@ class ToolDocNotes:
 #: absent from the wire), so a later "cleanup" that deletes a note fails there
 #: with the phrase named, instead of silently re-opening the gap.
 TOOL_NOTES: dict[str, ToolDocNotes] = {
+    "setting": ToolDocNotes(
+        notes=(
+            "For desktop backgrounds, offer to use an image in this conversation "
+            "or generate a candidate (guide://image-generation). Get agreement on "
+            "the image first. Then call setting with op='propose', key='desktop.background' "
+            'and value={"attachment":"<32 lowercase hex digest>","target":"both",'
+            '"opacity":20}. Use the digest from the attachment or generated result. '
+            "target is sidebar, newChat, chat (active chats), or both chat screens. "
+            "opacity is an integer percentage (0–100). Pending means the user must "
+            "still apply it in a compatible desktop app. Never report it as applied."
+        ),
+    ),
     "places": ToolDocNotes(
         notes=(
             "## Places usage & privacy notes\n\n"
@@ -242,11 +254,13 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             "A clean local agent creates/updates/reverts account agents and teams "
             "ITSELF (a hub-linked row too: that edits the local copy; publishing is "
             "separate). A run that read peer/Bridge/remote input files a proposal in "
-            "Agents → <name>; once the user agrees use profile_proposal op=apply with "
-            "its ID. Long text: ``show`` points at pages, read each with "
+            "Agents → <name> (Approve all / Deny all there syncs chat automatically; "
+            "no chat confirmation needed), or profile_proposal op=apply ids=[...] once "
+            "for one batched review card. Never use ask for proposal consent (ask "
+            "answers never apply profiles). Long text: ``show`` points at pages, read each with "
             "``field``+``part``; patch with ``edits`` (omit ``old`` to append); a "
             "rewrite dropping lines needs ``replace=true`` (your removal ack) + "
-            "``base_revision``. Ask the user with a 1-3 line summary + proposal ID.\n"
+            "``base_revision``. Keep summaries to 1-3 lines + proposal id(s).\n"
             "Detail moved off the wire in the slimming wave (audit item 2):\n"
             "\n"
             "- ``action_class``: 'proactive' lets a profile attach hidden "
@@ -309,7 +323,10 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             ToolDocOp(op="show", blurb="A team's roster, briefs and project."),
             ToolDocOp(
                 op="attach",
-                blurb="Attach a team to THIS session; you run as its manager next step.",
+                blurb=(
+                    "Attach or switch a team on THIS session (replaces any current "
+                    "team); you run as its manager next step."
+                ),
             ),
             ToolDocOp(
                 op="detach",
@@ -331,18 +348,21 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
         notes=(
             "SELF-ASSIGN: ``op='attach' name='<team>'`` binds a registered team to "
             "THIS session (you run as its manager from the next model step of this "
-            "turn, replacing any attached profile — receipt names it). "
+            "turn, replacing any attached profile — receipt names it — and replaces "
+            "or switches any currently attached team without ``op='detach'`` first). "
             "``op='detach'`` removes it and frees the agent slot; ``list``'s first "
             "line shows the active team. Advisory suggestions never attach on "
             "their own; never attach when the user asked not to use a team.\n"
             "A clean local agent creates/updates/reverts account agents and teams "
             "ITSELF (a hub-linked row too: that edits the local copy; publishing is "
             "separate). A run that read peer/Bridge/remote input files a proposal in "
-            "Agents → <name>; once the user agrees use profile_proposal op=apply with "
-            "its ID. Long text: ``show`` points at pages, read each with "
+            "Agents → <name> (Approve all / Deny all there syncs chat automatically; "
+            "no chat confirmation needed), or profile_proposal op=apply ids=[...] once "
+            "for one batched review card. Never use ask for proposal consent (ask "
+            "answers never apply profiles). Long text: ``show`` points at pages, read each with "
             "``field``+``part``; patch with ``edits`` (omit ``old`` to append); a "
             "rewrite dropping lines needs ``replace=true`` (your removal ack) + "
-            "``base_revision``. Ask the user with a 1-3 line summary + proposal ID.\n"
+            "``base_revision``. Keep summaries to 1-3 lines + proposal id(s).\n"
             "SCOPE, the reuse → ephemeral → durable ladder: reuse a registered team "
             "when one covers the work; otherwise create it WITH NO ``scope`` so, "
             "where this host has a conversation store, it lives in THIS "
@@ -1648,7 +1668,7 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             ),
             ToolDocOp(
                 op="observe",
-                blurb="AX (auto-screenshots sparse AX), OCR, or screenshot.",
+                blurb="AX, OCR, or screenshot.",
                 fields=(
                     "app_id",
                     "window_id",
@@ -1675,7 +1695,7 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             ),
             ToolDocOp(
                 op="act",
-                blurb="One action (auto input lease; inline return_screenshot).",
+                blurb="One action (auto input lease).",
                 fields=(
                     "app_id",
                     "window_id",

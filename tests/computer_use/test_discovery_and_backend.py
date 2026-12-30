@@ -1057,3 +1057,560 @@ async def test_lease_renew_forwards_and_validates_ttl_s(
                     ttl_s=bad_ttl,
                     session_id="sess-renew",
                 )
+
+
+# --- Linux companion discovery & process recognition -------------------------
+
+
+@pytest.mark.parametrize(
+    ("command", "expected_args"),
+    [
+        # Linux staged binary spawned by absolute path (what the desktop app does).
+        (
+            "/home/u/.local/share/lop/computer/local-operator-computer --daemon "
+            "--config-dir /home/u/.local-operator",
+            "--daemon --config-dir /home/u/.local-operator",
+        ),
+        # Bare argv[0] resolved through PATH.
+        ("local-operator-computer --config-dir=/tmp/cfg", "--config-dir=/tmp/cfg"),
+        # Path containing spaces (packaged deb/rpm install under /opt).
+        ("/opt/Local Operator/resources/computer/local-operator-computer --daemon", "--daemon"),
+        # Electron AppImage mount point.
+        (
+            "/tmp/.mount_LocalAbCdEf/resources/computer/local-operator-computer "
+            "--config-dir /home/u/.local-operator",
+            "--config-dir /home/u/.local-operator",
+        ),
+        # Windows binary name.
+        (
+            "local-operator-computer.exe --config-dir C:\\Users\\u\\.local-operator",
+            "--config-dir C:\\Users\\u\\.local-operator",
+        ),
+        (
+            "/opt/Local Operator/resources/computer/local-operator-computer.exe --daemon",
+            "--daemon",
+        ),
+        # macOS bundle binary keeps matching.
+        (
+            "/Users/u/.local/share/lop/computer/Local Operator Computer.app/Contents/MacOS/"
+            "LocalOperatorComputer --daemon",
+            "--daemon",
+        ),
+        # No trailing args.
+        ("/opt/Local Operator/resources/computer/local-operator-computer", ""),
+    ],
+)
+def test_extract_companion_args_recognises_every_platform_binary(
+    command: str, expected_args: str
+) -> None:
+    """Process recognition accepts Linux/Windows companion binary names next to macOS."""
+    import local_operator.computer_use.backend as backend_mod
+
+    assert backend_mod._extract_companion_args(command) == expected_args
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # Prefix-sharing names are not the companion binary.
+        "local-operator-computer-helper --daemon",
+        "/opt/Local Operator/resources/computer/local-operator-computer-helper --daemon",
+        "/opt/Local Operator/resources/computer/local-operator-computer.bak --daemon",
+        # A path passed to another binary (grep/sh/python) is not argv[0].
+        "/usr/bin/grep /opt/Local Operator/resources/computer/local-operator-computer",
+        "/bin/sh -c /opt/Local Operator/resources/computer/local-operator-computer --daemon",
+        "/usr/bin/python3 -m pytest -k local-operator-computer",
+        "vim /home/u/.local/share/lop/computer/local-operator-computer",
+    ],
+)
+def test_extract_companion_args_rejects_wrappers_and_prefix_sharers(command: str) -> None:
+    """The Linux/Windows names never match wrappers, search commands or lookalike binaries."""
+    import local_operator.computer_use.backend as backend_mod
+
+    assert backend_mod._extract_companion_args(command) is None
+
+
+def test_linux_process_recognition_scopes_standalone_binary_pids(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`is_companion_process` / `find_companion_pids_for_root` match Linux binary argv[0]."""
+    import subprocess
+
+    import local_operator.computer_use.backend as backend_mod
+
+    root = (tmp_path / "cfg").resolve()
+    other = (tmp_path / "other-cfg").resolve()
+    linux_home = (tmp_path / "linux-home").resolve()
+    root.mkdir()
+    other.mkdir()
+    linux_home.mkdir()
+
+    staged_bin = "/home/u/.local/share/lop/computer/local-operator-computer"
+    opt_bin = "/opt/Local Operator/resources/computer/local-operator-computer"
+    appimage_bin = "/tmp/.mount_LocalAbCdEf/resources/computer/local-operator-computer"
+    cmd_by_pid = {
+        2001: f"{staged_bin} --daemon --config-dir {root}",
+        2002: f"{staged_bin} --config-dir={root} --daemon",
+        2003: f"{opt_bin} --config-dir {other}",
+        # No --config-dir: the effective root comes from the process environment.
+        2004: f"{appimage_bin} --daemon",
+        2005: f"{staged_bin} --daemon --config-dir {root} --lo-computer-probe",
+        2006: f"/usr/bin/grep {staged_bin}",
+        2007: f"/bin/sh -c {staged_bin} --daemon",
+        2008: f"{staged_bin}-helper --config-dir {root}",
+    }
+    ps_stdout = "\n".join(f"  {pid} {command}" for pid, command in cmd_by_pid.items())
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        del kwargs
+        if "-axo" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout=ps_stdout, stderr="")
+        if "-p" in cmd:
+            pid = int(cmd[cmd.index("-p") + 1])
+            command = cmd_by_pid.get(pid)
+            if command is None:
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"{command}\n", stderr="")
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="unexpected")
+
+    monkeypatch.setattr(backend_mod.sys, "platform", "linux")
+    monkeypatch.setattr(backend_mod.subprocess, "run", fake_run)
+    real_read_process_env = backend_mod._read_process_env
+    monkeypatch.setattr(
+        backend_mod,
+        "_read_process_env",
+        lambda pid, command: {"HOME": str(linux_home)} if pid == 2004 else None,
+    )
+
+    assert backend_mod.find_companion_pids_for_root(root) == [2001, 2002]
+    assert backend_mod.find_companion_pids_for_root(other) == [2003]
+    assert backend_mod.find_companion_pids_for_root(linux_home / ".local-operator") == [2004]
+    assert backend_mod.find_companion_pids_for_root(tmp_path / "unused") == []
+
+    assert backend_mod.is_companion_process(2001) is True
+    assert backend_mod.is_companion_process(2003) is True
+    # Probe runs, wrappers and lookalike binaries are never companion daemons.
+    assert backend_mod.is_companion_process(2005) is False
+    assert backend_mod.is_companion_process(2006) is False
+    assert backend_mod.is_companion_process(2007) is False
+    assert backend_mod.is_companion_process(2008) is False
+    assert backend_mod.is_companion_process(2999) is False
+
+    # The Linux env reader reads /proc/<pid>/environ and fails closed when unreadable.
+    monkeypatch.setattr(backend_mod, "_read_process_env", real_read_process_env)
+    assert backend_mod._read_process_env(2**31 - 1, f"{staged_bin} --daemon") is None
+
+
+def test_linux_companion_path_candidates_staged_first_then_fallbacks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Linux discovery keeps the staged path primary, then env/AppImage/install prefixes."""
+    import local_operator.computer_use.backend as backend_mod
+
+    monkeypatch.setattr(backend_mod.sys, "platform", "linux")
+    home = (tmp_path / "home").resolve()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("LOCAL_OPERATOR_COMPUTER_BIN", raising=False)
+    monkeypatch.delenv("APPDIR", raising=False)
+    install_prefix = tmp_path / "opt-local-operator"
+    monkeypatch.setattr(backend_mod, "_LINUX_INSTALL_PREFIXES", (install_prefix,))
+
+    staged = home / ".local" / "share" / "lop" / "computer" / "local-operator-computer"
+    install_bin = install_prefix / "resources" / "computer" / "local-operator-computer"
+    assert backend_mod.default_staged_companion_path() == staged
+
+    # Nothing installed: staged + install candidates, discovery falls back to the staged path.
+    candidates = backend_mod.companion_path_candidates()
+    assert [(c.source, c.path) for c in candidates] == [
+        ("staged", staged),
+        ("install", install_bin),
+    ]
+    assert backend_mod.discover_companion_path() == staged
+
+    # Packaged install (or AppImage) found even though the desktop app never staged anything.
+    install_bin.parent.mkdir(parents=True)
+    install_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    assert backend_mod.discover_companion_path() == install_bin
+
+    # Staged copy is primary again as soon as it exists.
+    staged.parent.mkdir(parents=True)
+    staged.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    assert backend_mod.discover_companion_path() == staged
+
+    # AppImage mount and explicit env override join the ordered candidate list.
+    appdir = tmp_path / "appimage-mount"
+    env_bin = tmp_path / "dev-build" / "local-operator-computer"
+    monkeypatch.setenv("APPDIR", str(appdir))
+    monkeypatch.setenv("LOCAL_OPERATOR_COMPUTER_BIN", str(env_bin))
+    candidates = backend_mod.companion_path_candidates()
+    assert [(c.source, c.path) for c in candidates] == [
+        ("staged", staged),
+        ("env", env_bin),
+        ("appimage", appdir / "resources" / "computer" / "local-operator-computer"),
+        ("install", install_bin),
+    ]
+
+    # Without a staged copy, the explicit env override wins over AppImage/install.
+    staged.unlink()
+    env_bin.parent.mkdir(parents=True)
+    env_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    appimage_bin = appdir / "resources" / "computer" / "local-operator-computer"
+    appimage_bin.parent.mkdir(parents=True)
+    appimage_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    assert backend_mod.discover_companion_path() == env_bin
+
+    # AppImage mount is the fallback when no override is set.
+    monkeypatch.delenv("LOCAL_OPERATOR_COMPUTER_BIN", raising=False)
+    assert backend_mod.discover_companion_path() == appimage_bin
+
+
+def test_macos_companion_discovery_ignores_env_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """macOS only ever discovers the staged .app bundle; an env override is not a candidate."""
+    import local_operator.computer_use.backend as backend_mod
+
+    monkeypatch.setattr(backend_mod.sys, "platform", "darwin")
+    home = (tmp_path / "home").resolve()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("APPDIR", raising=False)
+    override = tmp_path / "dev-build" / "LocalOperatorComputer"
+    override.parent.mkdir(parents=True)
+    override.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    monkeypatch.setenv("LOCAL_OPERATOR_COMPUTER_BIN", str(override))
+
+    candidates = backend_mod.companion_path_candidates()
+    assert [(c.source, c.path) for c in candidates] == [
+        (
+            "staged",
+            home / ".local" / "share" / "lop" / "computer" / "Local Operator Computer.app",
+        )
+    ]
+    assert backend_mod.discover_companion_path() == candidates[0].path
+
+
+def test_linux_missing_companion_error_names_searched_paths_and_remedy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`verify_staged_companion()` on Linux says what it searched and how to fix it."""
+    import local_operator.computer_use.backend as backend_mod
+
+    monkeypatch.setattr(backend_mod.sys, "platform", "linux")
+    home = (tmp_path / "home").resolve()
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("LOCAL_OPERATOR_COMPUTER_BIN", raising=False)
+    monkeypatch.delenv("APPDIR", raising=False)
+    install_prefix = tmp_path / "opt-local-operator"
+    monkeypatch.setattr(backend_mod, "_LINUX_INSTALL_PREFIXES", (install_prefix,))
+
+    staged = home / ".local" / "share" / "lop" / "computer" / "local-operator-computer"
+    install_bin = install_prefix / "resources" / "computer" / "local-operator-computer"
+
+    result = backend_mod.verify_staged_companion()
+    assert result.ok is False
+    assert result.path == staged
+    assert result.error.startswith("staged companion not found (searched: ")
+    assert str(staged) in result.error
+    assert str(install_bin) in result.error
+    assert "LOCAL_OPERATOR_COMPUTER_BIN" in result.error
+
+    # An explicit path keeps the short, caller-owned error message.
+    explicit = backend_mod.verify_staged_companion(tmp_path / "elsewhere" / "companion")
+    assert explicit.error == "staged companion not found"
+
+
+@pytest.mark.asyncio
+async def test_linux_auto_start_uses_discovered_bundled_companion(
+    isolated_config_root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Auto-start (no staged copy) launches the discovered Linux binary via `--daemon`."""
+    import local_operator.computer_use.backend as backend_mod
+
+    monkeypatch.setattr(backend_mod.sys, "platform", "linux")
+    home = (tmp_path / "home").resolve()
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("LOCAL_OPERATOR_COMPUTER_BIN", raising=False)
+    monkeypatch.delenv("APPDIR", raising=False)
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(isolated_config_root))
+    install_prefix = tmp_path / "opt-local-operator"
+    monkeypatch.setattr(backend_mod, "_LINUX_INSTALL_PREFIXES", (install_prefix,))
+    install_bin = install_prefix / "resources" / "computer" / "local-operator-computer"
+    install_bin.parent.mkdir(parents=True)
+    probe_json = json.dumps(
+        {
+            "ok": True,
+            "proto": 1,
+            "platform": "linux",
+            "arch": "x64",
+            "bundle_id": "com.local-operator.computer",
+            "version": "0.9.9",
+        }
+    )
+    install_bin.write_text(
+        f"#!/bin/sh\nprintf '%s\\n' 'LOCAL_OPERATOR_COMPUTER_PROBE {probe_json}'\n",
+        encoding="utf-8",
+    )
+    install_bin.chmod(0o755)
+
+    probed_paths: list[Path] = []
+
+    def fake_verify(path: Path | None, **kw: Any) -> CompanionProbeResult:
+        del kw
+        resolved = path if path is not None else backend_mod.discover_companion_path()
+        probed_paths.append(resolved)
+        return CompanionProbeResult(
+            ok=True,
+            path=resolved,
+            proto=1,
+            platform="linux",
+            arch="x64",
+            bundle_id="com.local-operator.computer",
+            version="0.9.9",
+        )
+
+    # Auto-start (staged_path=None) verifies the *discovered* candidate.
+    monkeypatch.setattr(backend_mod, "verify_staged_companion", fake_verify)
+
+    spawned_cmds: list[list[str]] = []
+
+    def fake_popen(cmd: list[str], **kwargs: Any) -> object:
+        del kwargs
+        spawned_cmds.append(list(cmd))
+        state_store.publish(
+            state_store.ComputerHostState(
+                instance_id="inst-linux-launch",
+                pid=os.getpid(),
+                port=54321,
+                session_key=secrets.token_hex(32),
+                platform="linux",
+                arch="x64",
+            ),
+            isolated_config_root,
+        )
+        return object()
+
+    monkeypatch.setattr(backend_mod.subprocess, "Popen", fake_popen)
+
+    async def fake_health(self: ComputerHostClient, current: Any, **kw: Any) -> Any:
+        del self, kw
+        return {"ok": True, "ready": True, "instance_id": current.instance_id}
+
+    monkeypatch.setattr(ComputerHostClient, "probe_health", fake_health)
+
+    async with ComputerHostClient(root=isolated_config_root) as client:
+        rec = await client.launch_verified_companion(timeout_s=2.0)
+        assert rec.instance_id == "inst-linux-launch"
+
+    assert probed_paths == [install_bin]
+    assert spawned_cmds == [[str(install_bin), "--daemon"]]
+
+
+def test_linux_cli_status_and_start_use_discovered_binary(
+    isolated_config_root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """`lop computer status|start` on Linux report searched paths, then launch what they find."""
+    import argparse
+
+    import local_operator.computer_use.backend as backend_mod
+    from local_operator.computer_use import cli as computer_cli
+
+    monkeypatch.setattr(backend_mod.sys, "platform", "linux")
+    home = (tmp_path / "home").resolve()
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("LOCAL_OPERATOR_COMPUTER_BIN", raising=False)
+    monkeypatch.delenv("APPDIR", raising=False)
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(isolated_config_root))
+    install_prefix = tmp_path / "opt-local-operator"
+    monkeypatch.setattr(backend_mod, "_LINUX_INSTALL_PREFIXES", (install_prefix,))
+    staged = home / ".local" / "share" / "lop" / "computer" / "local-operator-computer"
+    bundled = install_prefix / "resources" / "computer" / "local-operator-computer"
+
+    # 1) Nothing installed: JSON names every searched location, text output is actionable.
+    assert computer_cli.main(argparse.Namespace(computer_command="status", json=True)) == 0
+    snap = json.loads(capsys.readouterr().out)
+    assert snap["staged"]["exists"] is False
+    assert snap["staged"]["path"] == str(staged)
+    assert snap["staged"]["source"] == "staged"
+    assert snap["staged"]["searched"] == [str(staged), str(bundled)]
+
+    assert computer_cli.main(argparse.Namespace(computer_command="status", json=False)) == 0
+    text = capsys.readouterr().out
+    assert f"Staged companion: not installed ({staged})" in text
+    assert f"Also searched: {bundled}" in text
+    assert "LOCAL_OPERATOR_COMPUTER_BIN" in text
+
+    # `start` without --path goes through discovery and reports the searched paths,
+    # not a bare "staged companion not found".
+    assert (
+        computer_cli.main(argparse.Namespace(computer_command="start", path=None, json=False)) == 1
+    )
+    err = capsys.readouterr().err
+    assert "staged companion not found (searched: " in err
+    assert str(bundled) in err
+    assert "LOCAL_OPERATOR_COMPUTER_BIN" in err
+
+    # 2) A probe-capable binary at the install prefix is discovered, verified, and started.
+    probe_json = json.dumps(
+        {
+            "ok": True,
+            "proto": 1,
+            "platform": "linux",
+            "arch": "x64",
+            "bundle_id": "com.local-operator.computer",
+            "version": "0.9.9",
+        }
+    )
+    bundled.parent.mkdir(parents=True)
+    bundled.write_text(
+        f"#!/bin/sh\nprintf '%s\\n' 'LOCAL_OPERATOR_COMPUTER_PROBE {probe_json}'\n",
+        encoding="utf-8",
+    )
+    bundled.chmod(0o755)
+
+    assert computer_cli.main(argparse.Namespace(computer_command="status", json=True)) == 0
+    snap = json.loads(capsys.readouterr().out)
+    assert snap["staged"]["exists"] is True
+    assert snap["staged"]["path"] == str(bundled)
+    assert snap["staged"]["source"] == "install"
+    assert snap["staged"]["verified"] is True
+    assert snap["staged"]["version"] == "0.9.9"
+
+    assert computer_cli.main(argparse.Namespace(computer_command="status", json=False)) == 0
+    text = capsys.readouterr().out
+    assert f"Staged companion: {bundled} [verified (v0.9.9)]" in text
+    assert "Companion source: bundled with the installed desktop app" in text
+
+    verified_paths: list[Path] = []
+
+    def fake_verify(path: Path | None, **kw: Any) -> CompanionProbeResult:
+        del kw
+        # `lop computer start` without --path passes staged_path=None; the real
+        # verify_staged_companion resolves it through companion discovery.
+        resolved = path if path is not None else backend_mod.discover_companion_path()
+        verified_paths.append(resolved)
+        return CompanionProbeResult(
+            ok=True,
+            path=resolved,
+            proto=1,
+            platform="linux",
+            arch="x64",
+            bundle_id="com.local-operator.computer",
+            version="0.9.9",
+        )
+
+    # `start` must verify/launch what discovery found (never a hardcoded staged path).
+    monkeypatch.setattr(backend_mod, "verify_staged_companion", fake_verify)
+
+    spawned_cmds: list[list[str]] = []
+
+    def fake_popen(cmd: list[str], **kwargs: Any) -> object:
+        del kwargs
+        spawned_cmds.append(list(cmd))
+        state_store.publish(
+            state_store.ComputerHostState(
+                instance_id="inst-linux-cli",
+                pid=os.getpid(),
+                port=54321,
+                session_key=secrets.token_hex(32),
+                platform="linux",
+                arch="x64",
+            ),
+            isolated_config_root,
+        )
+        return object()
+
+    monkeypatch.setattr(backend_mod.subprocess, "Popen", fake_popen)
+
+    async def fake_health(self: ComputerHostClient, current: Any, **kw: Any) -> Any:
+        del self, kw
+        return {"ok": True, "ready": True, "instance_id": current.instance_id}
+
+    monkeypatch.setattr(ComputerHostClient, "probe_health", fake_health)
+
+    assert (
+        computer_cli.main(argparse.Namespace(computer_command="start", path=None, json=False)) == 0
+    )
+    assert spawned_cmds == [[str(bundled), "--daemon"]]
+    assert verified_paths == [bundled]
+    out = capsys.readouterr().out
+    assert "Local Operator Computer started (pid=" in out
+
+
+def test_linux_host_unavailable_setup_reports_discovered_binary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The computer tool's setup error points at the discovered Linux binary, not a stale path."""
+    import local_operator.computer_use.backend as backend_mod
+    from local_operator.computer_use.tool import (
+        ComputerParams,
+        _computer_host_unavailable_result,
+    )
+    from local_operator.harness.types import TextContent
+
+    monkeypatch.setattr(backend_mod.sys, "platform", "linux")
+    home = (tmp_path / "home").resolve()
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("LOCAL_OPERATOR_COMPUTER_BIN", raising=False)
+    monkeypatch.delenv("APPDIR", raising=False)
+    install_prefix = tmp_path / "opt-local-operator"
+    monkeypatch.setattr(backend_mod, "_LINUX_INSTALL_PREFIXES", (install_prefix,))
+    bundled = install_prefix / "resources" / "computer" / "local-operator-computer"
+    bundled.parent.mkdir(parents=True)
+    bundled.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+
+    result = _computer_host_unavailable_result(
+        "Local Operator Computer is not running",
+        params=ComputerParams(op="status"),
+        config_dir=None,
+    )
+    setup = (result.details or {}).get("details", {}).get("setup", {})
+    assert setup["staged_path"] == str(bundled)
+    assert setup["start_command"] == "lop computer start"
+    assert setup["status_command"] == "lop computer status"
+    texts = [block.text for block in result.content if isinstance(block, TextContent)]
+    assert any("lop computer status" in text for text in texts)
+
+
+def test_linux_permissions_wizard_refuses_truthfully_without_spawning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The macOS drag-to-Settings wizard never spawns the Linux binary with an ignored flag."""
+    import local_operator.computer_use.backend as backend_mod
+    from local_operator.computer_use import cli as computer_cli
+
+    monkeypatch.setattr(backend_mod.sys, "platform", "linux")
+    spawned: list[list[str]] = []
+    monkeypatch.setattr(
+        computer_cli.subprocess,
+        "Popen",
+        lambda cmd, **kw: spawned.append(list(cmd)) or object(),
+    )
+
+    ok, message = computer_cli.launch_permissions_wizard(tmp_path / "local-operator-computer")
+    assert ok is False
+    assert "macOS-only" in message
+    assert "lop computer permissions" in message
+    assert spawned == []
+
+
+def test_linux_permissions_status_points_at_computer_start_not_the_macos_wizard(
+    isolated_config_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`lop permissions status` on Linux hints at `lop computer start`, not the macOS wizard."""
+    import local_operator.computer_use.backend as backend_mod
+    from local_operator import permissions_cli
+
+    monkeypatch.setattr(backend_mod.sys, "platform", "linux")
+    lines = permissions_cli._computer_companion_lines()
+    hint = next(line for line in lines if "unavailable while companion is stopped" in line)
+    assert "lop computer start" in hint
+    assert "lop permissions wizard" not in hint

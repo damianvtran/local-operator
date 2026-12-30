@@ -38,7 +38,6 @@ Endpoints (all gated by ``Depends(require_desktop)``):
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import os
 import sqlite3
@@ -57,7 +56,8 @@ from local_operator.computer_use.backend import (
     ComputerHostClient,
     ComputerHostError,
     ComputerHostUnreachable,
-    default_staged_companion_path,
+    companion_path_candidates,
+    discover_companion_path,
     verify_staged_companion,
 )
 from local_operator.computer_use.policy import (
@@ -108,6 +108,7 @@ from local_operator.server.utils.desktop_sessions import (
     DesktopSessions,
     write_desktop_marker,
 )
+from local_operator.server.utils.executors import run_interactive
 from local_operator.server.utils.lazy_import import import_off_loop
 from local_operator.session.retention import (
     COMPUTER_SHAPE,
@@ -297,9 +298,12 @@ async def _claim_state(
     key: str,
     *,
     expected_identity: tuple[int, int] | None = None,
+    target: Any = None,
 ) -> str:
     try:
-        return await asyncio.to_thread(store.claim_state, key, expected_identity=expected_identity)
+        return await run_interactive(
+            target, store.claim_state, key, expected_identity=expected_identity
+        )
     except ReceiptStoreIdentityError:
         raise session_registry.SessionRegistryError("computer_session_indeterminate") from None
     except ReceiptStoreSafetyError:
@@ -411,6 +415,8 @@ async def _after_create_failure(
     store: Any,
     record: session_registry.SessionRecord,
     error: BaseException,
+    *,
+    target: Any = None,
 ) -> None:
     """Clear only a proven-unclaimed empty record; preserve every claimed one."""
 
@@ -421,9 +427,10 @@ async def _after_create_failure(
         store,
         create_receipt_key(record.request_id, shape=COMPUTER_SHAPE),
         expected_identity=record.receipt_store,
+        target=target,
     )
     if state == "missing":
-        await asyncio.to_thread(session_registry.clear_record, root, record)
+        await run_interactive(target, session_registry.clear_record, root, record)
         return
     if isinstance(error, HTTPException):
         if state == "pending":
@@ -440,27 +447,28 @@ async def _ensure_locked(
     pool: Any,
     store: Any,
 ) -> CRUDResponse[ComputerSessionResult]:
-    record = await asyncio.to_thread(session_registry.read_record, root, body.binding)
+    record = await run_interactive(request, session_registry.read_record, root, body.binding)
     replacement_used = False
 
     while True:
         if record is None:
             # Initialize and pin the store BEFORE publishing the first empty
             # binding.  Only this brand-new-binding branch may create a DB.
-            identity = await asyncio.to_thread(store.initialize)
+            identity = await run_interactive(request, store.initialize)
             record = _new_record(body, receipt_store=identity)
-            await asyncio.to_thread(session_registry.write_record, root, record)
+            await run_interactive(request, session_registry.write_record, root, record)
 
         if record.session_id is not None:
             # This branch is reachable only for create=true. Repair a legacy
             # dedicated record idempotently, then apply the same strict read as
             # a probe; revision, request id and receipt generation do not move.
-            migrated = await asyncio.to_thread(
-                _ensure_computer_shape, root, record.session_id, repair=True
+            migrated = await run_interactive(
+                request, _ensure_computer_shape, root, record.session_id, repair=True
             )
             if migrated:
                 _notify_origin_migrated(request, pool, record.session_id)
-            state = await asyncio.to_thread(
+            state = await run_interactive(
+                request,
                 session_registry.classify_session,
                 root,
                 record.session_id,
@@ -479,14 +487,19 @@ async def _ensure_locked(
             previous = record
             # Confirmed deletion starts a NEW generation.  Neither its revision
             # nor request id may ever be reused by the replacement or a replay.
-            identity = await asyncio.to_thread(store.initialize)
+            identity = await run_interactive(request, store.initialize)
             record = _new_record(body, receipt_store=identity)
-            await asyncio.to_thread(session_registry.write_record, root, record, replace=previous)
+            await run_interactive(
+                request, session_registry.write_record, root, record, replace=previous
+            )
 
         if record.receipt_store is None:
             raise session_registry.SessionRegistryError("computer_session_indeterminate")
         key = create_receipt_key(record.request_id, shape=COMPUTER_SHAPE)
-        if await _claim_state(store, key, expected_identity=record.receipt_store) == "pending":
+        if (
+            await _claim_state(store, key, expected_identity=record.receipt_store, target=request)
+            == "pending"
+        ):
             raise session_registry.SessionRegistryError("computer_session_indeterminate")
 
         try:
@@ -497,7 +510,7 @@ async def _ensure_locked(
                 receipt_identity=record.receipt_store,
             )
         except BaseException as error:
-            await _after_create_failure(root, store, record, error)
+            await _after_create_failure(root, store, record, error, target=request)
             raise
 
         payload = response.result
@@ -510,17 +523,20 @@ async def _ensure_locked(
 
         # Publish and read back the dedicated shape after either a real create
         # or a finished-receipt replay, BEFORE the id becomes durable/usable.
-        migrated = await asyncio.to_thread(_ensure_computer_shape, root, session_id, repair=True)
+        migrated = await run_interactive(
+            request, _ensure_computer_shape, root, session_id, repair=True
+        )
         if migrated:
             _notify_origin_migrated(request, pool, session_id)
         # Persist only the id returned by the real create (including its finished
         # receipt replay), then independently prove marker + pool servability.
         updated = replace(record, session_id=session_id)
-        await asyncio.to_thread(session_registry.write_record, root, updated, replace=record)
+        await run_interactive(request, session_registry.write_record, root, updated, replace=record)
         record = updated
         if record.session_id is None:
             raise session_registry.SessionRegistryError("computer_session_owner_unknown")
-        state = await asyncio.to_thread(
+        state = await run_interactive(
+            request,
             session_registry.classify_session,
             root,
             record.session_id,
@@ -619,7 +635,8 @@ async def ensure_computer_session(
                 ) != session_registry.canonical_root(root):
                     raise session_registry.SessionRegistryError("computer_session_owner_unknown")
                 _, pool_root_key = existing_pool.cached_root_key()
-                record, state = await asyncio.to_thread(
+                record, state = await run_interactive(
+                    request,
                     _probe_computer_session_sync,
                     root,
                     body.binding,
@@ -636,14 +653,15 @@ async def ensure_computer_session(
                     record.session_id if state == "valid" else None,
                     cached_root_key=pool_root_key,
                 )
-            record, _ = await asyncio.to_thread(
-                _probe_computer_session_sync, root, body.binding, None
+            record, _ = await run_interactive(
+                request, _probe_computer_session_sync, root, body.binding, None
             )
             if record is None:
                 return _session_answer(root, body.binding, None, None)
             assert record.session_id is not None
             pool = _pool_for(root, request)
-            state = await asyncio.to_thread(
+            state = await run_interactive(
+                request,
                 _validate_existing_probe_sync,
                 root,
                 record.session_id,
@@ -660,7 +678,7 @@ async def ensure_computer_session(
         store = _receipts_for(root, request)
         lock = session_registry.make_lock(root, body.binding)
         try:
-            await asyncio.to_thread(lock.acquire)
+            await run_interactive(request, lock.acquire)
         except WakeLockBusy:
             raise session_registry.SessionRegistryError(
                 "computer_session_lock_busy", status=503, retryable=True
@@ -670,12 +688,12 @@ async def ensure_computer_session(
                 "computer_session_lock_unavailable", status=503, retryable=True
             ) from None
         try:
-            await asyncio.to_thread(session_registry.assert_lock_held, lock)
+            await run_interactive(request, session_registry.assert_lock_held, lock)
             return await _ensure_locked(body, request, root, pool, store)
         finally:
             # The lock file is durable and intentionally never unlinked, including
             # after contention or a failed create; unlinking would split waiters.
-            await asyncio.to_thread(lock.release)
+            await run_interactive(request, lock.release)
     except session_registry.SessionRegistryError as error:
         raise _session_http_error(error) from None
     except ReceiptStoreIdentityError:
@@ -704,7 +722,7 @@ async def pin_computer_resident_session(
         store = _receipts_for(root, request)
         lock = session_registry.make_lock(root, body.binding)
         try:
-            await asyncio.to_thread(lock.acquire)
+            await run_interactive(request, lock.acquire)
         except WakeLockBusy:
             raise session_registry.SessionRegistryError(
                 "computer_session_lock_busy", status=503, retryable=True
@@ -714,7 +732,7 @@ async def pin_computer_resident_session(
                 "computer_session_lock_unavailable", status=503, retryable=True
             ) from None
         try:
-            await asyncio.to_thread(session_registry.assert_lock_held, lock)
+            await run_interactive(request, session_registry.assert_lock_held, lock)
             ensured = await _ensure_locked(
                 ComputerSessionBody(
                     binding=body.binding,
@@ -728,7 +746,7 @@ async def pin_computer_resident_session(
                 store,
             )
         finally:
-            await asyncio.to_thread(lock.release)
+            await run_interactive(request, lock.release)
 
         base = ensured.result
         if base is None or base.session_id is None:
@@ -919,7 +937,9 @@ async def prewarm_computer_context(
                     break
     else:
         try:
-            record = await asyncio.to_thread(session_registry.read_record, root, effective_binding)
+            record = await run_interactive(
+                request, session_registry.read_record, root, effective_binding
+            )
         except Exception:  # noqa: BLE001 — speech-onset prewarm is strictly best-effort
             record = None
         if record is not None and record.session_id:
@@ -973,9 +993,18 @@ async def get_computer_status(request: Request) -> CRUDResponse[dict[str, Any]]:
     """Strictly read-only status of the native Local Operator Computer host."""
     root = _config_root(request)
     liv, record = state_store.liveness(root)
-    staged_path = default_staged_companion_path()
-    staged_exists = await asyncio.to_thread(staged_path.exists)
-    probe = await asyncio.to_thread(verify_staged_companion, staged_path) if staged_exists else None
+    candidates = companion_path_candidates()
+    staged_path = await run_interactive(request, discover_companion_path)
+    staged_source = next(
+        (candidate.source for candidate in candidates if candidate.path == staged_path),
+        "staged",
+    )
+    staged_exists = await run_interactive(request, staged_path.exists)
+    probe = (
+        await run_interactive(request, verify_staged_companion, staged_path)
+        if staged_exists
+        else None
+    )
     host_dict = record.model_dump(mode="json") if record is not None else None
     if isinstance(host_dict, dict):
         # Never leak the loopback bearer secret over Desktop API status.
@@ -1000,6 +1029,8 @@ async def get_computer_status(request: Request) -> CRUDResponse[dict[str, Any]]:
             "staged": {
                 "path": str(staged_path),
                 "exists": staged_exists,
+                "source": staged_source,
+                "searched": [str(candidate.path) for candidate in candidates],
                 "verified": probe.ok if probe is not None else False,
                 "version": probe.version if probe is not None else "",
                 "bundle_id": probe.bundle_id if probe is not None else "",

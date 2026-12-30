@@ -32,7 +32,8 @@ import math
 import re
 import time
 import unicodedata
-from typing import Annotated, Any, Literal, Self, TypeAlias
+from collections.abc import Mapping
+from typing import Annotated, Any, Literal, Self, TypeAlias, get_args
 
 from pydantic import (
     AliasChoices,
@@ -89,7 +90,12 @@ PermissionName: TypeAlias = Literal[
     "screen_recording",
     "microphone",
     "input",
+    "device_control",
 ]
+#: Canonical permission kinds in display order, derived from ``PermissionName``
+#: so a new kind is declared once and every status formatter picks it up.
+PERMISSION_NAMES: tuple[PermissionName, ...] = get_args(PermissionName)
+_PERMISSION_STATES: frozenset[str] = frozenset(get_args(PermissionState))
 SettleMode: TypeAlias = Literal["none", "change", "idle"]
 ObserveMode: TypeAlias = Literal[
     "ax", "ax_diff", "window_screenshot", "screenshot", "stream_frames", "ocr"
@@ -392,6 +398,32 @@ class Permissions(_WireModel):
     screen_recording: PermissionState = "unknown"
     microphone: PermissionState = "unknown"
     input: PermissionState = "unknown"
+    device_control: PermissionState = "unknown"
+
+    @field_validator("*", mode="before")
+    @classmethod
+    def _tolerate_unknown_state(cls, value: Any) -> Any:
+        """Collapse states this harness does not know yet to ``unknown``.
+
+        ``/status`` is decoded with strict wire models, and the desktop app and
+        ``lop`` ship independently: an unrecognized permission state reported by
+        a newer companion must degrade to ``unknown`` instead of failing the
+        whole status probe (and every tool call that needs it).
+        """
+        if isinstance(value, str) and value not in _PERMISSION_STATES:
+            return "unknown"
+        return value
+
+
+def format_permissions(perms: Permissions | Mapping[str, str]) -> str:
+    """Render permission states as ``name=state`` pairs in canonical order.
+
+    Accepts a decoded :class:`Permissions` model or a raw ``/status`` mapping
+    (which may come from a companion newer than this harness).
+    """
+    states: Mapping[str, str] = perms.model_dump() if isinstance(perms, Permissions) else perms
+    names = list(PERMISSION_NAMES) + sorted(key for key in states if key not in PERMISSION_NAMES)
+    return ", ".join(f"{name}={states.get(name, 'unknown')}" for name in names)
 
 
 class LeaseInfo(_WireModel):
@@ -1536,6 +1568,7 @@ __all__ = [
     "MAX_SCROLL_DELTA",
     "MAX_TEXT_LENGTH",
     "MAX_WAIT_MS",
+    "PERMISSION_NAMES",
     "PROTO_VERSION",
     "REF_PATTERN",
     "ActParams",
@@ -1629,6 +1662,7 @@ __all__ = [
     "canonical_computer_key",
     "decode_strict_json",
     "encode_strict_json",
+    "format_permissions",
     "has_forbidden_app_id_chars",
     "map_model_visible_axis",
     "parse_health_bytes",

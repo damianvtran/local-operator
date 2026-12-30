@@ -5783,11 +5783,15 @@ class SessionStreamFn:
         # Inherit active scoped request budgets so any descendant spawned during
         # a bounded repair turn or budgeted subagent shares the same atomic cap.
         # Unenforced ones only count the parent's own check: the child keeps this
-        # list for life, long after the parent uninstalls that check.
+        # list for life, long after the parent uninstalls that check. Nor does a
+        # budget marked ``inheritable=False`` travel — the warm-evidence-verify
+        # gate's enforced budget caps the parent turn's own gate rounds only, so
+        # a subagent spawned during the gate starts with a clean slate instead
+        # of the gate's already-spent count.
         child._scoped_request_budgets = [
             budget
             for budget in getattr(self, "_scoped_request_budgets", ())
-            if getattr(budget, "enforced", True)
+            if getattr(budget, "enforced", True) and getattr(budget, "inheritable", True)
         ]
         if inherit_route_state:
             parent_selector = self._primary_selector

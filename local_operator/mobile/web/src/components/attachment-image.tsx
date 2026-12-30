@@ -19,6 +19,12 @@
  * plus the image-only index (see `imageUrl` in api.ts) — never carried in
  * the projection. `pid` is the route param (the session id, despite the
  * name it keeps from the daemon's pid-keyed routes).
+ *
+ * A caller that ALREADY holds the bytes hands them in as `src` instead — the
+ * pending echo's optimistic row, whose message the server has not written yet
+ * so no transcript entry (and no image route key) exists for it yet. That is
+ * the same thumbnail, loading box, error placeholder and tap-to-enlarge viewer
+ * over a local source; only where the `src` comes from differs.
  */
 import { useRef, useState } from "react";
 import { createPortal } from "react-dom";
@@ -26,17 +32,16 @@ import { useModalLayer } from "./ui/use-modal-layer";
 import { imageUrl } from "../api";
 import { cn } from "../lib/cn";
 
-export function AttachmentImage({
-	pid,
-	entryId,
-	index,
-	name,
-}: {
-	pid: string;
-	entryId: string;
-	index: number;
-	name?: string;
-}) {
+/** Where one attachment's bytes come from: the transcript route (an owning
+ *  row's entry id + index), or a self-contained source the caller already
+ *  holds (the pending echo's local preview). */
+type AttachmentImageSource =
+	| { pid: string; entryId: string; index: number }
+	| { src: string };
+
+export function AttachmentImage(props: AttachmentImageSource & { name?: string }) {
+	const { name } = props;
+	const src = "src" in props ? props.src : imageUrl(props.pid, props.entryId, props.index);
 	const [state, setState] = useState<"loading" | "loaded" | "error">("loading");
 	/* Tap-to-enlarge, matching the desktop UI: the thumbnail is a 160px box, so
 	   a phone user otherwise has no way to read a screenshot they sent. The
@@ -59,7 +64,7 @@ export function AttachmentImage({
 	}
 	return (
 		<>
-		{open ? <Viewer pid={pid} entryId={entryId} index={index} name={name} onClose={() => setOpen(false)} returnFocusRef={thumbRef} /> : null}
+		{open ? <Viewer src={src} name={name} onClose={() => setOpen(false)} returnFocusRef={thumbRef} /> : null}
 		<span
 			ref={thumbRef}
 			role={state === "loaded" ? "button" : undefined}
@@ -88,7 +93,7 @@ export function AttachmentImage({
 				</span>
 			) : null}
 			<img
-				src={imageUrl(pid, entryId, index)}
+				src={src}
 				alt={name || "attachment"}
 				onLoad={() => setState("loaded")}
 				onError={() => setState("error")}
@@ -115,9 +120,9 @@ export function AttachmentImage({
    the dialog's ancestors inert (with the portal that is the whole app root),
    moves focus to the ✕, traps Tab, closes on Escape and returns focus to the
    thumbnail. */
-function Viewer({ pid, entryId, index, name, onClose, returnFocusRef }: {
+function Viewer({ src, name, onClose, returnFocusRef }: {
 	name?: string;
-	pid: string; entryId: string; index: number; onClose: () => void;
+	src: string; onClose: () => void;
 	returnFocusRef: React.RefObject<HTMLElement | null>;
 }) {
 	const { dialogRef, closeRef } = useModalLayer({ open: true, onClose, returnFocusRef });
@@ -131,7 +136,7 @@ function Viewer({ pid, entryId, index, name, onClose, returnFocusRef }: {
 			onClick={onClose}
 			className="fixed inset-0 z-[100] flex items-center justify-center bg-black/90 p-2"
 		>
-			<img src={imageUrl(pid, entryId, index)} alt={name || "attachment full size"} className="max-h-full max-w-full object-contain" />
+			<img src={src} alt={name || "attachment full size"} className="max-h-full max-w-full object-contain" />
 			<button
 				ref={closeRef}
 				type="button"

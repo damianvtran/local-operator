@@ -3144,3 +3144,30 @@ def test_rejections_route_lists_teammate_rejects_and_deliver_refuses_them(api, k
     assert rejected not in json.dumps(holds.json()["result"])
     out = call("POST", f"/v1/desktop/team-bridge/holds/{rejected}/deliver", json=_body())
     assert out.status_code >= 400
+
+
+def test_single_decide_on_file_only_host_keeps_legacy_v1_row(api) -> None:
+    """Non-window host (file-only key): single Deliver stays the unchanged v1 row.
+
+    Single Deliver/Discard rides the shared presence window only where the host
+    has one (``window_signing_available``) and the live connector reads
+    ``batch-v1:`` proofs (``batch_writer_ready``); this rig has the real
+    file-only operator key, so the legacy main-key row must be byte-for-byte
+    the pre-existing shape (no batch proof, anchor key id, plain signature).
+    """
+
+    from local_operator.operator.sign import window_signing_available
+
+    config_dir, store, owner, call = api
+    assert window_signing_available(config_root=config_dir) is False
+    _screen(config_dir, owner, Runner(NEW_WORK))
+    response = call("POST", f"/v1/desktop/team-bridge/holds/{MESSAGE_ID}/deliver", json=_body())
+    assert response.status_code == 200, response.text
+    row = store.owner_release(owner, MESSAGE_ID)
+    assert row is not None
+    assert not hr.is_batch_release(row) and "batch_manifest" not in row
+    spki, key_id = hr.anchor_spki(config_dir)
+    assert row["key_id"] == key_id
+    assert hr.verify_row(row, spki) is True
+    assert response.json()["result"]["key_id"] == key_id
+    assert _count(config_dir, "owner_release_batches") == 0

@@ -16,7 +16,16 @@ import threading
 import time
 from collections.abc import AsyncIterator, Awaitable, Mapping
 from contextlib import aclosing, asynccontextmanager, suppress
-from typing import TYPE_CHECKING, Annotated, Any, Callable, Literal, NamedTuple, cast
+from typing import (
+    TYPE_CHECKING,
+    Annotated,
+    Any,
+    Callable,
+    Final,
+    Literal,
+    NamedTuple,
+    cast,
+)
 
 from anyio import CancelScope
 from fastapi import (
@@ -30,6 +39,7 @@ from fastapi import (
     Request,
     UploadFile,
 )
+from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import (
@@ -117,10 +127,12 @@ from local_operator.server.utils.desktop_sessions import (
     CHILD_PAGE_LIMIT,
     FAILED_ADMISSION_STATUS,
     SUBSCRIBER_COUNT,
+    WARM_FACADE_CANDIDATE_LIMIT,
     DesktopSessionBridge,
     DesktopSessions,
     DraftAlreadyMaterialised,
     LegacySubscriberDuringMove,
+    OpenFrameTiming,
     PeerAttachmentFile,
     PeerAttachmentOutdated,
     PeerAttachmentRetryable,
@@ -133,11 +145,17 @@ from local_operator.server.utils.desktop_sessions import (
     SubagentChildUnavailable,
     TemporaryRefusal,
     facade_of,
+    listed_facade_head_ids,
     move_session,
     resolve_working_directory,
     temporary_deleted_refusal,
 )
-from local_operator.server.utils.executors import run_interactive, run_snapshot
+from local_operator.server.utils.executors import (
+    run_background,
+    run_interactive,
+    run_open_meta,
+    run_snapshot,
+)
 from local_operator.server.utils.lazy_import import import_off_loop
 from local_operator.server.utils.store_failures import (
     STORE_BUSY,
@@ -1883,23 +1901,57 @@ def _schedule_bridge_refresh_watch(bridge: Any) -> Awaitable[None] | None:
     return cast(Awaitable[None], bridge.refresh_watch())
 
 
-def host(request: Request) -> DesktopSessions:
-    pool = getattr(request.app.state, "desktop_sessions", None)
+def pool_for(app: Any) -> DesktopSessions:
+    """Return the app's desktop session pool, creating it on first need."""
+    pool = getattr(app.state, "desktop_sessions", None)
     if pool is None:
         from local_operator.server.desktop_idle_update import stopping
 
         pool = DesktopSessions(
-            request.app.state.config_manager.config_dir,
+            app.state.config_manager.config_dir,
             # The DAEMON's retirement, asked of app state rather than of the pool:
             # the pool is built lazily by the first request that needs it, and a
             # pool built after the announcement must refuse for the same reason
             # (and with the same 503) as one built before it.
-            retiring=lambda: bool(getattr(request.app.state, RETIRING_STATE_ATTR, False))
-            or stopping(request.app),
-            executors=getattr(request.app.state, "executors", None),
+            retiring=lambda: bool(getattr(app.state, RETIRING_STATE_ATTR, False)) or stopping(app),
+            executors=getattr(app.state, "executors", None),
         )
-        request.app.state.desktop_sessions = pool
+        app.state.desktop_sessions = pool
     return pool
+
+
+def host(request: Request) -> DesktopSessions:
+    return pool_for(request.app)
+
+
+async def arm_boot_listed_facade_prewarm(app: Any) -> int:
+    """Seed and arm the sidebar-head facade prewarm from the session store.
+
+    Called once from the app lifespan before the first request is served: the
+    candidates are derived read-only from the same catalogue listing the
+    sidebar list route reads (pinned local rows first, then the rest of the
+    local non-archived, non-temporary rows, bounded to
+    ``WARM_FACADE_CANDIDATE_LIMIT``), so nothing is written and a fresh
+    install (no sessions) creates no pool. The read runs off the loop on the
+    background lane; returns how many ids were armed. The
+    ``/v1/desktop/events`` activation remains the fallback.
+    """
+    try:
+        config_dir = app.state.config_manager.config_dir
+    except AttributeError:
+        return 0
+    try:
+        ids = await run_background(
+            getattr(app.state, "executors", None), listed_facade_head_ids, config_dir
+        )
+        if not ids:
+            return 0
+        pool = pool_for(app)
+        pool.seed_listed_facade_prewarm(list(ids))
+        return len(ids)
+    except Exception:  # noqa: BLE001 — a warm-up hint must never fail boot
+        logger.debug("boot listed facade prewarm unavailable", exc_info=True)
+        return 0
 
 
 #: ``request.state`` attribute carrying ONE request's owner-ACK budget for
@@ -1977,7 +2029,7 @@ async def _remote_lifecycle(
     )
 
     host_root = host(request).root
-    owner = await asyncio.to_thread(remote_owner, host_root, session_id)
+    owner = await run_interactive(request, remote_owner, host_root, session_id)
     if owner is None:
         return None
     device_id, device_name = owner
@@ -2037,7 +2089,7 @@ async def _remote_receipt(
     from local_operator.server.utils.desktop_mesh import receipt_on_owner, remote_owner
 
     host_root = host(request).root
-    owner = await asyncio.to_thread(remote_owner, host_root, session_id)
+    owner = await run_interactive(request, remote_owner, host_root, session_id)
     if owner is None:
         return None
     device_id, device_name = owner
@@ -2151,7 +2203,7 @@ async def _refuse_remote_write(request: Request, session_id: str, *, noun: str) 
     """
     from local_operator.server.utils.desktop_mesh import remote_owner
 
-    owner = await asyncio.to_thread(remote_owner, host(request).root, session_id)
+    owner = await run_interactive(request, remote_owner, host(request).root, session_id)
     if owner is None:
         return
     device_id, device_name = owner
@@ -2551,11 +2603,89 @@ def _cold_queue_conversation_eligible(directory: pathlib.Path) -> bool:
     return True
 
 
-async def _cold_queue_session_eligible(root: pathlib.Path, session_id: str, body: "Prompt") -> bool:
+async def _session_was_stopped(
+    target: Any, remote: Any, root: pathlib.Path, session_id: str
+) -> bool:
+    """Check whether ``remote`` was deliberately stopped without hitting ``lop-io-default``.
+
+    ``AttachedSession.session_was_stopped`` calls ``asyncio.to_thread`` internally.
+    When ``remote`` is an unpatched ``AttachedSession`` instance, perform the exact
+    same ``wake_store.read_entry`` / ``find_runtime_record`` check on ``meta``
+    (``lop-io-meta``) so ``POST /messages`` never queues behind saturated default
+    workers; custom stubs or monkeypatched ``session_was_stopped`` methods still
+    run verbatim.
+    """
+    from local_operator.session.attached import AttachedSession
+
+    if (
+        isinstance(remote, AttachedSession)
+        and type(remote).session_was_stopped is AttachedSession.session_was_stopped
+        and "session_was_stopped" not in remote.__dict__
+    ):
+        if getattr(remote, "_deliberate_stop", False):
+            return True
+        from local_operator.mobile.attach_client import find_runtime_record
+        from local_operator.wakes import store as wake_store
+
+        cfg_dir = getattr(remote, "_config_dir", root)
+        sid = getattr(remote, "_session_id", session_id)
+        entry = await run_open_meta(target, wake_store.read_entry, cfg_dir, sid)
+        if entry is None or not entry.get("stopped_at"):
+            return False
+        record, _ = await run_open_meta(target, find_runtime_record, cfg_dir, sid)
+        return record is None
+    stopped_fn = getattr(remote, "session_was_stopped", None)
+    if callable(stopped_fn):
+        from collections.abc import Awaitable, Callable
+        from typing import cast
+
+        return (await cast(Callable[[], Awaitable[bool]], stopped_fn)()) is True
+    return False
+
+
+async def _await_interactive_spool_write(
+    target: Any, function: Any, *args: Any, **kwargs: Any
+) -> Any:
+    """Join a spool write on the interactive pool (matching ``await_spool_write`` cancellation)."""
+    task = asyncio.create_task(run_interactive(target, function, *args, **kwargs))
+    cancellation: asyncio.CancelledError | None = None
+    failure: BaseException | None = None
+    while True:
+        try:
+            await asyncio.wait((task,))
+        except asyncio.CancelledError as exc:
+            if task.cancelled():
+                failure = exc
+                break
+            if cancellation is None:
+                cancellation = exc
+            if not task.done():
+                continue
+        except BaseException as exc:
+            failure = exc
+            break
+        try:
+            result = task.result()
+        except BaseException as exc:
+            failure = exc
+            break
+        if cancellation is not None:
+            raise cancellation
+        return result
+    if failure is None:  # pragma: no cover - defensive, not a reachable state
+        raise RuntimeError("spool write settled without a result or failure")
+    if cancellation is not None:
+        raise BaseExceptionGroup("cancelled spool write also failed", [cancellation, failure])
+    raise failure
+
+
+async def _cold_queue_session_eligible(
+    root: pathlib.Path, session_id: str, body: "Prompt", *, target: Any = None
+) -> bool:
     if not _cold_queue_body_eligible(body):
         return False
-    return await asyncio.to_thread(
-        _cold_queue_conversation_eligible, root / "sessions" / session_id
+    return await run_open_meta(
+        target, _cold_queue_conversation_eligible, root / "sessions" / session_id
     )
 
 
@@ -2601,7 +2731,9 @@ async def _hold_warm_for_queued_rows(
             logger.info("cold-queued warm start failed for session %s", session_id, exc_info=True)
             failure_since = loop.time()
         while True:
-            remaining = await asyncio.to_thread(_pending_held_command_ids, directory, command_ids)
+            remaining = await run_background(
+                bridge, _pending_held_command_ids, directory, command_ids
+            )
             if not remaining:
                 reason = "delivered"
                 break
@@ -2625,14 +2757,10 @@ async def _hold_warm_for_queued_rows(
                 failure_since = None
             if now >= next_stop_check:
                 next_stop_check = now + _COLD_QUEUE_WARM_STOP_POLL_S
-                from collections.abc import Awaitable, Callable
-                from typing import cast
-
                 remote = getattr(bridge, "remote", None)
-                stopped_fn = getattr(remote, "session_was_stopped", None)
-                if callable(stopped_fn):
+                if remote is not None and callable(getattr(remote, "session_was_stopped", None)):
                     try:
-                        if await cast(Callable[[], Awaitable[bool]], stopped_fn)():
+                        if await _session_was_stopped(bridge, remote, root, session_id):
                             reason = "session stopped"
                             break
                     except Exception:  # noqa: BLE001 — a failed probe never drops the hold
@@ -2720,7 +2848,9 @@ async def _queue_cold_first_prompt(
     root = store_root(request)
     directory = root / "sessions" / session_id
     if cold_eligible_conversation is None:
-        cold_eligible_conversation = await _cold_queue_session_eligible(root, session_id, body)
+        cold_eligible_conversation = await _cold_queue_session_eligible(
+            root, session_id, body, target=request
+        )
     if not cold_eligible_conversation or not _cold_queue_body_eligible(body):
         return None
     remote = getattr(bridge, "remote", None)
@@ -2735,7 +2865,7 @@ async def _queue_cold_first_prompt(
     # never treat stub ``__getattr__`` callables for ``is_cold`` as truthy.)
     if getattr(remote, "is_cold", None) is not True:
         return None
-    if (await remote.session_was_stopped()) is True:
+    if await _session_was_stopped(request, remote, root, session_id):
         return None
 
     from local_operator.mobile.attach_client import find_runtime_record
@@ -2745,15 +2875,14 @@ async def _queue_cold_first_prompt(
         live_inbox_owner,
     )
     from local_operator.session.runtime.types import LIVE_INBOX_CAPABILITY
-    from local_operator.wakes.spooled import await_spool_write
 
     # Never cold-spool into a published LIVE owner that lacks ``live-inbox-v1``
     # (an older build or TUI host whose loop never runs _watch_live_inbox): its
     # row would sit until a later boot while we claimed a runtime will run it.
     # A prewarmed/booting runtime record or lease pid WITH live-inbox capability
     # (or still unpublished) does NOT disqualify — boot/live drain owns it.
-    record, _owner_pid = await asyncio.to_thread(find_runtime_record, root, session_id)
-    owner = await asyncio.to_thread(live_inbox_owner, root, session_id)
+    record, _owner_pid = await run_open_meta(request, find_runtime_record, root, session_id)
+    owner = await run_open_meta(request, live_inbox_owner, root, session_id)
     if (
         owner is None
         and record is not None
@@ -2780,14 +2909,15 @@ async def _queue_cold_first_prompt(
         except Exception:  # noqa: BLE001
             logger.debug("pre-queue hold cleanup failed", exc_info=True)
 
-    staged = await asyncio.to_thread(_stage_inbox_refs, root, body)
+    staged = await run_interactive(request, _stage_inbox_refs, root, body)
     if staged is None:
         await _give_up()
         return None
     image_refs, file_refs = staged
     line = _prompt_inbox_line(body, inline_ui=inline_ui, image_refs=image_refs, file_refs=file_refs)
     try:
-        written = await await_spool_write(
+        written = await _await_interactive_spool_write(
+            request,
             append_for_successor,
             root,
             directory,
@@ -2819,7 +2949,7 @@ async def _queue_cold_first_prompt(
         session_id=session_id,
         command_ids=[body.request_id],
     )
-    logger.info(
+    logger.warning(
         "desktop message %s queued inbox-first for cold/not-ready session %s",
         body.request_id,
         session_id,
@@ -2873,16 +3003,15 @@ async def _queue_or_refuse(
         INBOX_IMAGE_REFS_CAPABILITY,
         LIVE_INBOX_CAPABILITY,
     )
-    from local_operator.wakes.spooled import await_spool_write
 
     root = store_root(request)
     directory = root / "sessions" / session_id
-    owner = await asyncio.to_thread(live_inbox_owner, root, session_id)
+    owner = await run_open_meta(request, live_inbox_owner, root, session_id)
     boot_transition = False
     remote = getattr(bridge, "remote", None) if bridge is not None else None
     if owner is None:
         local = bridge is None or getattr(bridge, "remote_row", None) is None
-        record, owner_pid = await asyncio.to_thread(find_runtime_record, root, session_id)
+        record, owner_pid = await run_open_meta(request, find_runtime_record, root, session_id)
         # Read capability from the DURABLE record, not bridge flags: on an
         # exception path pool.session has already released (and possibly
         # detached) the bridge, whose is_cold then flips True.
@@ -2906,7 +3035,7 @@ async def _queue_or_refuse(
         not_stopped = True
         if remote is not None and hasattr(remote, "session_was_stopped"):
             try:
-                not_stopped = not await remote.session_was_stopped()
+                not_stopped = not await _session_was_stopped(request, remote, root, session_id)
             except Exception:  # noqa: BLE001 — unreadable stop fact fails closed
                 not_stopped = False
         if not (local and booting_owner and not_stopped):
@@ -2920,7 +3049,7 @@ async def _queue_or_refuse(
             owner_caps = getattr(owner, "capabilities", ()) or ()
             if INBOX_IMAGE_REFS_CAPABILITY not in owner_caps:
                 raise error
-        staged = await asyncio.to_thread(_stage_inbox_refs, root, body)
+        staged = await run_interactive(request, _stage_inbox_refs, root, body)
         if staged is None:
             raise error
         image_refs, file_refs = staged
@@ -2942,7 +3071,8 @@ async def _queue_or_refuse(
             spool_kwargs["cwd"] = str(
                 getattr(remote, "cwd", "") or getattr(bridge, "cwd", "") or ""
             )
-        written = await await_spool_write(
+        written = await _await_interactive_spool_write(
+            request,
             append_for_successor,
             root,
             directory,
@@ -2969,10 +3099,11 @@ async def _queue_or_refuse(
                 session_id=session_id,
                 command_ids=[body.request_id],
             )
-        logger.info(
-            "desktop message %s queued for booting/transition session %s",
+        logger.warning(
+            "desktop message %s queued for booting/transition session %s (receipt %s)",
             body.request_id,
             session_id,
+            SPOOL_RECEIPT_PROMPT,
         )
         return {
             "status": "queued",
@@ -2981,11 +3112,12 @@ async def _queue_or_refuse(
             "detail": SPOOL_RECEIPT_PROMPT,
         }
 
-    logger.info(
-        "desktop message %s queued for busy session %s (owner pid %s)",
+    logger.warning(
+        "desktop message %s queued for busy session %s (owner pid %s, receipt %s)",
         body.request_id,
         session_id,
         getattr(owner, "pid", "?"),
+        SPOOL_RECEIPT_LIVE,
     )
     return {
         "status": "queued",
@@ -3701,7 +3833,7 @@ async def ack_delegated_cleanup_notice(request: Request):
 
     root = pathlib.Path(request.app.state.config_manager.config_dir)
     async with errors(request):
-        await asyncio.to_thread(acknowledge_delegated_notice, root / SESSIONS_DIRNAME)
+        await run_interactive(request, acknowledge_delegated_notice, root / SESSIONS_DIRNAME)
     return reply({"acknowledged": True})
 
 
@@ -3709,12 +3841,61 @@ async def ack_delegated_cleanup_notice(request: Request):
 async def browser_owner_status(request: Request, body: BrowserOwnerQuery):
     """Read generation-fenced owner evidence, independently of the sidebar roster."""
     return reply(
-        await asyncio.to_thread(read_browser_owner_status, store_root(request), body.session_ids)
+        await run_interactive(
+            request, read_browser_owner_status, store_root(request), body.session_ids
+        )
     )
 
 
 _SESSION_PAGE_LIMIT = 500
 _WorkspaceRestID = Annotated[str, Field(pattern=BULK_RECEIPT_SESSION_ID_PATTERN)]
+
+
+@functools.lru_cache(maxsize=1)
+def _session_list_crud_adapter() -> Any:
+    from pydantic import TypeAdapter
+
+    return TypeAdapter(CRUDResponse[SessionList])
+
+
+@functools.lru_cache(maxsize=1)
+def _snapshot_crud_adapter() -> Any:
+    from pydantic import TypeAdapter
+
+    return TypeAdapter(CRUDResponse[SessionSnapshot])
+
+
+@functools.lru_cache(maxsize=1)
+def _history_crud_adapter() -> Any:
+    from pydantic import TypeAdapter
+
+    return TypeAdapter(CRUDResponse[HistoryPage])
+
+
+def _encode_crud_json(adapter: Any, result: Any) -> bytes:
+    """Validate and JSON-encode ``CRUDResponse[...]`` off the event loop.
+
+    Returning ``Response(content=..., media_type="application/json")`` keeps
+    each route's ``response_model=CRUDResponse[...]`` OpenAPI contract intact
+    while bypassing FastAPI's synchronous MainThread ``serialize_response`` /
+    ``json.dumps`` on multi-MB session list, snapshot, and history payloads.
+    Uses Pydantic's compiled Rust serializer directly to UTF-8 bytes so the
+    wire output (including ``exclude_if``, validators, and defaults) is
+    byte-for-byte identical to FastAPI's default path.
+    """
+    from fastapi.exceptions import ResponseValidationError
+    from pydantic import ValidationError
+
+    envelope = {
+        "status": 200,
+        "message": "Desktop session result.",
+        "result": result,
+    }
+    try:
+        validated = adapter.validate_python(envelope)
+    except ValidationError as exc:
+        raise ResponseValidationError(errors=exc.errors(), body=envelope) from exc
+    return cast(bytes, adapter.dump_json(validated))
 
 
 @router.get("/v1/desktop/sessions", response_model=CRUDResponse[SessionList])
@@ -3779,7 +3960,8 @@ async def list_sessions(
         # contract an older backend's rows carry.
         engine = getattr(request.app.state, "desktop_feed", None)
         stamps = engine.status_stamps() if engine is not None else None
-        page = await host(request).list(
+        pool = host(request)
+        page = await pool.list(
             limit,
             status_stamps=stamps,
             workspace_rest_ids=frozenset(workspace_rest_id),
@@ -3872,29 +4054,77 @@ async def list_sessions(
                     _existing.add(_cd["id"])
             if _cdeg and "cloud_listing" not in degraded:
                 degraded = [*degraded, "cloud_listing"]
-        return reply(
-            {
-                "sessions": sessions,
-                "truncated": page.truncated,
-                "limit": limit,
-                "degraded": degraded,
-                # THE FOUR PAGING FIELDS, always present and defaulted (see
-                # ``SessionList``): the position to resume this scope from, whether
-                # the cursor the client sent could be used, an echo of the scope
-                # this page answers, and the census when it was asked for.
-                #
-                # ``scope`` is echoed from the REQUEST rather than read off the
-                # answer's rows, because a page may land after the operator
-                # collapsed the group that asked for it: the client must be able to
-                # attribute an answer to the request that produced it without
-                # relying on the ordering of its own promises.
-                "next_cursor": page.next_cursor,
-                "cursor_missing": page.cursor_missing,
-                "scope": None if scope is None else {"kind": scope.kind, "name": scope.name},
-                "counts": page.counts,
-                "delegated_cleanup_notice": await _delegated_cleanup_notice(request),
-            }
-        )
+        list_result = {
+            "sessions": sessions,
+            "truncated": page.truncated,
+            "limit": limit,
+            "degraded": degraded,
+            # THE FOUR PAGING FIELDS, always present and defaulted (see
+            # ``SessionList``): the position to resume this scope from, whether
+            # the cursor the client sent could be used, an echo of the scope
+            # this page answers, and the census when it was asked for.
+            #
+            # ``scope`` is echoed from the REQUEST rather than read off the
+            # answer's rows, because a page may land after the operator
+            # collapsed the group that asked for it: the client must be able to
+            # attribute an answer to the request that produced it without
+            # relying on the ordering of its own promises.
+            "next_cursor": page.next_cursor,
+            "cursor_missing": page.cursor_missing,
+            "scope": None if scope is None else {"kind": scope.kind, "name": scope.name},
+            "counts": page.counts,
+            "delegated_cleanup_notice": await _delegated_cleanup_notice(request),
+        }
+    encoded = await run_interactive(
+        request, _encode_crud_json, _session_list_crud_adapter(), list_result
+    )
+    if scope is None and not cursor:
+        # AHEAD-OF-TIME FACADE PREWARM (F3): the sidebar head is the likeliest
+        # next click, so the pool builds the top rows' cold facades in the
+        # background after this response is on its way (bounded LRU, settled
+        # delay — see DesktopSessions.schedule_facade_prewarm). Local rows
+        # only: a peer conversation's facade is a different, network-bound
+        # seam. Best-effort and non-blocking: a scheduler failure or a test
+        # double without the method changes nothing about the listing.
+        local_rows = [
+            row
+            for row in sessions
+            if isinstance(row, dict)
+            and isinstance(row.get("id"), str)
+            and row.get("locality") != "remote"
+            and not row.get("archived")
+            and not row.get("temporary")
+        ]
+        # PINNED FIRST: a pin is the one row the user chose rather than the
+        # recency ranking produced (the sidebar draws pins apart from the head,
+        # and off-page pins ride at the END of the concatenated array), so a
+        # pinned conversation the user keeps clicking must not be crowded out
+        # of the bounded prewarm head by running/unread rows ranked above it.
+        candidates = [row["id"] for row in local_rows if row.get("pinned")] + [
+            row["id"] for row in local_rows if not row.get("pinned")
+        ]
+        # Only a surface with an ATTACHED subscriber warms from a listing (the
+        # feed singleton persists for the process after a connection ends, so
+        # `is not None` would let a later bare API read warm and write cache
+        # records): the remembered ids activate when the feed connects
+        # (``GET /v1/desktop/events``). Whichever arrives first works.
+        # A page shorter than the bounded head (``?limit=1`` attach probe) is
+        # only a prefix: it warms its own row but never shrinks a larger
+        # remembered head before the desktop feed activates it.
+        complete_head = limit >= WARM_FACADE_CANDIDATE_LIMIT
+        if engine is not None and bool(engine.subscribers):
+            schedule_prewarm = getattr(pool, "schedule_facade_prewarm", None)
+            if callable(schedule_prewarm) and candidates:
+                schedule_prewarm(candidates)
+            else:
+                remember_listed = getattr(pool, "note_listed_sessions", None)
+                if callable(remember_listed) and not candidates:
+                    remember_listed(candidates, complete=complete_head)
+        else:
+            remember_listed = getattr(pool, "note_listed_sessions", None)
+            if callable(remember_listed):
+                remember_listed(candidates, complete=complete_head)
+    return Response(content=encoded, media_type="application/json")
 
 
 @router.get("/v1/desktop/sessions/search", response_model=CRUDResponse[SessionSearch])
@@ -4335,8 +4565,8 @@ async def _create_session_impl(
             # OFF THE LOOP: the seed reads this device's membership records — the
             # same class of disk read every other admission in this route sends
             # through a worker (``create_on_peer`` above included).
-            await asyncio.to_thread(
-                _seed_created_peer_row, host(request).root, body.peer, peer_reply
+            await run_interactive(
+                request, _seed_created_peer_row, host(request).root, body.peer, peer_reply
             )
             _bump_list_epoch(host(request))
             return created
@@ -4582,12 +4812,12 @@ async def preview_session(body: DraftPreview, request: Request):
         # one answer from either route (and 409, not a 200 describing a session that
         # could never be created). See ``DesktopSessions.create`` /
         # ``resolve_working_directory``.
-        await asyncio.to_thread(resolve_working_directory, body.cwd)
+        await run_interactive(request, resolve_working_directory, body.cwd)
         # The MODEL before the TARGET, as in ``create``: the model admission writes
         # nothing at all, while building the registries the target needs
         # materialises ``<config>/agents`` (review round 2, R8).
         birth_model = (
-            await asyncio.to_thread(_preview_birth_model, pool.root, body.model)
+            await run_interactive(request, _preview_birth_model, pool.root, body.model)
             if body.model is not None
             else None
         )
@@ -4597,7 +4827,8 @@ async def preview_session(body: DraftPreview, request: Request):
             from local_operator.server.utils.desktop_profiles import validate_target
             from local_operator.teams import TeamRegistry
 
-            await asyncio.to_thread(
+            await run_interactive(
+                request,
                 # The registries are BUILT in the worker too: both constructors walk
                 # their directories, which the argument list ran on the loop.
                 lambda: validate_target(
@@ -4605,7 +4836,7 @@ async def preview_session(body: DraftPreview, request: Request):
                     TeamRegistry(pool.root),
                     target["kind"],
                     target["name"],
-                )
+                ),
             )
         state = await synthesise_cold_state(
             config_dir=pool.root,
@@ -4867,24 +5098,28 @@ async def snapshot(
                         "DiffBindingReadOptions", {"diff_bindings": True} if diff_bindings else {}
                     ),
                 ),
-                asyncio.to_thread(RowProjector(pool.root).info, session_id),
+                run_interactive(request, RowProjector(pool.root).info, session_id),
             )
             provider_login_capable = _provider_login_read_capable(
                 inline_ui, inline_ui_provider_login, bridge
             )
+            image_grid_capable = _image_grid_read_capable(inline_ui, inline_ui_image_grid, bridge)
+
+        def _finish_snapshot() -> bytes:
+            out_frame = frame
             if inline_ui:
-                frame = filter_desktop_provider_login(frame, capable=provider_login_capable)
-                frame = filter_desktop_image_grid(
-                    frame,
-                    capable=_image_grid_read_capable(inline_ui, inline_ui_image_grid, bridge),
-                )
+                out_frame = filter_desktop_provider_login(out_frame, capable=provider_login_capable)
+                out_frame = filter_desktop_image_grid(out_frame, capable=image_grid_capable)
             # The temporary-chat object rides on the snapshot so an open chat shows
             # its pill and countdown without a list read. ``null`` for every other
             # conversation (a peer's id has no local mark, so it reads ``null`` too).
-            payload = frame.get("payload") if isinstance(frame, dict) else None
+            payload = out_frame.get("payload") if isinstance(out_frame, dict) else None
             if isinstance(payload, dict):
                 payload["temporary"] = temporary_info
-            return reply(frame)
+            return _encode_crud_json(_snapshot_crud_adapter(), out_frame)
+
+        encoded = await run_snapshot(request, _finish_snapshot)
+        return Response(content=encoded, media_type="application/json")
     finally:
         if release_paint_hold is not None:
             release_paint_hold()
@@ -4915,7 +5150,7 @@ async def _remote_open_refusal(request: Request, session_id: str) -> None:
     """
     from local_operator.server.utils.desktop_mesh import remote_owner
 
-    owner = await asyncio.to_thread(remote_owner, host(request).root, session_id)
+    owner = await run_interactive(request, remote_owner, host(request).root, session_id)
     if owner is None:
         return
     device_id, device_name = owner
@@ -5038,14 +5273,21 @@ async def history(
         provider_login_capable = _provider_login_read_capable(
             inline_ui, inline_ui_provider_login, bridge
         )
+        image_grid_capable = _image_grid_read_capable(inline_ui, inline_ui_image_grid, bridge)
+
+    def _finish_history() -> bytes:
+        out_answer = answer
         if inline_ui:
-            answer = strip_durable_inline_ui_nulls(
+            out_answer = strip_durable_inline_ui_nulls(
                 filter_image_grid_carrier(
-                    filter_provider_login(answer, capable=provider_login_capable),
-                    capable=_image_grid_read_capable(inline_ui, inline_ui_image_grid, bridge),
+                    filter_provider_login(out_answer, capable=provider_login_capable),
+                    capable=image_grid_capable,
                 )
             )
-        return reply(answer)
+        return _encode_crud_json(_history_crud_adapter(), out_answer)
+
+    encoded = await run_snapshot(request, _finish_history)
+    return Response(content=encoded, media_type="application/json")
 
 
 @router.get(
@@ -6009,7 +6251,7 @@ async def upload_attachment(
             stored = store.put_bytes(bounded, wire_mime)
             return stored, out_w, out_h, None
 
-        ref, width, height, err_code = await asyncio.to_thread(_normalize_and_store)
+        ref, width, height, err_code = await run_interactive(request, _normalize_and_store)
         if err_code is not None:
             raise HTTPException(
                 400,
@@ -6017,7 +6259,7 @@ async def upload_attachment(
             )
     else:
         mime_type = sniff_document_mime(raw, display_name)
-        ref = await asyncio.to_thread(store.put_bytes, raw, mime_type)
+        ref = await run_interactive(request, store.put_bytes, raw, mime_type)
     if ref is None:
         raise HTTPException(
             503,
@@ -6379,12 +6621,12 @@ async def prompt(session_id: str, body: Prompt, request: Request):
                 # attach_existing acquisition and direct admit_prompt (with
                 # team/attachment restoration).
                 cold_eligible_conversation = (
-                    await _cold_queue_session_eligible(root, session_id, body)
+                    await _cold_queue_session_eligible(root, session_id, body, target=request)
                     if isinstance(pool, DesktopSessions)
                     else False
                 )
                 live_owner_at_door = (
-                    await asyncio.to_thread(live_inbox_owner, root, session_id)
+                    await run_open_meta(request, live_inbox_owner, root, session_id)
                     if cold_eligible_conversation
                     else None
                 )
@@ -7415,9 +7657,7 @@ def _doorless_ask_target(root: pathlib.Path, session_id: str, ask_id: str) -> st
     return "deleted" if session_gone(root, session_id) else None
 
 
-async def _answer_deleted_owner(
-    request: Request, session_id: str, body: Answer
-) -> CRUDResponse[AnswerReceipt]:
+async def _answer_deleted_owner(request: Request, session_id: str, body: Answer) -> dict[str, Any]:
     """Settle an ask whose conversation no longer exists, locally (shared contract).
 
     Dismiss and Decline are the operator putting a row away, and there is no
@@ -7438,12 +7678,10 @@ async def _answer_deleted_owner(
         raise HTTPException(409, _wd.conversation_deleted().envelope(code="conversation_deleted"))
     word = "dismissed" if body.dismiss is True else "declined"
     await orphans.settle_deleted_ask(store_root(request), session_id, str(body.ask_id or ""))
-    return reply({"detail": word, "consent_bearing": None})
+    return {"detail": word, "consent_bearing": None}
 
 
-async def _answer_delegated_ask(
-    request: Request, session_id: str, body: Answer
-) -> CRUDResponse[AnswerReceipt]:
+async def _answer_delegated_ask(request: Request, session_id: str, body: Answer) -> dict[str, Any]:
     """Answer, decline or dismiss a SUBAGENT's indexed ask without the pool door.
 
     The same two doors the phone's cold ask route uses (``mobile/daemon.py``),
@@ -7476,7 +7714,7 @@ async def _answer_delegated_ask(
     if body.dismiss is True:
         outcome = await dismiss_cold(root, session_id, ask_id, by="desktop", reason=body.reason)
         if outcome.get("ok"):
-            return reply({"detail": "dismissed", "consent_bearing": None})
+            return {"detail": "dismissed", "consent_bearing": None}
         if str(outcome.get("code") or "") != "ask_owner_present":
             raise _dismissal_refusal(outcome.get("error"))
     # An engage failure (no provider, a runtime that died in the gap) reaches
@@ -7524,7 +7762,7 @@ async def _answer_delegated_ask(
     # Never consent: this backend did not start that runtime with an operator
     # proof, so the runtime stamps the answer ``unverified`` (incident a-48e3).
     consent = None if (body.decline or body.dismiss) else False
-    return reply({"detail": str(detail), "consent_bearing": consent})
+    return {"detail": str(detail), "consent_bearing": consent}
 
 
 @router.post(
@@ -7573,52 +7811,147 @@ async def _ask_door(gate: Any) -> AsyncIterator[Any]:
         await gate.__aexit__(None, None, None)
 
 
-def _with_doorless_ask_arms(through_door: Callable[..., Awaitable[Any]]) -> Any:
-    """Wrap the answers handler: the pool door first, then the doorless ask arms.
+async def apply_answer_anywhere(session_id: str, body: Answer, request: Any) -> dict[str, Any]:
+    """Apply an answer: the pool door first, then the doorless ask arms.
 
-    Every request runs the original handler exactly as before. Only when its
-    door answers "unknown session" for a QUEUED ASK (``ask_id``) does the route
-    look further (``_doorless_ask_target``): a subagent's indexed ask, or an ask
-    whose conversation is gone. Anything else keeps the door's 404 unchanged.
+    Every answer runs :func:`apply_answer` exactly as before. Only when its door
+    answers "unknown session" for a QUEUED ASK (``ask_id``) does this look
+    further (``_doorless_ask_target``): a subagent's indexed ask, or an ask whose
+    conversation is gone. Anything else keeps the door's 404 unchanged.
     Operator report 2026-11-24 (ask a-00ac): those two cases answered 404 on
     Answer, Decline and Dismiss alike, so the Notifications row was stuck.
 
-    ``functools.wraps`` keeps the handler's name and signature, which is what
-    FastAPI reads for the body model and what the latch walk keys routes by.
+    A coroutine rather than the decorator this replaces: the SAME apply path now
+    runs from the background answer applier (``server/utils/answer_intents.py``)
+    against a request-shaped shim, so the durable path cannot drift from the
+    route.
     """
+    try:
+        return await apply_answer(session_id, body, request)
+    except _AskOwnerUnknown:
+        pass
+    doorless = await run_interactive(
+        request, _doorless_ask_target, store_root(request), session_id, str(body.ask_id or "")
+    )
+    if doorless is None:
+        raise HTTPException(404, _wd.requested_not_found().envelope())
+    async with errors(request):
+        if doorless == "deleted":
+            # A local settle of a row with nothing behind it: safe on a
+            # latched daemon too, so the door's latch is not consulted.
+            return await _answer_deleted_owner(request, session_id, body)
+        # The delegated arm can ENGAGE a runtime, so the latch applies to it
+        # exactly as it does to the door (``DesktopSessions.assert_admitting``).
+        admitting = getattr(host(request), "assert_admitting", None)
+        if callable(admitting):
+            admitting()
+        return await _answer_delegated_ask(request, session_id, body)
 
-    @functools.wraps(through_door)
-    async def answer(session_id: str, body: Answer, request: Request):
-        try:
-            return await through_door(session_id, body, request)
-        except _AskOwnerUnknown:
-            pass
-        doorless = await asyncio.to_thread(
-            _doorless_ask_target, store_root(request), session_id, str(body.ask_id or "")
+
+#: How long a POST /answers holds the connection waiting for the owner's ack
+#: before answering the ACCEPTANCE and letting the durable applier finish.
+#: An idle owner acks a gate in single-digit ms while a session loop blocked by
+#: a long synchronous step held the old 17 s budget to a 503 (durable
+#: interaction rows: 4 of 15 answers). 75 ms keeps the fast path — the same 200
+#: receipt and the same refusals — and answers the slow path well inside the
+#: ~100 ms acceptance budget.
+ANSWER_GRACE_S = 0.075
+
+
+def _answer_applier(request: Any) -> Any:
+    """This process's answer applier (``routes.desktop_answer_intents``)."""
+    from local_operator.server.routes.desktop_answer_intents import (
+        ensure_answer_applier,
+    )
+
+    return ensure_answer_applier(request.app)
+
+
+def _settled_answer_response(intent: Mapping[str, Any]) -> Any:
+    """The synchronous reply for an intent that already settled inside the grace."""
+    if intent.get("state") == "applied":
+        return reply(intent.get("result"))
+    recorded = intent.get("detail")
+    if isinstance(recorded, Mapping) and recorded.get("http_status") is not None:
+        raise HTTPException(int(recorded["http_status"]), recorded.get("detail"))
+    error = intent.get("error")
+    recorded_error = error if isinstance(error, Mapping) else {}
+    code = str(recorded_error.get("code") or "runtime_unreachable")
+    text = str(recorded_error.get("text") or "")
+    raise HTTPException(503, _wd.desktop_refusal(error=text).envelope(code=code))
+
+
+async def _accept_answer_intent(
+    request: Request, session_id: str, kind: str, body: Mapping[str, Any]
+) -> Any:
+    """Persist the answer, then answer the caller: the receipt, or the acceptance.
+
+    WAIT A GRACE, NEVER ON THE OWNER LOOP. The intent is fsynced first and the
+    background applier starts on it immediately; this only waits
+    ``ANSWER_GRACE_S`` for the terminal state so an owner that IS responsive
+    keeps today's exact 200 receipt (and today's refusals, replayed from the
+    recorded refusal). Past the grace the caller gets 202 with the intent id and
+    its state; the outcome lands in the durable intent, the ``answer_intent``
+    feed frame and ``GET /v1/desktop/answer-intents``.
+    """
+    from local_operator.server.utils.answer_intents import valid_session_key
+
+    if not valid_session_key(session_id):
+        # The old door's 404 shape for an id no store can name (the queue file
+        # is per session id): unknown is unknown, never a 500.
+        raise HTTPException(404, _wd.requested_not_found().envelope())
+    applier = _answer_applier(request)
+    created, intent = await applier.submit(session_id, kind, body)
+    settled = await applier.wait_settled(session_id, str(intent["id"]), ANSWER_GRACE_S)
+    if settled is not None:
+        return _settled_answer_response(settled)
+    # Reuse ``reply()``'s envelope for the acceptance body rather than spelling
+    # a new message literal here (the module's i18n literal ceiling is full).
+    accepted = reply(
+        AnswerReceipt(
+            detail="accepted",
+            state=str(intent.get("state") or "pending"),
+            intent_id=str(intent["id"]),
+            seq=int(intent.get("seq") or 0),
+            replayed=not created,
         )
-        if doorless is None:
-            raise HTTPException(404, _wd.requested_not_found().envelope())
-        async with errors(request):
-            if doorless == "deleted":
-                # A local settle of a row with nothing behind it: safe on a
-                # latched daemon too, so the door's latch is not consulted.
-                return await _answer_deleted_owner(request, session_id, body)
-            # The delegated arm can ENGAGE a runtime, so the latch applies to it
-            # exactly as it does to the door (``DesktopSessions.assert_admitting``).
-            admitting = getattr(host(request), "assert_admitting", None)
-            if callable(admitting):
-                admitting()
-            return await _answer_delegated_ask(request, session_id, body)
-
-    return answer
+    )
+    accepted.status = 202
+    return JSONResponse(status_code=202, content=jsonable_encoder(accepted))
 
 
 @router.post(
-    "/v1/desktop/sessions/{session_id}/answers", response_model=CRUDResponse[AnswerReceipt]
+    "/v1/desktop/sessions/{session_id}/answers",
+    response_model=CRUDResponse[AnswerReceipt],
+    # Only the fields a receipt actually set reach the wire: the
+    # durable-acceptance fields the AnswerReceipt model gained
+    # (``state``/``intent_id``/``seq``/``replayed``) must not appear on the
+    # synchronous 200 body. The ACCEPTANCE body is a JSONResponse (202) written
+    # directly, so it is unaffected.
+    response_model_exclude_unset=True,
 )
-@_with_doorless_ask_arms
 async def answer(session_id: str, body: Answer, request: Request):
-    """Answer the pending gate, or refuse because this process is leaving.
+    """Accept an answer durably; the owner acknowledges it in the background.
+
+    The durable-intent shape the settings picks already use: the answer is
+    fsynced as an intent (``server/utils/answer_intents.py``) and applied by the
+    process applier in acceptance order, retried through a busy owner loop until
+    the session loop acks. A responsive owner still answers inside the grace with
+    the exact receipt/refusal this route always returned.
+    """
+    return await _accept_answer_intent(
+        request, session_id, "answer", body.model_dump(exclude_none=True)
+    )
+
+
+async def apply_answer(session_id: str, body: Answer, request: Request) -> dict[str, Any]:
+    """Apply one answer to its owner and return the route's result payload.
+
+    THE ONE APPLY PATH: the durable applier (``utils/answer_intents.py``) calls
+    it through ``apply_answer_anywhere`` with a request-shaped shim, and the
+    accept-within-grace design means the HTTP route no longer calls it itself.
+
+    Answers the pending gate, or refuses because this process is leaving.
 
     Refused by the pool's door (``DesktopSessions.session``) like the two routes
     above, and the reason is NOT that this path can start a runtime — it cannot:
@@ -7664,9 +7997,9 @@ async def answer(session_id: str, body: Answer, request: Request):
         {"control_only": True} if body.ask_id is not None else {}
     )
     gate = host(request).session(session_id, **session_options)
-    # A queued ask's "unknown session" is raised as ``_AskOwnerUnknown`` so the
-    # wrapper (``_with_doorless_ask_arms``) can try the doorless arms; a gate
-    # answer keeps the plain door and its 404.
+    # A queued ask's "unknown session" is raised as ``_AskOwnerUnknown`` so
+    # ``apply_answer_anywhere`` can try the doorless arms; a gate answer keeps
+    # the plain door and its 404.
     door = _ask_door(gate) if body.ask_id is not None else gate
     async with errors(request), door as bridge:
         assert bridge.remote is not None
@@ -7687,9 +8020,10 @@ async def answer(session_id: str, body: Answer, request: Request):
             if body.dismiss is True:
                 # PUT IT AWAY (SA-D5). Its own door, because a dismissal must not
                 # bind: see ``_dismiss_queued_ask`` for the order and the §14 cost.
-                return reply(
-                    {"detail": await _dismiss_queued_ask(request, session_id, bridge, body)}
-                )
+                return {
+                    "detail": await _dismiss_queued_ask(request, session_id, bridge, body),
+                    "consent_bearing": None,
+                }
             try:
                 # ``images`` is passed ONLY when the body carries some, so a
                 # text-only answer calls the facade exactly as it always did —
@@ -7720,7 +8054,7 @@ async def answer(session_id: str, body: Answer, request: Request):
                     # instead (``_decide_card_without_prompt``).
                     decided = await _decide_card_without_prompt(request, bridge, target)
                     if decided is not None:
-                        return reply({"detail": decided})
+                        return {"detail": decided, "consent_bearing": None}
                     verdict = await bridge.remote.bridge_decide(*target)
                     if isinstance(verdict, Mapping) and not verdict.get("ok", True):
                         from local_operator.session.errors import (
@@ -7739,7 +8073,7 @@ async def answer(session_id: str, body: Answer, request: Request):
                                 | {"still_pending": True},
                             ) from None
                         raise ValueError(message)
-                    return reply({"detail": "decided"})
+                    return {"detail": "decided", "consent_bearing": None}
                 detail = await bridge.remote.ask_respond(
                     body.ask_id,
                     body.answers,
@@ -7804,7 +8138,7 @@ async def answer(session_id: str, body: Answer, request: Request):
                     stamped = bool(callable(probe) and probe())
                 consent_bearing = stamped
             _bump_list_epoch(host(request))
-            return reply({"detail": str(detail), "consent_bearing": consent_bearing})
+            return {"detail": str(detail), "consent_bearing": consent_bearing}
         if body.epoch != bridge.remote.frontend_state.epoch:
             raise HTTPException(409, _wd.answer_epoch_mismatch().envelope())
         if body.request_id.startswith("prv_"):
@@ -7831,7 +8165,7 @@ async def answer(session_id: str, body: Answer, request: Request):
                     detail["state"], _pa.unavailable_reason
                 )
                 raise HTTPException(409, reason().envelope(code="profile_action_unavailable"))
-            return reply({"detail": detail["state"]})
+            return {"detail": detail["state"], "consent_bearing": None}
         try:
             detail = await bridge.remote.answer_gate(
                 body.request_id,
@@ -7852,7 +8186,144 @@ async def answer(session_id: str, body: Answer, request: Request):
         except RuntimeError:
             raise HTTPException(409, _wd.question_no_longer_pending().envelope()) from None
         _bump_list_epoch(host(request))
-        return reply({"detail": detail})
+        return {"detail": detail, "consent_bearing": None}
+
+
+class AnswerBatch(Input):
+    epoch: str
+    request_ids: list[str] = Field(min_length=1, max_length=100)
+    approved: bool
+
+    @model_validator(mode="after")
+    def unique_request_ids(self) -> "AnswerBatch":
+        if len(self.request_ids) != len(set(self.request_ids)):
+            raise ValueError("duplicate request_id in batch")
+        if any(not item for item in self.request_ids):
+            raise ValueError("request_ids must be non-empty strings")
+        return self
+
+
+def _answer_batch_item_error(request_id: str, status: int, detail: Any) -> dict[str, Any]:
+    item: dict[str, Any] = {"request_id": request_id, "ok": False, "status": int(status)}
+    if isinstance(detail, Mapping):
+        code = detail.get("code")
+        if isinstance(code, str) and code:
+            item["code"] = code
+        text = detail.get("text") or detail.get("message") or detail.get("error")
+        item["detail"] = str(text) if text is not None else str(detail)
+    else:
+        item["detail"] = str(detail or "")
+    return item
+
+
+async def apply_answer_batch(
+    session_id: str,
+    body: AnswerBatch,
+    request: Any,
+    *,
+    progress: list[str] | None = None,
+) -> dict[str, Any]:
+    """Approve or deny N parked approval gates in one round trip.
+
+    Each item goes through ``bridge.remote.answer_gate`` individually so the
+    runtime's single-winner ``approval_answer`` rule decides every gate exactly
+    as a single `/answers` approval does; a stale or unknown id refuses only
+    itself, never its siblings. Approval-only (no queued-ask `ask_id` shape).
+
+    The items are issued IN THE ORDER THE BATCH NAMED THEM: one intent is one
+    ordered operation (the durable applier runs it as a unit), so two concurrent
+    control envelopes against one session loop bought nothing but a race in the
+    recorded order.
+
+    A TRANSIENT owner failure (a lost acknowledgement, an unreachable owner, a
+    retiring runtime) is NOT an item refusal: it propagates to the surrounding
+    ``errors()`` ladder and out of here, so the durable applier retries the
+    batch (the single-answer contract). ``progress`` carries the request ids an
+    earlier attempt of THIS SAME intent already had acknowledged — a retry skips
+    them (the gate is gone and it was this intent that settled it) and appends
+    each id as its item is acknowledged here, so a re-attempt never reports an
+    item it already applied as failed.
+    """
+    deadline = time.monotonic() + DESKTOP_ANSWER_BUDGET_S
+    from local_operator.guard.session_scope import is_session_sealed
+
+    if await run_interactive(
+        request.app, is_session_sealed, request.app.state.config_manager.config_dir, session_id
+    ):
+        raise HTTPException(
+            409,
+            {
+                "code": "session_guard_sealed",
+                "text": (
+                    "This Guard work session is finished and read-only. "
+                    "Start a new session to continue."
+                ),
+            },
+        )
+    gate = host(request).session(session_id)
+    async with errors(request), gate as bridge:
+        remote = bridge.remote
+        assert remote is not None
+        if body.epoch != remote.frontend_state.epoch:
+            raise HTTPException(409, _wd.answer_epoch_mismatch().envelope())
+
+        async def answer_one(request_id: str) -> dict[str, Any]:
+            try:
+                await remote.answer_gate(
+                    request_id,
+                    approved=body.approved,
+                    deadline=deadline,
+                )
+                return {"request_id": request_id, "ok": True}
+            except HTTPException as exc:
+                return _answer_batch_item_error(request_id, exc.status_code, exc.detail)
+            except (ApprovalDetailReviewRequired, OperatorAuthorityRequired) as error:
+                envelope = _wd.desktop_refusal(error=str(error)).envelope(code=error.code)
+                return _answer_batch_item_error(request_id, 422, envelope)
+            except RuntimeError as error:
+                envelope = _wd.question_no_longer_pending().envelope()
+                return _answer_batch_item_error(
+                    request_id, 409, {**envelope, "text": str(error) or envelope.get("text")}
+                )
+            except ValueError as error:
+                envelope = _wd.question_no_longer_pending().envelope()
+                return _answer_batch_item_error(
+                    request_id, 409, {**envelope, "text": str(error) or envelope.get("text")}
+                )
+
+        already = set(progress or ())
+        results: list[dict[str, Any]] = []
+        for request_id in body.request_ids:
+            if request_id in already:
+                # Acknowledged by an earlier attempt of THIS intent (a retry
+                # after a transient owner failure): the gate is already gone,
+                # and it is applied, not failed. Never re-answered.
+                results.append({"request_id": request_id, "ok": True})
+                continue
+            item = await answer_one(request_id)
+            results.append(item)
+            if progress is not None and item.get("ok"):
+                progress.append(request_id)
+        _bump_list_epoch(host(request))
+        return {
+            "epoch": str(remote.frontend_state.epoch),
+            "results": results,
+            "answered": sum(1 for r in results if r["ok"]),
+        }
+
+
+@router.post("/v1/desktop/sessions/{session_id}/answers/batch")
+async def answer_batch(session_id: str, body: AnswerBatch, request: Request):
+    """Accept a batch of approval answers for durable, in-order application.
+
+    One intent: its items apply in the order the batch named them, retried
+    through a busy owner loop like a single answer. Same acceptance contract as
+    ``/answers``: the 200 summary inside the grace, otherwise 202 with the
+    intent id and ``GET /v1/desktop/answer-intents`` for the outcome.
+    """
+    return await _accept_answer_intent(
+        request, session_id, "batch", body.model_dump(exclude_none=True)
+    )
 
 
 class AskAggregate(Input):
@@ -7895,7 +8366,7 @@ async def asks(request: Request):
         # loop, where a poll's listener fan-out belongs (the team-bridge status
         # route's pattern) — and only the int crosses into the worker thread.
         window = lapsed_visible_ms(root, poll_now=True)
-        rows = await asyncio.to_thread(index_asks, root, lapsed_visible_ms=window)
+        rows = await run_interactive(request, index_asks, root, lapsed_visible_ms=window)
         return reply({"asks": rows})
 
 
@@ -8043,7 +8514,7 @@ async def session_checklist(session_id: str, request: Request):
     async with errors(request):
         directory = await _checklist_target(request, session_id)
         try:
-            return reply(await asyncio.to_thread(checklist.read, directory))
+            return reply(await run_interactive(request, checklist.read, directory))
         except OSError:
             raise HTTPException(503, {"code": "checklist_unavailable"}) from None
 
@@ -8055,7 +8526,7 @@ async def change_checklist(session_id: str, body: checklist.Change, request: Req
     async with errors(request):
         directory = await _checklist_target(request, session_id)
         try:
-            return reply(await asyncio.to_thread(checklist.update, directory, body))
+            return reply(await run_interactive(request, checklist.update, directory, body))
         except checklist.Conflict as exc:
             raise HTTPException(
                 409,
@@ -8328,7 +8799,7 @@ async def _release_voice_slot(request: Request, session_id: str) -> None:
     if not voice_slot.is_voice_session(config_dir, session_id):
         return
     try:
-        await asyncio.to_thread(voice_slot.disable, config_dir, session_id)
+        await run_interactive(request, voice_slot.disable, config_dir, session_id)
     except Exception:  # noqa: BLE001 - a busy or unreadable slot must not fail a delete
         logger.warning("voice slot not cleared after deleting %s", session_id, exc_info=True)
 
@@ -8702,8 +9173,8 @@ async def interrupt(session_id: str, body: Interrupt, request: Request):
                 and bridge.remote.canonical_current
                 and (
                     getattr(bridge, "remote_row", None) is not None
-                    or await asyncio.to_thread(
-                        read_desktop_shape, store_root(request) / "sessions" / session_id
+                    or await run_open_meta(
+                        request, read_desktop_shape, store_root(request) / "sessions" / session_id
                     )
                     != COMPUTER_SHAPE
                 )
@@ -9294,6 +9765,108 @@ def _sse_data(frame: Any) -> str:
     return "data: " + wire_json(frame) + "\n\n"
 
 
+#: A first-snapshot open (route entry -> the snapshot frame's wire text ready)
+#: slower than this logs ONE ``[open-slow]`` stage line. Same always-on
+#: diagnostic shape as ``frontend_state``'s 50 ms slow-apply warning: numbers
+#: only, never conversation content, and negligible when fast (a few monotonic
+#: reads already on the open path).
+OPEN_SLOW_THRESHOLD_S: Final[float] = 0.3
+
+
+def _slow_open_fields(
+    session_id: str, timing: OpenFrameTiming, now: float
+) -> dict[str, Any] | None:
+    """The ``[open-slow]`` stage breakdown, or ``None`` when the open was fast.
+
+    Stages are raw milliseconds (the warning formats them with ``%.1f``);
+    ``-1.0`` marks a stage that did not run on this open. ``preheader_ms`` is
+    route entry -> response start (gate waits, pool acquire, cold facade build,
+    read-attach grace), ``pool_queue_ms`` is the wait for a ``_snapshot_pool``
+    worker to start the wire build, ``attention_ms``/``history_ms`` are the
+    parallel snapshot reads, ``rest_ms`` is the snapshot total less the longer
+    of those two (capture, wire build, overhead), ``gen_snapshot_ms`` is
+    generator start -> snapshot frame built, and ``encode_ms`` is the SSE
+    encode (``_sse_data``).
+    """
+    open_s = now - timing.route_at
+    if open_s <= OPEN_SLOW_THRESHOLD_S:
+        return None
+
+    def ms(seconds: float | None) -> float:
+        return -1.0 if seconds is None else seconds * 1000.0
+
+    snap_total_s = timing.snap_total_s
+    parallel_s = max(timing.attention_s or 0.0, timing.history_s or 0.0)
+    rest_s = None if snap_total_s is None else max(0.0, snap_total_s - parallel_s)
+    return {
+        "session": session_id,
+        "chars": timing.chars or 0,
+        "open_ms": open_s * 1000.0,
+        "preheader_ms": ms(timing.preheader_s),
+        "pool_queue_ms": ms(timing.pool_queue_s),
+        "attention_ms": ms(timing.attention_s),
+        "history_ms": ms(timing.history_s),
+        "rest_ms": ms(rest_s),
+        "snap_total_ms": ms(snap_total_s),
+        "gen_snapshot_ms": ms(timing.gen_snapshot_s),
+        "encode_ms": ms(timing.encode_s),
+        "locate_ms": ms(timing.locate_s),
+        "bridge_lock_ms": ms(timing.bridge_lock_s),
+        "facade_ms": ms(timing.facade_s),
+        "attach_ms": ms(timing.attach_s),
+        "subscribe_ms": ms(timing.subscribe_s),
+        "fork_ms": ms(timing.fork_s),
+        "header_ms": ms(timing.header_s),
+        "offload_queue_ms": ms(timing.offload_queue_s),
+        "history_worker_ms": ms(timing.history_worker_s),
+        "history_resume_ms": ms(timing.history_resume_s),
+    }
+
+
+def _log_slow_open(session_id: str, timing: OpenFrameTiming, now: float) -> dict[str, Any] | None:
+    """Emit the ``[open-slow]`` stage breakdown when the open crossed the threshold.
+
+    Returns those same stage fields (``None`` when the open was fast) so the
+    route can also attach them to the durable interaction-timing row: the
+    warning rides the serve process's stderr pipe, which can lose its reader,
+    while ``desktop-interactions.log`` keeps the diagnosis. The warning line
+    itself is unchanged.
+    """
+    stages = _slow_open_fields(session_id, timing, now)
+    if stages is None:
+        return None
+    logger.warning(
+        "[open-slow] session=%s chars=%d open_ms=%.1f preheader_ms=%.1f "
+        "pool_queue_ms=%.1f attention_ms=%.1f history_ms=%.1f rest_ms=%.1f "
+        "snap_total_ms=%.1f gen_snapshot_ms=%.1f encode_ms=%.1f "
+        "locate_ms=%.1f bridge_lock_ms=%.1f facade_ms=%.1f attach_ms=%.1f "
+        "subscribe_ms=%.1f fork_ms=%.1f header_ms=%.1f offload_queue_ms=%.1f "
+        "history_worker_ms=%.1f history_resume_ms=%.1f",
+        stages["session"],
+        stages["chars"],
+        stages["open_ms"],
+        stages["preheader_ms"],
+        stages["pool_queue_ms"],
+        stages["attention_ms"],
+        stages["history_ms"],
+        stages["rest_ms"],
+        stages["snap_total_ms"],
+        stages["gen_snapshot_ms"],
+        stages["encode_ms"],
+        stages["locate_ms"],
+        stages["bridge_lock_ms"],
+        stages["facade_ms"],
+        stages["attach_ms"],
+        stages["subscribe_ms"],
+        stages["fork_ms"],
+        stages["header_ms"],
+        stages["offload_queue_ms"],
+        stages["history_worker_ms"],
+        stages["history_resume_ms"],
+    )
+    return stages
+
+
 @router.get("/v1/desktop/sessions/{session_id}/events")
 async def events(
     session_id: str,
@@ -9331,6 +9904,9 @@ async def events(
         )
 
         return await cloud_session_stream(session_id)
+    # Per-open stage marks (always on, a few monotonic reads): the first
+    # snapshot's slow-open warning is logged from this carrier.
+    open_timing = OpenFrameTiming(time.monotonic())
     scope = getattr(request, "scope", None)
     ingress_trace = (
         scope.get(early_paint_hold.TRACE_SCOPE_KEY)
@@ -9389,7 +9965,12 @@ async def events(
         {} if ingress_trace is None else {"ingress_trace": ingress_trace}
     )
     context = pool.session(
-        session_id, read=True, allow_draft=True, interactive_open=True, **session_options
+        session_id,
+        read=True,
+        allow_draft=True,
+        interactive_open=True,
+        timing=open_timing,
+        **session_options,
     )
     try:
         async with errors(request):
@@ -9408,6 +9989,7 @@ async def events(
                 # replay -- so an older renderer never meets the family. The rows
                 # themselves are journaled either way; this gates the live carriage,
                 # not the record.
+                subscribe_at = time.monotonic()
                 sub = bridge.subscribe(
                     frontend_replace=bool(frontend_replace),
                     supplements=bool(supplements),
@@ -9424,6 +10006,7 @@ async def events(
                     ),
                     inline_ui_image_grid_requested=bool(inline_ui_image_grid),
                 )
+                open_timing.subscribe_s = time.monotonic() - subscribe_at
             except LegacySubscriberDuringMove as error:
                 await context.__aexit__(None, None, None)
                 raise HTTPException(409, str(error)) from None
@@ -9433,6 +10016,20 @@ async def events(
     except BaseException:
         release_paint()
         raise
+    # LAST-VIEWED recency for the after-detach warm rebuild (F3): a session a
+    # viewer actually opened is the likeliest switch-back target once its
+    # stream ends and the bridge goes idle. Recording must never fail an open.
+    note_viewed = getattr(pool, "note_viewed", None)
+    if callable(note_viewed):
+        note_viewed(session_id)
+    # COLD-CLICK FOLLOW-UP (F3): a click that paid the cold facade build proves
+    # this is a session the user actually opens. Remember it (bounded focus
+    # marker) so once this viewer's bridge goes idle its detach re-warms THIS
+    # session ahead of the sidebar head and the next switch back is warm.
+    if getattr(open_timing, "facade_cold_open", False):
+        note_cold_open = getattr(pool, "note_facade_cold_open", None)
+        if callable(note_cold_open):
+            note_cold_open(session_id)
 
     # The bridge is acquired ABOVE, before any response exists, so that an
     # invalid session or a full subscriber table is a JSON error rather than a
@@ -9486,6 +10083,7 @@ async def events(
         **delta_resume_opts,
         peer_journal_source=bool(peer_journal_source),
         trace_open_id=open_id,
+        open_timing=open_timing,
     )
     # A PEER'S CONVERSATION WITH NO LIVE STREAM IS THE OWNER'S TO ANSWER, and the
     # answer can be a refusal, which only has a status before the response starts.
@@ -9504,6 +10102,11 @@ async def events(
 
     async def stream():
         wire_open_id = open_id
+        # True until the open's first authoritative snapshot is encoded, or the
+        # open frame declares a snapshot-free delta resume: a later in-band
+        # resync snapshot is not this open's first frame and must not log the
+        # slow-open line against this open's route-entry clock.
+        first_snapshot_pending = True
         try:
             # THE GENERATOR IS CLOSED BEFORE THE RELEASE, AND THAT ORDER IS THE
             # FIX (F-A). On a CANCELLED teardown -- which is what an SSE client's
@@ -9556,13 +10159,39 @@ async def events(
                         ser_at = time.monotonic() if open_trace.enabled() else 0.0
                         kind = frame.get("type") if isinstance(frame, dict) else ""
                         is_snapshot = kind == "snapshot"
+                        delta_resumed_open = (
+                            kind == "open"
+                            and isinstance(frame, dict)
+                            and bool((frame.get("payload") or {}).get("delta_resumed"))
+                        )
+                        if delta_resumed_open:
+                            first_snapshot_pending = False
                         if is_snapshot:
                             # The one frame proportional to the session (bounded
                             # state + a history page): encode it in a thread so a
                             # large session's open does not spend loop time here
                             # (serve stall, 2026-11-15). Sequential with the
                             # other yields, so frame order is unchanged.
-                            text = await run_snapshot(request.app, _sse_data, frame)
+                            if first_snapshot_pending:
+                                # The first snapshot is the open's critical path:
+                                # time its encode and emit the slow-open line.
+                                first_snapshot_pending = False
+                                encode_at = time.monotonic()
+                                text = await run_snapshot(request.app, _sse_data, frame)
+                                open_timing.encode_s = time.monotonic() - encode_at
+                                open_timing.chars = len(text)
+                                slow_stages = _log_slow_open(
+                                    session_id, open_timing, time.monotonic()
+                                )
+                                if slow_stages is not None:
+                                    # Durable copy of the [open-slow] breakdown:
+                                    # the warning rides stderr, whose reader can
+                                    # be lost when the spawning host restarts;
+                                    # this switch row in desktop-interactions.log
+                                    # keeps the diagnosis. Fast opens add nothing.
+                                    interaction_timing.annotate(scope, slow_stages)
+                            else:
+                                text = await run_snapshot(request.app, _sse_data, frame)
                         else:
                             text = _sse_data(frame)
                         if ser_at:
@@ -9582,11 +10211,7 @@ async def events(
                                 **fields,
                             )
                         yield text
-                        if is_snapshot or (
-                            kind == "open"
-                            and isinstance(frame, dict)
-                            and bool((frame.get("payload") or {}).get("delta_resumed"))
-                        ):
+                        if is_snapshot or delta_resumed_open:
                             # Written: the first paint (or snapshot-free delta
                             # resume) no longer needs the GIL to itself, so a
                             # deferred scan may start now.
@@ -9608,6 +10233,14 @@ async def events(
                     # Stamp first and the two deadlines agree in the only safe
                     # direction.
                     bridge.note_stream_ended(sub)
+                    # LAST-VIEWED recency is stamped when the view ENDS, not
+                    # only at open: a long-lived stream would otherwise age
+                    # past the after-detach warm window before its own detach.
+                    # Before release_once() (outer finally), so the detach the
+                    # release may start sees the fresh stamp.
+                    note_viewed = getattr(pool, "note_viewed", None)
+                    if callable(note_viewed):
+                        note_viewed(session_id)
         finally:
             await release_once()
 
@@ -9627,6 +10260,10 @@ async def events(
             finally:
                 release_paint()
 
+    # Route entry -> response start, measured where the response is handed
+    # back; Starlette sends the headers immediately afterwards, before the
+    # first body iteration.
+    open_timing.preheader_s = time.monotonic() - open_timing.route_at
     return PaintHeldResponse(
         stream(),
         media_type="text/event-stream",
@@ -9684,6 +10321,13 @@ async def desktop_events(request: Request):
     engine = feed(request)
     if len(engine.subscribers) >= SUBSCRIBER_COUNT:
         raise HTTPException(503, _wd.feed_subscriber_limit().envelope())
+    # A desktop surface just attached: if its sidebar list arrived before this
+    # feed (or the pool remembers the last head), arm the bounded F3 prewarm
+    # now. Never builds anything when there are no remembered ids.
+    pool = getattr(request.app.state, "desktop_sessions", None)
+    activate_prewarm = getattr(pool, "activate_listed_facade_prewarm", None)
+    if callable(activate_prewarm):
+        activate_prewarm()
     # Off the loop: the connect floor's store read can wait the contention
     # budget out, and this is the route a client is waiting on (see
     # ``DesktopFeed.subscribe_off_loop``).

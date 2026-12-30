@@ -43,14 +43,15 @@ CONSTRAINTS & INVARIANTS:
 
 from __future__ import annotations
 
-import copy
 import json
+import math
 import os
 import time
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Final, Literal, Mapping, Sequence
+from typing import Any, Final, Literal
 
 from local_operator.harness.intent import INTENT_FIELD, sanitize_intent
 from local_operator.harness.rows import visible_transcript_rows
@@ -85,15 +86,19 @@ from local_operator.session.row_clip import HISTORY_MAX_BYTES, wire_size
 from local_operator.session.runtime.inline_ui_egress import (
     attach_journal_inline_ui,
     fit_optional_carrier,
+    journal_inline_ui,
     restore_optional_carrier,
     strip_durable_inline_ui_nulls,
     strip_null_inline_ui_rows,
 )
 from local_operator.session.transcript import (
+    _TAIL_ANCHOR_MAX_SUFFIX_BYTES,
     TranscriptEntry,
     _iter_complete_lines_backward,
     _locate_cursor_row,
+    _locate_cursor_row_in_bytes,
     _resolved_transcript_path,
+    _tail_digest,
 )
 
 #: Chunk size for bounded cold backward streaming (256 KiB).
@@ -136,6 +141,34 @@ _COALESCE_GAP_BYTES = 8 * 1024
 #: and large pre-expanded segments so a multi-thousand-row unsettled turn does
 #: not pread and strip rows that cannot fit within ``max_wire_bytes``.
 _RAW_RUN_BATCH_ROWS: Final = 256
+#: Largest row span of the last companion run the append-prefix hybrid will
+#: re-project (decode every row, rebuild durable records, re-condense) just to
+#: merge an appended suffix on a compact first-paint page (wire budget <=
+#: ``CONDENSED_SNAPSHOT_MAX_WIRE_BYTES``, 256 KiB). Inline re-projection cost
+#: grows with rows x payload size: on the large-payload active journals this
+#: bounds (2k-20k-row runs, 29-52 MB) it measured ~0.1-0.5 ms/row and stalled
+#: opens for 0.7-5 s, while the deterministic streaming decodes a bounded
+#: snapshot scan window. The trade-off is not monotonic on small-payload
+#: journals (~0.05-0.1 ms/row inline): a synthetic 600-pair run costs ~51 ms
+#: inline vs ~73 ms streaming and a 1000-pair run ~77 vs ~169 ms, crossing over
+#: around 300-400 rows; 256 targets the large-payload active journals. Above
+#: the bound a snapshot-budget read bails to the deterministic cold tail
+#: streaming fallback instead of stalling the open and still requests a
+#: background index refresh. Explicit history-budget reads (wire budget up to
+#: ``CONDENSED_HISTORY_MAX_WIRE_BYTES`` = 4 MiB) keep the inline re-projection
+#: so their richer collapsed page is unchanged.
+_APPEND_REPROJECT_MAX_ROWS: Final = 256
+#: Newest-first item batch size for the deferred tail-suffix cost walk: bounds
+#: the pread/strip/segment-wire work spent proving a giant settled run already
+#: fills the remaining page wire budget (``_settled_run_tail_cost``).
+_TAIL_COST_BATCH_ITEMS: Final = 64
+#: Wall-clock budget for the append-prefix row-bound bailout's streaming read:
+#: unbounded on purpose. A wall-clock stop makes identical reads return
+#: different pages (entries / has_more / next_before_id vary with host speed);
+#: this route is instead bounded deterministically by the requested
+#: ``limit_turns`` run heads, BOF, or the snapshot scan bytes
+#: (``CONDENSED_SNAPSHOT_BUDGET_BYTES``).
+_APPEND_BOUND_STREAM_MAX_SECONDS: Final = math.inf
 #: Custom ``type:"message"`` cards whose adjacent ts-only re-append may be
 #: witnessed and skipped by :func:`_witness_adjacent_replay_hole`. Only the
 #: shape observed in the field (an inbound peer card persisted twice) is
@@ -173,6 +206,16 @@ _COLD_SKIP_CUSTOM_TYPES: tuple[bytes, ...] = (
 
 class _CompanionMismatch(Exception):
     """Raised internally when a companion byte range fails journal verification."""
+
+
+class _AppendReprojectBoundFallback(_CompanionMismatch):
+    """Append-prefix last run exceeds the inline re-projection row bound.
+
+    A ``_CompanionMismatch`` subclass so every existing fail-closed route keeps
+    treating it as a companion fallback, while :func:`read_condensed_page`
+    tells this one apart to serve its cold tail streaming read deterministically
+    (no wall-clock stop) instead of the shared wall-clock-budgeted fallback.
+    """
 
 
 class _DeferredRedo(Exception):
@@ -214,6 +257,33 @@ def _materialize_raw_ranges(
         raise _DeferredRedo(str(exc)) from exc
     except Exception as exc:  # noqa: BLE001 — same path as an eager range query failure
         raise _DeferredSelectFailed(str(exc)) from exc
+
+
+@dataclass(frozen=True, slots=True)
+class CondensedAppendAnchor:
+    """Verified byte suffix of the plain journal an assembled page was read from.
+
+    Same contract as :class:`~local_operator.session.transcript.TailAnchor`:
+    ``[suffix_start, size)`` spans the oldest run the page's window covers
+    through the file's end at the read, and ``digest`` is blake2b over exactly
+    those bytes. An append leaves that range byte-identical, so a later read on
+    the same inode with a longer file that still hashes to ``digest`` knows
+    every row the cached page was built from is unchanged. Any rewrite,
+    truncation, rotation or inode swap fails the check and rebuilds.
+    """
+
+    source_signature: tuple[int, int, float]
+    suffix_start: int
+    size: int
+    digest: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class CondensedAppendBase:
+    """The reusable half of a cached condensed page: its window runs + anchor."""
+
+    runs: tuple[CondensedRunSummary, ...]
+    anchor: CondensedAppendAnchor
 
 
 @dataclass(frozen=True)
@@ -346,19 +416,57 @@ def _pread_entries_by_seq(
     return out
 
 
+_KNOWN_ENVELOPE_KEY_BYTES: Final[dict[str, int]] = {
+    "id": 5,  # "id":
+    "ts": 5,  # "ts":
+    "ts_source": 12,  # "ts_source":
+    "type": 7,  # "type":
+    "payload": 10,  # "payload":
+    "journal_seq": 14,  # "journal_seq":
+    "invocation_start": 19,  # "invocation_start":
+    "truncated": 12,  # "truncated":
+}
+
+
 def _entry_wire_size(row: Mapping[str, Any], memo: StripMemo) -> int:
     """Measure a row exactly, encoding its potentially large payload only once.
 
     The stripped row and its shallow copy share a read-only payload. Only that
     object is safe to memoize by identity: the copy gains ``journal_seq`` and
     even a later batch can stamp ``invocation_start``. Always size the current
-    envelope, replacing the one-byte JSON zero with the payload's wire size.
-    Clipping replaces the payload, so it naturally gets a fresh measurement.
+    envelope directly without allocating ``{**row, "payload": 0}`` or running
+    generic ``json.dumps`` on the envelope for every row. Clipping replaces the
+    payload, so it naturally gets a fresh measurement.
     """
     payload = row.get("payload")
-    if not isinstance(payload, dict):
+    if type(payload) is not dict:
         return wire_size(row)
-    return wire_size({**row, "payload": 0}) - 1 + memo.wire_size(payload)
+    payload_bytes = memo.wire_size(payload)
+    # Compact JSON object: "{" + "}" + (n - 1) commas = len(row) + 1 bytes
+    # since "payload" guarantees len(row) >= 1.
+    total = len(row) + 1
+    for key, val in row.items():
+        if key == "payload":
+            total += 10 + payload_bytes
+            continue
+        if type(key) is not str:
+            return wire_size({**row, "payload": 0}) - 1 + payload_bytes
+        key_bytes = _KNOWN_ENVELOPE_KEY_BYTES.get(key)
+        total += key_bytes if key_bytes is not None else wire_size(key) + 1
+        val_type = type(val)
+        if val_type is str:
+            total += wire_size(val)
+        elif val_type is int:
+            total += len(str(val))
+        elif val_type is bool:
+            total += 4 if val else 5
+        elif val is None:
+            total += 4
+        elif val_type is float and math.isfinite(val):
+            total += len(repr(val))
+        else:
+            total += wire_size(val)
+    return total
 
 
 def _strip_and_clip_entries(
@@ -677,61 +785,112 @@ def _bound_condensed_page(
             if not grew:
                 break
 
-    def _slice_entries_and_ui(
-        cur_lo: int, cur_hi: int
-    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any] | None]:
-        kept = items[cur_lo : cur_hi + 1]
-        kept_e = [it.payload for it in kept if it.kind == "entry"]
-        kept_r = [it.raw_entry for it in kept if it.kind == "entry" and it.raw_entry is not None]
-        kept_s = [it.payload for it in kept if it.kind == "segment"]
-        sidecar: dict[str, Any] | None = None
-        if inline_ui and kept_e and kept_r:
-            tmp_answer: dict[str, Any] = {"entries": kept_e}
-            # Page trimming must be byte-identical between base and capable
-            # viewers, so build strictly the base sidecar here and restore
-            # optional provider metadata only after the final entry slice settles.
-            attach_journal_inline_ui(tmp_answer, kept_r, provider_login=False)
-            raw_ui = tmp_answer.get("inline_ui")
-            if isinstance(raw_ui, dict):
-                sidecar = raw_ui
-        return kept_e, kept_s, sidecar
+    # Pre-index only items with inline_ui sources in [lo..hi] so the wire-budget
+    # trim loop drops non-UI items in O(1) without rebuilding entry/segment
+    # lists or re-running attach_journal_inline_ui on every trim step.
+    ui_by_idx: dict[int, tuple[str, TranscriptEntry]] = {}
+    if inline_ui:
+        for idx in range(lo, hi + 1):
+            it = items[idx]
+            if (
+                it.kind == "entry"
+                and it.raw_entry is not None
+                and it.raw_entry.inline_ui_source_version == 1
+                and it.raw_entry.inline_ui_source_blocks
+                and isinstance(it.payload.get("id"), str)
+                and not it.payload.get("truncated")
+            ):
+                ui_by_idx[idx] = (it.payload["id"], it.raw_entry)
 
-    kept_entries, kept_segments, inline_ui_sidecar = _slice_entries_and_ui(lo, hi)
+    inline_ui_sidecar: dict[str, Any] | None = None
+    sidecar_bytes = 0
+    if ui_by_idx:
+        # Page trimming must be byte-identical between base and capable
+        # viewers, so build strictly the base sidecar here and restore
+        # optional provider metadata only after the final entry slice settles.
+        inline_ui_sidecar = journal_inline_ui(
+            [raw for _eid, raw in ui_by_idx.values()],
+            {eid for eid, _raw in ui_by_idx.values()},
+            provider_login=False,
+        )
+        if inline_ui_sidecar is not None:
+            sidecar_bytes = wire_size({"inline_ui": inline_ui_sidecar}) - 1
+
     # If optional ``inline_ui`` pushes a multi-item page over ``max_wire_bytes``,
-    # trim farthest non-anchor items and recompute ``inline_ui`` strictly on the
-    # remaining entries so dropped rows never leave orphan sidecar widgets.
+    # trim farthest non-anchor items and update ``inline_ui`` incrementally so
+    # dropped rows never leave orphan sidecar widgets.
     while hi > lo and inline_ui_sidecar is not None:
-        sidecar_bytes = wire_size({"inline_ui": inline_ui_sidecar}) - 1
         if total + sidecar_bytes <= max_wire_bytes:
             break
         if around_id is None:
+            dropped_idx = lo
             total -= item_costs[lo]
             lo += 1
             capped_older = True
+            dropped_from_hi = False
         elif hi > anchor and (hi - anchor) >= (anchor - lo):
+            dropped_idx = hi
             total -= item_costs[hi]
             hi -= 1
             capped_newer = True
+            dropped_from_hi = True
         elif lo < anchor:
+            dropped_idx = lo
             total -= item_costs[lo]
             lo += 1
             capped_older = True
+            dropped_from_hi = False
         else:
+            dropped_idx = hi
             total -= item_costs[hi]
             hi -= 1
             capped_newer = True
-        kept_entries, kept_segments, inline_ui_sidecar = _slice_entries_and_ui(lo, hi)
+            dropped_from_hi = True
 
-    if (inline_ui_provider_login or inline_ui_image_grid) and inline_ui and kept_entries:
-        kept_raw = [
-            item.raw_entry
-            for item in items[lo : hi + 1]
-            if item.kind == "entry" and item.raw_entry is not None
-        ]
-        original: dict[str, Any] = {"entries": copy.deepcopy(kept_entries)}
+        dropped_ui = ui_by_idx.pop(dropped_idx, None)
+        if dropped_ui is None:
+            continue
+        dropped_id = dropped_ui[0]
+        messages = inline_ui_sidecar.get("messages")
+        if not isinstance(messages, dict) or dropped_id not in messages:
+            continue
+        if dropped_from_hi or not ui_by_idx:
+            # Dropping the newest UI entry (or the last remaining UI entry) can
+            # never free _MAX_SIDECAR_BYTES budget for earlier entries, so O(1)
+            # dict removal + exact byte subtraction is byte-identical.
+            removed_row = messages.pop(dropped_id)
+            if not messages:
+                inline_ui_sidecar = None
+                sidecar_bytes = 0
+            else:
+                sidecar_bytes -= 1 + wire_size(dropped_id) + 1 + wire_size(removed_row)
+        else:
+            # Dropping an older UI entry when later UI entries survive may free
+            # _MAX_SIDECAR_BYTES budget for them; recompute strictly over the
+            # surviving UI subset rather than every page item.
+            inline_ui_sidecar = journal_inline_ui(
+                [raw for _eid, raw in ui_by_idx.values()],
+                {eid for eid, _raw in ui_by_idx.values()},
+                provider_login=False,
+            )
+            sidecar_bytes = (
+                wire_size({"inline_ui": inline_ui_sidecar}) - 1
+                if inline_ui_sidecar is not None
+                else 0
+            )
+
+    kept = items[lo : hi + 1]
+    kept_entries = [it.payload for it in kept if it.kind == "entry"]
+    kept_segments = [it.payload for it in kept if it.kind == "segment"]
+
+    if (inline_ui_provider_login or inline_ui_image_grid) and inline_ui and ui_by_idx:
+        kept_ui_raw = [raw for _eid, raw in ui_by_idx.values()]
+        # Neither attach_journal_inline_ui nor restore_optional_carrier mutates
+        # ``entries``, so share ``kept_entries`` without copy.deepcopy.
+        original: dict[str, Any] = {"entries": kept_entries}
         attach_journal_inline_ui(
             original,
-            kept_raw,
+            kept_ui_raw,
             provider_login=inline_ui_provider_login,
             image_grid=inline_ui_image_grid,
         )
@@ -1486,6 +1645,213 @@ def _read_appended_suffix(
     return entries_out, classified
 
 
+def _verify_append_anchor(directory: str | Path, anchor: CondensedAppendAnchor) -> str | None:
+    """Check a cached page's append anchor against the live journal.
+
+    Returns ``"unchanged"`` when the journal is the exact witness the cached
+    page was read from, ``"append"`` when it is that witness plus appended
+    complete lines on the same inode within the append-prefix bound, or ``None``
+    for any other move (rewrite, delete, rewind, rotation/compaction, archive,
+    torn tail) so the caller rebuilds normally.
+    """
+    path, codec = compression.transcript_source(Path(directory))
+    if codec is not None:
+        return None
+    try:
+        with path.open("rb") as handle:
+            opened = os.fstat(handle.fileno())
+            inode, _size, _mtime = anchor.source_signature
+            if opened.st_ino != inode or opened.st_size < anchor.size:
+                return None
+            if opened.st_size == anchor.size:
+                if (
+                    opened.st_ino,
+                    opened.st_size,
+                    opened.st_mtime,
+                ) != anchor.source_signature:
+                    return None
+                status = "unchanged"
+            else:
+                if opened.st_size - anchor.size > CONDENSED_PREFIX_MAX_BYTES:
+                    return None
+                status = "append"
+            if anchor.suffix_start >= anchor.size:
+                return None
+            suffix_len = anchor.size - anchor.suffix_start
+            handle.seek(anchor.suffix_start)
+            suffix = handle.read(suffix_len)
+            if len(suffix) != suffix_len or not suffix.endswith(b"\n"):
+                return None
+            if _tail_digest(suffix) != anchor.digest:
+                return None
+            if status == "append":
+                handle.seek(opened.st_size - 1)
+                if handle.read(1) != b"\n":
+                    return None
+            closed = os.fstat(handle.fileno())
+    except OSError:
+        return None
+    if (closed.st_ino, closed.st_size, closed.st_mtime) != (
+        opened.st_ino,
+        opened.st_size,
+        opened.st_mtime,
+    ):
+        return None
+    return status
+
+
+def _append_base_for_page(
+    journal: Path,
+    *,
+    runs: Sequence[CondensedRunSummary],
+    live_source: tuple[int, int, float],
+) -> CondensedAppendBase | None:
+    """Anchor the journal suffix covered by ``runs`` for a later append-only move.
+
+    Computed in the read worker (never on the event loop): a plain-journal tail
+    page with at least one run gets a blake2b digest from the oldest window
+    run's first row through EOF, reusing :class:`~local_operator.session.transcript.TailAnchor`'s
+    byte search/digest/bound rules. Returns ``None`` for every page that is not
+    safe to extend (archive, oversized suffix, moved file).
+    """
+    if not runs:
+        return None
+    inode, size, _mtime = live_source
+    if inode <= 0 or size <= 0:
+        return None
+    path, codec = compression.transcript_source(journal.parent)
+    if codec is not None:
+        return None
+    try:
+        with path.open("rb") as handle:
+            st = os.fstat(handle.fileno())
+            if (st.st_ino, st.st_size, st.st_mtime) != live_source:
+                return None
+            # Bounded locate only: the anchor rejects any suffix larger than
+            # ``_TAIL_ANCHOR_MAX_SUFFIX_BYTES``, so an occurrence beyond that
+            # window can never yield a base. Never fall back to an unbounded
+            # pass over the whole journal here -- this runs on every cache miss.
+            start = _locate_cursor_row_in_bytes(
+                handle,
+                size,
+                runs[0].first_id,
+                _TAIL_ANCHOR_MAX_SUFFIX_BYTES,
+                want_start=True,
+            )
+            if start is None or start >= size:
+                return None
+            handle.seek(start)
+            suffix = handle.read(size - start)
+            end_st = os.fstat(handle.fileno())
+    except OSError:
+        return None
+    if len(suffix) != size - start or not suffix.endswith(b"\n"):
+        return None
+    if (end_st.st_ino, end_st.st_size, end_st.st_mtime) != live_source:
+        return None
+    return CondensedAppendBase(
+        runs=tuple(runs),
+        anchor=CondensedAppendAnchor(
+            source_signature=live_source,
+            suffix_start=start,
+            size=size,
+            digest=_tail_digest(suffix),
+        ),
+    )
+
+
+def _non_tail_normalization_is_noop(run: CondensedRunSummary, display_mode: str) -> bool:
+    """Whether ``project_run`` with ``is_tail_run=False`` would leave ``run`` as stored.
+
+    Becoming a non-tail run only normalizes a trailing open segment's
+    ``segment_key`` (``qg:`` -> ``seg:``) and closes its ``group.open`` flag.
+    A summary with neither already projects identically in both positions, so
+    its cached wire projection can be reused verbatim. ``display_mode`` matters
+    because a fresh non-tail projection drops any legacy ``segments_by_response``
+    override: reusing one under ``by-response`` would serve rows the full rebuild
+    falls back to ``by-turn`` for. Under ``by-turn`` only ``segments_by_turn`` is
+    read; under ``by-response`` a missing override falls back to it too.
+    """
+    if display_mode == "by-response" and run.segments_by_response is not None:
+        return False
+    segs = run.segments_by_turn
+    if segs is None:
+        return True
+    for seg in segs:
+        grp = seg.group
+        if grp is not None and grp.get("open"):
+            return False
+        if seg.segment_key.startswith("qg:"):
+            return False
+    return True
+
+
+def _suffix_appends_new_run(
+    suffix_entries: Sequence[tuple[int, TranscriptEntry, int, int]],
+    last_run: CondensedRunSummary,
+    display_mode: str,
+) -> bool:
+    """Whether ``suffix_entries`` append cleanly as new run(s) after ``last_run``.
+
+    Guards keep the append-incremental path byte-identical to the full
+    re-projection: the suffix must open with a real user run boundary after a
+    closed, settled tail whose non-tail projection is unchanged; carry no
+    structural rewrite markers (compaction/prune); resolve its own tool calls
+    and attention markers so cross-boundary partition state cannot differ. Any
+    doubt answers False and the caller runs the ordinary rebuild.
+    """
+    if not suffix_entries:
+        return False
+    entries = [entry for _seq, entry, _bstart, _bend in suffix_entries]
+    first = entries[0]
+    if first.type != "message" or not isinstance(first.payload, Mapping):
+        return False
+    if str(first.payload.get("role") or "") != "user":
+        return False
+    starts_run, _closes, _is_start = _is_run_boundary_entry(first)
+    if not starts_run:
+        return False
+    if not last_run.settled:
+        return False
+    if last_run.closing_answer_id is None and last_run.quiet_close_id is None:
+        return False
+    if not _non_tail_normalization_is_noop(last_run, display_mode):
+        return False
+    declared_call_ids: set[str] = set()
+    started_tokens: set[str] = set()
+    completion_tokens: list[str] = []
+    for entry in entries:
+        if entry.type in ("compaction", "prune"):
+            return False
+        payload = entry.payload
+        if not isinstance(payload, Mapping):
+            continue
+        if entry.type == "message":
+            role = str(payload.get("role") or "")
+            if role == "assistant":
+                tcs = payload.get("tool_calls")
+                if isinstance(tcs, list):
+                    for tc in tcs:
+                        if isinstance(tc, Mapping) and isinstance(tc.get("id"), str):
+                            declared_call_ids.add(tc["id"])
+            elif role == "tool":
+                call_id = payload.get("tool_call_id")
+                if not isinstance(call_id, str) or call_id not in declared_call_ids:
+                    return False
+        elif entry.type == "custom":
+            ctype = payload.get("custom_type")
+            if ctype in ("attention_started", "completion_attention"):
+                details = payload.get("details")
+                token = str(details.get("token", "")) if isinstance(details, Mapping) else ""
+                if ctype == "attention_started":
+                    started_tokens.add(token)
+                else:
+                    completion_tokens.append(token)
+    if not started_tokens or not completion_tokens:
+        return False
+    return all(token in started_tokens for token in completion_tokens)
+
+
 def _is_run_boundary_entry(entry: TranscriptEntry) -> tuple[bool, bool, bool]:
     """Return ``(starts_run, closes_run, is_attention_start)`` in O(1) without full projection."""
     etype = entry.type
@@ -1925,6 +2291,265 @@ def _load_and_strip_span_bounded(
     return out_w, out_r, out_s, total_bytes, (lo_loaded > span_lo), (hi_loaded < span_hi)
 
 
+def _settled_run_tail_cost(
+    run: CondensedRunSummary,
+    *,
+    fetch_ranges: Callable[[Sequence[CondensedRunSummary]], dict[int, tuple[str, int, int]]],
+    journal: Path,
+    root: Path | None,
+    sid: str | None,
+    resident_index: ti.TranscriptIndex | None,
+    covered_end: int,
+    covered_rows: int,
+    live_inode: int,
+    live_size: int,
+    appended_entries: Mapping[int, TranscriptEntry],
+    node_ranges: dict[int, tuple[str, int, int]],
+    display_mode: str,
+    session_id: str | None,
+    supplements: bool,
+    diff_bindings: bool,
+    journal_order: bool,
+    strip_memo: StripMemo,
+    budget: int | None = None,
+) -> tuple[int, CondensedRunSummary | None]:
+    """Conservative wire cost of one settled run for the tail-budget short-circuit.
+
+    Mirrors the plain tail projection in :func:`_assemble_indexed_page` (no
+    cursor, anchor or cross-session reprojection) and returns a LOWER BOUND on
+    the item cost :func:`_bound_condensed_page` assigns those items: the page
+    envelope and journal-order ordinal bytes are omitted, and a cross-run
+    ``invocation_start`` stamp can only add bytes. If the newest runs' bound
+    already reaches ``max_wire_bytes`` the older deferred runs cannot enter the
+    page, so they need never be decoded, pread or stripped.
+
+    With ``budget`` set the walk runs NEWEST ITEM FIRST and stops as soon as the
+    accumulated bound reaches it: ``_bound_condensed_page`` also walks items
+    newest-first and rejects the first item the remaining budget cannot fit, so
+    once this run's newest items alone reach ``budget`` every older item of the
+    run is trimmed before it can be pread, stripped or segment-wired. Returns
+    ``(cost, trimmed_run)`` where ``trimmed_run`` keeps only those newest items
+    (``None`` when the whole run stayed under ``budget``: the eager shape). The
+    cut is only taken when no item id outgrows the page envelope's 64-byte
+    ``next_before_id`` reservation, so the trimmed page stays byte-identical.
+    """
+    vis_seqs = set(run.visible_seqs_by_turn)
+    if display_mode == "by-response":
+        vis_seqs.update(run.narration_seqs)
+    vis_list = sorted(vis_seqs)
+    segs = (
+        run.segments_by_response
+        if (display_mode == "by-response" and run.segments_by_response is not None)
+        else run.segments_by_turn
+    )
+    node_ranges.update(fetch_ranges([run]))
+    # Exact item order of ``_bound_condensed_page``: by seq, entry before a
+    # same-seq segment, segments in summary order. Newest-first is reversed.
+    items: list[tuple[int, int, int]] = [(s, 0, s) for s in vis_list]
+    for seg_idx, seg in enumerate(segs):
+        seg_first = seg.first_seq if seg.first_seq is not None else run.first_seq
+        items.append((seg_first, 1, seg_idx))
+    items.sort(key=lambda it: (it[0], it[1], it[2] if it[1] else 0))
+
+    trim_enabled = budget is not None
+    if trim_enabled and items:
+        # ``_bound_condensed_page`` reserves ``max(64, longest item id)`` bytes
+        # for ``next_before_id``. Trimming may only shorten that reserve when no
+        # dropped (or kept) item id outgrows the 64-byte floor.
+        max_id_wire = 0
+        for s in vis_list:
+            if s in appended_entries:
+                eid = str(appended_entries[s].id)
+            else:
+                rng = node_ranges.get(s)
+                eid = str(rng[0]) if rng is not None else ""
+            max_id_wire = max(max_id_wire, wire_size(eid))
+            if max_id_wire > 64:
+                trim_enabled = False
+                break
+        if trim_enabled:
+            for seg in segs:
+                max_id_wire = max(max_id_wire, wire_size(str(seg.span_start_id)))
+                if max_id_wire > 64:
+                    trim_enabled = False
+                    break
+
+    cost = 0
+    hi = len(items) - 1
+    while hi >= 0:
+        lo = max(0, hi - _TAIL_COST_BATCH_ITEMS + 1)
+        chunk_indices = range(hi, lo - 1, -1)  # newest item first
+        entry_seqs = [items[i][2] for i in chunk_indices if items[i][1] == 0]
+        chunk_segs = [segs[items[i][2]] for i in chunk_indices if items[i][1] == 1]
+        needed: set[int] = set(entry_seqs)
+        for seg in chunk_segs:
+            needed.update(seg.media_seqs)
+        missing = [
+            s
+            for s in needed
+            if s < covered_rows and s not in appended_entries and s not in node_ranges
+        ]
+        if missing:
+            node_ranges.update(
+                _fetch_seq_range_from_store(
+                    root,
+                    sid,
+                    resident_index,
+                    journal,
+                    min(missing),
+                    max(missing),
+                    covered_end=covered_end,
+                    live_inode=live_inode,
+                    existing_ranges=node_ranges,
+                )
+            )
+        ranges_to_pread: dict[int, tuple[str, int, int]] = {}
+        for s in needed:
+            if s in appended_entries or s >= covered_rows:
+                continue
+            rng = node_ranges.get(s)
+            if rng is None:
+                raise _CompanionMismatch(f"missing byte range for seq {s}")
+            ranges_to_pread[s] = rng
+        raw_by_seq: dict[int, TranscriptEntry] = {
+            s: appended_entries[s] for s in needed if s in appended_entries
+        }
+        if ranges_to_pread:
+            raw_by_seq.update(
+                _pread_entries_by_seq(
+                    journal, ranges_to_pread, expected_inode=live_inode, file_size=live_size
+                )
+            )
+        pairs: list[tuple[int | None, TranscriptEntry]] = [
+            (s, raw_by_seq[s]) for s in sorted(entry_seqs) if s in raw_by_seq
+        ]
+        rows, _raw, row_seqs = _strip_and_clip_entries(
+            pairs,
+            session_id=session_id,
+            journal_order=journal_order,
+            clip_reason="open_frame_cap",
+            memo=strip_memo,
+        )
+        row_by_seq = dict(zip(row_seqs, rows, strict=True))
+        for i in chunk_indices:
+            seq, kind, ref = items[i]
+            if kind == 0:
+                row = row_by_seq.get(seq)
+                if row is not None:
+                    cost += _entry_wire_size(row, strip_memo) + 1
+            else:
+                wire_seg = _segment_to_wire(
+                    segs[ref], raw_by_seq, hide_cross_session=False, include_seqs=True
+                )
+                if wire_seg is not None:
+                    cost += wire_size(wire_seg) + 1
+            if trim_enabled and budget is not None and cost >= budget:
+                kept = items[i:]
+                kept_entry_seqs = {it[2] for it in kept if it[1] == 0}
+                kept_seg_indices = {it[2] for it in kept if it[1] == 1}
+                trimmed_segs = tuple(
+                    seg for seg_idx, seg in enumerate(segs) if seg_idx in kept_seg_indices
+                )
+                fields: dict[str, Any] = {
+                    "visible_seqs_by_turn": tuple(
+                        s for s in run.visible_seqs_by_turn if s in kept_entry_seqs
+                    ),
+                    "narration_seqs": tuple(s for s in run.narration_seqs if s in kept_entry_seqs),
+                    "cross_session_visible_seqs": tuple(
+                        s for s in run.cross_session_visible_seqs if s in kept_entry_seqs
+                    ),
+                }
+                if display_mode == "by-response" and run.segments_by_response is not None:
+                    fields["segments_by_response"] = trimmed_segs
+                else:
+                    fields["segments_by_turn"] = trimmed_segs
+                return cost, replace(run, **fields)
+        hi = lo - 1
+    return cost, None
+
+
+def _materialize_deferred_tail_suffix(
+    deferred: index_read_model.DeferredOlderRuns,
+    *,
+    remaining_bytes: int,
+    journal: Path,
+    root: Path | None,
+    sid: str | None,
+    resident_index: ti.TranscriptIndex | None,
+    covered_end: int,
+    covered_rows: int,
+    live_inode: int,
+    live_size: int,
+    appended_entries: Mapping[int, TranscriptEntry],
+    node_ranges: dict[int, tuple[str, int, int]],
+    display_mode: str,
+    session_id: str | None,
+    supplements: bool,
+    diff_bindings: bool,
+    journal_order: bool,
+    strip_memo: StripMemo,
+) -> tuple[list[CondensedRunSummary], bool] | None:
+    """Keep only the newest deferred runs whose wire cost can reach the budget.
+
+    Decodes deferred runs newest-first and stops as soon as the lower-bound item
+    cost of the kept suffix reaches ``remaining_bytes`` (the page budget left
+    after the newest raw run): every older run is then guaranteed to be trimmed
+    by :func:`_bound_condensed_page`. The run whose items cross that budget is
+    also trimmed to its newest items on the same walk, so a giant settled run
+    behind a small unsettled tail is never pread, stripped or projected in full
+    for a page that keeps only its newest suffix. Returns ``(selected_runs_
+    ascending, skipped_older)`` where ``skipped_older`` is true when older runs
+    or older rows of the crossing run were skipped, or ``None`` when the deferred
+    rows are not all settled and the caller must take the ordinary eager
+    materialization.
+    """
+    decoded: list[CondensedRunSummary] = []
+    accumulated = 0
+    trimmed_any = False
+    try:
+        with index_read_model.deferred_run_range_reader(deferred) as fetch_ranges:
+            for _pos, blob in reversed(deferred.rows):
+                run = index_read_model.decode_deferred_run(blob)
+                if not run.settled:
+                    return None
+                cost, trimmed = _settled_run_tail_cost(
+                    run,
+                    fetch_ranges=fetch_ranges,
+                    journal=journal,
+                    root=root,
+                    sid=sid,
+                    resident_index=resident_index,
+                    covered_end=covered_end,
+                    covered_rows=covered_rows,
+                    live_inode=live_inode,
+                    live_size=live_size,
+                    appended_entries=appended_entries,
+                    node_ranges=node_ranges,
+                    display_mode=display_mode,
+                    session_id=session_id,
+                    supplements=supplements,
+                    diff_bindings=diff_bindings,
+                    journal_order=journal_order,
+                    strip_memo=strip_memo,
+                    budget=max(1, remaining_bytes - accumulated),
+                )
+                accumulated += cost
+                if trimmed is not None:
+                    run = trimmed
+                    trimmed_any = True
+                decoded.append(run)
+                if accumulated >= remaining_bytes:
+                    break
+    except index_read_model.DeferredWitnessLost as exc:
+        raise _DeferredRedo(str(exc)) from exc
+    except (_CompanionMismatch, _DeferredRedo, _DeferredSelectFailed):
+        raise
+    except Exception as exc:  # noqa: BLE001 — same route as an eager select error
+        raise _DeferredSelectFailed(str(exc)) from exc
+    selected = list(reversed(decoded))
+    return selected, trimmed_any or len(selected) < len(deferred.rows)
+
+
 def _assemble_indexed_page(
     journal: Path,
     *,
@@ -1948,6 +2573,8 @@ def _assemble_indexed_page(
     max_wire_bytes: int,
     inline_ui_provider_login: bool = False,
     inline_ui_image_grid: bool = False,
+    append_base: CondensedAppendBase | None = None,
+    append_base_out: list[CondensedAppendBase | None] | None = None,
 ) -> CondensedPageResult:
     """Materialize a witnessed condensed window (exact or append-prefix hybrid)."""
     live_inode, live_size, _live_mtime = live_source
@@ -1958,7 +2585,6 @@ def _assemble_indexed_page(
     has_newer = selection.has_newer
     needs_refresh = selection.is_prefix
     appended_entries: dict[int, TranscriptEntry] = {}
-    total_covered_rows = selection.covered_rows
     cursor_seq = selection.cursor_seq
     target_seq = selection.target_seq
     # Deferred older runs (``condensed_window(defer_older_runs=True)``): ``runs``
@@ -1967,6 +2593,7 @@ def _assemble_indexed_page(
     # then the newest run's LOGICAL index is ``deferred_runs`` (what the eager path
     # calls it), and every index-sensitive decision below must use that.
     deferred = selection.deferred_older
+    selection_window_valid = True
     if deferred is not None and (
         around_id is not None or selection.is_prefix or len(runs) != 1 or runs[-1].settled
     ):
@@ -1998,7 +2625,6 @@ def _assemble_indexed_page(
                 live_inode=live_inode,
                 live_size=live_size,
             )
-            total_covered_rows += len(suffix_entries)
             for s, e, bstart, bend in suffix_entries:
                 appended_entries[s] = e
                 node_ranges[s] = (e.id, bstart, bend)
@@ -2008,6 +2634,21 @@ def _assemble_indexed_page(
             has_structural = any(
                 r.kind != "other" or r.condense_record is not None for r in suffix_rows
             )
+            reuse_base: CondensedAppendBase | None = None
+            fresh_suffix: list[tuple[int, TranscriptEntry, int, int]] = []
+            if (
+                append_base is not None
+                and before_id is None
+                and around_id is None
+                and runs
+                and append_base.runs
+                and live_size > append_base.anchor.size
+                and append_base.anchor.source_signature[0] == live_inode
+                and selection.source[0] == live_inode
+                and selection.covered_end <= append_base.anchor.size
+            ):
+                reuse_base = append_base
+                fresh_suffix = [se for se in suffix_entries if se[2] >= append_base.anchor.size]
             if has_structural:
                 # Fast-path for an actively growing unsettled tail: when ``live=True``
                 # on a plain tail read and no appended row opens a new user run, the
@@ -2033,7 +2674,50 @@ def _assemble_indexed_page(
                             last_id=last_e.id,
                             settled=False,
                         )
+                elif (
+                    reuse_base is not None
+                    and fresh_suffix
+                    and _suffix_appends_new_run(fresh_suffix, reuse_base.runs[-1], display_mode)
+                ):
+                    # APPEND-INCREMENTAL REUSE: the cached page's window runs are
+                    # unchanged (the appended rows open a new run after a closed,
+                    # settled tail), so only the newest appended run(s) are
+                    # partitioned. The guards above keep this byte-identical to
+                    # the full re-projection; any doubt falls to the rebuild
+                    # below.
+                    new_runs = _partition_entries_into_runs(
+                        [(s_i, e_i) for s_i, e_i, _bstart, _bend in fresh_suffix],
+                        supplements=supplements,
+                        diff_bindings=diff_bindings,
+                        older_rows_exist=True,
+                        live_tail=live,
+                        tail_at_eof=True,
+                    )
+                    combined = list(reuse_base.runs) + new_runs
+                    if len(combined) > limit_turns:
+                        has_more = True
+                        combined = combined[-limit_turns:]
+                    runs = combined
                 else:
+                    # Bounded re-projection: merging the appended suffix into the
+                    # last companion run decodes and re-condenses every row of
+                    # that run (O(rows); seconds on a multi-thousand-row active
+                    # run) even though a compact first-paint page (wire budget <=
+                    # ``CONDENSED_SNAPSHOT_MAX_WIRE_BYTES``) only serves the
+                    # newest few hundred rows. Above the row bound on a snapshot
+                    # budget, bail out to the deterministic cold tail streaming
+                    # fallback (Path 3) and let the flagged index refresh
+                    # republish a fresh companion for the next open. Explicit
+                    # history-budget reads (4 MiB wire) keep the inline
+                    # re-projection so their richer collapsed page is unchanged.
+                    if (
+                        max_wire_bytes <= CONDENSED_SNAPSHOT_MAX_WIRE_BYTES
+                        and runs
+                        and runs[-1].last_seq - runs[-1].first_seq + 1 > _APPEND_REPROJECT_MAX_ROWS
+                    ):
+                        raise _AppendReprojectBoundFallback(
+                            "append re-projection run exceeds row bound"
+                        )
                     # Re-project the last companion run together with the appended suffix.
                     seed_entries: list[tuple[int, TranscriptEntry]] = []
                     prefix_runs = runs[:-1] if runs else []
@@ -2231,17 +2915,63 @@ def _assemble_indexed_page(
                 # decode and fetch them (same publication, witnessed) and splice them
                 # in front. The newest run's Step-1 load is REUSED by shifting its
                 # physical index to the logical one; it is never loaded twice.
-                older_runs, older_ranges = _materialize_deferred(deferred)
-                if len(older_runs) != deferred_runs:
-                    raise _DeferredSelectFailed("deferred run count mismatch")
+                #
+                # A compact first-paint tail read (small wire budget, no cursor or
+                # anchor) walks the deferred runs newest-first and stops as soon as
+                # the kept suffix's wire cost already fills the budget: an older run
+                # then cannot enter the page, so decoding/preading/stripping it was
+                # pure waste (a 12-turn window can carry thousands of items to keep
+                # a few hundred KiB). Any other shape keeps the full eager
+                # materialization.
+                tail_suffix: tuple[list[CondensedRunSummary], bool] | None = None
+                if (
+                    max_wire_bytes <= CONDENSED_SNAPSHOT_MAX_WIRE_BYTES
+                    and around_id is None
+                    and cursor_seq is None
+                    and not selection.is_prefix
+                    and not hide_cross_session
+                    and not pre_expand_ids
+                    and deferred.cursor_seq is None
+                    and deferred.target_seq is None
+                ):
+                    tail_suffix = _materialize_deferred_tail_suffix(
+                        deferred,
+                        remaining_bytes=max(1, max_wire_bytes - raw_acc_bytes),
+                        journal=journal,
+                        root=root,
+                        sid=sid,
+                        resident_index=resident_index,
+                        covered_end=selection.covered_end,
+                        covered_rows=selection.covered_rows,
+                        live_inode=live_inode,
+                        live_size=live_size,
+                        appended_entries=appended_entries,
+                        node_ranges=node_ranges,
+                        display_mode=display_mode,
+                        session_id=session_id,
+                        supplements=supplements,
+                        diff_bindings=diff_bindings,
+                        journal_order=journal_order,
+                        strip_memo=strip_memo,
+                    )
+                if tail_suffix is not None:
+                    older_runs, skipped_older = tail_suffix
+                    if skipped_older:
+                        batched_capped_older = True
+                        selection_window_valid = False
+                else:
+                    older_runs, older_ranges = _materialize_deferred(deferred)
+                    if len(older_runs) != deferred_runs:
+                        raise _DeferredSelectFailed("deferred run count mismatch")
+                    for k, v in older_ranges.items():
+                        node_ranges.setdefault(k, v)
+                n_older = len(older_runs)
                 runs = older_runs + runs
-                for k, v in older_ranges.items():
-                    node_ranges.setdefault(k, v)
-                preloaded_raw = {k + deferred_runs: v for k, v in preloaded_raw.items()}
+                preloaded_raw = {k + n_older: v for k, v in preloaded_raw.items()}
                 run_modes = [
                     _run_mode(i, run_o, len(runs)) for i, run_o in enumerate(older_runs)
                 ] + run_modes
-                idx += deferred_runs
+                idx += n_older
                 end_run_idx = len(runs) - 1
                 deferred = None
                 deferred_runs = 0
@@ -2709,6 +3439,15 @@ def _assemble_indexed_page(
     else:
         next_before_id = _compute_next_before_id(runs, bounded.entries, bounded.collapsed_segments)
 
+    if append_base_out is not None:
+        append_out: CondensedAppendBase | None = None
+        if before_id is None and around_id is None and selection_window_valid:
+            append_out = _append_base_for_page(
+                journal,
+                runs=runs,
+                live_source=live_source,
+            )
+        append_base_out.append(append_out)
     return CondensedPageResult(
         entries=bounded.entries,
         collapsed_segments=bounded.collapsed_segments,
@@ -3422,6 +4161,9 @@ def read_condensed_page(
     inline_ui_image_grid: bool = False,
     snapshot_budget: bool = False,
     max_wire_bytes: int | None = None,
+    append_base: CondensedAppendBase | None = None,
+    append_previous: CondensedPageResult | None = None,
+    append_base_out: list[CondensedAppendBase | None] | None = None,
 ) -> CondensedPageResult:
     """Read one condensed transcript page via SQLite companion, resident index, or streaming.
 
@@ -3431,8 +4173,22 @@ def read_condensed_page(
     :data:`CONDENSED_SNAPSHOT_MAX_WIRE_BYTES` when ``snapshot_budget=True`` and
     :data:`CONDENSED_HISTORY_MAX_WIRE_BYTES` otherwise) across every resolution
     path.
+
+    ``append_base`` is an append-incremental reuse base from a cached previous
+    page: the journal's anchored suffix is re-verified (digest, same inode,
+    append-only growth) before its older window runs can be reused, and the
+    unchanged witness answers ``append_previous`` directly.
     """
     session_dir = Path(directory)
+    verified_append: CondensedAppendBase | None = None
+    if append_base is not None:
+        # Witness contract identical to ``extend_cached_tail_page``: only a
+        # verified append-only move on the same inode may reuse cached runs.
+        status = _verify_append_anchor(session_dir, append_base.anchor)
+        if status == "unchanged" and append_previous is not None:
+            return append_previous
+        if status is not None:
+            verified_append = append_base
     limit_clamped = max(1, min(int(limit_turns), CONDENSED_MAX_LIMIT))
     wire_budget = (
         max(1, int(max_wire_bytes))
@@ -3477,6 +4233,8 @@ def read_condensed_page(
                 inline_ui_provider_login=inline_ui_provider_login,
                 inline_ui_image_grid=inline_ui_image_grid,
                 max_wire_bytes=wire_budget,
+                append_base=verified_append,
+                append_base_out=append_base_out,
             )
 
         # Path 1: SQLite companion (exact or append-prefix hybrid).
@@ -3508,6 +4266,10 @@ def read_condensed_page(
                 # The eager selector would have failed on this same error, leaving
                 # Path 1 without a selection: continue to Path 2 exactly as it would.
                 selection = None
+            except _AppendReprojectBoundFallback:
+                # Append-prefix re-projection over the row bound: the outer read
+                # serves this via the deterministic cold streaming route.
+                raise
             except _CompanionMismatch:
                 # Corrupt or racing companion -> fall back transparently to streaming.
                 return None
@@ -3528,17 +4290,27 @@ def read_condensed_page(
             if selection is not None:
                 try:
                     return _assemble(selection)
+                except _AppendReprojectBoundFallback:
+                    raise
                 except _CompanionMismatch:
                     return None
         return None
 
+    append_bound_fallback = False
     try:
-        page = _indexed_attempt(defer_older_runs=True)
-    except (_DeferredRedo, index_read_model.DeferredWitnessLost):
-        # A witness moved (including at span close) or a hole needs resident
-        # recovery. Redo the WHOLE indexed read once, eagerly: a fresh source stat and
-        # selection, i.e. exactly the pre-deferral path at a later instant.
-        page = _indexed_attempt(defer_older_runs=False)
+        try:
+            page = _indexed_attempt(defer_older_runs=True)
+        except (_DeferredRedo, index_read_model.DeferredWitnessLost):
+            # A witness moved (including at span close) or a hole needs resident
+            # recovery. Redo the WHOLE indexed read once, eagerly: a fresh source stat and
+            # selection, i.e. exactly the pre-deferral path at a later instant.
+            page = _indexed_attempt(defer_older_runs=False)
+    except _AppendReprojectBoundFallback:
+        # The append-prefix last run exceeds the inline re-projection row bound:
+        # serve the deterministic cold tail streaming page below (no wall-clock
+        # stop, so identical reads return byte-identical pages).
+        page = None
+        append_bound_fallback = True
     if page is not None:
         return page
 
@@ -3559,10 +4331,14 @@ def read_condensed_page(
         inline_ui_provider_login=inline_ui_provider_login,
         inline_ui_image_grid=inline_ui_image_grid,
         max_bytes=(
-            CONDENSED_SNAPSHOT_BUDGET_BYTES if snapshot_budget else CONDENSED_HISTORY_BUDGET_BYTES
+            CONDENSED_SNAPSHOT_BUDGET_BYTES
+            if (snapshot_budget or append_bound_fallback)
+            else CONDENSED_HISTORY_BUDGET_BYTES
         ),
         max_seconds=(
-            CONDENSED_SNAPSHOT_BUDGET_S if snapshot_budget else CONDENSED_HISTORY_BUDGET_S
+            _APPEND_BOUND_STREAM_MAX_SECONDS
+            if append_bound_fallback
+            else (CONDENSED_SNAPSHOT_BUDGET_S if snapshot_budget else CONDENSED_HISTORY_BUDGET_S)
         ),
         max_wire_bytes=wire_budget,
     )

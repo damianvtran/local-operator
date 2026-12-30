@@ -15,6 +15,7 @@ import logging
 import os
 import sqlite3
 import threading
+import time
 from collections import OrderedDict
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -29,6 +30,7 @@ from local_operator.session import side_conversations, temporary
 from local_operator.session.archived import archived_ids
 from local_operator.session.creation import (
     CREATED_AT_NAME,
+    _fallback_created_at,
     _stored,
     session_category,
     session_created_at,
@@ -233,25 +235,28 @@ class CatalogEntry:
         session is usually an old one, and being unfindable is the report — but
         it is a real behaviour change beyond reordering, so it is recorded here.
         """
+        row = self.row
         tier = session_category(
-            pending=bool(self.row.pending),
-            busy=self.row.live_state in ("busy", "wedged") or self.row.waiting_on > 0,
+            pending=bool(row.pending),
+            busy=row.live_state in ("busy", "wedged") or row.waiting_on > 0,
             unseen=self.unseen,
             kind=self.completion_kind,
-            live=bool(self.row.live_state),
+            live=bool(row.live_state),
         )
         # Cold rows only. An active row takes the constant, which is what makes
         # the key structurally unable to reorder Active rather than merely
-        # declining to today.
-        wakes_armed = bool(self.row.wakes) and not self.row.wakes_dormant
-        wakes_dormant = bool(self.row.wakes) and self.row.wakes_dormant
-        monitors_armed = bool(self.row.monitors) and not self.row.monitors_dormant
-        monitors_dormant = bool(self.row.monitors) and self.row.monitors_dormant
-        armed = not self.active and (wakes_armed or monitors_armed)
-        dormant = not self.active and (wakes_dormant or monitors_dormant)
-        wake_rank = 0 if armed else 1 if dormant else 2
+        # declining to today. Skip the ``self.active`` check entirely when the
+        # row carries neither wakes nor monitors (the ~99% common case).
+        if not row.wakes and not row.monitors:
+            wake_rank = 2
+        elif self.active:
+            wake_rank = 2
+        elif (row.wakes and not row.wakes_dormant) or (row.monitors and not row.monitors_dormant):
+            wake_rank = 0
+        else:
+            wake_rank = 1
         # Activity may update ages and badges, but must not move a click target.
-        return tier, wake_rank, -self.row.created_at, self.id
+        return tier, wake_rank, -row.created_at, self.id
 
     @property
     def activity_key(self) -> tuple[int, float, str]:
@@ -308,7 +313,8 @@ class CatalogEntry:
         ``-created_at`` does in ``rank`` above (#800: the immutable ordering
         fact stays readable in the token, and the negation happens here).
         """
-        return (0 if self.running else 1, -self.row.mtime, self.id)
+        row = self.row
+        return (0 if self.running else 1, -row.mtime, row.id)
 
     @property
     def active(self) -> bool:
@@ -349,20 +355,34 @@ class CatalogEntry:
         The precedence itself is deliberately unchanged — see
         ``SessionRow.background_work`` for why the fact rides beside it.
         """
-        return self.status_code in RUNNING_STATUS_CODES or self.row.background_work
+        row = self.row
+        if row.background_work:
+            return True
+        # Fast path for cold rows (~98% of a store during sidebar sorting):
+        # ``status_code`` can only yield a code in ``RUNNING_STATUS_CODES`` when
+        # one of these live/pending/delegating facts is set.
+        if (
+            not row.pending
+            and row.waiting_on <= 0
+            and row.live_state not in ("busy", "wedged")
+            and row.delegating is None
+        ):
+            return False
+        return self.status_code in RUNNING_STATUS_CODES
 
     @property
     def status_code(self) -> str:
         """Stable transport spelling of the same precedence used by ``status``."""
+        row = self.row
         # Defense in depth: an old or mixed-version producer may retain a gate
         # after its heartbeat stops. A non-answering owner cannot serve that gate.
-        if self.row.live_state == "wedged":
+        if row.live_state == "wedged":
             return "wedged"
-        if self.row.pending:
-            return "approval" if self.row.pending == "approval" else "answer"
-        if self.row.waiting_on > 0:
+        if row.pending:
+            return "approval" if row.pending == "approval" else "answer"
+        if row.waiting_on > 0:
             return "waiting"
-        if self.row.live_state == "busy":
+        if row.live_state == "busy":
             return "busy"
         if self.shows_completion_mark:
             # ``retired`` normalizes to the ``interrupted`` treatment, mirroring
@@ -371,12 +391,8 @@ class CatalogEntry:
             # wrong — "complete" claims a cut turn finished, "error" wears the
             # failure framing the retire-for-build arm exists to remove
             # (2026-09-29).
-            return {
-                "error": "error",
-                "interrupted": "interrupted",
-                "retired": "interrupted",
-            }.get(self.completion_kind, "complete")
-        if self.row.live_state == "attached":
+            return _COMPLETION_STATUS_CODES.get(self.completion_kind, "complete")
+        if row.live_state == "attached":
             return "attached"
         # THE ``delegating`` RUNG, below ``attached`` and above the armed wake,
         # mirroring ``row_state_mark``'s order exactly so the glyph and the words
@@ -396,22 +412,18 @@ class CatalogEntry:
         #
         # The predicate is the ROW's (:attr:`resume.SessionRow.delegating`), the
         # same one ``row_state_mark`` reads — one fact, two renderings.
-        if self.row.delegating is not None:
+        if row.delegating is not None:
             return "delegating"
-        if self.row.wakes and not self.row.wakes_dormant:
+        if row.wakes and not row.wakes_dormant:
             return "scheduled"
-        if self.row.live_state == "idle":
+        if row.live_state == "idle":
             return "idle"
-        if self.row.wakes:
+        if row.wakes:
             return "dormant"
         # A receipt is evidence of an outcome even after viewing; no receipt is
         # not evidence of success. Never turn an old unknown transcript green.
         if self.completion_token:
-            return {
-                "error": "error",
-                "interrupted": "interrupted",
-                "retired": "interrupted",
-            }.get(self.completion_kind, "complete")
+            return _COMPLETION_STATUS_CODES.get(self.completion_kind, "complete")
         return "recent"
 
     @property
@@ -1860,6 +1872,11 @@ _MEMO_PER_ROOT_MAXSIZE = 16384
 #: sessions), and deleted or newly hidden sessions drop out on the next call.
 #: At most :data:`_BIRTH_MEMO_ROOTS` roots are kept, oldest evicted first, so a
 #: process that lists many stores (the test suite) cannot grow it without limit.
+_COMPLETION_STATUS_CODES: dict[str, str] = {
+    "error": "error",
+    "interrupted": "interrupted",
+    "retired": "interrupted",
+}
 _BIRTH_MEMO: dict[str, dict[str, tuple[tuple[int, int, int], float]]] = {}
 _BIRTH_MEMO_ROOTS = 4
 
@@ -1870,6 +1887,16 @@ def _memo_root(sessions: Path) -> dict[str, tuple[tuple[int, int, int], float]]:
         return _memo_for_locked(_BIRTH_MEMO, sessions)
 
 
+_DEFAULT_SESSION_CREATED_AT = session_created_at
+
+
+def _birth_fallback(session_dir_path: Path) -> float:
+    """Fallback birth without re-reading ``created_at.json`` unless patched."""
+    if session_created_at is _DEFAULT_SESSION_CREATED_AT:
+        return _fallback_created_at(session_dir_path)
+    return session_created_at(session_dir_path)
+
+
 def _memoized_birth(sessions: Path, session_id: str) -> float:
     """``session_created_at`` for one candidate, re-read only when its sidecar changed.
 
@@ -1877,13 +1904,14 @@ def _memoized_birth(sessions: Path, session_id: str) -> float:
     NEW value under the OLD key, so the next call's stat misses and re-reads --
     the race resolves toward a re-read, never toward serving a stale birth.
     """
-    session_dir = os.path.join(sessions, session_id)
+    sep = os.sep
+    session_dir = f"{os.fspath(sessions)}{sep}{session_id}"
     try:
-        info = os.stat(os.path.join(session_dir, CREATED_AT_NAME))
+        info = os.stat(f"{session_dir}{sep}{CREATED_AT_NAME}")
     except OSError:
         with _MEMO_LOCK:
             _memo_for_locked(_BIRTH_MEMO, sessions).pop(session_id, None)
-        return session_created_at(Path(session_dir))
+        return _birth_fallback(Path(session_dir))
     key = (info.st_ino, info.st_mtime_ns, info.st_size)
     with _MEMO_LOCK:
         memo = _memo_for_locked(_BIRTH_MEMO, sessions)
@@ -1897,13 +1925,68 @@ def _memoized_birth(sessions: Path, session_id: str) -> float:
     if born is None:
         with _MEMO_LOCK:
             _memo_for_locked(_BIRTH_MEMO, sessions).pop(session_id, None)
-        return session_created_at(Path(session_dir))
+        return _birth_fallback(Path(session_dir))
     with _MEMO_LOCK:
         memo = _memo_for_locked(_BIRTH_MEMO, sessions)
         memo[session_id] = (key, born)
         while len(memo) > _MEMO_PER_ROOT_MAXSIZE:
             memo.pop(next(iter(memo)), None)
     return born
+
+
+_DEFAULT_MEMOIZED_BIRTH = _memoized_birth
+
+
+def _memoized_births_batch(sessions: Path, session_ids: Sequence[str]) -> dict[str, float]:
+    """Batch :func:`_memoized_birth` under one lock snapshot and zero ``os.path.join`` calls."""
+    if _memoized_birth is not _DEFAULT_MEMOIZED_BIRTH:
+        return {sid: _memoized_birth(sessions, sid) for sid in session_ids}
+    with _MEMO_LOCK:
+        memo_snap = dict(_memo_for_locked(_BIRTH_MEMO, sessions))
+    sep = os.sep
+    prefix = f"{os.fspath(sessions)}{sep}"
+    suffix = f"{sep}{CREATED_AT_NAME}"
+    stat_fn = os.stat
+    fallback_fn = (
+        _fallback_created_at
+        if session_created_at is _DEFAULT_SESSION_CREATED_AT
+        else session_created_at
+    )
+    out: dict[str, float] = {}
+    puts: list[tuple[str, tuple[int, int, int], float]] = []
+    drops: list[str] = []
+    for session_id in session_ids:
+        session_dir = prefix + session_id
+        try:
+            info = stat_fn(session_dir + suffix)
+        except OSError:
+            if session_id in memo_snap:
+                drops.append(session_id)
+            out[session_id] = fallback_fn(Path(session_dir))
+            continue
+        key = (info.st_ino, info.st_mtime_ns, info.st_size)
+        cached = memo_snap.get(session_id)
+        if cached is not None and cached[0] == key:
+            out[session_id] = cached[1]
+            continue
+        born = _stored(Path(session_dir))
+        if born is None:
+            if session_id in memo_snap:
+                drops.append(session_id)
+            out[session_id] = fallback_fn(Path(session_dir))
+            continue
+        puts.append((session_id, key, born))
+        out[session_id] = born
+    if puts or drops:
+        with _MEMO_LOCK:
+            memo = _memo_for_locked(_BIRTH_MEMO, sessions)
+            for sid in drops:
+                memo.pop(sid, None)
+            for sid, key, born in puts:
+                memo[sid] = (key, born)
+            while len(memo) > _MEMO_PER_ROOT_MAXSIZE:
+                memo.pop(next(iter(memo)), None)
+    return out
 
 
 #: ``sessions root -> {session_id: ((st_ino, st_mtime_ns, st_size), (team, agent))}``
@@ -1945,6 +2028,144 @@ def _memoized_birth(sessions: Path, session_id: str) -> float:
 #: eviction order, and neither depends on what is stored.
 _BINDING_MEMO: dict[str, dict[str, tuple[tuple[int, int, int], tuple[str, str]]]] = {}
 
+#: Roots explicitly hydrated at server boot via :func:`hydrate_binding_cache`.
+#: Only registered roots persist updates back to disk so isolated unit tests
+#: using ``tmp_path`` never get unexpected cache files written behind them.
+_HYDRATED_BINDING_ROOTS: dict[str, Path] = {}
+_BINDING_CACHE_LAST_SAVE: dict[str, float] = {}
+_BINDING_CACHE_SAVING: set[str] = set()
+_BINDING_CACHE_THREADS: dict[str, threading.Thread] = {}
+_BINDING_CACHE_SAVE_INTERVAL_S = 10.0
+
+
+def _binding_cache_path(config_dir: Path) -> Path:
+    """Path to the derived cross-restart stat-validated binding cache."""
+    return Path(config_dir) / "session-bindings-cache.v1.json"
+
+
+def hydrate_binding_cache(config_dir: Path) -> int:
+    """Hydrate :data:`_BINDING_MEMO` for ``config_dir`` from its persisted cache.
+
+    Called explicitly during server boot warmup so the first cold sidebar load
+    pays only ``os.stat()`` per session instead of opening and JSON-parsing
+    thousands of ``attachment.json`` files. Never called automatically by
+    :func:`_memoized_bindings_batch`, so tests clearing ``_BINDING_MEMO`` stay
+    100% deterministic.
+
+    Every hydrated entry is still validated against live ``os.stat()``
+    ``(st_ino, st_mtime_ns, st_size)`` on lookup; any edited, replaced, or
+    deleted ``attachment.json`` invalidates immediately.
+    """
+    root = Path(config_dir)
+    sessions = root / "sessions"
+    sessions_key = str(sessions)
+    with _MEMO_LOCK:
+        if sessions_key not in _HYDRATED_BINDING_ROOTS:
+            while len(_HYDRATED_BINDING_ROOTS) >= _BIRTH_MEMO_ROOTS * 2:
+                evicted = next(iter(_HYDRATED_BINDING_ROOTS))
+                _HYDRATED_BINDING_ROOTS.pop(evicted, None)
+                _BINDING_CACHE_LAST_SAVE.pop(evicted, None)
+        _HYDRATED_BINDING_ROOTS[sessions_key] = root
+
+    cache_path = _binding_cache_path(root)
+    try:
+        raw = cache_path.read_text(encoding="utf-8")
+        data = json.loads(raw)
+    except (OSError, ValueError):
+        return 0
+    if not isinstance(data, dict):
+        return 0
+
+    parsed: dict[str, tuple[tuple[int, int, int], tuple[str, str]]] = {}
+    for sid, entry in data.items():
+        if len(parsed) >= _MEMO_PER_ROOT_MAXSIZE:
+            break
+        if not isinstance(sid, str) or not isinstance(entry, list) or len(entry) != 5:
+            continue
+        ino, mtime_ns, size, team, agent = entry
+        if (
+            type(ino) is not int
+            or type(mtime_ns) is not int
+            or type(size) is not int
+            or not isinstance(team, str)
+            or not isinstance(agent, str)
+        ):
+            continue
+        parsed[sid] = ((ino, mtime_ns, size), (team, agent))
+
+    if not parsed:
+        return 0
+
+    loaded = 0
+    with _MEMO_LOCK:
+        memo = _memo_for_locked(_BINDING_MEMO, sessions)
+        for sid, val in parsed.items():
+            if sid not in memo:
+                memo[sid] = val
+                loaded += 1
+        while len(memo) > _MEMO_PER_ROOT_MAXSIZE:
+            memo.pop(next(iter(memo)), None)
+    return loaded
+
+
+def _write_binding_cache(
+    sessions_key: str,
+    config_dir: Path,
+    payload: dict[str, list[int | str]],
+) -> None:
+    try:
+        if not config_dir.is_dir():
+            return
+        from local_operator.atomic_files import atomic_write_text
+
+        atomic_write_text(
+            _binding_cache_path(config_dir),
+            json.dumps(payload, separators=(",", ":")),
+        )
+    except OSError:
+        pass
+    finally:
+        with _MEMO_LOCK:
+            _BINDING_CACHE_SAVING.discard(sessions_key)
+            _BINDING_CACHE_THREADS.pop(sessions_key, None)
+
+
+def _schedule_binding_cache_save(sessions: Path) -> None:
+    """Persist ``_BINDING_MEMO[sessions]`` asynchronously when hydrated and throttled."""
+    sessions_key = str(sessions)
+    now = time.monotonic()
+    with _MEMO_LOCK:
+        config_dir = _HYDRATED_BINDING_ROOTS.get(sessions_key)
+        if config_dir is None or sessions_key in _BINDING_CACHE_SAVING:
+            return
+        last_save = _BINDING_CACHE_LAST_SAVE.get(sessions_key)
+        if last_save is not None and (now - last_save) < _BINDING_CACHE_SAVE_INTERVAL_S:
+            return
+        memo = _BINDING_MEMO.get(sessions_key)
+        if memo is None:
+            return
+        payload: dict[str, list[int | str]] = {
+            sid: [key[0], key[1], key[2], val[0], val[1]] for sid, (key, val) in memo.items()
+        }
+        _BINDING_CACHE_LAST_SAVE[sessions_key] = now
+        _BINDING_CACHE_SAVING.add(sessions_key)
+        thread = threading.Thread(
+            target=_write_binding_cache,
+            args=(sessions_key, config_dir, payload),
+            name="lop-binding-cache-save",
+            daemon=True,
+        )
+        _BINDING_CACHE_THREADS[sessions_key] = thread
+    thread.start()
+
+
+def _wait_binding_cache_saves(timeout: float = 2.0) -> None:
+    """Wait for any in-flight binding cache save threads (for deterministic tests)."""
+    with _MEMO_LOCK:
+        threads = list(_BINDING_CACHE_THREADS.values())
+    for thread in threads:
+        thread.join(timeout=timeout)
+
 
 def _memo_for_locked(memo: dict[str, dict[str, Any]], sessions: Path) -> dict[str, Any]:
     """Caller must hold :data:`_MEMO_LOCK`."""
@@ -1984,13 +2205,11 @@ def _memoized_binding(sessions: Path, session_id: str) -> tuple[str, str]:
     call's stat misses and re-reads -- the race resolves toward a re-read, never
     toward serving a stale attachment.
     """
-    from local_operator.resume import (
-        ATTACHMENT_SIDECAR_NAME,
-        _load_session_attachment_file,
-    )
+    from local_operator import resume as _resume_mod
 
-    session_dir = os.path.join(sessions, session_id)
-    attachment_path = os.path.join(session_dir, ATTACHMENT_SIDECAR_NAME)
+    attachment_name = _resume_mod.ATTACHMENT_SIDECAR_NAME
+    sep = os.sep
+    attachment_path = f"{os.fspath(sessions)}{sep}{session_id}{sep}{attachment_name}"
     try:
         info = os.stat(attachment_path)
     except OSError:
@@ -2007,18 +2226,94 @@ def _memoized_binding(sessions: Path, session_id: str) -> tuple[str, str]:
     # validated ``os.stat(attachment_path)``, so routing through
     # ``read_session_attachment``'s ``StatFileCache`` would pay a redundant
     # second ``os.stat`` and mask ``_BINDING_MEMO.clear()`` in census cost tests.
-    stored = _load_session_attachment_file(Path(attachment_path))
-    if stored is None:
+    # Use the lightweight ``_load_session_binding_file`` helper (skipping
+    # ``skills.manifest`` import and ``SessionAttachment`` allocation) unless a
+    # caller/test monkeypatched ``_load_session_attachment_file``.
+    if (
+        _resume_mod._load_session_attachment_file
+        is _resume_mod._DEFAULT_LOAD_SESSION_ATTACHMENT_FILE
+    ):
+        value = _resume_mod._load_session_binding_file(Path(attachment_path))
+    else:
+        stored = _resume_mod._load_session_attachment_file(Path(attachment_path))
+        value = (stored.team, stored.agent) if stored is not None else None
+    if value is None:
         with _MEMO_LOCK:
             _memo_for_locked(_BINDING_MEMO, sessions).pop(session_id, None)
         return ("", "")
-    value = (stored.team, stored.agent)
     with _MEMO_LOCK:
         memo = _memo_for_locked(_BINDING_MEMO, sessions)
         memo[session_id] = (key, value)
         while len(memo) > _MEMO_PER_ROOT_MAXSIZE:
             memo.pop(next(iter(memo)), None)
     return value
+
+
+_DEFAULT_MEMOIZED_BINDING = _memoized_binding
+
+
+def _memoized_bindings_batch(
+    sessions: Path, session_ids: Sequence[str]
+) -> dict[str, tuple[str, str]]:
+    """Batch :func:`_memoized_binding` under one lock snapshot and zero ``os.path.join`` calls."""
+    if _memoized_binding is not _DEFAULT_MEMOIZED_BINDING:
+        return {sid: _memoized_binding(sessions, sid) for sid in session_ids}
+    from local_operator import resume as _resume_mod
+
+    attachment_name = _resume_mod.ATTACHMENT_SIDECAR_NAME
+    use_fast_binding = (
+        _resume_mod._load_session_attachment_file
+        is _resume_mod._DEFAULT_LOAD_SESSION_ATTACHMENT_FILE
+    )
+    load_binding = _resume_mod._load_session_binding_file
+    load_full = _resume_mod._load_session_attachment_file
+
+    with _MEMO_LOCK:
+        memo_snap = dict(_memo_for_locked(_BINDING_MEMO, sessions))
+    sep = os.sep
+    prefix = f"{os.fspath(sessions)}{sep}"
+    suffix = f"{sep}{attachment_name}"
+    stat_fn = os.stat
+    out: dict[str, tuple[str, str]] = {}
+    puts: list[tuple[str, tuple[int, int, int], tuple[str, str]]] = []
+    drops: list[str] = []
+    for session_id in session_ids:
+        attachment_path = prefix + session_id + suffix
+        try:
+            info = stat_fn(attachment_path)
+        except OSError:
+            if session_id in memo_snap:
+                drops.append(session_id)
+            out[session_id] = ("", "")
+            continue
+        key = (info.st_ino, info.st_mtime_ns, info.st_size)
+        cached = memo_snap.get(session_id)
+        if cached is not None and cached[0] == key:
+            out[session_id] = cached[1]
+            continue
+        if use_fast_binding:
+            value = load_binding(Path(attachment_path))
+        else:
+            stored = load_full(Path(attachment_path))
+            value = (stored.team, stored.agent) if stored is not None else None
+        if value is None:
+            if session_id in memo_snap:
+                drops.append(session_id)
+            out[session_id] = ("", "")
+            continue
+        puts.append((session_id, key, value))
+        out[session_id] = value
+    if puts or drops:
+        with _MEMO_LOCK:
+            memo = _memo_for_locked(_BINDING_MEMO, sessions)
+            for sid in drops:
+                memo.pop(sid, None)
+            for sid, key, value in puts:
+                memo[sid] = (key, value)
+            while len(memo) > _MEMO_PER_ROOT_MAXSIZE:
+                memo.pop(next(iter(memo)), None)
+        _schedule_binding_cache_save(sessions)
+    return out
 
 
 def _row_stat_key(session_dir: Path) -> tuple[float, int] | None:
@@ -2471,13 +2766,15 @@ def _rank_candidates(
     # page and extras. Still scan and decorate every candidate, since even an
     # old row can be running, pinned, urgent or relevant to a badge.
     sessions_root = directory / "sessions"
-    _prune_memo(_BIRTH_MEMO, sessions_root, {candidate[0] for candidate in candidates})
+    candidate_ids = [candidate[0] for candidate in candidates]
+    _prune_memo(_BIRTH_MEMO, sessions_root, set(candidate_ids))
+    births = {} if activity_order else _memoized_births_batch(sessions_root, candidate_ids)
     rows = [
         SessionRow(
             session_id,
             mtime,
             "",
-            created_at=0.0 if activity_order else _memoized_birth(sessions_root, session_id),
+            created_at=0.0 if activity_order else births[session_id],
             # Stamped from the scan's own read so a row that never reaches
             # ``cached_session_rows`` below (nothing here guarantees every
             # candidate is hydrated) still states its archive state honestly.
@@ -2784,7 +3081,8 @@ def _census(ranked: Sequence[CatalogEntry], bindings: Mapping[str, tuple[str, st
         if entry.subagent or entry.row.archived:
             continue
         total += 1
-        if entry.active:
+        is_active = entry.active
+        if is_active:
             active += 1
         team, agent = bindings[entry.id]
         if not team and not agent:
@@ -2795,7 +3093,7 @@ def _census(ranked: Sequence[CatalogEntry], bindings: Mapping[str, tuple[str, st
         # because the census is what the badge is drawn from.
         key = ("team", team) if team else ("agent", agent)
         totals[key] = totals.get(key, 0) + 1
-        if entry.active:
+        if is_active:
             actives[key] = actives.get(key, 0) + 1
     scopes = tuple(
         ScopeTally(kind, name, count, actives.get((kind, name), 0))
@@ -2910,7 +3208,7 @@ def catalogue_page(
     counts: ScopeCensus | None = None
     if scope is not None or with_counts:
         sessions_root = directory / "sessions"
-        bindings = {entry.id: _memoized_binding(sessions_root, entry.id) for entry in ranked}
+        bindings = _memoized_bindings_batch(sessions_root, [entry.id for entry in ranked])
         # Pruned to THIS call's candidates, exactly as the birth memo is: a bound
         # on the map rather than a cache that grows with the store's history.
         _prune_memo(_BINDING_MEMO, sessions_root, set(bindings))

@@ -442,6 +442,68 @@ def test_a_deleted_session_directory_is_still_a_session(tmp_path, monkeypatch) -
     assert handler.session_id(str(root / "sessions" / "notes.txt")) is None
 
 
+def test_journal_handler_ignores_deep_scratchpad_and_keeps_indexed_session_files(
+    tmp_path, monkeypatch
+) -> None:
+    """Recursive FSEvents under ``scratchpad/**`` etc. must not wake the indexer."""
+    import shutil
+
+    root = config_root(monkeypatch, tmp_path)
+    session_dir = session(root, SESSION, write_rows("w1", 1.0, written(root, "keep.txt")))
+    seen: list[str] = []
+    handler = indexer._JournalHandler(root / "sessions", seen.append)
+
+    # Depth >= 3 subtrees (scratchpad, .git, node_modules, artifacts) are ignored immediately.
+    for deep in (
+        session_dir / "scratchpad" / "out.txt",
+        session_dir / "scratchpad" / "repo" / ".git" / "index.lock",
+        session_dir / "scratchpad" / "node_modules" / "pkg" / "index.js",
+        session_dir / "worktrees" / "wt1" / "file.py",
+    ):
+        assert handler.session_id(str(deep)) is None, deep
+
+    # Non-indexed depth-2 entries (subdirectories, inbox, temp files) are ignored.
+    for ignored in (
+        session_dir / "scratchpad",
+        session_dir / "inbox.jsonl",
+        session_dir / "checklist.json",
+        session_dir / ".transcript.jsonl.123.tmp",
+        session_dir / ".title.json.123.tmp",
+    ):
+        assert handler.session_id(str(ignored)) is None, ignored
+
+    # Indexed depth-2 files (plain + compressed transcripts, roster, title, origin, marker) pass.
+    for indexed in (
+        session_dir / "transcript.jsonl",
+        session_dir / "transcript.jsonl.zst",
+        session_dir / "transcript.jsonl.gz",
+        session_dir / "subagent-roster.v1.json",
+        session_dir / "title.json",
+        session_dir / "origin.json",
+        session_dir / "desktop.json",
+    ):
+        assert handler.session_id(str(indexed)) == SESSION, indexed
+
+    # Atomic ``os.replace(tmp, final)`` move event triggers via ``dest_path``.
+    handler.on_any_event(
+        types.SimpleNamespace(
+            src_path=str(session_dir / ".title.json.999.tmp"),
+            dest_path=str(session_dir / "title.json"),
+        )
+    )
+    handler.on_any_event(
+        types.SimpleNamespace(
+            src_path=str(session_dir / "scratchpad" / "noise.tmp"),
+            dest_path=str(session_dir / "scratchpad" / "noise.bin"),
+        )
+    )
+    assert seen == [SESSION]
+
+    # Deleted session directory at depth 1 still enqueues the session id.
+    shutil.rmtree(session_dir)
+    assert handler.session_id(str(session_dir)) == SESSION
+
+
 def test_a_deleted_session_leaves_the_library_immediately(tmp_path, monkeypatch) -> None:
     """End to end: the event runs ``_forget``, not a 6 h wait."""
     import shutil

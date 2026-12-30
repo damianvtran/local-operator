@@ -772,7 +772,21 @@ function CondensedRows({
  * for — so the pending state is said in words and ink, not in motion. */
 function PendingEchoRow({ echo, streaming }: { echo: PendingEcho; streaming: boolean }) {
 	const count = echo.imageCount;
-	const attachments = count > 0 ? (
+	const previews = echo.attachments ?? [];
+	/* Attachments render as the same thumbnails the settled row paints
+	   (`AttachmentImage` over the echo's own local source), so the photo the
+	   user just attached is IN the row from the first frame instead of a
+	   caption that becomes a picture only when the server row lands. The count
+	   line stays as the fallback for an echo with nothing previewable to
+	   paint — no bytes on the envelope, or a kind this row cannot render — so
+	   an attachment is never silently dropped from the row. */
+	const attachments = previews.length > 0 ? (
+		<div className="flex flex-wrap gap-1.5">
+			{previews.map((attachment, index) => (
+				<AttachmentImage key={index} src={attachment.src} />
+			))}
+		</div>
+	) : count > 0 ? (
 		<span className="text-meta text-ink-dim">
 			{count === 1 ? "1 image attached" : `${count} images attached`}
 		</span>
@@ -787,10 +801,7 @@ function PendingEchoRow({ echo, streaming }: { echo: PendingEcho; streaming: boo
 			{echo.op === "steer" ? (
 				/* The steer row's own box: `transcript.tsx`'s `case "steer"`. */
 				<div className="max-w-[85%] rounded-md border border-control px-3 py-1 text-body-sm text-ink-muted">
-					{/* Attachments ride as a count, like the TUI's own prompt receipt. The
-					   BYTES are never duplicated here: the composer keeps its previews and
-					   revokes them on acknowledgement, so a second holder of those object
-					   URLs would be a revoke this row cannot see coming. */}
+					{/* Attachments ride as the same local previews the prompt bubble uses. */}
 					{attachments}
 					{echo.text ? (
 						<div className="break-words whitespace-pre-wrap">{echo.text}</div>

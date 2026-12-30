@@ -99,6 +99,19 @@ NONE_OPTION = "none"
 #: config text and no remote text may reach an option description.
 NONE_OPTION_TEXT = "None of these fits this request"
 
+#: Pre-call team auto-attach claims the session's manager speaker slot (``attach_team``),
+#: a far costlier action than an advisory line. Measured on live ``typesafe/jev-1.16``
+#: over the operator's 20 teams (2026-12-28, OpenRouter decisions route): confident
+#: true picks (`d91` -> `lopdev` top prob 0.85–0.95, margin 0.71–0.91; `66abb` with the
+#: target-vs-reference rubric -> `lopdev` top prob 0.84–0.88, margin 0.70–0.78) sit well
+#: above 0.75 / 0.40. Baseline `66abb` wrong picks (`hyperplanedev`) sat at 0.67–0.72 /
+#: 0.34–0.44 (all 8 blocked by the guard even before the rubric fix), while closer
+#: cross-product reference variants (`b1` -> `lopdev` top prob 0.68–0.82, margin
+#: 0.37–0.65) partially abstain into the still-rendered advisory `team:` line.
+#: Abstaining never drops the suggestion and spends zero extra vendor calls.
+TEAM_AUTO_ATTACH_MIN_PROBABILITY = 0.75
+TEAM_AUTO_ATTACH_MIN_MARGIN = 0.40
+
 #: Question ids, one per kind, fixed strings because the session's disabled-shape
 #: set and the answer mapping both key off them. Stable across sessions on
 #: purpose: a question id that varied per call would make "disable this shape"
@@ -168,6 +181,14 @@ class Recommendation:
     output_tokens: int | None = None
     latency_s: float = 0.0
     skipped: SkipReason | None = None
+    #: Whether this outcome's team pick cleared ``team_pick_auto_attach_confident``
+    #: for PRE-CALL auto-attach. ``ClassificationService`` populates it from the
+    #: ``recommend_team`` ``Answer``'s probability distribution; advisory lines
+    #: render from ``resources`` either way. Defaults to ``True`` so seam callers
+    #: and tests that construct ``Recommendation`` directly (without an ``Answer``)
+    #: keep the prior auto-attach seam contract, subject to every session-side
+    #: permission and eligibility guard in ``session_factory``.
+    team_auto_attach_confident: bool = True
 
     # NO ``late_urls`` FIELD any more. It carried "which of these resources were asked
     # for by an earlier message", set by the caller for one consumer: the one-line
@@ -297,16 +318,23 @@ def build_questions(
             # or Q&A work has a far higher cost than a stray URL line. 'none'
             # explicitly covers a user's refusal so the model reads opt-out
             # intent from the message rather than needing a keyword denylist.
+            # Target-vs-reference clause (incident 66abbcd6970b): naming a product
+            # as the source of a screenshot or referenced chat made "match the named
+            # product, including UI" attach that product's team to an assistant UI
+            # fix running in local-operator-home. Keep net growth <= ~260 chars.
             instructions = (
                 f"Which {kind_label}, if any, would actually help with the request above? "
-                "A team is a coordinated multi-agent roster. Choose a team owning the named "
-                "product, repo, app, or domain (match name, label, aliases, summary, and any "
-                "workspace directory) for substantial multi-step work and smaller bug fixes "
-                "there, including its UI, mobile, desktop, or TUI surfaces; prefer a specific "
-                "product team over a generic one. Choose "
-                f"'{NONE_OPTION}' for simple Q&A, casual chat, out-of-domain tasks, or when the "
-                "user asked NOT to attach or use a team (any direct or indirect solo/no-team "
-                "refusal); never pick one merely because it exists."
+                "A team is a coordinated multi-agent roster. Choose the team owning the "
+                "system/codebase/app/domain being changed/fixed (match workspace, summary, "
+                "name/aliases) for substantial multi-step work and bug fixes there, including "
+                "UI/mobile/desktop/TUI surfaces; prefer specific product teams over generic ones. "
+                "Never pick reference-only products (screenshot source, another conversation, "
+                "example, comparison); for assistant UI/harness bugs (generative/inline UI, "
+                "image grids, mobile/desktop) in another product's session, pick the team owning "
+                f"that workspace. Choose '{NONE_OPTION}' if target codebase is genuinely "
+                "unclear between products, for simple Q&A, chat, out-of-domain tasks, "
+                "or when user asked NOT to attach/use a team (any direct/indirect "
+                "solo/no-team refusal); never pick merely because one exists."
             )
         else:
             instructions = (
@@ -358,6 +386,43 @@ def collect_resources(
     picks.sort(key=lambda item: (-item[0], item[1]))
     ordered = [candidate for _, _, candidate in picks]
     return tuple(ordered[: max(0, max_recommendations)])
+
+
+def team_pick_auto_attach_confident(answer: Answer | None) -> bool:
+    """Whether a ``recommend_team`` choice answer may auto-attach pre-call.
+
+    Uses the answer already returned by the SAME S1 call (zero extra vendor
+    round-trips). Checks top probability of the CHOSEN option and its lead over
+    the runner-up (including ``none`` and other teams) so both low-confidence
+    picks and close-margin two-team splits fall back to advisory ``team:`` lines.
+    When the vendor sent no usable distribution for the chosen key, falls back
+    to ``answer.confidence`` alone; with neither, fails closed to advisory.
+    """
+    if answer is None or answer.kind != "choice" or not isinstance(answer.value, str):
+        return False
+    chosen = answer.value
+    if chosen == NONE_OPTION:
+        return False
+    probs = answer.probabilities or {}
+    if chosen in probs and probs:
+        try:
+            top = float(probs[chosen])
+            runner_up = max(
+                (float(v) for k, v in probs.items() if k != chosen),
+                default=0.0,
+            )
+        except (TypeError, ValueError):
+            return False
+        return (
+            top >= TEAM_AUTO_ATTACH_MIN_PROBABILITY
+            and (top - runner_up) >= TEAM_AUTO_ATTACH_MIN_MARGIN
+        )
+    if probs and chosen not in probs:
+        # Non-empty distribution that omits the chosen option contradicts it.
+        return False
+    if answer.confidence is not None:
+        return float(answer.confidence) >= TEAM_AUTO_ATTACH_MIN_PROBABILITY
+    return False
 
 
 def _top_probability(answer: Answer) -> float:
@@ -460,6 +525,8 @@ __all__ = [
     "NONE_OPTION_TEXT",
     "QUESTION_ID_PREFIX",
     "QUESTION_KIND_ORDER",
+    "TEAM_AUTO_ATTACH_MIN_MARGIN",
+    "TEAM_AUTO_ATTACH_MIN_PROBABILITY",
     "QuestionPlan",
     "Recommendation",
     "RecommendationRequest",
@@ -470,4 +537,5 @@ __all__ = [
     "max_recommendations",
     "option_id",
     "render_block",
+    "team_pick_auto_attach_confident",
 ]

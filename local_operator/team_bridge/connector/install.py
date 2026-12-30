@@ -289,6 +289,20 @@ def task_name() -> str:
     return f"{TASK_NAME}-{suffix}"
 
 
+def _task_identity(config_dir: Path) -> supervisors.TaskDaemonIdentity:
+    """Windows process identity for this store's connector receiver.
+
+    ``kill_tree=False`` matches ``KillMode=process`` in :func:`render_systemd`:
+    stopping the receiver must not kill detached session runtimes it spawned.
+    """
+
+    return supervisors.TaskDaemonIdentity(
+        module=MODULE,
+        config_dir=Path(config_dir),
+        kill_tree=False,
+    )
+
+
 def task_record_path(config_dir: Path) -> Path:
     """Our own copy of the task definition registered for ``config_dir``.
 
@@ -417,12 +431,18 @@ def _systemctl(*args: str) -> subprocess.CompletedProcess[str]:
 
 
 def _schtasks(*args: str) -> subprocess.CompletedProcess[str]:
-    """THE Windows test seam: every ``schtasks`` call goes through here.
+    """THE Windows test seam: every supervisor OS call on Windows goes through here.
 
     Passed as ``runner=`` to ``supervisors.create_task``/``delete_task``/
-    ``task_state`` so those shared helpers address Task Scheduler through it too.
+    ``task_state`` and to the shared ``stop_task``/``start_task`` helpers. Full
+    Windows tool argv (``powershell.exe`` / ``taskkill.exe``) runs directly,
+    while ``schtasks`` switches run through ``schtasks.exe`` -- so a test that
+    patches ``install._schtasks`` intercepts every external command and never
+    reaches real PowerShell, taskkill, or Task Scheduler on a Windows host.
     """
 
+    if args and str(args[0]).lower().endswith(".exe"):
+        return supervisors._run_windows_command(args, timeout=30)
     return supervisors.schtasks(*args, timeout=30)
 
 
@@ -850,6 +870,20 @@ def _install_task(config_dir: Path) -> ServiceOutcome:
         if registered and running is True:
             return ServiceOutcome(CODE_CURRENT)
         if registered:
+            if supervisors._on_windows():
+                started_windows = supervisors.start_task(
+                    task_name(),
+                    identity=_task_identity(Path(config_dir)),
+                    log_hint=str(log_path(config_dir)),
+                    runner=_schtasks,
+                )
+                if not started_windows.ok:
+                    return ServiceOutcome(
+                        CODE_FAILED,
+                        "the connector task is registered but could not be started: "
+                        f"{started_windows.detail[:200]}",
+                    )
+                return ServiceOutcome(CODE_REGISTERED)
             started = _schtasks(*supervisors.task_run_args(task_name()))
             if started.returncode != 0:
                 return ServiceOutcome(
@@ -878,6 +912,20 @@ def _install_task(config_dir: Path) -> ServiceOutcome:
     record.write_text(wanted, encoding="utf-8")
     # Existing instances were stopped BEFORE replacing their definition, so a
     # failed stop can never be mistaken for a successful upgrade.
+    if supervisors._on_windows():
+        started_windows = supervisors.start_task(
+            task_name(),
+            identity=_task_identity(Path(config_dir)),
+            log_hint=str(log_path(config_dir)),
+            runner=_schtasks,
+        )
+        if not started_windows.ok:
+            return ServiceOutcome(
+                CODE_FAILED,
+                "the connector task was registered but could not be started: "
+                f"{started_windows.detail[:200]}",
+            )
+        return ServiceOutcome(CODE_REGISTERED if current == wanted else CODE_INSTALLED)
     started = _schtasks(*supervisors.task_run_args(task_name()))
     if started.returncode != 0:
         return ServiceOutcome(
@@ -943,6 +991,23 @@ def _stop_task(config_dir: Path) -> ServiceOutcome | None:
     ``/End``, and a receiver parked before its lock. The ``running is True``
     verdict above is what keeps the ordinary case exact.
     """
+
+    if supervisors._on_windows():
+        # On Windows, verify the pythonw child is gone too: /End can return 0
+        # (or non-zero with a localized "not running" message) while the daemon
+        # process is still alive and holding connector.lock (#6084).
+        stopped_windows = supervisors.stop_task(
+            task_name(),
+            identity=_task_identity(Path(config_dir)),
+            runner=_schtasks,
+        )
+        if stopped_windows.ok:
+            return None
+        return ServiceOutcome(
+            CODE_FAILED,
+            "the receiver is still running and could not be stopped: "
+            f"{stopped_windows.detail[:200]}",
+        )
 
     registered, running, detail = supervisors.task_state(task_name(), runner=_schtasks)
     if registered and running is False:

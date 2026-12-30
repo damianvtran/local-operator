@@ -74,6 +74,9 @@ from local_operator.team_bridge.client import (
     SCREENING_TEMPLATE_V10,
     SCREENING_TEMPLATE_V10_PIN,
     SCREENING_TEMPLATE_V10_SHA256,
+    SCREENING_TEMPLATE_V15,
+    SCREENING_TEMPLATE_V15_PIN,
+    SCREENING_TEMPLATE_V15_SHA256,
     SCREENING_VERSION_FILES_V8,
     SCREENING_VERSION_FILES_V10,
     SCREENING_VERSION_IMAGES_V8,
@@ -87,6 +90,7 @@ from local_operator.team_bridge.client import (
     SCREENING_VERSION_V10,
     SCREENING_VERSION_V11,
     SCREENING_VERSION_V12,
+    SCREENING_VERSION_V15,
     TEXT_CAP_BYTES,
     VERSIONED_SCREENING_CAP_BYTES,
     TeamBridgeClient,
@@ -290,6 +294,16 @@ def test_v10_templates_match_frozen_eval_bytes_pins_and_registries() -> None:
             FROZEN_FILES_V10_SHA256,
             TEMPLATES_DIR / "bridge-screen-files-v10.txt",
         ),
+        (
+            SCREENING_VERSION_V15,
+            SCREENING_TEMPLATE_V15,
+            SCREENING_TEMPLATE_V15_SHA256,
+            SCREENING_TEMPLATE_V15_PIN,
+            tb_client.screening_template_v15_usable(),
+            4071,
+            "92cc21837240b6941ff73acbbf5f16cf1453f8b34ad7de2eabb46b456966a278",
+            TEMPLATES_DIR / "bridge-screen-v15.txt",
+        ),
     ]
     assert TEXT_CAP_BYTES == 2048
     assert VERSIONED_SCREENING_CAP_BYTES == 4096
@@ -313,6 +327,7 @@ def test_v10_templates_match_frozen_eval_bytes_pins_and_registries() -> None:
         assert not tb_client._screening_is_trusted(version, text)
 
     assert SCREENING_ADDRESSED_VERSIONS == (
+        SCREENING_VERSION_V15,
         SCREENING_VERSION_V12,
         SCREENING_VERSION_V11,
         SCREENING_VERSION_V10,

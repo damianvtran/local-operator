@@ -100,6 +100,7 @@ from local_operator.network.types import (
     PendingPairing,
     SecretState,
 )
+from local_operator.stat_cache import StatFileCache, clone_json
 
 FILE_MODE = 0o600
 
@@ -1091,6 +1092,21 @@ def require_secrets(network_id: str, root: Path | None = None) -> SecretState:
     return load_secrets(network_id, root)
 
 
+#: Stat-validated cache for network store JSON files so repeated reads
+#: (``list_networks``, ``load``, ``load_raw``) avoid redundant opens and
+#: ``json.loads`` calls while still reflecting atomic renames and in-place
+#: edits immediately.
+_JSON_FILE_CACHE: StatFileCache[dict[str, Any]] = StatFileCache(maxsize=512)
+
+
+def _load_json_dict(path: Path) -> dict[str, Any] | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
 def list_networks(root: Path | None = None) -> list[NetworkRecord]:
     """Every readable network record, quarantining (never deleting) the rest.
 
@@ -1101,16 +1117,41 @@ def list_networks(root: Path | None = None) -> list[NetworkRecord]:
     records: list[NetworkRecord] = []
     # A READ, so it creates nothing: a directory that is not there has no records,
     # which is the honest answer on a fresh install (see the module docstring).
-    for path in sorted(networks_dir(root).glob("*.json")):
-        if path.name.endswith(".secrets.json") or path.name.endswith(CORRUPT_SUFFIX):
+    directory = networks_dir(root)
+    try:
+        with os.scandir(directory) as it:
+            entries = sorted(
+                (
+                    entry
+                    for entry in it
+                    if entry.name.endswith(".json")
+                    and not entry.name.endswith(".secrets.json")
+                    and not entry.name.endswith(CORRUPT_SUFFIX)
+                ),
+                key=lambda entry: entry.name,
+            )
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+    for entry in entries:
+        path = Path(entry.path)
+        try:
+            st = entry.stat()
+        except OSError:
+            _JSON_FILE_CACHE.invalidate(path)
             continue
-        data = _read_json(path)
+        data = _JSON_FILE_CACHE.get_or_load(
+            path,
+            _load_json_dict,
+            copy_fn=clone_json,
+            stat_result=st,
+        )
         if data is None:
             _quarantine(path)
             continue
         try:
             records.append(NetworkRecord.from_json(data))
         except (TypeError, ValueError):
+            _JSON_FILE_CACHE.invalidate(path)
             _quarantine(path)
     return sorted(records, key=lambda record: (record.name, record.network_id))
 
@@ -1147,17 +1188,12 @@ def forget(network_id: str, root: Path | None = None) -> list[str]:
 
 
 def _read_json(path: Path) -> dict[str, Any] | None:
-    if not path.exists():
-        return None
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    return data if isinstance(data, dict) else None
+    return _JSON_FILE_CACHE.get_or_load(path, _load_json_dict, copy_fn=clone_json)
 
 
 def _quarantine(path: Path) -> None:
     """Move an unparsable record aside so the next run can still list the others."""
+    _JSON_FILE_CACHE.invalidate(path)
     target = path.with_name(path.name + CORRUPT_SUFFIX)
     try:
         os.replace(path, target)

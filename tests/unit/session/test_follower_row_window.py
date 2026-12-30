@@ -173,16 +173,35 @@ class _RowWork:
 
 
 def _validated_job_rows(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
-    """The job rows pydantic is asked to validate, captured from the real call."""
-    seen: list[dict[str, Any]] = []
-    original = FrontendSessionState.model_validate
+    """The job rows pydantic is asked to validate, captured from the real call.
 
-    def spy(payload: Any, **kwargs: Any) -> Any:
+    Captures both ``FrontendSessionState.model_validate({"jobs": ...})`` (mixed
+    deltas) and direct ``JobState.model_validate(row)`` (the jobs-only fast
+    path), without double-counting if ``FrontendSessionState.model_validate``
+    invokes ``JobState.model_validate`` internally.
+    """
+    seen: list[dict[str, Any]] = []
+    original_state = FrontendSessionState.model_validate
+    original_job = JobState.model_validate
+    in_state_validate = 0
+
+    def spy_state(payload: Any, **kwargs: Any) -> Any:
+        nonlocal in_state_validate
         if isinstance(payload, dict) and "jobs" in payload:
             seen.extend(payload["jobs"])
-        return original(payload, **kwargs)
+        in_state_validate += 1
+        try:
+            return original_state(payload, **kwargs)
+        finally:
+            in_state_validate -= 1
 
-    monkeypatch.setattr(FrontendSessionState, "model_validate", spy)
+    def spy_job(payload: Any, **kwargs: Any) -> Any:
+        if in_state_validate == 0 and isinstance(payload, dict):
+            seen.append(payload)
+        return original_job(payload, **kwargs)
+
+    monkeypatch.setattr(FrontendSessionState, "model_validate", spy_state)
+    monkeypatch.setattr(JobState, "model_validate", spy_job)
     return seen
 
 

@@ -296,11 +296,12 @@ async def test_desktop_receipts_uses_interactive_executor_when_provided(tmp_path
         return real_claim(*args, **kwargs)
 
     receipts._claim = spy_claim  # type: ignore[method-assign]
-    all_blocked = threading.Barrier(5)
+    bg_workers = executors.background._max_workers
+    all_blocked = threading.Barrier(bg_workers + 1)
     release = threading.Event()
     bg_futs = [
         executors.background.submit(lambda: (all_blocked.wait(5.0), release.wait(10.0)))
-        for _ in range(4)
+        for _ in range(bg_workers)
     ]
     try:
         await asyncio.to_thread(all_blocked.wait, 5.0)

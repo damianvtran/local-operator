@@ -633,3 +633,26 @@ async def test_a_slow_cold_build_is_building_by_default_and_ready_under_the_cold
     # Drain the build the default ask left running so no worker thread outlives the cell.
     task, _started = ti.start_refresh(default_root, SID)
     await task
+
+
+def test_soft_lru_enforces_byte_budget_and_idle_ttl(tmp_path, monkeypatch) -> None:
+    """_SOFT_LRU enforces both its byte budget and 120 s idle expiration."""
+    with tf._SOFT_GUARD:
+        tf._SOFT_LRU.clear()
+        tf._SOFT_USED.clear()
+        tf._SOFT_SIZES.clear()
+    monkeypatch.setattr(tf, "_SOFT_MAX_BYTES", 3000)
+
+    d1 = [doc("m1", 0, "alpha " * 300)]
+    d2 = [doc("m2", 0, "bravo " * 300)]
+    tf._build_hits(tmp_path, "s1", d1, "alphax", 5)
+    tf._build_hits(tmp_path, "s2", d2, "bravox", 5)
+    with tf._SOFT_GUARD:
+        assert sum(tf._SOFT_SIZES.values()) <= 3000
+        assert (str(tmp_path), "s2") in tf._SOFT_LRU
+        assert (str(tmp_path), "s1") not in tf._SOFT_LRU
+        last_used = max(tf._SOFT_USED.values())
+
+    dropped = tf.clear_soft_lru_if_idle(now=last_used + tf._SOFT_IDLE_S + 1.0)
+    assert dropped >= 1
+    assert len(tf._SOFT_LRU) == 0

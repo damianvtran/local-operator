@@ -30,6 +30,7 @@ if TYPE_CHECKING:
         ComputerHostUnreachable,
         ComputerPreDeliveryFailure,
         default_staged_companion_path,
+        discover_companion_path,
         release_session_lease_best_effort,
         verify_staged_companion,
     )
@@ -99,6 +100,10 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "default_staged_companion_path": (
         "local_operator.computer_use.backend",
         "default_staged_companion_path",
+    ),
+    "discover_companion_path": (
+        "local_operator.computer_use.backend",
+        "discover_companion_path",
     ),
     "release_session_lease_best_effort": (
         "local_operator.computer_use.backend",
@@ -200,6 +205,7 @@ __all__ = [
     "build_computer_tool",
     "canonical_computer_key",
     "default_staged_companion_path",
+    "discover_companion_path",
     "is_hard_denied_app",
     "is_hard_denied_node",
     "liveness",

@@ -10,6 +10,7 @@ output is scripted. Never use an operator session as the fixture.
 import asyncio
 import json
 import secrets
+from typing import Any
 
 import pytest
 
@@ -76,9 +77,11 @@ async def test_queued_answer_survives_an_oversized_display_sync(
         body = {"ask_id": ask_id, "answers": {"q1": ["A"]}}
         original_acquire = DesktopSessionBridge.acquire
 
-        async def display_dependent_acquire(bridge, *, read=False, control_only=False):
+        async def display_dependent_acquire(
+            bridge, *, read=False, control_only=False, **kwargs: Any
+        ):
             # Same pre-fix dependency: require canonical sync before /answers.
-            return await original_acquire(bridge, read=read)
+            return await original_acquire(bridge, read=read, **kwargs)
 
         with monkeypatch.context() as baseline:
             baseline.setattr(DesktopSessionBridge, "acquire", display_dependent_acquire)

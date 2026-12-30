@@ -51,6 +51,7 @@ from local_operator.team_bridge.client import (
     SCREENING_VERSION_V10,
     SCREENING_VERSION_V11,
     SCREENING_VERSION_V12,
+    SCREENING_VERSION_V15,
     TEXT_CAP_BYTES,
     VERSIONED_SCREENING_CAP_BYTES,
 )
@@ -234,6 +235,7 @@ def test_v12_template_bytes_pin_registries_and_eval_artifact() -> None:
     )
 
     assert SCREENING_ADDRESSED_VERSIONS == (
+        SCREENING_VERSION_V15,
         SCREENING_VERSION_V12,
         SCREENING_VERSION_V11,
         SCREENING_VERSION_V10,

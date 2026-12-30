@@ -37,7 +37,8 @@ import time
 import uuid
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Sequence
-from contextlib import closing
+from contextlib import closing, suppress
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypeGuard, TypeVar
 
@@ -1403,6 +1404,18 @@ _VERIFIED_INODES_LOCK = threading.Lock()
 #: ``schema_version``).
 _VERIFIED_INODES: OrderedDict[tuple[str, int, int], int] = OrderedDict()
 
+#: Bounded memo of whether ``completion_human`` exists on ``(inode_key, schema_version)``.
+#: Keying on both inode and ``PRAGMA schema_version`` guarantees automatic invalidation
+#: on file replacement, truncation, or any DDL migration while eliminating per-call
+#: ``sqlite_master`` reads inside :meth:`AttentionStore._states_on`.
+_COMPLETION_HUMAN_INDEX_MEMO: OrderedDict[tuple[tuple[str, int, int], int], bool] = OrderedDict()
+_COMPLETION_HUMAN_INDEX_MEMO_MAXSIZE = 64
+#: Bounded memo of whether ``supersede_log`` exists on ``(inode_key, schema_version)``.
+#: Keyed identically to :data:`_COMPLETION_HUMAN_INDEX_MEMO` so additive migrations
+#: or file replacements automatically invalidate without per-call ``sqlite_master`` reads.
+_SUPERSEDE_LOG_TABLE_MEMO: OrderedDict[tuple[tuple[str, int, int], int], bool] = OrderedDict()
+_SUPERSEDE_LOG_TABLE_MEMO_MAXSIZE = 64
+
 
 def _verified_inode_get(key: tuple[str, int, int]) -> int | None:
     with _VERIFIED_INODES_LOCK:
@@ -1423,6 +1436,316 @@ def _verified_inode_set(key: tuple[str, int, int], schema_version: int) -> None:
 def _verified_inode_discard(key: tuple[str, int, int]) -> None:
     with _VERIFIED_INODES_LOCK:
         _VERIFIED_INODES.pop(key, None)
+
+
+def _completion_human_index_get(key: tuple[str, int, int], schema_version: int) -> bool | None:
+    memo_key = (key, schema_version)
+    with _VERIFIED_INODES_LOCK:
+        present = _COMPLETION_HUMAN_INDEX_MEMO.get(memo_key)
+        if present is not None:
+            _COMPLETION_HUMAN_INDEX_MEMO.move_to_end(memo_key)
+        return present
+
+
+def _completion_human_index_set(
+    key: tuple[str, int, int], schema_version: int, present: bool
+) -> None:
+    memo_key = (key, schema_version)
+    with _VERIFIED_INODES_LOCK:
+        _COMPLETION_HUMAN_INDEX_MEMO[memo_key] = present
+        _COMPLETION_HUMAN_INDEX_MEMO.move_to_end(memo_key)
+        while len(_COMPLETION_HUMAN_INDEX_MEMO) > _COMPLETION_HUMAN_INDEX_MEMO_MAXSIZE:
+            _COMPLETION_HUMAN_INDEX_MEMO.popitem(last=False)
+
+
+def _supersede_log_table_get(key: tuple[str, int, int], schema_version: int) -> bool | None:
+    memo_key = (key, schema_version)
+    with _VERIFIED_INODES_LOCK:
+        present = _SUPERSEDE_LOG_TABLE_MEMO.get(memo_key)
+        if present is not None:
+            _SUPERSEDE_LOG_TABLE_MEMO.move_to_end(memo_key)
+        return present
+
+
+def _supersede_log_table_set(key: tuple[str, int, int], schema_version: int, present: bool) -> None:
+    memo_key = (key, schema_version)
+    with _VERIFIED_INODES_LOCK:
+        _SUPERSEDE_LOG_TABLE_MEMO[memo_key] = present
+        _SUPERSEDE_LOG_TABLE_MEMO.move_to_end(memo_key)
+        while len(_SUPERSEDE_LOG_TABLE_MEMO) > _SUPERSEDE_LOG_TABLE_MEMO_MAXSIZE:
+            _SUPERSEDE_LOG_TABLE_MEMO.popitem(last=False)
+
+
+_WRITE_GEN_LOCK = threading.Lock()
+_WRITE_GEN_MAXSIZE = 128
+#: Monotonic in-process write counter per ``(st_dev, st_ino)``, bumped after
+#: every committed write in :class:`AttentionStore` to pair with SQLite's
+#: ``PRAGMA data_version`` for snapshot cache validation. Keyed by inode pair
+#: rather than ``os.path.realpath`` so symlinks share one counter with zero
+#: extra ``lstat`` walks.
+_WRITE_GEN: OrderedDict[tuple[int, int], int] = OrderedDict()
+
+
+def _bump_write_gen(path: Path) -> None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return
+    key = (st.st_dev, st.st_ino)
+    with _WRITE_GEN_LOCK:
+        _WRITE_GEN[key] = _WRITE_GEN.get(key, 0) + 1
+        _WRITE_GEN.move_to_end(key)
+        while len(_WRITE_GEN) > _WRITE_GEN_MAXSIZE:
+            _WRITE_GEN.popitem(last=False)
+
+
+def _get_write_gen(inode_pair: tuple[int, int]) -> int:
+    with _WRITE_GEN_LOCK:
+        return _WRITE_GEN.get(inode_pair, 0)
+
+
+_SNAPSHOT_CACHE_LOCK = threading.Lock()
+#: Bounded LRU of closed-at-rest attention caches (one entry per DB path). No
+#: SQLite connection is held open between calls so WAL checkpoints cleanly
+#: remove ``-wal``/``-shm`` on writer close and tests leak zero file descriptors.
+_SNAPSHOT_CACHE_MAXSIZE = 16
+#: Bounded per-store identity LRU cap inside each :class:`_SnapshotCacheEntry`.
+#: Bounds heap and GC pressure on large stores (80k+ historical conversations)
+#: while comfortably holding active sidebar/mobile working sets (~2k ids).
+_SNAPSHOT_IDENTITY_MAXSIZE = 4096
+
+
+@dataclass(slots=True)
+class _SnapshotCacheEntry:
+    """Revision-validated per-identity attention cache for one store.
+
+    Validated on every read by ``(inode_pair, schema_version, revision)`` from
+    a real ``mode=ro`` ``BEGIN`` snapshot (never bare WAL ``mtime``/``size``).
+    When ``revision`` advances monotonically, only conversations touched by new
+    completions (``completions.sequence > old_max_seq``), supersede heals
+    (``supersede_log.seq > supersede_log_seq``), or updated acknowledgements
+    (``receipts.acknowledged`` diff over cached non-``None`` entries) are
+    evicted in place instead of flushing the whole working set. ``write_gen``
+    guards only against an older read clobbering a newer in-process write.
+
+    Caches ONLY identities actually queried at this revision (up to
+    :data:`_SNAPSHOT_IDENTITY_MAXSIZE`) via indexed ``_states_on`` lookups
+    rather than scanning the whole ``completions``/``receipts`` tables.
+    ``None`` caches a confirmed missing identity (no completion row at this
+    revision) so repeated polls over sessions without completions do zero
+    SQLite scans.
+    """
+
+    inode_pair: tuple[int, int]
+    schema_version: int
+    revision: tuple[int, int, int]
+    write_gen: int
+    supersede_log_seq: int
+    has_supersede_log: bool
+    states: OrderedDict[str, dict[str, Any] | None]
+    head_token: str = ""
+    states_gen: int = 0
+
+
+#: Bounded LRU keyed by ``os.path.abspath(path)`` (pure string key — zero
+#: ``os.path.realpath`` syscalls — with ``(st_dev, st_ino)`` validated on read).
+_SNAPSHOT_CACHE: OrderedDict[str, _SnapshotCacheEntry] = OrderedDict()
+
+
+def _lookup_from_entry(
+    entry: _SnapshotCacheEntry,
+    identities: list[str],
+) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    """Split ``identities`` against ``entry.states`` (caller holds ``_SNAPSHOT_CACHE_LOCK``)."""
+    hits: dict[str, dict[str, Any]] = {}
+    missing: list[str] = []
+    states = entry.states
+    for identity in identities:
+        if identity in states:
+            cached = states[identity]
+            states.move_to_end(identity)
+            if cached is not None:
+                hits[identity] = cached
+        else:
+            missing.append(identity)
+    return hits, missing
+
+
+def _advance_snapshot_cache(
+    path_key: str,
+    entry: _SnapshotCacheEntry,
+    inode_pair: tuple[int, int],
+    schema_version: int,
+    old_rev: tuple[int, int, int],
+    new_rev: tuple[int, int, int],
+    write_gen: int,
+    new_log_seq: int,
+    head_token: str,
+    dirty: set[str],
+    identities: list[str],
+    *,
+    snap_states_gen: int,
+    ack_checked_keys: set[str] | None,
+) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    """Atomically advance ``entry`` from ``old_rev`` to ``new_rev`` by evicting ``dirty``.
+
+    Collects any evicted state dicts and drops them AFTER releasing
+    ``_SNAPSHOT_CACHE_LOCK``. If another thread concurrently merged new keys
+    into ``entry.states`` while an ack diff was in flight, those unchecked
+    non-``None`` keys are also evicted so no stale receipt can survive.
+    """
+    evicted: list[Any] = []
+    with _SNAPSHOT_CACHE_LOCK:
+        existing = _SNAPSHOT_CACHE.get(path_key)
+        if existing is not None and existing is entry and existing.revision == old_rev:
+            states = existing.states
+            if ack_checked_keys is not None and existing.states_gen != snap_states_gen:
+                for key, val in states.items():
+                    if val is not None and key not in ack_checked_keys:
+                        dirty.add(key)
+            for key in dirty:
+                if key in states:
+                    removed = states.pop(key)
+                    if removed is not None:
+                        evicted.append(removed)
+            existing.revision = new_rev
+            existing.supersede_log_seq = new_log_seq
+            existing.head_token = head_token
+            if write_gen > existing.write_gen:
+                existing.write_gen = write_gen
+            _SNAPSHOT_CACHE.move_to_end(path_key)
+            hits, missing = _lookup_from_entry(existing, identities)
+        elif (
+            existing is not None
+            and existing.inode_pair == inode_pair
+            and existing.schema_version == schema_version
+            and existing.revision == new_rev
+            and existing.head_token == head_token
+        ):
+            _SNAPSHOT_CACHE.move_to_end(path_key)
+            hits, missing = _lookup_from_entry(existing, identities)
+        else:
+            hits, missing = {}, list(identities)
+    del evicted
+    return hits, missing
+
+
+def _merge_snapshot_cache(
+    path_key: str,
+    inode_pair: tuple[int, int],
+    schema_version: int,
+    revision: tuple[int, int, int],
+    write_gen: int,
+    fetched: dict[str, dict[str, Any] | None],
+    *,
+    has_supersede_log: bool = False,
+    supersede_log_seq: int = 0,
+    head_token: str = "",
+    replaced_rev: tuple[int, int, int] | None = None,
+    replaced_head_token: str | None = None,
+) -> None:
+    """Merge newly queried identities at the same revision or install a fresh entry.
+
+    Any replaced or evicted entries/dicts are collected in ``evicted`` and
+    dropped AFTER releasing ``_SNAPSHOT_CACHE_LOCK`` so ``dict_dealloc`` never
+    stalls concurrent lock waiters.
+    """
+    evicted: list[Any] = []
+    with _SNAPSHOT_CACHE_LOCK:
+        existing = _SNAPSHOT_CACHE.get(path_key)
+        same_db_replace = (
+            existing is not None
+            and replaced_rev is not None
+            and existing.revision == replaced_rev
+            and (replaced_head_token is None or existing.head_token == replaced_head_token)
+        )
+        if (
+            existing is not None
+            and existing.inode_pair == inode_pair
+            and existing.schema_version == schema_version
+            and existing.revision == revision
+            and existing.head_token == head_token
+        ):
+            states = existing.states
+            for key, value in fetched.items():
+                states[key] = value
+                states.move_to_end(key)
+            if fetched:
+                existing.states_gen += 1
+            if write_gen > existing.write_gen:
+                existing.write_gen = write_gen
+            while len(states) > _SNAPSHOT_IDENTITY_MAXSIZE:
+                evicted.append(states.popitem(last=False))
+            _SNAPSHOT_CACHE.move_to_end(path_key)
+        elif (
+            existing is not None
+            and existing.inode_pair == inode_pair
+            and existing.schema_version == schema_version
+            and not same_db_replace
+            and (
+                existing.write_gen > write_gen
+                or (
+                    existing.revision[0] >= revision[0]
+                    and existing.revision[1] >= revision[1]
+                    and existing.revision[2] >= revision[2]
+                    and (existing.revision != revision or existing.head_token == head_token)
+                )
+            )
+        ):
+            # A strictly newer write or newer revision already populated the
+            # cache; leave it intact rather than replacing it with an older read.
+            pass
+        else:
+            new_states: OrderedDict[str, dict[str, Any] | None] = OrderedDict()
+            if len(fetched) > _SNAPSHOT_IDENTITY_MAXSIZE:
+                for key, value in list(fetched.items())[-_SNAPSHOT_IDENTITY_MAXSIZE:]:
+                    new_states[key] = value
+            else:
+                new_states.update(fetched)
+            if existing is not None:
+                evicted.append(existing)
+            _SNAPSHOT_CACHE[path_key] = _SnapshotCacheEntry(
+                inode_pair=inode_pair,
+                schema_version=schema_version,
+                revision=revision,
+                write_gen=write_gen,
+                supersede_log_seq=supersede_log_seq,
+                has_supersede_log=has_supersede_log,
+                states=new_states,
+                head_token=head_token,
+            )
+            _SNAPSHOT_CACHE.move_to_end(path_key)
+            while len(_SNAPSHOT_CACHE) > _SNAPSHOT_CACHE_MAXSIZE:
+                evicted.append(_SNAPSHOT_CACHE.popitem(last=False))
+    del evicted
+
+
+def _drop_snapshot_cache_entry(path: Path) -> None:
+    path_key = os.path.abspath(os.fspath(path))
+    with _SNAPSHOT_CACHE_LOCK:
+        evicted = _SNAPSHOT_CACHE.pop(path_key, None)
+    del evicted
+
+
+def close_read_cache(path: Path | None = None) -> None:
+    """Drop cached attention snapshots (one store path or all)."""
+    if path is not None:
+        _drop_snapshot_cache_entry(path)
+        return
+    with _SNAPSHOT_CACHE_LOCK:
+        evicted = list(_SNAPSHOT_CACHE.values())
+        _SNAPSHOT_CACHE.clear()
+    del evicted
+
+
+def _copy_attention_state(state: dict[str, Any]) -> dict[str, Any]:
+    """Return a caller-isolated copy of one cached attention state row."""
+    copied = dict(state)
+    human_unread = copied["human_unread"]
+    if human_unread is not None:
+        copied["human_unread"] = dict(human_unread)
+    copied["revision"] = list(copied["revision"])
+    return copied
 
 
 class AttentionStore:
@@ -1468,6 +1791,12 @@ class AttentionStore:
             # failure between its creation and its return, not only on the ones
             # somebody could demonstrate.
             conn.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA temp_store=MEMORY")
+            conn.execute("PRAGMA cache_size=-8000")
+            # Deliberately omit PRAGMA mmap_size on short-lived connections:
+            # per-connect mmap/munmap kernel churn costs 2.67-22.41 ms vs
+            # ~1.14 ms without it on live attention.db.
             # Fast path for an already-verified, WAL-adopted inode: a single
             # header-page ``PRAGMA schema_version`` read confirms no DDL change
             # (or in-place table drop) occurred since verification and skips
@@ -1494,6 +1823,7 @@ class AttentionStore:
             # 771.5 ms blocked behind a sibling's write lock while doing
             # nothing. Now an established store validates with lock-free reads,
             # and only a create or an upgrade opens the transaction.
+            created_fresh = False
             if self._uninitialized(conn):
                 with conn:
                     conn.execute("BEGIN IMMEDIATE")
@@ -1505,9 +1835,15 @@ class AttentionStore:
                     # schema predates this one.
                     if self._uninitialized(conn):
                         self._create_schema(conn)
+                        created_fresh = True
                     else:
                         self._probe_existing_schema(conn)
                         self._apply_additive_migrations(conn)
+                if created_fresh:
+                    # On ext4/tmpfs, unlink + recreate can reuse the exact same
+                    # ``(st_dev, st_ino)`` and ``schema_version``; drop any
+                    # cached snapshot entry from the prior DB immediately.
+                    _drop_snapshot_cache_entry(self.path)
             else:
                 # Missing tables/columns in an established database are
                 # corruption, not permission to rebuild an empty watermark; the
@@ -1539,6 +1875,7 @@ class AttentionStore:
                     schema_version = int(conn.execute("PRAGMA schema_version").fetchone()[0])
                     if schema_version > 0:
                         _verified_inode_set(verified_key, schema_version)
+                        _completion_human_index_set(verified_key, schema_version, True)
             return conn
         except BaseException:
             conn.close()
@@ -1807,6 +2144,12 @@ class AttentionStore:
         # NIT-1): a connection that fails before its return is closed here.
         try:
             conn.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA temp_store=MEMORY")
+            conn.execute("PRAGMA cache_size=-8000")
+            # Deliberately omit PRAGMA mmap_size on short-lived connections:
+            # per-connect mmap/munmap kernel churn costs 2.67-22.41 ms vs
+            # ~1.14 ms without it on live attention.db.
         except BaseException:
             conn.close()
             raise
@@ -1828,6 +2171,10 @@ class AttentionStore:
         # snapshot projection as cold lists, streams and remote receipts.
         return AttentionStore._states_on(conn, [conversation], current_schema=True)[conversation]
 
+    def close(self) -> None:
+        """Drop any cached read-only attention snapshot held for this store."""
+        _drop_snapshot_cache_entry(self.path)
+
     def state_many(self, conversations: Iterable[str]) -> dict[str, dict[str, Any]]:
         """Read a whole frontend list on one connection and one consistent snapshot.
 
@@ -1843,7 +2190,10 @@ class AttentionStore:
         """
         identities = list(dict.fromkeys(conversations))
         states = self._no_completion_states(identities)
-        if not identities or not self.path.exists():
+        if not identities:
+            return states
+        if not self.path.exists():
+            _drop_snapshot_cache_entry(self.path)
             return states
         states.update(self._retry_read(lambda: self._state_many_once(identities)))
         return states
@@ -1882,6 +2232,7 @@ class AttentionStore:
         identities = list(dict.fromkeys(conversations))
         states = self._no_completion_states(identities)
         if not self.path.exists():
+            _drop_snapshot_cache_entry(self.path)
             return states, (0, 0, 0)
         found, revision = self._retry_read(lambda: self._state_many_and_revision_once(identities))
         states.update(found)
@@ -1908,27 +2259,343 @@ class AttentionStore:
             for identity in identities
         }
 
+    def _has_completion_human_index(
+        self,
+        conn: sqlite3.Connection,
+        inode_key: tuple[str, int, int] | None,
+        schema_version: int,
+    ) -> bool:
+        if inode_key is not None and schema_version > 0:
+            cached = _completion_human_index_get(inode_key, schema_version)
+            if cached is not None:
+                return cached
+        present = (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='index' AND name='completion_human'"
+            ).fetchone()
+            is not None
+        )
+        if inode_key is not None and schema_version > 0:
+            _completion_human_index_set(inode_key, schema_version, present)
+        return present
+
+    def _has_supersede_log_table(
+        self,
+        conn: sqlite3.Connection,
+        inode_key: tuple[str, int, int] | None,
+        schema_version: int,
+    ) -> bool:
+        if inode_key is not None and schema_version > 0:
+            cached = _supersede_log_table_get(inode_key, schema_version)
+            if cached is not None:
+                return cached
+        present = (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='supersede_log'"
+            ).fetchone()
+            is not None
+        )
+        if inode_key is not None and schema_version > 0:
+            _supersede_log_table_set(inode_key, schema_version, present)
+        return present
+
+    def _stat_inode_pair(self) -> tuple[int, int] | None:
+        """Return ``(st_dev, st_ino)`` with one ``os.stat`` and zero ``realpath`` walks."""
+        try:
+            st = os.stat(self.path)
+        except OSError:
+            return None
+        return (st.st_dev, st.st_ino)
+
+    def _cached_read_once(
+        self,
+        *,
+        identities: list[str] | None,
+        need_revision: bool,
+    ) -> tuple[dict[str, dict[str, Any]], tuple[int, int, int] | None]:
+        """Serve ``state_many`` / ``revision`` via an incremental per-identity cache.
+
+        Opens ONE short-lived ``mode=ro`` connection per call (closed at rest so
+        SQLite WAL checkpoints cleanly remove sidecars and zero FDs linger),
+        checks ``(inode_pair, schema_version, revision)`` inside one ``BEGIN``
+        snapshot, incrementally evicts only dirty conversations when the
+        revision advances monotonically, and queries ONLY dirty/uncached
+        ``missing_ids`` via indexed :meth:`_states_on` lookups.
+        """
+        inode_pair = self._stat_inode_pair()
+        if inode_pair is None:
+            _drop_snapshot_cache_entry(self.path)
+            return {}, ((0, 0, 0) if need_revision else None)
+
+        path_key = os.path.abspath(os.fspath(self.path))
+        inode_memo_key = (path_key, inode_pair[0], inode_pair[1])
+        # Capture write_gen BEFORE opening the SQLite snapshot so any concurrent
+        # in-process write that commits after our BEGIN strictly exceeds this
+        # generation and cannot be clobbered by our later cache merge.
+        write_gen = _get_write_gen(inode_pair)
+
+        cached_hits: dict[str, dict[str, Any]] = {}
+        missing_ids: list[str] = []
+        found: dict[str, dict[str, Any]] = {}
+        fetched: dict[str, dict[str, Any] | None] | None = None
+        schema_version = 0
+        revision: tuple[int, int, int] = (0, 0, 0)
+        head_token = ""
+        has_supersede_log = False
+        supersede_log_seq = 0
+        replaced_rev: tuple[int, int, int] | None = None
+        replaced_head_token: str | None = None
+
+        try:
+            with closing(self._connect_read_only()) as conn:
+                conn.execute("BEGIN")
+                schema_version = int(conn.execute("PRAGMA schema_version").fetchone()[0])
+                if (
+                    schema_version == 0
+                    and conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone() is None
+                ):
+                    _drop_snapshot_cache_entry(self.path)
+                    return {}, ((0, 0, 0) if need_revision else None)
+                revision = self._revision_on(conn)
+                if not identities:
+                    return {}, (revision if need_revision else None)
+
+                # Rightmost-leaf PK seek for the newest completion token; stays
+                # immutable whenever ``max_seq`` is unchanged (supersede heals
+                # update in place by ``WHERE token=?`` and compaction preserves
+                # ``MAX(sequence)``), so a mismatch detects silent same-inode
+                # external DB rebuilds even when ``(inode_pair, schema_version,
+                # revision)`` collide on ext4/tmpfs.
+                head_row = conn.execute(
+                    "SELECT COALESCE((SELECT token FROM completions "
+                    "ORDER BY sequence DESC LIMIT 1), '')"
+                ).fetchone()
+                head_token = str(head_row[0]) if head_row is not None else ""
+
+                new_max_seq, new_sum_ack, new_supersedes = revision
+                entry_ref: _SnapshotCacheEntry | None = None
+                old_rev: tuple[int, int, int] = (0, 0, 0)
+                old_log_seq = 0
+                old_has_log = False
+                snap_states_gen = 0
+                cached_acks: list[tuple[str, int]] = []
+                mode = "full_flush"
+
+                with _SNAPSHOT_CACHE_LOCK:
+                    existing = _SNAPSHOT_CACHE.get(path_key)
+                    if (
+                        existing is not None
+                        and existing.inode_pair == inode_pair
+                        and existing.schema_version == schema_version
+                    ):
+                        if existing.revision == revision:
+                            if existing.head_token == head_token:
+                                _SNAPSHOT_CACHE.move_to_end(path_key)
+                                cached_hits, missing_ids = _lookup_from_entry(existing, identities)
+                                mode = "hit"
+                            else:
+                                replaced_rev = existing.revision
+                                replaced_head_token = existing.head_token
+                                mode = "full_flush"
+                        elif (
+                            new_max_seq >= existing.revision[0]
+                            and new_sum_ack >= existing.revision[1]
+                            and new_supersedes >= existing.revision[2]
+                            and (
+                                new_max_seq > existing.revision[0]
+                                or existing.head_token == head_token
+                            )
+                        ):
+                            entry_ref = existing
+                            old_rev = existing.revision
+                            old_log_seq = existing.supersede_log_seq
+                            old_has_log = existing.has_supersede_log
+                            snap_states_gen = existing.states_gen
+                            if new_sum_ack > old_rev[1]:
+                                cached_acks = [
+                                    (conv, int(state["revision"][1]))
+                                    for conv, state in existing.states.items()
+                                    if state is not None
+                                ]
+                            mode = "delta"
+                        else:
+                            # A revision component decreased or ``head_token``
+                            # changed at the same ``max_seq`` (external rebuild/
+                            # reset): fail safe with a full flush.
+                            replaced_rev = existing.revision
+                            replaced_head_token = existing.head_token
+                            mode = "full_flush"
+
+                if mode == "delta" and entry_ref is not None:
+                    dirty: set[str] = set()
+                    new_log_seq = old_log_seq
+                    delta_ok = True
+
+                    if new_max_seq > old_rev[0]:
+                        for row in conn.execute(
+                            "SELECT DISTINCT conversation FROM completions WHERE sequence > ?",
+                            (old_rev[0],),
+                        ):
+                            dirty.add(row[0])
+
+                    if new_supersedes > old_rev[2]:
+                        delta_supersedes = new_supersedes - old_rev[2]
+                        if not old_has_log or delta_supersedes > _SUPERSEDE_LOG_RETENTION:
+                            delta_ok = False
+                        else:
+                            bounds = conn.execute(
+                                "SELECT MIN(seq), MAX(seq) FROM supersede_log"
+                            ).fetchone()
+                            min_seq = None if bounds is None else bounds[0]
+                            max_seq = None if bounds is None else bounds[1]
+                            if min_seq is None or max_seq is None or min_seq > old_log_seq + 1:
+                                delta_ok = False
+                            else:
+                                log_rows = conn.execute(
+                                    "SELECT conversation FROM supersede_log WHERE seq > ?",
+                                    (old_log_seq,),
+                                ).fetchall()
+                                if len(log_rows) < delta_supersedes:
+                                    delta_ok = False
+                                else:
+                                    for log_row in log_rows:
+                                        dirty.add(log_row[0])
+                                    new_log_seq = int(max_seq)
+
+                    ack_checked_keys: set[str] | None = None
+                    if delta_ok and new_sum_ack > old_rev[1]:
+                        ack_checked_keys = {conv for conv, _ in cached_acks}
+                        check_acks = [(conv, ack) for conv, ack in cached_acks if conv not in dirty]
+                        if check_acks:
+                            live_acks: dict[str, int] = {}
+                            for start in range(0, len(check_acks), 500):
+                                chunk = [conv for conv, _ in check_acks[start : start + 500]]
+                                placeholders = ",".join("?" for _ in chunk)
+                                for ack_row in conn.execute(
+                                    f"SELECT conversation, acknowledged FROM receipts "
+                                    f"WHERE conversation IN ({placeholders})",
+                                    chunk,
+                                ):
+                                    live_acks[ack_row[0]] = int(ack_row[1])
+                            for conv, cached_ack in check_acks:
+                                if live_acks.get(conv, 0) != cached_ack:
+                                    dirty.add(conv)
+
+                    if delta_ok:
+                        has_supersede_log = old_has_log
+                        supersede_log_seq = new_log_seq
+                        cached_hits, missing_ids = _advance_snapshot_cache(
+                            path_key,
+                            entry_ref,
+                            inode_pair,
+                            schema_version,
+                            old_rev,
+                            revision,
+                            write_gen,
+                            new_log_seq,
+                            head_token,
+                            dirty,
+                            identities,
+                            snap_states_gen=snap_states_gen,
+                            ack_checked_keys=ack_checked_keys,
+                        )
+                    else:
+                        mode = "full_flush"
+
+                if mode == "full_flush":
+                    has_supersede_log = self._has_supersede_log_table(
+                        conn, inode_memo_key, schema_version
+                    )
+                    supersede_log_seq = (
+                        int(
+                            conn.execute(
+                                "SELECT COALESCE(MAX(seq), 0) FROM supersede_log"
+                            ).fetchone()[0]
+                        )
+                        if has_supersede_log
+                        else 0
+                    )
+                    cached_hits = {}
+                    missing_ids = list(identities)
+
+                if missing_ids:
+                    has_human = self._has_completion_human_index(
+                        conn, inode_memo_key, schema_version
+                    )
+                    found = self._states_on(conn, missing_ids, has_human_index=has_human)
+                    fetched = {identity: found.get(identity) for identity in missing_ids}
+        except sqlite3.Error:
+            _drop_snapshot_cache_entry(self.path)
+            raise
+
+        if fetched is not None:
+            _merge_snapshot_cache(
+                path_key,
+                inode_pair,
+                schema_version,
+                revision,
+                write_gen,
+                fetched,
+                has_supersede_log=has_supersede_log,
+                supersede_log_seq=supersede_log_seq,
+                head_token=head_token,
+                replaced_rev=replaced_rev,
+                replaced_head_token=replaced_head_token,
+            )
+        result: dict[str, dict[str, Any]] = {}
+        for identity, state in cached_hits.items():
+            result[identity] = _copy_attention_state(state)
+        for identity, state in found.items():
+            result[identity] = _copy_attention_state(state)
+        return result, (revision if need_revision else None)
+
     def _state_many_once(self, identities: list[str]) -> dict[str, dict[str, Any]]:
-        """One attempt at :meth:`state_many`'s snapshot, on its own connection."""
-        with closing(self._connect_read_only()) as conn:
-            conn.execute("BEGIN")
-            if self._uninitialized(conn):
-                return {}
-            return self._states_on(conn, identities)
+        """One attempt at :meth:`state_many`'s snapshot, reusing the per-identity cache."""
+        found, _ = self._cached_read_once(identities=identities, need_revision=False)
+        return found
 
     def _state_many_and_revision_once(
         self, identities: list[str]
     ) -> tuple[dict[str, dict[str, Any]], tuple[int, int, int]]:
-        """One attempt at the paired read, on its own single connection."""
-        with closing(self._connect_read_only()) as conn:
-            conn.execute("BEGIN")
-            if self._uninitialized(conn):
-                return {}, (0, 0, 0)
-            return self._states_on(conn, identities), self._revision_on(conn)
+        """One attempt at the paired read, reusing the per-identity cache."""
+        found, revision = self._cached_read_once(identities=identities, need_revision=True)
+        return found, (revision if revision is not None else (0, 0, 0))
+
+    @staticmethod
+    def _row_to_state(row: sqlite3.Row, *, indexed: bool) -> dict[str, Any]:
+        return {
+            "conversation_id": row["conversation"],
+            "completion_token": row["token"],
+            "anchor_id": row["anchor"],
+            "kind": row["kind"],
+            "reason": _optional_column(row, "reason"),
+            "cause": _optional_column(row, "cause"),
+            "notify": _optional_flag(row, "notify", default=True),
+            # ADR 0009 routing facts (push worker, desktop banner).
+            "origin": _optional_column(row, "origin"),
+            "needs_user": _optional_flag(row, "needs_user", default=False),
+            "human_unread": (
+                {
+                    "sequence": row["h_sequence"],
+                    "completion_token": row["h_token"],
+                    "anchor_id": row["h_anchor"],
+                    "kind": row["h_kind"],
+                    "at_ms": row["h_at"],
+                }
+                if indexed and (row["h_sequence"] or 0) > row["acknowledged"]
+                else None
+            ),
+            "unseen": row["sequence"] > row["acknowledged"],
+            "revision": [row["sequence"], row["acknowledged"]],
+        }
 
     @staticmethod
     def _states_on(
-        conn: sqlite3.Connection, identities: list[str], *, current_schema: bool = False
+        conn: sqlite3.Connection,
+        identities: list[str],
+        *,
+        current_schema: bool = False,
+        has_human_index: bool | None = None,
     ) -> dict[str, dict[str, Any]]:
         """The latest state per identity, ON THE CALLER'S CONNECTION.
 
@@ -1939,13 +2606,17 @@ class AttentionStore:
         """
         # A read-only opener cannot migrate a pre-field database. Absence of
         # evidence there is *not* permission to guess from notify or origin.
-        indexed = (
-            current_schema
-            or conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='index' AND name='completion_human'"
-            ).fetchone()
-            is not None
-        )
+        if current_schema:
+            indexed = True
+        elif has_human_index is not None:
+            indexed = has_human_index
+        else:
+            indexed = (
+                conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='index' AND name='completion_human'"
+                ).fetchone()
+                is not None
+            )
         fields = (
             ",h.sequence AS h_sequence,h.token AS h_token,h.anchor AS h_anchor,"
             "h.kind AS h_kind,h.human_at_ms AS h_at"
@@ -1971,31 +2642,7 @@ class AttentionStore:
                 chunk,
             )
             for row in rows:
-                found[row["conversation"]] = {
-                    "conversation_id": row["conversation"],
-                    "completion_token": row["token"],
-                    "anchor_id": row["anchor"],
-                    "kind": row["kind"],
-                    "reason": _optional_column(row, "reason"),
-                    "cause": _optional_column(row, "cause"),
-                    "notify": _optional_flag(row, "notify", default=True),
-                    # ADR 0009 routing facts (push worker, desktop banner).
-                    "origin": _optional_column(row, "origin"),
-                    "needs_user": _optional_flag(row, "needs_user", default=False),
-                    "human_unread": (
-                        {
-                            "sequence": row["h_sequence"],
-                            "completion_token": row["h_token"],
-                            "anchor_id": row["h_anchor"],
-                            "kind": row["h_kind"],
-                            "at_ms": row["h_at"],
-                        }
-                        if indexed and (row["h_sequence"] or 0) > row["acknowledged"]
-                        else None
-                    ),
-                    "unseen": row["sequence"] > row["acknowledged"],
-                    "revision": [row["sequence"], row["acknowledged"]],
-                }
+                found[row["conversation"]] = AttentionStore._row_to_state(row, indexed=indexed)
         return found
 
     def state(self, conversation: str) -> dict[str, Any]:
@@ -2443,6 +3090,86 @@ class AttentionStore:
             )
         )
 
+    #: Newest completion sequences always retained during history compaction so
+    #: ``published_since`` delta cursors and in-flight delivery/ack claims never
+    #: lose rows.
+    _COMPACTION_KEEP_TAIL = 5000
+    #: Trigger opportunistic compaction once every N newly inserted sequences.
+    _COMPACTION_TRIGGER_STRIDE = 2000
+
+    @staticmethod
+    def _compact_completions_on(
+        conn: sqlite3.Connection, *, keep_tail_sequences: int = _COMPACTION_KEEP_TAIL
+    ) -> int:
+        """Delete superseded historical rows from ``completions`` while preserving all heads.
+
+        Preserves:
+        * the latest sequence per conversation (broad unread / ``revision`` head),
+        * the latest ``human_at_ms > 0`` sequence per conversation (``human_unread`` head),
+        * the newest ``keep_tail_sequences`` rows overall (``published_since`` cursors).
+        """
+        keep = max(0, int(keep_tail_sequences))
+        cutoff_row = (
+            conn.execute(
+                "SELECT sequence FROM completions ORDER BY sequence DESC LIMIT 1 OFFSET ?",
+                (keep - 1,),
+            ).fetchone()
+            if keep > 0
+            else None
+        )
+        if keep > 0 and cutoff_row is None:
+            return 0
+        if cutoff_row is not None:
+            cursor = conn.execute(
+                "DELETE FROM completions "
+                "WHERE sequence < ? "
+                "AND sequence NOT IN ("
+                "  SELECT MAX(sequence) FROM completions GROUP BY conversation"
+                ") "
+                "AND sequence NOT IN ("
+                "  SELECT MAX(sequence) FROM completions "
+                "  WHERE human_at_ms > 0 GROUP BY conversation"
+                ")",
+                (int(cutoff_row[0]),),
+            )
+        else:
+            cursor = conn.execute(
+                "DELETE FROM completions "
+                "WHERE sequence NOT IN ("
+                "  SELECT MAX(sequence) FROM completions GROUP BY conversation"
+                ") "
+                "AND sequence NOT IN ("
+                "  SELECT MAX(sequence) FROM completions "
+                "  WHERE human_at_ms > 0 GROUP BY conversation"
+                ")"
+            )
+        return int(cursor.rowcount or 0)
+
+    def compact_completions(self, *, keep_tail_sequences: int = _COMPACTION_KEEP_TAIL) -> int:
+        """Compact superseded historical ``completions`` rows and passively checkpoint WAL.
+
+        Returns the number of deleted historical rows. Preserves the latest
+        sequence per conversation, the latest ``human_at_ms > 0`` sequence per
+        conversation, and the newest ``keep_tail_sequences`` rows overall.
+        """
+        if not self.path.exists():
+            return 0
+
+        def _once() -> int:
+            with closing(self._connect()) as conn:
+                with conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    deleted = self._compact_completions_on(
+                        conn, keep_tail_sequences=keep_tail_sequences
+                    )
+                if deleted > 0:
+                    _bump_write_gen(self.path)
+                    with suppress(sqlite3.Error):
+                        conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                return deleted
+
+        return self._retry_write(_once)
+
     def _publish_outcome(
         self,
         conversation: str,
@@ -2459,90 +3186,113 @@ class AttentionStore:
         human_at_ms: int = 0,
     ) -> dict[str, Any]:
         """One attempt at :meth:`publish`'s transaction, on its own connection."""
-        with closing(self._connect()) as conn, conn:
-            conn.execute("BEGIN IMMEDIATE")
-            if (
-                baseline_seen is not None
-                and conn.execute(
-                    "SELECT 1 FROM completions WHERE conversation=? LIMIT 1", (conversation,)
+        should_compact = False
+        with closing(self._connect()) as conn:
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                if (
+                    baseline_seen is not None
+                    and conn.execute(
+                        "SELECT 1 FROM completions WHERE conversation=? LIMIT 1", (conversation,)
+                    ).fetchone()
+                ):
+                    return self._state(conn, conversation)
+                existing = conn.execute(
+                    "SELECT conversation, anchor, kind, human_at_ms FROM completions WHERE token=?",
+                    (token,),
                 ).fetchone()
-            ):
-                return self._state(conn, conversation)
-            existing = conn.execute(
-                "SELECT conversation, anchor, kind, human_at_ms FROM completions WHERE token=?",
-                (token,),
-            ).fetchone()
-            # A real failure uses the SAME synthetic anchor and kind as a
-            # mid-turn bootstrap error. A first positive stamp distinguishes
-            # that correction from a replay; never demote it on stale import.
-            repair_error = (
-                existing is not None
-                and kind == "error"
-                and anchor == provisional_anchor(token)
-                and human_at_ms > 0
-                and not existing[3]
-            )
-            if existing and (tuple(existing)[:3] != (conversation, anchor, kind) or repair_error):
-                if not _supersedes_provisional(existing, conversation, token, anchor):
-                    raise ValueError("completion token belongs to another outcome")
-                conn.execute(
-                    "UPDATE completions SET anchor=?, kind=?, reason=?, cause=?, notify=?, "
-                    "origin=?, needs_user=?, human_at_ms=? WHERE token=?",
-                    (
-                        anchor,
-                        kind,
-                        reason,
-                        cause,
-                        int(bool(notify)),
-                        origin,
-                        int(bool(needs_user)),
-                        human_at_ms,
-                        token,
-                    ),
+                # A real failure uses the SAME synthetic anchor and kind as a
+                # mid-turn bootstrap error. A first positive stamp distinguishes
+                # that correction from a replay; never demote it on stale import.
+                repair_error = (
+                    existing is not None
+                    and kind == "error"
+                    and anchor == provisional_anchor(token)
+                    and human_at_ms > 0
+                    and not existing[3]
                 )
-                # Inside the SAME transaction as the UPDATE: a reader must
-                # never observe a healed row whose change the detector has not
-                # yet counted, or it would cache the new state under the old
-                # revision and then ignore the next real change.
-                conn.execute(_BUMP_SUPERSEDES)
-                # ...and WHICH record moved, inside the same transaction and for
-                # the same reason: a reader must never observe a healed row whose
-                # identity has not been counted yet, or it would cache the healed
-                # state under the old revision and then ignore the next change.
-                conn.execute(_APPEND_SUPERSEDE, (conversation,))
-                conn.execute(_PRUNE_SUPERSEDE_LOG, (_SUPERSEDE_LOG_RETENTION,))
-            # An ignored INSERT still writes sqlite_sequence. A carried reply
-            # can legitimately replay twice (bootstrap, then the next turn);
-            # its already-landed token must not consume another sequence.
-            if existing is not None:
-                return self._state(conn, conversation)
-            conn.execute(
-                "INSERT OR IGNORE INTO completions"
-                "(conversation,token,anchor,kind,reason,cause,notify,origin,needs_user,"
-                "human_at_ms) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?)",
-                (
-                    conversation,
-                    token,
-                    anchor,
-                    kind,
-                    reason,
-                    cause,
-                    int(bool(notify)),
-                    origin,
-                    int(bool(needs_user)),
-                    human_at_ms,
-                ),
-            )
-            if baseline_seen:
-                sequence = conn.execute(
-                    "SELECT sequence FROM completions WHERE token=?", (token,)
-                ).fetchone()[0]
-                conn.execute(
-                    "INSERT OR IGNORE INTO receipts(conversation,acknowledged) VALUES(?,?)",
-                    (conversation, sequence),
-                )
-            return self._state(conn, conversation)
+                if existing and (
+                    tuple(existing)[:3] != (conversation, anchor, kind) or repair_error
+                ):
+                    if not _supersedes_provisional(existing, conversation, token, anchor):
+                        raise ValueError("completion token belongs to another outcome")
+                    conn.execute(
+                        "UPDATE completions SET anchor=?, kind=?, reason=?, cause=?, notify=?, "
+                        "origin=?, needs_user=?, human_at_ms=? WHERE token=?",
+                        (
+                            anchor,
+                            kind,
+                            reason,
+                            cause,
+                            int(bool(notify)),
+                            origin,
+                            int(bool(needs_user)),
+                            human_at_ms,
+                            token,
+                        ),
+                    )
+                    # Inside the SAME transaction as the UPDATE: a reader must
+                    # never observe a healed row whose change the detector has not
+                    # yet counted, or it would cache the new state under the old
+                    # revision and then ignore the next real change.
+                    conn.execute(_BUMP_SUPERSEDES)
+                    # ...and WHICH record moved, inside the same transaction and for
+                    # the same reason: a reader must never observe a healed row whose
+                    # identity has not been counted yet, or it would cache the healed
+                    # state under the old revision and then ignore the next change.
+                    conn.execute(_APPEND_SUPERSEDE, (conversation,))
+                    conn.execute(_PRUNE_SUPERSEDE_LOG, (_SUPERSEDE_LOG_RETENTION,))
+                # An ignored INSERT still writes sqlite_sequence. A carried reply
+                # can legitimately replay twice (bootstrap, then the next turn);
+                # its already-landed token must not consume another sequence.
+                if existing is not None:
+                    result_state = self._state(conn, conversation)
+                else:
+                    cursor = conn.execute(
+                        "INSERT OR IGNORE INTO completions"
+                        "(conversation,token,anchor,kind,reason,cause,notify,origin,needs_user,"
+                        "human_at_ms) "
+                        "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                        (
+                            conversation,
+                            token,
+                            anchor,
+                            kind,
+                            reason,
+                            cause,
+                            int(bool(notify)),
+                            origin,
+                            int(bool(needs_user)),
+                            human_at_ms,
+                        ),
+                    )
+                    if (
+                        cursor.rowcount
+                        and cursor.lastrowid
+                        and cursor.lastrowid % self._COMPACTION_TRIGGER_STRIDE == 0
+                    ):
+                        should_compact = True
+                    if baseline_seen:
+                        sequence = conn.execute(
+                            "SELECT sequence FROM completions WHERE token=?", (token,)
+                        ).fetchone()[0]
+                        conn.execute(
+                            "INSERT OR IGNORE INTO receipts(conversation,acknowledged) VALUES(?,?)",
+                            (conversation, sequence),
+                        )
+                    result_state = self._state(conn, conversation)
+            _bump_write_gen(self.path)
+            if should_compact:
+                # Best-effort opportunistic compaction AFTER the publish commits
+                # so contention or an error here can never abort a completion write.
+                with suppress(sqlite3.Error):
+                    with conn:
+                        conn.execute("BEGIN IMMEDIATE")
+                        deleted = self._compact_completions_on(conn)
+                    if deleted > 0:
+                        _bump_write_gen(self.path)
+                        conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+            return result_state
 
     def revision(self) -> tuple[int, int, int]:
         """Cheap process-independent change detector for existing polling loops.
@@ -2563,16 +3313,14 @@ class AttentionStore:
         rather than a bare ``OperationalError`` if every attempt meets the lock.
         """
         if not self.path.exists():
+            _drop_snapshot_cache_entry(self.path)
             return (0, 0, 0)
         return self._retry_read(self._revision_once)
 
     def _revision_once(self) -> tuple[int, int, int]:
-        """One attempt at :meth:`revision`'s counters, on its own connection."""
-        with closing(self._connect_read_only()) as conn:
-            conn.execute("BEGIN")
-            if self._uninitialized(conn):
-                return (0, 0, 0)
-            return self._revision_on(conn)
+        """One attempt at :meth:`revision`'s counters, reusing the cached RO snapshot."""
+        _, revision = self._cached_read_once(identities=None, need_revision=True)
+        return revision if revision is not None else (0, 0, 0)
 
     def _revision_on(self, conn: sqlite3.Connection) -> tuple[int, int, int]:
         """The three counters, ON THE CALLER'S CONNECTION.
@@ -2634,9 +3382,12 @@ class AttentionStore:
 
     def _acknowledge_once(self, conversation: str, token: str, *, human: bool) -> dict[str, Any]:
         """One attempt at :meth:`acknowledge`'s transaction, on its own connection."""
-        with closing(self._connect()) as conn, conn:
-            conn.execute("BEGIN IMMEDIATE")
-            return self._read_through(conn, conversation, token, human=human)
+        with closing(self._connect()) as conn:
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                state = self._read_through(conn, conversation, token, human=human)
+            _bump_write_gen(self.path)
+            return state
 
     @staticmethod
     def _read_through(
@@ -2762,23 +3513,25 @@ class AttentionStore:
             }
             for conversation, token, *_ in items
         ]
-        with closing(self._connect()) as conn, conn:
-            conn.execute("BEGIN IMMEDIATE")
-            for result, item in zip(results, items):
-                token = result["completion_token"]
-                if not isinstance(token, str) or len(token) != 36:
-                    continue
-                conversation = result["conversation_id"]
-                try:
-                    result["state"] = self._read_through(
-                        conn, conversation, token, human=len(item) == 3 and item[2] is True
-                    )
-                except SupersededCompletionToken:
-                    result["status"] = "superseded"
-                except ValueError:
-                    continue  # Unknown or foreign token; no receipt was written.
-                else:
-                    result["status"] = "read"
+        with closing(self._connect()) as conn:
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                for result, item in zip(results, items):
+                    token = result["completion_token"]
+                    if not isinstance(token, str) or len(token) != 36:
+                        continue
+                    conversation = result["conversation_id"]
+                    try:
+                        result["state"] = self._read_through(
+                            conn, conversation, token, human=len(item) == 3 and item[2] is True
+                        )
+                    except SupersededCompletionToken:
+                        result["status"] = "superseded"
+                    except ValueError:
+                        continue  # Unknown or foreign token; no receipt was written.
+                    else:
+                        result["status"] = "read"
+            _bump_write_gen(self.path)
         return results
 
     def claim_delivery(self, conversation: str, token: str, backend: str) -> bool:
@@ -2836,30 +3589,32 @@ class AttentionStore:
 
     def _claim_delivery_once(self, conversation: str, token: str, backend: str) -> bool:
         """One attempt at :meth:`claim_delivery`'s arbitration, on its own connection."""
-        with closing(self._connect()) as conn, conn:
-            conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute(
-                "SELECT sequence FROM completions WHERE conversation=? AND token=?",
-                (conversation, token),
-            ).fetchone()
-            if row is None:
-                # An unknown token is never invented into the watermark: a
-                # caller racing a store that was cleared behind it must not be
-                # able to write a sequence no completion ever had.
-                return False
-            sequence = int(row[0])
-            current = conn.execute(
-                "SELECT delivered FROM deliveries WHERE conversation=?", (conversation,)
-            ).fetchone()
-            if current is not None and int(current[0]) >= sequence:
-                return False
-            conn.execute(
-                "INSERT INTO deliveries(conversation,delivered,delivered_at,backend) "
-                "VALUES(?,?,?,?) ON CONFLICT(conversation) DO UPDATE SET "
-                "delivered=MAX(deliveries.delivered,excluded.delivered), "
-                "delivered_at=excluded.delivered_at, backend=excluded.backend",
-                (conversation, sequence, time.time(), backend),
-            )
+        with closing(self._connect()) as conn:
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT sequence FROM completions WHERE conversation=? AND token=?",
+                    (conversation, token),
+                ).fetchone()
+                if row is None:
+                    # An unknown token is never invented into the watermark: a
+                    # caller racing a store that was cleared behind it must not be
+                    # able to write a sequence no completion ever had.
+                    return False
+                sequence = int(row[0])
+                current = conn.execute(
+                    "SELECT delivered FROM deliveries WHERE conversation=?", (conversation,)
+                ).fetchone()
+                if current is not None and int(current[0]) >= sequence:
+                    return False
+                conn.execute(
+                    "INSERT INTO deliveries(conversation,delivered,delivered_at,backend) "
+                    "VALUES(?,?,?,?) ON CONFLICT(conversation) DO UPDATE SET "
+                    "delivered=MAX(deliveries.delivered,excluded.delivered), "
+                    "delivered_at=excluded.delivered_at, backend=excluded.backend",
+                    (conversation, sequence, time.time(), backend),
+                )
+            _bump_write_gen(self.path)
             # MAX on conflict mirrors `acknowledge` exactly, so reordered
             # writes converge upward instead of regressing the watermark.
             return True
@@ -2891,18 +3646,22 @@ class AttentionStore:
 
     def _release_delivery_once(self, conversation: str, token: str) -> bool:
         """One attempt at :meth:`release_delivery`'s compare-and-swap."""
-        with closing(self._connect()) as conn, conn:
-            conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute(
-                "SELECT sequence FROM completions WHERE conversation=? AND token=?",
-                (conversation, token),
-            ).fetchone()
-            if row is None:
-                return False
-            sequence = int(row[0])
-            cursor = conn.execute(
-                "UPDATE deliveries SET delivered=?, delivered_at=?, backend='released' "
-                "WHERE conversation=? AND delivered=?",
-                (sequence - 1, time.time(), conversation, sequence),
-            )
-            return cursor.rowcount > 0
+        with closing(self._connect()) as conn:
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT sequence FROM completions WHERE conversation=? AND token=?",
+                    (conversation, token),
+                ).fetchone()
+                if row is None:
+                    return False
+                sequence = int(row[0])
+                cursor = conn.execute(
+                    "UPDATE deliveries SET delivered=?, delivered_at=?, backend='released' "
+                    "WHERE conversation=? AND delivered=?",
+                    (sequence - 1, time.time(), conversation, sequence),
+                )
+                released = cursor.rowcount > 0
+            if released:
+                _bump_write_gen(self.path)
+            return released

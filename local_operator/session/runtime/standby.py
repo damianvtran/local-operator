@@ -708,10 +708,15 @@ DECLINE_RETIRE_N = 3
 SLOT_RETRY_S = 30.0
 ROOT_PROBE_S = 60.0
 
-#: How often the supervisor wakes between fills. The same thread detects a
-#: spare's death, so this bounds how much of a replacement's budget is detection
-#: (0.25 s against a warm of seconds).
+#: How often the supervisor wakes while filling or warming a spare. Once the
+#: pool is full and every spare is READY, it relaxes to :data:`STEADY_TICK_S`
+#: (``_NUDGE`` still wakes it immediately on adoption, engage, or shutdown).
 SUPERVISOR_TICK_S = 0.25
+_DEFAULT_SUPERVISOR_TICK_S = SUPERVISOR_TICK_S
+
+#: Calm liveness cadence once the spare pool is full and every spare is READY
+#: (or warming is parked/disabled), eliminating unnecessary 4 Hz GIL wakeups.
+STEADY_TICK_S = 5.0
 
 #: Spares each console keeps in hand, per slot. The daemon keeps TWO: its spare is
 #: the desktop first-send budget, and a second new chat must not land in the
@@ -760,12 +765,24 @@ def _supervisor_main() -> None:
 
 def _supervisor_wait() -> float:
     """Seconds until the supervisor should run again."""
+    # Honor tests that lower ``SUPERVISOR_TICK_S`` below its default so fast
+    # test rigs never wait out the production steady cadence.
+    steady = (
+        SUPERVISOR_TICK_S
+        if SUPERVISOR_TICK_S < _DEFAULT_SUPERVISOR_TICK_S
+        else max(SUPERVISOR_TICK_S, STEADY_TICK_S)
+    )
+    if not _WARMING[0] or disabled():
+        return steady
     with _LOCK:
         pool_short = len(_POOL) < _depth_for(_ROLE[0])
+        any_warming = any(not w.ready for w in _POOL)
         due = _NEXT_AT[0] - _now()
     if pool_short:
         return max(0.0, min(SUPERVISOR_TICK_S, due))
-    return SUPERVISOR_TICK_S
+    if any_warming:
+        return SUPERVISOR_TICK_S
+    return steady
 
 
 def _supervise_once() -> None:
@@ -966,12 +983,16 @@ def note_spare_gone(spare: "_Standby", reason: str, *, terminate: bool = False) 
         with _LOCK:
             _ATTEMPTS[0] = 0
             _NEXT_AT[0] = _now()
+        if _WARMING[0] and not disabled():
+            _NUDGE.set()
         logger.info("standby adopted; a replacement is scheduled")
         return
     if not retry_class:
         with _LOCK:
             _ATTEMPTS[0] = 0
             _NEXT_AT[0] = _now()
+        if _WARMING[0] and not disabled():
+            _NUDGE.set()
         logger.info("standby gone (%s) after %.1fs; replacing now", reason, life)
         return
     delay = _note_attempt_failure(reason)

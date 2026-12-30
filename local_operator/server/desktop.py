@@ -609,7 +609,7 @@ def standalone_write_admitted(request: Request, allowed: frozenset[str]) -> bool
     return origin.strip().lower() in request_own_origins(request)
 
 
-def require_desktop(request: Request) -> None:
+async def require_desktop(request: Request) -> None:
     """Open the desktop plane to this request, or raise the refusal.
 
     Written on :func:`desktop_posture`, so an accepted claim opens every route
@@ -617,6 +617,10 @@ def require_desktop(request: Request) -> None:
     allowlist check and the ``Sec-Fetch-Site`` distinction are unchanged: a
     claim adds its caller's origin to the allowlist, it does not remove the
     requirement to be on it.
+
+    Declared ``async def`` so FastAPI resolves ``Depends(require_desktop)``
+    directly on the event loop instead of hopping onto AnyIO's worker
+    threadpool on every HTTP request (all checks here are pure in-memory).
     """
     posture = desktop_posture()
     if not posture.enabled:

@@ -171,11 +171,11 @@ def _computer_companion_lines() -> list[str]:
         ComputerHostClient,
         ComputerHostError,
         ComputerHostUnreachable,
-        default_staged_companion_path,
+        discover_companion_path,
     )
 
     lines: list[str] = ["", f"Local Operator Computer ({computer_state.BUNDLE_ID}):"]
-    staged = default_staged_companion_path()
+    staged = discover_companion_path()
     staged_state = "installed" if staged.exists() else "not installed"
     lines.append(f"  Staged bundle: {staged} ({staged_state})")
 
@@ -192,12 +192,10 @@ def _computer_companion_lines() -> list[str]:
 
         try:
             live = asyncio.run(_fetch_live())
+            from local_operator.computer_use.protocol import format_permissions
+
             perms = live.permissions
-            lines.append(
-                f"  Permissions: accessibility={perms.accessibility}, "
-                f"screen_recording={perms.screen_recording}, "
-                f"microphone={perms.microphone}, input={perms.input}"
-            )
+            lines.append(f"  Permissions: {format_permissions(perms)}")
             lines.append(
                 f"  Capture tier: {live.capture_tier}, "
                 f"listening: {'on' if live.listening else 'off'}"
@@ -206,10 +204,14 @@ def _computer_companion_lines() -> list[str]:
             lines.append("  Permissions: host record present, live /status unreachable")
     else:
         lines.append("  Companion host: not running")
-        lines.append(
-            "  Permissions: unavailable while companion is stopped "
-            "(run 'lop permissions wizard')"
+        # The drag-to-Settings wizard exists only on macOS; elsewhere the live
+        # permission status comes from a running companion.
+        start_hint = (
+            "run 'lop permissions wizard'"
+            if sys.platform == "darwin"
+            else "start it with 'lop computer start'"
         )
+        lines.append(f"  Permissions: unavailable while companion is stopped ({start_hint})")
     return lines
 
 

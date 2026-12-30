@@ -476,6 +476,20 @@ def task_record_path() -> Path:
     return config_dir() / "browser-bridge-task.xml"
 
 
+def _task_identity(port: int | None = None) -> supervisors.TaskDaemonIdentity:
+    """Windows process identity for the browser bridge daemon."""
+    resolved_port = (
+        port
+        if port is not None
+        else supervisors.task_port_from_record(task_record_path(), DEFAULT_PORT)
+    )
+    return supervisors.TaskDaemonIdentity(
+        module="local_operator.browser_bridge.daemon",
+        port=resolved_port,
+        kill_tree=True,
+    )
+
+
 def _supervisor() -> str | None:
     """``"launchctl"``, ``"systemctl"``, ``"schtasks"``, or ``None``.
 
@@ -1018,14 +1032,16 @@ def install(port: int = DEFAULT_PORT, *, dry_run: bool = False) -> dict[str, obj
                     "steps": steps,
                     "error": f"schtasks could not register the task: {detail}",
                 }
-            started = supervisors.schtasks(*supervisors.task_run_args(task_name()))
-            if started.returncode:
+            started = supervisors.start_task(
+                task_name(), identity=_task_identity(port), log_hint=str(log_path())
+            )
+            if not started.ok:
                 return {
                     "ok": False,
                     "steps": steps,
                     "error": (
                         "the task was registered but could not be started: "
-                        f"{((started.stderr or started.stdout) or '').strip()[:300]}"
+                        f"{started.detail[:300]}"
                     ),
                 }
         steps.append(f"registered the scheduled task ({task_name()})")
@@ -1334,7 +1350,18 @@ def uninstall(*, purge: bool = False, dry_run: bool = False) -> dict[str, object
             steps.append("removed the systemd user service")
     elif supervisor == "schtasks":
         if not dry_run:
-            deleted, detail = supervisors.delete_task(task_name())
+            # /Delete alone never interrupts a running task, and /End alone only
+            # stops cmd.exe: stop_task terminates the daemon child and waits for
+            # it before deregistering (#6084).
+            stopped = supervisors.stop_task(
+                task_name(),
+                identity=_task_identity(),
+                log_hint=str(log_path()),
+            )
+            if stopped.ok:
+                deleted, detail = supervisors.delete_task(task_name())
+            else:
+                deleted, detail = False, stopped.detail
             task_record_path().unlink(missing_ok=True)
             if not deleted:
                 ok = False
@@ -1414,22 +1441,15 @@ def service_action(action: str) -> dict[str, object]:
     unit = SYSTEMD_UNIT if adopted else systemd_unit()
     if supervisor == "schtasks":
         name = task_name()
-        if action in ("stop", "restart"):
-            # `/End` on a task that is not running exits non-zero, which for a
-            # stop is the state the caller asked for; only an unregistered task
-            # is a real failure, and its stderr says which it was.
-            ended = supervisors.schtasks(*supervisors.task_end_args(name))
-            if ended.returncode:
-                detail = ((ended.stderr or ended.stdout) or "").strip()
-                if "running" not in detail.lower():
-                    return {"ok": False, "error": detail[:300]}
-        if action in ("start", "restart"):
-            started = supervisors.schtasks(*supervisors.task_run_args(name))
-            return {
-                "ok": started.returncode == 0,
-                "error": ((started.stderr or started.stdout) or "").strip()[:300],
-            }
-        return {"ok": True, "error": ""}
+        identity = _task_identity()
+        hint = str(log_path())
+        if action == "restart":
+            outcome = supervisors.restart_task(name, identity=identity, log_hint=hint)
+        elif action == "stop":
+            outcome = supervisors.stop_task(name, identity=identity, log_hint=hint)
+        else:
+            outcome = supervisors.start_task(name, identity=identity, log_hint=hint)
+        return {"ok": outcome.ok, "error": "" if outcome.ok else outcome.detail}
     result = _systemctl_user(action, unit)
     if result.returncode and action in ("start", "restart") and systemd_path().exists():
         _systemctl_user("daemon-reload")

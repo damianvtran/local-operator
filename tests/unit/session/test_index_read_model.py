@@ -12,8 +12,10 @@ import asyncio
 import dataclasses
 import json
 import os
+import sqlite3
 import threading
 import time
+from contextlib import closing
 from pathlib import Path
 from typing import Any, cast
 
@@ -910,6 +912,80 @@ async def test_a_busy_session_keeps_deferring_without_churn(tmp_path, monkeypatc
         assert len(rm._TIMERS) == 1
     finally:
         ti._IN_FLIGHT.pop(key, None)
+
+
+@pytest.mark.asyncio
+async def test_publish_when_idle_defers_during_paint_hold_and_publishes_after_release(
+    tmp_path, monkeypatch
+):
+    """Background ``read-model-<sid>`` defers while any young paint hold is active."""
+    _journal(tmp_path)
+    index = ti.refresh_index(tmp_path, SID)
+    assert index is not None
+    rm.reset_for_tests()
+    monkeypatch.setattr(rm, "_MATERIALIZE_IDLE_S", 0.05)
+
+    built: list[str] = []
+    real_publish = rm.publish
+
+    def spy(root, sid, idx):
+        built.append(sid)
+        return real_publish(root, sid, idx)
+
+    monkeypatch.setattr(rm, "publish", spy)
+
+    release_hold = ti.hold_paint(tmp_path, "other-session")
+    try:
+        rm.schedule_materialize(tmp_path, SID, index)
+        await asyncio.sleep(0.18)
+        assert built == [], "materialization must defer while a paint hold is active"
+        assert rm._PENDING and rm._TIMERS
+    finally:
+        release_hold()
+
+    # Once the paint hold clears, the re-armed timer fires and publishes cleanly.
+    deadline = time.monotonic() + 3.0
+    while not built and time.monotonic() < deadline:
+        await asyncio.sleep(0.02)
+    assert built == [SID]
+    deadline = time.monotonic() + 3.0
+    while rm.header(tmp_path, SID).state != "ready" and time.monotonic() < deadline:
+        await asyncio.sleep(0.02)
+    assert rm.header(tmp_path, SID).state == "ready"
+
+
+def test_exec_chunked_yields_cooperatively_on_multi_chunk_builds(monkeypatch):
+    """``_exec_chunked`` sleeps briefly between full chunks only (0 sleeps for single-chunk)."""
+    sleeps: list[float] = []
+    yields: list[int] = []
+    monkeypatch.setattr(rm.time, "sleep", lambda s: sleeps.append(s))
+
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.execute("CREATE TABLE t(x INTEGER)")
+        # Single chunk (< chunk_size): zero sleeps, zero yields.
+        rm._exec_chunked(
+            db,
+            "INSERT INTO t VALUES (?)",
+            [(1,), (2,)],
+            lambda: yields.append(1),
+            chunk_size=4,
+        )
+        assert sleeps == []
+        assert yields == []
+        assert db.execute("SELECT COUNT(*) FROM t").fetchone()[0] == 2
+
+        # Multi-chunk (5 rows at chunk_size=2 -> 2 full chunks + 1 tail): yields + sleeps twice.
+        rm._exec_chunked(
+            db,
+            "INSERT INTO t VALUES (?)",
+            [(3,), (4,), (5,), (6,), (7,)],
+            lambda: yields.append(1),
+            chunk_size=2,
+        )
+        assert len(sleeps) == 2
+        assert sleeps == [rm._CHUNK_YIELD_S, rm._CHUNK_YIELD_S]
+        assert len(yields) >= 2
+        assert db.execute("SELECT COUNT(*) FROM t").fetchone()[0] == 7
 
 
 def test_collection_keeps_the_referenced_token(publication):

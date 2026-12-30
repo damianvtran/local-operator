@@ -421,7 +421,9 @@ async def test_list_sessions_route_bounds_slow_cloud_work(
         truncated = False
         next_cursor = None
         cursor_missing = False
-        counts: dict[str, int] = {}
+        # CRUDResponse[SessionList] validates counts as ScopeCounts | None, so the
+        # stub answers the absent-census default rather than an empty dict.
+        counts: Any = None
 
     class _Host:
         async def list(self, *args: Any, **kwargs: Any) -> Any:
@@ -475,8 +477,9 @@ async def test_list_sessions_route_bounds_slow_cloud_work(
     t0 = time.monotonic()
     resp = await ds.list_sessions(**kwargs)
     assert time.monotonic() - t0 < 3.5
-    body1 = resp.model_dump()
-    payload1 = body1.get("result", body1)
+    # The route now returns the pre-encoded CRUDResponse JSON (main's
+    # run_interactive path), not a CRUDResponse object.
+    payload1 = json.loads(bytes(resp.body))["result"]
     assert payload1["sessions"] == []
 
     # 2) Login True but list_sync hangs past 3s -> local rows + degraded flag.
@@ -491,7 +494,6 @@ async def test_list_sessions_route_bounds_slow_cloud_work(
     t1 = time.monotonic()
     resp2 = await ds.list_sessions(**kwargs)
     assert time.monotonic() - t1 < 4.5
-    body2 = resp2.model_dump()
-    payload = body2.get("result", body2)
+    payload = json.loads(bytes(resp2.body))["result"]
     assert payload["sessions"] == []
     assert "cloud_listing" in payload["degraded"]

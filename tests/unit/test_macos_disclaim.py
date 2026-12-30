@@ -18,10 +18,13 @@ import errno
 import json
 import logging
 import os
+import select
 import shlex
 import signal
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -755,3 +758,160 @@ def test_the_ancestor_walk_reads_the_kernel_and_falls_back_whole(
         assert tables == [1]
     finally:
         macos_disclaim._walk_cache.clear()
+
+
+@DARWIN_ONLY
+def test_disclaimed_wait_uses_kqueue_with_zero_sleep_and_zero_fd_leak(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``wait(timeout=None)`` and ``wait(timeout=0.05)`` use kqueue with 0 ``time.sleep`` calls."""
+    if macos_disclaim._fallback_reason() is not None:
+        pytest.skip("responsibility disclaim unavailable on this host")
+
+    real_sleep = time.sleep
+    test_tid = threading.get_ident()
+    sleeps: list[float] = []
+    polling_calls = 0
+
+    def _spy_sleep(seconds: float) -> None:
+        if threading.get_ident() == test_tid:
+            sleeps.append(seconds)
+            return
+        real_sleep(seconds)
+
+    real_wait_polling = DisclaimedProcess._wait_polling
+
+    def _spy_wait_polling(self: DisclaimedProcess, *args: Any, **kwargs: Any) -> int:
+        nonlocal polling_calls
+        polling_calls += 1
+        return real_wait_polling(self, *args, **kwargs)
+
+    def _open_fds() -> int:
+        return len(os.listdir("/dev/fd"))
+
+    fds_before = _open_fds()
+    with open(tmp_path / "kqueue_wait.log", "wb") as handle:
+        proc = spawn_disclaimed(
+            ["/bin/sh", "-c", "sleep 0.08; exit 7"], stdout=handle, stderr=handle
+        )
+    try:
+        assert isinstance(proc, DisclaimedProcess)
+        with monkeypatch.context() as mp:
+            mp.setattr(macos_disclaim.time, "sleep", _spy_sleep)
+            mp.setattr(DisclaimedProcess, "_wait_polling", _spy_wait_polling)
+            assert proc.wait(timeout=None) == 7
+            assert proc.poll() == 7
+        assert sleeps == [], f"kqueue wait must not poll via time.sleep: {sleeps}"
+        assert polling_calls == 0, "kqueue wait must not fall back to _wait_polling"
+    finally:
+        proc.kill()
+
+    with open(tmp_path / "kqueue_timeout.log", "wb") as handle:
+        sleeper = spawn_disclaimed(["/bin/sleep", "30"], stdout=handle, stderr=handle)
+    try:
+        assert isinstance(sleeper, DisclaimedProcess)
+        with monkeypatch.context() as mp:
+            mp.setattr(macos_disclaim.time, "sleep", _spy_sleep)
+            mp.setattr(DisclaimedProcess, "_wait_polling", _spy_wait_polling)
+            started = time.monotonic()
+            with pytest.raises(subprocess.TimeoutExpired):
+                sleeper.wait(timeout=0.05)
+            elapsed = time.monotonic() - started
+            assert 0.03 <= elapsed < 1.5, f"unexpected timeout elapsed: {elapsed:.3f}s"
+            assert sleeps == [], f"kqueue timed wait must not poll via time.sleep: {sleeps}"
+            assert polling_calls == 0, "kqueue timed wait must not fall back to _wait_polling"
+        sleeper.kill()
+        assert sleeper.wait(timeout=5.0) == -9
+    finally:
+        sleeper.kill()
+
+    assert _open_fds() == fds_before, "kqueue fd leaked across DisclaimedProcess.wait()"
+
+
+@DARWIN_ONLY
+def test_disclaimed_wait_concurrent_poll_never_deadlocks(tmp_path: Path) -> None:
+    """A reaper parked in ``wait(None)`` and a main thread calling ``poll()`` converge cleanly."""
+    if macos_disclaim._fallback_reason() is not None:
+        pytest.skip("responsibility disclaim unavailable on this host")
+
+    with open(tmp_path / "concurrent.log", "wb") as handle:
+        proc = spawn_disclaimed(
+            ["/bin/sh", "-c", "sleep 0.08; exit 3"], stdout=handle, stderr=handle
+        )
+    assert isinstance(proc, DisclaimedProcess)
+    result: list[int] = []
+    error: list[BaseException] = []
+
+    def _reap() -> None:
+        try:
+            result.append(proc.wait(timeout=None))
+        except BaseException as exc:  # noqa: BLE001
+            error.append(exc)
+
+    reaper = threading.Thread(target=_reap, daemon=True)
+    reaper.start()
+    try:
+        deadline = time.monotonic() + 5.0
+        polled: int | None = None
+        while polled is None and time.monotonic() < deadline:
+            polled = proc.poll()
+            if polled is None:
+                time.sleep(0.005)
+        reaper.join(timeout=5.0)
+        assert not reaper.is_alive(), "wait() deadlocked alongside concurrent poll()"
+        assert error == []
+        assert polled == 3
+        assert result == [3]
+    finally:
+        proc.kill()
+
+
+def test_disclaimed_wait_handles_esrch_already_exited_and_no_kqueue_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ESRCH during kqueue registration reaps cleanly; missing kqueue falls back to polling."""
+    # 1. ESRCH on kqueue registration (child exited between fast-path and register).
+    calls = {"reap": 0, "closed": 0}
+    proc = DisclaimedProcess(99999, ["fake"])
+
+    def fake_reap() -> int | None:
+        calls["reap"] += 1
+        if calls["reap"] >= 2:
+            proc.returncode = 42
+            return 42
+        return None
+
+    class FakeKqueue:
+        def control(self, changelist: Any, max_events: int, timeout: Any = None) -> list[Any]:
+            raise OSError(errno.ESRCH, "No such process")
+
+        def close(self) -> None:
+            calls["closed"] += 1
+
+    monkeypatch.setattr(proc, "_reap_when_exited", fake_reap)
+    monkeypatch.setattr(select, "kqueue", FakeKqueue, raising=False)
+    monkeypatch.setattr(select, "kevent", lambda *a, **k: object(), raising=False)
+    monkeypatch.setattr(select, "KQ_FILTER_PROC", -5, raising=False)
+    monkeypatch.setattr(select, "KQ_EV_ADD", 1, raising=False)
+    monkeypatch.setattr(select, "KQ_EV_ONESHOT", 16, raising=False)
+    monkeypatch.setattr(select, "KQ_NOTE_EXIT", 0x80000000, raising=False)
+
+    assert proc.wait(timeout=None) == 42
+    assert calls["closed"] == 1
+
+    # 2. Fallback when select.kqueue is absent.
+    proc2 = DisclaimedProcess(99998, ["fake2"])
+    reap_n = {"n": 0}
+
+    def fake_reap2() -> int | None:
+        reap_n["n"] += 1
+        if reap_n["n"] >= 3:
+            proc2.returncode = 0
+            return 0
+        return None
+
+    monkeypatch.setattr(proc2, "_reap_when_exited", fake_reap2)
+    monkeypatch.setattr(select, "kqueue", None, raising=False)
+    monkeypatch.setattr(macos_disclaim.time, "sleep", lambda _s: None)
+    assert proc2.wait(timeout=None) == 0
+    assert reap_n["n"] == 3

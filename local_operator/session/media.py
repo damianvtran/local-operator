@@ -620,8 +620,19 @@ def resolve_inline_image(
     :data:`INLINE_IMAGE_TYPES`. Refusals return ``INLINE_IMAGE_MISSING`` (or
     ``INLINE_IMAGE_TOO_LARGE`` over the byte cap); the HTTP route maps them to
     statuses so missing and forbidden paths are indistinguishable on the wire.
+
+    One carve-out sits inside the config dir, before the denylist: a pinned
+    `image_grid` store file (``<config_dir>/inline-images/<digest>.<ext>``,
+    published at transcript-write time by
+    :func:`local_operator.session.inline_image_store.pin_inline_image`) is
+    accepted when the written leaf is not a symlink, its ``realpath`` sits
+    directly in the store (a symlinked parent alias resolving into the store is
+    fine), it names its own sha256 prefix, and it passes the same regular-file,
+    suffix and size checks. See :func:`_resolve_pinned_inline_image`.
     """
+    from local_operator import paths
     from local_operator.scratchpad import scratchpad_root
+    from local_operator.session.inline_image_store import INLINE_IMAGES_DIRNAME
     from local_operator.supplements import denylist
 
     # HTTP `/inline-image` route filesystem/path-safety guard: its explicit BMP
@@ -662,6 +673,7 @@ def resolve_inline_image(
         return INLINE_IMAGE_MISSING
 
     own_pad = scratchpad_root(directory)
+    store_dir = paths.config_dir() / INLINE_IMAGES_DIRNAME
     home = str(Path.home())
     allowed_roots = [
         Path(os.path.realpath(root))
@@ -669,6 +681,7 @@ def resolve_inline_image(
             cwd,
             home,
             str(own_pad) if own_pad is not None else "",
+            str(store_dir),
             tempfile.gettempdir(),
             "/tmp",
             "/var/tmp",
@@ -681,6 +694,15 @@ def resolve_inline_image(
     suffix = resolved.suffix.lower()
     if suffix not in INLINE_IMAGE_TYPES or Path(s).suffix.lower() not in INLINE_IMAGE_TYPES:
         return INLINE_IMAGE_MISSING
+
+    # The pinned `image_grid` store is the ONE accepted path inside the config
+    # dir: digest-verified regular files whose written leaf is not a symlink and
+    # whose realpath sits directly in the store, published by
+    # `inline_image_store.pin_inline_image`. Everything else under the config
+    # dir falls through to the denylist below and stays refused.
+    pinned = _resolve_pinned_inline_image(store_dir, expanded, resolved)
+    if pinned is not None:
+        return pinned
 
     if denylist.is_sensitive_for_supplements(
         str(resolved),
@@ -713,6 +735,75 @@ def resolve_inline_image(
     return SessionMedia(
         INLINE_IMAGE_TYPES[suffix],
         hashlib.sha256(data).hexdigest(),
+        len(data),
+        data=data,
+        fingerprint=fingerprint,
+    )
+
+
+def _resolve_pinned_inline_image(
+    store_dir: Path, expanded: str, resolved: Path
+) -> SessionMedia | str | None:
+    """Digest-verified read of one pinned `image_grid` store file, else ``None``.
+
+    Resolver-local carve-out for :func:`resolve_inline_image`: ``None`` means
+    "not the pinned-store case" and the caller continues with the existing
+    policy (allowed roots, suffix, denylist), which refuses every other file
+    under the config dir. A file whose realpath sits in the store but fails a
+    check also returns ``None`` so the denylist answers it like any other
+    config-dir path.
+
+    Accepted only when ALL hold:
+
+    * the written path is not itself a symlink (a symlink pointing into the
+      store must not borrow its acceptance) and its ``realpath`` sits directly
+      in ``<config_dir>/inline-images`` (no subdirectory);
+    * the resolved filename is ``<32 lowercase hex>.<lowercase ext>`` (see
+      :data:`PINNED_IMAGE_NAME`) with ``.<ext>`` in :data:`INLINE_IMAGE_TYPES`;
+    * it is an existing regular non-empty file within
+      :data:`INLINE_IMAGE_MAX_BYTES`; and
+    * the sha256 of its bytes, truncated to 32 hex chars, equals the name's
+      digest — immutable content-addressed bytes are the whole point, so a
+      same-named file with different content is refused, never served.
+    """
+    from local_operator.session.inline_image_store import PINNED_IMAGE_NAME
+
+    try:
+        if os.path.islink(expanded):
+            return None
+        if resolved.parent != Path(os.path.realpath(store_dir)):
+            return None
+    except (OSError, ValueError):
+        return None
+    match = PINNED_IMAGE_NAME.fullmatch(resolved.name)
+    if match is None:
+        return None
+    digest_prefix, _, ext = resolved.name.partition(".")
+    suffix = f".{ext}"
+    if suffix not in INLINE_IMAGE_TYPES:
+        return None
+    try:
+        if not resolved.is_file():
+            return None
+        before = resolved.stat()
+        if before.st_size <= 0:
+            return INLINE_IMAGE_MISSING
+        if before.st_size > INLINE_IMAGE_MAX_BYTES:
+            return INLINE_IMAGE_TOO_LARGE
+        fingerprint = (before.st_ino, before.st_size, before.st_mtime_ns)
+        data = resolved.read_bytes()
+    except OSError:
+        return None
+    if not data:
+        return INLINE_IMAGE_MISSING
+    if len(data) > INLINE_IMAGE_MAX_BYTES:
+        return INLINE_IMAGE_TOO_LARGE
+    full_digest = hashlib.sha256(data).hexdigest()
+    if full_digest[: len(digest_prefix)] != digest_prefix:
+        return None
+    return SessionMedia(
+        INLINE_IMAGE_TYPES[suffix],
+        full_digest,
         len(data),
         data=data,
         fingerprint=fingerprint,

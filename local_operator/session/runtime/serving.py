@@ -55,6 +55,7 @@ from typing import (
 from local_operator.asks.surfaces import UNVERIFIED as UNVERIFIED_SURFACE
 from local_operator.buildwatch import UpdateLock
 from local_operator.buildwatch import wake_within_window as _wake_within_window
+from local_operator.harness.approval import ACCOUNT_PROFILE_GATE
 from local_operator.harness.approval import AUTO_MODE_EFFECT as _AUTO_MODE_EFFECT
 from local_operator.harness.approval import (
     GATE_TIMEOUT_CUSTOM_TYPE as _GATE_TIMEOUT_CUSTOM_TYPE,
@@ -74,6 +75,10 @@ from local_operator.harness.approval import (
 )
 from local_operator.harness.approval import transition_authority
 from local_operator.harness.jobs import TRAJECTORY_SEQ_KEY
+from local_operator.harness.profile_gate_context import (
+    current_gate_proposal_ids,
+    note_explicit_gate_denial,
+)
 from local_operator.harness.rows import user_row_text
 from local_operator.harness.types import (
     AgentEndEvent,
@@ -812,6 +817,51 @@ def _origin_kwargs(fn: Any, mesh_origin: Mapping[str, Any] | None) -> dict[str, 
     except (TypeError, ValueError):
         return {}
     return {"mesh_origin": dict(mesh_origin)} if accepts else {}
+
+
+_PROFILE_RECONCILE_INTERVAL_S = 1.2
+_PROPOSAL_ID_PATTERN = re.compile(r"pp_[0-9a-f]{16}")
+
+
+def _proposals_dir_mtime_ns(root: Path) -> int | None:
+    try:
+        from local_operator.profile_proposals import proposals_dir
+
+        return proposals_dir(root).stat().st_mtime_ns
+    except OSError:
+        return None
+
+
+def _load_stored_proposal_records(root: Path, ids: list[str]) -> dict[str, dict[str, Any] | None]:
+    from local_operator import profile_proposals as P
+
+    return {pid: P.stored_record(root, pid) for pid in ids}
+
+
+def _scan_origin_proposals(root: Path, session_id: str) -> dict[str, dict[str, Any]]:
+    """Raw ``pp_*.json`` records filed by ``session_id`` (no _fold/import_legacy)."""
+    import os
+
+    from local_operator import profile_proposals as P
+
+    if not session_id:
+        return {}
+    try:
+        names = sorted(os.listdir(P.proposals_dir(root)))
+    except OSError:
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for name in names:
+        if not (name.startswith("pp_") and name.endswith(".json")):
+            continue
+        pid = name[:-5]
+        rec = P.stored_record(root, pid)
+        if rec is None:
+            continue
+        origin = rec.get("origin")
+        if isinstance(origin, dict) and origin.get("session_id") == session_id:
+            out[str(rec.get("id") or pid)] = rec
+    return out
 
 
 async def _reconcile_asks_for_rpc(session: Any) -> None:
@@ -1781,6 +1831,22 @@ class ServingSessionHandle(SessionHandle):
         # state: the queue stays the single owner of settled state and this map
         # only answers "did MY OWN id already settle, just now".
         self._settled_futures: dict[str, tuple[float, Any]] = {}
+        #: Explicit human Deny (approved=False from approval_answer RPC) only —
+        #: never timeout/abort/stop/auto-switch. Consumed once by the card.
+        self._explicit_gate_denials: dict[str, float] = {}
+        #: Proposal-gate / proposal-ask reconcile state. The poller task exists
+        #: ONLY while >=1 proposal-bound gate or pp_-referencing open ask lives.
+        self._proposal_reconcile_task: asyncio.Task[None] | None = None
+        self._proposal_reconcile_wake: asyncio.Event | None = None
+        self._proposal_reconcile_last_fp: int | None = None
+        self._proposal_reconcile_forced: bool = False
+        self._reconciled_proposal_asks: dict[str, None] = {}
+        # Origin-session proposal watching for MAJOR-4 acks without gate/ask.
+        self._proposal_decision_window_start: float = time.time() - 2.0
+        self._origin_observed_pending: dict[str, None] = {}
+        self._proposal_notice_seen: dict[tuple[str, str, float], None] = {}
+        self._gate_answered_proposal_ids: dict[str, float] = {}
+        self._origin_records_cache: tuple[int | None, dict[str, dict[str, Any]]] | None = None
         # request_id -> the AskQuestion.id the harness is waiting on (the
         # answer map's key — see ask_gate).
         self._pending_question_ids: dict[str, str] = {}
@@ -2102,6 +2168,7 @@ class ServingSessionHandle(SessionHandle):
             # by request_id (pop_pending) is what keeps them independent — one
             # answered card must not dismiss the sibling that is still waiting.
             notice = bridge_card_notice(self._session) if latched else ""
+            proposal_ids = current_gate_proposal_ids()
             self._fold.push_pending(
                 approval_pending_request(
                     request_id=request_id,
@@ -2110,6 +2177,7 @@ class ServingSessionHandle(SessionHandle):
                     taint_raised=bool(taint_raised),
                     bridge_latched=latched,
                     bridge_notice=notice,
+                    profile_proposal_ids=(list(proposal_ids) if proposal_ids else None),
                 )
             )
             self._notify()
@@ -2128,6 +2196,8 @@ class ServingSessionHandle(SessionHandle):
             timeout_s: float | None = None
             try:
                 await self._raise_gate_item("approval", tool_name, description, request_id)
+                if proposal_ids or tool_name == ACCOUNT_PROFILE_GATE:
+                    self._request_profile_reconcile_schedule(immediate=True)
                 # Read ONCE, here: `asyncio.wait_for` fixes its deadline when the
                 # wait begins, so this is the wait that applies even if a surface
                 # attaches later and flips the policy (see `_record_gate_timeout`).
@@ -2136,7 +2206,23 @@ class ServingSessionHandle(SessionHandle):
                     evidence := sys.modules.get("local_operator.guard.approval_evidence")
                 ):
                     evidence.gate_result(self._session, automatic=False)
-                return await asyncio.wait_for(future, timeout=timeout_s)
+                approved_answer = await asyncio.wait_for(future, timeout=timeout_s)
+                if proposal_ids:
+                    # This gate's tool coroutine wakes and reports stored truth
+                    # for these ids: suppress duplicate origin notices for them.
+                    answered_map = getattr(self, "_gate_answered_proposal_ids", None)
+                    if answered_map is None:
+                        answered_map = self._gate_answered_proposal_ids = {}
+                    now_mono = time.monotonic()
+                    for pid in proposal_ids:
+                        answered_map[pid] = now_mono
+                    while len(answered_map) > 512:
+                        answered_map.pop(next(iter(answered_map)))
+                if not approved_answer:
+                    denials = getattr(self, "_explicit_gate_denials", None)
+                    if denials is not None and denials.pop(request_id, None) is not None:
+                        note_explicit_gate_denial()
+                return approved_answer
             except TimeoutError:
                 await self._record_gate_timeout(tool_name, description, waited_s=timeout_s or 0.0)
                 return False
@@ -2146,6 +2232,9 @@ class ServingSessionHandle(SessionHandle):
                 # cancel() leaves an answer that already landed untouched.
                 future.cancel()
                 self._pending_futures.pop(request_id, None)
+                denials = getattr(self, "_explicit_gate_denials", None)
+                if denials is not None:
+                    denials.pop(request_id, None)
                 # An Auto switch may already have withdrawn this card. Its
                 # delayed cleanup must not erase a surviving sibling's claim.
                 if self._fold.pop_pending(request_id):
@@ -2284,6 +2373,12 @@ class ServingSessionHandle(SessionHandle):
         # A closed owner gate stays closed even to a previously granted purpose.
         setattr(approval_gate, "guard_friction_allowed", lambda: not self._gates_closed_for_exit)
         self._session.set_approval_handler(approval_gate)
+        session_for_hook = getattr(self, "_session", None)
+        if session_for_hook is not None:
+            session_for_hook._profile_proposal_reconcile_hook = (
+                self._request_profile_reconcile_schedule
+            )
+        self._request_profile_reconcile_schedule(immediate=False)
         self._watch_bridge_latch()
         self._install_ask_surface(ask_gate)
 
@@ -2450,6 +2545,8 @@ class ServingSessionHandle(SessionHandle):
             logger.debug("ask: could not install the wire fold", exc_info=True)
         self._sync_queued_ask_pending(outstanding_count)
         self._publish_pending_gate()
+        if rows:
+            self._request_profile_reconcile_schedule(immediate=False)
         if self._on_projection is not None:
             self._on_projection()
 
@@ -2987,6 +3084,10 @@ class ServingSessionHandle(SessionHandle):
         self._unsubscribe_admitted_commands()
         self._command_reservations.clear()
         self._accepted_steers.clear()
+        reconcile_task = getattr(self, "_proposal_reconcile_task", None)
+        self._cancel_proposal_reconcile_task()
+        if reconcile_task is not None and reconcile_task is not asyncio.current_task():
+            await asyncio.gather(reconcile_task, return_exceptions=True)
         self._deny_pending_gates()
         gate_clear = self._gate_clear_task
         if gate_clear is not None and not gate_clear.done():
@@ -4479,7 +4580,12 @@ class ServingSessionHandle(SessionHandle):
             settled.pop(min(settled, key=lambda k: settled[k][0]), None)
 
     async def _resolve_pending(
-        self, request_id: str, value: Any, *, kind: Literal["approval", "ask"]
+        self,
+        request_id: str,
+        value: Any,
+        *,
+        kind: Literal["approval", "ask"],
+        explicit: bool = False,
     ) -> None:
         """Atomically reserve and settle one gate of the named kind on its owning loop."""
         # THE GATE PATH NEEDS THE REFUSAL TOO (review round 2, UX U8). This is the
@@ -4521,6 +4627,14 @@ class ServingSessionHandle(SessionHandle):
                     return
                 receipt.set_exception(ValueError("that prompt is no longer waiting"))
                 return
+            if explicit and kind == "approval" and value is False:
+                # Record BEFORE set_result: the waiter can wake on the very
+                # next loop tick before approval_answer resumes.
+                denials = getattr(self, "_explicit_gate_denials", None)
+                if denials is not None:
+                    denials[request_id] = time.monotonic()
+                    while len(denials) > self._SETTLED_FUTURE_MAX:
+                        denials.pop(next(iter(denials)), None)
             try:
                 future.set_result(value)
             except (InvalidStateError, TypeError):
@@ -4531,6 +4645,489 @@ class ServingSessionHandle(SessionHandle):
 
         self._loop.call_soon_threadsafe(settle)
         await asyncio.wrap_future(receipt)
+
+    # -- profile proposal cross-surface reconcile -------------------------------
+
+    def _proposal_root(self) -> Path | None:
+        session = getattr(self, "_session", None)
+        if session is None:
+            return None
+        cfg = getattr(session, "_config_dir", None)
+        if cfg:
+            return Path(cfg)
+        reg = getattr(session, "agent_registry", None) or getattr(session, "team_registry", None)
+        return Path(reg.config_dir) if reg is not None else None
+
+    def _bound_proposal_gates(self) -> list[tuple[str, tuple[str, ...]]]:
+        """(request_id, bound proposal ids) for live parked approval gates."""
+        projection = getattr(self, "_projection", None)
+        pending_fn = getattr(projection, "pending_requests", None) if projection else None
+        if callable(pending_fn):
+            reqs = tuple(cast(Any, pending_fn()))
+        else:
+            fold = getattr(self, "_fold", None)
+            fold_fn = getattr(fold, "pending_requests", None)
+            if callable(fold_fn):
+                reqs = tuple(cast(Any, fold_fn()))
+            else:
+                front = getattr(projection, "pending", None) if projection else None
+                reqs = (front,) if front is not None else ()
+        futures = getattr(self, "_pending_futures", {})
+        questions = getattr(self, "_pending_question_ids", {})
+        out: list[tuple[str, tuple[str, ...]]] = []
+        for req in reqs:
+            request_id = str(getattr(req, "request_id", "") or "")
+            if (
+                getattr(req, "kind", None) != "approval"
+                or not request_id
+                or request_id not in futures
+                or request_id in questions
+            ):
+                continue
+            ids = tuple(getattr(req, "profile_proposal_ids", None) or ())
+            if not ids and getattr(req, "title", "") == ACCOUNT_PROFILE_GATE:
+                # Fallback for gates lacking the structured field: pure id
+                # extraction from proposal card text AFTER a decision only —
+                # never grants authority and never matches direct-save "Save ..."
+                # cards (whose body could mention an unrelated pp_ id).
+                detail = str(getattr(req, "detail", "") or "")
+                notice = str(getattr(req, "bridge_notice", "") or "")
+                if notice and detail.startswith(notice):
+                    detail = detail[len(notice) :].lstrip("\n")
+                first_line = detail.split("\n", 1)[0]
+                if first_line.startswith("Apply proposal pp_") or (
+                    first_line.startswith("Apply ") and " proposals (" in first_line
+                ):
+                    ids = tuple(dict.fromkeys(_PROPOSAL_ID_PATTERN.findall(detail)))
+            if ids:
+                out.append((request_id, ids))
+        return out
+
+    def _proposal_open_asks(self) -> list[tuple[str, tuple[str, ...]]]:
+        """(ask_id, mentioned proposal ids) for OPEN queued asks mentioning pp_ ids."""
+        session = getattr(self, "_session", None)
+        if session is None:
+            return []
+        factory = getattr(session, "ask_queue", None)
+        if not callable(factory):
+            return []
+        try:
+            queue: Any = factory()
+        except Exception:  # noqa: BLE001
+            return []
+        if queue is None or not callable(getattr(queue, "open_records", None)):
+            return []
+        seen_done = getattr(self, "_reconciled_proposal_asks", {})
+        out: list[tuple[str, tuple[str, ...]]] = []
+        try:
+            records = queue.open_records()
+        except Exception:  # noqa: BLE001
+            return []
+        for record in records:
+            ask_id = str(record.get("ask_id") or "")
+            if not ask_id or ask_id in seen_done:
+                continue
+            if record.get("status") != "open":
+                continue
+            questions = record.get("questions") or []
+            if not isinstance(questions, list) or not questions:
+                continue
+            union_ids: list[str] = []
+            all_questions_proposal = True
+            for question in questions:
+                if not isinstance(question, dict):
+                    all_questions_proposal = False
+                    break
+                try:
+                    q_blob = json.dumps(question, ensure_ascii=False)
+                except (TypeError, ValueError):
+                    q_blob = str(question)
+                q_ids = _PROPOSAL_ID_PATTERN.findall(q_blob)
+                if not q_ids:
+                    # A non-proposal question (e.g. an unrelated DNS decision)
+                    # keeps the WHOLE ask open (MAJOR-3).
+                    all_questions_proposal = False
+                    break
+                union_ids.extend(q_ids)
+            if not all_questions_proposal or not union_ids:
+                continue
+            out.append((ask_id, tuple(dict.fromkeys(union_ids))))
+        return out
+
+    def _origin_proposals_cached(self, root: Path) -> dict[str, dict[str, Any]]:
+        """Origin records cached by proposals-dir mtime (one stat per check)."""
+        mtime = _proposals_dir_mtime_ns(root)
+        cache = getattr(self, "_origin_records_cache", None)
+        if cache is not None and cache[0] == mtime:
+            return cache[1]
+        session = getattr(self, "_session", None)
+        sid = str(getattr(session, "_session_id", "") or "")
+        rows = _scan_origin_proposals(root, sid)
+        self._origin_records_cache = (mtime, rows)
+        return rows
+
+    def _origin_notice_candidates(
+        self, rows: dict[str, dict[str, Any]]
+    ) -> dict[str, tuple[dict[str, Any], tuple[str, str, float]]]:
+        """Origin proposals decided externally needing a notice (not yet delivered).
+
+        Excludes this session's own tool actors (already reported in tool results),
+        gate-answered ids (reported by that gate's tool call), and decisions seen
+        before this handle started watching unless observed pending here.
+        """
+        from local_operator import profile_proposals as P
+
+        out: dict[str, tuple[dict[str, Any], tuple[str, str, float]]] = {}
+        session = getattr(self, "_session", None)
+        sid = str(getattr(session, "_session_id", "") or "")
+        own_actors = {f"conversation:{sid}", f"agent:{sid}"}
+        seen_keys = getattr(self, "_proposal_notice_seen", {}) or {}
+        gate_answered = getattr(self, "_gate_answered_proposal_ids", {}) or {}
+        observed_pending = getattr(self, "_origin_observed_pending", {}) or {}
+        window_start = float(getattr(self, "_proposal_decision_window_start", 0.0) or 0.0)
+        for pid, rec in rows.items():
+            state = rec.get("state")
+            if state not in {P.STATE_ACCEPTED, P.STATE_REJECTED}:
+                continue
+            if str(rec.get("decided_by") or "") in own_actors:
+                continue
+            if pid in gate_answered:
+                continue
+            raw_at = rec.get("decided_at")
+            decided_at = float(raw_at) if isinstance(raw_at, (int, float)) else 0.0
+            key = (pid, str(state), decided_at)
+            if key in seen_keys:
+                continue
+            if pid not in observed_pending and decided_at < window_start:
+                continue
+            out[pid] = (rec, key)
+        return out
+
+    def _proposal_reconcile_has_targets(self) -> bool:
+        if self._bound_proposal_gates():
+            return True
+        if self._proposal_open_asks():
+            return True
+        # Also watch this session's own filed proposals so an Agents decision
+        # with no gate/ask still wakes and acks. Self-terminates the moment none
+        # are pending AND no undelivered notices remain (zero background timer).
+        root = self._proposal_root()
+        if root is None:
+            return False
+        from local_operator import profile_proposals as P
+
+        rows = self._origin_proposals_cached(root)
+        observed = getattr(self, "_origin_observed_pending", None)
+        if observed is None:
+            observed = self._origin_observed_pending = {}
+        pending_found = False
+        for pid, rec in rows.items():
+            if rec.get("state") == P.STATE_PENDING:
+                pending_found = True
+                observed[pid] = None
+        while len(observed) > 512:
+            observed.pop(next(iter(observed)))
+        if pending_found:
+            return True
+        return bool(self._origin_notice_candidates(rows))
+
+    def _cancel_proposal_reconcile_task(self) -> None:
+        def _cancel() -> None:
+            task = getattr(self, "_proposal_reconcile_task", None)
+            if task is not None and not task.done():
+                task.cancel()
+            self._proposal_reconcile_task = None
+
+        loop = getattr(self, "_loop", None)
+        if loop is None or loop.is_closed():
+            task = getattr(self, "_proposal_reconcile_task", None)
+            self._proposal_reconcile_task = None
+            return
+        try:
+            if asyncio.get_running_loop() is loop:
+                _cancel()
+            else:
+                loop.call_soon_threadsafe(_cancel)
+        except RuntimeError:
+            task = getattr(self, "_proposal_reconcile_task", None)
+            if task is not None:
+                task.cancel()
+
+    def _request_profile_reconcile_schedule(self, *, immediate: bool = True) -> None:
+        """Thread-safe non-blocking schedule of proposal reconcile on session loop."""
+        session = getattr(self, "_session", None)
+        loop = getattr(self, "_loop", None)
+        if (
+            session is None
+            or getattr(self, "_disposing", False)
+            or getattr(session, "_disposed", False)
+            or loop is None
+            or loop.is_closed()
+        ):
+            return
+
+        def _arm() -> None:
+            if loop.is_closed():
+                return
+            self._proposal_reconcile_forced = (
+                bool(getattr(self, "_proposal_reconcile_forced", False)) or immediate
+            )
+            wake = getattr(self, "_proposal_reconcile_wake", None)
+            if wake is None:
+                wake = self._proposal_reconcile_wake = asyncio.Event()
+            if immediate:
+                wake.set()
+            task = getattr(self, "_proposal_reconcile_task", None)
+            if task is None or task.done():
+                # ZERO task exists when nothing proposal-bound is open: never
+                # even spawn a create-then-immediately-exit task on ask changes.
+                if not self._proposal_reconcile_has_targets():
+                    return
+                self._proposal_reconcile_task = loop.create_task(
+                    self._proposal_reconcile_loop(),
+                    name=f"profile-proposal-reconcile-{id(self):x}",
+                )
+            elif immediate:
+                wake.set()
+
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is loop:
+            _arm()
+        else:
+            try:
+                loop.call_soon_threadsafe(_arm)
+            except RuntimeError:
+                pass
+
+    async def _proposal_reconcile_loop(self) -> None:
+        """Run while proposal-bound gates/asks exist; self-terminate at zero targets.
+
+        One ``os.stat`` on ``proposals_dir`` per ~1.2 s tick when active and NO
+        timer, wake handle or background task when nothing proposal-bound is open.
+        """
+        from local_operator.session import open_io
+
+        try:
+            while True:
+                session = getattr(self, "_session", None)
+                if (
+                    session is None
+                    or getattr(self, "_disposing", False)
+                    or getattr(session, "_disposed", False)
+                ):
+                    return
+                if not self._proposal_reconcile_has_targets():
+                    return
+                wake = getattr(self, "_proposal_reconcile_wake", None)
+                if wake is None:
+                    wake = self._proposal_reconcile_wake = asyncio.Event()
+                # Clear BEFORE the pass so a write/park landing DURING reconcile
+                # leaves ``wake`` set and wakes us immediately after it.
+                wake.clear()
+                root = self._proposal_root()
+                fp = (
+                    await open_io.offload(_proposals_dir_mtime_ns, root)
+                    if root is not None
+                    else None
+                )
+                forced = bool(getattr(self, "_proposal_reconcile_forced", False))
+                last_fp = getattr(self, "_proposal_reconcile_last_fp", None)
+                if root is not None and (forced or last_fp is None or fp != last_fp):
+                    self._proposal_reconcile_forced = False
+                    if fp is not None:
+                        self._proposal_reconcile_last_fp = fp
+                    try:
+                        await self.reconcile_profile_proposals()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:  # noqa: BLE001
+                        logger.debug("profile proposal reconcile failed", exc_info=True)
+                if not self._proposal_reconcile_has_targets():
+                    return
+                try:
+                    await asyncio.wait_for(wake.wait(), timeout=_PROFILE_RECONCILE_INTERVAL_S)
+                except asyncio.TimeoutError:
+                    pass
+        except asyncio.CancelledError:
+            raise
+        finally:
+            if self._proposal_reconcile_task is asyncio.current_task():
+                self._proposal_reconcile_task = None
+
+    @_on_session_loop
+    async def reconcile_profile_proposals(self) -> dict[str, int]:
+        """Settle decided proposal gates/asks and deliver ONE consolidated notice.
+
+        Reads ONLY cheap raw stored proposal JSON (never ``_fold``/``_snapshot``):
+        - a parked proposal approval gate settles ONLY when EVERY bound id has a
+          non-pending stored state -> ``True`` iff all ``accepted`` else ``False``
+          (never recorded as an explicit human denial). Those ids are reported by
+          the gate's own tool result and suppressed from the extra notice;
+        - an open queued ask closes via ``withdraw`` ONLY when EVERY question in
+          it mentions at least one ``pp_`` id AND every ``pp_`` id mentioned
+          anywhere in the ask is non-pending. Mixed-topic asks (or asks with no
+          ``pp_`` ids) stay open untouched;
+        - proposals filed by THIS session decided externally (e.g. in Agents with
+          no parked gate and no open ask, the recommended review flow) get ONE
+          consolidated non-consent ``profile_proposal_result`` notice per pass,
+          deduped across ids already covered by a gate/ask or prior notice and
+          across reconcile cycles.
+        """
+        lock = getattr(self, "_profile_reconcile_lock", None)
+        if lock is None:
+            lock = self._profile_reconcile_lock = asyncio.Lock()
+        async with lock:
+            return await self._reconcile_profile_proposals_locked()
+
+    async def _reconcile_profile_proposals_locked(self) -> dict[str, int]:
+        """One serialized pass; callers hold ``_profile_reconcile_lock``."""
+        from local_operator import profile_proposals as P
+        from local_operator.session import open_io
+
+        settled = {"gates": 0, "asks": 0}
+        root = self._proposal_root()
+        session = getattr(self, "_session", None)
+        if root is None or session is None or getattr(session, "_disposed", False):
+            return settled
+        gate_entries = self._bound_proposal_gates()
+        ask_entries = self._proposal_open_asks()
+        origin_rows = await open_io.offload(self._origin_proposals_cached, root)
+        all_ids = list(
+            dict.fromkeys(
+                [pid for _, ids in gate_entries for pid in ids]
+                + [pid for _, ids in ask_entries for pid in ids]
+            )
+        )
+        try:
+            records = (
+                await open_io.offload(_load_stored_proposal_records, root, all_ids)
+                if all_ids
+                else {}
+            )
+        except Exception:  # noqa: BLE001
+            records = {}
+
+        def _all_decided(ids: tuple[str, ...]) -> bool:
+            for pid in ids:
+                record = records.get(pid)
+                if record is None or record.get("state") == P.STATE_PENDING:
+                    return False
+            return True
+
+        seen_keys = getattr(self, "_proposal_notice_seen", None)
+        if seen_keys is None:
+            seen_keys = self._proposal_notice_seen = {}
+        gate_answered = getattr(self, "_gate_answered_proposal_ids", None) or {}
+
+        def _key(pid: str, rec: dict[str, Any]) -> tuple[str, str, float]:
+            raw_at = rec.get("decided_at")
+            at = float(raw_at) if isinstance(raw_at, (int, float)) else 0.0
+            return (pid, str(rec.get("state") or ""), at)
+
+        def _mark_seen(keys: Any) -> None:
+            for key in keys:
+                seen_keys[key] = None
+            while len(seen_keys) > 1024:
+                seen_keys.pop(next(iter(seen_keys)))
+
+        covered_by_gate: set[str] = set()
+        for request_id, ids in gate_entries:
+            if not _all_decided(ids):
+                continue
+            decided: list[dict[str, Any]] = []
+            for pid in ids:
+                rec_item = records.get(pid)
+                if rec_item is not None:
+                    decided.append(rec_item)
+            if len(decided) != len(ids):
+                continue
+            value = all(r["state"] == P.STATE_ACCEPTED for r in decided)
+            try:
+                # Ordinary resolution: NEVER marked explicit human denial.
+                await self._resolve_pending(request_id, value, kind="approval")
+                settled["gates"] += 1
+            except (ValueError, RuntimeError):
+                # A human click or timeout won the race (single-winner rule).
+                continue
+            covered_by_gate.update(ids)
+            _mark_seen(_key(pid, rec) for pid, rec in zip(ids, decided, strict=True))
+
+        # Notice map is pid -> (record, decision key); union across closed asks
+        # and origin-session decisions dedupes naturally per proposal id.
+        pending_notice: dict[str, tuple[dict[str, Any], tuple[str, str, float]]] = {}
+        for ask_id, ids in ask_entries:
+            if not _all_decided(ids):
+                continue
+            seen = getattr(self, "_reconciled_proposal_asks", None)
+            if seen is None:
+                seen = self._reconciled_proposal_asks = {}
+            seen[ask_id] = None
+            while len(seen) > 512:
+                seen.pop(next(iter(seen)))
+            withdraw = getattr(session, "withdraw_ask", None)
+            closed = False
+            if callable(withdraw):
+                try:
+                    outcome = withdraw(ask_id, reason="moot", by="host")
+                    closed = bool(isinstance(outcome, dict) and outcome.get("ok"))
+                except Exception:  # noqa: BLE001
+                    closed = False
+            if not closed:
+                # A person answered/declined it meanwhile: their answer row
+                # reaches the model through the normal reconcile path.
+                continue
+            settled["asks"] += 1
+            for pid in ids:
+                rec = records.get(pid)
+                if rec is not None and pid not in covered_by_gate and pid not in gate_answered:
+                    key = _key(pid, rec)
+                    if key not in seen_keys:
+                        pending_notice[pid] = (rec, key)
+
+        for pid, pair in self._origin_notice_candidates(origin_rows).items():
+            if pid not in covered_by_gate and pid not in pending_notice:
+                pending_notice[pid] = pair
+
+        if pending_notice:
+            notice_records = {pid: pair[0] for pid, pair in pending_notice.items()}
+            decided_recs = list(notice_records.values())
+            where = (
+                "in Agents"
+                if all(str(r.get("decided_by") or "") == "desktop" for r in decided_recs)
+                else "on a review surface"
+            )
+            applied_ids = [
+                pid for pid, r in notice_records.items() if r.get("state") == P.STATE_ACCEPTED
+            ]
+            denied_ids = [
+                pid for pid, r in notice_records.items() if r.get("state") != P.STATE_ACCEPTED
+            ]
+            applied_text = ", ".join(applied_ids) if applied_ids else "none"
+            denied_text = ", ".join(denied_ids) if denied_ids else "none"
+            text = (
+                f"System update: the user reviewed proposals {where} and "
+                f"approved/applied: {applied_text}; rejected/denied: {denied_text}. "
+                "Decisions are already recorded and applied where approved; do not "
+                "call profile_proposal again to apply them. Acknowledge the outcome "
+                "briefly to the user."
+            )
+            deliver: Any = getattr(session, "deliver_profile_proposal_notice", None)
+            if deliver is not None and not getattr(session, "_disposed", False):
+                try:
+                    await deliver(text, proposal_ids=list(notice_records))
+                except Exception:  # noqa: BLE001
+                    logger.debug("profile proposal notice delivery failed", exc_info=True)
+            # Mark attempted notices seen either way so a sealed session is never
+            # re-polled forever (disposal is also checked at the loop top).
+            _mark_seen(pair[1] for pair in pending_notice.values())
+            observed_pending = getattr(self, "_origin_observed_pending", None)
+            if observed_pending:
+                for pid in notice_records:
+                    observed_pending.pop(pid, None)
+        return settled
 
     # -- SessionHandle -----------------------------------------------------------
 
@@ -9158,7 +9755,7 @@ class ServingSessionHandle(SessionHandle):
             )
         if type(approved) is not bool:
             raise ValueError("approval needs a boolean answer")
-        await self._resolve_pending(request_id, approved, kind="approval")
+        await self._resolve_pending(request_id, approved, kind="approval", explicit=True)
         return "approved" if approved else "denied"
 
     @_on_session_loop
@@ -9330,6 +9927,27 @@ class ServingSessionHandle(SessionHandle):
         # stays open until it does (design §10, the consumption bound).
         await _reconcile_asks_for_rpc(self._session)
         return "answered"
+
+    def note_operator_chat(
+        self, text: str, surface: str, proof: str = "", at_ms: int | None = None
+    ) -> None:
+        """Tell the session the operator's latest typed chat message and proof.
+
+        ``surface``/``proof`` are the runtime dispatch's verdict
+        (``RuntimeServer._operator_chat_surface`` / ``_attested_operator_chat``):
+        a ``desktop``/``tui`` label ONLY when the prompt/steer frame proved this
+        runtime's in-memory operator capability on a local attach connection, or
+        the signed app attested this exact text (``proof="app-signature"``);
+        else ``""`` (which CLEARS the record — a remote, relayed, phone or
+        unproved message is the newest operator message). ``at_ms`` is the
+        operator message's ORIGINAL wall-clock time when a LATE attestation
+        upgrades a prompt already noted (``_on_operator_message_attested``):
+        None stamps "now". Probed like every optional handle capability: a
+        reduced handle is simply told nothing, fail-closed.
+        """
+        note = getattr(self._session, "note_verified_operator_chat", None)
+        if callable(note):
+            note(text, surface, proof, at_ms=at_ms)
 
     def ask_minted_here(self, ask_id: str) -> bool:
         """Whether this runtime process minted ``ask_id`` (F2 Part C).

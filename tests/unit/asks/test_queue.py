@@ -1933,9 +1933,10 @@ def test_the_session_withdraw_op_refuses_in_words_without_a_queue() -> None:
 
 
 def test_the_session_withdraw_op_forwards_the_whole_call() -> None:
-    """The wrapper passes reason, answers, message_id and by through unchanged:
-    the refusals and the append are the queue's, and a second translation here
-    is how the two would drift."""
+    """The wrapper passes reason, answers and message_id through unchanged and
+    names the surface for the chat answer: ``chat`` when no verified operator
+    chat message backs it (``asks/surfaces.chat_answer_surface``). The
+    refusals and the append are the queue's."""
     from local_operator.session.session import Session
 
     captured: dict[str, Any] = {}
@@ -1962,7 +1963,7 @@ def test_the_session_withdraw_op_forwards_the_whole_call() -> None:
         "reason": "answered_in_chat",
         "answers": {"q0": ["words"]},
         "message_id": "m-1",
-        "by": "agent",
+        "by": "chat",
     }
 
 
@@ -2634,3 +2635,63 @@ def test_relay_derivation_still_sees_origin_updates_while_local_log_is_cached(
     after = watcher_queue.find(relay_id)
     assert after is not None and after["status"] == store.STATUS_ANSWERED
     assert after.get("answers") == {"q0": ["yes"]}
+
+
+def test_answered_in_chat_records_the_surface_the_caller_proved(tmp_path: Path):
+    """A chat answer the caller proved as the operator's own (``asks/surfaces
+    .chat_answer_surface``: verified local desktop/tui message, minted here,
+    quoted verbatim) records THAT surface; the queue writes the label it is
+    given and never invents one."""
+    session = FakeSession()
+    queue = _queue(tmp_path, session)
+    ask_id = queue.enqueue(_questions(), None)["details"]["ask_id"]
+    outcome = queue.withdraw(
+        ask_id,
+        reason="answered_in_chat",
+        answers={"q0": ["Switch to C — new related parties at normal screening price"]},
+        by="desktop",
+    )
+    assert outcome["ok"] is True, outcome
+    record = queue.find(ask_id)
+    assert record is not None and record["answered_by"]["surface"] == "desktop"
+
+
+def test_answered_in_chat_defaults_to_chat_for_the_agent_tool(tmp_path: Path):
+    """The model's own ``ask_withdraw`` passes no surface (``agent`` default):
+    the row stays ``chat``, which no consent reader trusts."""
+    session = FakeSession()
+    queue = _queue(tmp_path, session)
+    ask_id = queue.enqueue(_questions(), None)["details"]["ask_id"]
+    outcome = queue.withdraw(ask_id, reason="answered_in_chat", answers={"q0": ["yes"]})
+    assert outcome["ok"] is True, outcome
+    record = queue.find(ask_id)
+    assert record is not None and record["answered_by"]["surface"] == "chat"
+
+
+@pytest.mark.parametrize(
+    "bogus", ["bogus", None, "", "agent", "terminal", "remote", "phone", "unverified"]
+)
+def test_an_unknown_answered_in_chat_surface_label_records_chat(tmp_path: Path, bogus):
+    """R1-3: the chat-answer surface is WHITELISTED. Only a verified chat surface
+    label is recorded as given; the legacy ``agent`` default, ``None``, a typo
+    or a label from another vocabulary records ``chat`` with no proof."""
+    queue = _queue(tmp_path, FakeSession())
+    ask_id = queue.enqueue(_questions(), None)["details"]["ask_id"]
+    outcome = queue.withdraw(ask_id, reason="answered_in_chat", answers={"q0": ["yes"]}, by=bogus)
+    assert outcome["ok"] is True, outcome
+    record = queue.find(ask_id)
+    assert record is not None and record["answered_by"] == {"surface": "chat"}
+
+
+def test_a_proof_on_a_chat_labeled_by_is_dropped(tmp_path: Path):
+    """R1-3: a ``ProvenSurface`` keeps its proof ONLY on a verified label; a
+    proven surface labelled ``chat`` records plain chat without a proof."""
+    from local_operator.asks import surfaces
+
+    queue = _queue(tmp_path, FakeSession())
+    ask_id = queue.enqueue(_questions(), None)["details"]["ask_id"]
+    by = surfaces.ProvenSurface("chat", "app-signature")
+    outcome = queue.withdraw(ask_id, reason="answered_in_chat", answers={"q0": ["yes"]}, by=by)
+    assert outcome["ok"] is True, outcome
+    record = queue.find(ask_id)
+    assert record is not None and record["answered_by"] == {"surface": "chat"}

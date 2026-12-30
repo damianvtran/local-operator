@@ -35,6 +35,7 @@ import {
 	clearPendingEchoes,
 	markPendingEchoAccepted,
 	markPendingEchoWaking,
+	pendingEchoAttachment,
 	registerPendingEcho,
 } from "./pending-echo";
 import type { SessionProjection, TranscriptEntry } from "./types";
@@ -44,7 +45,7 @@ vi.mock("./api", async (importOriginal) => ({
 	getHistory: vi.fn(async () => ({ entries: [], has_more: false })),
 	getSubagentHistory: vi.fn(async () => ({ entries: [], has_more: false })),
 	getSubagentDetail: vi.fn(async () => null),
-	imageUrl: vi.fn(() => ""),
+	imageUrl: vi.fn((pid: string, entryId: string, index: number) => `/api/sessions/${pid}/image?entry=${entryId}&i=${index}`),
 	getCommands: vi.fn(async () => ({ commands: [] })),
 	getSkills: vi.fn(async () => ({ skills: [] })),
 	getModels: vi.fn(async () => ({ models: [] })),
@@ -85,11 +86,13 @@ function userRow(
 	id: string,
 	text: string,
 	kind: TranscriptEntry["kind"] = "user",
+	images?: TranscriptEntry["images"],
 ): TranscriptEntry {
 	return {
 		id,
 		kind,
 		text,
+		...(images ? { images } : {}),
 		tool_call_id: "",
 		tool_name: "",
 		tool_state: "done",
@@ -299,13 +302,14 @@ describe("optimistic pending echo", () => {
 		expect(screen.queryByText("sending…")).toBeNull();
 	});
 
-	it("states an attachment count on the pending row", async () => {
-		/* The bytes are never duplicated into the row: the composer keeps its own
-		   previews and revokes them on acknowledgement, so the row carries the
-		   COUNT only — the shape the TUI's own prompt receipt uses. Registered
-		   directly because the composer's attach path needs `createImageBitmap`,
-		   which the test environment does not have; what is under test here is the
-		   row's rendering of a count, not the downscale in front of it. */
+	it("states an attachment count on the pending row when it has no previewable bytes", async () => {
+		/* The FALLBACK state: an echo registered without `attachments` (no bytes on
+		   the envelope, or an attachment kind the row cannot render) still states
+		   the count, like the TUI's own prompt receipt. The previewable path is
+		   covered by the attachment-previews describe below. Registered directly
+		   because the composer's attach path needs `createImageBitmap`, which the
+		   test environment does not have; what is under test here is the row's
+		   rendering of a count, not the downscale in front of it. */
 		registerPendingEcho("s1", {
 			commandId: COMMAND_ID,
 			text: SENT,
@@ -480,5 +484,152 @@ describe("a pending row for a session that is still waking (design round 1, D2)"
 		markPendingEchoAccepted("s1", COMMAND_ID);
 		await waitFor(() => expect(pendingRows(view)[0]?.textContent).toContain("sent"));
 		expect(pendingRows(view)[0]?.textContent).not.toContain("waking session…");
+	});
+});
+
+describe("attachments painted in the optimistic pending row", () => {
+	/* The operator's report: a photo attached on the phone did not appear in the
+	   pending row at all — only a count line — and the picture showed up only
+	   when the backend synced the authoritative row. The row now paints the
+	   envelope's own bytes immediately, so these cells read the REAL composer
+	   attach path (file input → downscale → send) and the rendered DOM before
+	   and after the server row lands. */
+	function stubAttachPipeline() {
+		/* What `fileToImage` needs that happy-dom lacks: object URLs, a bitmap
+		   decoder and a canvas that produces a PNG blob for a "png" file. */
+		vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:attachment");
+		vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+		vi.stubGlobal("createImageBitmap", vi.fn(async () => ({ width: 10, height: 10 })));
+		vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
+			drawImage: vi.fn(),
+		} as unknown as CanvasRenderingContext2D);
+		vi.spyOn(HTMLCanvasElement.prototype, "toBlob").mockImplementation((callback) =>
+			callback(new Blob(["png"], { type: "image/png" })),
+		);
+	}
+	/* btoa("png") — the data URL the stubbed pipeline's bytes produce. */
+	const PNG_DATA_URL = "data:image/png;base64,cG5n";
+
+	it("paints the attached photo before the receipt and settles into one server image", async () => {
+		stubAttachPipeline();
+		const receipt = heldReceipt();
+		vi.mocked(api.sendCommand).mockReturnValueOnce(receipt.promise);
+		vi.stubGlobal("crypto", { randomUUID: () => COMMAND_ID });
+		const view = open();
+
+		const fileInput = view.container.querySelector('input[type="file"]') as HTMLInputElement;
+		fireEvent.change(fileInput, {
+			target: { files: [new File(["png"], "photo.png", { type: "image/png" })] },
+		});
+		await screen.findByRole("button", { name: "remove attachment" });
+		await type(SENT);
+		send();
+
+		/* The daemon has NOT answered, and the photo is already in the row. */
+		await waitFor(() => expect(pendingRows(view)).toHaveLength(1));
+		const pendingImage = () => pendingRows(view)[0]?.querySelector("img");
+		expect(pendingImage()?.getAttribute("src")).toBe(PNG_DATA_URL);
+		expect(pendingImage()?.getAttribute("alt")).toBe("attachment");
+		expect(screen.queryByText("1 image attached")).toBeNull();
+		expect(vi.mocked(api.sendCommand).mock.calls[0]?.[1]).toMatchObject({
+			op: "prompt",
+			command_id: COMMAND_ID,
+			images: [{ data_b64: "cG5n", mime_type: "image/png" }],
+		});
+
+		/* The preview really decodes (the tap-to-enlarge control only appears
+		   once the image has loaded), so this is a painted photo, not a box. */
+		await waitFor(() =>
+			expect(pendingRows(view)[0]?.querySelector('[role="button"][aria-haspopup="dialog"]')).toBeTruthy(),
+		);
+
+		/* The receipt lands: the composer revokes its own blob thumbnails (the
+		   remove-attachment control goes), and the pending row's photo must NOT
+		   go dark in the gap before the projection carries the row — the exact
+		   window the report called "doesn't appear until the backend syncs". */
+		receipt.release({ ok: true, detail: "prompt admitted" });
+		await waitFor(() => expect(pendingRows(view)[0]?.textContent).toContain("sent"));
+		await waitFor(() => expect(screen.queryByRole("button", { name: "remove attachment" })).toBeNull());
+		expect(pendingRows(view)).toHaveLength(1);
+		expect(pendingImage()?.getAttribute("src")).toBe(PNG_DATA_URL);
+
+		/* The authoritative row arrives carrying the photo's ref: the pending row
+		   clears and the transcript shows exactly ONE image, the server row's. */
+		view.publish([userRow(COMMAND_ID, SENT, "user", [{ index: 0, mime_type: "image/png" }])]);
+		await waitFor(() => expect(pendingRows(view)).toHaveLength(0));
+		const rendered = Array.from(view.container.querySelectorAll('img[alt="attachment"]'));
+		expect(rendered).toHaveLength(1);
+		expect(rendered[0]?.closest("[data-pending-echo]")).toBeNull();
+		/* The survivor is the SERVER row's image, addressed by the command id the
+		   session wrote it under — not a leftover of the local preview. */
+		expect(rendered[0]?.getAttribute("src")).toBe(
+			`/api/sessions/s1/image?entry=${COMMAND_ID}&i=0`,
+		);
+	});
+
+	it("renders every previewable attachment kind, and falls back to the count without bytes", async () => {
+		/* No MIME allowlist: the type rides through from the envelope verbatim,
+		   so every kind the composer can attach previews the same way, and an
+		   attachment with no bytes still states its count. */
+		const png = pendingEchoAttachment({ data_b64: "cG5n", mime_type: "image/png" });
+		const jpeg = pendingEchoAttachment({ data_b64: "anBn", mime_type: "image/jpeg" });
+		const webp = pendingEchoAttachment({ data_b64: "d2VicA==", mime_type: "image/webp" });
+		expect(png).toEqual({ mimeType: "image/png", src: "data:image/png;base64,cG5n" });
+		expect(jpeg).toEqual({ mimeType: "image/jpeg", src: "data:image/jpeg;base64,anBn" });
+		expect(pendingEchoAttachment({ data_b64: "", mime_type: "image/png" })).toBeNull();
+		expect(pendingEchoAttachment({ mime_type: "image/png" })).toBeNull();
+
+		registerPendingEcho("s1", {
+			commandId: COMMAND_ID,
+			text: SENT,
+			imageCount: 3,
+			attachments: [png!, jpeg!, webp!],
+			op: "steer",
+			accepted: false,
+		});
+		const view = open([], true);
+		await waitFor(() => expect(pendingRows(view)).toHaveLength(1));
+		const sources = Array.from(pendingRows(view)[0]!.querySelectorAll("img")).map((img) =>
+			img.getAttribute("src"),
+		);
+		expect(sources).toEqual([
+			"data:image/png;base64,cG5n",
+			"data:image/jpeg;base64,anBn",
+			"data:image/webp;base64,d2VicA==",
+		]);
+		/* Previews REPLACE the count line rather than stacking with it, and the
+		   steer's pending box carries them like the prompt bubble does. */
+		expect(screen.queryByText("3 images attached")).toBeNull();
+		expect(pendingRows(view)[0]?.querySelector(".bg-surface")).toBeNull();
+
+		/* Tap-to-enlarge works on the local source too (the viewer takes the
+		   same src, no transcript route needed for a pending message). */
+		const openViewers = screen.getAllByRole("button", { name: "open image attachment full screen" });
+		expect(openViewers).toHaveLength(3);
+		fireEvent.click(openViewers[0]!);
+		expect(screen.getByAltText("attachment full size").getAttribute("src")).toBe(
+			"data:image/png;base64,cG5n",
+		);
+		fireEvent.click(screen.getByRole("dialog"));
+		expect(screen.queryByRole("dialog")).toBeNull();
+	});
+
+	it("drops the preview with the echo — no state outlives the row", async () => {
+		const png = pendingEchoAttachment({ data_b64: "cG5n", mime_type: "image/png" });
+		registerPendingEcho("s1", {
+			commandId: COMMAND_ID,
+			text: SENT,
+			imageCount: 1,
+			attachments: [png!],
+			op: "prompt",
+			accepted: false,
+		});
+		const view = open([], true);
+		await waitFor(() => expect(pendingRows(view)).toHaveLength(1));
+		expect(pendingRows(view)[0]?.querySelector("img")?.getAttribute("src")).toBe(PNG_DATA_URL);
+
+		clearPendingEchoes();
+		await waitFor(() => expect(pendingRows(view)).toHaveLength(0));
+		expect(view.container.querySelector('img[alt="attachment"]')).toBeNull();
 	});
 });

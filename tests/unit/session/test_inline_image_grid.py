@@ -23,6 +23,7 @@ from local_operator.session.inline_ui_text import (
     extract_terminal_image_grid_segments,
     extract_terminal_image_grids,
     project_inline_ui,
+    rewrite_image_grid_srcs,
     terminal_inline_ui,
     terminal_inline_ui_overlay,
 )
@@ -639,3 +640,122 @@ def test_every_guide_fenced_lop_ui_block_validates() -> None:
         assert widget is not None, f"GUIDE.md example failed validation: {raw}"
         types.append(widget["payload"]["type"])
     assert "image_grid" in types and "table" in types
+
+
+def _fence_payload(source: str) -> dict[str, Any]:
+    body = source.split("```lop-ui\n", 1)[1].split("\n```", 1)[0]
+    return json.loads(body)
+
+
+def test_rewrite_image_grid_srcs_pins_only_grid_srcs_and_keeps_labels() -> None:
+    grid = _src(
+        title="Before & after",
+        images=[{"src": "/tmp/a.png"}, {"src": "/tmp/dir/b.png", "label": "After"}],
+    )
+    source = f"Lead\n\n{_fence(grid)}\n\nTail"
+    pinned = {
+        "/tmp/a.png": "/cfg/inline-images/0123456789abcdef0123456789abcdef.png",
+        "/tmp/dir/b.png": "/cfg/inline-images/fedcba9876543210fedcba9876543210.png",
+    }
+    seen: list[str] = []
+    rewritten = rewrite_image_grid_srcs(source, lambda src: seen.append(src) or pinned.get(src))
+    assert seen == ["/tmp/a.png", "/tmp/dir/b.png"]
+    assert rewritten.startswith("Lead\n\n```lop-ui\n") and rewritten.endswith("\n```\n\nTail")
+    payload = _fence_payload(rewritten)
+    assert payload["images"] == [
+        # Unlabeled item gains the ORIGINAL basename so its caption is unchanged;
+        # a labeled item keeps its label.
+        {"src": pinned["/tmp/a.png"], "label": "a.png"},
+        {"src": pinned["/tmp/dir/b.png"], "label": "After"},
+    ]
+    assert payload["title"] == "Before & after" and payload["columns"] == 2
+
+    # Round-trips through the projection readers use: placement and fallback
+    # Markdown both point at the pinned paths with the same captions.
+    proj = project_inline_ui(
+        rewritten,
+        streaming=False,
+        source_version=1,
+        capabilities=frozenset({INLINE_UI_V1, INLINE_UI_IMAGE_GRID_V1}),
+    )
+    inline_ui = proj.get("inline_ui")
+    assert inline_ui is not None
+    widget = inline_ui["widgets"][0]
+    assert widget["payload"] == payload
+    assert f"![a.png]({pinned['/tmp/a.png']})" in proj["text"]
+    assert f"![After]({pinned['/tmp/dir/b.png']})" in proj["text"]
+    assert "lop-ui" not in proj["text"]
+
+
+def test_rewrite_image_grid_srcs_partial_returns_and_unlabeled_caption() -> None:
+    grid = _src(
+        images=[
+            {"src": "/tmp/b 1.png"},
+            {"src": "~/pics/c.webp", "label": "Custom"},
+            {"src": "/tmp/keep.gif"},
+        ]
+    )
+    rewired = rewrite_image_grid_srcs(
+        _fence(grid), lambda src: "/cfg/pinned.png" if src.endswith("b 1.png") else None
+    )
+    payload = _fence_payload(rewired)
+    assert payload["images"] == [
+        {"src": "/cfg/pinned.png", "label": "b 1.png"},
+        {"src": "~/pics/c.webp", "label": "Custom"},
+        # Unchanged src, but an unlabeled tile still keeps its basename caption.
+        {"src": "/tmp/keep.gif", "label": "keep.gif"},
+    ]
+
+
+def test_rewrite_image_grid_srcs_trims_label_and_skips_only_invalid_basename() -> None:
+    long_name = "x" * 130 + ".png"
+    grid = _src(
+        images=[
+            {"src": "/tmp/ lead.png"},
+            {"src": f"/tmp/{long_name}"},
+            {"src": "/tmp/after.png"},
+        ]
+    )
+    pinned = {
+        "/tmp/ lead.png": "/cfg/lead.png",
+        "/tmp/after.png": "/cfg/after.png",
+    }
+    rewired = rewrite_image_grid_srcs(_fence(grid), pinned.get)
+    payload = _fence_payload(rewired)
+    assert payload["images"] == [
+        # Trimmed label from _grid_label_text, pinned.
+        {"src": "/cfg/lead.png", "label": "lead.png"},
+        # Over-long basename cannot be a valid label: this item alone stays
+        # unpinned and unlabeled; the rest of the fence still pins.
+        {"src": f"/tmp/{long_name}"},
+        {"src": "/cfg/after.png", "label": "after.png"},
+    ]
+
+
+def test_rewrite_image_grid_srcs_leaves_invalid_and_non_grid_bytes_identical() -> None:
+    grid = _src(images=[{"src": "/tmp/a.png"}])
+    source = f"Lead\n\n{_fence(grid)}\n\nTail"
+    # Nothing pinned -> the exact same string object is returned.
+    assert rewrite_image_grid_srcs(source, lambda src: None) is source
+
+    bar = _fence({"type": "bar", "title": "Counts", "data": [["A", 1]]})
+    invalid_grid = _fence(
+        {"type": "image_grid", "title": "Bad", "images": [{"src": "/tmp/a.png", "caption": "x"}]}
+    )
+    quoted = "> " + _fence(grid).replace("\n", "\n> ")
+    mixed = f"Intro\n\n{bar}\n\n{invalid_grid}\n\n{quoted}\n\nplain ```lop-ui``` text"
+    assert rewrite_image_grid_srcs(mixed, lambda src: "/cfg/pinned.png") is mixed
+
+    unclosed = "Lead\n\n```lop-ui\n" + json.dumps(grid)
+    assert rewrite_image_grid_srcs(unclosed, lambda src: "/cfg/pinned.png") is unclosed
+
+
+def test_rewrite_image_grid_srcs_preserves_crlf_line_endings() -> None:
+    grid = _src(images=[{"src": "/tmp/a.png"}])
+    source = f"Lead\n\n{_fence(grid)}\n\nTail".replace("\n", "\r\n")
+    rewritten = rewrite_image_grid_srcs(source, lambda src: "/cfg/pinned.png")
+    assert rewritten.endswith("\r\n```\r\n\r\nTail")
+    assert "\n" not in rewritten.replace("\r\n", "")
+    assert _fence_payload(rewritten.replace("\r\n", "\n"))["images"] == [
+        {"src": "/cfg/pinned.png", "label": "a.png"}
+    ]

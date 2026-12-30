@@ -48,6 +48,7 @@ from local_operator.wakes.install import (
     plist_path,
     render_plist,
 )
+from tests.unit.schtasks_fake import FakeWindowsHost
 
 #: Taken before ``tests/unit/conftest.py`` replaces it for each test.
 _START_RELOAD_GUARD = install._start_reload_guard
@@ -2143,3 +2144,61 @@ def test_uninstall_cannot_pass_inflight_automatic_supervisor_mutation(
     run_startup_migrations(root)
     assert install.refresh_plist_if_stale().kind == "not-installed"
     assert not path.exists() and not loaded and not calls
+
+
+# ---------------------------------------------------------------------------
+# Windows Task Scheduler verified stop on uninstall / start (#6084 sibling audit)
+# ---------------------------------------------------------------------------
+
+
+def _win_wakes(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> FakeWindowsHost:
+    from local_operator import supervisors
+
+    root = tmp_path / "store"
+    root.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(root))
+    monkeypatch.setattr(supervisors, "supervisor", lambda: supervisors.SCHTASKS)
+    host = FakeWindowsHost(
+        module="local_operator.wakes.supervisor",
+        task_name=install.TASK_NAME,
+        port=None,
+        log_path=str(tmp_path / "wakes.log"),
+    )
+    host.install(monkeypatch)
+    return host
+
+
+def test_wakes_windows_uninstall_kills_supervisor_child_without_tree_kill(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    shared_label_allowed: None,
+) -> None:
+    host = _win_wakes(monkeypatch, tmp_path)
+    host.add_running_daemon(pid=500, cmd_pid=490, session_child=600)
+
+    outcome = install.uninstall()
+
+    assert outcome.reason == "uninstalled", outcome.reason
+    assert 500 not in host.processes, "wake supervisor child survived uninstall"
+    assert 600 in host.processes, "KillMode=process parity: runtime children not tree-killed"
+    assert host.task_registered is False
+    assert host.old_alive_at_delete == [False]
+
+
+def test_wakes_windows_ensure_supervisor_start_failure_is_reported(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    shared_label_allowed: None,
+) -> None:
+    from local_operator import supervisors
+
+    host = _win_wakes(monkeypatch, tmp_path)
+    monkeypatch.setattr(supervisors, "task_scheduler_is_addressable", lambda _c: True)
+    monkeypatch.setattr(supervisors, "task_state", lambda _n: (True, False, "Ready"))
+    monkeypatch.setattr(supervisors, "create_task", lambda _n, _x: (True, "registered"))
+    host.run_mode = "exit_one"
+
+    outcome = install.ensure_supervisor_installed(tmp_path / "store")
+
+    assert outcome.installed is False
+    assert "LastTaskResult" in outcome.reason

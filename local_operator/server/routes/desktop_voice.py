@@ -1639,7 +1639,7 @@ def _socket_request(websocket: WebSocket) -> Request:
     return Request({**websocket.scope, "type": "http", "method": "GET"})
 
 
-def _socket_admitted(websocket: WebSocket) -> bool:
+async def _socket_admitted(websocket: WebSocket) -> bool:
     """The desktop plane's handshake rules, applied to a WebSocket upgrade.
 
     ``HostAdmissionMiddleware`` and the router dependency both skip WebSocket
@@ -1654,7 +1654,7 @@ def _socket_admitted(websocket: WebSocket) -> bool:
     if not host_is_acceptable(websocket.headers.get("host"), announced[0] if announced else None):
         return False
     try:
-        require_desktop(_socket_request(websocket))
+        await require_desktop(_socket_request(websocket))
     except HTTPException:
         return False
     return True
@@ -2566,7 +2566,7 @@ async def voice_live(websocket: WebSocket) -> None:
     """
     from local_operator.stt import radient_live
 
-    if not _socket_admitted(websocket):
+    if not await _socket_admitted(websocket):
         await websocket.close(code=1008)  # before accept: the client sees HTTP 403
         return
     app = websocket.app
@@ -2756,6 +2756,7 @@ async def _run_insufficient_audio_fallback(
     """
     from local_operator.stt.radient_live import LiveTranscript
 
+    started_at = time.monotonic()
     cancelled = False
     timed_out = False
 
@@ -2853,6 +2854,13 @@ async def _run_insufficient_audio_fallback(
         if not text:
             await _emit_insufficient()
             return
+        logger.warning(
+            "voice live: insufficient_audio fallback STT returned %d chars in %.2fs "
+            "(episode_id=%s)",
+            len(text),
+            time.monotonic() - started_at,
+            episode_id,
+        )
 
         fallback_seq = stream.next_fallback_segment_seq()
         live_sid = stream.live_session_id or stream.session_id
@@ -3038,6 +3046,28 @@ async def _on_live_event(
                 if len(pcm_snapshot) >= _LIVE_INSUFFICIENT_AUDIO_MIN_BYTES and any(pcm_snapshot):
                     # Hold back status: insufficient_audio so Desktop stays calmly in
                     # verifying while unfiltered STT resolves the short command.
+                    remaining = stream.turn_budget_remaining(
+                        stream.episode_gen_for_status(event.episode_id)
+                    )
+                    verified_for = (
+                        max(_LIVE_TURN_DEADLINE_S - remaining, 0.0)
+                        if remaining is not None
+                        else 0.0
+                    )
+                    # WARNING on purpose: the desktop backend logs WARNING and above,
+                    # so an INFO line here leaves nothing in the daemon log for a turn
+                    # the operator watched sit in ``verifying`` (2026-12-29 14:19:
+                    # 3.1 s from speech end to the hub's insufficient_audio verdict,
+                    # then 0.3 s to the fallback admission).
+                    logger.warning(
+                        "voice live: hub insufficient_audio for episode_id=%s after %.2fs of "
+                        "verification (%.0f ms buffered PCM); falling back to unfiltered STT",
+                        event.episode_id,
+                        verified_for,
+                        1000.0
+                        * len(pcm_snapshot)
+                        / (_LIVE_PCM_SAMPLE_RATE_HZ * _LIVE_PCM_BYTES_PER_SAMPLE),
+                    )
                     ep_gen = stream.begin_fallback_episode(event.episode_id)
                     task = asyncio.create_task(
                         _run_insufficient_audio_fallback(

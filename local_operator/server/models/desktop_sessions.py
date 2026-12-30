@@ -1555,6 +1555,18 @@ class AnswerReceipt(BaseModel):
     #: a card answer to a runtime the wake supervisor started looked identical to
     #: a consenting one. Server-computed, never echoed from the request.
     consent_bearing: bool | None = None
+    #: DURABLE ACCEPTANCE (202): the answer was fsynced as an intent and the
+    #: background applier applies it in acceptance order (``utils/answer_intents``).
+    #: ``state`` moves ``pending`` → ``applied`` / ``failed``; the outcome is also
+    #: published as the ``answer_intent`` feed frame and readable at
+    #: ``GET /v1/desktop/answer-intents``. Absent (None) on the synchronous
+    #: receipts this model carried before, so every existing 200 body is unchanged.
+    state: str | None = None
+    intent_id: str | None = None
+    seq: int | None = None
+    #: True when the POST matched an already-recorded identical intent (a client
+    #: retry after a dropped response): nothing was recorded or applied twice.
+    replayed: bool = False
 
 
 class WatchReceipt(BaseModel):

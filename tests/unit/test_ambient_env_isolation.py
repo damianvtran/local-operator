@@ -164,6 +164,12 @@ _HARMLESS: dict[str, str] = {
         "QA override of the settings-intent retry budget; a duration, and the "
         "settings-intents tests delete it themselves"
     ),
+    "LOP_ANSWER_INTENT_BUDGET_S": (
+        "QA override of the durable answer-intent retry budget; a duration, the same "
+        "class as LOP_SETTINGS_INTENT_BUDGET_S: it only moves the deadline an answer "
+        "intent stops retrying at, never a secret or a path, and an inherited value "
+        "cannot make a failing test pass"
+    ),
     "LOP_BUILD_SETTLE_S": "runtime self-refresh settle; a duration",
     "LOP_BUILD_STAGGER_S": "runtime self-refresh stagger; a duration",
     "LOP_RUNTIME_DEBUG_STACKS": "debug dump switch; on by default, 0 disables it",

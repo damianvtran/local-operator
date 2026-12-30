@@ -1898,6 +1898,10 @@ class PendingGateState(BaseModel):
     #: Exact Team Bridge notice line when ``bridge_latched=True``; the legacy
     #: S-46 prefix also remains on ``detail`` for older clients.
     bridge_notice: str = ""
+    #: Host-bound proposal ids this approval gate decides (never model input).
+    #: ``None`` unless non-empty; ``stamp_gate_payload`` fills the default so
+    #: no-op refreshes compare equal against ``model_dump(mode="json")``.
+    profile_proposal_ids: list[str] | None = None
 
 
 class PendingAskState(BaseModel):
@@ -3273,6 +3277,9 @@ def _mark_frozen_job(job: "JobState") -> None:
         pass
 
 
+_IMMUTABLE_JOB_SCALARS = (str, int, float, bool, type(None))
+
+
 def _freeze_job(job: "JobState") -> "JobState":
     """Detach the owning model and freeze every nested canonical value.
 
@@ -3286,20 +3293,40 @@ def _freeze_job(job: "JobState") -> "JobState":
     """
     if _is_frozen_job(job):
         return job
-    values = {
-        name: _freeze_value(value)
-        for name, value in job.__dict__.items()
-        if name not in {"usage", "descendant_usage"}
-    }
+    values: dict[str, Any] = {}
+    for name, value in job.__dict__.items():
+        if name in {"usage", "descendant_usage"}:
+            continue
+        if type(value) in _IMMUTABLE_JOB_SCALARS:
+            values[name] = value
+        else:
+            values[name] = _freeze_value(value)
     values["usage"] = _freeze_usage(job.usage) if job.usage is not None else None
     values["descendant_usage"] = _FrozenSequence(
         _freeze_frontend_usage(component) for component in job.descendant_usage
     )
     for name, value in (job.model_extra or {}).items():
-        values[name] = _freeze_value(value)
+        values[name] = value if type(value) in _IMMUTABLE_JOB_SCALARS else _freeze_value(value)
     frozen = job.model_copy(update=values)
     _mark_frozen_job(frozen)
     return frozen
+
+
+def freeze_raw_jobs(items: Sequence[Any]) -> tuple["JobState", ...]:
+    """Validate and freeze a batch of raw job dicts / ``JobState`` rows.
+
+    Thread-safe and pure with respect to store state so bulk rosters (>32 rows)
+    can be validated and frozen off the event loop before being passed to
+    ``FrontendStateStore.mutate(jobs=...)`` (where already-frozen ``JobState``
+    elements are accepted in O(1) without re-validation or re-freezing).
+    """
+    frozen: list[JobState] = []
+    for item in items:
+        if isinstance(item, JobState):
+            frozen.append(_freeze_job(item))
+        else:
+            frozen.append(_freeze_job(JobState.model_validate(item)))
+    return tuple(frozen)
 
 
 def _freeze_detached_job(job: "JobState") -> "JobState":
@@ -3339,6 +3366,14 @@ def _freeze_detached_job(job: "JobState") -> "JobState":
 #: model's declared shape, and nothing else in this module reads one. See
 #: :func:`sync_wire_payload` for the bytes it must not change.
 _SYNC_OMIT_TRAJECTORY_KEY: Final[str] = "omit_retained_trajectory"
+
+#: Context key for desktop sync frames (``sync_wire_payload(..., desktop=True)``):
+#: omits per-job ``descendant_usage`` and ``usage.cost_components`` during the
+#: dump because desktop's ``slim_desktop_job_row`` drops both immediately after
+#: (keeping only ``usage.context_tokens`` and ``usage.input_tokens``). Skipping
+#: them here avoids thawing/dumping thousands of nested ``Usage`` receipts and
+#: keeps unfolded receipts from inflating ``_frame_line_bytes`` on desktop.
+_SYNC_OMIT_JOB_USAGE_BREAKDOWN_KEY: Final[str] = "omit_job_usage_breakdown"
 
 
 class JobState(BaseModel):
@@ -3566,13 +3601,27 @@ class JobState(BaseModel):
         # and the sync-frame builder discards it immediately after the dump. The
         # field keeps both its key and its position, so the frame's bytes are
         # unchanged — see :func:`sync_wire_payload`.
-        omit = bool((info.context or {}).get(_SYNC_OMIT_TRAJECTORY_KEY))
-        mutable = self.model_copy(
-            update={
-                name: ([] if omit and name == "trajectory" else _wire_value(value))
-                for name, value in self.__dict__.items()
-            }
-        )
+        ctx = info.context or {}
+        omit = bool(ctx.get(_SYNC_OMIT_TRAJECTORY_KEY))
+        omit_usage_breakdown = bool(ctx.get(_SYNC_OMIT_JOB_USAGE_BREAKDOWN_KEY))
+        updates: dict[str, Any] = {}
+        for name, value in self.__dict__.items():
+            if omit and name == "trajectory":
+                updates[name] = []
+            elif omit_usage_breakdown and name == "descendant_usage":
+                updates[name] = []
+            elif (
+                omit_usage_breakdown
+                and name == "usage"
+                and isinstance(value, Usage)
+                and value.cost_components
+            ):
+                # Desktop strips ``cost_components`` immediately after the dump;
+                # dropping them before thawing skips walking nested receipts.
+                updates[name] = _thaw_model(value.model_copy(update={"cost_components": []}))
+            else:
+                updates[name] = _wire_value(value)
+        mutable = self.model_copy(update=updates)
         if self.model_extra:
             mutable.__pydantic_extra__ = {
                 name: _wire_value(value) for name, value in self.model_extra.items()
@@ -4727,6 +4776,8 @@ def _freeze_state_jobs(
     state: FrontendSessionState, *, jobs_are_canonical: bool = False
 ) -> FrontendSessionState:
     """Detach the incoming owning models, or preserve already-owned jobs on scalar updates."""
+    if jobs_are_canonical and type(state.jobs) is _FrozenSequence:
+        return state
     jobs = state.jobs if jobs_are_canonical else (_freeze_job(job) for job in state.jobs)
     return state.model_copy(update={"jobs": _FrozenSequence(jobs)})
 
@@ -5030,7 +5081,11 @@ class _FollowerTrajectoryWindows:
         if not rows:
             self.forget(job_id)
             return
-        self._by_job[job_id] = _FollowerRowWindow(rows, rows[-1])
+        tail = rows[-1]
+        existing = self._by_job.get(job_id)
+        if existing is not None and existing.rows is rows and existing.tail is tail:
+            return
+        self._by_job[job_id] = _FollowerRowWindow(rows, tail)
 
 
 def _clone_public_model(value: Any) -> Any:
@@ -5323,7 +5378,10 @@ def sync_wire_payload(
     function whatever the dump was told — and costs nothing now that the field
     arrives empty.
     """
-    payload = sync.model_dump(mode="json", context={_SYNC_OMIT_TRAJECTORY_KEY: True})
+    dump_context: dict[str, Any] = {_SYNC_OMIT_TRAJECTORY_KEY: True}
+    if desktop:
+        dump_context[_SYNC_OMIT_JOB_USAGE_BREAKDOWN_KEY] = True
+    payload = sync.model_dump(mode="json", context=dump_context)
     snapshot = payload.get("snapshot")
     if isinstance(snapshot, dict):
         components = snapshot.get("usage_components")
@@ -5375,7 +5433,13 @@ def sync_wire_payload(
                     # loses nothing the viewer needs to describe the job.
                     job["trajectory"] = []
                 job["todos"] = None
-                _fold_job_usage_in_place(job)
+                if not desktop:
+                    # Desktop drops ``usage.cost_components`` and
+                    # ``descendant_usage`` right after this boundary, so folding
+                    # per-job receipt lists only adds pure-Python validation CPU
+                    # with zero wire effect on desktop. TUI/runtime socket
+                    # frames (``desktop=False``) stay byte-identical.
+                    _fold_job_usage_in_place(job)
                 _bound_job_text_in_place(job, share=text_share)
             # After the per-row pass: this budget is spent ACROSS rows, so it
             # needs the whole roster rather than one row at a time.
@@ -7025,48 +7089,29 @@ class SnapshotJobs:
 
     @staticmethod
     def detach(values: Iterable[JobState]) -> dict[int, tuple[JobState, JobState]]:
-        """The detached copies :meth:`replace` would make, as a :meth:`prime` argument.
+        """No-op backwards-compatibility shim.
 
-        Pure (reads ``values``, writes nothing shared), so a caller can pay it on
-        a worker thread: on the desktop's cold open of a 2,000-job session these
-        copies were ~0.24 s on the serving loop (PR #4012, QA round 1, Q1).
+        Canonical frozen rows are now retained directly in :attr:`_values` and
+        detached lazily by :meth:`list`/:meth:`get`, avoiding eager 2x-3x
+        ``JobState`` / ``Usage`` duplication across idle/desktop facades.
         """
-        return {id(value): (value, _public_job(value)) for value in values}
+        del values
+        return {}
 
     def prime(self, detached: dict[int, tuple[JobState, JobState]]) -> None:
-        """Seed :meth:`replace`'s reuse cache with copies built by :meth:`detach`.
-
-        Only a hint: ``replace`` reuses an entry only when its source is the
-        IDENTICAL object it is handed (``kept[0] is value``), so a primed copy
-        can never stand in for a different row, and an unused entry is dropped
-        by the next ``replace``.
-        """
-        self._detached = {**getattr(self, "_detached", {}), **detached}
+        """No-op backwards-compatibility shim (see :meth:`detach`)."""
+        del detached
 
     def replace(self, values: Iterable[JobState]) -> None:
-        # Canonical jobs already own recursively immutable retained payloads.
-        # Route copies through the public detacher instead of asking Pydantic to
-        # deep-copy tuple-backed Mapping/Sequence wrappers: the wrappers must
-        # stay immutable while consumers retain their abstract container API.
-        #
-        # A row whose CANONICAL object is the one the last replace saw keeps the
-        # detached copy made then: a follower's jobs delta keeps every unchanged
-        # row by identity (``FrontendStateStore._reusable_job``), and re-detaching
-        # all 252 rows of a loaded roster for the handful that moved was ~2 ms per
-        # delta on the viewer's loop. Safe because ``_values`` is private --
-        # ``list``/``get`` still hand every caller a fresh detached copy.
-        previous = getattr(self, "_detached", {})
-        detached: dict[int, tuple[JobState, JobState]] = {}
-        rows: list[JobState] = []
-        for value in values:
-            kept = previous.get(id(value))
-            row = kept[1] if kept is not None and kept[0] is value else _public_job(value)
-            # The source is held beside its copy so ``id(value)`` cannot be
-            # recycled onto a different row while the entry lives.
-            detached[id(value)] = (value, row)
-            rows.append(row)
-        self._detached = detached
-        self._values = rows
+        # Retain canonical frozen ``JobState`` instances directly rather than
+        # eagerly copying every row via ``_public_job``: ``list()`` and ``get()``
+        # already return fresh detached copies on every read, and desktop
+        # facades never call ``list()``/``get()`` at all. Unfrozen caller/test
+        # inputs are frozen once on entry so external mutation cannot poison
+        # ``_values``.
+        self._values: list[JobState] = [
+            value if _is_frozen_job(value) else _freeze_job(value) for value in values
+        ]
         # Roster rendering asks get() once per row. A linear lookup made one
         # paint quadratic in the number of children; retain the first duplicate
         # ID to preserve the old next(...) behaviour for malformed extensions.
@@ -8560,9 +8605,22 @@ class FrontendStateStore:
             if old is new:
                 continue
             if name == "jobs":
-                if len(old) == len(new) and all(a is b for a, b in zip(old, new, strict=True)):
-                    continue
-                if _job_lifecycle(old) != _job_lifecycle(new):
+                if len(old) == len(new):
+                    any_changed = False
+                    lifecycle_changed = False
+                    for a, b in zip(old, new, strict=True):
+                        if a is b:
+                            continue
+                        any_changed = True
+                        if not lifecycle_changed and (
+                            a.id != b.id or a.status != b.status or a.queued != b.queued
+                        ):
+                            lifecycle_changed = True
+                    if not any_changed:
+                        continue
+                    if lifecycle_changed:
+                        revisions["lifecycle"] += 1
+                elif _job_lifecycle(old) != _job_lifecycle(new):
                     revisions["lifecycle"] += 1
             revisions[name] += 1
 
@@ -8643,7 +8701,8 @@ class FrontendStateStore:
         frozen = self._freeze_for_install(state)
         subscribers = self._install(frozen)
         self._rebuild_derived(state)
-        self._fan_out_snapshot(state, subscribers, started, cpu_started)
+        if subscribers:
+            self._fan_out_snapshot(state, subscribers, started, cpu_started)
 
     def notify_current_snapshot(self) -> None:
         """Finish a deferred viewer rollover without cloning or reinstalling state.
@@ -8886,7 +8945,7 @@ class FrontendStateStore:
                     receipt_plan.append(len(unseen))
                     unseen.append(receipt)
             raw_changes["usage_components"] = unseen
-        changes = copy.deepcopy(raw_changes)
+        changes = _detach_safe(raw_changes) if raw_changes else {}
         # A malformed field later in a jobs delta must not advance a plan's
         # watermark: validation either installs the entire update or nothing.
         todo_sequences = dict(self._todo_sequences)
@@ -8906,10 +8965,10 @@ class FrontendStateStore:
         # form every older runtime sends, so the legacy path stays byte-for-byte
         # what it was.
         job_delta = bool(update.job_deltas) and "jobs" not in update.changes
+        rebuilt: list[Any] = []
         if "jobs" in update.changes or job_delta:
             previous = {job.id: job for job in self._state.jobs}
             replacements = set(update.job_trajectory_replacements)
-            rebuilt = []
             if job_delta:
                 upserts = [
                     row
@@ -8972,7 +9031,7 @@ class FrontendStateStore:
                 # (one deep copy per rebuilt row, not two): what the next delta
                 # must be compared against is what the runtime sent, before the
                 # window/todo merges below rewrite it.
-                raw = cast(dict[str, Any], copy.deepcopy(received))
+                raw = cast(dict[str, Any], _detach_safe(received))
                 if isinstance(raw, dict) and job_id:
                     bodies[job_id], raw = cast(dict[str, Any], received), raw
                 # A runtime that says "this is a replacement" has told us the
@@ -9035,35 +9094,47 @@ class FrontendStateStore:
             # A job that left the roster takes its window's entry with it, or the
             # memo would pin that job's rows for the life of the store.
             self._follower_windows.retain(retained)
-        # Validate only the supplied fields, through the MODEL rather than a
-        # bare TypeAdapter: its before-validators normalize Usage/ModelSpec,
-        # and extra='allow' preserves fields introduced by a newer runtime.
-        # Defaults fill this ephemeral model but are never installed. Dumping
-        # the previous state here serialized every child's retained trajectory
-        # for each scalar streaming edge, blocking the viewer's keyboard loop.
-        patch = FrontendSessionState.model_validate(
-            {
-                "session_id": self._state.session_id,
-                **changes,
+        if not raw_changes and (windows or job_delta):
+            # Jobs-only delta fast path: ``FrontendSessionState`` has no
+            # model_validator touching ``jobs``, so validating only the rebuilt
+            # ``JobState`` rows directly avoids instantiating ~60 unrelated
+            # default fields on every single-row roster tick.
+            validated_jobs = [JobState.model_validate(row) for row in rebuilt]
+            normalized: dict[str, Any] = {
                 "epoch": update.epoch,
                 "sequence": update.sequence,
             }
-        )
-        # Unknown wire names may collide with our properties or BaseModel
-        # methods (e.g. model_dump). Attribute lookup would substitute the
-        # property/method for the accepted JSON value and poison later exports.
-        # Read validated storage instead; extras have their own owning mapping.
-        normalized = {
-            name: patch.__dict__[name]
-            for name in patch.model_fields_set
-            if name in FrontendSessionState.model_fields
-        }
-        normalized.update(patch.model_extra or {})
-        if receipt_plan:
-            normalized["usage_components"] = [
-                patch.usage_components[item] if isinstance(item, int) else item
-                for item in receipt_plan
-            ]
+        else:
+            # Validate only the supplied fields, through the MODEL rather than a
+            # bare TypeAdapter: its before-validators normalize Usage/ModelSpec,
+            # and extra='allow' preserves fields introduced by a newer runtime.
+            # Defaults fill this ephemeral model but are never installed. Dumping
+            # the previous state here serialized every child's retained trajectory
+            # for each scalar streaming edge, blocking the viewer's keyboard loop.
+            patch = FrontendSessionState.model_validate(
+                {
+                    "session_id": self._state.session_id,
+                    **changes,
+                    "epoch": update.epoch,
+                    "sequence": update.sequence,
+                }
+            )
+            # Unknown wire names may collide with our properties or BaseModel
+            # methods (e.g. model_dump). Attribute lookup would substitute the
+            # property/method for the accepted JSON value and poison later exports.
+            # Read validated storage instead; extras have their own owning mapping.
+            normalized = {
+                name: patch.__dict__[name]
+                for name in patch.model_fields_set
+                if name in FrontendSessionState.model_fields
+            }
+            normalized.update(patch.model_extra or {})
+            if receipt_plan:
+                normalized["usage_components"] = [
+                    patch.usage_components[item] if isinstance(item, int) else item
+                    for item in receipt_plan
+                ]
+            validated_jobs = list(patch.jobs)
         if windows or job_delta:
             # ``model_copy`` does not re-coerce (so the retained rows survive as
             # the objects they already were) and ``_freeze_value`` returns an
@@ -9077,10 +9148,11 @@ class FrontendStateStore:
             # next edit to this method.
             validated = [
                 _freeze_job(job.model_copy(update={"trajectory": window}))
-                for job, window in zip(patch.jobs, rebuilt_windows, strict=True)
+                for job, window in zip(validated_jobs, rebuilt_windows, strict=True)
             ]
-            normalized["jobs"] = _FrozenSequence(
-                step if isinstance(step, JobState) else validated[step] for step in plan
+            normalized["jobs"] = tuple.__new__(
+                _FrozenSequence,
+                tuple(step if isinstance(step, JobState) else validated[step] for step in plan),
             )
         candidate = self._state.model_copy(update=normalized)
         # ``jobs_are_canonical`` is now true on the jobs path too: the windows
@@ -9111,11 +9183,12 @@ class FrontendStateStore:
             # later full-roster frame replaces must not linger here and be
             # handed back as "unchanged" for a row that moved.
             recorded = self._follower_job_bodies
-            self._follower_job_bodies = {
-                job.id: ((bodies[job.id], job) if job.id in bodies else recorded[job.id])
-                for job in self._state.jobs
-                if job.id in bodies or (job.id in recorded and recorded[job.id][1] is job)
-            }
+            if bodies or recorded:
+                self._follower_job_bodies = {
+                    job.id: ((bodies[job.id], job) if job.id in bodies else recorded[job.id])
+                    for job in self._state.jobs
+                    if job.id in bodies or (job.id in recorded and recorded[job.id][1] is job)
+                }
         self._todo_sequences = todo_sequences
         if publish:
             self._fan_out(subscribers, update, started, cpu_started, "apply")
@@ -9185,17 +9258,16 @@ class FrontendStateStore:
         for index, job in enumerate(jobs):
             if job.id != job_id:
                 continue
-            jobs[index] = job.model_copy(
-                update={"trajectory": list(rows), "trajectory_length": max(len(rows), 0)}
-            )
-            # Silent (no delta, no sequence move): this changes what THIS follower
-            # holds locally, so both the freeze and the assign are local work —
-            # and the freeze is proportional to the roster, which is exactly why
-            # it is not inside the section every joiner contends for.
-            self._install(
-                _freeze_state_jobs(
-                    self._state.model_copy(update={"jobs": jobs}), jobs_are_canonical=False
+            jobs[index] = _freeze_job(
+                job.model_copy(
+                    update={"trajectory": list(rows), "trajectory_length": max(len(rows), 0)}
                 )
+            )
+            # Silent (no delta, no sequence move): freeze only the seeded row
+            # rather than walking the entire canonical roster, matching
+            # ``seed_job_todos``.
+            self._install(
+                self._state.model_copy(update={"jobs": tuple.__new__(_FrozenSequence, tuple(jobs))})
             )
             return True
         return False
@@ -9240,6 +9312,7 @@ class FrontendStateStore:
         trajectory_replacements: list[str] = []
         todo_updates: dict[str, list[dict[str, Any]] | None] = {}
         job_deltas: dict[str, Any] = {}
+        prev_jobs_by_id: dict[str, JobState] | None = None
         for key, value in changes.items():
             if key == "jobs":
                 prev_jobs = self._state.jobs
@@ -9263,14 +9336,27 @@ class FrontendStateStore:
                         if prior is item:
                             candidate_jobs.append(item)
                             continue
-                        candidate_jobs.append(_freeze_job(item))
+                        frozen_item = item if _is_frozen_job(item) else _freeze_job(item)
+                        if prior is not None and prior == frozen_item:
+                            candidate_jobs.append(prior)
+                            continue
+                        candidate_jobs.append(frozen_item)
                     else:
                         candidate_jobs.append(_freeze_job(JobState.model_validate(item)))
                 if all_identical and len(candidate_jobs) == prev_len:
                     continue
                 if not _jobs_equal(prev_jobs, candidate_jobs):
-                    normalized[key] = candidate_jobs
-                    wire_changes[key] = candidate_jobs
+                    frozen_seq = tuple.__new__(_FrozenSequence, tuple(candidate_jobs))
+                    normalized[key] = frozen_seq
+                    wire_changes[key] = frozen_seq
+                    prev_jobs_by_id = prev_by_id
+                continue
+            current_attr = getattr(self._state, key)
+            if (
+                key != "attention"
+                and value is current_attr
+                and (value is None or type(value) in _IMMUTABLE_JOB_SCALARS)
+            ):
                 continue
             candidate = _json_value(value)
             if key == "attention":
@@ -9283,12 +9369,16 @@ class FrontendStateStore:
             # Serialize only fields the caller proposes changing. Dumping the
             # complete state here cloned every retained trajectory even for a
             # one-bit streaming update, turning unrelated UI reads into stalls.
-            current_value = _json_value(getattr(self._state, key))
+            current_value = _json_value(current_attr)
             if current_value != candidate:
                 normalized[key] = _validate_state_field(key, candidate)
                 wire_changes[key] = candidate
         if "jobs" in wire_changes:
-            previous = {job.id: job for job in self._state.jobs}
+            previous = (
+                prev_jobs_by_id
+                if prev_jobs_by_id is not None
+                else {job.id: job for job in self._state.jobs}
+            )
             # The ROSTER size, not the number of changed rows: ``text_share`` is
             # the same value the attach snapshot divides by, and keeping the
             # divisor identical is what makes a child's live preview byte-for-byte
@@ -9440,17 +9530,14 @@ class FrontendStateStore:
         if not normalized:
             return None
         # Unchanged fields are immutable snapshot components and can be shared.
-        # Re-validating a full model here deep-copied all job trajectories for
-        # every small delta; each changed field was validated above instead.
-        jobs_changed = "jobs" in normalized
-        # THE CANDIDATE IS BUILT BEFORE THE SECTION, from one read of ``_state``:
-        # its freeze is proportional to the roster, which is the cost the lock
-        # used to carry, and the store's one-writer contract is what makes that
-        # read sound outside the lock.
+        # Every job in ``normalized["jobs"]`` is already frozen inside a
+        # ``_FrozenSequence`` above, and scalar mutations reuse the canonical
+        # ``_FrozenSequence`` from ``current``, so ``jobs_are_canonical=True``
+        # always avoids a redundant O(N) roster re-freeze + second model_copy.
         current = self._state
         frozen = _freeze_state_jobs(
             current.model_copy(update={**normalized, "sequence": current.sequence + 1}),
-            jobs_are_canonical=not jobs_changed,
+            jobs_are_canonical=True,
         )
         subscribers = self._install(frozen)
         update = FrontendUpdate(

@@ -957,8 +957,12 @@ def typed_line_of(text: str) -> str | None:
     Lazy-imported and failure-swallowing by contract: a broken or absent
     skills package must never stop a transcript replaying, on either surface.
     Every failure degrades to "not an invocation", so the caller falls
-    through to painting the text verbatim.
+    through to painting the text verbatim. Fast-paths out before importing
+    ``skills.invoke`` (which pulls in ``skills/__init__.py``) when the legacy
+    ``<skill name="`` tag prefix is absent.
     """
+    if '<skill name="' not in text:
+        return None
     try:
         from local_operator.skills.invoke import typed_line_of as _typed_line_of
 
@@ -1012,8 +1016,11 @@ def _skill_block_spans(text: str) -> list[tuple[int, int]]:
     Lazy-imported and failure-swallowing for the same reason
     :func:`typed_line_of` is: a transcript replay must never fail on this, and
     the grammar lives in a host-free module rather than under ``skills/`` so
-    this is a leaf import, not the discovery tree.
+    this is a leaf import, not the discovery tree. Fast-paths out before
+    importing when the opening ``<operator-skills>`` marker is absent.
     """
+    if "<operator-skills>" not in text:
+        return []
     try:
         from local_operator.sigils import skill_block_spans
     except Exception:  # noqa: BLE001 — replay must never fail on this
@@ -1028,7 +1035,11 @@ def _reference_block_spans(text: str) -> list[tuple[int, int]]:
     above and for the same reason: this module stays host-free, and a broken or
     absent resolver must never stop a transcript replaying. Every failure
     degrades to "no block here", so the caller paints the text verbatim.
+    Fast-paths out before importing ``references`` (and ``tools.builtin``) when
+    the opening ``<operator-references>`` marker is absent.
     """
+    if "<operator-references>" not in text:
+        return []
     try:
         from local_operator.references import reference_block_spans
     except Exception:  # noqa: BLE001 — replay must never fail on this

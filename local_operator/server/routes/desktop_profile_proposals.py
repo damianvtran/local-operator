@@ -8,10 +8,10 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any, Literal, NoReturn
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from local_operator import profile_proposals as P
 from local_operator.server.desktop import require_desktop
@@ -38,8 +38,50 @@ class Reject(Input):
     note: str | None = Field(default=None, max_length=2000)
 
 
+class BatchDecision(Input):
+    proposal_id: str = Field(pattern=r"^pp_[0-9a-f]{16}$")
+    action: Literal["accept", "reject"]
+    after: dict[str, Any] | None = None
+    note: str | None = Field(default=None, max_length=2000)
+
+    @model_validator(mode="after")
+    def no_after_on_reject(self) -> "BatchDecision":
+        if self.action == "reject" and self.after is not None:
+            raise ValueError("after applies only to accept")
+        return self
+
+
+class BatchRequest(Input):
+    request_id: RequestID
+    decisions: list[BatchDecision] = Field(min_length=1, max_length=100)
+
+    @model_validator(mode="after")
+    def unique_proposal_ids(self) -> "BatchRequest":
+        ids = [item.proposal_id for item in self.decisions]
+        if len(ids) != len(set(ids)):
+            raise ValueError("duplicate proposal_id in batch")
+        return self
+
+
 def root(request: Request) -> Path:
     return Path(request.app.state.config_manager.config_dir)
+
+
+def _notify_proposals_changed(request: Request) -> None:
+    """Best-effort live push on an already-running DesktopFeed (never creates one)."""
+    try:
+        feed_obj = getattr(request.app.state, "desktop_feed", None)
+        publisher = getattr(feed_obj, "publish_profile_proposals_changed", None)
+        if not callable(publisher):
+            publisher = getattr(
+                getattr(feed_obj, "desktop_feed", None),
+                "publish_profile_proposals_changed",
+                None,
+            )
+        if callable(publisher):
+            publisher()
+    except Exception:  # noqa: BLE001 — a hint never fails a committed decision
+        pass
 
 
 def refusal(exc: P.ProposalError, request: Request, proposal_id: str) -> NoReturn:
@@ -99,14 +141,14 @@ async def accept(proposal_id: str, body: Accept, request: Request):
             refusal(exc, request, proposal_id)
 
     async with errors(request):
-        return reply(
-            await receipts(request).run(
-                "profile-proposal-accept:" + proposal_id + ":" + body.request_id,
-                body.model_dump(),
-                lambda: asyncio.to_thread(mutate),
-                retry_safe=True,
-            )
+        result = await receipts(request).run(
+            "profile-proposal-accept:" + proposal_id + ":" + body.request_id,
+            body.model_dump(),
+            lambda: asyncio.to_thread(mutate),
+            retry_safe=True,
         )
+        _notify_proposals_changed(request)
+        return reply(result)
 
 
 @router.post("/v1/desktop/profile-proposals/{proposal_id}/reject")
@@ -119,11 +161,53 @@ async def reject(proposal_id: str, body: Reject, request: Request):
             refusal(exc, request, proposal_id)
 
     async with errors(request):
-        return reply(
-            await receipts(request).run(
-                "profile-proposal-reject:" + proposal_id + ":" + body.request_id,
-                body.model_dump(),
-                lambda: asyncio.to_thread(mutate),
-                retry_safe=True,
-            )
+        result = await receipts(request).run(
+            "profile-proposal-reject:" + proposal_id + ":" + body.request_id,
+            body.model_dump(),
+            lambda: asyncio.to_thread(mutate),
+            retry_safe=True,
         )
+        _notify_proposals_changed(request)
+        return reply(result)
+
+
+@router.post("/v1/desktop/profile-proposals/batch")
+async def batch(body: BatchRequest, request: Request):
+    def mutate() -> dict[str, Any]:
+        items = P.mutate_many(
+            root(request),
+            [item.model_dump() for item in body.decisions],
+            actor="desktop",
+        )
+        results: list[dict[str, Any]] = []
+        for item in items:
+            row: dict[str, Any] = {
+                "proposal_id": item["proposal_id"],
+                "ok": item["ok"],
+                "action": item["action"],
+                "state": item["state"],
+            }
+            if not item["ok"] and item.get("error"):
+                err = item["error"]
+                row["error"] = {
+                    "code": err["code"],
+                    "message": err["message"],
+                    "status": err["status"],
+                }
+            results.append(row)
+        return {
+            "results": results,
+            "accepted": sum(1 for r in results if r["ok"] and r["action"] == "accept"),
+            "rejected": sum(1 for r in results if r["ok"] and r["action"] == "reject"),
+            "failed": sum(1 for r in results if not r["ok"]),
+        }
+
+    async with errors(request):
+        result = await receipts(request).run(
+            "profile-proposal-batch:" + str(body.request_id),
+            body.model_dump(),
+            lambda: asyncio.to_thread(mutate),
+            retry_safe=True,
+        )
+        _notify_proposals_changed(request)
+        return reply(result)

@@ -38,6 +38,7 @@ filter, and the server must not pull it in at all.
 from __future__ import annotations
 
 import threading
+import time
 from collections.abc import Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
@@ -283,6 +284,9 @@ def rank_matches(
 #: against whatever digests it is handed, and prunes to them, so one instance
 #: tracks the live store rather than growing across it.
 _SHARED_SOFT = SoftSearchIndex()
+_SHARED_SOFT_IDLE_S = 120.0
+_SHARED_SOFT_TIMER_MIN_DOCS = 64
+_SHARED_SOFT_TIMER: threading.Timer | None = None
 
 #: Serializes the shared accelerator AND the exact-search memo it runs beside.
 #:
@@ -297,6 +301,37 @@ _SHARED_SOFT = SoftSearchIndex()
 #: lock is only taken on the shared path: the picker holds its own index and
 #: runs on a single thread.
 _SHARED_LOCK = threading.Lock()
+
+
+def _schedule_shared_soft_trim_locked(delay: float | None = None) -> None:
+    global _SHARED_SOFT_TIMER
+    if _SHARED_SOFT_TIMER is not None:
+        return
+    wait = _SHARED_SOFT_IDLE_S if delay is None else max(0.05, delay)
+    timer = threading.Timer(wait, _trim_shared_soft_if_idle)
+    timer.daemon = True
+    timer.name = "lop-session-search-soft-trim"
+    _SHARED_SOFT_TIMER = timer
+    timer.start()
+
+
+def _trim_shared_soft_if_idle() -> None:
+    global _SHARED_SOFT_TIMER
+    with _SHARED_LOCK:
+        _SHARED_SOFT_TIMER = None
+        if not _SHARED_SOFT._tokens:
+            return
+        remaining = _SHARED_SOFT_IDLE_S - (time.monotonic() - _SHARED_SOFT._last_used)
+        if remaining > 0.05:
+            _schedule_shared_soft_trim_locked(remaining)
+            return
+        _SHARED_SOFT.clear()
+
+
+def clear_shared_soft_if_idle(*, now: float | None = None) -> bool:
+    """Clear ``_SHARED_SOFT`` if untouched for at least ``_SHARED_SOFT_IDLE_S``."""
+    with _SHARED_LOCK:
+        return _SHARED_SOFT.clear_if_idle(_SHARED_SOFT_IDLE_S, now=now)
 
 
 def _search_shared(
@@ -320,8 +355,14 @@ def _search_shared(
         exact = search_digests(digests, query)
         return exact, soft.search(digests, query) if want_soft else set()
     with _SHARED_LOCK:
+        _SHARED_SOFT.clear_if_idle(_SHARED_SOFT_IDLE_S)
         exact = search_digests(digests, query)
-        return exact, _SHARED_SOFT.search(digests, query) if want_soft else set()
+        if not want_soft:
+            return exact, set()
+        hits = _SHARED_SOFT.search(digests, query)
+        if len(_SHARED_SOFT._tokens) >= _SHARED_SOFT_TIMER_MIN_DOCS:
+            _schedule_shared_soft_trim_locked()
+        return exact, hits
 
 
 def search_rows(

@@ -121,6 +121,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import functools
 import gzip
 import json
 import logging
@@ -289,7 +290,9 @@ CROSS_SESSION_TOOL_NAME = "send"
 #: notices. A frozen v16 prefix can otherwise keep offering stale notice rows.
 #: 18: hides model-switch context and routine team re-derivation records, so
 #: v17 counts and condensed rows cannot keep surfacing those internal notices.
-TRANSCRIPT_INDEX_VERSION = 18
+#: 19: retain reviewable desktop background proposals. Rebuild older frozen
+#: run summaries that may contain only a thumbnail with no review action.
+TRANSCRIPT_INDEX_VERSION = 19
 
 #: Per-doc cap on stored message text. A match beyond the cap is a stated miss.
 DOC_TEXT_CAP = 32 * 1024
@@ -748,7 +751,9 @@ class SourceProjectionViews:
         self.prune_seqs: dict[str, list[int]] = {}
         self.compactions: list[dict[str, Any]] = []
         self.compaction_seqs: list[int] = []
-        self.preserved_sets: dict[int, frozenset[str]] = {}
+        # Stored as GC-untracked sorted tuples of strings (not frozensets) so
+        # retained transcript indexes do not add set_traverse entries.
+        self.preserved_sets: dict[int, tuple[str, ...]] = {}
         self.opaque_causal_seqs: list[int] = []
         self.global_unknown_seqs: list[int] = []
         self.unknown_identity_seqs: list[int] = []
@@ -795,7 +800,9 @@ class SourceProjectionViews:
                 fact = rows.fact(seq)
                 self.compactions.append(fact)
                 self.compaction_seqs.append(seq)
-                self.preserved_sets[seq] = frozenset(fact.get("preserved_candidate_ids", []))
+                self.preserved_sets[seq] = tuple(
+                    sorted(set(fact.get("preserved_candidate_ids", ())))
+                )
 
     def _add_fact(self, fact: dict[str, Any], cow_lists: set[tuple[str, str]] | None) -> None:
         id_, seq = fact["id"], fact["seq"]
@@ -824,7 +831,7 @@ class SourceProjectionViews:
         if fact["source_class"] == "compaction":
             self.compactions.append(fact)
             self.compaction_seqs.append(seq)
-            self.preserved_sets[seq] = frozenset(fact.get("preserved_candidate_ids", []))
+            self.preserved_sets[seq] = tuple(sorted(set(fact.get("preserved_candidate_ids", ()))))
 
     @property
     def owners(self) -> dict[str, list[str]]:
@@ -895,6 +902,22 @@ class SourceProjectionViews:
         for seq in range(old_n, new_table.n):
             out._add_fact(new_table.fact(seq), cow_lists)
         return out
+
+    def _share_ordinals(self, journal_rows: dict[str, int]) -> None:
+        """Share ``journal_rows`` instead of retaining a duplicate 100k+ dict.
+
+        Safe only when ``origins_complete`` holds and there are no unknown
+        (empty-string) identities, in which case ``self._ordinals`` and
+        ``journal_rows`` carry the exact same ``id -> seq`` mapping.
+        """
+        if (
+            self.origins_complete
+            and not self.unknown_identity_seqs
+            and self._ordinals is not journal_rows
+            and len(self._ordinals) == len(journal_rows)
+        ):
+            self._ordinals = journal_rows
+            self.by_id = FactsById(self._rows, journal_rows)
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, SourceProjectionViews):
@@ -1337,6 +1360,7 @@ class TranscriptIndex:
             and pre[1] is self.journal_rows
         ):
             self.source_views = pre[2]
+            self.source_views._share_ordinals(self.journal_rows)
             return
         views = SourceProjectionViews.build(self.source_projection_facts)
         hint = self._origins_complete_hint
@@ -1350,6 +1374,7 @@ class TranscriptIndex:
             views.origins_complete = {
                 id_: seq for id_, seq in views._ordinals.items() if id_
             } == self.journal_rows
+        views._share_ordinals(self.journal_rows)
         self.source_views = views
 
     @property
@@ -1674,10 +1699,10 @@ _PARSED: "OrderedDict[str, _ParseMemo]" = OrderedDict()
 #: it the CHEAPEST entry (smallest :func:`_estimate_index_bytes`) is evicted
 #: first, so one expensive-to-rebuild parse is never displaced by N cheap ones.
 #: 64 covers the live runtimes a daemon hosts at once (33 measured) plus viewers.
-_PARSED_SESSIONS = 64
+_PARSED_SESSIONS = 16
 #: What ``_PARSED`` RESTS at, by :func:`_estimate_index_bytes` (always keeps at
 #: least 1 entry so a single large active session still hits memo).
-_PARSED_MAX_BYTES = 128 * 1024 * 1024
+_PARSED_MAX_BYTES = 48 * 1024 * 1024
 #: What it may hold while every entry is IN USE. One session of 278k rows (seen live)
 #: is over the resting budget by itself, so each refresh of any other session evicted
 #: it and its next append decoded the whole index again: seconds of GIL, and a larger
@@ -1686,7 +1711,7 @@ _PARSED_MAX_BYTES = 128 * 1024 * 1024
 #: index of their own (#5728), a quiet process holding one huge history has no
 #: reason to keep it past the idle window either -- the companion serves the next
 #: open. The resting budget is what is kept while in use; the ceiling is never kept.
-_PARSED_IN_USE_MAX_BYTES = 320 * 1024 * 1024
+_PARSED_IN_USE_MAX_BYTES = 96 * 1024 * 1024
 #: An entry untouched this long is not in use, and is dropped if over the resting budget.
 _PARSED_IDLE_S = 120.0
 _PARSED_SIZES: dict[str, int] = {}
@@ -1697,19 +1722,34 @@ _PARSED_TRIM: threading.Timer | None = None
 
 
 def _estimate_index_bytes(index: "TranscriptIndex") -> int:
-    """Cheap O(1) resident memory weight estimate for one ``TranscriptIndex``."""
+    """Resident memory weight estimate for one ``TranscriptIndex``."""
     # Weights follow the packed layout: journal_rows keeps the id strings and
-    # the dict (the one copy of each id), the row table holds ~19 B of columns
-    # per row plus its sparse side maps, and journal_ranges is a view with no
-    # storage of its own.
+    # the dict (shared with source_views._ordinals when origins_complete),
+    # message docs retain up to DOC_TEXT_CAP bytes of text each, the row table
+    # holds ~32 B per row, and source_views holds compaction/prune metadata plus
+    # any unshared _ordinals copy.
+    message_text_bytes = sum(len(message.text) for message in index.messages)
+    views = index.source_views
+    unshared_ordinals_bytes = (
+        0 if views._ordinals is index.journal_rows else len(views._ordinals) * 112
+    )
+    views_overhead = (
+        unshared_ordinals_bytes
+        + sum(len(items) * 64 + 64 for items in views.preserved_sets.values())
+        + len(views.compactions) * 256
+        + len(views.prunes) * 128
+        + len(views.duplicates) * 64
+    )
     return max(
         1024,
         len(index.journal_rows) * 112
-        + len(index.messages) * 320
+        + len(index.messages) * 256
+        + message_text_bytes
         + len(index.runs) * 512
         + len(index.condensed_runs) * 512
         + len(index.checkpoints) * 256
-        + len(index.source_projection_facts) * 32,
+        + len(index.source_projection_facts) * 32
+        + views_overhead,
     )
 
 
@@ -6239,8 +6279,8 @@ _RESIDENT: "OrderedDict[tuple[str, str], TranscriptIndex]" = OrderedDict()
 #: Approximate in-memory byte budget for ``_RESIDENT``. The same two budgets as the
 #: parse memo: kept above the resting budget only while in use (idle release), and
 #: never above the ceiling, single entry included.
-_RESIDENT_MAX_BYTES = 128 * 1024 * 1024
-_RESIDENT_IN_USE_MAX_BYTES = 320 * 1024 * 1024
+_RESIDENT_MAX_BYTES = 48 * 1024 * 1024
+_RESIDENT_IN_USE_MAX_BYTES = 96 * 1024 * 1024
 _RESIDENT_IDLE_S = 120.0
 _RESIDENT_SIZES: dict[tuple[str, str], int] = {}
 _RESIDENT_USED: dict[tuple[str, str], float] = {}
@@ -6515,6 +6555,43 @@ _YIELD_TO: contextvars.ContextVar[Callable[[], None] | None] = contextvars.Conte
 _PREVIOUS_INDEX: contextvars.ContextVar["TranscriptIndex | None"] = contextvars.ContextVar(
     "transcript_index_previous_index", default=None
 )
+#: Optional ``ServerExecutors``-like object handed from ``checkpoints_view`` (or
+#: server callers) into ``start_refresh`` without changing its two-argument
+#: signature that tests and callers substitute.
+_REFRESH_EXECUTORS: contextvars.ContextVar[Any] = contextvars.ContextVar(
+    "transcript_index_refresh_executors", default=None
+)
+
+
+def _executor_lane(executors: Any, *lanes: str) -> Any:
+    if executors is None or getattr(executors, "closed", False):
+        return None
+    for lane in lanes:
+        pool = getattr(executors, lane, None)
+        if pool is not None:
+            return pool
+    return None
+
+
+async def _run_off_loop(
+    executors: Any,
+    lanes: tuple[str, ...],
+    fn: Callable[..., Any],
+    *args: Any,
+    **kwargs: Any,
+) -> Any:
+    """Run ``fn`` on the first available executor lane, preserving contextvars.
+
+    Falls back to :func:`asyncio.to_thread` when ``executors`` is ``None`` or
+    does not expose any named lane (CLI, mobile relay, standalone tests).
+    """
+    pool = _executor_lane(executors, *lanes)
+    if pool is None:
+        return await asyncio.to_thread(fn, *args, **kwargs)
+    loop = asyncio.get_running_loop()
+    ctx = contextvars.copy_context()
+    call = functools.partial(ctx.run, fn, *args, **kwargs)
+    return await loop.run_in_executor(pool, call)
 
 
 def _yield_to_other_opens(
@@ -6624,7 +6701,23 @@ def refresh_deferred(config_dir: str | Path, session_id: str) -> bool:
     return _key(config_dir, session_id) in _DEFERRED
 
 
-def refresh_paused_for_paint(config_dir: str | Path, session_id: str) -> bool:
+def paint_hold_live(config_dir: str | Path, session_id: str) -> bool:
+    """Whether a desktop first-frame paint hold is live for this session.
+
+    The route takes it from its entry until the snapshot frame is written, so
+    while it is held any refresh a bridge starts from the open path is priced
+    against that frame's own budget (``OPEN_FRAME_SNAPSHOT_BUDGET_S``), not the
+    manifest's longer first-paint wait. One dict lookup.
+    """
+    return bool(_PAINT_HOLDS.get(_key(config_dir, session_id)))
+
+
+def refresh_paused_for_paint(
+    config_dir: str | Path,
+    session_id: str,
+    *,
+    wait_s: float = _FIRST_PAINT_WAIT_S,
+) -> bool:
     """Whether awaiting this session's refresh from inside its own open is futile.
 
     :func:`refresh_deferred`, plus the case "ITS OWN OPEN TOO" created: a refresh
@@ -6640,6 +6733,16 @@ def refresh_paused_for_paint(config_dir: str | Path, session_id: str) -> bool:
     :func:`scan_payable_in_budget` says no first-paint wait could have paid for
     (a payable scan never pauses, and waiting on it still pays). Loop thread; two
     ``stat`` calls, and only while this session holds a paint.
+
+    ``wait_s`` IS THE BUDGET THE CALLER ACTUALLY HAS. It defaults to the
+    manifest's ``_FIRST_PAINT_WAIT_S`` (0.2 s); the desktop event stream's
+    snapshot budget is ``open_frame.OPEN_FRAME_SNAPSHOT_BUDGET_S`` (0.12 s) and
+    it passes that, because a hydration or scan priced payable against 0.2 s
+    can still be impossible to land inside 0.12 s -- the wait would burn the
+    snapshot's whole budget for the same ``building`` frame, and the refresh
+    would start its GIL-heavy decode beside the frame being built. Same
+    predicate, same constants, only the wait it is priced against is the
+    caller's own.
     """
     if refresh_deferred(config_dir, session_id):
         return True
@@ -6659,11 +6762,16 @@ def refresh_paused_for_paint(config_dir: str | Path, session_id: str) -> bool:
         has_previous=has_previous,
         rederive_bytes=rederive,
         hydration_bytes=hydration,
-        wait_s=_FIRST_PAINT_WAIT_S,
+        wait_s=wait_s,
     )
 
 
-def _defer_for_paint(config_dir: str | Path, session_id: str) -> asyncio.Event | None:
+def _defer_for_paint(
+    config_dir: str | Path,
+    session_id: str,
+    *,
+    wait_s: float = _FIRST_PAINT_WAIT_S,
+) -> asyncio.Event | None:
     """The hold event a NEW refresh must wait on, or ``None`` to start now.
 
     Decided synchronously when the task is created, so :func:`refresh_deferred`
@@ -6708,7 +6816,7 @@ def _defer_for_paint(config_dir: str | Path, session_id: str) -> asyncio.Event |
         has_previous=has_previous,
         rederive_bytes=rederive,
         hydration_bytes=hydration,
-        wait_s=_FIRST_PAINT_WAIT_S,
+        wait_s=wait_s,
     ):
         return None
     return entry[1]
@@ -7178,7 +7286,12 @@ def arm_refresh(config_dir: str | Path, session_id: str) -> "asyncio.Task[Any] |
     return task
 
 
-def start_refresh(config_dir: str | Path, session_id: str) -> "tuple[asyncio.Task[Any], bool]":
+def start_refresh(
+    config_dir: str | Path,
+    session_id: str,
+    *,
+    wait_s: float | None = None,
+) -> "tuple[asyncio.Task[Any], bool]":
     """Start (or join) the background refresh for one session.
 
     Single-flight per session, with the strong reference asyncio tasks need —
@@ -7226,7 +7339,12 @@ def start_refresh(config_dir: str | Path, session_id: str) -> "tuple[asyncio.Tas
                 return proxy, False
 
     previous_index = _PREVIOUS_INDEX.get()
-    hold = _defer_for_paint(config_dir, session_id)
+    refresh_executors = _REFRESH_EXECUTORS.get()
+    hold = _defer_for_paint(
+        config_dir,
+        session_id,
+        wait_s=_FIRST_PAINT_WAIT_S if wait_s is None else wait_s,
+    )
     if hold is not None:
         _DEFERRED.add(key)
 
@@ -7275,7 +7393,9 @@ def start_refresh(config_dir: str | Path, session_id: str) -> "tuple[asyncio.Tas
         _YIELD_TO.set(_yield_to_other_opens(key, config_dir, session_id))
         _PREVIOUS_INDEX.set(previous_index)
         try:
-            result = await asyncio.to_thread(refresh_index, config_dir, session_id)
+            result = await _run_off_loop(
+                refresh_executors, ("background",), refresh_index, config_dir, session_id
+            )
         finally:
             # Drop the strong reference immediately once the worker finishes
             # instead of keeping a prior multi-MB TranscriptIndex pinned.
@@ -7300,7 +7420,12 @@ def start_refresh(config_dir: str | Path, session_id: str) -> "tuple[asyncio.Tas
         _FAILURES.pop(key, None)
         if index is not None:
             cache_mtime = _mtime_or_none(
-                await asyncio.to_thread(_stat_or_none, index_path(config_dir, session_id))
+                await _run_off_loop(
+                    refresh_executors,
+                    ("meta", "interactive"),
+                    _stat_or_none,
+                    index_path(config_dir, session_id),
+                )
             )
             _remember(key, index, cache_mtime)
         return index
@@ -7386,7 +7511,12 @@ def _manifest_state(
 
 
 async def _manifest_state_off_loop(
-    session_id: str, state: str, index: TranscriptIndex | None, built_at: float | None
+    session_id: str,
+    state: str,
+    index: TranscriptIndex | None,
+    built_at: float | None,
+    *,
+    executors: Any = None,
 ) -> dict[str, Any]:
     """Build the checkpoint manifest without holding the event loop.
 
@@ -7395,15 +7525,21 @@ async def _manifest_state_off_loop(
     builds a ~1.5 MB manifest (2-4 ms warm, 98 ms first); a synchronous loop
     on its own, but the live-stall watchdog caught the main thread inside it
     behind a busy GIL. This is pure list/dict work over the resident index, so
-    hand it to the default executor the same way the surrounding freshness and
-    probe reads already run. Callers and tests of the synchronous helper are
-    unchanged.
+    hand it to the interactive executor (fallback: default executor) the same
+    way the surrounding freshness and probe reads run. Callers and tests of the
+    synchronous helper are unchanged.
     """
-    return await asyncio.to_thread(_manifest_state, session_id, state, index, built_at)
+    return await _run_off_loop(
+        executors, ("interactive", "meta"), _manifest_state, session_id, state, index, built_at
+    )
 
 
 async def checkpoints_view(
-    config_dir: str | Path, session_id: str, *, wait_s: float = _FIRST_PAINT_WAIT_S
+    config_dir: str | Path,
+    session_id: str,
+    *,
+    wait_s: float = _FIRST_PAINT_WAIT_S,
+    executors: Any = None,
 ) -> dict[str, Any]:
     """The ``sessions.checkpoints`` manifest for one local session.
 
@@ -7419,7 +7555,9 @@ async def checkpoints_view(
     with _PARSED_LOCK:
         resident_index = _RESIDENT.get(key)
     if resident_index is not None:
-        st, cache_st = await asyncio.to_thread(_freshness_pair, config_dir, session_id)
+        st, cache_st = await _run_off_loop(
+            executors, ("meta", "interactive"), _freshness_pair, config_dir, session_id
+        )
         with _PARSED_LOCK:
             still = _RESIDENT.get(key) is resident_index
             stamp = _RESIDENT_STAMP.get(key)
@@ -7438,12 +7576,21 @@ async def checkpoints_view(
         if st is not None and _sig_matches(resident_index.sig, st) and cache_stable:
             _touch_resident(key)
             return await _manifest_state_off_loop(
-                session_id, "ready", resident_index, _mtime_or_none(cache_st)
+                session_id,
+                "ready",
+                resident_index,
+                _mtime_or_none(cache_st),
+                executors=executors,
             )
     from local_operator.session import index_read_model
 
-    projected = await asyncio.to_thread(
-        index_read_model.checkpoint_manifest, config_dir, session_id, prefix_ok=True
+    projected = await _run_off_loop(
+        executors,
+        ("meta", "interactive"),
+        index_read_model.checkpoint_manifest,
+        config_dir,
+        session_id,
+        prefix_ok=True,
     )
     if projected.state == "ready":
         return projected.value
@@ -7454,17 +7601,30 @@ async def checkpoints_view(
         failed_at = _FAILURES.get(key)
         if failed_at is not None and (time.monotonic() - failed_at) < _FAILURE_COOLDOWN_S:
             return {**projected.value, "index": {**projected.value["index"], "state": "error"}}
-        head_info, head_identity = await asyncio.to_thread(
-            _resume_head_and_identity, config_dir, session_id
+        head_info, head_identity = await _run_off_loop(
+            executors,
+            ("meta", "interactive"),
+            _resume_head_and_identity,
+            config_dir,
+            session_id,
         )
-        journal_st = await asyncio.to_thread(_stat_or_none, _journal_path(config_dir, session_id))
+        journal_st = await _run_off_loop(
+            executors,
+            ("meta", "interactive"),
+            _stat_or_none,
+            _journal_path(config_dir, session_id),
+        )
         hydration_bytes = head_info[3] if head_info is not None else 0
         if head_identity is not None:
             with _PARSED_LOCK:
                 memo = _PARSED.get(str(index_path(config_dir, session_id)))
             if memo is not None and memo[0] == head_identity:
                 hydration_bytes = 0
-        task, started = start_refresh(config_dir, session_id)
+        exec_token = _REFRESH_EXECUTORS.set(executors)
+        try:
+            task, started = start_refresh(config_dir, session_id)
+        finally:
+            _REFRESH_EXECUTORS.reset(exec_token)
         if started:
             task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
             payable = hydration_bytes <= _PROBE_HYDRATION_HOLD_BYTES and scan_payable_in_budget(
@@ -7482,19 +7642,32 @@ async def checkpoints_view(
                         }
                     built = task.result()
                     if built is not None:
-                        cache_st = await asyncio.to_thread(
-                            _stat_or_none, index_path(config_dir, session_id)
+                        cache_st = await _run_off_loop(
+                            executors,
+                            ("meta", "interactive"),
+                            _stat_or_none,
+                            index_path(config_dir, session_id),
                         )
                         return await _manifest_state_off_loop(
-                            session_id, "ready", built, _mtime_or_none(cache_st)
+                            session_id,
+                            "ready",
+                            built,
+                            _mtime_or_none(cache_st),
+                            executors=executors,
                         )
-                    return await _manifest_state_off_loop(session_id, "ready", None, None)
+                    return await _manifest_state_off_loop(
+                        session_id, "ready", None, None, executors=executors
+                    )
         return projected.value
 
     # Guard against synchronous multi-megabyte .snapshot decode during paint holds.
     if _PAINT_HOLDS or refresh_paused_for_paint(config_dir, session_id):
-        head_info, head_identity = await asyncio.to_thread(
-            _resume_head_and_identity, config_dir, session_id
+        head_info, head_identity = await _run_off_loop(
+            executors,
+            ("meta", "interactive"),
+            _resume_head_and_identity,
+            config_dir,
+            session_id,
         )
         hydration_bytes = head_info[3] if head_info is not None else 0
         if head_identity is not None:
@@ -7505,35 +7678,51 @@ async def checkpoints_view(
         if hydration_bytes > _PROBE_HYDRATION_HOLD_BYTES:
             failed_at = _FAILURES.get(key)
             if failed_at is not None and (time.monotonic() - failed_at) < _FAILURE_COOLDOWN_S:
-                return await _manifest_state_off_loop(session_id, "error", resident_index, None)
-            task, started = start_refresh(config_dir, session_id)
+                return await _manifest_state_off_loop(
+                    session_id, "error", resident_index, None, executors=executors
+                )
+            exec_token = _REFRESH_EXECUTORS.set(executors)
+            try:
+                task, started = start_refresh(config_dir, session_id)
+            finally:
+                _REFRESH_EXECUTORS.reset(exec_token)
             if started:
                 task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
-            return await _manifest_state_off_loop(session_id, "building", resident_index, None)
+            return await _manifest_state_off_loop(
+                session_id, "building", resident_index, None, executors=executors
+            )
 
     # Legacy, stale, corrupt and archive cases retain the correct prior payload
     # and its cost. A compact optimization is never authority to drop rail facts.
-    probe = await asyncio.to_thread(probe_index, config_dir, session_id)
+    probe = await _run_off_loop(
+        executors, ("interactive", "meta"), probe_index, config_dir, session_id
+    )
     if probe.state == "missing":
         # No journal: a draft or a session with nothing written yet. An empty
         # manifest is the honest answer, matching history's empty page.
-        return await _manifest_state_off_loop(session_id, "ready", None, None)
+        return await _manifest_state_off_loop(session_id, "ready", None, None, executors=executors)
     if probe.state == "ready":
         if probe.index is not None:
             _remember(key, probe.index, probe.built_at)
             index_read_model.schedule_materialize(config_dir, session_id, probe.index)
-        return await _manifest_state_off_loop(session_id, "ready", probe.index, probe.built_at)
+        return await _manifest_state_off_loop(
+            session_id, "ready", probe.index, probe.built_at, executors=executors
+        )
 
     failed_at = _FAILURES.get(key)
     if failed_at is not None and (time.monotonic() - failed_at) < _FAILURE_COOLDOWN_S:
-        return await _manifest_state_off_loop(session_id, "error", probe.index, probe.built_at)
+        return await _manifest_state_off_loop(
+            session_id, "error", probe.index, probe.built_at, executors=executors
+        )
     # Pass ``probe.index`` through the ``_PREVIOUS_INDEX`` ContextVar so
     # ``start_refresh`` stays strictly two-argument (many callers and tests
     # substitute ``start_refresh(config_dir, session_id)``).
     prev_token = _PREVIOUS_INDEX.set(probe.index)
+    exec_token = _REFRESH_EXECUTORS.set(executors)
     try:
         task, started = start_refresh(config_dir, session_id)
     finally:
+        _REFRESH_EXECUTORS.reset(exec_token)
         _PREVIOUS_INDEX.reset(prev_token)
     if started:
         # Retrieve a failed build's exception on every path that does not await
@@ -7585,15 +7774,26 @@ async def checkpoints_view(
         # build that settled since this poll joined it.
         settled = task.done()
     if not settled:
-        return await _manifest_state_off_loop(session_id, "building", probe.index, probe.built_at)
+        return await _manifest_state_off_loop(
+            session_id, "building", probe.index, probe.built_at, executors=executors
+        )
     error = task.exception()
     if error is not None:
-        return await _manifest_state_off_loop(session_id, "error", probe.index, probe.built_at)
+        return await _manifest_state_off_loop(
+            session_id, "error", probe.index, probe.built_at, executors=executors
+        )
     built = task.result()
     if built is not None:
-        cache_st = await asyncio.to_thread(_stat_or_none, index_path(config_dir, session_id))
-        return await _manifest_state_off_loop(session_id, "ready", built, _mtime_or_none(cache_st))
-    return await _manifest_state_off_loop(session_id, "ready", None, None)
+        cache_st = await _run_off_loop(
+            executors,
+            ("meta", "interactive"),
+            _stat_or_none,
+            index_path(config_dir, session_id),
+        )
+        return await _manifest_state_off_loop(
+            session_id, "ready", built, _mtime_or_none(cache_st), executors=executors
+        )
+    return await _manifest_state_off_loop(session_id, "ready", None, None, executors=executors)
 
 
 def _stat_or_none(path: Path) -> os.stat_result | None:

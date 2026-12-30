@@ -31,6 +31,7 @@ from typing import (
     Protocol,
     cast,
 )
+from weakref import WeakKeyDictionary
 
 import httpx
 
@@ -110,6 +111,14 @@ if TYPE_CHECKING:  # auth_store stays off this module's runtime import graph
 LoginCallbackFactory = Callable[[ProviderDefinition], "LoginCallbacks"]
 
 logger = logging.getLogger("local_operator.providers.controller")
+
+#: Bounded per-provider concurrency cap for parallel OAuth account usage fetches.
+_ACCOUNT_FETCH_CONCURRENCY = 4
+
+
+class _UsageFlightLeaderCancelled(Exception):
+    """Internal signal that a single-flight ``fetch_usage`` leader was cancelled."""
+
 
 #: How long an empty refresh keeps deferring to old data before it is believed.
 #: The empty-over-data heuristic reads a blank answer over non-empty history as
@@ -1894,34 +1903,20 @@ class ProviderController:
             _invalidate_cached_listing(storage_id)
         return f"Removed {removed} credential(s) for '{provider_id}'."
 
-    # -- usage -------------------------------------------------------------
-    async def fetch_usage(
-        self,
-        provider_ids: list[str] | None = None,
-        *,
-        force_refresh: bool = False,
-    ) -> list[UsageReport]:
-        """Fetch normalized usage reports for the requested (or all
-        report-able) providers. Never raises: a provider with no reachable
-        credential or endpoint is simply absent from the result, and one
-        malformed provider never aborts the others.
+    #: Class-level in-process single-flight table for :meth:`fetch_usage`,
+    #: scoped per event loop so tests with separate loops never collide and
+    #: keyed by ``(auth_db_path, targets, force_refresh, persisted_usage_only)``.
+    #: ``force_refresh=True`` NEVER coalesces onto ``force_refresh=False``.
+    _usage_flights: ClassVar[
+        WeakKeyDictionary[
+            asyncio.AbstractEventLoop,
+            dict[tuple[str, tuple[str, ...], bool, bool], asyncio.Future[list[UsageReport]]],
+        ]
+    ] = WeakKeyDictionary()
 
-        Two accelerators sit in front of the network (see
-        :mod:`local_operator.providers.usage_cache`):
-
-        - A **shared on-disk cache** keyed per provider + account set, so a
-          fresh entry answers with no network at all — and because it is shared
-          across every lop session on this machine, one session's refresh is
-          every session's answer.
-        - **Parallel fan-out** across providers. The old loop awaited each
-          provider in turn, so the panel waited for the SUM of the round trips;
-          now it waits for the slowest one.
-
-        ``force_refresh`` bypasses the fresh-cache check (the panel's ``r``)
-        but still writes its result back, so the next read — in this session or
-        any other — is instant.
-        """
-        targets = provider_ids or []
+    def resolve_usage_targets(self, provider_ids: list[str] | None = None) -> list[str]:
+        """Resolve and deduplicate target provider ids for a usage fetch."""
+        targets = list(provider_ids) if provider_ids else []
         if not targets:
             # The SAME predicate `/provider` and `/usage <provider>` use. An env key
             # counts (it is the tier the stream cascade resolves), but only where an
@@ -1936,9 +1931,22 @@ class ProviderController:
             )
         # De-duplicate aliases that share a storage id (openai vs
         # openai-device; xai vs xai-oauth) so one request/one report per row.
-        targets = self._dedupe_targets(targets)
-        if not targets:
-            return []
+        return self._dedupe_targets(targets)
+
+    def _auth_store_flight_key(self) -> str:
+        raw = getattr(self.auth_store, "db_path", None) or getattr(
+            self.auth_store, "_db_path", None
+        )
+        if raw is not None:
+            try:
+                return os.path.realpath(os.fspath(raw))
+            except (OSError, TypeError):
+                return str(raw)
+        return f"mem:{id(self.auth_store)}"
+
+    async def _run_fetch_usage(
+        self, targets: list[str], *, force_refresh: bool
+    ) -> list[UsageReport]:
         reports: list[UsageReport] = []
         async with httpx.AsyncClient() as client:
             results = await asyncio.gather(
@@ -1955,6 +1963,90 @@ class ProviderController:
                 continue
             reports.extend(result)
         return refresh_cached_estimates(reports)
+
+    # -- usage -------------------------------------------------------------
+    async def fetch_usage(
+        self,
+        provider_ids: list[str] | None = None,
+        *,
+        force_refresh: bool = False,
+    ) -> list[UsageReport]:
+        """Fetch normalized usage reports for the requested (or all
+        report-able) providers. Never raises: a provider with no reachable
+        credential or endpoint is simply absent from the result, and one
+        malformed provider never aborts the others.
+
+        Three accelerators sit in front of the network (see
+        :mod:`local_operator.providers.usage_cache`):
+
+        - A **shared on-disk cache** keyed per provider + account set, so a
+          fresh entry answers with no network at all — and because it is shared
+          across every lop session on this machine, one session's refresh is
+          every session's answer.
+        - **In-process single-flight coalescing** keyed by auth store, targets,
+          ``force_refresh``, and ``_persisted_usage_only``, so concurrent
+          ``/v1/desktop/usage?live=true`` requests share one fan-out without
+          ever coalescing ``force_refresh=True`` onto ``force_refresh=False``.
+        - **Parallel fan-out** across providers (and across OAuth accounts
+          within a provider). The old loop awaited each provider in turn, so
+          the panel waited for the SUM of the round trips; now it waits for the
+          slowest one.
+
+        ``force_refresh`` bypasses the fresh-cache check (the panel's ``r``)
+        but still writes its result back, so the next read — in this session or
+        any other — is instant.
+        """
+        if provider_ids:
+            targets = self._dedupe_targets(list(provider_ids))
+        else:
+            targets = await asyncio.to_thread(self.resolve_usage_targets, None)
+        if not targets:
+            return []
+
+        loop = asyncio.get_running_loop()
+        flights = ProviderController._usage_flights.get(loop)
+        if flights is None:
+            flights = {}
+            ProviderController._usage_flights[loop] = flights
+        flight_key = (
+            self._auth_store_flight_key(),
+            tuple(targets),
+            bool(force_refresh),
+            bool(self._persisted_usage_only),
+        )
+
+        while True:
+            running = flights.get(flight_key)
+            if running is not None:
+                try:
+                    shared = await asyncio.shield(running)
+                    return list(shared)
+                except _UsageFlightLeaderCancelled:
+                    # Leader was cancelled before finishing; retry so this live
+                    # caller starts (or joins) a fresh flight on its own store.
+                    continue
+
+            flight: asyncio.Future[list[UsageReport]] = loop.create_future()
+            flights[flight_key] = flight
+            try:
+                result = await self._run_fetch_usage(targets, force_refresh=force_refresh)
+            except asyncio.CancelledError:
+                if not flight.done():
+                    flight.set_exception(_UsageFlightLeaderCancelled())
+                    flight.exception()
+                raise
+            except BaseException as exc:
+                if not flight.done():
+                    flight.set_exception(exc)
+                    flight.exception()
+                raise
+            else:
+                if not flight.done():
+                    flight.set_result(result)
+                return list(result)
+            finally:
+                if flights.get(flight_key) is flight:
+                    del flights[flight_key]
 
     #: In-flight redeems by ``(provider, target, redeem_request_id)``, and the
     #: locks that SERIALIZE distinct attempts on one target.
@@ -3350,7 +3442,10 @@ class ProviderController:
             # ref would be a promise the fetch cannot keep.
             labels_by_row: dict[str, int] = {}
             try:
-                for row in self.auth_store.list_credentials(self._storage_id(provider)):
+                stored_rows = await asyncio.to_thread(
+                    self.auth_store.list_credentials, self._storage_id(provider)
+                )
+                for row in stored_rows:
                     row_id = int(getattr(row, "id", 0) or 0)
                     if row_id:
                         refs_by_row[row_id] = self._credential_ref(row)
@@ -3389,36 +3484,20 @@ class ProviderController:
             # flattens limits with no dedup by id -- the same window would
             # render twice. Set on the ATTEMPT, not on success: a failure is a
             # property of the ticket, not of the identity that reached it.
+            #
+            # Pre-classify identities in ``expected`` order so single-attempt
+            # console semantics, backoff skips, dead-grant verdicts, and final
+            # merge ordering remain 100% deterministic while live per-account
+            # network fetches run concurrently under a bounded semaphore.
             console_attempted = False
-            for identity in expected:
-                prior = previous_by_id.get(identity)
-                if self._account_in_backoff(prior, now_ms, force=force_refresh):
-                    continue
-                access = accesses_by_id.get(identity)
-                if access is None:
-                    # The stored grant minted no bearer this cycle (expired,
-                    # no refresh token, or the store omitted it). For QwenCloud
-                    # that is the STEADY state, not a transient miss: the row's
-                    # `expires` is in the past and neither ProviderDefinition
-                    # declares a refresh_token, so `_ensure_oauth_fresh` can
-                    # never revive it. A console session cookie stored
-                    # separately can still answer, and this is the only place
-                    # it is reachable -- with `expected` non-empty the API-key
-                    # route below is dead code for this provider.
-                    if console_attempted:
-                        continue
+            slot_results: dict[int, tuple[str, UsageReport]] = {}
+            sem = asyncio.Semaphore(_ACCOUNT_FETCH_CONCURRENCY)
+            account_tasks: list[Any] = []
+
+            async def _fetch_console_slot(idx: int, identity: str) -> None:
+                async with sem:
                     console, console_note = await self._qwencloud_console_creds(provider)
                     if console is None:
-                        # Set on the ATTEMPT, not on success -- the flag's own
-                        # comment above says so, and the cost of not doing it
-                        # is not one wasted call. A locked store whose broker
-                        # cannot be started makes `retrieve_secret` poll to
-                        # `STARTUP_TIMEOUT_S` twice (client.py:71,254-259):
-                        # measured at 10 s per call, so leaving the flag False
-                        # re-runs that for EVERY expected identity -- three
-                        # dead grants froze the event loop for a measured 30 s
-                        # inside the `asyncio.gather` that paints the panel.
-                        console_attempted = True
                         if console_note:
                             # A state with a remedy keeps the provider block on
                             # screen with the reason, rather than letting it
@@ -3430,45 +3509,83 @@ class ProviderController:
                                 notes=console_note,
                                 # The remedy is a command the user runs in
                                 # ANOTHER terminal, so the note has to clear
-                                # itself once they have run it. Without a
-                                # scheduled probe this payload expires on the
-                                # full jittered 5-minute TTL and the note
-                                # survives `lop secret unlock` until it lapses
-                                # or the user presses `r` -- the "permanent
-                                # message the user cannot act their way out of"
-                                # polarity defect `_account_in_backoff` below
-                                # names, which this codebase has already paid
-                                # for once. Measured: re-probing an unlocked
-                                # store costs one sub-millisecond retrieval.
+                                # itself once they have run it.
                                 next_probe_at_ms=now_ms + USAGE_FAILURE_BACKOFF_MS,
                             )
-                            live[report_identity_key(report) or identity] = report
-                        continue
-                    console_attempted = True
+                            slot_results[idx] = (report_identity_key(report) or identity, report)
+                        return
                     try:
                         report = await self._fetch_one(
                             client, provider, access=None, extra_creds=console
                         )
                     except Exception:  # noqa: BLE001 — one bad account, not the provider
-                        continue
+                        return
                     if report is None:
-                        continue
+                        return
                     if not report.identity:
                         report.identity = identity
-                    live[report_identity_key(report) or identity] = report
+                    slot_results[idx] = (report_identity_key(report) or identity, report)
+
+            async def _fetch_live_slot(
+                idx: int,
+                identity: str,
+                prior: UsageReport | None,
+                access: Any,
+            ) -> None:
+                async with sem:
+                    try:
+                        report = await self._fetch_one(client, provider, access=access)
+                    except CredentialInvalidError:
+                        # Only a terminal grant verdict, not the usage GET's 401,
+                        # means the user needs to sign in again.
+                        dead_reason = None
+                        dead_org = None
+                        if access.credential_id is not None:
+                            reason_fn = getattr(self.auth_store, "grant_dead_reason", None)
+                            org_fn = getattr(self.auth_store, "grant_dead_org_name", None)
+                            if callable(reason_fn):
+                                dead_reason = reason_fn(access.credential_id)
+                            if callable(org_fn):
+                                dead_org = org_fn(access.credential_id)
+                        slot_results[idx] = (
+                            identity,
+                            self._mark_account_invalid(
+                                prior,
+                                provider=provider,
+                                identity=identity,
+                                now_ms=now_ms,
+                                reason=dead_reason if isinstance(dead_reason, str) else None,
+                                org_name=dead_org if isinstance(dead_org, str) else None,
+                            ),
+                        )
+                        return
+                    except Exception:  # noqa: BLE001 — one bad account, not the provider
+                        return
+                    if report is None:
+                        return
+                    if not report.identity:
+                        report.identity = identity
+                    slot_results[idx] = (report_identity_key(report) or identity, report)
+
+            for idx, identity in enumerate(expected):
+                prior = previous_by_id.get(identity)
+                if self._account_in_backoff(prior, now_ms, force=force_refresh):
+                    continue
+                access = accesses_by_id.get(identity)
+                if access is None:
+                    # The stored grant minted no bearer this cycle (expired,
+                    # no refresh token, or the store omitted it). Attempt the
+                    # QwenCloud console cookie at most once per cycle.
+                    if console_attempted:
+                        continue
+                    console_attempted = True
+                    account_tasks.append(_fetch_console_slot(idx, identity))
                     continue
                 if access.credential_invalid:
                     # The store minted no bearer and said why: the grant is
                     # dead. Record that verdict instead of probing with an
                     # empty token, which would fail as a generic 401 and land
                     # this account back in the transient-failure path.
-                    #
-                    # Direct access, not ``getattr(..., False)``: every access
-                    # here is an ``OAuthAccess`` row from ``list_oauth_accesses``,
-                    # where the field always exists (default ``False``). The
-                    # defensive spelling only ever covered test doubles that
-                    # omitted the field, and ``configure.py`` reads the same
-                    # field the same way (#618 R12).
                     from local_operator.providers.auth_store import (
                         GRANT_DEAD_ORG_NAME_KEY,
                         GRANT_DEAD_REASON_KEY,
@@ -3477,45 +3594,25 @@ class ProviderController:
                     raw_data = access.raw if isinstance(access.raw, dict) else {}
                     raw_reason = raw_data.get(GRANT_DEAD_REASON_KEY)
                     raw_org = raw_data.get(GRANT_DEAD_ORG_NAME_KEY)
-                    live[identity] = self._mark_account_invalid(
-                        prior,
-                        provider=provider,
-                        identity=identity,
-                        now_ms=now_ms,
-                        reason=raw_reason if isinstance(raw_reason, str) else None,
-                        org_name=raw_org if isinstance(raw_org, str) else None,
+                    slot_results[idx] = (
+                        identity,
+                        self._mark_account_invalid(
+                            prior,
+                            provider=provider,
+                            identity=identity,
+                            now_ms=now_ms,
+                            reason=raw_reason if isinstance(raw_reason, str) else None,
+                            org_name=raw_org if isinstance(raw_org, str) else None,
+                        ),
                     )
                     continue
-                try:
-                    report = await self._fetch_one(client, provider, access=access)
-                except CredentialInvalidError:
-                    # Only a terminal grant verdict, not the usage GET's 401,
-                    # means the user needs to sign in again.
-                    dead_reason = None
-                    dead_org = None
-                    if access.credential_id is not None:
-                        reason_fn = getattr(self.auth_store, "grant_dead_reason", None)
-                        org_fn = getattr(self.auth_store, "grant_dead_org_name", None)
-                        if callable(reason_fn):
-                            dead_reason = reason_fn(access.credential_id)
-                        if callable(org_fn):
-                            dead_org = org_fn(access.credential_id)
-                    live[identity] = self._mark_account_invalid(
-                        prior,
-                        provider=provider,
-                        identity=identity,
-                        now_ms=now_ms,
-                        reason=dead_reason if isinstance(dead_reason, str) else None,
-                        org_name=dead_org if isinstance(dead_org, str) else None,
-                    )
-                    continue
-                except Exception:  # noqa: BLE001 — one bad account, not the provider
-                    continue
-                if report is None:
-                    continue
-                if not report.identity:
-                    report.identity = identity
-                live[report_identity_key(report) or identity] = report
+                account_tasks.append(_fetch_live_slot(idx, identity, prior, access))
+
+            if account_tasks:
+                await asyncio.gather(*account_tasks)
+            for idx in sorted(slot_results):
+                key, report = slot_results[idx]
+                live[key] = report
             return self._merge_account_reports(
                 provider=provider,
                 expected=expected,

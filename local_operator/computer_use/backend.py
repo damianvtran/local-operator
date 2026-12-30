@@ -254,14 +254,92 @@ class CompanionProbeResult:
     error: str = ""
 
 
+#: Environment override pointing at a companion binary/bundle. Mirrors the
+#: desktop app's dev-mode knob so a locally built companion can be used before
+#: anything is staged.
+COMPANION_BIN_ENV = "LOCAL_OPERATOR_COMPUTER_BIN"
+
+#: Packaged Linux desktop installs (deb/rpm) place the app under ``/opt/<product>``.
+#: electron-builder's productName is "Local Operator" while package-name installs
+#: use the sanitized directory, so every known spelling is searched (a wrong
+#: candidate is inert: it does not exist, and any hit is verified by probe).
+_LINUX_INSTALL_PREFIXES: tuple[Path, ...] = (
+    Path("/opt/Local Operator"),
+    Path("/opt/local-operator"),
+    Path("/opt/localoperator"),
+)
+
+
+@dataclass(frozen=True)
+class CompanionPathCandidate:
+    """One location searched for the companion and why it is searched."""
+
+    path: Path
+    source: str  # "staged" | "env" | "appimage" | "install"
+
+
+def _companion_binary_name() -> str:
+    """File name of the standalone companion binary shipped outside macOS bundles."""
+    return "local-operator-computer.exe" if sys.platform == "win32" else "local-operator-computer"
+
+
 def default_staged_companion_path(home: Path | None = None) -> Path:
     """Default staged location of the native Local Operator Computer companion."""
     base = (home if home is not None else Path.home()) / ".local" / "share" / "lop" / "computer"
     if sys.platform == "darwin":
         return base / "Local Operator Computer.app"
-    if sys.platform == "win32":
-        return base / "local-operator-computer.exe"
-    return base / "local-operator-computer"
+    return base / _companion_binary_name()
+
+
+def companion_path_candidates(home: Path | None = None) -> tuple[CompanionPathCandidate, ...]:
+    """Ordered locations the companion can live in on this platform.
+
+    The user-local staged path the desktop app installs into is always first and
+    is the only candidate on macOS (there the staged artifact is a signed
+    ``.app`` bundle and code-signing verification covers ``.app`` targets only).
+    Elsewhere the staged path stays primary and is followed by fallbacks for an
+    install whose desktop app has not staged anything yet:
+
+    * ``env`` -- ``LOCAL_OPERATOR_COMPUTER_BIN`` (local/dev builds),
+    * ``appimage`` -- the Electron AppImage mount (``$APPDIR/resources/computer``),
+    * ``install`` -- packaged Linux installs (``/opt/<product>/resources/computer``).
+
+    Candidates are returned whether or not they exist so callers can report
+    every location that was searched.
+    """
+    candidates = [CompanionPathCandidate(default_staged_companion_path(home), "staged")]
+    if sys.platform != "darwin":
+        # macOS verifies only a staged ``.app`` bundle (codesign + staged-only
+        # TCC identity), so an override path is never a macOS candidate: it
+        # would launch an unverified binary beside the documented staged path.
+        raw_override = os.environ.get(COMPANION_BIN_ENV, "").strip()
+        if raw_override:
+            try:
+                candidates.append(CompanionPathCandidate(Path(raw_override).expanduser(), "env"))
+            except RuntimeError:
+                pass  # unresolvable ``~`` in the override -- ignore it, never guess
+    if sys.platform.startswith("linux"):
+        bundled_rel = Path("resources") / "computer" / _companion_binary_name()
+        appdir = os.environ.get("APPDIR", "").strip()
+        if appdir:
+            candidates.append(CompanionPathCandidate(Path(appdir) / bundled_rel, "appimage"))
+        candidates.extend(
+            CompanionPathCandidate(prefix / bundled_rel, "install")
+            for prefix in _LINUX_INSTALL_PREFIXES
+        )
+    return tuple(dict.fromkeys(candidates))
+
+
+def discover_companion_path(home: Path | None = None) -> Path:
+    """Return the first existing companion candidate, else the staged default path."""
+    candidates = companion_path_candidates(home)
+    for candidate in candidates:
+        try:
+            if candidate.path.exists():
+                return candidate.path
+        except OSError:
+            continue
+    return candidates[0].path
 
 
 def companion_executable_for(staged_path: Path) -> Path:
@@ -305,6 +383,21 @@ def companion_executable_for(staged_path: Path) -> Path:
     return staged_path
 
 
+def _companion_not_found_error() -> str:
+    """Actionable ``not found`` text naming what was searched and the way out."""
+    searched = ", ".join(str(candidate.path) for candidate in companion_path_candidates())
+    target_kind = (
+        "Local Operator Computer .app bundle"
+        if sys.platform == "darwin"
+        else f"{_companion_binary_name()} binary"
+    )
+    return (
+        f"staged companion not found (searched: {searched}); launch the Local Operator "
+        f"desktop app so it stages the companion, or set {COMPANION_BIN_ENV} to a "
+        f"{target_kind}"
+    )
+
+
 def verify_staged_companion(
     staged_path: Path | None = None,
     *,
@@ -314,11 +407,17 @@ def verify_staged_companion(
     """Verify the staged companion binary via ``--lo-computer-probe`` (no UI/prompts).
 
     Read-only: never launches the daemon, opens a window, registers a hotkey,
-    or triggers an OS permission prompt.
+    or triggers an OS permission prompt. Without an explicit ``staged_path``
+    the first existing :func:`companion_path_candidates` entry is verified.
     """
-    target = staged_path if staged_path is not None else default_staged_companion_path()
+    if staged_path is not None:
+        target = staged_path
+        missing_error = "staged companion not found"
+    else:
+        target = discover_companion_path()
+        missing_error = _companion_not_found_error()
     if not target.exists():
-        return CompanionProbeResult(ok=False, path=target, error="staged companion not found")
+        return CompanionProbeResult(ok=False, path=target, error=missing_error)
     if is_link(target):
         return CompanionProbeResult(
             ok=False, path=target, error="staged companion must not be a symlink"
@@ -505,9 +604,18 @@ def _unredirected_default_config_dir() -> Path:
     return (Path.home() / DEFAULT_CONFIG_DIRNAME).resolve()
 
 
-_COMPANION_EXE_NAME = "LocalOperatorComputer"
-_COMPANION_EXE_SUFFIX = f"/{_COMPANION_EXE_NAME}"
+#: Companion executable basenames across platforms: the macOS ``.app`` bundle
+#: binary (``LocalOperatorComputer``), the Linux standalone binary and the
+#: Windows one (``local-operator-computer.exe``).
+_COMPANION_EXE_NAMES: tuple[str, ...] = (
+    "LocalOperatorComputer",
+    "local-operator-computer",
+    "local-operator-computer.exe",
+)
 _COMPANION_BUNDLE_REL_PREFIX = "Local Operator Computer.app/"
+#: Prefixes that make ``<prefix>/<exe>`` a real ``argv[0]`` rather than a path
+#: passed as an argument to some other binary (``grep``, ``sh -c``, ``python``).
+_COMPANION_PATH_PREFIXES: tuple[str, ...] = ("/", "./", "../", "~/", _COMPANION_BUNDLE_REL_PREFIX)
 _DARWIN_ENV_KEY_RE = re.compile(r"(?:^| )([A-Za-z_][A-Za-z0-9_%.-]*)=")
 _REAL_SUBPROCESS_POPEN = subprocess.Popen
 _REAL_SUBPROCESS_RUN = subprocess.run
@@ -549,38 +657,41 @@ def _list_posix_processes() -> str | None:
 
 
 def _extract_companion_args(command: str) -> str | None:
-    """Return trailing args if ``command`` invokes ``LocalOperatorComputer``, else ``None``.
+    """Return trailing args if ``command`` invokes the companion binary, else ``None``.
 
-    Handles macOS ``.app`` paths containing spaces (such as
-    ``/Users/.../Local Operator Computer.app/Contents/MacOS/LocalOperatorComputer``)
+    Recognises every platform's companion executable (see
+    :data:`_COMPANION_EXE_NAMES`) and handles paths containing spaces such as
+    macOS ``/Users/.../Local Operator Computer.app/Contents/MacOS/LocalOperatorComputer``
+    or Linux ``/opt/Local Operator/resources/computer/local-operator-computer``,
     while rejecting wrapper/search commands (``grep``, ``sh -c``, ``python``)
-    and unrelated executables sharing a prefix (``LocalOperatorComputerHelper``).
+    and unrelated executables sharing a prefix (``LocalOperatorComputerHelper``,
+    ``local-operator-computer.bak``).
     """
     cmd = command.strip()
     if not cmd:
         return None
 
     first_tok = cmd.split(None, 1)[0]
-    if Path(first_tok).name == _COMPANION_EXE_NAME:
+    if Path(first_tok).name in _COMPANION_EXE_NAMES:
         return cmd[len(first_tok) :].strip()
 
-    idx = cmd.find(_COMPANION_EXE_SUFFIX)
-    if idx == -1:
-        return None
-    prefix = cmd[:idx]
-    after = cmd[idx + len(_COMPANION_EXE_SUFFIX) :]
-    if after and not after[0].isspace():
-        return None
-    # Verify argv[0] is actually a path to the executable rather than a path
-    # passed as an argument to another binary (e.g. ``grep`` or ``/bin/sh -c``).
-    if not (
-        prefix.startswith(("/", "./", "../", "~/", _COMPANION_BUNDLE_REL_PREFIX))
-        or prefix == "Local Operator Computer.app/Contents/MacOS"
-    ):
-        return None
-    if " -" in prefix or " /" in prefix or "'" in prefix or '"' in prefix:
-        return None
-    return after.strip()
+    # argv[0] contains a space, so the first whitespace token is not the whole
+    # path: look for ``/<exe>`` followed by whitespace or end of command.
+    for exe_name in _COMPANION_EXE_NAMES:
+        suffix = f"/{exe_name}"
+        idx = cmd.find(suffix)
+        while idx != -1:
+            prefix = cmd[:idx]
+            after = cmd[idx + len(suffix) :]
+            if not after or after[0].isspace():
+                # Verify argv[0] is actually a path to the executable rather than
+                # a path passed as an argument to another binary.
+                if prefix.startswith(_COMPANION_PATH_PREFIXES) and not (
+                    " -" in prefix or " /" in prefix or "'" in prefix or '"' in prefix
+                ):
+                    return after.strip()
+            idx = cmd.find(suffix, idx + 1)
+    return None
 
 
 def _extract_config_dir_arg(args_str: str) -> tuple[bool, Path | None]:
@@ -715,12 +826,15 @@ def _resolve_config_root_from_env(env: Mapping[str, str]) -> Path | None:
 
 
 def is_companion_process(pid: int) -> bool:
-    """Return ``True`` iff ``pid`` is a live ``LocalOperatorComputer`` daemon process.
+    """Return ``True`` iff ``pid`` is a live Local Operator Computer daemon process.
 
-    Verifies the process command via ``ps -ww -p <pid> -o command=`` on POSIX
-    and fails closed (``False``) on non-POSIX platforms, ``pid == os.getpid()``,
-    transient ``--lo-computer-probe`` processes, unrelated binaries, or ``ps``
-    failures so a stale or recycled ``host.json`` PID is never signaled.
+    Matches every platform's companion executable name (macOS
+    ``LocalOperatorComputer``, Linux ``local-operator-computer``, Windows
+    ``local-operator-computer.exe``). Verifies the process command via
+    ``ps -ww -p <pid> -o command=`` on POSIX and fails closed (``False``) on
+    non-POSIX platforms, ``pid == os.getpid()``, transient
+    ``--lo-computer-probe`` processes, unrelated binaries, or ``ps`` failures so
+    a stale or recycled ``host.json`` PID is never signaled.
     """
     try:
         target_pid = int(pid)
@@ -801,9 +915,10 @@ def _parse_companion_pids(
 
 
 def find_companion_pids_for_root(root: Path | None = None) -> list[int]:
-    """Return running ``LocalOperatorComputer`` PIDs scoped strictly to ``root``.
+    """Return running companion PIDs scoped strictly to ``root``.
 
-    Inspects POSIX processes via ``ps -ww -axo pid=,command=`` (never ``pkill``).
+    Recognises every platform's companion executable name. Inspects POSIX
+    processes via ``ps -ww -axo pid=,command=`` (never ``pkill``).
     Processes carrying an explicit ``--config-dir`` match ONLY when that path
     resolves to ``target_root``; processes without ``--config-dir`` have their
     process environment inspected (``ps -ww -E`` on macOS, ``/proc/<pid>/environ``
@@ -2435,13 +2550,17 @@ __all__ = [
     "PROBE_CLI_FLAG",
     "PROBE_MARKER",
     "USER_POINTER_CAPABILITY",
+    "COMPANION_BIN_ENV",
+    "CompanionPathCandidate",
     "CompanionProbeResult",
     "ComputerHostClient",
     "ComputerHostError",
     "ComputerHostUnreachable",
     "ComputerPreDeliveryFailure",
     "companion_executable_for",
+    "companion_path_candidates",
     "default_staged_companion_path",
+    "discover_companion_path",
     "find_companion_pids_for_root",
     "host_supports_capability",
     "is_companion_process",

@@ -328,7 +328,10 @@ MEASURED_TOKENS: dict[str, int] = {
     # RE-MEASURED (lean wire schemas): 1689 -> 1509 (-180), terse parameter
     # descriptions on ``AgentParams`` while ``tool://agent`` ops/notes retain
     # full reference prose.
-    "agent": 1509,
+    # 1509 -> 1542 (bulk profile approvals): Agents Approve all / batch `ids` apply
+    # and no-ask consent guidance in the proposal notes line; measured via this
+    # test's canonical `render_tool_doc` + `count_text_tokens` arm.
+    "agent": 1542,
     # RE-MEASURED (ask/notify dedupe, asks/dedupe.py): 1079 -> 1078. The
     # restraint now says "decide, never for FYI" and "asking notifies: never
     # also `notify` it"; trims elsewhere in the same paragraph pay for it so
@@ -710,7 +713,14 @@ MEASURED_TOKENS: dict[str, int] = {
     # command op blurb and its notes line were rewritten; the doc sits at 8,187
     # chars (5 under the 8,192-char soft cap); 2165 -> 2174 deferred tokens; no
     # other tool moved.
-    "computer": 2174,
+    # RE-MEASURED 2026-12-28 via this ledger (fix-forward: `device_control` added
+    # to PermissionName grew the rendered doc to 8,204 chars, 12 over the
+    # 8,192-char soft cap): the `observe` op blurb drops its "(auto-screenshots
+    # sparse AX)" parenthetical (the Purpose line still states it) and the `act`
+    # blurb drops its "inline return_screenshot" clause (the `return_screenshot`
+    # param description still states it), back to 8,149 chars; 2174 -> 2165
+    # deferred tokens; no other tool moved.
+    "computer": 2165,
     "console": 1228,
     # The ordered-hunks and anchor-line descriptions were shortened without
     # changing their contract; this is the measured tool://edit cost (347 -> 326).
@@ -1005,7 +1015,9 @@ MEASURED_TOKENS: dict[str, int] = {
     # RE-MEASURED (consent-free withdraw): 131 -> 152 (+21), the description
     # now states ``reject``/``withdraw`` dismiss a pending proposal without
     # changing the profile or needing owner approval (and ``withdraw`` enum).
-    "profile_proposal": 152,
+    # RE-MEASURED (bulk profile approvals): 152 -> 193 (+41), the optional `ids`
+    # batch selector in schema and one-card batch/cross-surface/no-ask description.
+    "profile_proposal": 193,
     # 345 -> 344 (PR #4566): the ``range`` blurb names the bare ``'start[-]'``
     # form and drops "read". Re-measured via this test's print.
     # 344 -> 369 (Gen 14 PR 1): adds ``ReadParams.visual`` and updates the
@@ -1100,12 +1112,10 @@ MEASURED_TOKENS: dict[str, int] = {
     # enum entries, op descriptions and `path` field. This ledger calls render_tool_doc,
     # not the special sessions help renderer (which has its own byte budget).
     "sessions": 937,
-    # NEW (wave 4 slice A, 2026-10-10): the ``setting`` doc — the key
-    # vocabulary, the op split and the validation-by-registry contract. 191
-    # tokens is the deliberate cost of the reference detail staying off the
-    # wire (the description keeps one sentence); re-measured via this test's
-    # own print, and it is the ONLY count this change moved.
-    "setting": 187,
+    # Desktop background proposals: 187 -> 270, measured on the canonical
+    # default surface. The placement example and approval guidance are
+    # on demand, keeping the existing value field and no new per-call keys.
+    "setting": 270,
     # NEW (V2-4 agent tags, 2026-10-20): the ``tags`` doc — the names-only
     # assignment rule, the caps, the remote refusal and the receipt contract.
     # Deliberate cost of that reference being one read away; the same tool's
@@ -1158,7 +1168,11 @@ MEASURED_TOKENS: dict[str, int] = {
     # two op rows and the SELF-ASSIGN notes paragraph; measured via this test's
     # own ``render_tool_doc`` + ``count_text_tokens`` arm, and the ONLY entry
     # that moved. ``team`` schema is deferred, so start context is unchanged.
-    "team": 1833,
+    # 1833 -> 1866 (bulk profile approvals): same +33 proposal notes delta as `agent`.
+    # RE-MEASURED (team self-switch clarity): 1866 -> 1904 (+38), `attach` description,
+    # op blurb and SELF-ASSIGN note now state `attach` replaces/switches the current
+    # team without detaching first. `team` is deferred, so start context is unchanged.
+    "team": 1904,
     "team_delete": 86,
     # RE-MEASURED (Gen 9 PR 1): 536 -> 541 (+5), showing the compact
     # ``op='init', items=[...]`` call shape in ``build_todo_tool`` description.
@@ -1259,7 +1273,7 @@ MEASURED_TOKENS: dict[str, int] = {
 #: the same -14 description trim as the canonical arm; ``agent`` stays 1718.
 #: RE-MEASURED (lean wire schemas): ``agent`` 1718 -> 1535 (-183), terse
 #: parameter descriptions on ``AgentParams`` + ``_effort_pin_description``.
-TIER_ARM_TOKENS: dict[str, int] = {"agent": 1535, "task": 750}
+TIER_ARM_TOKENS: dict[str, int] = {"agent": 1568, "task": 750}
 
 
 async def _noop_execute(*_args: Any, **_kwargs: Any) -> ToolResult:

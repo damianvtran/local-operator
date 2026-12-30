@@ -625,3 +625,21 @@ def test_the_relay_query_model_shares_the_grammar_and_the_counts_flag() -> None:
     assert query.session_id == PSEUDO and query.include_session_counts is True
     with pytest.raises(ValidationError):
         NotificationsQuery.model_validate({"session_id": "network-credentialsx"})
+
+
+def test_open_asks_requests_open_only_without_nested_row_copies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """inbox.open_asks passes open_only=True, copy_rows=False to ask_store.index_asks."""
+    from local_operator.asks import store as ask_store
+
+    seen: list[dict[str, object]] = []
+    real_index_asks = ask_store.index_asks
+
+    def spy_index_asks(*args, **kwargs):
+        seen.append(dict(kwargs))
+        return real_index_asks(*args, **kwargs)
+
+    monkeypatch.setattr(ask_store, "index_asks", spy_index_asks)
+    assert inbox.open_asks(tmp_path) == []
+    assert seen == [{"include_orphans": True, "open_only": True, "copy_rows": False}]

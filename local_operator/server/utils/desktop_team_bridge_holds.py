@@ -515,6 +515,15 @@ def decide(
     Every check that can refuse runs BEFORE the signer, so a refused request
     never raises the operator prompt. Idempotent: the same word again returns
     the same row; the other word is ``already_decided``.
+
+    On a Secure Enclave presence window host with a batch-capable connector
+    (``batch_writer_ready`` + ``operator.sign.window_signing_available``), the
+    single decision rides the SAME shared 15-minute window as the bulk path and
+    session approvals: it is expressed as a one-item batch selection through
+    ``prepare_batch`` / ``sign_prepared_batch`` / ``commit_batch`` so its row is
+    a normal ``batch-v1:`` proof carrying ``batch_window_cert``. Everywhere else
+    (old live connector, ``window_s=0``, non-SE, ``file-only``, non-darwin) the
+    unchanged legacy v1 main-key row is written.
     """
 
     if word not in hr.WORDS:
@@ -559,6 +568,18 @@ def decide(
         account_id=account_id,
         now=now,
     )
+    if _single_release_rides_window(config_dir):
+        return _decide_single_via_window(
+            config_dir,
+            owner,
+            decision=decision,
+            message_id=message_id,
+            conversation_id=conversation_id,
+            body_sha256=body_sha256,
+            hold_receipt=hold_receipt,
+            word=word,
+            account_id=account_id,
+        )
     try:
         signature, key_id = hr.sign_release(config_dir, hr.payload_for_row(release_row))
     except hr.ReleaseSigningUnavailable as exc:
@@ -606,6 +627,74 @@ def decide(
     except StoreRefused:
         pass
     return _receipt(row)
+
+
+def _single_release_rides_window(config_dir: Path) -> bool:
+    """Whether a single decision may be written as a window-delegated batch proof.
+
+    Needs BOTH gates: a live connector that reads ``batch-v1:`` proofs
+    (``hr.batch_writer_ready``) so no older reader ever sees a proof it cannot
+    verify, AND a host that actually has the Secure Enclave presence window
+    (``operator.sign.window_signing_available``: darwin, installed SE presence
+    anchor, ``operator.presence_window_s > 0``). Where either is false the
+    legacy v1 main-key row stays byte-for-byte unchanged.
+    """
+
+    if not hr.batch_writer_ready(config_dir):
+        return False
+    from local_operator.operator.sign import window_signing_available
+
+    return window_signing_available(config_root=Path(config_dir))
+
+
+def _decide_single_via_window(
+    config_dir: Path,
+    owner: Any,
+    *,
+    decision: Mapping[str, Any],
+    message_id: str,
+    conversation_id: str,
+    body_sha256: str | None,
+    hold_receipt: str | None,
+    word: str,
+    account_id: str,
+) -> dict[str, Any]:
+    """Express ONE held-message decision as a one-item batch selection.
+
+    WHY (operator report 2026-12-28: Touch ID on every single Deliver/Discard
+    although a 15-minute window exists). Single release signed every click on
+    the main presence key (``hr.sign_release``) while the bulk route already
+    rode the shared window through a ``batch-v1:`` proof. Routing the single
+    decision through the SAME batch engine gives it the same shared
+    ``WindowGrant`` (one Touch ID per 15 minutes across singles, batches and
+    approvals), the same offline-verifiable proof format and the same atomic
+    commit fence — no second proof format to verify. Called only after every
+    pre-sign refusal passed and only when both host gates hold (see
+    ``_single_release_rides_window``).
+    """
+
+    kind = "body_sha256" if body_sha256 is not None else "hold_receipt"
+    binding = str(body_sha256 if body_sha256 is not None else hold_receipt)
+    item: dict[str, Any] = {
+        "message_id": message_id,
+        "conversation_id": conversation_id,
+        "decision_token": hr.batch_decision_token(decision),
+        kind: binding,
+    }
+    prepared = prepare_batch(config_dir, owner, word=word, account_id=account_id, items=[item])
+    if isinstance(prepared, dict):
+        # Exact committed retry: a parallel click already committed this selection.
+        return prepared["receipts"][0]
+    rebound, signature, key_id, window_cert = sign_prepared_batch(config_dir, owner, prepared)
+    written = _commit_signed_batch(config_dir, owner, rebound, signature, key_id, window_cert)
+    reason = rebound.selected[0][4]
+    if reason is not None:
+        # Closed words only, like the legacy single path; nothing for the
+        # connector to pick up, so the hold's backoff is left alone.
+        hr.log_release(f"recorded word={word} outcome={OWNER_RELEASE_LOCAL_TERMINAL}")
+    else:
+        hr.log_release(f"recorded word={word}")
+    return _receipt(written[0])
 
 
 def _prepare_release(
@@ -1049,15 +1138,15 @@ def _refuse_store(failure: StoreRefused) -> NoReturn:
     raise HoldRefused(409, code) from None
 
 
-def commit_batch(
+def _commit_signed_batch(
     config_dir: Path,
     owner: Any,
     batch: PreparedBatch,
     signature: str,
     key_id: str,
     window_cert: str,
-) -> dict[str, Any]:
-    """Commit the signed proof and every member row atomically, or none."""
+) -> list[dict[str, Any]]:
+    """Atomically commit a signed ``PreparedBatch`` and wake its pending holds."""
 
     marker = hr.BATCH_REF_PREFIX + batch.batch_id
     selected: list[tuple[dict[str, Any], dict[str, Any], str, float, str | None]] = [
@@ -1089,8 +1178,21 @@ def commit_batch(
                 )
             except StoreRefused:
                 pass
+    return sorted(written, key=lambda r: str(r["message_id"]))
+
+
+def commit_batch(
+    config_dir: Path,
+    owner: Any,
+    batch: PreparedBatch,
+    signature: str,
+    key_id: str,
+    window_cert: str,
+) -> dict[str, Any]:
+    """Commit the signed proof and every member row atomically, or none."""
+
+    ordered = _commit_signed_batch(config_dir, owner, batch, signature, key_id, window_cert)
     hr.log_release(f"recorded_batch word={batch.word}")
-    ordered = sorted(written, key=lambda r: str(r["message_id"]))
     return {"batch_id": batch.batch_id, "receipts": [_receipt(row) for row in ordered]}
 
 

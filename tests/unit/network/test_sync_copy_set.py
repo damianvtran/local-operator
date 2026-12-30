@@ -316,6 +316,13 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "sidecar cache DB under <config_dir>/cache/chat-search/, never inside a session "
         "directory. It is rebuilt from transcripts and must never be copied with a session.",
     ),
+    "local_operator/server/peer_check.py": (
+        1,
+        "``HINTS_STORE_FILENAME`` ('peer-check-hints.json') names the hint-pid cache "
+        "FILE under <config_dir>/cache/ that a daemon writes for the next one to load "
+        "(scan candidates only); it lives beside the other caches, never in a session "
+        "directory.",
+    ),
     "local_operator/tools/plugins_tool.py": (
         1,
         "``_NAME`` is the public tool identifier, not a session directory entry.",
@@ -332,6 +339,14 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "live at the config root (<config_dir>/) to coordinate cross-process attachment GC "
         "maintenance sweeps; neither is a session directory entry and neither travels with "
         "session sync/move.",
+    ),
+    "local_operator/session/inline_image_store.py": (
+        1,
+        "``INLINE_IMAGES_DIRNAME`` ('inline-images') names the global config-root "
+        "pinned `image_grid` store (<config_dir>/inline-images/) that "
+        "resolve_inline_image's pinned-store carve-out reads. It is never an entry "
+        "of a session directory and is not copied by session sync: like the "
+        "attachment store, the pinned store is host-global and content-addressed.",
     ),
     "local_operator/session/list_signal.py": (
         1,
@@ -746,6 +761,15 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "viewer's peer bridge, and the flat active-intent marker index is a derived local "
         "cache rebuilt from each session's ``INTENT_FILE`` (which IS a session entry and "
         "is classified in the copy set).",
+    ),
+    "local_operator/server/utils/answer_intents.py": (
+        2,
+        "``INTENTS_DIRNAME`` ('answer-intents') and ``INTENT_SUFFIX`` ('.json'): the "
+        "durable answer queue lives at <config>/answer-intents/<id>.json -- a CONFIG-ROOT "
+        "sibling of sessions/ (deliberately never inside a session directory: an answer "
+        "can address a deleted conversation, and creating sessions/<id>/ would make a "
+        "gone session look present to every is_dir() reader), so no session copy "
+        "carries it.",
     ),
     "local_operator/disk_pressure.py": (
         1,
@@ -1306,7 +1330,7 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "a session directory holds",
     ),
     "local_operator/session/delegated_retention.py": (
-        5,
+        6,
         "``STATE_NAME`` (the one-time-notice record) and ``SWEEP_LOCK_NAME`` (the cross-process "
         "sweep lock): the former sits at the sessions root, the latter at the config root; "
         "neither inside a session directory. ``RESCUE_BUNDLE_PREFIX``/``RESCUE_BUNDLE_SUFFIX`` "
@@ -1314,7 +1338,10 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "to a tree's name; the result is written beside that tree inside the pad and is never "
         "a bare session entry. ``CONTENT_MANIFEST_DIRNAME`` is the cleanup-manifest directory "
         "name at the sessions root: the per-session manifest FILES sit under it, and the name "
-        "itself can never name a session directory. "
+        "itself can never name a session directory. ``_GIT_HAZARD_DISK_CACHE_NAME`` "
+        "('delegated-git-hazards.json') is the machine-local derived stat cache of dirty "
+        "scratchpad git hazards and warning cooldowns under ``<config_dir>/cache/``, never "
+        "inside a session directory and never synced or copied with a session. "
         "(``ROSTER_NAME`` is a session entry, already classified by the copy set.)",
     ),
     "local_operator/session_factory.py": (
@@ -1798,12 +1825,6 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "``COMPUTER_HUD_TOOL_NAME`` ('computer_hud') is the HUD tool's wire name, stamped "
         "on its ToolResults and sent as Gemini's ``functionResponse.name``; it names no "
         "file and is never an entry of a session directory",
-    ),
-    "local_operator/computer_use/backend.py": (
-        1,
-        "``_COMPANION_EXE_NAME`` ('LocalOperatorComputer') is the native companion "
-        "process binary name matched against ``ps`` output for PID scoping and "
-        "ownership checks; it names no file in a session directory",
     ),
     "local_operator/ui_browser/backend.py": (
         1,

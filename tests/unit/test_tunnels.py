@@ -4073,6 +4073,7 @@ def test_rearm_starts_the_windows_task_too(tmp_path, monkeypatch, connection) ->
     monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(tmp_path))
     monkeypatch.delenv("LOP_TUNNEL_NO_REARM", raising=False)
     monkeypatch.setattr(install.supervisors, "supervisor", lambda: install.supervisors.SCHTASKS)
+    monkeypatch.setattr(install.supervisors, "_on_windows", lambda: False, raising=False)
     monkeypatch.setattr(install.supervisors, "config_lives_in_real_home", lambda _base: True)
     monkeypatch.setattr(install.supervisors, "task_scheduler_is_addressable", lambda _base: True)
     runs: list[tuple[str, ...]] = []

@@ -6812,6 +6812,78 @@ def _is_custom_anthropic_proxy_base_url(base_url: str | None) -> bool:
     return bool(host) and host != "api.anthropic.com"
 
 
+def _verified_chat_answer_surface(
+    record: tuple[str, str, str, int] | None,
+    ask_id: str,
+    answers: Mapping[str, Sequence[str]] | None,
+    queue: Any,
+) -> str:
+    """The surface an agent-recorded chat answer records (asks/surfaces).
+
+    ``chat`` unless ALL of the following hold, in which case it is the
+    proven local surface of the operator's own chat message:
+
+    * a verified operator chat message is recorded (``record`` is
+      ``(surface, proof, text, at_ms)`` from :meth:`note_verified_operator_chat`:
+      the message arrived on a proved local ``desktop``/``tui`` connection, or
+      carried a signed-app attestation of its exact text);
+    * THIS runtime process minted the ask (Part C, ``minted_here``);
+    * the message did not PREDATE the ask: ``created_at <= at_ms`` — an older
+      chat line cannot answer a question asked after it (fail-closed when the
+      ask's ``created_at`` cannot be read);
+    * every non-empty cell the model records is the operator's own words:
+      a verbatim quote (whitespace-normalised, case-insensitive) of the
+      recorded message. A paraphrase or an invented answer falls back to
+      ``chat`` — the model cannot put words in the operator's mouth.
+    The row's secret sentinel (``<not provided>``) is not the operator's
+    word for consent purposes and is skipped, as it is for any chat text.
+
+    A verified answer whose proof is named (``"app-signature"``: the signed
+    app attested this exact text) is returned as a :class:`ProvenSurface`, so
+    the queue persists ``answered_by = {"surface": …, "proof": …}`` exactly as
+    a wire answer's ``_stamp_ask_answer`` does.
+    """
+    from local_operator.asks import surfaces as ask_surfaces
+    from local_operator.asks.queue import _secret_not_provided
+
+    if not record or not answers:
+        return ask_surfaces.CHAT
+    surface, proof, text, at_ms = record
+    minted = getattr(queue, "minted_here", None)
+    minted_here = bool(minted(ask_id)) if callable(minted) else False
+    finder = getattr(queue, "find", None)
+    ask_record = finder(ask_id) if callable(finder) else None
+    created_at = ask_record.get("created_at") if isinstance(ask_record, Mapping) else None
+    after_ask = (
+        isinstance(created_at, (int, float))
+        and not isinstance(created_at, bool)
+        and int(at_ms) >= int(created_at)
+    )
+    sentinel = _secret_not_provided()
+    whole = " ".join(str(text).split()).casefold()
+    cells = [
+        " ".join(str(cell).split()).casefold()
+        for values in answers.values()
+        for cell in (values or ())
+    ]
+    quoted_cells = [cell for cell in cells if cell and cell != sentinel.casefold()]
+    # EQUALITY, never a substring (agent review round 1, R1-1): a FRAGMENT of
+    # the operator's sentence ("C", "prov", "switch to") is the model's
+    # invention, not their answer. Every non-empty, non-sentinel recorded cell
+    # must BE the operator's whole message (whitespace-collapsed, casefolded);
+    # a multi-question answer whose cells differ from the whole message fails
+    # closed to ``chat``.
+    quoted = bool(quoted_cells) and all(cell == whole for cell in quoted_cells)
+    label = ask_surfaces.chat_answer_surface(
+        verified_surface=surface, minted=minted_here and after_ask, quoted=quoted
+    )
+    if label == ask_surfaces.CHAT:
+        return label
+    if proof:
+        return ask_surfaces.ProvenSurface(label, proof)
+    return label
+
+
 class Session:
     """The session facade. Satisfies ``SessionProtocol``."""
 
@@ -8186,6 +8258,15 @@ class Session:
             # factory cannot answer it: it must not import her package (R17),
             # and only this facade knows whether the session is hers.
             setattr(system_blocks_provider, "cos_display_name", self._cos_display_name)
+        if getattr(system_blocks_provider, "session_team_self_control", False):
+            # Live per-op self-control permission for the ``<team>`` tail line.
+            # Evaluated on each render so team attach/swap, ``ops`` scope changes
+            # and disposal take effect immediately without touching head blocks.
+            setattr(
+                system_blocks_provider,
+                "team_self_control_ops",
+                self._team_self_control_prompt_ops,
+            )
         self._frozen_system_blocks: list[str] | None = None
         self._last_system_blocks: list[str] | None = None
         self._system_state_message_id: str | None = None
@@ -8439,10 +8520,19 @@ class Session:
             fallback=self._resolve_tool_outside_inventory,
         )
         self._request_approval = request_approval
+        self._profile_proposal_reconcile_hook: Callable[[], Any] | None = None
         self._authorize_durable_write = authorize_durable_write
         self._owner_prompt_consent = bool(owner_prompt_consent)
         self._exec_profile_proposals = False
         self._owner_turn_from_local_ui = False
+        # (surface, proof, text, at_ms) of the operator's LATEST typed chat
+        # message when its prompt frame earned a prompt-free proof: the
+        # in-memory operator-capability proof on a local desktop/tui attach,
+        # or a signed-app attestation of the exact text
+        # (asks/surfaces.chat_answer_surface). None for any other message.
+        # Memory only, like the minted-here set: a transcript edit or a
+        # restart cannot forge the proof (see note_verified_operator_chat).
+        self._verified_operator_chat: tuple[str, str, str, int] | None = None
         self._workstream_profile_run: str | None = None
         self._local_plugin_setup_host = local_plugin_setup_host
         self._spawn_untrusted = bool(spawn_untrusted)
@@ -9369,6 +9459,7 @@ class Session:
         self._turn_warm_evidence_verify_has_admissions: bool = False
         self._turn_warm_evidence_verify_has_visual: bool = False
         self._turn_warm_evidence_verify_requests: int = 0
+        self._turn_warm_evidence_verify_rounds: int = 0
         self._turn_warm_evidence_verify_tool_calls: int = 0
         self._turn_skipped_verification_attempted: bool = False
         self._turn_in_skipped_verification: bool = False
@@ -14821,6 +14912,27 @@ class Session:
             return callable(getattr(self, "attach_team", None))
         except Exception:  # noqa: BLE001 — fail closed on probe faults
             return False
+
+    def _team_self_control_prompt_ops(self) -> frozenset[str]:
+        """``attach``/``detach``/``list`` ops this session's ``team`` tool door allows.
+
+        Mirrors ``_team_control_available()`` (subagent / non-chat shape / ctor
+        confinement / side / closing / disposed / missing ``team`` tool — and
+        scopes allowing only ``list`` without ``attach``/``detach`` — all yield
+        empty) intersected with the declared ``ops`` scope checks so the
+        ``<team>`` tail line never advertises an op (including ``list``) that
+        ``team(op=...)`` would refuse.
+        """
+        try:
+            if not self._team_control_available():
+                return frozenset()
+            ops: set[str] = set()
+            for op in ("attach", "detach", "list"):
+                if self._team_declared_op_allowed(op):
+                    ops.add(op)
+            return frozenset(ops)
+        except Exception:  # noqa: BLE001 — prompt probe never raises into render
+            return frozenset()
 
     def _team_suggestions_eligible(self) -> bool:
         """System 1 team-suggestion gate (never raises; in-memory after memoization).
@@ -20477,6 +20589,61 @@ class Session:
             return
         self._spawn_background(self._prompt_messages(list(messages), opener="ask"))
 
+    async def deliver_profile_proposal_notice(
+        self, text: str, *, proposal_ids: Sequence[str]
+    ) -> bool:
+        """Deliver a host-authored proposal-decision notice and wake/notify the run.
+
+        Uses ``custom_type="profile_proposal_result"`` (already in
+        ``_PROFILE_BENIGN_INPUTS``): ``_note_run_input`` classifies it ``benign``
+        and its non-None ``custom_type`` keeps it out of the ``_run_owner_texts``
+        branch, so it NEVER sets ``_run_owner_consent``, ``_run_owner_texts`` or
+        ``_run_untrusted_input``. ``render.py`` lists the type so the model
+        actually receives ``details['text']``. Respects disposal and Guard seals.
+        """
+        if self._disposed or not text:
+            return False
+        try:
+            from local_operator.guard.session_scope import require_session_writable
+
+            require_session_writable(self._config_dir, self._session_id)
+        except Exception:  # noqa: BLE001 — sealed sessions take no new turns
+            return False
+        message = CustomMessage(
+            custom_type="profile_proposal_result",
+            attribution="system",
+            details={"text": text, "proposal_ids": list(proposal_ids)},
+        )
+        busy = self._is_streaming
+        if busy:
+            self._courtesy_wake_count += 1
+            self._steering_queue.put_nowait(message)
+            self._peer_arrival.mark(message.custom_type)
+            return True
+
+        async def _run_notice_turn() -> None:
+            # Re-check ``_disposed`` with NO suspension point before entering
+            # ``_prompt_messages``: ``Session.dispose`` sets ``_disposed`` well
+            # before it cancels ``_background_tasks``, so a wake task first
+            # scheduled inside that window would otherwise run into
+            # ``_prompt_messages``'s disposed raise and log a false failure.
+            if self._disposed:
+                return
+            await self._prompt_messages([message], opener="profile_proposal")
+
+        self._spawn_background(_run_notice_turn())
+        return True
+
+    async def _reconcile_profile_proposals_for_host(self) -> None:
+        """Non-blocking host schedule hook used by ``profile_proposal`` after writes."""
+        hook = self._profile_proposal_reconcile_hook
+        if callable(hook):
+            import inspect as _inspect
+
+            result = hook()
+            if _inspect.isawaitable(result):
+                await result
+
     # -- Location broker (Radient ``places`` tool, RAM-only coordinates) ---------
 
     def _location_origin_for_turn(self) -> dict[str, Any]:
@@ -23456,6 +23623,54 @@ class Session:
             return None
         return _open_asks_reminder(rows, self.latest_user_message_at())
 
+    def note_verified_operator_chat(
+        self, text: str, surface: str, proof: str = "", at_ms: int | None = None
+    ) -> None:
+        """Remember the operator's latest typed chat message and its proof.
+
+        Called by the runtime's prompt/steer dispatch (through the serving
+        handle's ``note_operator_chat``) with ``surface`` set ONLY when THAT
+        frame earned a prompt-free proof on a LOCAL ``attach`` connection the
+        server classified as ``desktop``/``tui``, and never from anything the
+        frame says about itself:
+
+        * the in-memory operator-capability proof (``proof == ""``) — the
+          process that started the runtime (``RuntimeServer._operator_chat_surface``);
+        * a single-use signed-app attestation of this exact text
+          (``proof == "app-signature"``) — the signed desktop app's main
+          process, for a runtime the desktop backend did NOT start
+          (``RuntimeServer._attested_operator_chat`` / ``asks/app_attest``).
+
+        ``at_ms`` is the operator message's ORIGINAL wall-clock time (epoch ms)
+        when the caller knows it: a LATE attestation for a prompt already noted
+        earlier passes the prompt's arrival time, NEVER the attestation's, so
+        the ``created_at <= at_ms`` ordering guard compares the ask with when
+        the person actually typed (agent review round 1, R1-2a). ``None``
+        stamps the moment this runs.
+
+        Every other prompt calls this with ``""``, which CLEARS the record: a
+        remote, relayed, phone-daemon or unproved message is the newest
+        operator message, so an older verified one can no longer be quoted as
+        the answer to an open ask.
+
+        Memory-only state, exactly like the minted-here set (``asks/surfaces``):
+        the proof lives in the process that saw the connection, so a journal
+        row, a store edit or a restart cannot mint one. ``None`` (fresh
+        runtime, or after any unproved message) is the fail-closed value —
+        ``ask_withdraw(answered_in_chat)`` then records the agent's own
+        ``chat`` label as before.
+        """
+        label = str(surface or "")
+        if not label or not str(text or "").strip():
+            self._verified_operator_chat = None
+            return
+        when = (
+            int(at_ms)
+            if isinstance(at_ms, (int, float)) and not isinstance(at_ms, bool)
+            else int(time.time() * 1000)
+        )
+        self._verified_operator_chat = (label, str(proof or ""), str(text), when)
+
     def withdraw_ask(
         self,
         ask_id: str,
@@ -23518,7 +23733,23 @@ class Session:
             except Exception:  # noqa: BLE001 — a receipt is never worth a failed withdraw
                 logger.debug("ask: could not read the withdrawn ask's questions", exc_info=True)
         outcome = queue.withdraw(
-            ask_id, reason=reason, answers=answers, message_id=message_id, by=by
+            ask_id,
+            reason=reason,
+            answers=answers,
+            message_id=message_id,
+            # Only the agent's ``answered_in_chat`` quoting a PROVED local
+            # operator chat message is raised above "chat"; every other write
+            # keeps its own label (asks/surfaces.chat_answer_surface).
+            by=(
+                _verified_chat_answer_surface(
+                    getattr(self, "_verified_operator_chat", None),
+                    ask_id,
+                    answers,
+                    queue,
+                )
+                if reason == "answered_in_chat"
+                else by
+            ),
         )
         if outcome.get("ok") and reason == "moot":
             self._record_ask_withdrawn(ask_id, questions)
@@ -25859,7 +26090,13 @@ class Session:
         return getattr(root, "_request_admission", None) is not None
 
     def _install_completion_check_budget(
-        self, max_requests: int, *, scope: str
+        self,
+        max_requests: int,
+        *,
+        scope: str,
+        enforce: bool = False,
+        inheritable: bool = True,
+        graceful_stop: bool = False,
     ) -> tuple[ScopedRequestBudget, Callable[[], None]]:
         """Install one automatic completion check's request budget on the live turn.
 
@@ -25872,13 +26109,36 @@ class Session:
         (e.g. a benchmark worker with a deadline or spend limit, which must keep
         a check from eating the remaining allowance). Otherwise it only counts.
 
+        ``enforce=True`` is the ONE narrow exception, used by Step 2.35 warm
+        evidence verification (operator-approved 2026-12-28): that gate's own
+        prompt is a self-contained check that must stop on its own, and an
+        uncapped interactive gate ran 50-239 requests because its budget never
+        stopped anything. Its budget lives only while the gate is active —
+        installed at the clean-yield injection and uninstalled by
+        ``_finalize_active_warm_evidence_verify`` at the next gate yield or turn
+        end — so it bounds the gate, not the operator's own work.
+
+        ``inheritable=False`` keeps that same enforced gate budget out of child
+        sessions: ``SessionStreamFn.fork()`` copies enforced budgets for life,
+        so a subagent spawned during the gate would inherit the gate's
+        already-spent count and be refused on its first request.
+
+        ``graceful_stop=True`` tells the agent loop that a refusal by this
+        budget is the end of the gate's own bounded check: the run completes
+        normally and commits NO assistant message (the refused request never
+        reached the provider), instead of the aborted terminal persisting an
+        empty ``stop_reason="aborted"`` row that transcript folds paint as an
+        interrupted, user-stopped turn.
+
         Without the cap, each check's once-per-turn latch is what prevents a
         nudge loop, so callers must set that latch before calling this.
         """
         budget = ScopedRequestBudget(
             max_requests,
             scope=scope,
-            enforced=self._run_explicitly_capped(),
+            enforced=enforce or self._run_explicitly_capped(),
+            inheritable=inheritable,
+            graceful_stop=graceful_stop,
         )
         return budget, self.install_scoped_request_budget(budget)
 
@@ -26740,6 +27000,14 @@ class Session:
             # ``_note_run_input``, which binds each owner text to the
             # proposal displayed before it arrived).
             self._last_displayed_profile_proposal = record["id"]
+            # Arm the host reconcile watcher so decisions made externally on
+            # these proposals reach this origin session even with no gate/ask.
+            hook = self._profile_proposal_reconcile_hook
+            if callable(hook):
+                try:
+                    hook()
+                except Exception:  # noqa: BLE001
+                    pass
         return ProposedProfileWrite(
             state=str(record["state"]),
             review_only=review_only,
@@ -27618,61 +27886,59 @@ class Session:
         )
 
     async def decide_profile_proposal(self, proposal_id: str, action: str) -> str:
-        """Host-only decision: model parameters cannot manufacture owner consent.
+        """Single-proposal host decision (see :meth:`decide_profile_proposals`)."""
+        return await self._decide_profile_proposals([proposal_id], action)
 
-        Returns ``shown``, ``granted`` (an owner's explicit words), ``autonomous``
-        (a clean local agent applying a trusted proposal itself, or an agent
-        withdrawing/rejecting a pending proposal), ``card`` (the person approved
-        the card) or ``refused``.
+    async def decide_profile_proposals(self, proposal_ids: list[str], action: str) -> str:
+        """Batch host-only decision for N proposals behind ONE review card.
 
-        ``reject`` and ``withdraw`` are synonyms: both only mark a pending
-        proposal rejected and NEVER write a profile. Because dismissing a draft
-        is the safe direction, no owner consent, clean/untainted run, root
-        lineage or approval card is required -- a declined or unwanted draft
-        must always be closable by the agent, even after reading untrusted
-        input or inside a review-only workstream. Explicit clean owner words
-        (including ``withdraw <id>``) still return ``granted`` so the audit
-        records ``decided_by=conversation:<id>``; otherwise ``autonomous`` so
-        the audit honestly records ``agent:<id>``. Explicit verbs are
-        action-specific: ``withdraw`` counts only for dismissal, never as an
-        apply instruction on the ``apply`` ladder below.
+        ``profile_proposal_ids`` binds the card to its proposal ids via a
+        contextvar (host-only; never a tool parameter), and ``"denied"`` is
+        returned ONLY when the card future resolved False from an explicit human
+        Deny recorded by the serving RPC path — timeouts, aborts, unavailable
+        gates and child-session refusals all stay ``"refused"``.
+        """
+        ids = list(dict.fromkeys(str(i) for i in proposal_ids if isinstance(i, str) and i))
+        return await self._decide_profile_proposals(ids, action)
 
-        For ``apply`` (which DOES write a profile, and keeps the full consent
-        ladder below unchanged), first match:
+    async def _decide_profile_proposals(self, proposal_ids: list[str], action: str) -> str:
+        """Host-only decision ladder shared by single and batched proposal calls.
 
-        Applying writes the LOCAL account copy only (an org-hub link does not
-        change that; publish/push are separate gated paths), so there is no
-        hub-link rung here.
+        For ``apply`` (which writes profiles), first match on the still-pending
+        target ids:
 
         1. Owner's explicit words (bound "yes" to the displayed proposal, or an
            imperative naming its id) in a clean top-level run: granted, even
-           for an untrusted-origin proposal -- that IS the user's
-           confirmation, so no second card is shown.
-        2. A clean local agent and a TRUSTED proposal: autonomous. Trusted
-           means origin trust is not ``untrusted`` AND either the record's
-           host-stamped lineage says it was filed clean, or (records from
-           before lineage existed, whose children did not inherit taint) it
-           was filed by THIS session. Anything else needs the person.
-        3. Otherwise the card, when one can be drawn.
+           for untrusted origin. Ask answers never grant (``_run_owner_consent``
+           is not bound to a proposal — fail closed).
+        2. Clean local agent lineage and EVERY pending proposal trusted (or own
+           safe pre-filed plan): autonomous.
+        3. Otherwise ONE ``ACCOUNT_PROFILE_GATE`` card (3-line ``approval_card_text``
+           for a single id, host-authored per-item summary lines for a batch).
+
+        ``reject``/``withdraw`` never write a profile and need no approval card:
+        they return ``"granted"`` (clean explicit owner words) or ``"autonomous"``.
         """
         from local_operator import profile_proposals as P
-        from local_operator.harness.approval import ACCOUNT_PROFILE_GATE, ask_approval
+        from local_operator.harness.approval import (
+            ACCOUNT_PROFILE_GATE,
+            ApprovalUnavailableError,
+            ask_approval,
+        )
+        from local_operator.harness.profile_gate_context import profile_card_scope
         from local_operator.profile_scope import owner_text_assents
 
-        if action not in {"apply", "reject", "withdraw", "show"}:
+        ids = list(dict.fromkeys(str(i) for i in proposal_ids if isinstance(i, str) and i))
+        if not ids or action not in {"apply", "reject", "withdraw", "show"}:
             return "refused"
-        # A workstream can file for review and withdraw drafts, never apply:
-        # even a trusted pre-file from this session must not reach an apply rung.
-        if self._exec_profile_proposals and action == "apply":
-            return "refused"
-        registry = self.agent_registry or self.team_registry
-        if registry is None:
-            return "refused"
-        proposal = P.get(Path(registry.config_dir), proposal_id)
-        if proposal is None:
-            return "refused"
-        if action == "show":
-            self._last_displayed_profile_proposal = proposal_id
+        if action == "show" and len(ids) == 1:
+            registry = self.agent_registry or self.team_registry
+            if registry is None:
+                return "refused"
+            proposal = P.get(Path(registry.config_dir), ids[0])
+            if proposal is None:
+                return "refused"
+            self._last_displayed_profile_proposal = ids[0]
             lineage = (proposal.get("origin") or {}).get("lineage")
             if (proposal.get("origin") or {}).get("trust") == "untrusted" or (
                 isinstance(lineage, Mapping) and lineage.get("clean") is not True
@@ -27680,25 +27946,35 @@ class Session:
                 self._run_untrusted_proposal_read = True
                 self._taint_profile_episode()
             return "shown"
-        # A generic owner input is not approval. A contextual assent binds only
-        # to the proposal that was displayed BEFORE that owner text arrived
-        # (snapshotted per text in ``_note_run_input``), and an explicit
-        # instruction must name this exact proposal ID. Model parameters and
-        # model-run ``show`` calls never manufacture consent. A reply naming a
-        # DIFFERENT proposal id is about that one, never a bound yes to this one
-        # ("apply pp_other" after this was displayed). The imperative verb set
-        # is action-specific: dismissal accepts ``withdraw`` alongside the
-        # original verbs, while ``apply`` keeps the exact base verb regex so a
-        # ``withdraw <id>`` instruction can never authorize a profile write.
-        if action in {"reject", "withdraw"}:
-            dismiss_explicit = any(
+        if action == "show":
+            # Multiple ids shown at once: each still records its own display
+            # witness and untrusted-read taint via the single-id seam.
+            results = [await self._decide_profile_proposals([pid], "show") for pid in ids]
+            return "shown" if all(r == "shown" for r in results) else "refused"
+        if self._exec_profile_proposals and action == "apply":
+            return "refused"
+        registry = self.agent_registry or self.team_registry
+        if registry is None:
+            return "refused"
+        root = Path(registry.config_dir)
+        # Cheap raw store reads (clock expiry folded; NO per-id live profile
+        # snapshot): decisions and staleness checks belong after consent.
+        records = [P.stored_record(root, pid) for pid in ids]
+        known = [(pid, rec) for pid, rec in zip(ids, records, strict=True) if rec is not None]
+        if not known:
+            return "refused"
+        ids = [pid for pid, _ in known]
+        known_records = [rec for _, rec in known]
+
+        def _explicit_dismiss(pid: str) -> bool:
+            return any(
                 (
-                    binding == proposal_id
+                    binding == pid
                     and owner_text_assents(text)
-                    and all(named == proposal_id for named in re.findall(r"\bpp_[0-9a-z]+", text))
+                    and all(named == pid for named in re.findall(r"\bpp_[0-9a-z]+", text))
                 )
                 or (
-                    proposal_id in text
+                    pid in text
                     and re.match(
                         r"^\s*(?:please\s+)?(?:apply|accept|approve|reject|withdraw)\b",
                         text,
@@ -27709,76 +27985,87 @@ class Session:
                     self._run_owner_texts, self._run_owner_text_bindings, strict=False
                 )
             )
-            # FAIL CLOSED on ask answers: ``_run_owner_consent`` (a person
-            # answered an ask) is not bound to any proposal here either.
+
+        if action in {"reject", "withdraw"}:
+            dismiss_explicit = all(_explicit_dismiss(pid) for pid in ids)
             dismiss_consent = self._profile_owner_consent() and dismiss_explicit
             return "granted" if dismiss_consent else "autonomous"
-        explicit = any(
-            (
-                binding == proposal_id
-                and owner_text_assents(text)
-                and all(named == proposal_id for named in re.findall(r"\bpp_[0-9a-z]+", text))
-            )
-            or (
-                proposal_id in text
-                and re.match(r"^\s*(?:please\s+)?(?:apply|accept|approve|reject)\b", text, re.I)
-            )
-            for text, binding in zip(
-                self._run_owner_texts, self._run_owner_text_bindings, strict=False
-            )
-        )
-        # FAIL CLOSED on ask answers: ``_run_owner_consent`` (a person answered
-        # an ask) is not bound to any proposal, so it never grants one here;
-        # the exact-proposal card below remains the route for that case.
-        consent = self._profile_owner_consent() and explicit
-        if consent:
+
+        # Already-decided targets need no card: the tool reports each one's
+        # stored state and never re-applies. Only still-pending ids need consent.
+        pending_pairs = [
+            (pid, record)
+            for pid, record in zip(ids, known_records, strict=True)
+            if record.get("state") == P.STATE_PENDING
+        ]
+        if not pending_pairs:
             return "granted"
-        origin = proposal.get("origin") or {}
-        lineage = origin.get("lineage")
-        own_session = bool(self._session_id) and origin.get("session_id") == self._session_id
-        clean_lineage = isinstance(lineage, Mapping) and lineage.get("clean") is True
-        trusted_origin = origin.get("trust") in {"agent", "owner"} and (
-            clean_lineage or (lineage is None and own_session)
-        )
-        if (
-            trusted_origin
-            and not self.profile_lineage()[1]
-            and (clean_lineage or self._prefiled_plan_is_safe(proposal))
-        ):
-            return "autonomous"
-        # OWN PRE-FILED TRUSTED PLAN (2026-11 ruling): a root session may apply
-        # what IT filed while trusted -- or a verified-clean child of it filed
-        # -- even after a later peer receipt tainted the episode, because the
-        # after-image was fixed BEFORE that input arrived and ``apply`` writes
-        # exactly it (CAS on the stored base). A tainted run cannot use this to
-        # approve itself: anything it files is stamped ``untrusted``. Legacy
-        # records (no lineage, own root) qualify only when their after-image
-        # passes the preview-marker and line-loss guards, so an old clipped
-        # plan cannot delete a brief's middle; those go to review/re-author.
-        own_child = clean_lineage and (lineage or {}).get("parent_session_id") == self._session_id
-        if (
-            trusted_origin
-            and not self._parent_session_id
-            and (own_session or own_child)
-            and self._prefiled_plan_is_safe(proposal)
-        ):
+        pending_ids = [pid for pid, _ in pending_pairs]
+
+        def _explicit_apply(pid: str) -> bool:
+            return any(
+                (
+                    binding == pid
+                    and owner_text_assents(text)
+                    and all(named == pid for named in re.findall(r"\bpp_[0-9a-z]+", text))
+                )
+                or (
+                    pid in text
+                    and re.match(r"^\s*(?:please\s+)?(?:apply|accept|approve|reject)\b", text, re.I)
+                )
+                for text, binding in zip(
+                    self._run_owner_texts, self._run_owner_text_bindings, strict=False
+                )
+            )
+
+        # FAIL CLOSED on ask answers: ``_run_owner_consent`` (a person answered an
+        # ask) is not bound to any proposal, so it never grants one here.
+        if self._profile_owner_consent() and all(_explicit_apply(pid) for pid in pending_ids):
+            return "granted"
+
+        lineage_tainted = bool(self.profile_lineage()[1])
+        is_root = not self._parent_session_id
+
+        def _autonomous_ok(proposal: dict[str, Any]) -> bool:
+            origin = proposal.get("origin") or {}
+            lineage = origin.get("lineage")
+            own_session = bool(self._session_id) and origin.get("session_id") == self._session_id
+            clean_lineage = isinstance(lineage, Mapping) and lineage.get("clean") is True
+            trusted_origin = origin.get("trust") in {"agent", "owner"} and (
+                clean_lineage or (lineage is None and own_session)
+            )
+            if not trusted_origin:
+                return False
+            if not lineage_tainted and (clean_lineage or self._prefiled_plan_is_safe(proposal)):
+                return True
+            own_child = (
+                clean_lineage and (lineage or {}).get("parent_session_id") == self._session_id
+            )
+            return bool(
+                is_root and (own_session or own_child) and self._prefiled_plan_is_safe(proposal)
+            )
+
+        if all(_autonomous_ok(record) for _, record in pending_pairs):
             return "autonomous"
         if self._parent_session_id or self._request_approval is None:
             # A child never raises the card itself: what it cannot apply
             # autonomously is its parent's (or the person's) to decide.
             return "refused"
-        # A bounded summary, never the full before → after text: a multi-KB
-        # team brief inline made the ask card fill the conversation and hide
-        # its own options. The diff is reviewed in Agents → <name>; the first
-        # line's form is a contract with the UI (see approval_card_text).
-        card = P.approval_card_text(
-            proposal, P.detail(Path(registry.config_dir), proposal)["changes"]
-        )
-        return (
-            "card"
-            if await ask_approval(self._request_approval, ACCOUNT_PROFILE_GATE, card, None)
-            else "refused"
-        )
+        if len(pending_ids) == 1:
+            only_record = pending_pairs[0][1]
+            card = P.approval_card_text(only_record, P.detail(root, only_record)["changes"])
+        else:
+            card = P.batch_approval_card_text([record for _, record in pending_pairs])
+        try:
+            with profile_card_scope(pending_ids) as denial_box:
+                approved = await ask_approval(
+                    self._request_approval, ACCOUNT_PROFILE_GATE, card, None
+                )
+        except ApprovalUnavailableError:
+            return "refused"
+        if approved:
+            return "card"
+        return "denied" if denial_box else "refused"
 
     #: How long the host-filed hub-pull ask stays answerable. A day, the
     #: queue's maximum: the question is "take your org's latest", which stays
@@ -29378,6 +29665,42 @@ class Session:
         self._pending_held_job_stops.update(self._tracked_held_job_results)
         self._cut_off_cause = ""
         self._cut_off_detail = ""
+
+    def _classify_gate_budget_stop(self, event: AgentEndEvent) -> AgentEndEvent:
+        """Re-label a completion-gate budget refusal as a normal completion.
+
+        S2 enforces Step 2.35 warm evidence verification's request budget on
+        ordinary interactive turns. When the gate spends its last request and
+        the model asks for another, the stream's pre-dispatch admission refuses
+        (``ScopedRequestBudgetExceeded``) and the loop's ``RequestAdmissionRefused``
+        arm ends the run with ``aborted=True`` and no error — the same shape a
+        DELIBERATE stop produces. Every surface would then label the turn
+        "Interrupted — the session was stopped by the user" (``kind=interrupted``,
+        ``cause=user-stop``, ``notify=True``), though nothing was stopped by the
+        user: the gate simply ran out of budget.
+
+        A refusal by the active WEV budget (``exhausted`` is set only when
+        ``ScopedRequestBudget.admit`` refuses a request) with no aborted signal
+        is therefore rewritten to a plain completion: ``aborted=False``, no
+        error. The gate is still finalized by
+        ``_finalize_completion_verification_turn`` and telemetry still records
+        ``warm_verify_budget_hit``.
+
+        Belt-and-braces since review round 2: the loop's refusal arm now ends a
+        ``graceful`` scoped-budget refusal at the source (stop_reason ``stop``,
+        no assistant message committed), so the aborted shape never reaches
+        here for this gate. This rewrite stays for any path that still frames
+        an exhausted WEV budget's end as ``aborted``.
+        """
+        if not event.aborted or event.error or event.cut_off_cause:
+            return event
+        if self._signal is not None and self._signal.aborted:
+            # A real operator stop outranks the gate's budget.
+            return event
+        budget = getattr(self, "_turn_warm_evidence_verify_budget", None)
+        if budget is None or not bool(getattr(budget, "exhausted", False)):
+            return event
+        return event.model_copy(update={"aborted": False})
 
     def _classify_cut_off(self, event: AgentEndEvent) -> AgentEndEvent:
         """Re-label an involuntary abort as a CUT-OFF error before it is emitted.
@@ -33369,6 +33692,9 @@ class Session:
             # publish) does the right thing without being taught a new field. A
             # deliberate stop is left exactly as it was.
             event = self._classify_cut_off(event)
+            # S2: an enforced completion-gate budget refusal ends the GATE, not
+            # the turn — never let it wear the deliberate-stop label.
+            event = self._classify_gate_budget_stop(event)
             if event.error or event.aborted or event.cut_off_cause:
                 event = event.model_copy(update={"quiet_accepted": False})
             # A held item banner decides whether this run's completion banner
@@ -38397,6 +38723,8 @@ class Session:
                 self._propose_workstream_write if self._exec_profile_proposals else None
             ),
             decide_profile_proposal=self.decide_profile_proposal,
+            decide_profile_proposals=self.decide_profile_proposals,
+            reconcile_profile_proposals=self._reconcile_profile_proposals_for_host,
             # Host-held witness for ops that act AS the owner (bridge
             # channel_rename); a model argument can never supply it.
             owner_turn_witness=self.owner_turn_witness,
@@ -44691,6 +45019,7 @@ class Session:
         self._turn_warm_evidence_verify_has_admissions = False
         self._turn_warm_evidence_verify_has_visual = False
         self._turn_warm_evidence_verify_requests = 0
+        self._turn_warm_evidence_verify_rounds = 0
         self._turn_warm_evidence_verify_tool_calls = 0
         self._turn_skipped_verification_attempted = False
         self._turn_in_skipped_verification = False
@@ -45482,6 +45811,7 @@ class Session:
             self._warm_verify_completed_tool_calls += self._turn_warm_evidence_verify_tool_calls
         self._turn_in_warm_evidence_verify = False
         self._turn_warm_evidence_verify_requests = 0
+        self._turn_warm_evidence_verify_rounds = 0
         self._turn_warm_evidence_verify_tool_calls = 0
         return budget_hit
 
@@ -47182,6 +47512,24 @@ class Session:
         found.sort(key=lambda row: row[0], reverse=True)
         return [f"scratchpad://{rel} ({size} B)" for _mtime, rel, size in found[:max_items]]
 
+    def _completion_audit_prefix_digest(self) -> str:
+        """Digest of the exact prefix the completion-audit warm fork reads.
+
+        sha256 over the message ids (and count) of the wire-legal snapshot
+        ``_complete_warm_fork`` replays, in order. A changed digest after the
+        fork means the audited prefix moved — a compaction rewrote history, or
+        a newer turn appended to it — so the verdict is stale and dropped
+        silently. Mirrors the ``cache_keepalive`` prefix-digest precedent
+        (``compaction/keepalive.prefix_digest``), which is the same staleness
+        test for the same reason.
+        """
+        history = self._wire_legal_snapshot()
+        digest = hashlib.sha256(str(len(history)).encode("utf-8"))
+        for message in history:
+            digest.update(b"\x00")
+            digest.update(str(getattr(message, "id", "") or "").encode("utf-8"))
+        return digest.hexdigest()
+
     def _handle_active_post_mutation_verify_yield(self) -> list[AgentMessage]:
         """Finalize Step 2.35 Stage 2 or issue its 1-shot zero-tool anti-rubber-stamp nudge."""
         ledger = self._turn_artifact_ledger
@@ -47226,21 +47574,44 @@ class Session:
         self._finalize_active_post_mutation_verify_gate()
         return []
 
+    async def _background_completion_audit_continuation(self) -> list[AgentMessage]:
+        """S3 live entry point: one background warm-fork completion audit at clean turn end.
+
+        Runs only at a clean yield boundary of the current turn (so it never
+        interrupts a running turn or steers anything) and delegates to the
+        proof-gated evidence-audit machinery: ONE no-tools warm fork
+        (``purpose="completion_audit"``) over the warm prefix; NOTHING written
+        on PASS or fail-open; a ``harness_injected`` handoff follow-up plus the
+        existing repair budget on a proven REPAIR/VERIFY gap; latched 1/turn;
+        a stale verdict (operator typed, newer turn, prefix moved) dropped
+        silently.
+        """
+        return await self._post_mutation_verify_continuation()
+
     async def _post_mutation_verify_continuation(self) -> list[AgentMessage]:
-        """Step 2.35 of ``_guardrail_continuations``: ``history[:-1]`` evidence auditor."""
-        # Stage 1 runs ONE off-the-record warm-prefix fork over ``history[:-1]``
-        # (withholding the worker's closing prose ``M_last``) plus an ephemeral
-        # artifact manifest and strict proof-gated JSON audit prompt:
-        # * On ``PASS`` or any fail-open condition (timeout, provider error,
-        # Gemini 4+, bare tool call, malformed JSON, unproved gaps), writes ZERO
-        # messages to ``_context.messages`` or ``_transcript`` and returns ``[]``
-        # immediately (0 main-loop turns).
-        # * On ``REPAIR`` / ``VERIFY`` with validated proof-gated gaps, installs
-        # ``ScopedRequestBudget(8 if REPAIR else 4, scope="post-mutation-verify-gate")``
-        # via ``_install_completion_check_budget`` (preserving ``#5622`` unenforced
-        # counting on uncapped sessions) and injects Stage 2's Read-Before-Edit
-        # handoff prompt, guarded by a 1-shot anti-rubber-stamp nudge if 0 tools
-        # run during Stage 2.
+        """Step 2.35 of ``_guardrail_continuations``: background completion audit.
+
+        LIVE PATH (S3, operator-approved 2026-12-28): ``_guardrail_continuations``
+        calls this at clean turn end as ``_background_completion_audit_continuation``
+        — one off-the-record warm-fork request (``purpose="completion_audit"``)
+        over ``history[:-1]`` plus an ephemeral proof-gated manifest, invisible
+        on every other outcome. It is the legacy ``history[:-1]`` evidence
+        auditor, kept name-for-name so its regression suite still routes here.
+
+        The fork runs ONE off-the-record warm-prefix request over
+        ``history[:-1]`` (withholding the worker's closing prose ``M_last``)
+        plus an ephemeral artifact manifest and strict proof-gated JSON audit
+        prompt:
+        * On ``PASS`` or any fail-open condition (timeout, provider error,
+          Gemini 4+, bare tool call, malformed JSON, unproved gaps, or a stale
+          verdict), writes ZERO messages to ``_context.messages`` or
+          ``_transcript`` and returns ``[]`` immediately (0 main-loop turns).
+        * On ``REPAIR`` / ``VERIFY`` with validated proof-gated gaps, installs
+          ``ScopedRequestBudget(8 if REPAIR else 4, scope="post-mutation-verify-gate")``
+          via ``_install_completion_check_budget`` and injects the handoff
+          prompt as a ``harness_injected`` follow-up, guarded by a 1-shot
+          anti-rubber-stamp nudge if 0 tools run during the repair round.
+        """
         if self._completion_verification_mode == "off":
             return []
         if self._completion_verification_strategy != "deterministic":
@@ -47252,7 +47623,12 @@ class Session:
             return []
         # Allowed to run after Step 2.25 or Step 2.30 resolved cleanly without
         # hitting budget; mutually exclusive with Step 2.45/2.5/2.75/3, any
-        # prior budget hit, or any active scoped request budget.
+        # prior budget hit, or any active scoped request budget. NOT excluded
+        # by the in-session WEV gate having spent its own budget
+        # (``_warm_verify_budget_hit``): that flag says the gate's enforced
+        # 4-request cap was reached — the normal, healthy end of a gate that
+        # did real work — and a background turn-end audit must still run on
+        # those turns rather than be conflated with "audit not allowed".
         if (
             self._turn_skipped_verification_attempted
             or self._turn_self_confession_fix_attempted
@@ -47263,7 +47639,6 @@ class Session:
             or self._integrity_gate_budget_hit
             or self._visual_gate_budget_hit
             or self._skipped_verification_budget_hit
-            or self._warm_verify_budget_hit
             or self._has_active_scoped_request_budget()
         ):
             return []
@@ -47543,6 +47918,12 @@ class Session:
         self._turn_post_mutation_verify_attempted = True
         self._evidence_audit_ran = True
 
+        # Staleness inputs: the turn epoch and the exact prefix this fork reads.
+        # A handoff is only allowed to land while both still describe the turn
+        # that was audited (operator-approved S3).
+        audit_epoch = self._generation
+        audit_prefix_digest = self._completion_audit_prefix_digest()
+
         captured_usage: list[Usage] = []
         raw_response = ""
         fork_error_outcome: str | None = None
@@ -47550,13 +47931,22 @@ class Session:
             raw_response = await asyncio.wait_for(
                 self._complete_warm_fork(
                     [audit_msg],
-                    purpose="evidence_audit",
+                    purpose="completion_audit",
                     tool_call_refusal=EVIDENCE_AUDIT_TOOL_CALL_REFUSAL,
                     signal=self._signal,
                     exclude_trailing_assistant=True,
                     max_tokens=EVIDENCE_AUDIT_MAX_TOKENS,
                     allow_tool_fallback_retry=False,
                     capture_usage=captured_usage,
+                    # The turn's own tool_choice, exactly what compaction_advisor
+                    # and contract_verify_warm send. With "none" DeepSeek drops
+                    # the tools block from prompt tokenization, so the request is
+                    # no longer a prefix-extension of the turn's cached prompt:
+                    # measured on one identical audit prompt (same prompt_hash),
+                    # "none" read 0 of 25,012 tokens from cache ($0.00997) while
+                    # "auto" read 28,928 of 29,410 (98.4%, $0.00171). Nothing is
+                    # executed from a tool-call delta here either way.
+                    tool_choice="auto",
                 ),
                 timeout=EVIDENCE_AUDIT_FORK_TIMEOUT_S,
             )
@@ -47611,6 +48001,23 @@ class Session:
         ):
             self._evidence_audit_verdict = "PASS"
             self._evidence_audit_outcome = "fail_open_aborted"
+            self._evidence_audit_gap_count = 0
+            return []
+
+        # Staleness (S3): the verdict is bound to the audited turn epoch and
+        # prefix. Drop it silently — never inject a handoff into a turn that
+        # moved on (the operator typed, a newer turn started, or the prefix was
+        # rewritten) while the fork ran. Nothing is written to the transcript.
+        stale_outcome: str | None = None
+        if self._has_queued_operator_steer():
+            stale_outcome = "fail_open_stale_operator_steer"
+        elif self._generation != audit_epoch:
+            stale_outcome = "fail_open_stale_turn"
+        elif self._completion_audit_prefix_digest() != audit_prefix_digest:
+            stale_outcome = "fail_open_stale_prefix"
+        if stale_outcome is not None:
+            self._evidence_audit_verdict = "PASS"
+            self._evidence_audit_outcome = stale_outcome
             self._evidence_audit_gap_count = 0
             return []
 
@@ -48772,12 +49179,26 @@ class Session:
 
     def _handle_active_warm_evidence_verify_yield(self) -> list[AgentMessage]:
         """Finalize Step 2.35 warm evidence verify or issue its 1-shot anti-rubber-stamp nudge."""
+        from local_operator.harness.completion_gate import (
+            WARM_EVIDENCE_VERIFY_MAX_ROUNDS,
+        )
+
         ledger = self._turn_artifact_ledger
         step_seq = int(getattr(ledger, "step_seq", 0) or 0) if ledger is not None else 0
         new_tool_calls = max(0, step_seq - self._turn_warm_evidence_verify_start_step_seq)
         self._turn_warm_evidence_verify_tool_calls = max(
             self._turn_warm_evidence_verify_tool_calls, new_tool_calls
         )
+
+        # Hard round bound (operator-approved 2026-12-28): the gate stops after
+        # WARM_EVIDENCE_VERIFY_MAX_ROUNDS clean-yield rounds whatever the nudge
+        # or the request budget would otherwise still allow. A round is one
+        # yield boundary the gate is active at: the reply to the gate prompt,
+        # then the optional 1-shot zero-tool nudge reply.
+        self._turn_warm_evidence_verify_rounds += 1
+        if self._turn_warm_evidence_verify_rounds >= WARM_EVIDENCE_VERIFY_MAX_ROUNDS:
+            self._finalize_active_warm_evidence_verify()
+            return []
 
         budget = self._turn_warm_evidence_verify_budget
         if budget is not None:
@@ -49234,7 +49655,9 @@ class Session:
 
         # Adaptive WEV budget: full 10 reqs on host anomalies; 4 reqs on clean
         # evidence (PLR < 2 only), auto-extending 4 -> 8 on a genuine mutation.
-        # Counting-only (enforced=False) on uncapped #5622 turns.
+        # ENFORCED on interactive turns too (operator-approved 2026-12-28): the
+        # gate's budget only counts while the gate is active, so it bounds the
+        # gate itself and stops the 50-239 request gates #5622 left uncapped.
         wev_initial_budget = (
             WARM_EVIDENCE_VERIFY_BUDGET_REQUESTS
             if has_host_anomaly
@@ -49243,6 +49666,9 @@ class Session:
         wev_budget, uninstall = self._install_completion_check_budget(
             wev_initial_budget,
             scope="warm-evidence-verify",
+            enforce=True,
+            inheritable=False,
+            graceful_stop=True,
         )
         self._turn_warm_evidence_verify_budget = wev_budget
         self._turn_warm_evidence_verify_uninstall = uninstall
@@ -49261,8 +49687,8 @@ class Session:
             attached_images or used_fallback_screen or any_visual_deliverable or gui_tool_calls > 0
         )
         self._turn_warm_evidence_verify_requests = 0
+        self._turn_warm_evidence_verify_rounds = 0
         self._turn_warm_evidence_verify_tool_calls = 0
-
         self._warm_evidence_verify_ran = True
         self._warm_verify_triggered = True
         self._warm_evidence_verify_images_attached += len(attached_images)
@@ -50663,6 +51089,15 @@ class Session:
             return []
         if warm_verify:
             return warm_verify
+        if self._has_queued_operator_steer():
+            return []
+        # S3: the background completion audit — one off-the-record warm-fork
+        # request at clean turn end. Returns nothing on PASS / fail-open; on a
+        # proven REPAIR/VERIFY gap it installs the repair budget and returns the
+        # harness_injected handoff follow-up.
+        completion_audit = await self._background_completion_audit_continuation()
+        if completion_audit:
+            return completion_audit
         if self._has_queued_operator_steer():
             return []
         return await self._completion_verification_continuation()
@@ -57972,6 +58407,7 @@ class Session:
         max_tokens: int | None = None,
         allow_tool_fallback_retry: bool = True,
         capture_usage: list[Usage] | None = None,
+        tool_choice: str = "none",
     ) -> str:
         """One off-the-record read-only fork on the live turn's warm cache prefix.
 
@@ -57982,8 +58418,15 @@ class Session:
         path including failure.
 
         Preserves the provider cache prefix by sending
-        ``tools=self._side_channel_tools()`` with ``tool_choice="none"``,
-        ``effort_override=None``, ``isolated=False``, and ``replayable=True``.
+        ``tools=self._side_channel_tools()`` with ``tool_choice`` (default
+        ``"none"``), ``effort_override=None``, ``isolated=False``, and
+        ``replayable=True``. The no-tool contract does not depend on
+        ``tool_choice``: tool-call deltas are never executed here, and a bare
+        tool call with no text returns ``""``. A caller that measured the
+        turn's prefix failing to read under ``"none"`` may pass the turn's own
+        ``"auto"`` (DeepSeek: identical prompt, 0% cache read under ``none`` vs
+        98.4% under ``auto`` — the provider drops the tools block from prompt
+        tokenization when tool choice is none).
         When ``allow_tool_fallback_retry=True``, retries once with
         ``tools=[]``, ``isolated=True``, and ``tool_call_refusal`` if the model
         replies with a bare tool call and no text; when ``False``, returns
@@ -58010,7 +58453,7 @@ class Session:
             # at length — the tools block leads the prefix, so an empty array
             # would change position 0 and force a full re-process.
             "tools": self._side_channel_tools(),
-            "tool_choice": "none",
+            "tool_choice": tool_choice,
             # Never throttle reasoning_effort below the live turn's matched level.
             "effort_override": None,
             # Same prefix as the turn, so the same size — the session stamps its

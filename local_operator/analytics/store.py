@@ -647,7 +647,75 @@ CREATE TABLE IF NOT EXISTS channel_monthly (
   updated_at_ms INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (month, channel, provider, model, billing_basis)
 );
+
+-- Append-only watermark hourly rollup of metered spend in ``calls``, populated
+-- ONLY by the bounded maintenance sweeper (:meth:`AnalyticsStore.sweep_metered_spend_hourly`),
+-- NEVER inside ``record_call`` / ``record_batch`` so mixed-fleet processes on
+-- older binaries can continue appending to ``calls`` without creating holes.
+CREATE TABLE IF NOT EXISTS metered_spend_hourly (
+  provider TEXT NOT NULL,
+  billing_basis TEXT NOT NULL,
+  account_ref TEXT NOT NULL DEFAULT '',
+  hour_ms INTEGER NOT NULL,
+  cost_micro INTEGER NOT NULL DEFAULT 0,
+  priced_calls INTEGER NOT NULL DEFAULT 0,
+  unpriced_calls INTEGER NOT NULL DEFAULT 0,
+  min_ts_ms INTEGER NOT NULL,
+  max_ts_ms INTEGER NOT NULL,
+  PRIMARY KEY (provider, billing_basis, account_ref, hour_ms)
+);
+CREATE INDEX IF NOT EXISTS idx_metered_spend_hourly_prov_hour
+  ON metered_spend_hourly(provider, hour_ms);
+CREATE TABLE IF NOT EXISTS metered_spend_meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
 """
+
+_METERED_SPEND_HOUR_MS = 3_600_000
+_METERED_META_WATERMARK_ID = "watermark_id"
+_METERED_META_PRUNED_THROUGH_HOUR_MS = "pruned_through_hour_ms"
+_METERED_META_SCHEMA_V = "schema_v"
+_METERED_SPEND_SCHEMA_V = "1"
+_METERED_SPEND_HOURLY_REQUIRED_COLUMNS: frozenset[str] = frozenset(
+    {
+        "provider",
+        "billing_basis",
+        "account_ref",
+        "hour_ms",
+        "cost_micro",
+        "priced_calls",
+        "unpriced_calls",
+        "min_ts_ms",
+        "max_ts_ms",
+    }
+)
+_METERED_SPEND_DDL_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS metered_spend_hourly (
+      provider TEXT NOT NULL,
+      billing_basis TEXT NOT NULL,
+      account_ref TEXT NOT NULL DEFAULT '',
+      hour_ms INTEGER NOT NULL,
+      cost_micro INTEGER NOT NULL DEFAULT 0,
+      priced_calls INTEGER NOT NULL DEFAULT 0,
+      unpriced_calls INTEGER NOT NULL DEFAULT 0,
+      min_ts_ms INTEGER NOT NULL,
+      max_ts_ms INTEGER NOT NULL,
+      PRIMARY KEY (provider, billing_basis, account_ref, hour_ms)
+    )
+    """,
+    (
+        "CREATE INDEX IF NOT EXISTS idx_metered_spend_hourly_prov_hour "
+        "ON metered_spend_hourly(provider, hour_ms)"
+    ),
+    """
+    CREATE TABLE IF NOT EXISTS metered_spend_meta (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    )
+    """,
+)
 
 _CALL_COLUMNS = (
     "ts_ms",
@@ -1657,6 +1725,11 @@ class AnalyticsStore:
         #: write path is skipped (the session journal remains the source of
         #: truth and nothing user-visible breaks).
         self._has_channel_tables = True
+        #: Whether the append-only watermark hourly spend rollup tables
+        #: (``metered_spend_hourly`` and ``metered_spend_meta``) exist with the
+        #: required schema on this database. Never written on the hot call-insert
+        #: path; only maintained by ``sweep_metered_spend_hourly`` and ``prune``.
+        self._has_metered_spend_hourly = True
         #: Which path the LAST ``aggregate()`` on this instance took: ``"rollup"``
         #: or ``"ledger"`` (``""`` before the first call). A diagnostic seam and
         #: a test seam in one: the gate's refusals are only trustworthy if a
@@ -1768,6 +1841,8 @@ class AnalyticsStore:
                     logger.debug("analytics: could not set auto_vacuum=INCREMENTAL", exc_info=True)
             self._set_wal(conn)
             conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA cache_size=-16000")
+            conn.execute("PRAGMA temp_store=MEMORY")
             # The retained-WAL bound, on EVERY connection rather than only on the
             # one that wins the hourly maintenance election, because SQLite
             # applies it on whichever connection performs the WAL restart and
@@ -1994,6 +2069,29 @@ class AnalyticsStore:
             self._has_channel_tables = False
         if self._has_channel_tables:
             self._recreate_spend_all_view(conn)
+        # Idempotent migration + shape verification for ``metered_spend_hourly``
+        # and ``metered_spend_meta`` (same fail-closed discipline as
+        # ``session_daily``: a failure degrades to slower reads, never breaks
+        # ledger writes).
+        try:
+            for ddl in _METERED_SPEND_DDL_STATEMENTS:
+                conn.execute(ddl)
+            ms_cols = {
+                str(row[1]) for row in conn.execute("PRAGMA table_info(metered_spend_hourly)")
+            }
+            ms_meta_present = (
+                conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                    "AND name = 'metered_spend_meta'"
+                ).fetchone()
+                is not None
+            )
+            self._has_metered_spend_hourly = (
+                ms_meta_present and _METERED_SPEND_HOURLY_REQUIRED_COLUMNS <= ms_cols
+            )
+        except Exception:  # noqa: BLE001 — missing rollup degrades cleanly to ledger path
+            logger.debug("analytics: could not inspect/migrate metered_spend_hourly", exc_info=True)
+            self._has_metered_spend_hourly = False
         self._rebuild_insert_plan()
         self._create_optional_indexes(conn, existing)
 
@@ -2791,6 +2889,38 @@ class AnalyticsStore:
                         "analytics: ledger pruned below %s, so the rollup will not serve below it",
                         watermark,
                     )
+                if self._has_metered_spend_hourly:
+                    # Keep ``metered_spend_hourly`` strictly aligned with the
+                    # ledger delete in the SAME transaction: rows strictly below
+                    # ``pruned_through_hour_ms`` are dropped, and persisting
+                    # ``MAX(existing, new)`` forces readers to fall back to
+                    # ``calls`` for any hour <= ``pruned_through_hour_ms`` so a
+                    # mid-hour prune can never overcount surviving rows.
+                    pruned_through_hour_ms = (
+                        cutoff // _METERED_SPEND_HOUR_MS
+                    ) * _METERED_SPEND_HOUR_MS
+                    try:
+                        conn.execute(
+                            "DELETE FROM metered_spend_hourly WHERE hour_ms < ?",
+                            (pruned_through_hour_ms,),
+                        )
+                        conn.execute(
+                            "INSERT INTO metered_spend_meta (key, value) VALUES (?, ?) "
+                            "ON CONFLICT(key) DO UPDATE SET value = CAST("
+                            "  CASE "
+                            "    WHEN CAST(excluded.value AS INTEGER) "
+                            "      > CAST(metered_spend_meta.value AS INTEGER) "
+                            "    THEN CAST(excluded.value AS INTEGER) "
+                            "    ELSE CAST(metered_spend_meta.value AS INTEGER) "
+                            "  END AS TEXT"
+                            ")",
+                            (_METERED_META_PRUNED_THROUGH_HOUR_MS, str(pruned_through_hour_ms)),
+                        )
+                    except Exception:  # noqa: BLE001 — must not abort ledger prune
+                        logger.debug(
+                            "analytics: could not update metered_spend_hourly prune boundary",
+                            exc_info=True,
+                        )
             conn.commit()
         except Exception:  # noqa: BLE001
             logger.debug("analytics: prune failed", exc_info=True)
@@ -2881,11 +3011,203 @@ class AnalyticsStore:
                 ")",
                 (retention_days,),
             )
+            if self._has_metered_spend_hourly:
+                pruned_through_hour_ms = (cutoff // _METERED_SPEND_HOUR_MS) * _METERED_SPEND_HOUR_MS
+                conn.execute(
+                    "DELETE FROM metered_spend_hourly WHERE hour_ms < ?",
+                    (pruned_through_hour_ms,),
+                )
             conn.commit()
         except Exception:  # noqa: BLE001 — a rollup prune failure is non-fatal
             logger.debug("analytics: rollup prune failed", exc_info=True)
         self._reclaim_freelist(conn)
         return removed
+
+    def sweep_metered_spend_hourly(
+        self,
+        batch_rows: int = 50_000,
+        max_batches: int = 10,
+    ) -> int:
+        """Incrementally fold ``calls`` into ``metered_spend_hourly`` in bounded batches.
+
+        Append-only watermark design: ``record_call`` / ``record_batch`` NEVER
+        touch ``metered_spend_hourly``, so mixed-fleet sessions running older
+        binaries can append into ``calls`` without creating rollup holes. This
+        sweeper folds strictly by ``calls.id`` watermark inside ``BEGIN IMMEDIATE``
+        transactions and advances ``watermark_id`` atomically with the upsert.
+
+        Returns the total number of ``calls`` rows scanned across committed
+        batches (``0`` when already caught up, schema unavailable, or skipped
+        under write lock contention). Never raises.
+        """
+        batch_size = max(1, int(batch_rows))
+        batch_limit = max(1, int(max_batches))
+        conn = self._connect()
+        if conn is None:
+            return 0
+        if (
+            not self._has_metered_spend_hourly
+            or not self._has_cost
+            or "billing_basis" not in self._present_optional
+            or "account_ref" not in self._present_optional
+        ):
+            return 0
+
+        # Cheap read-only pre-check before taking a write lock so steady-state
+        # sweeps with no new calls create zero write contention.
+        try:
+            wm_row = conn.execute(
+                "SELECT value FROM metered_spend_meta WHERE key = ?",
+                (_METERED_META_WATERMARK_ID,),
+            ).fetchone()
+            pre_watermark = int(wm_row[0]) if wm_row is not None else 0
+            max_row = conn.execute("SELECT MAX(id) FROM calls").fetchone()
+            pre_max_id = int(max_row[0]) if (max_row is not None and max_row[0] is not None) else 0
+            if pre_max_id <= pre_watermark:
+                return 0
+        except Exception:  # noqa: BLE001
+            logger.debug("analytics: metered_spend_hourly pre-check failed", exc_info=True)
+            return 0
+
+        # Lazy import keeps ``analytics.store`` decoupled from the provider
+        # registry at CLI startup while staying synced with the canonical set.
+        from local_operator.providers.registry import LOCAL_BILLING_PROVIDER_IDS
+
+        local_ids = sorted(LOCAL_BILLING_PROVIDER_IDS)
+        local_placeholders = ", ".join("?" for _ in local_ids)
+        upsert_sql = (
+            "INSERT INTO metered_spend_hourly ("
+            "  provider, billing_basis, account_ref, hour_ms, "
+            "  cost_micro, priced_calls, unpriced_calls, min_ts_ms, max_ts_ms"
+            ") "
+            "SELECT "
+            "  LOWER(TRIM(provider)) AS prov, "
+            "  billing_basis, "
+            "  COALESCE(NULLIF(TRIM(account_ref), ''), '') AS acct_ref, "
+            f"  (ts_ms / {_METERED_SPEND_HOUR_MS}) * {_METERED_SPEND_HOUR_MS} AS hr_ms, "
+            "  SUM(CASE "
+            "    WHEN billing_basis = 'billed' "
+            "      AND cost_known = 1 "
+            "      AND typeof(cost_micro) = 'integer' "
+            "      AND cost_micro >= 0 "
+            "    THEN cost_micro ELSE 0 END), "
+            "  SUM(CASE "
+            "    WHEN billing_basis = 'billed' "
+            "      AND cost_known = 1 "
+            "      AND typeof(cost_micro) = 'integer' "
+            "      AND cost_micro >= 0 "
+            "    THEN 1 ELSE 0 END), "
+            "  SUM(CASE "
+            "    WHEN billing_basis = 'billed' "
+            "      AND cost_known = 1 "
+            "      AND typeof(cost_micro) = 'integer' "
+            "      AND cost_micro >= 0 "
+            "    THEN 0 ELSE 1 END), "
+            "  MIN(ts_ms), "
+            "  MAX(ts_ms) "
+            "FROM calls "
+            "WHERE id > ? AND id <= ? "
+            "  AND typeof(ts_ms) = 'integer' AND ts_ms >= 0 "
+            "  AND billing_basis IN ('billed', 'subscription_api_equivalent') "
+            "  AND provider IS NOT NULL "
+            "  AND LOWER(TRIM(provider)) != '' "
+            f"  AND LOWER(TRIM(provider)) NOT IN ({local_placeholders}) "
+            "GROUP BY prov, billing_basis, acct_ref, hr_ms "
+            "ON CONFLICT(provider, billing_basis, account_ref, hour_ms) DO UPDATE SET "
+            "  cost_micro = metered_spend_hourly.cost_micro + excluded.cost_micro, "
+            "  priced_calls = metered_spend_hourly.priced_calls + excluded.priced_calls, "
+            "  unpriced_calls = metered_spend_hourly.unpriced_calls + excluded.unpriced_calls, "
+            "  min_ts_ms = MIN(metered_spend_hourly.min_ts_ms, excluded.min_ts_ms), "
+            "  max_ts_ms = MAX(metered_spend_hourly.max_ts_ms, excluded.max_ts_ms)"
+        )
+        meta_upsert_sql = (
+            "INSERT INTO metered_spend_meta (key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+        )
+
+        total_swept = 0
+        for _ in range(batch_limit):
+            try:
+                if conn.in_transaction:
+                    conn.commit()
+                conn.execute("BEGIN IMMEDIATE")
+            except sqlite3.OperationalError:
+                logger.debug(
+                    "analytics: metered_spend_hourly sweep skipped (database busy/locked)",
+                    exc_info=True,
+                )
+                break
+            except Exception:  # noqa: BLE001
+                logger.debug("analytics: metered_spend_hourly sweep begin failed", exc_info=True)
+                break
+
+            try:
+                schema_row = conn.execute(
+                    "SELECT value FROM metered_spend_meta WHERE key = ?",
+                    (_METERED_META_SCHEMA_V,),
+                ).fetchone()
+                if schema_row is not None and str(schema_row[0]) != _METERED_SPEND_SCHEMA_V:
+                    conn.rollback()
+                    break
+
+                wm_row = conn.execute(
+                    "SELECT value FROM metered_spend_meta WHERE key = ?",
+                    (_METERED_META_WATERMARK_ID,),
+                ).fetchone()
+                watermark = int(wm_row[0]) if wm_row is not None else 0
+
+                # Separate single-aggregate queries so SQLite resolves each via
+                # one O(log N) B-tree seek instead of scanning every row > watermark.
+                min_row = conn.execute(
+                    "SELECT MIN(id) FROM calls WHERE id > ?",
+                    (watermark,),
+                ).fetchone()
+                max_row = conn.execute("SELECT MAX(id) FROM calls").fetchone()
+                if min_row is None or min_row[0] is None or max_row is None or max_row[0] is None:
+                    conn.rollback()
+                    break
+
+                first_id = int(min_row[0])
+                max_id = int(max_row[0])
+                if max_id < first_id:
+                    conn.rollback()
+                    break
+                batch_end = min(max_id, first_id + batch_size - 1)
+
+                conn.execute(upsert_sql, (watermark, batch_end, *local_ids))
+                count_row = conn.execute(
+                    "SELECT COUNT(*) FROM calls WHERE id > ? AND id <= ?",
+                    (watermark, batch_end),
+                ).fetchone()
+                batch_count = int(count_row[0]) if count_row is not None else 0
+
+                conn.execute(meta_upsert_sql, (_METERED_META_WATERMARK_ID, str(batch_end)))
+                conn.execute(meta_upsert_sql, (_METERED_META_SCHEMA_V, _METERED_SPEND_SCHEMA_V))
+                conn.commit()
+                total_swept += batch_count
+                if batch_end >= max_id:
+                    break
+            except sqlite3.OperationalError:
+                try:
+                    if conn.in_transaction:
+                        conn.rollback()
+                except Exception:  # noqa: BLE001
+                    pass
+                logger.debug(
+                    "analytics: metered_spend_hourly sweep batch locked/aborted",
+                    exc_info=True,
+                )
+                break
+            except Exception:  # noqa: BLE001
+                try:
+                    if conn.in_transaction:
+                        conn.rollback()
+                except Exception:  # noqa: BLE001
+                    pass
+                logger.debug("analytics: metered_spend_hourly sweep batch failed", exc_info=True)
+                break
+
+        return total_swept
 
     @staticmethod
     def _truncate_wal(conn: sqlite3.Connection) -> bool:
@@ -3420,6 +3742,8 @@ class AnalyticsStore:
         try:
             conn = sqlite3.connect(str(self._db_path), timeout=5.0)
             conn.execute("PRAGMA busy_timeout=%d" % _BUSY_TIMEOUT_MS)
+            conn.execute("PRAGMA cache_size=-16000")
+            conn.execute("PRAGMA temp_store=MEMORY")
             return conn
         except Exception:  # noqa: BLE001 — a read that cannot open is empty
             logger.debug("analytics: cannot open read connection", exc_info=True)
@@ -4060,6 +4384,8 @@ class AnalyticsStore:
             conn = sqlite3.connect(
                 self._db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5
             )
+            conn.execute("PRAGMA cache_size=-16000")
+            conn.execute("PRAGMA temp_store=MEMORY")
             conn.execute("BEGIN")
             columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(calls)")}
             if not {"session_id", "provider", "model_id", "ts_ms", "id"} <= columns:

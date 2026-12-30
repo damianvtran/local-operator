@@ -48,6 +48,13 @@ async def rig(tmp_path, monkeypatch):
     monkeypatch.setattr(module.open_trace, "enabled", lambda: True)
     monkeypatch.setattr(module.open_trace, "mark", mark)
     bridge = module.DesktopSessionBridge(tmp_path, "synthetic-acquire", str(tmp_path))
+    # The read-attach grace only runs when a local owner could exist: acquire
+    # skips it for a cold-built facade with no ``.session.pid`` claim mirror
+    # (see ``test_desktop_read_grace_skip.py``). This rig tests the grace
+    # branch/policy, so give the session an owner claim mirror.
+    marker = tmp_path / "sessions" / "synthetic-acquire" / ".session.pid"
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text(str(__import__("os").getpid()))
     # Do not start attention I/O; the diagnostics must not alter its ownership.
     bridge.attention_task = asyncio.current_task()
     return SimpleNamespace(
@@ -85,7 +92,7 @@ async def test_injected_phases_are_distinct(rig, monkeypatch, phase):
         summary.finish("synthetic")
         return remote
 
-    monkeypatch.setattr(module.open_io, "offload", birth)
+    monkeypatch.setattr(module, "run_open_meta", birth)
     monkeypatch.setattr(module.AttachedSession, "cold", cold)
     gate = asyncio.Event()
 
@@ -131,7 +138,9 @@ async def test_injected_phases_are_distinct(rig, monkeypatch, phase):
     for field, injected in expected.items():
         assert end[field] == (1000 if injected else 0)
     assert end["facade_ms"] == (1000 if phase in ("birth", "cold", "loop") else 0)
-    assert end["lock_held_ms"] == end["facade_ms"]
+    # F5: the facade build is awaited OUTSIDE the bridge lock (single-flight), so
+    # the locked section is bookkeeping only and never carries the build's time.
+    assert end["lock_held_ms"] == 0
     if phase == "loop":
         assert end["loop_queue_delay_ms"] == 1000
     [summary] = [row for row in rig.rows if row["stage"] == "cold.summary"]

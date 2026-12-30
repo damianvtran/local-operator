@@ -326,3 +326,53 @@ def test_the_lock_is_what_keeps_concurrent_searches_from_crossing_stores(monkeyp
         thread.join()
 
     assert wrong == [], f"cross-store answers: {wrong[:5]}"
+
+
+def test_lite_projects_search_updates_text_with_untracked_tuples_and_idle_ttl(
+    tmp_path,
+) -> None:
+    """Lite-loaded projects match update prose identically, use GC-untracked tuples, and expire."""
+    import gc
+
+    from local_operator.projects import ProjectEdit, ProjectRegistry
+
+    full_reg = ProjectRegistry(tmp_path)
+    created = full_reg.create_project(
+        ProjectEdit(name="zeta", progress="quarterly telemetry audit")
+    )
+    full_reg.update_project(created.id, ProjectEdit(progress="postmortem kafka lag resolution"))
+
+    lite_reg = ProjectRegistry(tmp_path, lite=True)
+    lite_rows = lite_reg.list_projects()
+    assert len(lite_rows) == 1
+    assert lite_rows[0]._updates_omitted is True
+    assert lite_rows[0].updates == []
+    assert "quarterly telemetry audit" in lite_rows[0]._updates_search_text
+
+    # Search ranking on lite rows matches full rows identically.
+    lite_hits = search_projects(lite_rows, "telemetry")
+    full_hits = search_projects(full_reg.list_projects(), "telemetry")
+    assert [(h.id, h.score, h.fields) for h in lite_hits] == [
+        (h.id, h.score, h.fields) for h in full_hits
+    ]
+    assert lite_hits[0].fields == ("updates",)
+
+    # Every retained token/bucket/posting value is GC-untracked after collection
+    # (two collects allow nested ``(folded, tokens)`` outer tuples to untrack
+    # after their inner token tuples are untracked on pass 1).
+    gc.collect()
+    gc.collect()
+    for field_index in ps._INDEXES.values():
+        for entry in field_index._tokens.values():
+            assert not gc.is_tracked(entry)
+            assert not gc.is_tracked(entry[1])
+        for bucket in field_index._by_len.values():
+            assert not gc.is_tracked(bucket)
+        for bucket in field_index._by_first.values():
+            assert not gc.is_tracked(bucket)
+        for posting in field_index._postings.values():
+            assert not gc.is_tracked(posting)
+
+    # Idle expiration drops all retained entries.
+    assert ps.clear_if_idle(now=ps._LAST_USED + ps._IDLE_TTL_S + 1.0) is True
+    assert all(not idx._tokens for idx in ps._INDEXES.values())

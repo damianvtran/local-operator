@@ -68,7 +68,7 @@ from local_operator.session.runtime.types import (
     DiscoveryRecord,
     SessionRecord,
 )
-from local_operator.stat_cache import StatDirCache
+from local_operator.stat_cache import StatDirCache, StatSig, stat_sig
 
 #: Narrower than :class:`DiscoveryRecord` on purpose: the caller's own record
 #: type comes back out of :func:`scan`, so a typed caller (the picker, the
@@ -189,8 +189,11 @@ def _admission(root: Path | None, *, busy: bool) -> AbstractContextManager[None]
 
 def _write_record(pid: int, payload: dict[str, Any], root: Path | None, dirname: str) -> Path:
     """Stage one record payload into the namespace, creating it if needed."""
-    target = ensure_run_dir(root, dirname) / f"{pid}.json"
+    directory = ensure_run_dir(root, dirname)
+    target = directory / f"{pid}.json"
     _staged_write(target, payload, prefix=f".{pid}.")
+    if dirname == RUN_DIRNAME:
+        _invalidate_cwd_snapshot(directory)
     return target
 
 
@@ -240,10 +243,13 @@ def _staged_write(target: Path, payload: Any, *, prefix: str) -> None:
 def unpublish(pid: int, root: Path | None = None, dirname: str = RUN_DIRNAME) -> None:
     """Remove a process's record on clean exit. Best-effort: an exit path
     must never raise over a missing file."""
+    path = record_path(pid, root, dirname)
     try:
-        record_path(pid, root, dirname).unlink()
+        path.unlink()
     except OSError:
         pass
+    if dirname == RUN_DIRNAME:
+        _invalidate_cwd_snapshot(path.parent)
 
 
 #: The DURABLE STOP MARKER: the evidence a process leaves in a conversation
@@ -715,21 +721,49 @@ def classify(
 
 
 _CWDS: StatDirCache[tuple[str, str]] = StatDirCache(maxsize=1024)
+_CWD_SNAPSHOT_TTL_S = 5.0
+_CWD_SNAPSHOT_MAX_ROOTS = 32
+_CWD_SNAPSHOT_LOCK = threading.Lock()
+# Keyed by run_dir path -> (dir_stat_sig, monotonic_ts, by_session, pairs).
+# Only session_id and cwd are cached; control_key is never retained.
+_CWD_SNAPSHOTS: dict[
+    str,
+    tuple[StatSig, float, dict[str, str], list[tuple[str, str]]],
+] = {}
 
 
-def recorded_cwds(root: Path | None = None) -> list[tuple[str, str]]:
-    """``(session_id, cwd)`` of every readable record, in :func:`scan`'s order.
+def _invalidate_cwd_snapshot(directory: Path) -> None:
+    """Drop the cached directory-level cwd snapshot for ``directory``."""
+    dir_key = os.fspath(directory)
+    with _CWD_SNAPSHOT_LOCK:
+        _CWD_SNAPSHOTS.pop(dir_key, None)
 
-    What the records SAY, with no verdict on whether their owners run: a caller that
-    acts on that must use :func:`scan`. ``scan`` opens and parses every file and signals
-    every pid on each call; asked once per session by the library indexer for a folder
-    name, that was the server's constant ``open``/``kill`` traffic. Here an unchanged
-    record costs one ``stat``: every write replaces the file, so its identity moves.
 
-    Only these two fields are cached. A record also holds its session's ``control_key``,
-    which has no business outliving the read. Nothing is removed, and a record that
-    cannot be parsed is skipped, as ``scan(reap=False)`` does.
+def _cwd_snapshot(root: Path | None = None) -> tuple[dict[str, str], list[tuple[str, str]]]:
+    """Return ``(by_session, pairs)`` validated by ``run_dir``'s stat signature.
+
+    Every write/unpublish in ``run_dir`` uses staged write + ``os.replace`` or
+    ``unlink``, bumping the directory's ``mtime_ns``. Validating the directory's
+    stat signature (plus a 5 s fallback TTL for coarse filesystems) turns
+    per-session cwd lookups from an O(N) ``scandir`` + N ``stat``s into 1
+    ``os.stat(run_dir)`` + O(1) dict lookup, without ever creating or reaping
+    ``run_dir``.
     """
+    directory = run_dir(root)
+    dir_key = os.fspath(directory)
+    try:
+        dir_st = os.stat(dir_key)
+    except OSError:
+        if dir_key in _CWD_SNAPSHOTS:
+            with _CWD_SNAPSHOT_LOCK:
+                _CWD_SNAPSHOTS.pop(dir_key, None)
+        return {}, []
+
+    dir_sig = stat_sig(dir_st)
+    now = time.monotonic()
+    cached = _CWD_SNAPSHOTS.get(dir_key)
+    if cached is not None and cached[0] == dir_sig and (now - cached[1]) < _CWD_SNAPSHOT_TTL_S:
+        return cached[2], cached[3]
 
     def load(path: Path) -> tuple[str, str] | None:
         try:
@@ -739,7 +773,55 @@ def recorded_cwds(root: Path | None = None) -> list[tuple[str, str]]:
             return None
 
     # No copies: a pair of strings cannot be changed by a caller.
-    return [found for _name, found in _CWDS.scan_entries(run_dir(root), load, copy_fn=None)]
+    pairs = [found for _name, found in _CWDS.scan_entries(directory, load, copy_fn=None)]
+    by_session: dict[str, str] = {}
+    for sid, cwd in pairs:
+        if sid not in by_session and cwd:
+            by_session[sid] = str(cwd)
+
+    with _CWD_SNAPSHOT_LOCK:
+        _CWD_SNAPSHOTS[dir_key] = (dir_sig, now, by_session, pairs)
+        if len(_CWD_SNAPSHOTS) > _CWD_SNAPSHOT_MAX_ROOTS:
+            oldest_key = min(_CWD_SNAPSHOTS, key=lambda k: _CWD_SNAPSHOTS[k][1])
+            _CWD_SNAPSHOTS.pop(oldest_key, None)
+
+    return by_session, pairs
+
+
+def recorded_cwds(root: Path | None = None) -> list[tuple[str, str]]:
+    """``(session_id, cwd)`` of every readable record, in :func:`scan`'s order.
+
+    What the records SAY, with no verdict on whether their owners run: a caller that
+    acts on that must use :func:`scan`. ``scan`` opens and parses every file and signals
+    every pid on each call; asked once per session by the library indexer for a folder
+    name, that was the server's constant ``open``/``kill`` traffic. Here an unchanged
+    directory costs one ``stat`` on ``run_dir`` (backed by per-file stat validation on
+    miss): every write replaces the file, so both directory and file identities move.
+
+    Only these two fields are cached. A record also holds its session's ``control_key``,
+    which has no business outliving the read. Nothing is removed, and a record that
+    cannot be parsed is skipped, as ``scan(reap=False)`` does.
+    """
+    return list(_cwd_snapshot(root)[1])
+
+
+_DEFAULT_RECORDED_CWDS = recorded_cwds
+
+
+def recorded_cwd_for_session(root: Path | None, session_id: str) -> str:
+    """O(1) cached lookup of one session's recorded ``cwd``, or ``""`` when absent.
+
+    Backed by the directory-mtime-validated snapshot cache (1 ``os.stat(run_dir)``
+    plus a dict lookup on warm hits), never creates or reaps ``run_dir``, and
+    never retains ``control_key``. Falls back to :func:`recorded_cwds` if a caller
+    or test monkeypatched ``recorded_cwds``.
+    """
+    if recorded_cwds is not _DEFAULT_RECORDED_CWDS:
+        for recorded_id, cwd in recorded_cwds(root):
+            if recorded_id == session_id and cwd:
+                return str(cwd)
+        return ""
+    return _cwd_snapshot(root)[0].get(session_id, "")
 
 
 def scan(

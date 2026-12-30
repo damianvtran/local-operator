@@ -101,23 +101,32 @@ def _real_model_copy(self: Any, *args: Any, **kwargs: Any) -> Any:
 
 
 def test_attached_roster_delta_detaches_only_the_moved_row(tmp_path: Path) -> None:
-    """The jobs facades get the CANONICAL rows, so their identity memo works.
+    """The jobs facades get CANONICAL rows without eager per-delta detaches.
 
-    Fed the view's detached ``jobs`` (fresh objects every delta) the memo in
-    ``SnapshotJobs.replace`` never hit and a roster tick re-detached the whole
-    roster; on the pre-view code it detached it twice (clone + facade)."""
+    ``SnapshotJobs.replace`` stores canonical frozen ``JobState`` instances
+    directly and detaches lazily on ``list()``/``get()``, while
+    ``SnapshotSubagentComms.replace`` reuses nodes by canonical row identity.
+    Fed the view's detached ``jobs`` (fresh objects every delta) the identity
+    memo would miss and every row would rebuild; on the pre-view code it
+    detached the whole roster twice (clone + facade)."""
     viewer = _viewer(tmp_path, jobs=4)
     store = viewer._frontend_store
     assert store is not None
     roster = [job.model_dump(mode="json") for job in store._state.jobs]
     # The first delta seeds the follower's wire-body memo and the facades'.
     viewer._on_frontend_update(_delta(store, jobs=roster).model_dump())
+    unchanged_node = viewer._subagent_comms._nodes["child-0"]
     roster[1]["status"] = "completed"
     with patch.object(module, "_public_job", wraps=module._public_job) as detach:
         viewer._on_frontend_update(_delta(store, jobs=roster).model_dump())
-    assert detach.call_count == 1, "only the one moved row may be detached"
-    assert [job.status for job in viewer.jobs.list()][1] == "completed"
+    assert detach.call_count == 0, "a roster delta must not eagerly detach any job"
+    assert viewer._subagent_comms._nodes["child-0"] is unchanged_node
     assert viewer._subagent_comms._nodes["child-1"].status == "completed"
+    # Reads still detach lazily so callers cannot mutate canonical rows.
+    listed = viewer.jobs.list()
+    assert [job.status for job in listed][1] == "completed"
+    assert listed[1] is not store._state.jobs[1]
+    assert viewer.jobs.get("child-1") is not listed[1]
 
 
 # -- the view keeps _public_state's guarantees --------------------------------

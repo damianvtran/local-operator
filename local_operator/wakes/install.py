@@ -128,6 +128,18 @@ def systemd_timer_path() -> Path:
     return supervisors.systemd_unit_path(SYSTEMD_TIMER)
 
 
+def _task_identity() -> supervisors.TaskDaemonIdentity:
+    """Windows process identity for the wake supervisor daemon.
+
+    ``kill_tree=False`` matches ``KillMode=process``: stopping the supervisor
+    must not tree-kill runtime children it is not allowed to reap blindly.
+    """
+    return supervisors.TaskDaemonIdentity(
+        module="local_operator.wakes.supervisor",
+        kill_tree=False,
+    )
+
+
 def task_record_path(config_dir: Path) -> Path:
     """Our own copy of the task definition registered for ``config_dir``.
 
@@ -1039,13 +1051,17 @@ def _ensure_task_installed(config_dir: Path) -> InstallOutcome:
             if registered and running is True:
                 return InstallOutcome(installed=True, reason="already installed")
             if registered:
-                started = supervisors.schtasks(*supervisors.task_run_args(TASK_NAME))
-                if started.returncode != 0:
+                started = supervisors.start_task(
+                    TASK_NAME,
+                    identity=_task_identity(),
+                    log_hint=str(log_path(config_dir)),
+                )
+                if not started.ok:
                     return InstallOutcome(
                         installed=False,
                         reason=(
                             "supervisor task was registered but not running and could not be "
-                            f"started: {((started.stderr or started.stdout) or '').strip()[:200]}"
+                            f"started: {started.detail[:200]}"
                         ),
                     )
                 logger.info("wake supervisor task was registered but not running; started it")
@@ -1058,13 +1074,17 @@ def _ensure_task_installed(config_dir: Path) -> InstallOutcome:
             return InstallOutcome(
                 installed=False, reason=f"schtasks could not register the supervisor: {detail}"
             )
-        started = supervisors.schtasks(*supervisors.task_run_args(TASK_NAME))
-        if started.returncode != 0:
+        started = supervisors.start_task(
+            TASK_NAME,
+            identity=_task_identity(),
+            log_hint=str(log_path(config_dir)),
+        )
+        if not started.ok:
             return InstallOutcome(
                 installed=False,
                 reason=(
                     "the supervisor task was registered but could not be started: "
-                    f"{((started.stderr or started.stdout) or '').strip()[:200]}"
+                    f"{started.detail[:200]}"
                 ),
             )
         return InstallOutcome(installed=True, reason="installed")
@@ -1477,7 +1497,16 @@ def _uninstall_locked(root: Path, kind: str) -> InstallOutcome:
         # wakes from a store the caller believes it removed. The other two
         # platforms stop the job as part of the uninstall — ``bootout`` on
         # macOS, ``disable --now`` on Linux — and this is the Windows spelling.
-        supervisors.schtasks(*supervisors.task_end_args(TASK_NAME))
+        stopped = supervisors.stop_task(
+            TASK_NAME,
+            identity=_task_identity(),
+            log_hint=str(log_path(root)),
+            ignore_end_failure=True,
+        )
+        if not stopped.ok:
+            return InstallOutcome(
+                installed=False, reason=f"could not stop the task: {stopped.detail}"
+            )
         ok, detail = supervisors.delete_task(TASK_NAME)
         if not ok:
             return InstallOutcome(installed=False, reason=f"could not remove the task: {detail}")

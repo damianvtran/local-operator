@@ -40,6 +40,7 @@ from local_operator.server.routes.desktop_sessions import (
     reply,
 )
 from local_operator.server.utils.desktop_auth import DesktopAuth
+from local_operator.server.utils.executors import run_interactive
 
 # NOT imported here: httpx. The two handlers that reach Radient import it
 # themselves -- this router is imported by ``server.app``, and a module-level
@@ -1052,7 +1053,7 @@ def _remember_diagnosis(store: AuthStore, rows: list[StoredCredential], reason: 
     _DIAGNOSIS[_diagnosis_key(store, rows)] = (reason, now + DIAGNOSIS_TTL_S)
 
 
-async def _unusable_credential(auth: DesktopAuth) -> HTTPException:
+async def _unusable_credential(auth: DesktopAuth, *, target: Any = None) -> HTTPException:
     """WHY the cascade had no usable Radient credential, in the client's classes.
 
     Reached only when ``get_oauth_access`` came back empty: either nothing is
@@ -1079,7 +1080,7 @@ async def _unusable_credential(auth: DesktopAuth) -> HTTPException:
     see :data:`DIAGNOSIS_TTL_S` and :func:`_diagnosis_key` for why that is the right
     bound, and why a changed row is never masked by it.
     """
-    stored = auth.store.list_credentials("radient")
+    stored = await run_interactive(target, auth.store.list_credentials, "radient")
     if not stored:
         return _failure(409, "radient_no_credential", NO_CREDENTIAL_MESSAGE)
     rows = [row for row in stored if row.credential_type == "oauth"]
@@ -1109,7 +1110,9 @@ def _is_due(auth: DesktopAuth, access: OAuthAccess) -> bool:
     return row is not None and bool(auth.store._needs_refresh(dict(row.data)))
 
 
-async def _await_peer_refresh(auth: DesktopAuth, access: OAuthAccess) -> str | None:
+async def _await_peer_refresh(
+    auth: DesktopAuth, access: OAuthAccess, *, target: Any = None
+) -> str | None:
     """Wait BOUNDEDLY for a peer's in-flight refresh to land; ``None`` if it did not.
 
     Reached only with a bearer the store has just handed back still due AFTER an
@@ -1131,21 +1134,28 @@ async def _await_peer_refresh(auth: DesktopAuth, access: OAuthAccess) -> str | N
     """
     if not access.credential_id:
         return None
+    credential_id = access.credential_id
+
+    def _row_refreshed() -> bool:
+        row = auth.store.get_credential(credential_id)
+        return row is not None and not auth.store._needs_refresh(dict(row.data))
+
     deadline = time.monotonic() + PEER_REFRESH_WAIT_S
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return None
         await asyncio.sleep(min(PEER_REFRESH_POLL_S, remaining))
-        row = auth.store.get_credential(access.credential_id)
-        if row is None or auth.store._needs_refresh(dict(row.data)):
+        if not await run_interactive(target, _row_refreshed):
             continue
         live = await auth.store.get_oauth_access("radient")
-        if live is not None and not _is_due(auth, live):
+        if live is not None and not await run_interactive(target, _is_due, auth, live):
             return live.access_token
 
 
-async def radient_bearer(auth: DesktopAuth, *, classify: bool = True, join: bool = True) -> str:
+async def radient_bearer(
+    auth: DesktopAuth, *, classify: bool = True, join: bool = True, target: Any = None
+) -> str:
     """The bearer to spend on Radient — or the classified refusal that says not to.
 
     THE ACCOUNT'S CREDENTIAL IS NOT THE APP'S. Everything else on this transport
@@ -1238,10 +1248,10 @@ async def radient_bearer(auth: DesktopAuth, *, classify: bool = True, join: bool
         failure = (
             _failure(409, "radient_no_credential", NO_CREDENTIAL_MESSAGE)
             if not classify
-            else await _unusable_credential(auth)
+            else await _unusable_credential(auth, target=target)
         )
         raise failure
-    if not _is_due(auth, access):
+    if not await run_interactive(target, _is_due, auth, access):
         return access.access_token
     try:
         await auth.store.ensure_oauth_fresh_or_raise(access.credential_id)
@@ -1262,7 +1272,7 @@ async def radient_bearer(auth: DesktopAuth, *, classify: bool = True, join: bool
         # block the cascade sets) is what hides the row, and that is "not right
         # now", not "you are signed out".
         raise _credential_refusal(REASON_UNAVAILABLE)
-    if not _is_due(auth, refreshed):
+    if not await run_interactive(target, _is_due, auth, refreshed):
         return refreshed.access_token
     if not join:
         raise _credential_refusal(REASON_REFRESH_DID_NOT_LAND)
@@ -1270,13 +1280,13 @@ async def radient_bearer(auth: DesktopAuth, *, classify: bool = True, join: bool
     # peer holds the lease and its attempt has not landed. A peer that is
     # SUCCEEDING is the case the base answered 200 off the stale bearer, so give it
     # the bounded wait and refuse only once its token really did not land.
-    landed = await _await_peer_refresh(auth, access)
+    landed = await _await_peer_refresh(auth, access, target=target)
     if landed is None:
         raise _credential_refusal(REASON_REFRESH_DID_NOT_LAND)
     return landed
 
 
-async def radient_bearer_optional(auth: DesktopAuth) -> str:
+async def radient_bearer_optional(auth: DesktopAuth, *, target: Any = None) -> str:
     """`radient_bearer` for the ONE op the census marks credentialless (``prices``).
 
     That op's contract is that it runs WITHOUT a Radient sign-in — it is served
@@ -1288,7 +1298,7 @@ async def radient_bearer_optional(auth: DesktopAuth) -> str:
     is precisely the unclassifiable 401 this change removes.
     """
     try:
-        return await radient_bearer(auth, classify=False, join=False)
+        return await radient_bearer(auth, classify=False, join=False, target=target)
     except HTTPException:
         return ""
 
@@ -1655,13 +1665,13 @@ async def _org_team_subscription(
         )
 
     if body.operation.endswith(".get"):
-        selection = await asyncio.to_thread(pref.selection, root)
-        if not still_signed_in():
+        selection = await run_interactive(request, pref.selection, root)
+        if not await run_interactive(request, still_signed_in):
             raise _failure(409, "radient_credential_refused", REFUSAL_MESSAGE)
         return (
             selection if body.operation == "org_auto_sync.get" else {"enabled": selection["team"]}
         )
-    if not still_signed_in():
+    if not await run_interactive(request, still_signed_in):
         raise _failure(409, "radient_credential_refused", REFUSAL_MESSAGE)
 
     async def apply() -> dict[str, Any]:
@@ -1672,7 +1682,8 @@ async def _org_team_subscription(
         )
 
         try:
-            wake = await asyncio.to_thread(
+            wake = await run_interactive(
+                request,
                 pref.set_selection,
                 root,
                 changes,
@@ -1702,7 +1713,7 @@ async def _org_team_subscription(
         {**body.model_dump(), "hub": hub, "person": access.account_id},
         apply,
     )
-    if result.get("replayed") and not still_signed_in():
+    if result.get("replayed") and not await run_interactive(request, still_signed_in):
         raise _failure(409, "radient_credential_refused", REFUSAL_MESSAGE)
     if body.operation == "org_auto_sync.set":
         if result.get("conflict") == "org_auto_sync_changed":
@@ -1742,7 +1753,9 @@ async def radient(
         # have accepted it before the connection failed. `prices` is the census's
         # credentialless op and keeps its no-sign-in form.
         token = await (
-            radient_bearer_optional(auth) if body.operation == "prices" else radient_bearer(auth)
+            radient_bearer_optional(auth, target=request)
+            if body.operation == "prices"
+            else radient_bearer(auth, target=request)
         )
         hub = base_url()
         try:
@@ -1812,7 +1825,9 @@ async def radient(
             result = value.get("result")
             account = result.get("account") if isinstance(result, dict) else None
             if isinstance(account, dict) and isinstance(account.get("id"), str):
-                auth.store.observe_desktop_login("radient", token, account["id"])
+                await run_interactive(
+                    request, auth.store.observe_desktop_login, "radient", token, account["id"]
+                )
         stored_key = ""
         if body.operation in {"provision", "application.create"}:
             result = value.get("result", {})
@@ -1823,13 +1838,18 @@ async def radient(
                     "radient_upstream_failed",
                     "Radient did not return an application credential",
                 )
-            auth.store.upsert_credential(
-                "radient", {"type": "api_key", "source": "login", "key": stored_key}
+            await run_interactive(
+                request,
+                auth.store.upsert_credential,
+                "radient",
+                {"type": "api_key", "source": "login", "key": stored_key},
             )
         if body.operation == "team_trial.start":
             _invalidate_team_bridge_status(config_manager)
         if body.operation in {"team_trial.start", "account", "memberships.list"}:
-            _notify_team_change(body, auth, hub, token, value, config_manager)
+            await run_interactive(
+                request, _notify_team_change, body, auth, hub, token, value, config_manager
+            )
         return {"data": public_data(value, [token, stored_key])}
 
     async with errors(request):

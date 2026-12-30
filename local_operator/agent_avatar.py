@@ -608,6 +608,8 @@ def emit(agent_id: str, agent_dir: Path, meta: Any) -> None:
     # write it made itself (another process's write waits out the TTL instead).
     with _index_lock:
         _index_cache.clear()
+    with _manifest_cache_lock:
+        _manifest_cache.pop(str(agent_dir / "agent.yml"), None)
     if meta is None:
         _notify(AvatarChange(agent_id, None, None, None))
         return
@@ -709,6 +711,21 @@ _index_lock = threading.Lock()
 #: root -> (computed_at, fingerprint, {name: AgentIdentity})
 _index_cache: dict[str, tuple[float, tuple[Any, ...], dict[str, AgentIdentity]]] = {}
 
+_MANIFEST_CACHE_MAX = 2048
+_manifest_cache_lock = threading.Lock()
+#: str(manifest_path) -> (st_dev, st_ino, st_mtime_ns, st_size, (agent_name, AgentIdentity) | None)
+_manifest_cache: OrderedDict[str, tuple[int, int, int, int, tuple[str, AgentIdentity] | None]] = (
+    OrderedDict()
+)
+
+
+def _safe_load_yaml(text: str) -> Any:
+    """Parse YAML using libyaml's ``CSafeLoader`` when available, else ``SafeLoader``."""
+    import yaml
+
+    loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+    return yaml.load(text, Loader=loader)
+
 
 def _agents_fingerprint(agents_dir: Path) -> tuple[Any, ...]:
     parts: list[Any] = []
@@ -757,6 +774,24 @@ def is_plain_agent_id(agent_id: Any) -> bool:
     )
 
 
+def _parse_manifest_identity(text: str) -> tuple[str, AgentIdentity] | None:
+    """Extract ``(agent_name, AgentIdentity)`` from ``agent.yml`` text, or ``None``."""
+    payload = _safe_load_yaml(text)
+    if not isinstance(payload, dict):
+        return None
+    agent_name = payload.get("name")
+    agent_id = payload.get("id")
+    if not isinstance(agent_name, str) or not isinstance(agent_id, str) or not agent_id:
+        return None
+    avatar = payload.get("avatar")
+    sha = avatar.get("sha256") if isinstance(avatar, dict) else None
+    if isinstance(avatar, dict) and stored_name(_BlockView(avatar)) is None:
+        # A block naming a file we would never serve (hostile filename, or a
+        # name that contradicts its mime) advertises no picture on the rows.
+        sha = None
+    return agent_name, AgentIdentity(agent_id, sha if isinstance(sha, str) and sha else None)
+
+
 def _build_index(agents_dir: Path) -> dict[str, AgentIdentity]:
     import yaml
 
@@ -767,28 +802,52 @@ def _build_index(agents_dir: Path) -> dict[str, AgentIdentity]:
     except OSError:
         return index
     for name in dirs:
+        manifest_path = agents_dir / name / "agent.yml"
+        cache_key = str(manifest_path)
         try:
-            payload = yaml.safe_load(_read_manifest_text(agents_dir / name / "agent.yml"))
-        except (OSError, UnicodeDecodeError, yaml.YAMLError):
+            st = os.stat(manifest_path)
+        except OSError:
+            with _manifest_cache_lock:
+                _manifest_cache.pop(cache_key, None)
             continue
-        if not isinstance(payload, dict):
+        is_regular = stat.S_ISREG(st.st_mode)
+        sig = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+        pair: tuple[str, AgentIdentity] | None = None
+        hit = False
+        if is_regular:
+            with _manifest_cache_lock:
+                cached = _manifest_cache.get(cache_key)
+                if cached is not None and cached[:4] == sig:
+                    _manifest_cache.move_to_end(cache_key)
+                    pair = cached[4]
+                    hit = True
+        else:
+            # Never cache non-regular files (e.g. a FIFO planted in an agent
+            # dir): drop any stale entry and let ``_read_manifest_text`` run its
+            # ``O_NONBLOCK`` + ``fstat`` refusal.
+            with _manifest_cache_lock:
+                _manifest_cache.pop(cache_key, None)
+        if not hit:
+            try:
+                text = _read_manifest_text(manifest_path)
+            except (OSError, UnicodeDecodeError):
+                continue
+            try:
+                pair = _parse_manifest_identity(text)
+            except yaml.YAMLError:
+                pair = None
+            if is_regular:
+                with _manifest_cache_lock:
+                    _manifest_cache[cache_key] = (*sig, pair)
+                    _manifest_cache.move_to_end(cache_key)
+                    while len(_manifest_cache) > _MANIFEST_CACHE_MAX:
+                        _manifest_cache.popitem(last=False)
+        if pair is None:
             continue
-        agent_name = payload.get("name")
-        agent_id = payload.get("id")
-        if not isinstance(agent_name, str) or not isinstance(agent_id, str) or not agent_id:
-            continue
-        avatar = payload.get("avatar")
-        sha = avatar.get("sha256") if isinstance(avatar, dict) else None
-        if isinstance(avatar, dict) and stored_name(_BlockView(avatar)) is None:
-            # A block naming a file we would never serve (hostile filename, or a
-            # name that contradicts its mime) advertises no picture on the rows.
-            sha = None
         # First row wins for a duplicated name, matching ``get_agent_by_name``'s
         # first-match rule closely enough for a picture (names are unique in
         # practice: the registry refuses a duplicate on create and rename).
-        index.setdefault(
-            agent_name, AgentIdentity(agent_id, sha if isinstance(sha, str) and sha else None)
-        )
+        index.setdefault(pair[0], pair[1])
     return index
 
 
@@ -862,22 +921,23 @@ def _read_attachment_agent(config_root: Path, session_id: str) -> str:
 
 def _aida_session_id(config_root: Path) -> str:
     """Stat-cached ``session_id`` from ``<config>/aida/state.json``."""
-    path = config_root / "aida" / "state.json"
-    key = str(path)
+    sep = os.sep
+    key = f"{os.fspath(config_root)}{sep}aida{sep}state.json"
     try:
-        st = os.stat(path)
+        st = os.stat(key)
     except OSError:
-        with _aida_state_lock:
-            _aida_state_cache.pop(key, None)
+        if key in _aida_state_cache:
+            with _aida_state_lock:
+                _aida_state_cache.pop(key, None)
         return ""
     sig = (st.st_ino, st.st_mtime_ns, st.st_size)
-    with _aida_state_lock:
-        cached = _aida_state_cache.get(key)
-        if cached is not None and cached[:3] == sig:
-            _aida_state_cache.move_to_end(key)
-            return cached[3]
+    # Lock-free read fast path for warm sidebar projection (called for every
+    # unbound row in a page).
+    cached = _aida_state_cache.get(key)
+    if cached is not None and cached[:3] == sig:
+        return cached[3]
     try:
-        raw = path.read_text(encoding="utf-8", errors="replace")
+        raw = Path(key).read_text(encoding="utf-8", errors="replace")
         payload = json.loads(raw)
     except (OSError, ValueError):
         return ""
@@ -987,7 +1047,7 @@ def read_stored(config_root: Path, agent_id: str) -> tuple[bytes, str, str]:
         raise AvatarError(NOT_FOUND, "not an agent id")
     agent_dir = Path(config_root) / "agents" / agent_id
     try:
-        payload = yaml.safe_load(_read_manifest_text(agent_dir / "agent.yml"))
+        payload = _safe_load_yaml(_read_manifest_text(agent_dir / "agent.yml"))
     except (OSError, UnicodeDecodeError, yaml.YAMLError, ValueError) as exc:
         raise AvatarError(NOT_FOUND, "no such agent") from exc
     block = payload.get("avatar") if isinstance(payload, dict) else None

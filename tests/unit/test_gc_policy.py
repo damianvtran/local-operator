@@ -147,3 +147,73 @@ def test_server_lifespan_applies_the_startup_freeze(
             assert calls == [False]
     finally:
         indexer.reset_for_tests()
+
+
+def test_tune_serve_gc_raises_thresholds_installs_callback_and_resets_cleanly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import gc
+
+    assert gc_policy.SERVE_GC_THRESHOLDS == (50_000, 50, 50)
+    before = gc.get_threshold()
+    try:
+        # Verify both CPython 3.12/3.13 (700, 10, 10) and 3.14+ (2000, 10, 10)
+        # defaults are raised to (50_000, 50, 50).
+        for default_thresholds in ((700, 10, 10), (2000, 10, 10)):
+            gc.set_threshold(*default_thresholds)
+            assert gc_policy.tune_serve_gc() is True
+            assert gc.get_threshold() == (50_000, 50, 50)
+            assert gc_policy._slow_gc_callback in gc.callbacks
+            # Idempotent within the same PID.
+            assert gc_policy.tune_serve_gc() is False
+            assert gc.callbacks.count(gc_policy._slow_gc_callback) == 1
+            # reset_for_tests restores thresholds and removes the callback cleanly.
+            gc_policy.reset_for_tests()
+            assert gc.get_threshold() == default_thresholds
+            assert gc_policy._slow_gc_callback not in gc.callbacks
+    finally:
+        gc.set_threshold(*before)
+
+
+def test_tune_serve_gc_respects_disabled_gc_and_higher_thresholds() -> None:
+    import gc
+
+    before = gc.get_threshold()
+    try:
+        gc.set_threshold(0, 10, 10)
+        assert gc_policy.tune_serve_gc() is True
+        assert gc.get_threshold() == (0, 10, 10)
+        gc_policy.reset_for_tests()
+
+        # Partial higher thresholds raise only generations below SERVE_GC_THRESHOLDS.
+        gc.set_threshold(5000, 30, 100)
+        assert gc_policy.tune_serve_gc() is True
+        assert gc.get_threshold() == (50_000, 50, 100)
+        gc_policy.reset_for_tests()
+
+        # All-higher thresholds are preserved untouched.
+        gc.set_threshold(60_000, 60, 100)
+        assert gc_policy.tune_serve_gc() is True
+        assert gc.get_threshold() == (60_000, 60, 100)
+    finally:
+        gc_policy.reset_for_tests()
+        gc.set_threshold(*before)
+
+
+def test_slow_gc_callback_logs_warning_above_threshold(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import logging
+
+    ticks = iter([1_000_000_000, 1_320_000_000])  # 320 ms pause
+    monkeypatch.setattr(gc_policy.time, "perf_counter_ns", lambda: next(ticks))
+    assert gc_policy.tune_serve_gc(slow_pause_ms=250.0) is True
+    with caplog.at_level(logging.WARNING, logger="local_operator.gc_policy"):
+        gc_policy._slow_gc_callback("start", {"generation": 2})
+        gc_policy._slow_gc_callback("stop", {"generation": 2, "collected": 42, "uncollectable": 0})
+    assert any(
+        "slow GC pause" in rec.message
+        and "generation=2" in rec.message
+        and "320.0ms" in rec.message
+        for rec in caplog.records
+    )

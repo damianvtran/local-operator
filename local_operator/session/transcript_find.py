@@ -74,6 +74,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import time
 from bisect import bisect_right
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -103,6 +104,11 @@ FIND_LIMIT_MAX = 200
 #: an unbounded either would grow with the number of sessions searched, not
 #: with the sessions the user is actually in.
 _SOFT_SESSIONS = 4
+#: Idle expiration (seconds) and total byte budget for ``_SOFT_LRU`` so
+#: per-conversation Cmd+F soft indexes do not accumulate unboundedly in heap.
+_SOFT_IDLE_S = 120.0
+_SOFT_MAX_BYTES = 16 * 1024 * 1024
+_SOFT_TIMER_MIN_BYTES = 256 * 1024
 
 #: The first-paint wait handed to the index ladder: ``building`` must come back
 #: inside ~200 ms even while a 272 MB journal scans (D3). The fast paths — a
@@ -294,25 +300,93 @@ def search_messages(
 #: ``_SOFT_GUARD`` for membership only; an entry a thread holds cannot be
 #: invalidated by an eviction, because the holder owns a reference.
 _SOFT_LRU: "OrderedDict[tuple[str, str], tuple[SoftSearchIndex, threading.Lock]]" = OrderedDict()
+_SOFT_USED: dict[tuple[str, str], float] = {}
+_SOFT_SIZES: dict[tuple[str, str], int] = {}
 _SOFT_GUARD = threading.Lock()
+_SOFT_TIMER: threading.Timer | None = None
+
+
+def _drop_soft_locked(key: tuple[str, str]) -> None:
+    _SOFT_LRU.pop(key, None)
+    _SOFT_USED.pop(key, None)
+    _SOFT_SIZES.pop(key, None)
+
+
+def _trim_soft_lru_locked(now: float) -> int:
+    """Drop idle entries and enforce count + 16 MiB byte budget under ``_SOFT_GUARD``."""
+    dropped = 0
+    for key in list(_SOFT_LRU):
+        if now - _SOFT_USED.get(key, 0.0) >= _SOFT_IDLE_S:
+            _drop_soft_locked(key)
+            dropped += 1
+    while len(_SOFT_LRU) > _SOFT_SESSIONS:
+        oldest = next(iter(_SOFT_LRU))
+        _drop_soft_locked(oldest)
+        dropped += 1
+    total_bytes = sum(_SOFT_SIZES.values())
+    while _SOFT_LRU and total_bytes > _SOFT_MAX_BYTES:
+        oldest = next(iter(_SOFT_LRU))
+        total_bytes -= _SOFT_SIZES.get(oldest, 0)
+        _drop_soft_locked(oldest)
+        dropped += 1
+    return dropped
+
+
+def _schedule_soft_trim_locked(delay: float | None = None) -> None:
+    global _SOFT_TIMER
+    if _SOFT_TIMER is not None:
+        return
+    wait = _SOFT_IDLE_S if delay is None else max(0.05, delay)
+    timer = threading.Timer(wait, _trim_soft_timer)
+    timer.daemon = True
+    timer.name = "lop-transcript-find-soft-trim"
+    _SOFT_TIMER = timer
+    timer.start()
+
+
+def _trim_soft_timer() -> None:
+    global _SOFT_TIMER
+    with _SOFT_GUARD:
+        _SOFT_TIMER = None
+        if not _SOFT_LRU:
+            return
+        now = time.monotonic()
+        _trim_soft_lru_locked(now)
+        if not _SOFT_LRU:
+            return
+        oldest_used = min(_SOFT_USED.get(k, now) for k in _SOFT_LRU)
+        remaining = _SOFT_IDLE_S - (now - oldest_used)
+        _schedule_soft_trim_locked(max(0.05, remaining))
+
+
+def clear_soft_lru_if_idle(*, now: float | None = None) -> int:
+    """Evict idle or over-budget entries from ``_SOFT_LRU``; returns count dropped."""
+    with _SOFT_GUARD:
+        return _trim_soft_lru_locked(time.monotonic() if now is None else now)
 
 
 def _soft_for(config_dir: str | Path, session_id: str) -> tuple[SoftSearchIndex, threading.Lock]:
     """The held soft index for one conversation, creating it on first use.
 
-    LRU-capped at :data:`_SOFT_SESSIONS`; eviction only drops the module's
+    LRU-capped at :data:`_SOFT_SESSIONS` and :data:`_SOFT_MAX_BYTES` with an
+    idle TTL of :data:`_SOFT_IDLE_S`; eviction only drops the module's
     reference, never a live caller's.
     """
     key = (str(config_dir), session_id)
+    now = time.monotonic()
     with _SOFT_GUARD:
+        _trim_soft_lru_locked(now)
         entry = _SOFT_LRU.get(key)
         if entry is None:
             entry = (SoftSearchIndex(), threading.Lock())
             _SOFT_LRU[key] = entry
+            _SOFT_SIZES[key] = 0
         else:
             _SOFT_LRU.move_to_end(key)
-        while len(_SOFT_LRU) > _SOFT_SESSIONS:
-            _SOFT_LRU.popitem(last=False)
+        _SOFT_USED[key] = now
+        _trim_soft_lru_locked(now)
+        if sum(_SOFT_SIZES.values()) >= _SOFT_TIMER_MIN_BYTES:
+            _schedule_soft_trim_locked()
         return entry
 
 
@@ -326,9 +400,21 @@ def _build_hits(
     """The worker-thread body: run the pipeline under the session's soft lock."""
 
     def soft(digests: dict[str, str]) -> set[str]:
+        key = (str(config_dir), session_id)
         index, lock = _soft_for(config_dir, session_id)
         with lock:
-            return index.search(digests, query)
+            matched = index.search(digests, query)
+            size = index.estimated_bytes()
+        now = time.monotonic()
+        with _SOFT_GUARD:
+            if _SOFT_LRU.get(key) is not None and _SOFT_LRU[key][0] is index:
+                _SOFT_SIZES[key] = size
+                _SOFT_USED[key] = now
+                _SOFT_LRU.move_to_end(key)
+                _trim_soft_lru_locked(now)
+                if sum(_SOFT_SIZES.values()) >= _SOFT_TIMER_MIN_BYTES:
+                    _schedule_soft_trim_locked()
+        return matched
 
     hits, truncated = search_messages(docs, query, limit, soft_search=soft)
     return [hit.to_payload() for hit in hits], truncated

@@ -120,6 +120,10 @@ async def test_the_dwell_expiry_detaches_and_rotates_the_epoch(tmp_path, monkeyp
     # Past it.
     now += module.RECONNECT_DWELL_S + 1
     await asyncio.wait_for(task, timeout=2)
+    assert not task.cancelled(), (
+        "the dwell task that performs the detach must finish normally: the teardown "
+        "mark must never cancel the task running it"
+    )
     assert sub.id not in bridge.subscribers, "the subscription is dropped"
     assert not bridge._dwell_tasks, "and its task is retired"
     assert bridge.remote is None, "the facade is disposed"
@@ -523,10 +527,10 @@ async def test_a_failed_open_still_closes_the_victim_it_evicted(tmp_path, monkey
     fresh = await pool.create(str(tmp_path))
     original = module.DesktopSessionBridge.acquire
 
-    async def failing_acquire(self: Any, *, read: bool = False) -> Any:
+    async def failing_acquire(self: Any, *, read: bool = False, **kwargs: Any) -> Any:
         if self.session_id == fresh:
             raise RuntimeError("the bind failed")
-        return await original(self, read=read)
+        return await original(self, read=read, **kwargs)
 
     monkeypatch.setattr(module.DesktopSessionBridge, "acquire", failing_acquire)
     with pytest.raises(RuntimeError, match="the bind failed"):

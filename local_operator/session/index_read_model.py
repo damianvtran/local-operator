@@ -39,10 +39,11 @@ import sys
 import threading
 import time
 import zlib
+from collections import OrderedDict
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Iterable, Iterator
+from typing import Any, Callable, Iterable, Iterator, Sequence
 
 from local_operator import procstate
 from local_operator.atomic_files import atomic_write_text, discard_temp, unique_temp
@@ -71,7 +72,8 @@ _READABLE_SCHEMAS: tuple[int, ...] = (SCHEMA, 4)
 #: and re-project instead of serving outdated collapsed spans.
 #: 2: pin queued local and relayed ``tool(name="ask")`` rows inline so long
 #:    collapsed tool groups split at each ask site.
-PROJECTION = 2
+#: 3: keep typed background proposals beside the conversation on reopen.
+PROJECTION = 3
 
 
 def _readable_schemas() -> tuple[int, ...]:
@@ -84,6 +86,15 @@ def _readable_schemas() -> tuple[int, ...]:
 #: Chunk size for SQLite ``executemany`` so background builds yield cleanly to
 #: open paints on the GIL without dropping transaction throughput.
 _INSERT_CHUNK = 4096
+#: Smaller chunk size for tables whose rows run ``to_payload()`` + ``json.dumps``
+#: + ``zlib.compress`` in Python so multi-thousand-row builds release the GIL
+#: frequently instead of holding it across 4,096 compressed JSON payloads.
+_PACKED_INSERT_CHUNK = 512
+#: Cooperative GIL yield between full ``_exec_chunked`` batches so background
+#: ``read-model-<sid>`` builds cannot monopolize CPython's GIL and starve
+#: ``MainThread`` even when no conversation paint hold is active. Single-chunk
+#: (small) builds never sleep.
+_CHUNK_YIELD_S = 0.002
 
 #: Maximum companion size eligible for non-CoW ``shutil.copyfile`` incremental
 #: cloning when the filesystem lacks ``clonefile(2)`` / ``FICLONE``.
@@ -878,17 +889,25 @@ def _exec_chunked(
     sql: str,
     rows: Iterable[tuple[Any, ...]],
     yield_to: Callable[[], None],
+    *,
+    chunk_size: int = _INSERT_CHUNK,
 ) -> None:
-    """Execute ``executemany`` in bounded chunks, yielding to open paints between chunks."""
+    """Execute ``executemany`` in bounded chunks, yielding the GIL between chunks."""
     batch: list[tuple[Any, ...]] = []
+    chunks = 0
     for row in rows:
         batch.append(row)
-        if len(batch) >= _INSERT_CHUNK:
+        if len(batch) >= chunk_size:
             db.executemany(sql, batch)
             batch.clear()
+            chunks += 1
             yield_to()
+            if _CHUNK_YIELD_S > 0:
+                time.sleep(_CHUNK_YIELD_S)
     if batch:
         db.executemany(sql, batch)
+        if chunks > 0:
+            yield_to()
 
 
 def _apply_temp_build_pragmas(db: sqlite3.Connection, *, fresh: bool) -> None:
@@ -978,6 +997,7 @@ def _fresh_build(
                 for n, r in enumerate(index.runs)
             ),
             yield_to,
+            chunk_size=_PACKED_INSERT_CHUNK,
         )
         _exec_chunked(
             db,
@@ -987,12 +1007,14 @@ def _fresh_build(
                 for n, cr in enumerate(index.condensed_runs)
             ),
             yield_to,
+            chunk_size=_PACKED_INSERT_CHUNK,
         )
         _exec_chunked(
             db,
             "INSERT INTO checkpoints VALUES (?,?,?,?)",
             ((n, c.id, c.seq, _packed(c.to_payload())) for n, c in enumerate(index.checkpoints)),
             yield_to,
+            chunk_size=_PACKED_INSERT_CHUNK,
         )
         yield_to()
         # Create all secondary indexes AFTER bulk load for sequential B-tree builds.
@@ -1111,6 +1133,7 @@ def _update_suffix_table(
             insert_sql,
             (encode(n, items[n]) for n in range(cut, total)),
             yield_to,
+            chunk_size=_PACKED_INSERT_CHUNK,
         )
 
 
@@ -1441,7 +1464,16 @@ def _publish_when_idle(key: tuple[str, str], sid: str) -> None:
         return
     with _MEMO_LOCK:
         already_building = key in _BUILDING
-    if already_building or key in ti._IN_FLIGHT or not _MATERIALIZE_SLOTS.acquire(blocking=False):
+    # Defer background ``read-model-<sid>`` builds while any conversation open
+    # or startup paint hold is young so ``json.dumps``/``zlib``/SQLite writes
+    # never contend for the GIL with first-frame painting. ``_arm`` re-fires
+    # once the hold clears (or passes ``_YIELD_HOLD_STALE_S``).
+    if (
+        already_building
+        or key in ti._IN_FLIGHT
+        or ti._young_hold_besides(None)
+        or not _MATERIALIZE_SLOTS.acquire(blocking=False)
+    ):
         _queue_pending(key, entry)
         _arm(key, sid, loop)
         return
@@ -2214,10 +2246,51 @@ def frame_facts(
     return _read(root, sid, select, prefix_ok=prefix_ok)
 
 
+#: Bounded LRU cache of immutable :class:`CondensedRunSummary` instances keyed
+#: by the exact packed SQLite ``condensed_runs.payload`` blob. Keying directly
+#: on the packed blob makes hits a pure function of payload bytes (safe across
+#: companion rebuilds and corrupt-payload tests) while skipping zlib
+#: decompression, JSON parsing, and ``CondensedRunSummary.from_dict`` on warm
+#: opens. Bounded by both entry count and raw blob bytes.
+_CONDENSED_RUN_CACHE_MAX = 4096
+_CONDENSED_RUN_CACHE_MAX_BYTES = 8 * 1024 * 1024
+_CONDENSED_RUN_CACHE_MAX_ITEM_BYTES = 32 * 1024
+_CONDENSED_RUN_CACHE_LOCK = threading.Lock()
+_CONDENSED_RUN_CACHE: OrderedDict[bytes | str, tuple[CondensedRunSummary, int]] = OrderedDict()
+_CONDENSED_RUN_CACHE_BYTES = 0
+
+
 def _condensed_run(payload: Any) -> CondensedRunSummary:
+    global _CONDENSED_RUN_CACHE_BYTES
+    cacheable = (
+        type(payload) in (bytes, str) and len(payload) <= _CONDENSED_RUN_CACHE_MAX_ITEM_BYTES
+    )
+    if cacheable:
+        with _CONDENSED_RUN_CACHE_LOCK:
+            hit = _CONDENSED_RUN_CACHE.get(payload)
+            if hit is not None:
+                _CONDENSED_RUN_CACHE.move_to_end(payload)
+                return hit[0]
+
     parsed = CondensedRunSummary.from_payload(_unpacked(payload))
     if parsed is None:
         raise ValueError("invalid condensed run projection")
+
+    if cacheable:
+        item_bytes = len(payload)
+        with _CONDENSED_RUN_CACHE_LOCK:
+            existing = _CONDENSED_RUN_CACHE.get(payload)
+            if existing is not None:
+                _CONDENSED_RUN_CACHE.move_to_end(payload)
+            else:
+                _CONDENSED_RUN_CACHE[payload] = (parsed, item_bytes)
+                _CONDENSED_RUN_CACHE_BYTES += item_bytes
+                while (
+                    len(_CONDENSED_RUN_CACHE) > _CONDENSED_RUN_CACHE_MAX
+                    or _CONDENSED_RUN_CACHE_BYTES > _CONDENSED_RUN_CACHE_MAX_BYTES
+                ):
+                    _old_key, (_old_val, old_bytes) = _CONDENSED_RUN_CACHE.popitem(last=False)
+                    _CONDENSED_RUN_CACHE_BYTES -= old_bytes
     return parsed
 
 
@@ -2679,6 +2752,37 @@ def materialize_deferred_runs(
             covered_end=deferred.covered_end,
         )
     return runs, node_ranges
+
+
+@contextmanager
+def deferred_run_range_reader(
+    deferred: DeferredOlderRuns,
+) -> Iterator[Callable[[Sequence[CondensedRunSummary]], dict[int, tuple[str, int, int]]]]:
+    """One witnessed handle for fetching the byte ranges of chosen deferred runs.
+
+    Same proof and per-run range query as :func:`materialize_deferred_runs`, so a
+    budget-aware reader can decode and cost runs newest-first and fetch ranges
+    only for the suffix it keeps instead of every held-back run.
+    """
+    with _witnessed_reader(deferred.witness) as db:
+
+        def fetch(runs: Sequence[CondensedRunSummary]) -> dict[int, tuple[str, int, int]]:
+            node_ranges, _pre_expand = _fetch_run_ranges(
+                db,
+                runs,
+                cursor_seq=deferred.cursor_seq,
+                target_seq=deferred.target_seq,
+                display_mode=deferred.display_mode,
+                covered_end=deferred.covered_end,
+            )
+            return node_ranges
+
+        yield fetch
+
+
+def decode_deferred_run(payload: Any) -> CondensedRunSummary:
+    """Decode one held-back run blob from :attr:`DeferredOlderRuns.rows`."""
+    return _condensed_run(payload)
 
 
 RawRangeFetch = Callable[[int, int], dict[int, tuple[str, int, int]]]

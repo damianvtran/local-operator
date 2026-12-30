@@ -148,3 +148,38 @@ def test_same_ids_reused_across_roots_and_mutated_digests_never_leak():
         assert list(pool.map(search, [0, 1] * 8)) == [["First"], ["Second"]] * 8
     rows = _rows("First", "Second")
     assert search_rows(rows[:1], "second", deep={rows[1].id: 0.95}) == []
+
+
+def test_relevance_index_stores_untracked_tuples_and_idle_expires() -> None:
+    """_Index stores flat GC-untracked tuples (no inner dicts/sets) and expires when idle."""
+    import gc
+
+    from local_operator.session import search_relevance as sr
+
+    rows = _rows("Kubernetes gateway", "Database migration", "Telemetry pipeline")
+    digests = {
+        rows[0].id: "cluster ingress policy settings",
+        rows[1].id: "postgres schema upgrade rollback",
+        rows[2].id: "metrics latency tracing collector",
+    }
+    hits = search_rows(rows, "postgres rollback", digests=digests)
+    assert [hit.row for hit in hits] == [rows[1]]
+
+    gc.collect()
+    with sr._LOCK:
+        assert sr._INDEX.docs
+        for doc in sr._INDEX.docs.values():
+            assert isinstance(doc.words, tuple)
+            assert not gc.is_tracked(doc.words)
+        for posting in sr._INDEX.postings.values():
+            assert isinstance(posting, tuple)
+            assert not gc.is_tracked(posting)
+        for bucket in sr._INDEX.starts.values():
+            assert isinstance(bucket, tuple)
+            assert not gc.is_tracked(bucket)
+        for bucket in sr._INDEX.ends.values():
+            assert isinstance(bucket, tuple)
+            assert not gc.is_tracked(bucket)
+
+    assert sr.clear_if_idle(now=sr._LAST_USED + sr._IDLE_TTL_S + 1.0) is True
+    assert not sr._INDEX.docs and not sr._INDEX.postings

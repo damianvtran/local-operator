@@ -358,9 +358,9 @@ async def test_the_events_route_opens_for_a_silent_owner(
         acquired: list[bool] = []
         real_acquire = DesktopSessionBridge.acquire
 
-        async def spy(self: DesktopSessionBridge, *, read: bool = False) -> Any:
+        async def spy(self: DesktopSessionBridge, *, read: bool = False, **kwargs: Any) -> Any:
             acquired.append(read)
-            return await real_acquire(self, read=read)
+            return await real_acquire(self, read=read, **kwargs)
 
         async def no_frames(*args: Any, **kwargs: Any) -> AsyncIterator[dict[str, Any]]:
             if False:  # pragma: no cover — keeps this an async generator
@@ -1068,6 +1068,14 @@ async def test_a_settle_behind_a_newer_attempt_still_corrects_its_cold_paint(
     async with pool.session(sid, read=True) as bridge:
         remote = bridge.remote
         assert remote is not None and remote.is_cold
+        # The enter's own acquire starts an ownerless read attach and, with no
+        # claim mirror, does not await it. Let that first attempt settle so the
+        # gated attempt below is the one the reader outruns.
+        entry_task = bridge.read_attach_task
+        if entry_task is not None and not entry_task.done():
+            await asyncio.wait_for(asyncio.shield(entry_task), timeout=DEADLOCK_GUARD_S)
+            for _ in range(5):
+                await asyncio.sleep(0)
         monkeypatch.setattr(remote, "attach_existing", gated_attach)
         published: list[int] = []
         monkeypatch.setattr(bridge, "publish_frontend_replace", lambda: published.append(1))

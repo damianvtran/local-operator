@@ -32,6 +32,7 @@ import pytest
 
 from local_operator import supervisors
 from local_operator.browser_bridge import install
+from tests.unit.schtasks_fake import FakeWindowsHost
 
 
 @pytest.fixture
@@ -1245,6 +1246,7 @@ def test_a_refused_registration_is_reported_verbatim(
 
 
 def test_service_action_maps_onto_schtasks(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(supervisors, "_on_windows", lambda: False, raising=False)
     recorded = _task_arm(monkeypatch, tmp_path / "isolated")
 
     assert install.service_action("restart")["ok"] is True
@@ -1545,3 +1547,92 @@ def test_linux_failed_build_restart_fails_the_install(
 
     assert result["ok"] is False
     assert result["error"] == check.step()
+
+
+# ---------------------------------------------------------------------------
+# Windows Task Scheduler verified restart / stop / uninstall (#6084)
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def win_bridge(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> FakeWindowsHost:
+    root = tmp_path / "isolated"
+    root.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(root))
+    monkeypatch.setattr(install, "_supervisor", lambda: "schtasks")
+    log_file = tmp_path / "browser-bridge.log"
+    record = tmp_path / "browser-bridge-task.xml"
+    record.write_text(
+        f"<Arguments>-m local_operator.browser_bridge.daemon --port {install.DEFAULT_PORT}"
+        "</Arguments>",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(install, "log_path", lambda: log_file)
+    monkeypatch.setattr(install, "task_record_path", lambda: record)
+
+    host = FakeWindowsHost(
+        module="local_operator.browser_bridge.daemon",
+        task_name=install.task_name(),
+        port=install.DEFAULT_PORT,
+        log_path=str(log_file),
+    )
+    host.install(monkeypatch)
+    return host
+
+
+def test_bridge_windows_restart_replaces_orphaned_child(win_bridge: FakeWindowsHost) -> None:
+    win_bridge.add_running_daemon(pid=500, cmd_pid=490)
+
+    result = install.service_action("restart")
+
+    assert result["ok"] is True, result
+    assert 500 not in win_bridge.processes
+    assert win_bridge.live_daemon_pids() and 500 not in win_bridge.live_daemon_pids()
+    assert win_bridge.old_alive_at_run == [False]
+    assert win_bridge.last_task_result != 1
+
+
+def test_bridge_windows_restart_failure_is_not_reported_ok(win_bridge: FakeWindowsHost) -> None:
+    win_bridge.add_running_daemon(pid=500, cmd_pid=490)
+    win_bridge.run_mode = "exit_one"
+
+    result = install.service_action("restart")
+
+    assert result["ok"] is False
+    assert "LastTaskResult=1" in str(result["error"])
+
+
+def test_bridge_windows_restart_fails_when_child_survives(win_bridge: FakeWindowsHost) -> None:
+    win_bridge.add_running_daemon(pid=500, cmd_pid=490)
+    win_bridge.unkillable_pids.add(500)
+
+    result = install.service_action("restart")
+
+    assert result["ok"] is False
+    assert "/Run" not in win_bridge.schtasks_verbs
+
+
+def test_bridge_windows_uninstall_stops_child_before_deleting_task(
+    win_bridge: FakeWindowsHost,
+) -> None:
+    win_bridge.add_running_daemon(pid=500, cmd_pid=490)
+
+    result = install.uninstall()
+
+    assert result["ok"] is True, result
+    assert 500 not in win_bridge.processes, "uninstall left an orphaned bridge daemon running"
+    assert win_bridge.task_registered is False
+    assert win_bridge.old_alive_at_delete == [False]
+
+
+def test_bridge_windows_uninstall_fails_cleanly_when_child_will_not_die(
+    win_bridge: FakeWindowsHost,
+) -> None:
+    win_bridge.add_running_daemon(pid=500, cmd_pid=490)
+    win_bridge.unkillable_pids.add(500)
+
+    result = install.uninstall()
+
+    assert result["ok"] is False
+    assert win_bridge.task_registered is True
+    assert "/Delete" not in win_bridge.schtasks_verbs

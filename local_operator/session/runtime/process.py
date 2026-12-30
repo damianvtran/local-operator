@@ -5477,8 +5477,26 @@ def _resume_consumed_ids(directory: Path) -> set[str]:
 
 
 async def _drain_inbox_into(
-    handle: object, *, live: bool = False, allow_job_followup: bool = True
+    handle: object,
+    *,
+    live: bool = False,
+    allow_job_followup: bool = True,
+    out: dict[str, Any] | None = None,
 ) -> int:
+    """Deliver every row this pass can; ``out`` reports what it left behind.
+
+    ``out`` (optional, mutable) is filled in for callers that must tell a
+    DEFERRED row from an idle inbox: ``deferred`` counts the rows a live pass
+    intentionally left in the file (``_LeaveQueued``: the owner still holds
+    this ``command_id`` mid-admission, or a turn is in flight) and
+    ``deferred_reason`` names why. Those rows are waiting on something that
+    changes by itself, so a poller must look again on its normal cadence
+    instead of treating the unchanged file as settled work (see
+    ``_watch_live_inbox``). ``unclaimed`` is set instead when the pass never
+    looked at the file at all (``reentry``: a batch is already active in this
+    task; ``reader_busy``: another runtime holds the reader lease), so an empty
+    ``out`` always means "looked and found nothing to deliver".
+    """
     from local_operator.session.runtime.inbox import (
         claim_read_batch_or_defer,
         settle_read_batch,
@@ -5492,14 +5510,18 @@ async def _drain_inbox_into(
         return 0
     batch = try_enter_read_batch(directory)
     if batch is None:
+        if out is not None:
+            out["unclaimed"] = "reentry"
         return 0  # nested queue-task reentry: no lease, settle or one-shot change
     error: BaseException | None = None
     delivered = 0
     try:
         if await claim_read_batch_or_defer(batch):
             delivered = await _drain_inbox_into_claimed(
-                handle, batch, live=live, allow_job_followup=allow_job_followup
+                handle, batch, live=live, allow_job_followup=allow_job_followup, out=out
             )
+        elif out is not None:
+            out["unclaimed"] = "reader_busy"
     except BaseException as exc:
         error = exc
     await settle_read_batch(batch, error, cwd=str(getattr(handle, "_desktop_cwd", "") or ""))
@@ -5507,7 +5529,12 @@ async def _drain_inbox_into(
 
 
 async def _drain_inbox_into_claimed(
-    handle: object, batch, *, live: bool = False, allow_job_followup: bool = True
+    handle: object,
+    batch,
+    *,
+    live: bool = False,
+    allow_job_followup: bool = True,
+    out: dict[str, Any] | None = None,
 ) -> int:
     """Deliver every message spooled while this session was cold. Count sent.
 
@@ -5670,6 +5697,8 @@ async def _drain_inbox_into_claimed(
         # reservation guard in ``_run_owner_prompt``), and a row behind it must
         # not overtake it. A boot pass never sets the flag, so it is unchanged.
         if owner_row and hold_owner_prompts and getattr(line, "mode", "") != "steer":
+            if out is not None:
+                out["deferred"] = int(out.get("deferred", 0)) + 1
             continue
         try:
             if getattr(line, "custom_type", "") == "profile_save_result":
@@ -5735,11 +5764,15 @@ async def _drain_inbox_into_claimed(
             else:
                 raise RuntimeError("this handle cannot receive a spooled peer message")
             delivered += 1
-        except _LeaveQueued:
+        except _LeaveQueued as leave:
             # Left for a later pass (see ``_run_owner_prompt``). Every LATER
             # owner prompt row stays too, so the queue keeps its FIFO order: a
             # row behind a held one must not overtake it (PR #3447 UX U3).
             hold_owner_prompts = True
+            if out is not None:
+                out["deferred"] = int(out.get("deferred", 0)) + 1
+                if not out.get("deferred_reason"):
+                    out["deferred_reason"] = leave.reason or "queued"
             continue
         except Exception:  # noqa: BLE001 — one bad row is not the others' problem
             # THE ROW GOES BACK. ``drain_inbox`` empties the file by contract, so a
@@ -5839,7 +5872,19 @@ class _LeaveQueued(Exception):
     Raised instead of delivering, so ``admit_batch_row`` never marks the row
     handled and ``commit_inbox_batch`` never deletes it. Not a failure: the
     drain counts it as neither delivered nor failed and logs nothing.
+
+    ``reason`` names WHAT the row is waiting on, for the poller: the owner's
+    own in-flight admission still holds the row's ``command_id``
+    (``owner_reserved``), a turn holds the session (``turn_in_flight``), or a
+    live prompt was refused behind a turn this pass could not steer into
+    (``turn_in_flight_refused``). Every one of those is a condition that
+    changes WITHOUT the inbox file moving, which is why a deferred row must
+    keep the live watcher polling (2026-12-29 14:19 incident).
     """
+
+    def __init__(self, reason: str = "queued") -> None:
+        super().__init__(reason)
+        self.reason = reason
 
 
 def _turn_in_flight(handle: object) -> bool:
@@ -5963,10 +6008,10 @@ async def _run_owner_prompt(
         # tick, after the spool has released the reservation — exactly once,
         # because the durable index dedupes any socket copy. A boot pass holds
         # no reservations (the socket is not listening yet), so it is unchanged.
-        raise _LeaveQueued()
+        raise _LeaveQueued("owner_reserved")
     if live and getattr(line, "mode", "") != "steer" and _turn_in_flight(handle):
         # Held back until the turn ends; see :func:`_turn_in_flight`.
-        raise _LeaveQueued()
+        raise _LeaveQueued("turn_in_flight")
     # REFUSE, DO NOT WAIT: the serving handle now makes an accepted prompt wait
     # out a turn it did not open, and this drain runs before the control socket
     # listens — waiting here would keep the runtime unreachable for a whole
@@ -6032,6 +6077,10 @@ async def _run_owner_prompt(
         fields["files"] = file_refs
     from local_operator.session.errors import AttachmentMissing
 
+    if live and command_id:
+        # Logged HERE, past the deferral guards above: a pass that leaves the
+        # row in place (``_LeaveQueued``) never claims to be admitting it.
+        logger.info("live inbox: admitting queued prompt %s", command_id)
     try:
         if live and getattr(line, "mode", "") == "steer":
             # A LIVE-QUEUED STEER: the user's mid-turn message that the busy
@@ -6058,6 +6107,8 @@ async def _run_owner_prompt(
             # dropping it is worse than a duplicate it cannot be compared
             # against.
             await run(line.text, **fields)
+        if live and command_id:
+            logger.info("live inbox: queued prompt %s admitted on this runtime", command_id)
         return
     except (AttachmentMissing, ValueError) as exc:
         if not image_refs:
@@ -6084,7 +6135,7 @@ async def _run_owner_prompt(
         if not isinstance(error, TurnInFlight) and "already streaming" not in str(error):
             raise
         if live and getattr(line, "mode", "") != "steer":
-            raise _LeaveQueued() from None
+            raise _LeaveQueued("turn_in_flight_refused") from None
         steer = getattr(handle, "steer", None)
         if not callable(steer):
             raise
@@ -6287,9 +6338,30 @@ LIVE_INBOX_POLL_S = 0.25
 #: behind a turn, a malformed line -- otherwise cost a claim, two locks, a read
 #: and a log line every second for the life of the runtime. An append or rewrite
 #: changes size/mtime and is seen on the next tick; a turn ending voids the skip
-#: at once; this bound only re-checks state the file cannot show (a reservation
-#: going durable) within half a minute.
+#: at once. A row whose deferral NAMES a cause the skip cannot observe
+#: (``owner_reserved``: the owner's own in-flight admission still holds the
+#: command_id, and its clearing moves neither the file nor the turn) is NOT
+#: covered by the skip -- see :data:`LIVE_INBOX_SELF_WAKING_DEFERRALS`.
 LIVE_INBOX_RECHECK_S = 30.0
+
+#: Deferral reasons (``_LeaveQueued.reason``) whose clearing the watcher cannot
+#: see through the file stat or ``_turn_in_flight``: only these keep the fast
+#: :data:`LIVE_INBOX_POLL_S` cadence instead of the unchanged-file skip.
+#: Measured 2026-12-29 14:19: a voice admission answered ``queued`` was deferred
+#: on ``owner_reserved`` for 18 s behind the owner's own slow admission, and
+#: the skip parked it for its full :data:`LIVE_INBOX_RECHECK_S`. A row held
+#: behind a TURN (``turn_in_flight`` / ``turn_in_flight_refused``) is woken by
+#: ``turn_ended`` voiding the skip, so it stays under the skip and the
+#: claim/journal cost is not paid every tick for the life of the turn.
+LIVE_INBOX_SELF_WAKING_DEFERRALS = frozenset({"owner_reserved"})
+
+#: How long a SELF-WAKING deferred row (above) may wait before the watcher names
+#: the reason at WARNING. The deferral is not a failure — it is the queued path
+#: working as designed — but the operator sees a HUD ``queued`` the whole time,
+#: so anything past this bound is a stalled spoken command and has to say WHY
+#: in the log (the desktop backend only writes WARNING and above). A turn wait
+#: is ordinary queueing: it logs once at INFO and never warns.
+LIVE_INBOX_DEFER_WARN_S = 2.0
 
 
 async def _queued_work_arrived(handle: object, *, strict: bool = False) -> bool | None:
@@ -6376,6 +6448,10 @@ async def _watch_live_inbox(handle: object, stop: asyncio.Event) -> None:
     #: ``(size, mtime_ns, monotonic)`` of the last pass that delivered nothing.
     idle_mark: tuple[int, int, float] | None = None
     was_in_turn = False
+    #: When the current run of DEFERRED passes (``_LeaveQueued``) began, and
+    #: whether its WARNING already fired — one line per deferral episode.
+    deferred_since: float | None = None
+    deferred_warned = False
     while not stop.is_set():
         try:
             await asyncio.wait_for(stop.wait(), timeout=LIVE_INBOX_POLL_S)
@@ -6399,6 +6475,8 @@ async def _watch_live_inbox(handle: object, stop: asyncio.Event) -> None:
             continue
         if info.st_size == 0:
             idle_mark = None
+            deferred_since = None
+            deferred_warned = False
             continue
         # A turn ENDING is what a held-back prompt waits for, so it voids the
         # skip at once rather than after the recheck bound.
@@ -6411,8 +6489,9 @@ async def _watch_live_inbox(handle: object, stop: asyncio.Event) -> None:
             and time.monotonic() - idle_mark[2] < LIVE_INBOX_RECHECK_S
         ):
             continue
+        progress: dict[str, Any] = {}
         try:
-            delivered = await _drain_inbox_into(handle, live=True)
+            delivered = await _drain_inbox_into(handle, live=True, out=progress)
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 — the next tick retries; a pass never ends the runtime
@@ -6421,8 +6500,62 @@ async def _watch_live_inbox(handle: object, stop: asyncio.Event) -> None:
             continue
         if delivered:
             idle_mark = None
+            deferred_since = None
+            deferred_warned = False
             logger.info("delivered %d queued message(s) to the live runtime", delivered)
             continue
+        if progress.get("deferred"):
+            # A row the pass LEFT ON PURPOSE (``_LeaveQueued``). WHICH reason it
+            # named decides whether the unchanged-file skip may apply.
+            # ``owner_reserved`` is the one cause this loop cannot observe -- the
+            # owner's own admission holds the command_id and clears without the
+            # file or the turn moving -- so it keeps polling at
+            # LIVE_INBOX_POLL_S (2026-12-29 14:19: that poll IS the queued
+            # path's wake; under the skip the spoken command sat 18 s). A row
+            # held behind a TURN is already woken by ``turn_ended`` voiding the
+            # skip, so the skip stays (and its claim/journal cost is not paid
+            # every tick for the life of the turn, PR #3447 m1).
+            reason = str(progress.get("deferred_reason") or "queued")
+            rows = int(progress.get("deferred", 0))
+            self_waking = reason in LIVE_INBOX_SELF_WAKING_DEFERRALS
+            if self_waking:
+                idle_mark = None
+            else:
+                try:
+                    after = path.stat()
+                    idle_mark = (after.st_size, after.st_mtime_ns, time.monotonic())
+                except OSError:
+                    idle_mark = None
+            now = time.monotonic()
+            if deferred_since is None:
+                deferred_since = now
+                logger.info(
+                    "live inbox: %d queued row(s) left in place (%s); %s",
+                    rows,
+                    reason,
+                    (
+                        f"retrying every {LIVE_INBOX_POLL_S:.2f}s"
+                        if self_waking
+                        else "waiting for the turn to end (unchanged-file recheck "
+                        f"{LIVE_INBOX_RECHECK_S:.0f}s)"
+                    ),
+                )
+            elif (
+                self_waking
+                and not deferred_warned
+                and now - deferred_since >= LIVE_INBOX_DEFER_WARN_S
+            ):
+                deferred_warned = True
+                logger.warning(
+                    "live inbox: %d queued row(s) still held after %.1fs (%s); the "
+                    "turn cannot start until that clears",
+                    rows,
+                    now - deferred_since,
+                    reason,
+                )
+            continue
+        deferred_since = None
+        deferred_warned = False
         try:
             after = path.stat()
             idle_mark = (after.st_size, after.st_mtime_ns, time.monotonic())

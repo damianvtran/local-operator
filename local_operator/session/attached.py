@@ -227,6 +227,26 @@ def operator_ask_kwargs(method: Any) -> dict[str, Any]:
         return {}
 
 
+def operator_chat_kwargs(method: Any) -> dict[str, Any]:
+    """``{"operator_message": True}`` when ``method`` takes it, else ``{}``.
+
+    The opt-in that lets ``AttachClient`` present its capability proof on a
+    prompt/steer frame, so the runtime may record the operator's own chat
+    message as their verified surface (``asks/surfaces.chat_answer_surface``).
+    Probed like :func:`operator_ask_kwargs`: a reduced client double, or a
+    client from before the keyword, is still called with exactly the shape it
+    always took.
+    """
+    try:
+        return (
+            {"operator_message": True}
+            if "operator_message" in inspect.signature(method).parameters
+            else {}
+        )
+    except (TypeError, ValueError):
+        return {}
+
+
 def _settings_notice(message: Msg, *, kind: Literal["info", "error"]) -> NoticeEvent:
     """A viewer-local notice about this viewer's own settings switch.
 
@@ -1232,6 +1252,27 @@ def _accepts_updating(callback: Any) -> bool:
     if "updating" in parameters:
         return True
     return any(parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values())
+
+
+def _cold_record_or_tail_proof(
+    witness: ReplayKey, path: Path, stats: dict[str, Any] | None = None
+) -> tuple[ColdMetadata | None, bool]:
+    """The durable record HIT, else the bounded tail proof that files one.
+
+    ONE worker call for both reads. They are two synchronous lookups of the same
+    metadata path for the same journal witness, and running them as two
+    sequential ``open_io.offload`` handoffs made the deferred proof wait for a
+    second submit→resume round trip that measured 10-330 ms of wall under load
+    for the tail read's ~1 ms of CPU. Nothing between them needs the event loop:
+    a HIT is final, and a MISS falls straight into
+    :func:`replay_cache.build_cold_tail_metadata`, which re-validates the journal
+    witness it is handed before filing anything. Returns ``(record, hit)`` so a
+    traced open can still label the phase ``hit`` or ``miss``.
+    """
+    record = read_cold_metadata(path, witness_for(witness))
+    if record is not None:
+        return record, True
+    return build_cold_tail_metadata(witness, path, stats), False
 
 
 class _DeferredHistory:
@@ -2483,16 +2524,16 @@ class AttachedSession:
             with trace.phase("install_prepare") if trace else contextlib.nullcontext():
                 # THE INSTALL'S STATE-SIZED WORK, PAID OFF THE CALLER'S LOOP. The
                 # desktop opens cold facades on the ONE serving event loop, and on
-                # a 2,000-job roster the store's copy-and-freeze plus the jobs
-                # facade's detached copies held it ~0.5 s + ~0.24 s on the first
-                # stream open after a respawn -- the app's reconnect -- so every
-                # route (``/health`` included) waited (PR #4012, QA round 1, Q1).
+                # a 2,000-job roster the store's copy-and-freeze held it ~0.5 s on
+                # the first stream open after a respawn -- the app's reconnect --
+                # so every route (``/health`` included) waited (PR #4012, QA round
+                # 1, Q1).
                 #
-                # Both are pure functions of ``state``, which is this frame's own
-                # object: nothing else holds it, and nothing is published until
+                # Pure function of ``state``, which is this frame's own object:
+                # nothing else holds it, and nothing is published until
                 # ``_install_frontend`` below, which stays synchronous so the
                 # install itself is still one step on the loop.
-                frozen, detached_jobs = await open_io.offload(_prepare_cold_install, state)
+                frozen, _ = await open_io.offload(_prepare_cold_install, state)
             with trace.phase("install_finalize") if trace else contextlib.nullcontext():
                 # THE ONE INSTALL THAT IS A RESTORE. Everything in ``state`` here was
                 # read out of the durable checkpoint, so the MCP round it carries is
@@ -2508,7 +2549,6 @@ class AttachedSession:
                 # ``restored_spend`` for the exact micro-USD figure long after the cold
                 # open. Freeing it would trade nothing for a missing number.
                 self._cold_selection = None
-                self.jobs.prime(detached_jobs)
                 self._install_frontend(state, restored=True, frozen=frozen)
                 self._finish_sync()
                 # Nothing is queued behind an owner that will never arrive: a cold
@@ -4230,12 +4270,21 @@ class AttachedSession:
         # handle's signature) and the turn behaves exactly as before.
         if on_screen is True:
             fields["on_screen"] = True
+        # OPERATOR CHAT PROOF (asks/surfaces.chat_answer_surface): this facade IS a
+        # person's local operator surface (the desktop backend, the attached pane,
+        # the CLI), so it opts its client into presenting this process's operator-
+        # capability proof on the frame — the runtime then records a chat message
+        # typed while an ask is open as the operator's verified surface. Probed
+        # (``operator_chat_kwargs``) so a reduced client double keeps the exact
+        # call shape it always took; the phone daemon and the relayed paths never
+        # pass it.
+        chat = operator_chat_kwargs(client.request_ack_with_duplicate)
         # The caller's own ack budget, when it has one: bound to the waiter's
         # ``deadline_s`` keyword (never a frame field). Omitted when None so
         # every existing caller keeps the generic 15 s envelope byte-for-byte.
         deadline: dict[str, Any] = {} if ack_timeout_s is None else {"deadline_s": ack_timeout_s}
         if steer:
-            return await client.request_ack_with_duplicate("steer", **fields, **deadline)
+            return await client.request_ack_with_duplicate("steer", **fields, **deadline, **chat)
         # Non-blocking admission: when the owner advertises ``auto-steer-v1``,
         # ask it to route straight to ``steer`` when a turn is already in flight
         # in ONE loopback RTT; otherwise keep the legacy 2-RTT
@@ -4244,13 +4293,15 @@ class AttachedSession:
         if getattr(client, "_auto_steer_supported", False):
             prompt_kwargs["auto_steer"] = True
         try:
-            return await client.request_ack_with_duplicate("prompt", **prompt_kwargs, **deadline)
+            return await client.request_ack_with_duplicate(
+                "prompt", **prompt_kwargs, **deadline, **chat
+            )
         except RuntimeError as exc:
             from local_operator.session.errors import TURN_IN_FLIGHT, TurnInFlight
 
             if not isinstance(exc, TurnInFlight) and TURN_IN_FLIGHT not in str(exc):
                 raise
-        return await client.request_ack_with_duplicate("steer", **fields, **deadline)
+        return await client.request_ack_with_duplicate("steer", **fields, **deadline, **chat)
 
     async def bind_runtime(
         self,
@@ -8289,15 +8340,15 @@ class AttachedSession:
         trace = getattr(self, "_cold_open_trace", None)
         if witness is None or path is None:
             return None
-        record = await open_io.offload(read_cold_metadata, path, witness_for(witness))
+        # ONE handoff for the record lookup and the bounded tail proof that follows
+        # a miss (see ``_cold_record_or_tail_proof``): they read the same metadata
+        # path for the same journal witness, and the second submit→resume hop was
+        # queue wait under load, not work.
+        stats: dict[str, Any] | None = {} if trace is not None else None
+        record, hit = await open_io.offload(_cold_record_or_tail_proof, witness, path, stats)
         if trace is not None:
-            trace.fields["metadata_record"] = "hit" if record is not None else "miss"
-        if record is None:
-            # A traced MISS records only the proof's fixed reasons, counts
-            # and times. No stats allocation or lookup clock on untraced opens.
-            stats: dict[str, Any] | None = {} if trace is not None else None
-            record = await open_io.offload(build_cold_tail_metadata, witness, path, stats)
-            if trace is not None and stats is not None:
+            trace.fields["metadata_record"] = "hit" if hit else "miss"
+            if stats:
                 trace.fields.update(stats)
         if record is None:
             return None
@@ -9005,7 +9056,14 @@ class AttachedSession:
             self._frontend_store.replace_and_notify(state)
         else:
             self._frontend_store.replace(state)
-        self._apply_frontend_facades(state, restored=restored)
+        # Hand facades a view of canonical frozen state rather than the caller's
+        # unfrozen ``state``: both ``SnapshotJobs`` and ``SnapshotSubagentComms``
+        # then retain the exact canonical frozen ``JobState`` instances instead
+        # of pinning a second unfrozen copy (and missing identity hits on the
+        # first live delta).
+        self._apply_frontend_facades(
+            PublicStateView(self._frontend_store._state), restored=restored
+        )
         pending, self._pending_frontend_updates = self._pending_frontend_updates, None
         for update in pending or ():
             # A same-connection refresh can overtake queued deltas already
@@ -12597,7 +12655,9 @@ class AttachedSession:
         try:
             # Loop iterations are queued prompt turns, never steering inferred
             # from a transient current-busy observation.
-            receipt = await client.send_command(command, streaming=False)
+            receipt = await client.send_command(
+                command, streaming=False, **operator_chat_kwargs(client.send_command)
+            )
             if receipt == SPOOL_RECEIPT_PROMPT:
                 # A DRAINING OWNER THAT QUEUED THE MESSAGE FOR ITS SUCCESSOR.
                 # The message is safe — the successor runs it (memo §4.2) — but
@@ -12745,7 +12805,9 @@ class AttachedSession:
             if message_id
             else ContinuationCommand.create(self._session_id, text, images_wire, inline_ui=True)
         )
-        return await client.send_command(command, streaming=self._streaming)
+        return await client.send_command(
+            command, streaming=self._streaming, **operator_chat_kwargs(client.send_command)
+        )
 
     async def seed_history(self, messages: list[Message]) -> None:
         # A SEED INVALIDATES A PENDING HYDRATION. Deferral says "no message list
@@ -12852,7 +12914,9 @@ class AttachedSession:
         # alternative is the silent drop this method exists to remove — and a
         # user who resends a message the owner already had is the cheaper error.
         try:
-            await client.send_command(command, streaming=True)
+            await client.send_command(
+                command, streaming=True, **operator_chat_kwargs(client.send_command)
+            )
         except Exception as error:  # noqa: BLE001 — reported, never re-raised into a task
             self._report_steer_failure(message, str(error))
             return
@@ -13589,11 +13653,12 @@ def _prepare_cold_install(
 ) -> tuple[FrontendSessionState, dict[int, tuple[JobState, JobState]]]:
     """The cold install's state-sized work, for a worker thread (``AttachedSession.cold``).
 
-    The new store's frozen canonical state and the jobs facade's detached
-    copies of the SAME ``state.jobs`` objects ``_apply_frontend_facades`` will
-    hand it, so ``SnapshotJobs.replace`` reuses them by identity.
+    Builds the new store's frozen canonical state off the serving loop.
+    ``SnapshotJobs`` now retains canonical frozen rows directly and detaches
+    lazily on read, so no eager ``SnapshotJobs.detach`` pass is needed; the
+    empty dict keeps the return tuple shape compatible.
     """
-    return freeze_new_store_state(state), SnapshotJobs.detach(state.jobs)
+    return freeze_new_store_state(state), {}
 
 
 def _swallow_future(future: asyncio.Future[Any]) -> None:
@@ -13727,6 +13792,12 @@ def _pending_request(state: Any) -> PendingRequest | None:
         plain_text_detail=bool(getattr(state, "plain_text_detail", False)),
         detail_review_required=bool(getattr(state, "detail_review_required", False)),
         bridge_notice=str(getattr(state, "bridge_notice", "") or ""),
+        profile_proposal_ids=(
+            [str(pid) for pid in ids if isinstance(pid, str)]
+            if (ids := getattr(state, "profile_proposal_ids", None)) and isinstance(ids, list)
+            else None
+        )
+        or None,
     )
 
 

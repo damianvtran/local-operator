@@ -442,6 +442,18 @@ def _authoring_digest(path: Path, volatile: frozenset[str]) -> int | None:
     return zlib.crc32(_authoring_projection(text, volatile).encode()) & 0x7FFFFFFF
 
 
+_PROBE_DIR_RECHECK_S = 15.0
+_SECOND_NS = 1_000_000_000
+_DIR_QUIET_FINE_NS = 100_000_000
+_DIR_QUIET_COARSE_NS = 2 * _SECOND_NS
+
+
+def _dir_is_quiet(info: os.stat_result, scan_started_ns: int) -> bool:
+    """Whether ``info``'s directory mtime is old enough that a later write must move it."""
+    window_ns = _DIR_QUIET_COARSE_NS if info.st_mtime_ns % _SECOND_NS == 0 else _DIR_QUIET_FINE_NS
+    return info.st_mtime_ns < scan_started_ns - window_ns
+
+
 def _fingerprint(path: Path) -> tuple[int, int, int] | None:
     """``(st_ino, st_size, st_mtime_ns)``, or ``None`` when it is not there.
 
@@ -455,6 +467,29 @@ def _fingerprint(path: Path) -> tuple[int, int, int] | None:
     except OSError:
         return None
     return (stat.st_ino, stat.st_size, stat.st_mtime_ns)
+
+
+def _proposals_dir_fingerprint(directory: Path) -> tuple[int, int] | None:
+    """``profile-proposals`` doorbell: dir mtime_ns + pp_*.json count (stat-free names).
+
+    ``_durable_json`` writes via temp-file + ``os.replace``, which bumps the
+    directory's ``st_mtime_ns`` on every state change; counting names via
+    ``scandir`` (no per-entry ``stat``) also catches an in-place replace that
+    landed inside the filesystem's timestamp granularity.
+    """
+    try:
+        st = directory.stat()
+    except OSError:
+        return None
+    count = 0
+    try:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if entry.name.startswith("pp_") and entry.name.endswith(".json"):
+                    count += 1
+    except OSError:
+        return None
+    return (st.st_mtime_ns, count)
 
 
 #: The sidecars SQLite commits into, which the doorbell must watch as well.
@@ -634,6 +669,11 @@ class DesktopFeed:
         self._config_primed = False
         self._config_fingerprint: tuple[int, int, int] | None = None
         self._config_values: dict[str, Any] | None = None
+        #: Proposal review doorbell (like ``_config_fingerprint``): primed at
+        #: baseline so existing proposals never burst on subscribe.
+        self.proposals_dir = root / "profile-proposals"
+        self._proposals_primed = False
+        self._proposals_fingerprint: tuple[int, int] | None = None
         #: Set when a tick read its delta but could not finish processing it
         #: (R5). The cursors committed in ``_emit_delta`` are left untouched in
         #: that case, so the work is still owed — and this flag is what tells
@@ -753,6 +793,12 @@ class DesktopFeed:
         #: Cached ``(dir_stamp, empty)`` so an unchanged absent/empty
         #: ``code_requests`` directory skips ``os.scandir`` entirely.
         self._code_requests_dir_empty_stamp: tuple[int, int, int] | None = None
+        #: Cached ``(dir_stamp, monotonic_ts, snapshot)`` for quiet non-empty
+        #: ``code_requests`` directories, avoiding 1,100+ per-file stats every
+        #: second with a 15 s authoritative re-stat recovery.
+        self._code_requests_dir_cache: (
+            tuple[tuple[int, int, int], float, dict[str, tuple[int, int]]] | None
+        ) = None
         #: Cached ``name -> (fingerprint, crc_token, revision)`` to avoid
         #: recomputing ``crc32(repr(fingerprint) + ...)`` for unchanged files.
         self._code_requests_token_cache: dict[str, tuple[tuple[int, int, int], int, int]] = {}
@@ -987,6 +1033,22 @@ class DesktopFeed:
         #: first probe; separate from ``_catalogue_names``, which tracks the
         #: set the last PUBLISHED token was compared against.
         self._probe_state: tuple[tuple[str, ...], str] | None = None
+        #: Cached 3-stat fast-path state ``((sessions_fp, pins_fp, epoch_fp),
+        #: monotonic_ts, token, names_tuple)`` for quiet ``sessions/`` dirs,
+        #: with a 15 s authoritative ``listdir`` recovery.
+        self._catalogue_fast_state: (
+            tuple[
+                tuple[
+                    tuple[int, int, int] | None,
+                    tuple[int, int, int] | None,
+                    tuple[int, int, int] | None,
+                ],
+                float,
+                int,
+                tuple[str, ...],
+            ]
+            | None
+        ) = None
 
     # -- subscribers -------------------------------------------------------
 
@@ -1270,6 +1332,8 @@ class DesktopFeed:
         self._config_primed = True
         self._config_fingerprint = _fingerprint(self.config_path)
         self._config_values = _read_config_values(self.config_path)
+        self._proposals_primed = True
+        self._proposals_fingerprint = _proposals_dir_fingerprint(self.proposals_dir)
         # THE STATUS BASELINE, on the same rule: a status that predates this
         # connection is history. Primed here WITHOUT publishing — the ``open``
         # snapshot's list read is what the client sees the current pair on, and
@@ -1431,13 +1495,15 @@ class DesktopFeed:
         tuple[int, int, int] | None,
         tuple[int, int, int] | None,
         tuple[tuple[int, int, int] | None, ...],
+        tuple[int, int] | None,
     ]:
-        """Sample all four quiet-tick stat doorbells (8 stats total) in one worker call."""
+        """Sample all five quiet-tick stat doorbells in ONE worker call (no extra hop)."""
         return (
             _db_fingerprint(self.store.path),
             _fingerprint(self._registry_dir),
             _fingerprint(self.config_path),
             _db_fingerprint(self.notifications.path),
+            _proposals_dir_fingerprint(self.proposals_dir),
         )
 
     async def _tick(self) -> None:
@@ -1458,6 +1524,7 @@ class DesktopFeed:
             registry_fingerprint,
             config_fingerprint,
             notifications_fingerprint,
+            proposals_fingerprint,
         ) = await run_background(self._executors, self._poll_doorbells)
         # THE BOUNDED AUTHORITATIVE RECOVERY (R1). A "nothing moved" answer is not
         # proof, so the revision is ALSO read on its own slow clock and a move
@@ -1598,6 +1665,17 @@ class DesktopFeed:
                             "config",
                             config_frame_payload(changed, language),
                         )
+        # 1d. THE PROPOSAL DOORBELL: one cached-dir fingerprint (no profile
+        # snapshot), primed at baseline. Proposals are account-wide, so the
+        # frame is machine-wide and live-only — clients re-read the list route
+        # on receipt, and ``_tick_had_change`` resets ``quiet_ticks`` naturally.
+        if not self._proposals_primed:
+            self._proposals_primed = True
+            self._proposals_fingerprint = proposals_fingerprint
+        elif proposals_fingerprint != self._proposals_fingerprint:
+            self._proposals_fingerprint = proposals_fingerprint
+            self._tick_had_change = True
+            self.publish_profile_proposals_changed()
         # 3. THE CATALOGUE HAS ITS OWN SCHEDULE (R2). Deliberately outside the
         # doorbell branch above: it was reached only when the attention database
         # had moved, so on a quiet store — which is the common case — session
@@ -2372,6 +2450,28 @@ class DesktopFeed:
         directories carry a marker, and for those the stat is pure added cost)
         and is deliberately not used.
         """
+        scan_started_ns = time.time_ns()
+        now_mono = time.monotonic()
+        try:
+            sessions_st: os.stat_result | None = self.sessions_dir.stat()
+        except OSError:
+            sessions_st = None
+        sessions_fp = (
+            (sessions_st.st_ino, sessions_st.st_size, sessions_st.st_mtime_ns)
+            if sessions_st is not None
+            else None
+        )
+        pins_fp = _fingerprint(self.pins_path)
+        epoch_fp = _fingerprint(session_list_epoch_path(Path(self.sessions_dir).parent))
+        fast_key = (sessions_fp, pins_fp, epoch_fp)
+        cached_fast = self._catalogue_fast_state
+        if (
+            cached_fast is not None
+            and cached_fast[0] == fast_key
+            and (now_mono - cached_fast[1]) < _PROBE_DIR_RECHECK_S
+        ):
+            return cached_fast[2], cached_fast[3]
+
         try:
             # ``os.listdir`` over ``os.scandir``: this probe never needs a
             # ``DirEntry`` — it only ever keeps the name — and the bare string
@@ -2430,7 +2530,7 @@ class DesktopFeed:
         key = (
             joined
             + "|"
-            + repr(_fingerprint(self.sessions_dir))
+            + repr(sessions_fp)
             # THE CROSS-SURFACE PIN STORE, and this term is a CORRECTNESS
             # requirement rather than an optimisation. The pins file is shared by
             # two front ends, so a pin made in the TUI has to reach the desktop
@@ -2446,7 +2546,7 @@ class DesktopFeed:
             # writes by `os.replace`, so a pin (or unpin) always moves the
             # fingerprint and always publishes exactly one frame.
             + "|"
-            + repr(_fingerprint(self.pins_path))
+            + repr(pins_fp)
             # THE CROSS-PROCESS LIST DOORBELL: ``write_session_title``,
             # ``write_session_attachment`` (team/agent) and first ``created_at``
             # publish all restore session dir mtimes and leave ``sessions/``
@@ -2456,9 +2556,14 @@ class DesktopFeed:
             # extra ``os.stat`` per 1 s probe catches cold and live list changes
             # from other processes without walking the store.
             + "|"
-            + repr(_fingerprint(session_list_epoch_path(Path(self.sessions_dir).parent)))
+            + repr(epoch_fp)
         )
-        return zlib.crc32(key.encode()) & 0x7FFFFFFF, names_tuple
+        token = zlib.crc32(key.encode()) & 0x7FFFFFFF
+        if sessions_st is None or _dir_is_quiet(sessions_st, scan_started_ns):
+            self._catalogue_fast_state = (fast_key, now_mono, token, names_tuple)
+        else:
+            self._catalogue_fast_state = None
+        return token, names_tuple
 
     def _seed_user_cache_from_origin_cache(self, missing: list[str]) -> dict[str, bool]:
         """Seed ``_user_cache`` from ``cache/origin-verdicts.json`` without opening ``origin.json``.
@@ -2581,6 +2686,19 @@ class DesktopFeed:
             session_id=session_id,
         )
 
+    def publish_answer_intent(self, session_id: str, intent: dict[str, Any]) -> None:
+        """Announce one durable answer intent reaching a terminal state.
+
+        Pushed by the background applier (``server/utils/answer_intents.py``)
+        when an answer accepted with 202 has been APPLIED or has terminally
+        FAILED, so a UI that already painted the answer as sent can reconcile
+        without polling. LIVE-ONLY, like ``settings_intent``: the missed-frame
+        baseline is ``GET /v1/desktop/answer-intents``. ``intent`` is already
+        the public (body-less) projection — it never carries an answer body,
+        which may hold secret values or image bytes.
+        """
+        self._publish("answer_intent", {"intent": intent}, session_id=session_id)
+
     def publish_team_bridge_authorize(self, payload: dict[str, Any]) -> None:
         """Announce a batch approvals confirmation (``team_bridge_authorize``).
 
@@ -2622,6 +2740,15 @@ class DesktopFeed:
         for event_type in events:
             self._crossing_revision += 1
             self._publish(event_type, {"revision": self._crossing_revision})
+
+    def publish_profile_proposals_changed(self) -> None:
+        """Announce that profile proposals changed (machine-wide, live-only).
+
+        ``GET /v1/desktop/profile-proposals`` is the baseline; missed frames
+        cost staleness until the next reconnect/tick, never wrong final state.
+        No ``session_id`` on the envelope: proposals belong to the account.
+        """
+        self._publish("profile_proposals", {"changed": True})
 
     def _crossing_hint_snapshot(self) -> tuple[tuple[int, int, int] | None, list[str]]:
         try:
@@ -2971,10 +3098,13 @@ class DesktopFeed:
         creates, repairs or touches anything.
         """
         out: dict[str, tuple[int, int]] = {}
+        scan_started_ns = time.time_ns()
+        now_mono = time.monotonic()
         try:
             dir_st = self.code_requests_dir.stat()
         except OSError:
             self._code_requests_dir_empty_stamp = None
+            self._code_requests_dir_cache = None
             self._code_requests_revisions = {}
             self._code_requests_emitted = {}
             self._code_requests_counts = {}
@@ -2983,6 +3113,13 @@ class DesktopFeed:
         dir_stamp = (dir_st.st_ino, dir_st.st_size, dir_st.st_mtime_ns)
         if self._code_requests_dir_empty_stamp == dir_stamp:
             return out
+        cached_dir = self._code_requests_dir_cache
+        if (
+            cached_dir is not None
+            and cached_dir[0] == dir_stamp
+            and (now_mono - cached_dir[1]) < _PROBE_DIR_RECHECK_S
+        ):
+            return dict(cached_dir[2])
         live_names: set[str] = set()
         token_cache = self._code_requests_token_cache
         try:
@@ -3009,6 +3146,10 @@ class DesktopFeed:
         except OSError:
             return out
         self._code_requests_dir_empty_stamp = dir_stamp if not out else None
+        if out and _dir_is_quiet(dir_st, scan_started_ns):
+            self._code_requests_dir_cache = (dir_stamp, now_mono, dict(out))
+        else:
+            self._code_requests_dir_cache = None
         # The revision memories are pruned to the sessions that still HAVE an index, for
         # the catalogue probe's own reason: what they may hold is bounded by the store as
         # it is, not by every session the machine has ever run.

@@ -1,0 +1,1253 @@
+"""F3: a cold desktop facade built AHEAD of the click is served near-zero.
+
+The ``[open-slow]`` breakdown names the cold facade build (``facade_ms``,
+475-1,170 ms in the field) as the largest preheader stage of a cold open after
+PR #6063 moved it off the bridge lock. These cases pin the bounded prewarm
+built to take that work off the click:
+
+* prewarm hit: the facade already built by ``prewarm_facade`` serves the open
+  with a near-zero ``facade_s`` (what ``[open-slow]`` logs as ``facade_ms``)
+  and NO second build;
+* invalidation: a journal (or marker) that moved after the prewarm is detected
+  at the first real acquire, the stale facade is discarded and rebuilt cold,
+  and the open reports the real build time;
+* a click racing a prewarm joins the same single-flight build (one build);
+* the pool's warm registry is bounded (LRU eviction disposes the oldest idle
+  facade) and the background queue warms a listed session and then yields a
+  prewarm hit through the real ``session()`` door.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import shutil
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, cast
+
+import pytest
+from fastapi import FastAPI
+
+from local_operator.server.routes import desktop_sessions as routes
+from local_operator.server.utils import desktop_sessions as module
+from local_operator.tui.sidebar_pins import set_pin
+
+pytestmark = pytest.mark.asyncio
+
+SID = "feedfacecafe"
+
+
+def _remote(*, disposed: list[str] | None = None) -> Any:
+    async def dispose() -> None:
+        if disposed is not None:
+            disposed.append("disposed")
+
+    async def attach_existing(*args: Any, **kwargs: Any) -> bool:
+        return False
+
+    return SimpleNamespace(
+        is_cold=True,
+        cold_reason="no-runtime",
+        attaching=False,
+        verified_at=None,
+        dispose=dispose,
+        attach_existing=attach_existing,
+        set_refresh_callback=lambda callback: None,
+        set_local_cwd_callback=lambda callback: None,
+        subscribe=lambda callback: lambda: None,
+        subscribe_frontend=lambda callback: SimpleNamespace(unsubscribe=lambda: None),
+    )
+
+
+async def _idle_attention(self: Any) -> None:
+    """A poller that does nothing until the bridge cancels it."""
+    await asyncio.Event().wait()
+
+
+@pytest.fixture
+def make_bridge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
+    def factory(*, transcript: bool = False, sleep_on_cold: float = 0.0) -> Any:
+        directory = tmp_path / "sessions" / SID
+        directory.mkdir(parents=True, exist_ok=True)
+        if transcript:
+            (directory / module.TRANSCRIPT_FILENAME).write_text("row\n")
+
+        builds: list[Any] = []
+        disposed: list[str] = []
+
+        async def cold(*args: Any, **kwargs: Any) -> Any:
+            if sleep_on_cold:
+                await asyncio.sleep(sleep_on_cold)
+            remote = _remote(disposed=disposed)
+            builds.append(remote)
+            return remote
+
+        async def birth(*args: Any, **kwargs: Any) -> None:
+            return None
+
+        monkeypatch.setattr(module, "run_open_meta", birth)
+        monkeypatch.setattr(module.AttachedSession, "cold", cold)
+        monkeypatch.setattr(module.DesktopSessionBridge, "_poll_attention", _idle_attention)
+        bridge = module.DesktopSessionBridge(tmp_path, SID, str(tmp_path))
+        return SimpleNamespace(bridge=bridge, builds=builds, tmp_path=tmp_path, disposed=disposed)
+
+    return factory
+
+
+async def test_a_prewarmed_facade_serves_the_open_with_near_zero_facade_ms(
+    make_bridge: Any,
+) -> None:
+    rig = make_bridge()
+    bridge = rig.bridge
+
+    warmed = await bridge.prewarm_facade()
+    assert warmed is not None
+    assert len(rig.builds) == 1, "prewarm built the facade exactly once"
+    assert bridge.remote is warmed
+
+    timing = module.OpenFrameTiming(0.0)
+    try:
+        acquired = await bridge.acquire(control_only=True, open_timing=timing)
+
+        assert acquired is warmed
+        assert len(rig.builds) == 1, "a prewarmed facade must not be built a second time"
+        assert timing.facade_s is not None, "a warm hit still reports its near-zero stage"
+        assert timing.facade_s * 1000.0 < 50.0, f"facade_ms was {timing.facade_s * 1000.0:.1f}"
+        assert bridge.users == 1
+    finally:
+        await bridge.close()
+
+
+async def test_a_prewarmed_facade_is_discarded_and_rebuilt_when_the_journal_moves(
+    make_bridge: Any,
+) -> None:
+    rig = make_bridge(transcript=True, sleep_on_cold=0.01)
+    bridge = rig.bridge
+
+    warmed = await bridge.prewarm_facade()
+    assert warmed is not None and warmed is rig.builds[0]
+    assert bridge.remote is warmed
+
+    # The journal moves after the prewarm read it (an append changes the size
+    # and mtime the signature fingerprints).
+    transcript = rig.tmp_path / "sessions" / SID / module.TRANSCRIPT_FILENAME
+    transcript.write_text("row\nanother row\n")
+
+    timing = module.OpenFrameTiming(0.0)
+    try:
+        acquired = await bridge.acquire(control_only=True, open_timing=timing)
+
+        assert acquired is rig.builds[1], "the stale warm facade must not be served"
+        assert acquired is not warmed
+        assert len(rig.builds) == 2, "a moved journal forces a fresh cold build"
+        assert timing.facade_s is not None
+        assert timing.facade_s >= 0.005, "the rebuild reports its real cold work, not zero"
+        # The discarded facade is disposed through the ordinary teardown path.
+        for _ in range(100):
+            if rig.disposed:
+                break
+            await asyncio.sleep(0.005)
+        assert rig.disposed == ["disposed"], "the stale warm facade was disposed"
+    finally:
+        await bridge.close()
+
+
+async def test_a_click_racing_a_prewarm_joins_the_same_single_flight_build(
+    make_bridge: Any, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    rig = make_bridge()
+    bridge = rig.bridge
+    remote = _remote()
+    gate = asyncio.Event()
+    entered = asyncio.Event()
+    builds: list[int] = []
+
+    async def slow_facade(*args: Any, **kwargs: Any) -> Any:
+        builds.append(1)
+        entered.set()
+        await gate.wait()
+        bridge.remote = remote
+        return remote
+
+    monkeypatch.setattr(bridge, "_ensure_facade", slow_facade)
+    # WARNING is the desktop serve default: the tracer must be visible there.
+    caplog.set_level(logging.WARNING, logger=module.logger.name)
+    timing = module.OpenFrameTiming(0.0)
+    prewarm = asyncio.create_task(bridge.prewarm_facade())
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=2.0)
+        click = asyncio.create_task(bridge.acquire(control_only=True, open_timing=timing))
+        for _ in range(4):
+            await asyncio.sleep(0)
+        assert not click.done(), "the click must join the in-flight build"
+        assert builds == [1], "the racing click started a second build"
+
+        gate.set()
+        warmed, acquired = await asyncio.wait_for(asyncio.gather(prewarm, click), timeout=2.0)
+
+        assert warmed is remote and acquired is remote
+        assert builds == [1], "one build served both the prewarm and the click"
+        assert timing.facade_s is not None
+        assert timing.facade_cold_open is False, "a prewarm join is not a cold open"
+        assert any(
+            "[facade-prewarm] decision=hit reason=prewarm-join" in record.getMessage()
+            for record in caplog.records
+        )
+        assert not any(
+            "decision=miss reason=cold" in record.getMessage() for record in caplog.records
+        )
+        assert bridge.users == 1
+    finally:
+        gate.set()
+        await bridge.close()
+
+
+async def test_the_warm_registry_is_bounded_and_evicts_the_oldest_idle_facade(
+    tmp_path: Path,
+) -> None:
+    pool = module.DesktopSessions(tmp_path)
+    disposed: list[str] = []
+    bridges: list[module.DesktopSessionBridge] = []
+    try:
+        for index in range(module.WARM_FACADE_LIMIT + 1):
+            session_id = f"{index:012x}"
+            bridge = module.DesktopSessionBridge(tmp_path, session_id, str(tmp_path))
+
+            async def dispose(sid: str = session_id) -> None:
+                disposed.append(sid)
+
+            setattr(bridge, "remote", SimpleNamespace(is_cold=True, dispose=dispose))
+            bridge._facade_prewarmed = True
+            bridge._facade_source_sig = module._facade_source_signature(tmp_path, session_id)
+            pool.bridges[session_id] = bridge
+            bridges.append(bridge)
+            assert pool._register_warm_facade(session_id, bridge) is True
+
+        assert len(pool._warm_facades) == module.WARM_FACADE_LIMIT
+        oldest_sid = f"{0:012x}"
+        assert oldest_sid not in pool._warm_facades, "the LRU entry was evicted at the cap"
+        assert list(pool._warm_facades) == [
+            f"{i:012x}" for i in range(1, module.WARM_FACADE_LIMIT + 1)
+        ]
+
+        disposals = list(pool._warm_disposals)
+        if disposals:
+            await asyncio.wait_for(asyncio.gather(*disposals, return_exceptions=True), timeout=2.0)
+        for _ in range(50):
+            if bridges[0].remote is None:
+                break
+            await asyncio.sleep(0.005)
+        assert bridges[0].remote is None, "the evicted warm facade was disposed"
+        assert disposed == [oldest_sid]
+        assert pool.bridges.get(oldest_sid) is bridges[0], "the idle bridge shell stays"
+    finally:
+        await pool.close()
+
+
+async def test_the_background_queue_warms_a_listed_session_for_a_prewarm_hit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pool = module.DesktopSessions(tmp_path)
+    session_id = await pool.create(str(tmp_path))
+    remote = _remote()
+
+    async def cold(*args: Any, **kwargs: Any) -> Any:
+        return remote
+
+    monkeypatch.setattr(module.AttachedSession, "cold", cold)
+    monkeypatch.setattr(module.DesktopSessionBridge, "_poll_attention", _idle_attention)
+    try:
+        pool.schedule_facade_prewarm([session_id], delay_s=0.0)
+        for _ in range(300):
+            if session_id in pool._warm_facades:
+                break
+            await asyncio.sleep(0.01)
+
+        bridge = pool.bridges[session_id]
+        assert bridge.remote is remote, "the listed session's facade was built in the background"
+        assert pool._warm_facades.get(session_id) is bridge
+
+        timing = module.OpenFrameTiming(0.0)
+        async with pool.session(session_id, control_only=True, timing=timing) as opened:
+            assert opened is bridge
+            assert opened.remote is remote
+        assert timing.facade_s is not None and timing.facade_s * 1000.0 < 50.0
+        pool._prune_warm_facades()
+        assert session_id not in pool._warm_facades, "a viewed warm entry leaves the idle cache"
+    finally:
+        await pool.close()
+
+
+async def test_a_recently_viewed_session_going_idle_queues_a_warm_rebuild(tmp_path: Path) -> None:
+    """Last viewed: a viewed bridge that detaches is the likeliest switch-back."""
+    pool = module.DesktopSessions(tmp_path)
+    try:
+        session_id = await pool.create(str(tmp_path))
+        bridge = module.DesktopSessionBridge(tmp_path, session_id, str(tmp_path))
+        pool.bridges[session_id] = bridge
+
+        pool.note_viewed(session_id)
+        pool._note_facade_detached(session_id)
+        assert session_id in pool._prewarm_candidates
+        assert pool._prewarm_timer is not None, "the bounded delayed queue was armed"
+
+        # A session the pool no longer holds (evicted or forgotten) is never
+        # resurrected by the last-viewed trigger.
+        pool.bridges.pop(session_id)
+        pool._prewarm_candidates.clear()
+        pool._note_facade_detached(session_id)
+        assert session_id not in pool._prewarm_candidates
+    finally:
+        await pool.close()
+
+
+async def test_listed_ids_wait_for_an_attached_desktop_feed_before_scheduling(
+    tmp_path: Path,
+) -> None:
+    """A bare listing remembers its head; a desktop feed attach arms it."""
+    pool = module.DesktopSessions(tmp_path)
+    try:
+        session_id = await pool.create(str(tmp_path))
+        pool.note_listed_sessions([session_id, "not-a-session-id", session_id])
+
+        assert pool._listed_ids == (session_id,)
+        assert pool._prewarm_candidates == []
+        assert pool._prewarm_timer is None, "no background build for an unattached read"
+
+        armed: list[list[str]] = []
+        setattr(pool, "schedule_facade_prewarm", lambda ids, **kw: armed.append(list(ids)))
+        pool.activate_listed_facade_prewarm()
+        assert armed == [[session_id]]
+        assert pool._listed_ids == (), "consumed ids are cleared (no replay on reconnect)"
+        pool.activate_listed_facade_prewarm()
+        assert armed == [[session_id]]
+    finally:
+        await pool.close()
+
+
+async def test_a_changed_sidecar_invalidates_a_prewarmed_facade(make_bridge: Any) -> None:
+    """MINOR-2: attachment/goal/roster sidecars folded into cold state count."""
+    rig = make_bridge(transcript=True, sleep_on_cold=0.01)
+    bridge = rig.bridge
+    try:
+        warmed = await bridge.prewarm_facade()
+        assert warmed is rig.builds[0]
+        # A sidecar changes without touching the transcript.
+        (rig.tmp_path / "sessions" / SID / "goal.json").write_text('{"text": "new goal"}')
+        acquired = await bridge.acquire(control_only=True)
+        assert acquired is rig.builds[1], "a changed goal sidecar must invalidate the warm facade"
+        assert len(rig.builds) == 2
+    finally:
+        await bridge.close()
+
+
+async def test_a_warm_session_deleted_externally_fails_closed(make_bridge: Any) -> None:
+    """MINOR-3: a warm facade whose directory vanished answers 404, never empty state."""
+    rig = make_bridge(transcript=True)
+    bridge = rig.bridge
+    try:
+        warmed = await bridge.prewarm_facade()
+        assert warmed is rig.builds[0]
+        shutil.rmtree(rig.tmp_path / "sessions" / SID)
+        with pytest.raises(KeyError, match="Unknown session"):
+            await bridge.acquire(control_only=True)
+        assert len(rig.builds) == 1, "no empty facade was rebuilt over the missing directory"
+        assert bridge.remote is None, "the stale warm facade was discarded"
+        assert bridge.users == 0, "the failed acquire released its reference"
+    finally:
+        await bridge.close()
+
+
+async def test_a_resident_deleted_session_fails_closed_through_the_pool_door(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MINOR-3 at the pool door: no empty rebuild, and the shell is dropped."""
+    pool = module.DesktopSessions(tmp_path)
+    session_id = await pool.create(str(tmp_path))
+    builds: list[object] = []
+
+    async def cold(*args: Any, **kwargs: Any) -> Any:
+        remote = _remote()
+        builds.append(remote)
+        return remote
+
+    monkeypatch.setattr(module.AttachedSession, "cold", cold)
+    monkeypatch.setattr(module.DesktopSessionBridge, "_poll_attention", _idle_attention)
+    try:
+        assert await pool.prewarm_facade(session_id) is True
+        assert len(builds) == 1
+        shutil.rmtree(tmp_path / "sessions" / session_id)
+
+        with pytest.raises(KeyError, match="Unknown session"):
+            async with pool.session(session_id, control_only=True):
+                pass
+        assert len(builds) == 1, "the warm facade was discarded, not rebuilt empty"
+        assert session_id not in pool._warm_facades
+
+        # The resident shell left behind after the first refusal must itself
+        # fail closed and be dropped on the next attempt.
+        with pytest.raises(KeyError, match="Unknown session"):
+            async with pool.session(session_id, control_only=True):
+                pass
+        assert session_id not in pool.bridges
+        assert len(builds) == 1
+    finally:
+        await pool.close()
+
+
+async def test_a_fifth_session_replaces_the_oldest_warm_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MAJOR-1: the queue must still warm when the bounded LRU is full."""
+    pool = module.DesktopSessions(tmp_path)
+    session_ids = [await pool.create(str(tmp_path)) for _ in range(module.WARM_FACADE_LIMIT + 1)]
+
+    async def cold(*args: Any, **kwargs: Any) -> Any:
+        return _remote()
+
+    monkeypatch.setattr(module.AttachedSession, "cold", cold)
+    monkeypatch.setattr(module.DesktopSessionBridge, "_poll_attention", _idle_attention)
+    try:
+        for session_id in session_ids[: module.WARM_FACADE_LIMIT]:
+            assert await pool.prewarm_facade(session_id) is True
+        assert list(pool._warm_facades) == session_ids[: module.WARM_FACADE_LIMIT]
+
+        pool.schedule_facade_prewarm([session_ids[-1]], delay_s=0.0)
+        for _ in range(300):
+            if session_ids[-1] in pool._warm_facades:
+                break
+            await asyncio.sleep(0.01)
+
+        assert session_ids[-1] in pool._warm_facades, "the 5th session was never warmed"
+        assert len(pool._warm_facades) == module.WARM_FACADE_LIMIT
+        assert session_ids[0] not in pool._warm_facades, "the oldest entry was evicted"
+        assert list(pool._warm_facades) == session_ids[1:], "LRU order: others shift, new last"
+        assert pool.bridges[session_ids[-1]].remote is not None
+    finally:
+        await pool.close()
+
+
+async def test_list_route_remembers_head_until_an_attached_feed_then_schedules(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MINOR-4/MINOR-1: the sidebar-head wiring and the attached-subscriber gate."""
+    pool = module.DesktopSessions(tmp_path)
+    session_id = await pool.create(str(tmp_path))
+    scheduled: list[list[str]] = []
+    remembered: list[list[str]] = []
+    monkeypatch.setattr(
+        pool, "schedule_facade_prewarm", lambda ids, **kw: scheduled.append(list(ids))
+    )
+    monkeypatch.setattr(
+        pool, "note_listed_sessions", lambda ids, **kw: remembered.append(list(ids))
+    )
+    state = SimpleNamespace(
+        config_manager=SimpleNamespace(config_dir=tmp_path),
+        desktop_sessions=pool,
+    )
+    request = SimpleNamespace(app=SimpleNamespace(state=state))
+
+    async def list_once() -> None:
+        await routes.list_sessions(
+            cast(Any, request),
+            limit=100,
+            include_archived=False,
+            include_temporary=False,
+            include_peers=False,
+            scope_kind="",
+            scope_name="",
+            cursor="",
+            sort="",
+            with_counts=False,
+            workspace_rest_id=[],
+        )
+
+    try:
+        await list_once()
+        assert scheduled == [], "no feed attached: no background prewarm"
+        assert remembered and session_id in remembered[0]
+
+        # The feed singleton persists after a connection ends; empty subscribers
+        # means no surface is attached and the bare listing must still not warm.
+        state.desktop_feed = SimpleNamespace(subscribers={}, status_stamps=lambda: None)
+        await list_once()
+        assert scheduled == []
+        assert len(remembered) == 2
+
+        state.desktop_feed = SimpleNamespace(
+            subscribers={"sub-1": object()}, status_stamps=lambda: None
+        )
+        await list_once()
+        assert scheduled and session_id in scheduled[-1]
+    finally:
+        await pool.close()
+
+
+async def test_a_partial_limit_request_does_not_shrink_the_remembered_listed_head(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The ?limit=1 attach probe must never replace a larger remembered head."""
+    monkeypatch.setattr(module, "WARM_FACADE_DELAY_S", 60.0)
+    pool = module.DesktopSessions(tmp_path)
+    ids = [await pool.create(str(tmp_path)) for _ in range(5)]
+    state = SimpleNamespace(
+        config_manager=SimpleNamespace(config_dir=tmp_path),
+        desktop_sessions=pool,
+    )
+    request = SimpleNamespace(app=SimpleNamespace(state=state))
+
+    async def list_with(limit: int) -> None:
+        await routes.list_sessions(
+            cast(Any, request),
+            limit=limit,
+            include_archived=False,
+            include_temporary=False,
+            include_peers=False,
+            scope_kind="",
+            scope_name="",
+            cursor="",
+            sort="",
+            with_counts=False,
+            workspace_rest_id=[],
+        )
+
+    try:
+        await list_with(100)
+        remembered_head = pool._listed_ids
+        assert len(remembered_head) == 5 and set(remembered_head) == set(ids)
+        assert pool._listed_ids_complete is True
+
+        await list_with(1)
+        assert pool._listed_ids == remembered_head, "nor the remembered head"
+        assert pool._listed_ids_complete is True
+    finally:
+        await pool.close()
+
+
+async def test_a_partial_remembered_head_never_replaces_a_complete_one(
+    tmp_path: Path,
+) -> None:
+    """A partial page fills only an empty/short partial remembered head."""
+    pool = module.DesktopSessions(tmp_path)
+    ids = [await pool.create(str(tmp_path)) for _ in range(5)]
+    try:
+        pool.note_listed_sessions(ids, complete=True)
+        full = pool._listed_ids
+        assert len(full) == 5
+        pool.note_listed_sessions([ids[0]], complete=False)
+        assert pool._listed_ids == full, "a partial page cannot replace a complete head"
+        assert pool._listed_ids_complete is True
+
+        # On an empty remembered head a partial page is remembered, flagged partial.
+        pool._listed_ids = ()
+        pool._listed_ids_complete = True
+        pool.note_listed_sessions([ids[0]], complete=False)
+        assert pool._listed_ids == (ids[0],)
+        assert pool._listed_ids_complete is False
+    finally:
+        await pool.close()
+
+
+async def test_desktop_events_route_activates_remembered_listed_prewarm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MINOR-4: a feed connect arms the remembered sidebar-head prewarm."""
+    activated: list[int] = []
+    pool = SimpleNamespace(activate_listed_facade_prewarm=lambda: activated.append(1))
+
+    class _Feed:
+        subscribers: dict[str, object] = {}
+
+        async def subscribe_off_loop(self) -> str:
+            return "sub-1"
+
+        def unsubscribe(self, subscription: str) -> None:
+            return None
+
+        async def events(self, subscription: str) -> Any:
+            if False:
+                yield {}
+
+    monkeypatch.setattr(routes, "feed", lambda request: _Feed())
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(desktop_sessions=pool)))
+    await routes.desktop_events(cast(Any, request))
+    assert activated == [1]
+
+
+async def test_events_route_records_the_last_viewed_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MINOR-4: opening an interactive stream records the session as viewed."""
+    app = FastAPI()
+    app.state.config_manager = SimpleNamespace(config_dir=tmp_path)
+    pool = module.DesktopSessions(tmp_path)
+    app.state.desktop_sessions = pool
+    session_id = await pool.create(str(tmp_path))
+    viewed: list[str] = []
+    monkeypatch.setattr(pool, "note_viewed", lambda sid: viewed.append(sid))
+    try:
+        response = await routes.events(
+            session_id,
+            cast(Any, SimpleNamespace(app=app)),
+            epoch=None,
+            after_seq=0,
+            frontend_replace=0,
+        )
+        assert viewed == [session_id]
+        iterator = cast(Any, response.body_iterator)
+        await anext(iterator)
+        await iterator.aclose()
+        await asyncio.sleep(0)
+    finally:
+        await pool.close()
+
+
+async def test_the_list_route_prioritises_pinned_sessions_for_prewarm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A pinned row the user keeps clicking leads the bounded prewarm head."""
+    pool = module.DesktopSessions(tmp_path)
+    unpinned = await pool.create(str(tmp_path))
+    pinned = await pool.create(str(tmp_path))
+    assert set_pin(tmp_path, pinned, True) is True
+    scheduled: list[list[str]] = []
+    monkeypatch.setattr(
+        pool, "schedule_facade_prewarm", lambda ids, **kw: scheduled.append(list(ids))
+    )
+    state = SimpleNamespace(
+        config_manager=SimpleNamespace(config_dir=tmp_path),
+        desktop_sessions=pool,
+        desktop_feed=SimpleNamespace(subscribers={"sub-1": object()}, status_stamps=lambda: None),
+    )
+    request = SimpleNamespace(app=SimpleNamespace(state=state))
+    try:
+        await routes.list_sessions(
+            cast(Any, request),
+            limit=100,
+            include_archived=False,
+            include_temporary=False,
+            include_peers=False,
+            scope_kind="",
+            scope_name="",
+            cursor="",
+            sort="",
+            with_counts=False,
+            workspace_rest_id=[],
+        )
+        assert scheduled, "an attached feed schedules the sidebar prewarm"
+        candidate_ids = scheduled[-1]
+        assert candidate_ids[0] == pinned
+        assert set(candidate_ids) == {pinned, unpinned}
+    finally:
+        await pool.close()
+
+
+async def test_the_queue_warms_the_head_candidates_and_stops_at_the_lru_bound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A batch ordered most-likely-first keeps its HEAD, not its tail, in the LRU."""
+    pool = module.DesktopSessions(tmp_path)
+    ids = [await pool.create(str(tmp_path)) for _ in range(module.WARM_FACADE_LIMIT + 2)]
+
+    async def cold(*args: Any, **kwargs: Any) -> Any:
+        return _remote()
+
+    monkeypatch.setattr(module.AttachedSession, "cold", cold)
+    monkeypatch.setattr(module.DesktopSessionBridge, "_poll_attention", _idle_attention)
+    monkeypatch.setattr(module, "WARM_FACADE_DELAY_S", 0.0)
+    builds: list[str] = []
+    original = pool.prewarm_facade
+
+    async def counting(session_id: str, **kwargs: Any) -> bool:
+        builds.append(session_id)
+        return await original(session_id, **kwargs)
+
+    monkeypatch.setattr(pool, "prewarm_facade", counting)
+    caplog.set_level(logging.WARNING, logger=module.logger.name)
+    try:
+        pool.schedule_facade_prewarm(ids, delay_s=0.0)
+        for _ in range(500):
+            if len(pool._warm_facades) >= module.WARM_FACADE_LIMIT and pool._prewarm_task is None:
+                break
+            await asyncio.sleep(0.01)
+
+        assert list(pool._warm_facades) == ids[: module.WARM_FACADE_LIMIT]
+        assert builds == ids[: module.WARM_FACADE_LIMIT]
+        assert any(
+            "[facade-prewarm] decision=warm reason=list" in record.getMessage()
+            for record in caplog.records
+        )
+        # Re-listing the unchanged head builds nothing (no background storm)
+        # and logs nothing at the default desktop WARNING level.
+        caplog.clear()
+        pool.schedule_facade_prewarm(ids, delay_s=0.0)
+        await asyncio.sleep(0.05)
+        assert builds == ids[: module.WARM_FACADE_LIMIT]
+        assert list(pool._warm_facades) == ids[: module.WARM_FACADE_LIMIT]
+        assert not [
+            record for record in caplog.records if "[facade-prewarm]" in record.getMessage()
+        ], "an idle list poll schedules no build and stays quiet at WARNING"
+    finally:
+        await pool.close()
+
+
+async def test_a_scheduled_prewarm_with_nothing_to_build_stays_quiet_at_default_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A focus schedule whose queue pass builds nothing emits no WARNING line."""
+    pool = module.DesktopSessions(tmp_path)
+    session_id = await pool.create(str(tmp_path))
+    monkeypatch.setattr(module, "WARM_FACADE_DELAY_S", 0.0)
+    caplog.set_level(logging.WARNING, logger=module.logger.name)
+    try:
+        # A viewed session whose bridge went idle queues a focus prewarm...
+        pool.bridges[session_id] = module.DesktopSessionBridge(tmp_path, session_id, str(tmp_path))
+        pool.note_viewed(session_id)
+        pool._note_facade_detached(session_id)
+        assert pool._prewarm_candidates == [session_id]
+        # ...but by the time the queue runs the session is a draft (nothing is
+        # built, warmed stays 0), so the default desktop WARNING log stays quiet.
+        pool.drafts[session_id] = cast(Any, object())
+        for _ in range(500):
+            if (
+                not pool._prewarm_candidates
+                and pool._prewarm_timer is None
+                and pool._prewarm_task is None
+            ):
+                break
+            await asyncio.sleep(0.01)
+        assert pool._warm_facades == {}
+        assert not [
+            record for record in caplog.records if "[facade-prewarm]" in record.getMessage()
+        ], "a prewarm that finds nothing to build must not reach the WARNING log"
+    finally:
+        await pool.close()
+
+
+async def test_a_cold_clicked_session_outranks_the_list_head_and_survives_poll_churn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cold-click follow-up: a clicked session is warmed first and is not evicted by a list."""
+    pool = module.DesktopSessions(tmp_path)
+    clicked = await pool.create(str(tmp_path))
+    heads = [await pool.create(str(tmp_path)) for _ in range(module.WARM_FACADE_LIMIT + 1)]
+
+    async def cold(*args: Any, **kwargs: Any) -> Any:
+        return _remote()
+
+    monkeypatch.setattr(module.AttachedSession, "cold", cold)
+    monkeypatch.setattr(module.DesktopSessionBridge, "_poll_attention", _idle_attention)
+    monkeypatch.setattr(module, "WARM_FACADE_DELAY_S", 0.0)
+    builds: list[str] = []
+    original = pool.prewarm_facade
+
+    async def counting(session_id: str, **kwargs: Any) -> bool:
+        builds.append(session_id)
+        return await original(session_id, **kwargs)
+
+    monkeypatch.setattr(pool, "prewarm_facade", counting)
+    try:
+        # The user's click was cold: remember it, then its bridge goes idle.
+        pool.bridges[clicked] = module.DesktopSessionBridge(tmp_path, clicked, str(tmp_path))
+        pool.note_viewed(clicked)
+        pool.note_facade_cold_open(clicked)
+        assert len(pool._cold_open_focus) <= module.WARM_FACADE_CANDIDATE_LIMIT
+        pool._note_facade_detached(clicked)
+        assert pool._prewarm_candidates[0] == clicked
+        assert clicked not in pool._cold_open_focus, "the marker is consumed once"
+
+        # A sidebar poll with a full fresh head lands before the queue runs.
+        pool.schedule_facade_prewarm(heads, delay_s=0.0)
+        assert pool._prewarm_candidates[0] == clicked, "focus survives list churn"
+        assert len(pool._prewarm_candidates) <= module.WARM_FACADE_CANDIDATE_LIMIT
+
+        for _ in range(500):
+            if clicked in pool._warm_facades and pool._prewarm_task is None:
+                break
+            await asyncio.sleep(0.01)
+
+        assert builds[0] == clicked, "the clicked session warmed ahead of the list head"
+        assert pool._warm_priorities[clicked] == 0
+        assert list(pool._warm_facades) == [clicked] + heads[: module.WARM_FACADE_LIMIT - 1]
+
+        # A later list head cannot evict the focus-warmed entry at the cap.
+        pool.schedule_facade_prewarm([heads[-1]], delay_s=0.0)
+        await asyncio.sleep(0.05)
+        assert clicked in pool._warm_facades
+        assert heads[0] not in pool._warm_facades, "the list tail rotated instead"
+    finally:
+        await pool.close()
+
+
+async def test_events_route_marks_a_cold_open_for_followup_prewarm_and_refreshes_view(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cold open leaves a follow-up marker; the stream end re-stamps last-viewed."""
+    app = FastAPI()
+    app.state.config_manager = SimpleNamespace(config_dir=tmp_path)
+    pool = module.DesktopSessions(tmp_path)
+    app.state.desktop_sessions = pool
+    session_id = await pool.create(str(tmp_path))
+    viewed: list[str] = []
+    cold_opens: list[str] = []
+    monkeypatch.setattr(pool, "note_viewed", lambda sid: viewed.append(sid))
+    monkeypatch.setattr(pool, "note_facade_cold_open", lambda sid: cold_opens.append(sid))
+    try:
+        response = await routes.events(
+            session_id,
+            cast(Any, SimpleNamespace(app=app)),
+            epoch=None,
+            after_seq=0,
+            frontend_replace=0,
+        )
+        assert cold_opens == [session_id], "a cold open queues the follow-up prewarm"
+        assert viewed == [session_id]
+        iterator = cast(Any, response.body_iterator)
+        await anext(iterator)
+        await iterator.aclose()
+        await asyncio.sleep(0)
+        assert (
+            viewed[-1] == session_id and len(viewed) >= 2
+        ), "stream end refreshes last-viewed for the after-detach warm"
+    finally:
+        await pool.close()
+
+
+async def test_prewarm_hit_miss_and_stale_decisions_are_logged(
+    make_bridge: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Cheap ``[facade-prewarm]`` lines make the hit rate trackable live."""
+    caplog.set_level(logging.WARNING, logger=module.logger.name)
+    rig = make_bridge(transcript=True, sleep_on_cold=0.01)
+    bridge = rig.bridge
+    try:
+        timing = module.OpenFrameTiming(0.0)
+        warmed = await bridge.prewarm_facade()
+        assert warmed is rig.builds[0]
+        await bridge.acquire(control_only=True, open_timing=timing)
+        assert timing.facade_cold_open is False
+        await bridge.release()
+        assert any(
+            "[facade-prewarm] decision=hit reason=prewarm" in record.getMessage()
+            for record in caplog.records
+        )
+
+        # A facade that moved since the prewarm logs the fingerprint stale path.
+        await bridge.prewarm_facade()
+        (rig.tmp_path / "sessions" / SID / module.GOAL_SIDECAR_NAME).write_text('{"text": "moved"}')
+        timing = module.OpenFrameTiming(0.0)
+        await bridge.acquire(control_only=True, open_timing=timing)
+        assert timing.facade_cold_open is True
+        await bridge.release()
+        assert any(
+            "[facade-prewarm] decision=stale reason=fingerprint" in record.getMessage()
+            for record in caplog.records
+        )
+    finally:
+        await bridge.close()
+
+    caplog.clear()
+    rig = make_bridge(transcript=True)
+    bridge = rig.bridge
+    try:
+        timing = module.OpenFrameTiming(0.0)
+        await bridge.acquire(control_only=True, open_timing=timing)
+        assert timing.facade_cold_open is True
+        assert any(
+            "[facade-prewarm] decision=miss reason=cold" in record.getMessage()
+            for record in caplog.records
+        )
+    finally:
+        await bridge.close()
+
+
+async def test_focus_protection_is_capped_so_list_candidates_are_never_starved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MAJOR: viewing many sessions must not lock the whole warm LRU to focus."""
+    pool = module.DesktopSessions(tmp_path)
+    viewed = [await pool.create(str(tmp_path)) for _ in range(module.WARM_FACADE_LIMIT)]
+    listed = await pool.create(str(tmp_path))
+
+    async def cold(*args: Any, **kwargs: Any) -> Any:
+        return _remote()
+
+    monkeypatch.setattr(module.AttachedSession, "cold", cold)
+    monkeypatch.setattr(module.DesktopSessionBridge, "_poll_attention", _idle_attention)
+    monkeypatch.setattr(module, "WARM_FACADE_DELAY_S", 0.0)
+    try:
+        for session_id in viewed:
+            pool.bridges[session_id] = module.DesktopSessionBridge(
+                tmp_path, session_id, str(tmp_path)
+            )
+            pool.note_viewed(session_id)
+            pool._note_facade_detached(session_id)
+
+        for _ in range(500):
+            if len(pool._warm_facades) == module.WARM_FACADE_LIMIT and pool._prewarm_task is None:
+                break
+            await asyncio.sleep(0.01)
+
+        assert set(pool._warm_facades) == set(viewed)
+        protected = [sid for sid in pool._warm_facades if pool._effective_warm_priority(sid) == 0]
+        assert len(protected) == module.WARM_FACADE_FOCUS_LIMIT
+
+        pool.schedule_facade_prewarm([listed], delay_s=0.0)
+        for _ in range(500):
+            if listed in pool._warm_facades:
+                break
+            await asyncio.sleep(0.01)
+
+        assert listed in pool._warm_facades, "a list candidate still warms at the cap"
+        assert len(pool._warm_facades) == module.WARM_FACADE_LIMIT
+    finally:
+        await pool.close()
+
+
+async def test_an_expired_focus_entry_is_demoted_and_evictable_by_a_list_candidate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MAJOR delay half: a focus entry past its TTL demotes to list priority."""
+    pool = module.DesktopSessions(tmp_path)
+    ids = [await pool.create(str(tmp_path)) for _ in range(module.WARM_FACADE_LIMIT + 1)]
+
+    async def cold(*args: Any, **kwargs: Any) -> Any:
+        return _remote()
+
+    monkeypatch.setattr(module.AttachedSession, "cold", cold)
+    monkeypatch.setattr(module.DesktopSessionBridge, "_poll_attention", _idle_attention)
+    monkeypatch.setattr(module, "WARM_FACADE_DELAY_S", 0.0)
+    try:
+        for session_id in ids[: module.WARM_FACADE_LIMIT]:
+            assert await pool.prewarm_facade(session_id) is True
+        expired = ids[0]
+        for session_id in ids[: module.WARM_FACADE_FOCUS_LIMIT]:
+            pool._mark_warm_focus(session_id)
+        assert pool._effective_warm_priority(expired) == 0
+        pool._warm_focus_at[expired] -= module.WARM_FACADE_FOCUS_TTL_S + 1.0
+        assert pool._effective_warm_priority(expired) == 1
+
+        pool.schedule_facade_prewarm([ids[-1]], delay_s=0.0)
+        for _ in range(500):
+            if ids[-1] in pool._warm_facades:
+                break
+            await asyncio.sleep(0.01)
+
+        assert ids[-1] in pool._warm_facades
+        assert expired not in pool._warm_facades, "the TTL-demoted entry was the victim"
+        assert len(pool._warm_facades) == module.WARM_FACADE_LIMIT
+    finally:
+        await pool.close()
+
+
+async def test_a_failed_build_keeps_the_selected_warm_victim(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MINOR: the victim is dropped only after the replacement build succeeds."""
+    pool = module.DesktopSessions(tmp_path)
+    ids = [await pool.create(str(tmp_path)) for _ in range(module.WARM_FACADE_LIMIT + 1)]
+
+    async def cold(*args: Any, **kwargs: Any) -> Any:
+        return _remote()
+
+    monkeypatch.setattr(module.AttachedSession, "cold", cold)
+    monkeypatch.setattr(module.DesktopSessionBridge, "_poll_attention", _idle_attention)
+    monkeypatch.setattr(module, "WARM_FACADE_DELAY_S", 0.0)
+    try:
+        for session_id in ids[: module.WARM_FACADE_LIMIT]:
+            assert await pool.prewarm_facade(session_id) is True
+        assert list(pool._warm_facades) == ids[: module.WARM_FACADE_LIMIT]
+
+        async def failing(*args: Any, **kwargs: Any) -> Any:
+            raise RuntimeError("cold build failed")
+
+        monkeypatch.setattr(module.AttachedSession, "cold", failing)
+        pool.schedule_facade_prewarm([ids[-1]], delay_s=0.0)
+        for _ in range(500):
+            if (
+                not pool._prewarm_candidates
+                and pool._prewarm_timer is None
+                and pool._prewarm_task is None
+            ):
+                break
+            await asyncio.sleep(0.01)
+
+        assert ids[-1] not in pool._warm_facades
+        assert (
+            list(pool._warm_facades) == ids[: module.WARM_FACADE_LIMIT]
+        ), "the selected victim must survive a failed replacement build"
+    finally:
+        await pool.close()
+
+
+async def test_the_last_viewed_window_covers_the_passive_live_dwell() -> None:
+    assert module.WARM_FACADE_VIEW_WINDOW_S >= (
+        module.PASSIVE_LIVE_DWELL_S + module.RECONNECT_DWELL_S
+    )
+
+
+async def test_boot_arms_prewarm_from_the_store_without_a_list_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The session store's sidebar head arms the warm queue at boot, no list needed."""
+    monkeypatch.setattr(module, "WARM_FACADE_DELAY_S", 0.0)
+    seeder = module.DesktopSessions(tmp_path)
+    ids = [await seeder.create(str(tmp_path)) for _ in range(2)]
+    await seeder.close()
+    expected = module.listed_facade_head_ids(tmp_path)
+    assert len(expected) == 2 and set(expected) == set(ids)
+
+    builds: list[str] = []
+
+    async def cold(session_id: str, *args: Any, **kwargs: Any) -> Any:
+        builds.append(session_id)
+        return _remote()
+
+    monkeypatch.setattr(module.AttachedSession, "cold", cold)
+    monkeypatch.setattr(module.DesktopSessionBridge, "_poll_attention", _idle_attention)
+
+    app = SimpleNamespace(
+        state=SimpleNamespace(config_manager=SimpleNamespace(config_dir=tmp_path), executors=None)
+    )
+    try:
+        armed = await routes.arm_boot_listed_facade_prewarm(app)
+        assert armed == 2
+        pool = app.state.desktop_sessions
+        assert isinstance(pool, module.DesktopSessions)
+        for _ in range(300):
+            if (
+                len(pool._warm_facades) == 2
+                and not pool._prewarm_candidates
+                and pool._prewarm_task is None
+                and pool._prewarm_timer is None
+            ):
+                break
+            await asyncio.sleep(0.01)
+        assert set(pool._warm_facades) == set(expected), "boot built the listed facades"
+        assert builds == list(expected), "no list request was needed to arm the queue"
+
+        timing = module.OpenFrameTiming(0.0)
+        async with pool.session(expected[0], control_only=True, timing=timing) as opened:
+            assert opened.remote is not None
+        assert timing.facade_s is not None and timing.facade_s * 1000.0 < 50.0
+        assert builds == list(expected), "the open reused the warm facade (no second build)"
+        assert timing.facade_cold_open is False
+        assert not (tmp_path / "desktop-listed-facade-ids.json").exists(), "no store written"
+    finally:
+        pool = getattr(app.state, "desktop_sessions", None)
+        if isinstance(pool, module.DesktopSessions):
+            await pool.close()
+
+
+async def test_a_cold_open_without_boot_prewarm_pays_the_facade_build(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Before/after baseline: with no sessions the first open is cold."""
+    builds: list[str] = []
+
+    async def cold(session_id: str, *args: Any, **kwargs: Any) -> Any:
+        builds.append(session_id)
+        await asyncio.sleep(0.02)
+        return _remote()
+
+    monkeypatch.setattr(module.AttachedSession, "cold", cold)
+    monkeypatch.setattr(module.DesktopSessionBridge, "_poll_attention", _idle_attention)
+    app = SimpleNamespace(
+        state=SimpleNamespace(config_manager=SimpleNamespace(config_dir=tmp_path), executors=None)
+    )
+    assert await routes.arm_boot_listed_facade_prewarm(app) == 0
+    assert getattr(app.state, "desktop_sessions", None) is None
+
+    pool = module.DesktopSessions(tmp_path)
+    session_id = await pool.create(str(tmp_path))
+    try:
+        timing = module.OpenFrameTiming(0.0)
+        async with pool.session(session_id, control_only=True, timing=timing) as opened:
+            assert opened.remote is not None
+        assert timing.facade_s is not None and timing.facade_s * 1000.0 >= 15.0
+        assert timing.facade_cold_open is True
+        assert builds == [session_id]
+    finally:
+        await pool.close()
+
+
+async def test_missing_or_unreadable_store_is_tolerated_at_boot(tmp_path: Path) -> None:
+    assert module.listed_facade_head_ids(tmp_path) == ()
+    app = SimpleNamespace(
+        state=SimpleNamespace(config_manager=SimpleNamespace(config_dir=tmp_path), executors=None)
+    )
+    assert await routes.arm_boot_listed_facade_prewarm(app) == 0
+    assert getattr(app.state, "desktop_sessions", None) is None, "no work for an empty store"
+
+    (tmp_path / "sessions").write_text("not a directory", encoding="utf-8")
+    assert module.listed_facade_head_ids(tmp_path) == ()
+    assert await routes.arm_boot_listed_facade_prewarm(app) == 0
+    assert getattr(app.state, "desktop_sessions", None) is None
+
+
+async def test_an_empty_list_remembers_nothing_and_starts_nothing(tmp_path: Path) -> None:
+    pool = module.DesktopSessions(tmp_path)
+    try:
+        session_id = await pool.create(str(tmp_path))
+        pool.note_listed_sessions([session_id])
+        assert pool._listed_ids == (session_id,)
+
+        pool.note_listed_sessions([])
+        assert pool._listed_ids == ()
+        assert pool._prewarm_candidates == []
+        assert pool._prewarm_timer is None
+        assert pool._prewarm_task is None
+    finally:
+        await pool.close()
+
+
+async def test_store_derived_candidates_skip_deleted_archived_temporary_and_lead_with_pins(
+    tmp_path: Path,
+) -> None:
+    from local_operator.session.archived import set_archived
+    from local_operator.session.temporary import write_mark
+
+    pool = module.DesktopSessions(tmp_path)
+    kept = await pool.create(str(tmp_path))
+    pinned = await pool.create(str(tmp_path))
+    archived = await pool.create(str(tmp_path))
+    temporary = await pool.create(str(tmp_path))
+    removed = await pool.create(str(tmp_path))
+    await pool.close()
+    set_archived(tmp_path, archived, True)
+    assert write_mark(tmp_path, temporary, True, by="cli").ok
+    shutil.rmtree(tmp_path / "sessions" / removed)
+    assert set_pin(tmp_path, pinned, True) is True
+
+    listed = module.listed_facade_head_ids(tmp_path)
+    assert listed == (
+        pinned,
+        kept,
+    ), "pinned first, then the rest; deleted/archived/temporary skipped"
+
+
+async def test_store_derived_boot_head_follows_activity_order_not_birth_order(
+    tmp_path: Path,
+) -> None:
+    """The desktop sidebar head is read in activity order; boot must match it."""
+    from local_operator.session.creation import ensure_session_created_at
+
+    recently_active = "aaaaaaaaaaaa"
+    newer_but_idle = "bbbbbbbbbbbb"
+    for session_id, created, activity in (
+        (recently_active, 1_000.0, 5_000.0),
+        (newer_but_idle, 2_000.0, 3_000.0),
+    ):
+        directory = tmp_path / "sessions" / session_id
+        directory.mkdir(parents=True)
+        ensure_session_created_at(directory, created)
+        transcript = directory / "transcript.jsonl"
+        transcript.write_text("{}\n", encoding="utf-8")
+        os.utime(transcript, (activity, activity))
+
+    listed = module.listed_facade_head_ids(tmp_path)
+    assert listed == (
+        recently_active,
+        newer_but_idle,
+    ), "an old-created recently-active session leads the boot head"
+
+
+async def test_an_open_during_boot_prewarm_joins_the_single_flight_build(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(module, "WARM_FACADE_DELAY_S", 0.0)
+    seeder = module.DesktopSessions(tmp_path)
+    await seeder.create(str(tmp_path))
+    await seeder.create(str(tmp_path))
+    await seeder.close()
+    expected = module.listed_facade_head_ids(tmp_path)
+    assert len(expected) == 2
+    top = expected[0]
+
+    builds: list[str] = []
+    entered = asyncio.Event()
+    gate = asyncio.Event()
+
+    async def cold(session_id: str, *args: Any, **kwargs: Any) -> Any:
+        builds.append(session_id)
+        if session_id == top:
+            entered.set()
+            await gate.wait()
+        return _remote()
+
+    monkeypatch.setattr(module.AttachedSession, "cold", cold)
+    monkeypatch.setattr(module.DesktopSessionBridge, "_poll_attention", _idle_attention)
+    app = SimpleNamespace(
+        state=SimpleNamespace(config_manager=SimpleNamespace(config_dir=tmp_path), executors=None)
+    )
+    assert await routes.arm_boot_listed_facade_prewarm(app) == 2
+    pool = app.state.desktop_sessions
+    assert isinstance(pool, module.DesktopSessions)
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=2.0)
+        timing = module.OpenFrameTiming(0.0)
+
+        async def open_once() -> None:
+            async with pool.session(top, control_only=True, timing=timing) as opened:
+                assert opened.remote is not None
+
+        open_task = asyncio.create_task(open_once())
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert not open_task.done(), "the open joined the in-flight prewarm build"
+        assert builds == [top], "the open started a second facade build"
+
+        gate.set()
+        await asyncio.wait_for(open_task, timeout=2.0)
+        assert builds.count(top) == 1, "one build served the prewarm and the open"
+        assert timing.facade_s is not None
+        assert timing.facade_cold_open is False, "a prewarm join is not a cold open"
+    finally:
+        gate.set()
+        await pool.close()
+
+
+async def test_an_open_does_not_wait_behind_the_bounded_prewarm_list(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(module, "WARM_FACADE_DELAY_S", 0.0)
+    seeder = module.DesktopSessions(tmp_path)
+    await seeder.create(str(tmp_path))
+    await seeder.create(str(tmp_path))
+    await seeder.close()
+    expected = module.listed_facade_head_ids(tmp_path)
+    assert len(expected) == 2
+    top = expected[0]
+    looked_at = expected[1]
+
+    builds: list[str] = []
+    entered = asyncio.Event()
+    gate = asyncio.Event()
+
+    async def cold(session_id: str, *args: Any, **kwargs: Any) -> Any:
+        builds.append(session_id)
+        if session_id == top:
+            entered.set()
+            await gate.wait()
+        return _remote()
+
+    monkeypatch.setattr(module.AttachedSession, "cold", cold)
+    monkeypatch.setattr(module.DesktopSessionBridge, "_poll_attention", _idle_attention)
+    app = SimpleNamespace(
+        state=SimpleNamespace(config_manager=SimpleNamespace(config_dir=tmp_path), executors=None)
+    )
+    assert await routes.arm_boot_listed_facade_prewarm(app) == 2
+    pool = app.state.desktop_sessions
+    assert isinstance(pool, module.DesktopSessions)
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=2.0)
+        timing = module.OpenFrameTiming(0.0)
+        async with pool.session(looked_at, control_only=True, timing=timing) as opened:
+            assert opened.remote is not None
+        assert builds.count(looked_at) == 1, "the viewed session built exactly once"
+        assert timing.facade_s is not None
+    finally:
+        gate.set()
+        await pool.close()

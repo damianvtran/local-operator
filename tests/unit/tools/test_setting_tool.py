@@ -172,3 +172,130 @@ def test_a_broken_config_is_backed_up_and_the_write_lands_on_defaults(
 
     written = yaml.safe_load((config_home / "config.yml").read_text(encoding="utf-8"))
     assert written["values"]["language"] == "en"
+
+
+# A valid 1x1 PNG lets the store and the image sniffer run unmocked.
+_PIXEL = bytes.fromhex(
+    "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
+    "0000000d49444154789c626001000000ffff03000006000557bfabd4"
+    "0000000049454e44ae426082"
+)
+
+
+def _proposal(digest: str, **changes: Any) -> dict[str, Any]:
+    return {
+        "op": "propose",
+        "key": "desktop.background",
+        "value": {"attachment": digest, "target": "both", "opacity": 24, **changes},
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("target", "opacity"), [("sidebar", 0), ("chat", 100), ("newChat", 38), ("both", 22)]
+)
+async def test_background_proposal_is_a_pending_reference_only(
+    config_home: Path, target: str, opacity: int
+) -> None:
+    from local_operator.harness.types import Message, ToolContext
+    from local_operator.session.attachments import cache_media
+    from local_operator.session.transcript import Transcript
+
+    directory = config_home / "sessions" / "feedface0001"
+    transcript = Transcript(directory)
+    image = cache_media(
+        _PIXEL, "image/png", kind="image", source_url="https://example.invalid/image"
+    )
+    assert image is not None and image.attachment
+    await transcript.append_message(
+        Message(role="tool", tool_name="generate_image", content=[image])
+    )
+    args = _proposal(image.attachment, target=target, opacity=opacity)
+    tool = builtin.build_setting_tool()
+    assert tool.execute is not None
+    assert "propose" in tool.parameters["properties"]["op"]["enum"]
+    context = ToolContext(session_dir=str(directory), session_id=directory.name)
+    result = await tool.execute("t-bg", args, None, None, context)
+    assert not result.is_error, result
+    assert _payload(result) == {"status": "pending", "background": args["value"]}
+    assert result.details == {"key": args["key"], "background": args["value"]}
+    assert result.content[1].model_dump(exclude_defaults=True) == {
+        "attachment": image.attachment,
+        "content_type": "image/png",
+        "kind": "image",
+        "size_bytes": len(_PIXEL),
+        "width": 1,
+        "height": 1,
+    }
+    assert not (config_home / "config.yml").exists()
+
+
+@pytest.mark.asyncio
+async def test_proposal_cannot_grant_itself_access_to_another_sessions_image(
+    config_home: Path,
+) -> None:
+    from local_operator.harness.types import ToolContext
+    from local_operator.session.attachments import AttachmentStore, cache_media
+
+    directory = config_home / "sessions" / "feedface0002"
+    directory.mkdir(parents=True)
+    context = ToolContext(session_dir=str(directory), session_id=directory.name)
+    image = cache_media(_PIXEL, "image/png", kind="image")
+    assert image is not None and image.attachment
+    args = _proposal(image.attachment)
+    journal = directory / "transcript.jsonl"
+    # The caller can name ANY digest in arguments, prose or arbitrary metadata.
+    # None of these is a trusted image block.
+    journal.write_text(
+        json.dumps(
+            {
+                "type": "message",
+                "payload": {"role": "assistant", "tool_calls": [{"arguments": args}]},
+            }
+        )
+        + "\n"
+    )
+    assert (await builtin.execute_setting("p", args, context=context)).is_error
+    assert (await builtin.execute_setting("p", args)).is_error
+    # Older PNG uploads have no explicit type or mime on disk.
+    with journal.open("a") as stream:
+        stream.write(
+            json.dumps(
+                {
+                    "type": "message",
+                    "payload": {"role": "user", "content": [{"attachment": image.attachment}]},
+                }
+            )
+            + "\n"
+        )
+    assert not (await builtin.execute_setting("p", args, context=context)).is_error
+    AttachmentStore().path_for(image.attachment).write_bytes(b"changed")
+    assert (await builtin.execute_setting("p", args, context=context)).is_error
+    assert not (config_home / "config.yml").exists()
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"target": "all"},
+        {"opacity": True},
+        {"opacity": -1},
+        {"opacity": 101},
+        {"opacity": 3.5},
+        {"opacity": "20"},
+        {"attachment": "../photo.png"},
+        {"attachment": "https://example.invalid/picture.png"},
+        {"url": "file:///image"},
+    ],
+)
+def test_background_proposal_rejects_invalid_fields(config_home: Path, bad: dict[str, Any]) -> None:
+    result = _run(_proposal("a" * 32, **bad))
+    assert result.is_error
+    assert "invalid arguments" in result.content[0].text.lower()
+    assert not (config_home / "config.yml").exists()
+
+
+def test_proposals_and_registry_writes_are_disjoint(config_home: Path) -> None:
+    assert _run({"op": "propose", "key": "language", "value": "en"}).is_error
+    assert _run({**_proposal("a" * 32), "op": "set"}).is_error
+    assert not (config_home / "config.yml").exists()

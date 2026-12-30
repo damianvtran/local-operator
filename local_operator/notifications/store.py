@@ -738,6 +738,9 @@ class NotificationStore:
         conn.row_factory = sqlite3.Row
         try:
             conn.execute(f"PRAGMA busy_timeout={busy_ms}")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA temp_store=MEMORY")
+            conn.execute("PRAGMA cache_size=-4000")
             if key is not None and non_empty:
                 cached_version = _memo_get(_VERIFIED_WRITE_INODES, key)
                 if cached_version is not None:
@@ -1032,6 +1035,10 @@ class NotificationStore:
         conn.row_factory = sqlite3.Row
         try:
             conn.execute(f"PRAGMA busy_timeout={timeout_ms}")
+            conn.execute("PRAGMA query_only=ON")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA temp_store=MEMORY")
+            conn.execute("PRAGMA cache_size=-4000")
             cached_version = _memo_get(_VERIFIED_READ_INODES, key)
             if cached_version is not None:
                 current_version = int(conn.execute("PRAGMA schema_version").fetchone()[0])

@@ -39,9 +39,16 @@ import math
 import re
 import unicodedata
 from bisect import bisect_left, bisect_right
+
+# ``Mapping``/``Sequence``/``Iterable`` come from ``collections.abc``, not
+# ``typing``: every ``isinstance(..., Mapping)`` check below then takes the C
+# ABC path instead of ``typing``'s Python-level ``__instancecheck__`` shim,
+# which on the condensed read path (thousands of checks per page) measured
+# ~10% of the read's CPU.
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
-from typing import Any, Callable, Iterable, Literal, Mapping, Sequence
+from typing import Any, Callable, Literal
 
 # ---------------------------------------------------------------------------
 # Constants mirroring desktop model sources
@@ -333,6 +340,8 @@ class CondenseRecord:
     # True for non-error queued local or relayed `tool(name="ask")` calls that
     # anchor inline ask cards/responses and must split collapsed tool groups.
     is_queued_ask: bool = False
+    # A folded thumbnail cannot carry the desktop's explicit apply action.
+    is_background_proposal: bool = False
     # Custom / notice / receipt fields
     custom_type: str = ""
     level: str = "info"  # info | warning | error
@@ -1326,7 +1335,7 @@ def stays_visible_while_collapsed(record: CondenseRecord) -> bool:
         return True
     if record.kind == "custom" and record.monitor_alert:
         return True
-    if record.kind == "tool" and record.is_queued_ask:
+    if record.kind == "tool" and (record.is_queued_ask or record.is_background_proposal):
         return True
     return is_terminal_marker(record)
 
@@ -1389,7 +1398,7 @@ def owns_material_artifact(record: CondenseRecord) -> bool:
 
 
 def is_trace_foldable(record: CondenseRecord) -> bool:
-    if record.kind != "tool":
+    if record.kind != "tool" or record.is_background_proposal:
         return False
     if (
         is_music_gen_tool(record.tool_name) or is_video_gen_tool(record.tool_name)
@@ -3644,6 +3653,29 @@ def collapse_plan(
 # ---------------------------------------------------------------------------
 
 
+def _has_background_proposal(details: Mapping[str, Any], refs: Sequence[MediaRef]) -> bool:
+    """Mirror desktop backgroundProposal on a settled, successful setting result.
+
+    Keep the same row available on reopen as on live delivery. Only the typed
+    receipt paired with its own image carries a review action. Looking at the
+    call arguments, caption, or an unrelated image would unfold ordinary tools.
+    """
+    proposal = details.get("background")
+    if details.get("key") != "desktop.background" or not isinstance(proposal, Mapping):
+        return False
+    digest = proposal.get("attachment")
+    opacity = _int_or_none(proposal.get("opacity"))
+    if (
+        not isinstance(digest, str)
+        or not re.fullmatch(r"[a-f0-9]{32}", digest)
+        or proposal.get("target") not in ("sidebar", "newChat", "chat", "both")
+        or opacity is None
+        or not 0 <= opacity <= 100
+    ):
+        return False
+    return any(ref.kind == "image" and ref.attachment == digest and not ref.data for ref in refs)
+
+
 def _is_ask_gate_divert_details(details: Any) -> bool:
     if not isinstance(details, Mapping):
         return False
@@ -4177,6 +4209,12 @@ def _durable_record_body_from_entry(
             is_video_job=is_video_job,
             is_image_gen=is_image_gen_tool(tool_name),
             is_queued_ask=is_queued_ask,
+            is_background_proposal=(
+                tool_name == "setting"
+                and not is_error
+                and not interrupted
+                and _has_background_proposal(details_map, refs)
+            ),
             has_video_receipt=has_video_receipt,
             has_media=bool(refs),
             has_inline_media=has_inline,

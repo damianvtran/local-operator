@@ -104,6 +104,7 @@ from local_operator.computer_use.protocol import (
     ObserveFormat,
     ObserveMode,
     OcrBlock,
+    PermissionName,
     RecordScope,
     Rect,
     ScrollAction,
@@ -113,6 +114,7 @@ from local_operator.computer_use.protocol import (
     TripleClickAction,
     WaitAction,
     apply_tree_diff,
+    format_permissions,
     has_forbidden_app_id_chars,
     remap_action_for_host_space,
     unwrap_stream_frame,
@@ -314,7 +316,7 @@ class ComputerParams(BaseModel):
         description="Inline post-action screenshot.",
     )
     # Permissions guide
-    permission: Literal["accessibility", "screen_recording", "microphone", "input"] | None = Field(
+    permission: PermissionName | None = Field(
         default=None, description="Permission name (permissions_guide)."
     )
     # Worker orchestration & narrowing scope fields
@@ -2713,9 +2715,7 @@ async def _op_status(oc: _OpContext) -> ToolResult:
         pointer_note = ""
     summary = (
         f"Computer host ready ({status.platform}/{status.arch} v{status.app_version}); "
-        f"permissions: accessibility={perms.accessibility}, "
-        f"screen_recording={perms.screen_recording}, "
-        f"microphone={perms.microphone}, input={perms.input}; "
+        f"permissions: {format_permissions(perms)}; "
         f"frontmost={status.frontmost_app_id or 'none'}; "
         f"capture_tier={status.capture_tier}; "
         f"background_ax={'background_ax' in status.capabilities}; "
@@ -6184,13 +6184,13 @@ def _computer_host_unavailable_result(
     The tool stays advertised even without a staged binary, so the call carries
     the setup guidance instead of vanishing from the inventory.
     """
-    from local_operator.computer_use.backend import default_staged_companion_path
+    from local_operator.computer_use.backend import discover_companion_path
 
     setup: dict[str, Any] = {
         "kind": "computer_companion_unavailable",
         "operation": params.op,
         "error": message,
-        "staged_path": str(default_staged_companion_path()),
+        "staged_path": str(discover_companion_path()),
         "start_command": "lop computer start",
         "status_command": "lop computer status",
         "install_hint": (

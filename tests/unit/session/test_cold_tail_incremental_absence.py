@@ -84,15 +84,24 @@ def _key(directory: Path) -> replay_cache.ReplayKey:
 
 @pytest.fixture
 def scans(monkeypatch: pytest.MonkeyPatch) -> list[tuple[int, int]]:
-    """Every ``(start, end)`` range the absence scan was asked to read."""
+    """Every ``(start, end)`` range the absence scans were asked to read.
+
+    Both directions count: the early probe in ``read_cold_tail`` proves the
+    still-missing spellings with ``_spellings_absent_backward`` (walking from
+    the tail down), the post-loop proof with the forward ``_spellings_absent``.
+    A probe that proved absence makes the post-loop call a zero-width range.
+    """
     seen: list[tuple[int, int]] = []
-    real = transcript_module._spellings_absent
+    for name in ("_spellings_absent", "_spellings_absent_backward"):
+        real = getattr(transcript_module, name)
 
-    def counting(handle: Any, start: int, end: int, needles: Any, **kw: Any) -> bool:
-        seen.append((start, end))
-        return real(handle, start, end, needles, **kw)
+        def counting(
+            handle: Any, start: int, end: int, needles: Any, _real: Any = real, **kw: Any
+        ) -> bool:
+            seen.append((start, end))
+            return _real(handle, start, end, needles, **kw)
 
-    monkeypatch.setattr(transcript_module, "_spellings_absent", counting)
+        monkeypatch.setattr(transcript_module, name, counting)
     return seen
 
 

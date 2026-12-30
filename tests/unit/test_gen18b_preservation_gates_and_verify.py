@@ -1331,7 +1331,7 @@ class TestPillar2CStep235PostMutationVerify:
 
         def reply_fire(req: ChatRequest) -> list[Any]:
             nonlocal step1, seen_pmv_prompt
-            if req.purpose == "evidence_audit":
+            if req.purpose == "completion_audit":
                 return _usage_text_turn(repair_verdict_json)
             step1 += 1
             if step1 <= 10:
@@ -1386,7 +1386,7 @@ class TestPillar2CStep235PostMutationVerify:
 
         def reply_verified(req: ChatRequest) -> list[Any]:
             nonlocal step2
-            if req.purpose == "evidence_audit":
+            if req.purpose == "completion_audit":
                 return _usage_text_turn('{"verdict":"PASS","gaps":[]}')
             step2 += 1
             if step2 <= 9:
@@ -1508,7 +1508,7 @@ class TestPillar2CStep235PostMutationVerify:
 
         def reply_stack(req: ChatRequest) -> list[Any]:
             nonlocal st_s
-            if req.purpose == "evidence_audit":
+            if req.purpose == "completion_audit":
                 return _usage_text_turn('{"verdict":"PASS","gaps":[]}')
             st_s += 1
             if st_s <= 10:
@@ -1789,7 +1789,7 @@ class TestPillar2CStep235PostMutationVerify:
 
             def reply_ok(req: ChatRequest, cmd: str = verify_cmd, i: int = idx) -> list[Any]:
                 nonlocal step
-                if req.purpose == "evidence_audit":
+                if req.purpose == "completion_audit":
                     return _usage_text_turn('{"verdict":"PASS","gaps":[]}')
                 step += 1
                 if step <= 9:
@@ -1851,7 +1851,7 @@ class TestPillar2CStep235PostMutationVerify:
 
         def reply_mut(req: ChatRequest) -> list[Any]:
             nonlocal step_m
-            if req.purpose == "evidence_audit":
+            if req.purpose == "completion_audit":
                 return _usage_text_turn(
                     '{"verdict":"VERIFY","gaps":[{"requirement":"Verify app.py after redirect",'
                     '"status":"UNVERIFIED","evidence":"app.py was overwritten via bash redirect '
@@ -1926,7 +1926,7 @@ class TestPillar2CStep235PostMutationVerify:
         seen_tool_results: list[str] = []
 
         def respond(req: ChatRequest) -> list[Any]:
-            if req.purpose == "evidence_audit":
+            if req.purpose == "completion_audit":
                 return _usage_text_turn(
                     '{"verdict":"REPAIR","gaps":[{"requirement":"Verify deliverable_12.txt",'
                     '"status":"CONTRADICTED","evidence":"deliverable_12.txt was never read '

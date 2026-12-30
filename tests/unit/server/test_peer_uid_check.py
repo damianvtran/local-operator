@@ -2,7 +2,8 @@
 
 What these pin, and why each matters:
 
-* the per-connection decision (same user admitted, foreign refused, root only
+* the per-connection decision (same user admitted, foreign refused with 403,
+  unknown owner refused with retryable 503 ``peer_uid_unknown``, root only
   where the kernel can attribute it, error -> one retry -> refuse) with injected
   lookups, so every branch runs on every OS, plus the flood/burst properties
   (hint lane ahead of slow scans, slot waiting, abandoned scans stopped);
@@ -26,6 +27,7 @@ import concurrent.futures
 import gc
 import http.client
 import ipaddress
+import json
 import logging
 import os
 import socket
@@ -109,6 +111,33 @@ def test_refusal_log_is_rate_limited_per_uid(caplog: pytest.LogCaptureFixture) -
     assert sum("refused a loopback connection" in r.message for r in caplog.records) == 1
 
 
+def test_suppressed_refusals_are_counted_in_the_next_log_line(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.WARNING, logger=LOGGER)
+    gate = _enforcing(FakeLookup(MY_UID + 1000))
+    key = str(MY_UID + 1000)
+
+    def lines() -> list[str]:
+        return [r.message for r in caplog.records if "refused a loopback connection" in r.message]
+
+    for _ in range(4):  # one logged, three suppressed inside the interval
+        assert not _check(gate).admit
+    assert len(lines()) == 1 and "suppressed" not in lines()[0]
+
+    gate._last_logged[key] = time.monotonic() - pc.REFUSAL_LOG_INTERVAL_S
+    assert not _check(gate).admit
+    assert len(lines()) == 2
+    assert "3 repeats suppressed since the last line" in lines()[1], lines()[1]
+
+    # The counter resets once reported: a single suppressed repeat is singular.
+    assert not _check(gate).admit
+    gate._last_logged[key] = time.monotonic() - pc.REFUSAL_LOG_INTERVAL_S
+    assert not _check(gate).admit
+    assert len(lines()) == 3
+    assert "1 repeat suppressed since the last line" in lines()[2], lines()[2]
+
+
 def test_root_is_admitted_only_where_the_mechanism_can_see_root() -> None:
     # Linux: uid 0 is positively attributed and admitted (manager decision 1).
     assert _check(_enforcing(FakeLookup(0, admits_root=True))).admit
@@ -121,11 +150,21 @@ def test_overflow_uid_is_refused() -> None:
     assert not _check(_enforcing(FakeLookup(65534, admits_root=True))).admit
 
 
-def test_not_found_is_rescanned_once_then_refused() -> None:
+def test_not_found_is_rescanned_once_then_refused_with_retryable_503(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Unknown owner: still refused, never admitted, but 503 + peer_uid_unknown
+    so a fresh same-user socket whose owner row is not there yet can retry."""
+    caplog.set_level(logging.WARNING, logger=LOGGER)
     lookup = FakeLookup(None)
     decision = _check(_enforcing(lookup))
-    assert decision.response.startswith(b"HTTP/1.1 403 ")
-    assert len(lookup.calls) == 2
+    assert not decision.admit
+    assert decision.response.startswith(b"HTTP/1.1 503 "), decision.response
+    assert b"peer_uid_unknown" in decision.response
+    assert b"not this daemon's OS user" not in decision.response
+    assert len(lookup.calls) == 3
+    assert f"not owned by uid {MY_UID}" in caplog.text
+    assert "peer_uid_unknown" in caplog.text
 
 
 def test_not_found_then_found_on_rescan_is_admitted() -> None:
@@ -133,13 +172,85 @@ def test_not_found_then_found_on_rescan_is_admitted() -> None:
     assert _check(_enforcing(lookup)).admit
 
 
-def test_error_is_retried_once_then_refused_with_503(caplog: pytest.LogCaptureFixture) -> None:
+def test_a_client_that_already_closed_is_not_found_without_a_rescan_or_a_refusal_log(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A scan of live sockets can only say "not found" for a socket that has
+    gone, which is not evidence about an OS user. Live (2026-12-28): 20 of 26
+    refusal lines were the desktop's aborted fetches, each also paying full
+    walks while holding scan slots."""
+    caplog.set_level(logging.WARNING, logger=LOGGER)
+    lookup = FakeLookup(None)
+    decision = asyncio.run(
+        _enforcing(lookup).check(
+            _ep("127.0.0.1", 50000), _ep("127.0.0.1", 1111), peer_gone=lambda: True
+        )
+    )
+    assert not decision.admit, "closed quietly, never admitted"
+    assert decision.response == b"", "nothing to answer on a socket the client closed"
+    assert len(lookup.calls) == 0, "already-closed client skips even the first full scan"
+    assert "refused" not in caplog.text
+
+
+def test_a_connected_client_is_still_refused_after_the_rescan() -> None:
+    lookup = FakeLookup(None)
+    decision = asyncio.run(
+        _enforcing(lookup).check(
+            _ep("127.0.0.1", 50000), _ep("127.0.0.1", 1111), peer_gone=lambda: False
+        )
+    )
+    assert decision.response.startswith(b"HTTP/1.1 503 ")
+    assert b"peer_uid_unknown" in decision.response
+    assert len(lookup.calls) == 3, "the bounded 2-step rescan still happens for a live client"
+
+
+def test_a_client_that_closes_during_the_rescan_pause_is_closed_quietly(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.WARNING, logger=LOGGER)
+    gone = False
+
+    def lookup_fn() -> int | None:
+        nonlocal gone
+        # Alive for the first scan, then closes before/during the rescan.
+        if len(lookup.calls) == 2:
+            gone = True
+        return None
+
+    lookup = FakeLookup(lookup_fn, lookup_fn)
+    decision = asyncio.run(
+        _enforcing(lookup).check(
+            _ep("127.0.0.1", 50000),
+            _ep("127.0.0.1", 1111),
+            peer_gone=lambda: gone,
+        )
+    )
+    assert not decision.admit and decision.response == b""
+    assert len(lookup.calls) == 2
+    assert "refused" not in caplog.text
+
+
+def test_error_is_retried_then_refused_with_503(caplog: pytest.LogCaptureFixture) -> None:
+    """Fail-closed after a bounded number of attempts: a transient fault delays
+    the 503 (the live 2026-12-28 starved window lasted seconds), never admits."""
     caplog.set_level(logging.WARNING, logger=LOGGER)
     lookup = FakeLookup(OSError("boom"))
     decision = _check(_enforcing(lookup))
     assert decision.response.startswith(b"HTTP/1.1 503 ")
-    assert len(lookup.calls) == 2, "exactly ONE immediate retry"
-    assert "lookup error after one retry: OSError: boom" in caplog.text
+    assert len(lookup.calls) == pc.LOOKUP_ERROR_ATTEMPTS >= 3, "bounded retries, then refuse"
+    assert "lookup error after 3 attempts: OSError: boom" in caplog.text
+
+
+def test_two_transient_errors_then_success_is_admitted_without_a_refusal_log(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Two starved attempts are still admitted on the third -- and never by
+    failing open: the answer is the lookup's own."""
+    caplog.set_level(logging.WARNING, logger=LOGGER)
+    lookup = FakeLookup(OSError("starved"), OSError("starved"), MY_UID)
+    assert _check(_enforcing(lookup)).admit
+    assert len(lookup.calls) == 3
+    assert "refused" not in caplog.text
 
 
 def test_error_then_success_on_retry_is_admitted_without_a_refusal_log(
@@ -390,6 +501,98 @@ def test_timed_out_scans_are_stopped_and_release_their_slots(
 # --------------------------------------------------------------------------
 
 
+class ProgressingBatchLookup:
+    """A batched walk that is slow in total but ticks between its steps.
+
+    Like ``MacLibprocLookup.owner_uids``: one walk answers every pair in the
+    pass, and it polls ``should_stop`` as it walks, so each call is a sign of
+    progress.
+    """
+
+    mechanism = "fake"
+    admits_root = False
+    stoppable = True
+
+    def __init__(self, walk_s: float, answer: int | None = MY_UID) -> None:
+        self.walk_s, self.answer = walk_s, answer
+        self.passes: list[int] = []
+        self.ticks = 0
+        self.abandoned = 0
+
+    def owner_uids(
+        self,
+        pairs: list[tuple[pc.Endpoint, pc.Endpoint]],
+        should_stop: Callable[[], bool] | None = None,
+    ) -> list[int | None]:
+        self.passes.append(len(pairs))
+        deadline = time.monotonic() + self.walk_s
+        while time.monotonic() < deadline:
+            time.sleep(0.01)
+            if should_stop is not None and should_stop():
+                self.abandoned += 1
+                raise pc.LookupAbandoned("stop")
+            self.ticks += 1
+        return [self.answer] * len(pairs)
+
+    def owner_uid(self, client: pc.Endpoint, server: pc.Endpoint) -> int | None:  # pragma: no cover
+        raise AssertionError("the gate must use the batched walk when it is offered")
+
+
+class PortBatchLookup:
+    """A batched walk whose answer is per client port (mine / another uid)."""
+
+    mechanism = "fake"
+    admits_root = False
+    stoppable = True
+
+    def __init__(self, foreign: set[int] | None = None, walk_s: float = 0.01) -> None:
+        self.foreign = foreign or set()
+        self.walk_s = walk_s
+        self.passes: list[list[int]] = []
+
+    def owner_uids(
+        self,
+        pairs: list[tuple[pc.Endpoint, pc.Endpoint]],
+        should_stop: Callable[[], bool] | None = None,
+    ) -> list[int | None]:
+        self.passes.append([client[1] for client, _ in pairs])
+        time.sleep(self.walk_s)
+        if should_stop is not None and should_stop():
+            raise pc.LookupAbandoned("stop")
+        return [MY_UID + 1000 if client[1] in self.foreign else MY_UID for client, _ in pairs]
+
+    def owner_uid(self, client: pc.Endpoint, server: pc.Endpoint) -> int | None:  # pragma: no cover
+        raise AssertionError("the gate must use the batched walk when it is offered")
+
+
+def test_a_cold_burst_after_a_restart_is_answered_by_one_walk(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The live 2026-12-28 refusal: a restarted daemon has no hint pids, so a
+    ~15-connection reconnect burst paid one full walk per connection on two
+    workers and the tail outlived the desktop's 2 s probe budget (503 at
+    02:04:37, 2.7 s after the reload). One pass answers the whole burst."""
+    monkeypatch.setattr(pc, "LOOKUP_TIMEOUT_S", 0.25)
+    lookup = ProgressingBatchLookup(walk_s=0.05)
+    started = time.monotonic()
+    decisions = asyncio.run(_gather_checks(_enforcing(lookup), range(50000, 50020)))
+    elapsed = time.monotonic() - started
+    assert [d.admit for d in decisions] == [True] * 20
+    assert lookup.passes == [20], lookup.passes  # ONE walk for all 20
+    assert lookup.abandoned == 0
+    # One walk per connection on two workers is 10 x 0.05 s of wall time at best.
+    assert elapsed < 0.5, elapsed
+
+
+def test_a_foreign_owner_in_the_same_batch_is_still_refused() -> None:
+    """Batching changes the cost, not the verdict: each pair gets its own answer."""
+    lookup = PortBatchLookup(foreign={50001})
+    decisions = asyncio.run(_gather_checks(_enforcing(lookup), range(50000, 50003)))
+    assert [d.admit for d in decisions] == [True, False, True]
+    assert decisions[1].response.startswith(b"HTTP/1.1 403 ")
+    assert len(lookup.passes) == 1, "every verdict came from the same walk"
+
+
 class ProgressingLookup:
     """A stoppable scan that is slow in total but ticks between its steps.
 
@@ -483,27 +686,38 @@ def test_a_lookup_that_never_ends_is_stopped_by_the_deadline_ceiling(
     assert lookup.abandoned >= 1, "the ceiling must also stop the scan"
 
 
-def test_connections_queued_behind_the_two_workers_are_not_refused(
+def test_pairs_queued_for_the_next_pass_are_not_refused(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """M1 (round 1): waiting for a worker is not "no progress".
+    """M1 (round 1), now batched: waiting for a walk is still not "no progress".
 
-    Six concurrent same-user connections on the 2-worker executor: the last two
-    wait two whole scans for a worker, far longer than ``LOOKUP_TIMEOUT_S``
-    while their own job has not even started. The lane IS walking (the two
-    running scans tick), so the wait must not burn their budget -- before the
-    fix 2 of 6 got 503 with no scan of theirs ever run.
+    Connection 1 starts a pass that walks for two budgets while ticking; the
+    other five arrive while it runs and wait for the NEXT pass -- longer than
+    ``LOOKUP_TIMEOUT_S`` before their own walk starts. The lane IS walking, so
+    that wait must not burn their budget.
     """
     monkeypatch.setattr(pc, "LOOKUP_TIMEOUT_S", 0.25)
-    per_scan_s = 0.5  # two budgets: one scan must outlast the budget while ticking
-    lookup = ProgressingLookup(total_s=per_scan_s, answer=MY_UID)
-    started = time.monotonic()
-    decisions = asyncio.run(_gather_checks(_enforcing(lookup), range(50000, 50006)))
-    elapsed = time.monotonic() - started
+    walk_s = 0.5  # two budgets: one walk must outlast the budget while ticking
+    lookup = ProgressingBatchLookup(walk_s=walk_s)
+    gate = _enforcing(lookup)
+    server = _ep("127.0.0.1", 1111)
+
+    async def scenario() -> tuple[list[pc.Decision], float]:
+        started = time.monotonic()
+        first = asyncio.ensure_future(gate.check(_ep("127.0.0.1", 50000), server))
+        await asyncio.sleep(0.05)  # a pass is walking: the rest queue for the next
+        rest = asyncio.ensure_future(_gather_checks(gate, range(50001, 50006)))
+        decisions = list(await rest)
+        decisions.insert(0, await first)
+        return decisions, time.monotonic() - started
+
+    decisions, elapsed = asyncio.run(scenario())
     assert [d.admit for d in decisions] == [True] * 6, [d.response[:24] for d in decisions]
     assert lookup.abandoned == 0
-    # 3 waves of 2 workers: the queued two necessarily waited out two scans.
-    assert elapsed >= per_scan_s * 2, elapsed
+    # One pass for the first connection, ONE pass for the five that queued.
+    assert lookup.passes == [1, 5], lookup.passes
+    # The five necessarily waited out the whole first walk.
+    assert elapsed >= walk_s, elapsed
 
 
 def test_an_abandoned_scan_leaves_no_unretrieved_future_exception(
@@ -795,6 +1009,23 @@ def test_proc_finder_ignores_orphaned_tcp6_fin_wait2_and_time_wait_rows() -> Non
         assert pc.find_uid_in_proc_net("\n".join([_HEADER, orphan, live]), client, server) == 1001
 
 
+def test_linux_lookup_batch_resolves_from_one_read(tmp_path: Path) -> None:
+    tcp, tcp6 = tmp_path / "tcp", tmp_path / "tcp6"
+    tcp.write_text(
+        "\n".join([_HEADER, _proc_row(("127.0.0.1", 50001), ("127.0.0.1", 1111), 7)]) + "\n"
+    )
+    tcp6.write_text("\n".join([_HEADER, _proc_row(("::1", 50002), ("::1", 1111), 1001)]) + "\n")
+    lookup = pc.LinuxProcNetLookup((str(tcp), str(tcp6)))
+    pairs = [
+        (_ep("127.0.0.1", 50001), _ep("127.0.0.1", 1111)),
+        (_ep("::1", 50002), _ep("::1", 1111)),
+        (_ep("127.0.0.1", 9), _ep("127.0.0.1", 1111)),
+    ]
+    assert lookup.owner_uids(pairs) == [7, 1001, None]
+    with pytest.raises(pc.LookupAbandoned):
+        lookup.owner_uids(pairs, should_stop=lambda: True)
+
+
 def test_linux_lookup_rereads_its_preopened_tables(tmp_path: Path) -> None:
     tcp, tcp6 = tmp_path / "tcp", tmp_path / "tcp6"
     tcp.write_text(_HEADER + "\n")
@@ -1072,6 +1303,47 @@ def test_lookup_error_answers_503_and_never_reaches_the_app(serve: Callable[...,
     assert app.calls == 0
 
 
+def test_a_client_that_closed_before_the_verdict_is_closed_quietly(
+    serve: Callable[..., int], caplog: pytest.LogCaptureFixture
+) -> None:
+    """Real path: connect and abort (the desktop's aborted fetch), then let the
+    lookup answer. Nothing is logged as a refusal, nothing is rescanned, and
+    the request is never read or dispatched."""
+    caplog.set_level(logging.WARNING, logger=LOGGER)
+    app = SpyApp()
+    lookup = FakeLookup(lambda: time.sleep(0.05) or None)
+    gate = _enforcing(lookup)
+    port = serve(app, pc.make_gated_protocol(_base_protocol(), _gate_source(gate)))
+    sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+    sock.close()  # FIN sent: the client is gone before its verdict
+    deadline = time.monotonic() + 0.3
+    while not lookup.calls and time.monotonic() < deadline:
+        time.sleep(0.01)
+    deadline = time.monotonic() + 5
+    while gate._live_full_scans and time.monotonic() < deadline:
+        time.sleep(0.01)
+    time.sleep(pc.NOT_FOUND_RESCAN_S * 5)  # a rescan would have happened by now
+    assert app.calls == 0
+    assert len(lookup.calls) <= 1, "no rescan (and 0 scans if caught early) for a closed client"
+    assert "refused a loopback connection" not in caplog.text
+
+
+def test_a_live_client_that_is_not_found_is_still_refused_after_the_rescan(
+    serve: Callable[..., int],
+) -> None:
+    """The quiet close must not swallow a live client's refusal (probe = EAGAIN).
+
+    An unattributed owner is refused with the retryable 503 `peer_uid_unknown`,
+    distinct from a resolved foreign uid's hard 403."""
+    app, lookup = SpyApp(), FakeLookup(None)
+    port = serve(app, pc.make_gated_protocol(_base_protocol(), _gate_source(_enforcing(lookup))))
+    status, body = _get(port)
+    assert status == 503 and b"peer_uid_unknown" in body, (status, body)
+    assert b"not this daemon's OS user" not in body
+    assert app.calls == 0
+    assert len(lookup.calls) == 3, "a client that is there still gets the bounded 2-step rescan"
+
+
 def test_keep_alive_requests_share_one_lookup(serve: Callable[..., int]) -> None:
     app, lookup = SpyApp(), FakeLookup(MY_UID)
     port = serve(app, pc.make_gated_protocol(_base_protocol(), _gate_source(_enforcing(lookup))))
@@ -1181,6 +1453,26 @@ def test_native_lookup_resolves_a_child_connection_to_our_uid(
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS libproc hint lane")
+def test_macos_batch_scan_answers_every_pair_in_one_walk(
+    child_connection: tuple[pc.Endpoint, pc.Endpoint],
+) -> None:
+    """The cold-burst primitive on the real mechanism: one walk, per-pair answers."""
+    lookup = pc.MacLibprocLookup()
+    client, server = child_connection
+    stranger = (client[0], 0)  # port 0 is never a client port
+    assert lookup.owner_uids([(stranger, server), (client, server)]) == [None, MY_UID]
+    # A hit is remembered for the hint lane, so the rest of the burst is cheap.
+    assert lookup.hinted_owner_uid(client, server) == MY_UID
+    ticks: list[int] = []
+    assert lookup.owner_uids(
+        [(stranger, server)], should_stop=lambda: ticks.append(1) or False
+    ) == [None]
+    assert ticks, "the batch walk must tick while it walks"
+    with pytest.raises(pc.LookupAbandoned):
+        lookup.owner_uids([(stranger, server)], should_stop=lambda: True)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS libproc hint lane")
 def test_macos_hint_lane_answers_only_recent_owners(
     child_connection: tuple[pc.Endpoint, pc.Endpoint],
 ) -> None:
@@ -1204,6 +1496,52 @@ def test_macos_hint_lane_answers_only_recent_owners(
     # A caller that already gave up stops the full scan before any pid.
     with pytest.raises(pc.LookupAbandoned):
         lookup.owner_uid((client[0], 0), server, should_stop=lambda: True)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS libproc hint store")
+def test_hint_pids_survive_a_restart(
+    child_connection: tuple[pc.Endpoint, pc.Endpoint], tmp_path: Path
+) -> None:
+    """A restarted daemon starts with what the previous one learned, so the
+    first reconnect after a restart is a hint-lane hit instead of a cold walk
+    of every same-uid pid (the walk that cost 150-1600 ms at load 68-82)."""
+    store = tmp_path / "cache" / pc.HINTS_STORE_FILENAME
+    client, server = child_connection
+    first = pc.MacLibprocLookup(hints_store=store)
+    assert first.owner_uid(client, server) == MY_UID
+    assert store.stat().st_mode & 0o077 == 0, "the store is private to this user"
+
+    restarted = pc.MacLibprocLookup(hints_store=store)
+    assert restarted.hinted_owner_uid(client, server) == MY_UID, "learned before the restart"
+
+    def no_walk() -> list[int]:  # pragma: no cover - a walk here is the failure
+        raise AssertionError("a restarted daemon must not walk all same-uid pids for this")
+
+    restarted._list_pids = no_walk  # type: ignore[method-assign]
+    assert restarted.owner_uids([(client, server)]) == [MY_UID]
+    # A pid that is in the store is still only a candidate: it admits nothing
+    # for a connection it does not own.
+    assert restarted.hinted_owner_uid((client[0], 0), server) is None
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS libproc hint store")
+def test_hint_store_ignores_corrupt_foreign_or_junk_entries(tmp_path: Path) -> None:
+    store = tmp_path / pc.HINTS_STORE_FILENAME
+    store.write_text("{not json", encoding="utf-8")
+    assert not pc.MacLibprocLookup(hints_store=store)._hints
+    store.write_text(
+        json.dumps({"version": 1, "uid": MY_UID + 1, "pids": [1, 2]}), encoding="utf-8"
+    )
+    assert not pc.MacLibprocLookup(hints_store=store)._hints, "another user's file is ignored"
+    live_pid = os.getpid()
+    dead_pid = 999_999_999
+    store.write_text(
+        json.dumps(
+            {"version": 1, "uid": MY_UID, "pids": [0, -3, True, "7", dead_pid, live_pid, live_pid]}
+        ),
+        encoding="utf-8",
+    )
+    assert list(pc.MacLibprocLookup(hints_store=store)._hints) == [live_pid]
 
 
 @pytest.mark.skipif(not NATIVE, reason="native mechanism is macOS/Linux only")

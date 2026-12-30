@@ -14,9 +14,20 @@ shutdown:
 * ``interactive`` (``lop-io-fast``): foreground HTTP handlers only.
 * ``background`` (``lop-io-bg``): periodic pollers and deferred boot warmups.
 * ``snapshot`` (``lop-io-snap``): heavy transcript/history snapshot reads.
+* ``meta`` (``lop-io-meta``): small cold-open metadata reads (session locate,
+  facade birth selection, fork instant, tail-live flag) that sit on the
+  first-frame path of every open; isolated from heavy parses so a busy
+  snapshot pool never queues an open behind another session's page build.
 * ``health`` (``lop-io-health``): the single-flight install identity read.
+* ``buildwatch`` (``lop-io-buildwatch``): dedicated 1-worker pool for
+  ``server/retire.py``'s ``OffLoopBuildRead`` disk probes, isolated from both
+  ``lop-io-default`` and ``health`` so a stalled build probe cannot block
+  ``/health`` and saturated fallback workers cannot time out buildwatch.
 * ``search`` (``lop-io-search``): conversation store search, isolated from
   interactive sidebar/history reads so search storms never starve them.
+* ``mesh`` (``lop-io-mesh``): blocking mesh relay control-socket calls and peer
+  listing fan-outs, isolated from interactive/background/default pools so a slow
+  or black-holed peer relay cannot stall sidebar, health, or warmup traffic.
 
 Standalone unit tests that construct routers or helper objects without running
 the full ``lifespan`` pass ``None`` (or an app without ``state.executors``) and
@@ -39,7 +50,10 @@ _T = TypeVar("_T")
 
 
 def _default_interactive_workers() -> int:
-    return min(16, max(8, os.cpu_count() or 4))
+    # Right-sized for CPython's single GIL: 4-6 interactive workers give enough
+    # overlap for SQLite and filesystem I/O without building a 14-thread GIL
+    # convoy on multi-core Macs.
+    return min(6, max(4, (os.cpu_count() or 4) // 2))
 
 
 class ServerExecutors:
@@ -49,9 +63,27 @@ class ServerExecutors:
         self,
         *,
         interactive_workers: int | None = None,
+        # Concurrent cold session opens fan out bounded optional reads
+        # (``AttentionStore.state``, ``index_read_model.summary``) and
+        # ``_OpeningHistoryCut.invalidated`` onto ``background``; 4 workers
+        # ensure two stalled/abandoned reads cannot starve concurrent first
+        # frames.
         background_workers: int = 4,
-        snapshot_workers: int = 2,
+        # One snapshot() open fans out short off-loop reads (history, attention,
+        # cold asks, stored title) plus frame encoding; 4 workers still prevent
+        # self-queueing while halving GIL contention vs 8.
+        snapshot_workers: int = 4,
+        # Cold-open metadata (session locate, birth selection, fork instant,
+        # tail-live flag) is milliseconds of marker/stat work on the first-frame
+        # path of EVERY open. It used to share ``snapshot`` with whole-journal
+        # parses and page builds, so one busy session could queue another
+        # session's open behind seconds of work (live v0.135.12 at host load
+        # ~600: locate_ms 16,267.8 while snapshot workers were saturated). Its
+        # own small lane, sized for concurrent opens, keeps those reads off
+        # both the loop and the heavy parse queue.
+        meta_workers: int = 4,
         search_workers: int = 2,
+        mesh_workers: int = 2,
     ) -> None:
         interactive_count = (
             _default_interactive_workers()
@@ -60,7 +92,9 @@ class ServerExecutors:
         )
         background_count = max(1, int(background_workers))
         snapshot_count = max(1, int(snapshot_workers))
+        meta_count = max(1, int(meta_workers))
         search_count = max(1, int(search_workers))
+        mesh_count = max(1, int(mesh_workers))
 
         self.interactive = ThreadPoolExecutor(
             max_workers=interactive_count,
@@ -74,12 +108,22 @@ class ServerExecutors:
             max_workers=snapshot_count,
             thread_name_prefix="lop-io-snap",
         )
+        self.meta = ThreadPoolExecutor(
+            max_workers=meta_count,
+            thread_name_prefix="lop-io-meta",
+        )
         # A single lazy worker: probes join one read and should never queue
         # behind a burst of session work, even on the default executor.
         self.health = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lop-io-health")
+        # Dedicated 1-worker pool for ``buildwatch.OffLoopBuildRead`` inside
+        # ``server/retire.py``. Never shares ``self.health`` so a stalled disk
+        # probe cannot block ``/health``, and isolated from ``lop-io-default``
+        # so fallback blocking socket reads cannot trigger 5 s buildwatch timeouts.
+        self.buildwatch = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lop-io-buildwatch")
         self.search = ThreadPoolExecutor(
             max_workers=search_count, thread_name_prefix="lop-io-search"
         )
+        self.mesh = ThreadPoolExecutor(max_workers=mesh_count, thread_name_prefix="lop-io-mesh")
         self._lock = threading.Lock()
         self._closed = False
 
@@ -95,7 +139,16 @@ class ServerExecutors:
                 return
             self._closed = True
         first_error: BaseException | None = None
-        for pool in (self.interactive, self.background, self.snapshot, self.health, self.search):
+        for pool in (
+            self.interactive,
+            self.background,
+            self.snapshot,
+            self.meta,
+            self.health,
+            self.buildwatch,
+            self.search,
+            self.mesh,
+        ):
             try:
                 pool.shutdown(wait=wait, cancel_futures=cancel_futures)
             except BaseException as exc:  # pragma: no cover - defensive teardown
@@ -106,12 +159,14 @@ class ServerExecutors:
 
 
 def get_executors(target: Any) -> ServerExecutors | None:
-    """Extract a :class:`ServerExecutors` from an executor, app, state, or request.
+    """Extract a :class:`ServerExecutors` from an executor, bridge/pool, app, state, or request.
 
-    Accepts a ``ServerExecutors`` directly, a FastAPI/Starlette ``app``, a
+    Accepts a ``ServerExecutors`` directly, a bridge/pool/holder with
+    ``.executors`` or ``._executors``, a FastAPI/Starlette ``app``, a
     ``State``/holder with ``.executors``, or a Starlette ``Request`` (via
     ``request.app.state.executors``). Returns ``None`` when absent so standalone
-    unit tests degrade gracefully to :func:`asyncio.to_thread`.
+    unit tests and lightweight doubles degrade gracefully to
+    :func:`asyncio.to_thread`.
     """
     if target is None:
         return None
@@ -120,6 +175,9 @@ def get_executors(target: Any) -> ServerExecutors | None:
     direct = getattr(target, "executors", None)
     if isinstance(direct, ServerExecutors):
         return direct
+    private = getattr(target, "_executors", None)
+    if isinstance(private, ServerExecutors):
+        return private
     state = getattr(target, "state", None)
     if state is not None:
         from_state = getattr(state, "executors", None)
@@ -191,6 +249,25 @@ async def run_snapshot(
     return await _run_on_pool(pool, fn, *args, **kwargs)
 
 
+async def run_open_meta(
+    target: Any,
+    fn: Callable[_P, _T],
+    *args: _P.args,
+    **kwargs: _P.kwargs,
+) -> _T:
+    """Run a latency-critical cold-open metadata read on the ``meta`` lane.
+
+    These reads (session locate, facade birth selection, fork instant, tail-live
+    flag) are short marker/stat work on the first-frame path of every open.
+    They must never queue on ``snapshot`` behind another session's whole-journal
+    parse or page build: live at host load ~600 a cold ``locate_ms`` was
+    16,267.8 ms while the shared snapshot pool was busy. Fallback: ``to_thread``.
+    """
+    executors = get_executors(target)
+    pool = executors.meta if executors is not None else None
+    return await _run_on_pool(pool, fn, *args, **kwargs)
+
+
 async def run_search(
     target: Any,
     fn: Callable[_P, _T],
@@ -200,4 +277,16 @@ async def run_search(
     """Run conversation searches on the ``search`` pool (fallback: ``to_thread``)."""
     executors = get_executors(target)
     pool = executors.search if executors is not None else None
+    return await _run_on_pool(pool, fn, *args, **kwargs)
+
+
+async def run_mesh(
+    target: Any,
+    fn: Callable[_P, _T],
+    *args: _P.args,
+    **kwargs: _P.kwargs,
+) -> _T:
+    """Run blocking mesh relay I/O on the ``mesh`` pool (fallback: ``to_thread``)."""
+    executors = get_executors(target)
+    pool = executors.mesh if executors is not None else None
     return await _run_on_pool(pool, fn, *args, **kwargs)

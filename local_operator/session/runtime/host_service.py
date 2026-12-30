@@ -215,6 +215,7 @@ class _Child:
     lock: threading.Lock = field(default_factory=threading.Lock)
     returncode: int | None = None
     done: bool = False
+    window_expired: bool = False
     subscribers: list[socket.socket] = field(default_factory=list)
 
 
@@ -382,6 +383,8 @@ class SessionHost:
         _send(conn, {"ok": True, "pid": child.pid, "coalesced": coalesced})
         with child.lock:
             if not child.done:
+                if child.window_expired:
+                    return False
                 child.subscribers.append(conn)
                 return True
             returncode = child.returncode
@@ -394,28 +397,35 @@ class SessionHost:
         ``wait`` is what a direct parent buys, and it is the reason this is a
         thread per child rather than ``SIGCHLD`` or ``waitpid(-1)`` (see
         ``launch._harvest_on_exit``: they are process-wide and can steal another
-        waiter's status). The report window is bounded
-        (:data:`session_host.DEATH_REPORT_WINDOW_S`); past it the subscribers are
-        released and the thread keeps waiting only to reap, so a long-lived
-        runtime costs one parked thread and no socket.
+        waiter's status). The report window is bounded by a daemon
+        :class:`threading.Timer` (:data:`session_host.DEATH_REPORT_WINDOW_S`) so
+        the wait itself is a single blocking ``process.wait()`` with no timeout
+        — releasing the GIL in kernel ``waitpid(pid, 0)`` instead of CPython's
+        50 ms POSIX timeout-polling loop (20 wakeups/s per live child). Past the
+        window subscribers are released and closed while the thread stays parked
+        in the kernel until exit.
         """
         from local_operator.session.runtime.standby import _send
 
-        try:
-            returncode = child.process.wait(timeout=session_host.DEATH_REPORT_WINDOW_S)
-        except subprocess.TimeoutExpired:
+        def _expire_window() -> None:
             with child.lock:
+                if child.done:
+                    return
+                child.window_expired = True
                 released, child.subscribers = child.subscribers, []
             for conn in released:
                 try:
                     conn.close()
                 except OSError:
                     pass
+
+        timer = threading.Timer(session_host.DEATH_REPORT_WINDOW_S, _expire_window)
+        timer.daemon = True
+        timer.start()
+        try:
             returncode = child.process.wait()
-            with child.lock:
-                child.returncode, child.done = returncode, True
-            self._forget(session_id, child)
-            return
+        finally:
+            timer.cancel()
         with child.lock:
             child.returncode, child.done = returncode, True
             subscribers, child.subscribers = child.subscribers, []

@@ -88,6 +88,20 @@ UNVERIFIED = "unverified"
 MIRROR = "mirror"
 #: An answer carrying a verified signature from a paired phone (``asks/answer_proof``).
 PHONE = "phone"
+#: An agent-recorded chat answer (``ask_withdraw answered_in_chat``) that no
+#: verified local operator chat message backs. Outside every trusted set: a
+#: model putting words on the record is never the operator's own consent.
+CHAT = "chat"
+
+#: The surfaces a VERIFIED local chat message may lend to a chat answer
+#: (:func:`chat_answer_surface`). Exactly the two labels the runtime's own
+#: verdicts can produce for a proved local attach prompt: ``desktop`` (a
+#: desktop-classified attach, and the label the signed-app attestation gives)
+#: and ``tui`` (every other attach — the attached pane/TUI dock). ``terminal``
+#: is never produced on this path (no in-process terminal prompt is attested
+#: or capability-proved here), and ``mobile``/``remote``/``unknown`` are
+#: excluded (a phone, a relayed hop, or a connection that proved nothing).
+VERIFIED_CHAT_SURFACES = frozenset({"desktop", "tui"})
 
 #: Labels the profile-trust classifier counts as a person's consent. ``tui`` and
 #: ``desktop`` are sound ONLY because :func:`stamp_answer_surface` is the sole
@@ -109,6 +123,40 @@ HUB_CONSENT_SURFACES = frozenset({"terminal", "tui", "desktop"})
 #: import from here); ``test_ask_answer_surface_stamp`` pins the two equal, so a
 #: drift fails a test rather than weakening :func:`weakest_surface`.
 GUARD_TRUSTED_SURFACES = frozenset({"terminal", "tui", "desktop", "mirror", PHONE})
+
+
+def chat_answer_surface(*, verified_surface: str, minted: bool, quoted: bool) -> str:
+    """The ``answered_by.surface`` for an agent-recorded chat answer.
+
+    WHY. An operator who types the answer in the desktop conversation while a
+    card is open is answering from the same local, proved operator connection
+    the card itself answers through — but ``ask_withdraw(answered_in_chat)``
+    records the model's retelling of that message, which until now was stamped
+    :data:`CHAT` for every caller (incident a-6159: the operator's own chat
+    answer settled the ask, the runtime reported an unproven surface, and the
+    agent re-asked on a signed card). The chat message IS the operator's word
+    only when every fact below holds; :data:`CHAT` (unproven, never consent)
+    otherwise:
+
+    * ``verified_surface`` is the surface of the connection whose prompt frame
+      PROVED the runtime's operator capability (a LOCAL ``attach`` dial the
+      server classified as ``desktop`` or ``tui`` — never the frame's own
+      ``by``, and never a relayed, phone or unproved dial), or ``desktop``
+      from a single-use signed-app attestation of this exact message;
+    * ``minted`` is the Part C rule (:func:`minted_here`): this runtime process
+      minted the ask, so whoever started the runtime cannot answer an inherited
+      question with its capability;
+    * ``quoted`` is the verbatim contract: the words recorded are the
+      operator's own message text, not the model's paraphrase or invention.
+
+    Fail-closed by construction: the result is one of the surfaces this module
+    already trusts as an operator word, or :data:`CHAT`, which no reader trusts.
+    An agent-recorded chat answer over any unproved, remote or phone message
+    stays :data:`CHAT`.
+    """
+    if quoted and minted and verified_surface in VERIFIED_CHAT_SURFACES:
+        return verified_surface
+    return CHAT
 
 
 def weakest_surface(*surfaces: str) -> str:

@@ -10,16 +10,18 @@ from __future__ import annotations
 import argparse
 import ast
 import asyncio
+import contextlib
 import gc
 import importlib
 import importlib.util
 import inspect
+import logging
 import sys
 from pathlib import Path
 
 import pytest
 
-from local_operator import config
+from local_operator import config, gc_policy
 from local_operator.i18n import messages, resolve, runtime, text
 from tests.unit.i18n import locale_coverage
 
@@ -67,6 +69,48 @@ def test_bootstrap_never_repairs_or_activates(tmp_path, monkeypatch, payload, ex
     assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
 
 
+@contextlib.contextmanager
+def _without_slow_gc_telemetry():
+    """Keep process-global slow-GC telemetry out of captured stderr for a window.
+
+    Earlier tests on the same pytest worker boot server/runtime/relay/mobile
+    processes whose startup calls ``gc_policy.freeze_startup_heap()`` (which
+    calls ``tune_serve_gc``), leaving ``_slow_gc_callback`` in process-global
+    ``gc.callbacks`` for the REST of the worker process. On a large test heap a
+    full ``gc.collect()`` routinely takes >250 ms (SLOW_GC_PAUSE_MS), and
+    ``record_locale`` below runs a test-owned ``gc.collect()`` *after* ``cli.main()``
+    has pointed root logging's stderr handler at ``capsys``. Without this guard,
+    that leaked process-telemetry callback logs "slow GC pause" straight into
+    ``output.err`` (merge-gate run 52635951168, 3/3 attempts on shard 3).
+
+    This silences ONLY that process-telemetry callback -- never ``cli.main()``,
+    never ``help_locale``, and never any other logger. Pre-drain of leaked Tasks
+    still runs BEFORE ``cli.main()`` while logging routes to pytest, and every
+    record emitted by the entrypoint still lands in ``output.err`` and fails
+    ``assert output.out and not output.err``.
+    """
+
+    original_callbacks = list(gc.callbacks)
+    original_starts = list(gc_policy._gc_starts)
+    original_slow_pause_ms = gc_policy._slow_pause_ms
+    gc.callbacks[:] = [cb for cb in gc.callbacks if cb is not gc_policy._slow_gc_callback]
+    gc_policy._gc_starts.clear()
+    try:
+        yield
+    finally:
+        # Restore the exact original callback list in order without clobbering
+        # unrelated callbacks concurrently added during the window.
+        extra = [
+            cb
+            for cb in gc.callbacks
+            if cb is not gc_policy._slow_gc_callback
+            and not any(cb is orig for orig in original_callbacks)
+        ]
+        gc.callbacks[:] = list(original_callbacks) + extra
+        gc_policy._gc_starts[:] = original_starts
+        gc_policy._slow_pause_ms = original_slow_pause_ms
+
+
 def _run_real_entrypoint(
     tmp_path, monkeypatch, capsys, payload, expected, argv, *, gc_in_main=False
 ):
@@ -110,11 +154,12 @@ def _run_real_entrypoint(
     # while logging still routes to pytest, so the assertion below sees only what
     # the entrypoint itself wrote. Nothing is silenced: a record the entrypoint
     # emits still fails the test.
-    gc.collect()
-    with pytest.raises(SystemExit) as result:
-        cli.main()
-    assert result.value.code == 0
-    output = capsys.readouterr()
+    with _without_slow_gc_telemetry():
+        gc.collect()
+        with pytest.raises(SystemExit) as result:
+            cli.main()
+        assert result.value.code == 0
+        output = capsys.readouterr()
     assert output.out and not output.err
     assert resolved == [expected]
     assert text.active_locale() == previous
@@ -174,6 +219,102 @@ def test_real_entrypoint_stderr_is_not_polluted_by_prior_tests_garbage(
         ["--help"],
         gc_in_main=True,
     )
+
+
+def _restore_gc_state(original_callbacks, original_thresholds) -> None:
+    """Remove test-tuned GC state and restore exact prior callbacks/thresholds."""
+    gc_policy.reset_for_tests()
+    gc.callbacks[:] = list(original_callbacks)
+    gc.set_threshold(*original_thresholds)
+
+
+def test_real_entrypoint_isolates_leaked_slow_gc_telemetry_callback(
+    tmp_path, monkeypatch, capsys, caplog
+):
+    """A leaked slow-GC callback with 0 ms threshold must not pollute stderr,
+    while ``gc.collect()`` inside ``record_locale`` still actually runs."""
+
+    original_callbacks = list(gc.callbacks)
+    original_thresholds = gc.get_threshold()
+    real_collect = gc.collect
+    collections_in_window: list[int] = []
+    in_window = False
+
+    def counting_collect(*args, **kwargs):
+        collected = real_collect(*args, **kwargs)
+        if in_window:
+            collections_in_window.append(collected)
+        return collected
+
+    try:
+        gc_policy.tune_serve_gc(force=True, slow_pause_ms=0.0)
+        assert gc_policy._slow_gc_callback in gc.callbacks
+
+        # Sanity-check the reproducer itself: outside the isolated window the
+        # leaked callback DOES log a slow-GC warning on gc.collect() (0 ms
+        # threshold guarantees every collection trips it).
+        with caplog.at_level(logging.WARNING, logger="local_operator.gc_policy"):
+            real_collect()
+        assert any(
+            "slow GC pause" in record.getMessage() for record in caplog.records
+        ), "0 ms threshold callback must warn outside isolation"
+        caplog.clear()
+
+        monkeypatch.setattr(gc, "collect", counting_collect)
+        in_window = True
+        try:
+            _run_real_entrypoint(
+                tmp_path,
+                monkeypatch,
+                capsys,
+                b"values:\n  language: fr\n",
+                "fr",
+                ["--help"],
+                gc_in_main=True,
+            )
+        finally:
+            in_window = False
+
+        # Collections really ran inside record_locale during cli.main(), yet
+        # the leaked process-telemetry callback produced zero warnings and
+        # output.err stayed empty.
+        assert collections_in_window, "expected gc.collect() inside record_locale"
+        assert not [record for record in caplog.records if "slow GC pause" in record.getMessage()]
+    finally:
+        _restore_gc_state(original_callbacks, original_thresholds)
+
+
+def test_real_entrypoint_still_fails_when_entrypoint_emits_log_records(
+    tmp_path, monkeypatch, capsys
+):
+    """Negative control for the guard: entrypoint/help log noise must still fail."""
+
+    from local_operator.i18n import cli_help
+
+    original_callbacks = list(gc.callbacks)
+    original_thresholds = gc.get_threshold()
+    try:
+        gc_policy.tune_serve_gc(force=True, slow_pause_ms=0.0)
+        original_help_locale = cli_help.help_locale
+
+        def noisy_help_locale():
+            logging.getLogger("local_operator.test_entrypoint").warning("entrypoint noise")
+            return original_help_locale()
+
+        # Patch before _run_real_entrypoint captures helper.help_locale.
+        monkeypatch.setattr(cli_help, "help_locale", noisy_help_locale)
+        with pytest.raises(AssertionError):
+            _run_real_entrypoint(
+                tmp_path,
+                monkeypatch,
+                capsys,
+                b"values:\n  language: fr\n",
+                "fr",
+                ["--help"],
+                gc_in_main=True,
+            )
+    finally:
+        _restore_gc_state(original_callbacks, original_thresholds)
 
 
 def test_bootstrap_kill_switch_and_eligibility(tmp_path, monkeypatch):

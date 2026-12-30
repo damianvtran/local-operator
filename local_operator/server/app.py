@@ -13,6 +13,7 @@ import secrets
 import threading
 import time
 from collections.abc import AsyncIterator, Iterable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from functools import lru_cache
 from importlib.metadata import version
@@ -60,6 +61,7 @@ from local_operator.server.routes import (
     credentials,
     desktop_account_profile,
     desktop_aida,
+    desktop_answer_intents,
     desktop_approvals,
     desktop_catalogues,
     desktop_claim,
@@ -117,7 +119,11 @@ from local_operator.server.routes import (
 )
 from local_operator.server.utils import local_tokens
 from local_operator.server.utils.event_broker import EventBroker
-from local_operator.server.utils.executors import ServerExecutors, run_background
+from local_operator.server.utils.executors import (
+    ServerExecutors,
+    run_background,
+    run_mesh,
+)
 from local_operator.server.utils.static_roots import (
     host_is_acceptable,
     is_static_path,
@@ -164,6 +170,27 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         async with _lifespan(app):
             yield
     finally:
+        # Defense-in-depth: if ``_lifespan`` raised before reaching its own
+        # ``finally:`` block, still restore the loop's default executor and
+        # reap ``lop-io-default`` threads.
+        dangling = getattr(app.state, "default_executor", None)
+        if isinstance(dangling, ThreadPoolExecutor):
+            prior = getattr(app.state, "_prior_default_executor", None)
+            try:
+                cur_loop = asyncio.get_running_loop()
+                if getattr(cur_loop, "_default_executor", None) is dangling:
+                    if isinstance(prior, ThreadPoolExecutor):
+                        cur_loop.set_default_executor(prior)
+                    else:
+                        cur_loop._default_executor = None  # type: ignore[attr-defined]
+            except RuntimeError:
+                pass
+            try:
+                dangling.shutdown(wait=True, cancel_futures=True)
+            except Exception:  # noqa: BLE001 — teardown of executors never raises
+                logger.debug("default fallback executor shutdown failed", exc_info=True)
+            app.state.default_executor = None
+            app.state._prior_default_executor = None
         if not existing:
             handler.close()
 
@@ -309,7 +336,63 @@ async def _boot_warmup_coordinator(
         except Exception:  # noqa: BLE001 — a warm-up must never be the failure
             logger.debug("tunnel setup prewarm unavailable at startup", exc_info=True)
 
+    def _run_agent_avatar_warm() -> None:
+        if cancelled.is_set():
+            return
+        try:
+            from local_operator import agent_avatar
+
+            agent_avatar.agent_index(config_dir)
+        except Exception:  # noqa: BLE001 — a warm-up must never be the failure
+            logger.debug("agent avatar prewarm unavailable at startup", exc_info=True)
+
+    def _run_first_request_dispatch_warm() -> None:
+        if cancelled.is_set():
+            return
+        try:
+            from local_operator.session import catalog as session_catalog
+
+            hydrate = getattr(session_catalog, "hydrate_binding_cache", None)
+            if callable(hydrate):
+                hydrate(config_dir)
+        except Exception:  # noqa: BLE001 — a warm-up must never be the failure
+            logger.debug("binding cache hydrate unavailable at startup", exc_info=True)
+        if cancelled.is_set():
+            return
+        try:
+            from local_operator.server.utils.first_request_warm import (
+                warm_cold_open_imports,
+                warm_first_request_dispatch,
+            )
+
+            warm_first_request_dispatch(app, cancelled=cancelled)
+            # The cold-open import graph too: the first desktop open after a
+            # (re)start otherwise imports it on its own path (~0.5 s CPU).
+            # Same job, after the dispatch warm, so a request that lands early
+            # still finds the route cache and worker backend already built.
+            warm_cold_open_imports(cancelled=cancelled)
+        except Exception:  # noqa: BLE001 — a warm-up must never be the failure
+            logger.debug("first-request dispatch warm unavailable at startup", exc_info=True)
+
+    peer_warm_task: asyncio.Task[Any] | None = None
     try:
+        # FIRST-REQUEST DISPATCH WARM, started NOW on its own background worker
+        # and not awaited ahead of any wave. The first desktop open after a
+        # daemon start pays fastapi's lazily built route contexts (~78 ms for
+        # routers 0..Desktop sessions) plus anyio's lazy worker-thread backend
+        # import (~31-45 ms) on the event loop; an immediate open beats the 0.25 s
+        # initial yield and the sidebar wait below, so only a job started here
+        # can land before it. One job on the 4-worker background lane alongside
+        # — never in front of — the serialized waves, so index prewarm, the
+        # library indexer and the desktop attach path are not delayed by it.
+        dispatch_warm: asyncio.Future[None] | None = None
+        if stagger_all:
+            try:
+                dispatch_warm = asyncio.get_running_loop().run_in_executor(
+                    executors.background, _run_first_request_dispatch_warm
+                )
+            except Exception:  # noqa: BLE001 — a warm-up must never be the failure
+                dispatch_warm = None
         # Initial yield + wait for any active first-paint hold to clear so
         # startup sidebar and `/events` opens get an uncontested GIL.
         if w1_delay > 0:
@@ -385,7 +468,53 @@ async def _boot_warmup_coordinator(
                 await _wait_for_paint_clear(paint_cap)
                 if not cancelled.is_set():
                     await run_background(executors, _run_tunnel_setup_warm)
+            # Lightweight non-blocking Wave 2 warmups: warm agent avatar index
+            # on ``background`` (~527 ms saved on first cold list) and kick the
+            # peer listing refresher on ``mesh`` when this device belongs to a
+            # mesh so desktop/PeersCatalogueSync find peer rows already warm.
+            if not cancelled.is_set():
+                await _wait_for_paint_clear(paint_cap)
+                if not cancelled.is_set():
+                    await run_background(executors, _run_agent_avatar_warm)
+            if not cancelled.is_set():
+                try:
+                    from local_operator.server.utils.desktop_mesh import has_any_network
+
+                    if has_any_network(config_dir):
+                        pool = getattr(app.state, "desktop_sessions", None)
+                        refresher = getattr(pool, "_peer_refresher", None)
+                        if refresher is not None:
+                            refresher.kick()
+                        else:
+                            from local_operator.session import peer_rows
+
+                            age = peer_rows.listing_age_s(config_dir)
+                            if not (age is not None and age < peer_rows.LISTING_TTL_S):
+                                peer_warm_task = asyncio.create_task(
+                                    run_mesh(
+                                        executors,
+                                        peer_rows.read_listing,
+                                        config_dir,
+                                        ttl_s=0,
+                                    ),
+                                    name="boot-peer-rows-warm",
+                                )
+                                app.state.boot_peer_warm_task = peer_warm_task
+
+                                def _clear_peer_warm(done: asyncio.Task[Any]) -> None:
+                                    if getattr(app.state, "boot_peer_warm_task", None) is done:
+                                        app.state.boot_peer_warm_task = None
+                                    if not done.cancelled():
+                                        done.exception()
+
+                                peer_warm_task.add_done_callback(_clear_peer_warm)
+                except Exception:  # noqa: BLE001 — a warm-up must never be the failure
+                    logger.debug("peer listing prewarm unavailable at startup", exc_info=True)
+        if dispatch_warm is not None:
+            await dispatch_warm
     except asyncio.CancelledError:
+        if peer_warm_task is not None and not peer_warm_task.done():
+            peer_warm_task.cancel()
         raise
     except Exception:  # noqa: BLE001 — boot warmups are strictly best-effort
         logger.debug("boot warmup coordinator failed", exc_info=True)
@@ -418,6 +547,22 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     # never outlive the server or a ``TestClient`` block.
     executors = ServerExecutors()
     app.state.executors = executors
+    # Cap asyncio's default thread pool (used by fallback ``asyncio.to_thread``
+    # calls — e.g. blocking peer-network ``sock_recv`` RPCs that release the GIL
+    # while in ``poll()``) to 8 workers instead of CPython's ``min(32, cpu+4)``
+    # (18 on a 14-core Mac). Hot interactive routes, buildwatch, and heavy
+    # disk/SHA256 reads run on priority-isolated ``ServerExecutors`` lanes so
+    # fallback blocking socket calls cannot starve them or exhaust all default
+    # slots.
+    running_loop = asyncio.get_running_loop()
+    prior_default_executor = getattr(running_loop, "_default_executor", None)
+    default_fallback = ThreadPoolExecutor(
+        max_workers=8,
+        thread_name_prefix="lop-io-default",
+    )
+    running_loop.set_default_executor(default_fallback)
+    app.state.default_executor = default_fallback
+    app.state._prior_default_executor = prior_default_executor
     warmup_cancelled = threading.Event()
     # One-element list so Wave 2 inside ``_boot_warmup_coordinator`` can record
     # ownership of a library indexer started by THIS boot, which ``finally:``
@@ -427,6 +572,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     # can read it even when startup raised before that point.
     org_hub_thread: threading.Thread | None = None
     boot_warmup_task: asyncio.Task[None] | None = None
+    boot_listed_prewarm_task: asyncio.Task[int] | None = None
 
     # Honour LOCAL_OPERATOR_HOME and create it at the point of use, matching the
     # CLI session path. The literal ``~/local-operator-home`` here ignored the
@@ -596,6 +742,23 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     # `/health` said against the record it dialled from. Process-scoped and
     # random, never persisted — it identifies THIS process, not the install.
     app.state.instance_id = secrets.token_urlsafe(32)
+    # AHEAD-OF-TIME FACADE PREWARM AT BOOT: derive the sidebar head read-only
+    # from the session store (the same catalogue listing the list route reads)
+    # and warm those cold facades before the client's first open arrives. After
+    # a reload the in-memory list is gone and the prewarm used to start only
+    # when the event feed re-attached, racing the open. Runs as a background
+    # task so the store scan overlaps the rest of boot and the reconnect; no
+    # file is written and a fresh install (no sessions) creates no pool. The
+    # /v1/desktop/events activation stays as the fallback. Best-effort: a
+    # prewarm hint must never fail startup.
+    try:
+        boot_listed_prewarm_task = asyncio.create_task(
+            desktop_sessions.arm_boot_listed_facade_prewarm(app),
+            name="boot-listed-facade-prewarm",
+        )
+        app.state.boot_listed_prewarm_task = boot_listed_prewarm_task
+    except Exception:  # noqa: BLE001 — a warm-up must never be the failure
+        logger.debug("boot listed facade prewarm unavailable", exc_info=True)
     # THE MESH PAIRING ATTESTATION LISTENER (`network.pairing_attest`): ONE per serve,
     # at `<config>/run/attest/mesh-pairing.sock`, macOS only. Without it every pairing
     # card answer is refused (`pairing_needs_app`) — fail closed, never a boot gate.
@@ -909,6 +1072,19 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     except Exception:  # noqa: BLE001 — a resume failure must never fail startup
         logger.warning("settings intents could not be resumed", exc_info=True)
 
+    # DURABLE ANSWER INTENTS RESUME AT BOOT, for the same reason: an answer
+    # accepted with 202 is fsynced to ``<config_dir>/answer-intents/<id>.json`` and
+    # applied in the background, so one still pending when the app closed (or
+    # when a retiring daemon handed over) is re-armed here.
+    answer_intents_resume: asyncio.Task[int] | None = None
+    try:
+        answer_intents_resume = asyncio.create_task(
+            desktop_answer_intents.resume_answer_intents(app),
+            name="answer-intents-resume",
+        )
+    except Exception:  # noqa: BLE001 — a resume failure must never fail startup
+        logger.warning("answer intents could not be resumed", exc_info=True)
+
     # REMOTE ATTENTION, hosted where no TUI is needed (remote-session parity): a
     # turn that finishes, or a ``notify``, on a mesh node reaches THIS device's
     # inbox when this device started that session. The TUI hosts the same
@@ -1026,6 +1202,16 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             boot_warmup_task.cancel()
             await asyncio.gather(boot_warmup_task, return_exceptions=True)
             app.state.boot_warmup_task = None
+        boot_peer_warm_task = getattr(app.state, "boot_peer_warm_task", None)
+        if boot_peer_warm_task is not None:
+            boot_peer_warm_task.cancel()
+            await asyncio.gather(boot_peer_warm_task, return_exceptions=True)
+            app.state.boot_peer_warm_task = None
+        if boot_listed_prewarm_task is not None:
+            if not boot_listed_prewarm_task.done():
+                boot_listed_prewarm_task.cancel()
+            await asyncio.gather(boot_listed_prewarm_task, return_exceptions=True)
+            app.state.boot_listed_prewarm_task = None
         # Stop the settings-intent workers before the session pool closes under
         # them; an in-flight move is shielded and finishes on its own.
         if settings_intents_resume is not None:
@@ -1035,6 +1221,13 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         if applier is not None:
             await applier.close()
             app.state.settings_applier = None
+        if answer_intents_resume is not None:
+            answer_intents_resume.cancel()
+            await asyncio.gather(answer_intents_resume, return_exceptions=True)
+        answer_applier = getattr(app.state, "answer_applier", None)
+        if answer_applier is not None:
+            await answer_applier.close()
+            app.state.answer_applier = None
         # The boot warms are optional work nobody waits on: stop them first, so a
         # model warm parked in a provider read cannot keep issuing requests while
         # the server drains (PR #2992 review MINOR-1). Never raises.
@@ -1125,6 +1318,10 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             boot_warmup_task.cancel()
             await asyncio.gather(boot_warmup_task, return_exceptions=True)
         app.state.boot_warmup_task = None
+        if boot_listed_prewarm_task is not None and not boot_listed_prewarm_task.done():
+            boot_listed_prewarm_task.cancel()
+            await asyncio.gather(boot_listed_prewarm_task, return_exceptions=True)
+        app.state.boot_listed_prewarm_task = None
         # Always close desktop feed and session pool (including its shared
         # AttentionCoordinator) before shutting down server executors.
         desktop_feed_host = getattr(app.state, "desktop_feed", None)
@@ -1187,6 +1384,15 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                     )
             except Exception:  # noqa: BLE001 — teardown of a background refresh never raises
                 logger.debug("org hub boundary join failed at shutdown", exc_info=True)
+        # Stop the retirement poll BEFORE shutting down ``ServerExecutors`` so
+        # its ``OffLoopBuildRead`` watcher (which uses ``executors.buildwatch``)
+        # cannot race a shutdown executor or rewrite the serve record on the way
+        # out.
+        if retire_stop is not None:
+            retire_stop.set()
+        if retire_task is not None:
+            retire_task.cancel()
+            await asyncio.gather(retire_task, return_exceptions=True)
         # Shut down priority-isolated server executors BEFORE stopping the
         # library indexer so any in-flight Wave 2 ``_start_library_indexer``
         # worker has finished recording ownership and zero executor threads
@@ -1242,16 +1448,11 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             loop_guard.stop()
         if loop_beat is not None:
             loop_beat.cancel()
-        if retire_stop is not None:
-            retire_stop.set()
         if reload_stop is not None:
             reload_stop.set()
         if reload_task is not None:
             reload_task.cancel()
             await asyncio.gather(reload_task, return_exceptions=True)
-        if retire_task is not None:
-            retire_task.cancel()
-            await asyncio.gather(retire_task, return_exceptions=True)
         # Clear the one-way latch, unconditionally: `app` is a module-level
         # singleton, and a lifecycle that left it set would make the NEXT boot in
         # this process refuse every desktop session (the tests' lifespan reuse is
@@ -1268,6 +1469,24 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.serve_record = None
         app.state.serve_publisher = None
         app.state.serve_heartbeat = None
+        # Restore the loop's prior default executor and shut down our bounded
+        # fallback pool LAST, after every ``asyncio.to_thread`` teardown call
+        # above has finished.
+        if getattr(running_loop, "_default_executor", None) is default_fallback:
+            if isinstance(prior_default_executor, ThreadPoolExecutor):
+                running_loop.set_default_executor(prior_default_executor)
+            else:
+                # ``BaseEventLoop.set_default_executor`` rejects ``None``;
+                # clearing ``_default_executor`` restores CPython's lazy default
+                # so later code sharing the same loop never hits a shut-down pool.
+                running_loop._default_executor = None  # type: ignore[attr-defined]
+        try:
+            default_fallback.shutdown(wait=True, cancel_futures=True)
+        except Exception:  # noqa: BLE001 — teardown of executors never raises
+            logger.debug("default fallback executor shutdown failed", exc_info=True)
+        if getattr(app.state, "default_executor", None) is default_fallback:
+            app.state.default_executor = None
+        app.state._prior_default_executor = None
 
 
 def _default_fastapi_telemetry_kwargs(
@@ -1599,9 +1818,9 @@ def _is_sensitive_desktop_path(path: str) -> bool:
     return path.startswith(_SENSITIVE_DESKTOP_PREFIXES)
 
 
-def _managed_boundary_refusal(request: Request) -> JSONResponse | None:
+async def _managed_boundary_refusal(request: Request) -> JSONResponse | None:
     try:
-        require_desktop(request)
+        await require_desktop(request)
     except HTTPException as error:
         return JSONResponse(status_code=error.status_code, content={"detail": error.detail})
     return None
@@ -1633,7 +1852,7 @@ class ManagedDesktopBoundaryMiddleware:
         # mutation bypass open on exactly the daemon the app had just attached
         # to, which is the half of the bug the design's option A exists to close.
         if legacy_control and desktop_posture().enabled:
-            refusal = _managed_boundary_refusal(Request(scope))
+            refusal = await _managed_boundary_refusal(Request(scope))
             if refusal is not None:
                 await refusal(scope, receive, send)
                 return
@@ -1656,7 +1875,7 @@ async def managed_desktop_boundary(request: Request, call_next):
     sensitive = _is_sensitive_desktop_path(path)
     legacy_control = _legacy_desktop_gated(path, request.method)
     if legacy_control and desktop_posture().enabled:
-        refusal = _managed_boundary_refusal(request)
+        refusal = await _managed_boundary_refusal(request)
         if refusal is not None:
             return refusal
     response = await call_next(request)
@@ -1868,6 +2087,7 @@ app.include_router(settings.router)
 app.include_router(location.router)
 app.include_router(desktop_sessions.router)
 app.include_router(desktop_settings_intents.router)
+app.include_router(desktop_answer_intents.router)
 app.include_router(desktop_catalogues.router)
 app.include_router(desktop_profiles.router)
 app.include_router(desktop_profile_proposals.router)

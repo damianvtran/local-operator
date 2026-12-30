@@ -99,6 +99,7 @@ import functools
 import json
 import logging
 import os
+import select
 import signal
 import subprocess
 import sys
@@ -655,22 +656,132 @@ class DisclaimedProcess:
         """The exit code once the child exits, ``None`` while it runs."""
         return self._reap_when_exited()
 
-    def wait(self, timeout: float | None = None) -> int:
-        """Block until the child exits; raise ``TimeoutExpired`` past ``timeout``.
-
-        The no-timeout form is what the reaper thread parks on; the timeout
-        form steps in 50 ms probes so one ``waitpid`` never blocks past the
-        deadline a caller stated.
-        """
-        deadline = None if timeout is None else time.monotonic() + timeout
+    def _wait_polling(
+        self,
+        timeout: float | None,
+        deadline: float | None,
+        *,
+        step: float = 0.05,
+    ) -> int:
+        """Fallback wait loop when ``kqueue`` is unavailable or already fired."""
         while True:
             code = self._reap_when_exited()
             if code is not None:
                 return code
-            if deadline is not None and time.monotonic() >= deadline:
-                assert timeout is not None  # a deadline exists only when one was stated
-                raise subprocess.TimeoutExpired(self.args, timeout)
-            time.sleep(0.05)
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    assert timeout is not None
+                    raise subprocess.TimeoutExpired(self.args, timeout)
+                time.sleep(min(step, remaining))
+            else:
+                time.sleep(step)
+
+    def wait(self, timeout: float | None = None) -> int:
+        """Block until the child exits; raise ``TimeoutExpired`` past ``timeout``.
+
+        On macOS/BSD, parks on kernel ``select.kqueue()`` (``KQ_FILTER_PROC`` +
+        ``KQ_NOTE_EXIT``) without holding ``self._lock``, releasing the GIL with
+        zero periodic wakeups while waiting. Falls back to bounded polling only
+        on platforms/mocks without ``kqueue`` or if ``kqueue`` cannot attach.
+        """
+        deadline = None if timeout is None else time.monotonic() + timeout
+        code = self._reap_when_exited()
+        if code is not None:
+            return code
+        if deadline is not None and time.monotonic() >= deadline:
+            assert timeout is not None  # a deadline exists only when one was stated
+            raise subprocess.TimeoutExpired(self.args, timeout)
+
+        kqueue_ctor = getattr(select, "kqueue", None)
+        kevent_ctor = getattr(select, "kevent", None)
+        filter_proc = getattr(select, "KQ_FILTER_PROC", None)
+        ev_add = getattr(select, "KQ_EV_ADD", None)
+        ev_oneshot = getattr(select, "KQ_EV_ONESHOT", None)
+        note_exit = getattr(select, "KQ_NOTE_EXIT", None)
+        if not (
+            callable(kqueue_ctor)
+            and callable(kevent_ctor)
+            and isinstance(filter_proc, int)
+            and isinstance(ev_add, int)
+            and isinstance(ev_oneshot, int)
+            and isinstance(note_exit, int)
+        ):
+            return self._wait_polling(timeout, deadline)
+
+        try:
+            kq: Any = kqueue_ctor()
+        except OSError:
+            return self._wait_polling(timeout, deadline)
+
+        exited_signal = False
+        try:
+            ev = kevent_ctor(
+                self.pid,
+                filter=filter_proc,
+                flags=ev_add | ev_oneshot,
+                fflags=note_exit,
+            )
+            try:
+                kq.control([ev], 0, 0)
+            except ProcessLookupError:
+                code = self._reap_when_exited()
+                if code is not None:
+                    return code
+                return self._wait_polling(timeout, deadline, step=0.005)
+            except OSError as exc:
+                if exc.errno == errno.ESRCH:
+                    code = self._reap_when_exited()
+                    if code is not None:
+                        return code
+                    return self._wait_polling(timeout, deadline, step=0.005)
+                return self._wait_polling(timeout, deadline)
+
+            # Close any race with a concurrent ``poll()`` reaping between the
+            # fast-path check above and kevent registration.
+            code = self._reap_when_exited()
+            if code is not None:
+                return code
+
+            while self.returncode is None:
+                remaining: float | None = None
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        code = self._reap_when_exited()
+                        if code is not None:
+                            return code
+                        assert timeout is not None
+                        raise subprocess.TimeoutExpired(self.args, timeout)
+                try:
+                    # Park without holding ``self._lock``: releases CPython's
+                    # GIL and lets concurrent ``poll()`` calls run freely.
+                    events = kq.control(None, 1, remaining)
+                except InterruptedError:
+                    code = self._reap_when_exited()
+                    if code is not None:
+                        return code
+                    continue
+                code = self._reap_when_exited()
+                if code is not None:
+                    return code
+                if events:
+                    # ``KQ_EV_ONESHOT`` consumed the kevent when XNU fired
+                    # ``NOTE_EXIT``, slightly ahead of ``waitpid(WNOHANG)``
+                    # seeing the zombie. Never re-enter an empty ``kq.control``
+                    # (which would block forever when ``timeout is None``);
+                    # finish reaping with a brief polling step instead.
+                    exited_signal = True
+                    break
+                if deadline is not None and time.monotonic() >= deadline:
+                    assert timeout is not None
+                    raise subprocess.TimeoutExpired(self.args, timeout)
+        finally:
+            kq.close()
+
+        if self.returncode is not None:
+            return self.returncode
+        return self._wait_polling(timeout, deadline, step=0.005 if exited_signal else 0.05)
 
     def kill(self) -> None:
         if self.returncode is None:

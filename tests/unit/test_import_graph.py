@@ -1180,3 +1180,42 @@ def test_web_search_package_import_stays_pydantic_free() -> None:
     assert ws.SearchProviderId == ws_models.SearchProviderId
     with pytest.raises(AttributeError):
         _ = getattr(ws, "not_a_real_web_search_export")
+
+
+def test_live_feature_flags_avoids_tools_builtin_and_team_bridge_store(tmp_path: Path) -> None:
+    """Cold ``GET /v1/capabilities`` must not import ``tools.builtin`` or ``team_bridge.store``."""
+    env = dict(**__import__("os").environ, LOCAL_OPERATOR_CONFIG_DIR=str(tmp_path))
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import json, sys
+from local_operator.server.features import live_feature_flags, static_feature_flags
+
+live = live_feature_flags()
+static = static_feature_flags()
+assert static.keys().isdisjoint(live.keys()), set(static) & set(live)
+print(json.dumps(sorted(sys.modules)))
+""",
+        ],
+        capture_output=True,
+        text=True,
+        cwd=str(REPO),
+        env=env,
+    )
+    assert proc.returncode == 0, proc.stderr[-3000:]
+    modules = set(json.loads(proc.stdout.strip().splitlines()[-1]))
+    for heavy, why in (
+        ("local_operator.tools.builtin", "references_flag leaf avoids pulling tools.builtin"),
+        ("local_operator.references", "live_feature_flags reads references_flag, not references"),
+        ("local_operator.team_bridge.hold_release", "batch_ready leaf avoids hold_release"),
+        ("local_operator.team_bridge.store", "batch_ready leaf avoids team_bridge.store"),
+        (
+            "local_operator.team_bridge.model_boundary",
+            "batch_ready leaf avoids model_boundary",
+        ),
+        ("local_operator.team_bridge.types", "batch_ready leaf avoids team_bridge.types"),
+        ("local_operator.team_bridge.settings", "batch_ready leaf avoids team_bridge.settings"),
+    ):
+        _assert_absent(modules, heavy, why)

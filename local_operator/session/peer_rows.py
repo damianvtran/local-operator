@@ -339,6 +339,7 @@ def peer_session_rows(
     now: float | None = None,
     ttl_s: float = _TTL_S,
     catalog: object | None = None,
+    cached_only: bool = False,
 ) -> tuple[SessionRow, ...]:
     """Every session another device is holding, as rows for THIS device's list.
 
@@ -354,7 +355,14 @@ def peer_session_rows(
     ``catalog`` is the injection seam for a test or a future transport-owned
     catalogue (``network/projection.PeerCatalog``); production passes nothing and
     gets this device's own relay.
+
+    ``cached_only=True`` reads strictly from the in-memory listing cache
+    (:func:`cached_listing_snapshot`) without EVER dialling the relay, even
+    when the cache is empty or holds a seeded ``started=-inf`` snapshot.
     """
+    if cached_only:
+        cached = cached_listing_snapshot(root)
+        return cached.rows if cached is not None else ()
     return read_listing(root, now=now, ttl_s=ttl_s, catalog=catalog)[0]
 
 

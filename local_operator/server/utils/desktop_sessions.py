@@ -16,6 +16,7 @@ import copy
 import functools
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
@@ -23,7 +24,8 @@ import sys
 import threading
 import time
 import uuid
-from collections import deque
+import weakref
+from collections import OrderedDict, deque
 from collections.abc import (
     AsyncGenerator,
     AsyncIterator,
@@ -38,7 +40,10 @@ from typing import TYPE_CHECKING, Any, BinaryIO, Final, Literal, TypeVar, cast
 
 from anyio import CancelScope
 from fastapi import HTTPException
+from pydantic import BaseModel
+from pydantic_core import to_jsonable_python as _pydantic_to_jsonable
 
+from local_operator import resume as _resume_mod
 from local_operator.agent_avatar import session_row_fields
 from local_operator.fork import fork_instant
 from local_operator.harness.jobs import TRAJECTORY_SEQ_KEY
@@ -56,9 +61,11 @@ from local_operator.harness.types import (
     HistoryDeltaEvent,
     ModelSpec,
     SupplementProgressEvent,
+    Usage,
 )
 from local_operator.i18n.keys import wire_errors_desktop as _wd
 from local_operator.resume import (
+    GOAL_SIDECAR_NAME,
     ORIGIN_AGENT_CONFIG,
     ORIGIN_COMPUTER_COPILOT,
     ORIGIN_SUBAGENT,
@@ -76,6 +83,8 @@ from local_operator.server.utils.attention_coordinator import AttentionCoordinat
 from local_operator.server.utils.executors import (
     run_background,
     run_interactive,
+    run_mesh,
+    run_open_meta,
     run_search,
     run_snapshot,
 )
@@ -100,6 +109,7 @@ from local_operator.session import transcript_find, transcript_index
 #
 # ``set_pin`` is aliased only because this adapter's own method of that name is
 # the caller's entry point; the store function stays the single writer.
+from local_operator.session.archived import ARCHIVED_FILE
 from local_operator.session.archived import set_archived as set_session_archived
 from local_operator.session.attached import (
     DESKTOP_CONTROL_ATTACH_S,
@@ -115,13 +125,22 @@ from local_operator.session.attention import (
     acknowledge_session_receipt,
 )
 from local_operator.session.catalog import (
+    CATALOGUE_SORT_ACTIVITY,
     DECORATION_ATTENTION,
     CatalogueScope,
     ScopeCensus,
-    catalogue_page,
 )
+from local_operator.session.catalog import (
+    _memoized_binding as _catalog_memoized_binding,
+)
+from local_operator.session.catalog import catalogue_page
 from local_operator.session.cleanup import delete_session
 from local_operator.session.cold_model import resolve_birth_effort
+from local_operator.session.condensed_page_cache import (
+    CondensedPageMeta,
+    condensed_page_cache,
+    size_condensed_page,
+)
 from local_operator.session.condensed_reader import (
     CONDENSED_DEFAULT_LIMIT,
     CONDENSED_HISTORY_MAX_WIRE_BYTES,
@@ -143,8 +162,28 @@ from local_operator.session.delta_merge import (
 )
 from local_operator.session.errors import TEAM_RESTORE_NOTICE_CODES, MoveIndeterminate
 from local_operator.session.frontend_state import (
+    _MODEL_CATALOGUE_LINE_LIMIT,
+    JOB_TEXT_FLOOR_CHARS,
+    JOB_TEXT_FRAME_BUDGET_CHARS,
     FrontendSync,
     FrontendUpdate,
+    JobState,
+    _bound_goal_record_in_place,
+    _bound_job_text_in_place,
+    _bound_launch_ids_across_jobs,
+    _bound_launch_prompts_across_jobs,
+    _bound_model_catalogue_in_place,
+    _bound_peer_cycle_display_in_place,
+    _bound_usage_diagnostics_in_place,
+    _elide_derivable_launch_id_in_place,
+    _elide_row_facts_in_place,
+    _frame_line_bytes,
+    _FrozenMapping,
+    _FrozenSequence,
+    _wire_value,
+    _yield_asks_when_the_frame_has_no_room,
+    _yield_pending_gates_when_the_frame_has_no_room,
+    _yield_spend_channels_when_the_frame_has_no_room,
     attach_frame_attention,
     bound_ask_snapshot_in_place,
     bound_delta_rows_in_place,
@@ -158,6 +197,7 @@ from local_operator.session.inline_ui import (
     inline_ui_provider_login_opt_in,
 )
 from local_operator.session.last_user import last_user_at
+from local_operator.session.list_signal import session_list_epoch_path
 from local_operator.session.model_selection import session_uses_test_hosting
 from local_operator.session.open_frame import (
     OPEN_FRAME_MAX_BYTES,
@@ -188,6 +228,7 @@ from local_operator.session.page_cache import load_transcript_page
 from local_operator.session.placement import local_placement, read_stamp
 from local_operator.session.restored_rows import record_field
 from local_operator.session.retention import (
+    ATTACHMENT_SIDECAR_FILENAME,
     COMPUTER_SHAPE,
     DESKTOP_MARKER_NAME,
     DESKTOP_PURPOSE_KEY,
@@ -196,6 +237,7 @@ from local_operator.session.retention import (
     read_desktop_shape,
     session_activity,
 )
+from local_operator.session.roster_sidecar import SUBAGENT_ROSTER_SIDECAR
 from local_operator.session.row_clip import (
     bound_history_entries,
     canonical_row_bytes,
@@ -221,6 +263,11 @@ from local_operator.session.runtime.inline_ui_egress import (
 )
 from local_operator.session.runtime.types import JOURNAL_ORDER_EVENT
 from local_operator.session.session_search import SessionMatch, search_store
+from local_operator.session.temporary import CHANGES_NAME as _TEMPORARY_CHANGES_NAME
+from local_operator.session.temporary import STATE_NAME as _TEMPORARY_STATE_NAME
+from local_operator.session.temporary import (
+    TOMBSTONES_NAME as _TEMPORARY_TOMBSTONES_NAME,
+)
 from local_operator.session.temporary import RowProjector as _TemporaryRows
 from local_operator.session.transcript import (
     ENTRY_MESSAGE,
@@ -247,8 +294,10 @@ from local_operator.tui.move_targets import (
     remember_recent,
     validate_target,
 )
-from local_operator.tui.sidebar_pins import read_pins
+from local_operator.tui.sidebar_pins import PINS_FILE, read_pins
 from local_operator.tui.sidebar_pins import set_pin as set_sidebar_pin
+
+_DEFAULT_READ_SESSION_ATTACHMENT = read_session_attachment
 
 logger = logging.getLogger(__name__)
 
@@ -471,9 +520,57 @@ RECONNECT_DWELL_S = 20.0
 #: ``BRIDGE_COUNT`` LRU pressure. Disabled whenever ``RECONNECT_DWELL_S <= 0``.
 PASSIVE_LIVE_DWELL_S = 300.0
 
+#: How many idle cold desktop facades the pool keeps built AHEAD of the next
+#: open (bounded LRU, most-recently-relevant first). A cold facade is the
+#: single largest stage of a cold open's preheader (``facade_ms`` 475-1,170 ms
+#: in the field), so building the likely-next sessions in the background moves
+#: that work off the click. Bounded because each warm facade holds its
+#: restored frontend state; an entry is dropped (and its facade disposed) as
+#: soon as a viewer acquires it, and a candidate may replace a lower-priority
+#: entry at this cap. The head is bounded: the sidebar's pin store holds up to
+#: ``PINS_LIMIT`` (50) rows and the candidate window is
+#: ``WARM_FACADE_CANDIDATE_LIMIT`` (16), so this covers the first bounded
+#: pinned/visible slice, not an unbounded pin list.
+WARM_FACADE_LIMIT = 8
+
+#: How many vacant warm slots may be PROTECTED for user-action focus entries
+#: (last-viewed / cold click). Half the LRU always stays available to
+#: sidebar-list candidates: without this cap, viewing enough sessions fills
+#: every slot with protected focus entries and silently starves the list.
+WARM_FACADE_FOCUS_LIMIT = WARM_FACADE_LIMIT // 2
+
+#: How long after becoming focus-protected a warm entry keeps that priority.
+#: Older viewed entries are demoted to list priority (still warm, now
+#: evictable by a current list candidate) instead of pinning the slot forever.
+WARM_FACADE_FOCUS_TTL_S = 120.0
+
+#: How many ordered session ids one schedule request may contribute (the warm
+#: LRU's capacity plus a bounded look-ahead so resident/running rows skipped by
+#: the queue do not starve the rows behind them). Both the list route and the
+#: queue use this cap, so no poll can grow the candidate pool without bound.
+WARM_FACADE_CANDIDATE_LIMIT = WARM_FACADE_LIMIT * 2
+
+#: Settle delay before a background prewarm builds: the sidebar list response
+#: and the detaching stream that scheduled it must land first, and the first
+#: paint must stay uncontested.
+WARM_FACADE_DELAY_S = 0.25
+
+#: How long after an interactive ``/events`` view's stream ENDED a session
+#: still counts as recently viewed for the after-detach warm rebuild. Stamped
+#: at stream end (not only at open: a long-lived stream would otherwise age
+#: out before its own detach) and sized to cover the passive live dwell
+#: (``PASSIVE_LIVE_DWELL_S``) plus the reconnect dwell with room for a slow
+#: teardown.
+WARM_FACADE_VIEW_WINDOW_S = PASSIVE_LIVE_DWELL_S + RECONNECT_DWELL_S + 60.0
+
 #: Maximum unread journal suffix scanned to bridge a ``[cold_snapshot, bind]``
 #: gap or same-inode append during snapshot assembly.
 COLD_GAP_MAX_BYTES: Final = 4 * 1024 * 1024
+
+#: Cache-key suffix for a stale-witness condensed page kept in the append slot.
+#: Its witness is the journal signature in the page's own append anchor, so the
+#: next stale read of the same request can reuse or extend it across an append.
+_APPEND_CACHE_KEY: Final = "__condensed-append__"
 
 #: How often the dwell re-reads the module clock before it lets go.
 #:
@@ -571,19 +668,95 @@ def shutdown_snapshot_pool(*, wait: bool = False) -> None:
         executor.shutdown(wait=wait, cancel_futures=True)
 
 
+class OpenFrameTiming:
+    """Monotonic stage marks for one ``/events`` open's first snapshot frame.
+
+    WHY ALWAYS ON. ``LOP_OPEN_TRACE`` is read once at import and the desktop
+    spawns the backend without it, so a live slow open has no attribution
+    (``local_operator/session/open_trace.py``). This carrier is a handful of
+    ``time.monotonic`` reads and float writes on a path already paying for the
+    snapshot; the route logs ONE warning line from it only when the open
+    crosses its slow threshold. Fields are seconds; ``None`` means the stage
+    ran nowhere on this open.
+
+    The preheader split is ``locate_s`` (session context enter -> bridge
+    acquire: pool lock, cold lookup flight, cwd confirmation hop, retired-bridge
+    wait), ``bridge_lock_s`` (waiting on the bridge's own lock in ``acquire``),
+    ``facade_s`` (``_ensure_facade``), ``attach_s`` (the read-attach attempt
+    from ``_start_read_attach`` through its grant wait) and ``subscribe_s``
+    (``bridge.subscribe`` in the route). The history split is ``fork_s``
+    (``_fork_metadata``), ``header_s`` (index header + companion stat),
+    ``offload_queue_s`` (page-read submission -> worker start),
+    ``history_worker_s`` (worker execution) and ``history_resume_s`` (worker
+    completion -> coroutine resume on the loop).
+    """
+
+    __slots__ = (
+        "route_at",
+        "preheader_s",
+        "pool_queue_s",
+        "attention_s",
+        "history_s",
+        "snap_total_s",
+        "gen_snapshot_s",
+        "encode_s",
+        "chars",
+        "locate_s",
+        "bridge_lock_s",
+        "facade_s",
+        "facade_cold_open",
+        "attach_s",
+        "subscribe_s",
+        "fork_s",
+        "header_s",
+        "offload_queue_s",
+        "history_worker_s",
+        "history_resume_s",
+    )
+
+    def __init__(self, route_at: float) -> None:
+        self.route_at = route_at
+        self.preheader_s: float | None = None
+        self.pool_queue_s: float | None = None
+        self.attention_s: float | None = None
+        self.history_s: float | None = None
+        self.snap_total_s: float | None = None
+        self.gen_snapshot_s: float | None = None
+        self.encode_s: float | None = None
+        self.chars: int | None = None
+        self.locate_s: float | None = None
+        self.bridge_lock_s: float | None = None
+        self.facade_s: float | None = None
+        #: True when this open had to build (or stale-rebuild) its facade, so
+        #: the route can queue the cold-click follow-up prewarm. Not a wire or
+        #: ``[open-slow]`` field: internal decision input only.
+        self.facade_cold_open: bool = False
+        self.attach_s: float | None = None
+        self.subscribe_s: float | None = None
+        self.fork_s: float | None = None
+        self.header_s: float | None = None
+        self.offload_queue_s: float | None = None
+        self.history_worker_s: float | None = None
+        self.history_resume_s: float | None = None
+
+
 @dataclass(slots=True)
 class _WireBuild:
     """One in-flight snapshot build and how many opens are awaiting it.
 
     ``work`` is the pool's own future (cancellable only while queued);
     ``future`` is its loop-side wrapper the waiters shield. ``waiters`` is only
-    touched on the serving loop, so it needs no lock.
+    touched on the serving loop, so it needs no lock. ``queue_wait`` holds one
+    element once a worker starts the build (seconds from pool submission to
+    the worker picking it up), written on the worker thread and read on the
+    loop after the awaited future resolves.
     """
 
     capture: "_WireCapture"
     work: concurrent.futures.Future[dict[str, Any]]
     future: asyncio.Future[dict[str, Any]]
     waiters: int = 0
+    queue_wait: list[float] = field(default_factory=list)
 
 
 @dataclass(frozen=True, slots=True)
@@ -618,6 +791,22 @@ class _ColdSnapshotCut:
     # viewer's cold snapshot removes any ID no longer common to all waiting
     # cold viewers without touching IDs emitted by live events.
     seeded_ids: set[str] = field(default_factory=set)
+
+
+def _read_condensed_sized(
+    directory: Any, *, want_size: bool, **kwargs: Any
+) -> tuple[Any, int | None]:
+    """Read one condensed page in a worker and size it there for the page cache.
+
+    Sizing a page walks its reachable objects (milliseconds on a large page), so
+    keep it off the event loop just like ``page_cache._read_and_publish``.
+    ``read_condensed_page`` is resolved from this module's globals so a test spy
+    patching it still observes the real call.
+    """
+    result = read_condensed_page(directory, **kwargs)
+    if want_size and result is not kwargs.get("append_previous"):
+        return result, size_condensed_page(result)
+    return result, None
 
 
 @dataclass(slots=True)
@@ -686,6 +875,324 @@ class _OpeningHistoryCut:
             return True
 
 
+#: Bounded LRU caching base slim desktop job dicts by canonical frozen
+#: ``JobState`` object identity. Each entry stores ``(weakref.ref(job), base)``
+#: and verifies ``ref() is job`` on lookup so GC'd jobs are never pinned and
+#: Python ``id()`` address reuse can never match a different instance.
+_SLIM_JOB_CACHE_MAX: Final[int] = 4096
+_SLIM_JOB_CACHE_LOCK = threading.Lock()
+_SLIM_JOB_CACHE: OrderedDict[int, tuple[weakref.ref[Any], dict[str, Any]]] = OrderedDict()
+
+
+def _fast_json_value(value: Any) -> Any:
+    """Thaw frozen job containers to plain JSON-compatible Python values.
+
+    Matches Pydantic's ``model_dump(mode="json")`` for common JSON containers
+    and primitives without running ``SchemaSerializer``, falling back to
+    ``model_dump`` / ``to_jsonable_python`` for exotic values (``BaseModel``,
+    ``Enum``, ``datetime``, ``Path``, non-string keys, etc.).
+    """
+    value_type = type(value)
+    if value is None or value_type is str or value_type is int or value_type is bool:
+        return value
+    if value_type is float:
+        return value if math.isfinite(value) else None
+    if value_type is _FrozenMapping:
+        out: dict[str, Any] = {}
+        for k, v in tuple.__iter__(value):
+            if type(k) is not str:
+                return _pydantic_to_jsonable(dict(tuple.__iter__(value)))
+            out[k] = _fast_json_value(v)
+        return out
+    if value_type is dict:
+        out = {}
+        for k, v in value.items():
+            if type(k) is not str:
+                return _pydantic_to_jsonable(value)
+            out[k] = _fast_json_value(v)
+        return out
+    if value_type is _FrozenSequence or value_type is list or value_type is tuple:
+        return [_fast_json_value(item) for item in value]
+    if value_type is frozenset or value_type is set:
+        return [_fast_json_value(item) for item in value]
+    if isinstance(value, _FrozenMapping):
+        out = {}
+        for k, v in value.items():
+            if type(k) is not str:
+                return _pydantic_to_jsonable(dict(value.items()))
+            out[k] = _fast_json_value(v)
+        return out
+    if isinstance(value, _FrozenSequence):
+        return [_fast_json_value(item) for item in value]
+    if isinstance(value, BaseModel):
+        return value.model_dump(mode="json")
+    return _pydantic_to_jsonable(_wire_value(value))
+
+
+def _is_cacheable_slim_job(job: Any) -> bool:
+    """True when ``job``'s projected fields carry only immutable/frozen values."""
+    if type(job) is not JobState:
+        return False
+    details = job.latest_details
+    if type(details) is dict:
+        # An unfrozen mutable dict on ``latest_details`` could be mutated in
+        # place by external code; still skip caching only when open/kept.
+        settled = (
+            job.queued is not True
+            and job.type != "music"
+            and str(job.status or "").lower() in _DESKTOP_SETTLED_JOB_STATUSES
+        )
+        if not settled:
+            return False
+    prompts = job.launch_prompts
+    if type(prompts) is dict and prompts:
+        return False
+    return True
+
+
+def _base_slim_job_dict(job: Any) -> dict[str, Any]:
+    """Project one ``JobState`` directly to its pre-roster-budget slim desktop dict.
+
+    Emits keys in exact ``JobState.model_fields`` order matching
+    ``sync_wire_payload`` + ``slim_desktop_job_row`` without invoking Pydantic
+    ``SchemaSerializer`` over dropped fields (``trajectory``, ``todos``,
+    ``descendant_usage``, ``usage.cost_components``, ``attempt_aliases``, etc.).
+    """
+    if not isinstance(job, JobState):
+        if isinstance(job, dict):
+            return slim_desktop_job_row(job)
+        dumped = _fast_json_value(job)
+        return slim_desktop_job_row(dumped) if isinstance(dumped, dict) else dumped
+
+    job_id = job.id
+    job_type = job.type
+    status = job.status
+    queued = job.queued
+    slim: dict[str, Any] = {
+        "id": job_id,
+        "type": job_type,
+        "status": status,
+    }
+    if queued is True:
+        slim["queued"] = True
+    label = job.label
+    if label:
+        slim["label"] = label
+
+    details = job.latest_details
+    if details is not None:
+        settled_drop = (
+            queued is not True
+            and job_type != "music"
+            and str(status or "").lower() in _DESKTOP_SETTLED_JOB_STATUSES
+        )
+        if not settled_drop:
+            thawed_details = _fast_json_value(details)
+            if not _empty_wire_value(thawed_details):
+                slim["latest_details"] = thawed_details
+
+    error_text = job.error_text
+    if error_text:
+        slim["error_text"] = error_text
+    result_text = job.result_text
+    if result_text:
+        slim["result_text"] = result_text
+    model_label = job.model_label
+    if model_label:
+        slim["model_label"] = model_label
+    context_window = job.context_window
+    if context_window is not None:
+        slim["context_window"] = context_window
+
+    usage = job.usage
+    if usage is not None:
+        if isinstance(usage, Usage):
+            slim["usage"] = {
+                "input_tokens": usage.input_tokens,
+                "context_tokens": usage.context_tokens,
+            }
+        elif isinstance(usage, (Mapping, _FrozenMapping)):
+            raw_usage = _fast_json_value(usage)
+            if isinstance(raw_usage, dict) and raw_usage:
+                slim["usage"] = {k: v for k, v in raw_usage.items() if k in DESKTOP_JOB_USAGE_KEYS}
+
+    direct_cost = job.direct_cost
+    if direct_cost is not None:
+        cost_val = _fast_json_value(direct_cost)
+        if cost_val is not None:
+            slim["direct_cost"] = cost_val
+    start_time = job.start_time
+    if start_time is not None:
+        start_val = _fast_json_value(start_time)
+        if start_val is not None:
+            slim["start_time"] = start_val
+    settled_at = job.settled_at
+    if settled_at is not None:
+        settled_val = _fast_json_value(settled_at)
+        if settled_val is not None:
+            slim["settled_at"] = settled_val
+    prompt = job.prompt
+    if prompt:
+        slim["prompt"] = prompt
+    agent_role = job.agent_role
+    if agent_role:
+        slim["agent_role"] = agent_role
+    parent_job_id = job.parent_job_id
+    if parent_job_id:
+        slim["parent_job_id"] = parent_job_id
+    session_id = job.session_id
+    if session_id:
+        slim["session_id"] = session_id
+
+    launch_message_id = job.launch_message_id
+    if launch_message_id and launch_message_id != (f"subagent-launch:{job_id}" if job_id else ""):
+        slim["launch_message_id"] = launch_message_id
+
+    launch_prompts = job.launch_prompts
+    if launch_prompts:
+        thawed_prompts = _fast_json_value(launch_prompts)
+        if isinstance(thawed_prompts, dict) and thawed_prompts:
+            slim["launch_prompts"] = thawed_prompts
+
+    if job.streaming is True:
+        slim["streaming"] = True
+    queued_steers = job.queued_steers
+    if queued_steers is not None:
+        slim["queued_steers"] = queued_steers
+    if job.input_ready is True:
+        slim["input_ready"] = True
+    if job.paused is True:
+        slim["paused"] = True
+    return slim
+
+
+def _clone_base_slim_job(base: dict[str, Any]) -> dict[str, Any]:
+    """Return a mutator-safe copy of one cached base slim desktop job dict."""
+    row = dict(base)
+    usage = row.get("usage")
+    if isinstance(usage, dict):
+        row["usage"] = dict(usage)
+    prompts = row.get("launch_prompts")
+    if isinstance(prompts, dict):
+        row["launch_prompts"] = dict(prompts)
+    details = row.get("latest_details")
+    if isinstance(details, (dict, list)):
+        row["latest_details"] = copy.deepcopy(details)
+    return row
+
+
+def _project_desktop_slim_jobs(raw_jobs: Sequence[Any]) -> list[Any]:
+    """Build bounded slim desktop job rows directly from canonical ``JobState``s.
+
+    Reuses cached base projections per frozen ``JobState`` identity (1 lock
+    acquisition per roster), shallow-clones each row for mutator isolation, and
+    applies the exact roster-wide bounds from ``sync_wire_payload``.
+    """
+    n = len(raw_jobs)
+    bases: list[dict[str, Any] | None] = [None] * n
+    miss_indices: list[int] = []
+    with _SLIM_JOB_CACHE_LOCK:
+        for idx, job in enumerate(raw_jobs):
+            job_key = id(job)
+            cached = _SLIM_JOB_CACHE.get(job_key)
+            if cached is not None and cached[0]() is job:
+                _SLIM_JOB_CACHE.move_to_end(job_key)
+                bases[idx] = cached[1]
+            else:
+                miss_indices.append(idx)
+
+    to_store: list[tuple[int, weakref.ref[Any], dict[str, Any]]] = []
+    for idx in miss_indices:
+        job = raw_jobs[idx]
+        base = _base_slim_job_dict(job)
+        bases[idx] = base
+        if _is_cacheable_slim_job(job):
+            try:
+                ref = weakref.ref(job)
+            except TypeError:
+                ref = None
+            if ref is not None:
+                to_store.append((id(job), ref, base))
+
+    if to_store:
+        with _SLIM_JOB_CACHE_LOCK:
+            for job_key, ref, base in to_store:
+                _SLIM_JOB_CACHE[job_key] = (ref, base)
+                _SLIM_JOB_CACHE.move_to_end(job_key)
+            while len(_SLIM_JOB_CACHE) > _SLIM_JOB_CACHE_MAX:
+                _SLIM_JOB_CACHE.popitem(last=False)
+
+    rows: list[Any] = [
+        _clone_base_slim_job(base) if isinstance(base, dict) else base for base in bases
+    ]
+    text_share = max(JOB_TEXT_FLOOR_CHARS, JOB_TEXT_FRAME_BUDGET_CHARS // max(1, n))
+    has_prompts = False
+    has_launch_ids = False
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        if "result_text" in row or "prompt" in row or "error_text" in row:
+            _bound_job_text_in_place(row, share=text_share)
+        if "launch_prompts" in row:
+            has_prompts = True
+        if "launch_message_id" in row:
+            has_launch_ids = True
+
+    if has_prompts:
+        _bound_launch_prompts_across_jobs(rows)
+    if has_launch_ids:
+        for row in rows:
+            if isinstance(row, dict) and "launch_message_id" in row:
+                _elide_derivable_launch_id_in_place(row)
+        _bound_launch_ids_across_jobs(rows)
+    if has_prompts or has_launch_ids:
+        for row in rows:
+            if isinstance(row, dict):
+                _elide_row_facts_in_place(row)
+    return rows
+
+
+def _rebound_desktop_payload_in_place(
+    payload: dict[str, Any], snapshot: dict[str, Any], reference: Any
+) -> None:
+    """Re-apply ``sync_wire_payload``'s residual size bounds after attaching slim jobs."""
+    has_goal_record = bool(snapshot.get("goal_history")) or isinstance(
+        snapshot.get("goal_judge"), dict
+    )
+    if has_goal_record:
+        _bound_goal_record_in_place(payload, snapshot, over_limit=True)
+    if _frame_line_bytes(payload) > _MODEL_CATALOGUE_LINE_LIMIT:
+        _bound_model_catalogue_in_place(payload, snapshot, over_limit=True)
+        _bound_peer_cycle_display_in_place(snapshot, payload=payload)
+        _yield_spend_channels_when_the_frame_has_no_room(payload, snapshot)
+        _bound_usage_diagnostics_in_place(payload, snapshot)
+        _yield_pending_gates_when_the_frame_has_no_room(snapshot, payload)
+        _yield_asks_when_the_frame_has_no_room(snapshot, payload)
+    if _frame_line_bytes(payload) > _MODEL_CATALOGUE_LINE_LIMIT:
+        live_events = snapshot.get("live_events")
+        if isinstance(live_events, list):
+            for event in live_events:
+                if isinstance(event, dict) and "inline_ui" in event:
+                    event.pop("inline_ui", None)
+    live_text = getattr(reference, "_live_text", None)
+    if live_text is not None and _frame_line_bytes(payload) > _MODEL_CATALOGUE_LINE_LIMIT:
+        live_events = snapshot.get("live_events")
+        if isinstance(live_events, list):
+            for event in live_events:
+                if not isinstance(event, dict) or event.get("type") != "message_update":
+                    continue
+                message = event.get("message")
+                if isinstance(message, dict) and message.get("id") == live_text.message_id:
+                    message["content"] = []
+                    event.pop("inline_ui", None)
+                    delta = event.get("delta", "")
+                    if isinstance(delta, str) and _frame_line_bytes(payload) > (
+                        _MODEL_CATALOGUE_LINE_LIMIT
+                    ):
+                        event["delta"] = delta[-1:]
+                    break
+
+
 def _wire_state_of(capture: _WireCapture) -> dict[str, Any]:
     """Build the bounded ``FrontendSync`` wire payload from one capture.
 
@@ -694,47 +1201,15 @@ def _wire_state_of(capture: _WireCapture) -> dict[str, Any]:
     spelling of the build, used inline by ``state()`` and off-loop by the
     snapshot, so the two can never serve different bytes.
     """
-    # THE REFERENCE IS SERIALIZED AS IS, NOT CLONED FIRST. ``state()`` used to go
-    # through ``frontend_state`` -- a deep clone of every job so a caller may
-    # mutate its copy -- and then only DUMP it. A dump does not mutate, and the
-    # canonical object never changes after install, so the clone bought nothing
-    # here; dropping it measured 599 -> 343 ms per build and 454 -> 145 GC
-    # collections on a 2,000-job roster (GC passes hold the GIL whatever thread
-    # triggers them, which is what still reached ``/health`` from the worker).
-    # The bytes are identical: ``test_desktop_snapshot_off_loop`` compares the
-    # two builds. ``model_copy`` is shallow and builds a new object.
-    # Pre-slim heavy per-job fields that desktop omits BEFORE Pydantic
-    # serialization so 256+ settled children do not serialize 500-event
-    # trajectories or todos only for slim_desktop_job_rows_in_place to drop them.
+    # Serialize all non-job fields through ``sync_wire_payload`` with ``jobs=()``
+    # so Pydantic never dumps ~20 dropped fields + ``cost_components`` across
+    # hundreds of settled jobs only for ``slim_desktop_job_rows_in_place`` to
+    # discard them. Slim desktop jobs are projected directly (with per-JobState
+    # caching) and attached onto ``snapshot["jobs"]``, followed by the exact
+    # residual line-limit check when the assembled frame exceeds 1 MiB.
     raw_jobs = capture.reference.jobs
     if raw_jobs:
-        preslimmed_jobs = [
-            (
-                job.model_copy(
-                    update={
-                        k: v
-                        for k, v in (
-                            ("trajectory", ()),
-                            ("todos", None),
-                            ("descendant_usage", None),
-                            ("attempt_aliases", ()),
-                        )
-                        if getattr(job, k, None)
-                    }
-                )
-                if (
-                    getattr(job, "trajectory", None)
-                    or getattr(job, "todos", None)
-                    or getattr(job, "descendant_usage", None)
-                    or getattr(job, "attempt_aliases", None)
-                )
-                else job
-            )
-            for job in raw_jobs
-        ]
-        state = capture.reference.model_copy(
-            update={"attention": capture.attention, "jobs": preslimmed_jobs}
-        )
+        state = capture.reference.model_copy(update={"attention": capture.attention, "jobs": ()})
     else:
         state = capture.reference.model_copy(update={"attention": capture.attention})
     payload = sync_wire_payload(
@@ -748,8 +1223,10 @@ def _wire_state_of(capture: _WireCapture) -> dict[str, Any]:
         inline_ui_capable=True,
     )
     snapshot = payload.get("snapshot")
-    if isinstance(snapshot, dict):
-        slim_desktop_job_rows_in_place(snapshot)
+    if isinstance(snapshot, dict) and raw_jobs:
+        snapshot["jobs"] = _project_desktop_slim_jobs(raw_jobs)
+        if _frame_line_bytes(payload) > _MODEL_CATALOGUE_LINE_LIMIT:
+            _rebound_desktop_payload_in_place(payload, snapshot, capture.reference)
     return payload
 
 
@@ -1653,7 +2130,7 @@ async def _settle_unconfirmed_move(
     """
     if not bridge.cwd_unconfirmed:
         return
-    raw = await asyncio.to_thread(read_marker)
+    raw = await run_interactive(bridge, read_marker)
     durable = ""
     if raw is not None:
         try:
@@ -1664,7 +2141,7 @@ async def _settle_unconfirmed_move(
             durable = str(payload.get("cwd", ""))
     remote = bridge.remote
     facade = str(getattr(remote, "cwd", "") or "") if remote is not None else ""
-    owner = await asyncio.to_thread(_live_owner_cwd, bridge.root, bridge.session_id)
+    owner = await run_interactive(bridge, _live_owner_cwd, bridge.root, bridge.session_id)
     observed = f"marker={durable!r} bridge={bridge.cwd!r} facade={facade!r} owner={owner!r}"
 
     if owner and owner == facade and owner != durable:
@@ -1677,7 +2154,8 @@ async def _settle_unconfirmed_move(
         # such — never as a refusal, which would tell the client to act on a
         # directory nobody confirmed.
         try:
-            await asyncio.to_thread(
+            await run_interactive(
+                bridge,
                 write_desktop_marker,
                 marker_dir,
                 Path(owner),
@@ -1894,14 +2372,15 @@ async def _move_session(bridge: DesktopSessionBridge, requested: str) -> MoveRec
     # inventory, shell and file tools included, with nothing anywhere saying so.
     # The bytes are the contract the two writers share; a field only one of them
     # knows about is a field the other silently erases.
-    previous_model = await asyncio.to_thread(
-        lambda: stored_draft_model(read_desktop_marker(marker_dir))
+    previous_model = await run_interactive(
+        bridge, lambda: stored_draft_model(read_desktop_marker(marker_dir))
     )
-    previous_purpose = await asyncio.to_thread(read_desktop_purpose, marker_dir)
-    previous_shape = await asyncio.to_thread(read_desktop_shape, marker_dir)
-    previous_marker = await asyncio.to_thread(read_marker)
+    previous_purpose = await run_interactive(bridge, read_desktop_purpose, marker_dir)
+    previous_shape = await run_interactive(bridge, read_desktop_shape, marker_dir)
+    previous_marker = await run_interactive(bridge, read_marker)
     try:
-        await asyncio.to_thread(
+        await run_interactive(
+            bridge,
             write_desktop_marker,
             marker_dir,
             directory,
@@ -1960,7 +2439,7 @@ async def _move_session(bridge: DesktopSessionBridge, requested: str) -> MoveRec
         # longer reaches here at all (the route owns and joins this operation),
         # so this is the shutdown path.
         try:
-            await asyncio.to_thread(restore_marker, previous_marker)
+            await run_interactive(bridge, restore_marker, previous_marker)
         except MoveIndeterminate:
             # The rollback could not run, so the durable copy and this bridge
             # now disagree about where the session works. That is the same
@@ -1974,7 +2453,7 @@ async def _move_session(bridge: DesktopSessionBridge, requested: str) -> MoveRec
     # Best effort by contract, and off the loop because it is a read, a write and
     # an atomic replace. Sharing the recents list with the TUI is a bonus of
     # sharing the file, not the point of writing it here.
-    await asyncio.to_thread(remember_recent, bridge.root, directory)
+    await run_interactive(bridge, remember_recent, bridge.root, directory)
 
     # A DEFINITE accepted move is itself the reconciliation: both the durable
     # copy and this bridge now name one directory, so any earlier doubt is
@@ -2132,6 +2611,34 @@ class PreEncodedFrame(dict[str, Any]):
         return copy.deepcopy(dict(self), memo)
 
 
+@dataclass(frozen=True, slots=True)
+class _DetachWork:
+    """The resources one :meth:`DesktopSessionBridge._quiesce_detach_locked` mark detached.
+
+    One teardown generation: :meth:`DesktopSessionBridge._finish_detach` owns
+    exactly these handles and touches no bridge field, so a new facade
+    generation may be installed on the bridge while they are still being
+    cancelled or disposed.
+    """
+
+    facade_task: asyncio.Task[Any] | None
+    frontend_drain: asyncio.Task[Any] | None
+    settle_task: asyncio.Task[Any] | None
+    watch_task: asyncio.Task[Any] | None
+    refresh_watch_task: asyncio.Task[Any] | None
+    lease_warm_task: asyncio.Task[Any] | None
+    read_attach_task: asyncio.Task[Any] | None
+    warm_task: asyncio.Task[Any] | None
+    unsubscribers: list[Callable[[], None]]
+    remote: AttachedSession | None
+    disposals: tuple[asyncio.Task[Any], ...]
+    attention_task: asyncio.Task[Any] | None
+    attention_refresh: asyncio.Task[Any] | None
+    #: Whether this detach may schedule a bounded warm rebuild for a recently
+    #: viewed session (false for a warm-eviction discard: that must not loop).
+    allow_rewarm: bool = False
+
+
 @dataclass(eq=False)
 class DesktopSubscription:
     id: str = field(default_factory=lambda: uuid.uuid4().hex)
@@ -2265,6 +2772,43 @@ def _json_copy(value: Any) -> Any:
     return json.loads(json.dumps(value))
 
 
+def _start_index_refresh(
+    root: Path,
+    session_id: str,
+    *,
+    snapshot_budget: bool = False,
+    executors: Any = None,
+) -> Any:
+    """Start a session's background index refresh from an open's read path.
+
+    PRICED AGAINST THE BUDGET THAT IS ACTUALLY WAITING. ``transcript_index``
+    defers a refresh whose hydration + rederivation cannot land inside its
+    first-paint wait (``_FIRST_PAINT_WAIT_S``, the manifest's 200 ms). The
+    desktop open frame's snapshot budget is its own, shorter one
+    (``OPEN_FRAME_SNAPSHOT_BUDGET_S``, 120 ms), and a live paint hold is by
+    definition that frame being built (the events route holds it from entry
+    until the snapshot is written). So a refresh started here while a hold is
+    live -- or by the frame's own ``_frame_index`` -- is priced against the
+    snapshot's budget: a stale index whose decode cannot land inside it is
+    deferred until the frame is out instead of starting its GIL-holding JSON
+    step beside the frame, and ``refresh_paused_for_paint`` (asked with the
+    same budget) tells the frame not to spend its budget awaiting it. Outside a
+    hold the plain two-argument call is made unchanged, so substituted
+    refreshers keep their signature.
+    """
+    from local_operator.session import transcript_index
+
+    token = transcript_index._REFRESH_EXECUTORS.set(executors)
+    try:
+        if snapshot_budget or transcript_index.paint_hold_live(root, session_id):
+            return transcript_index.start_refresh(
+                root, session_id, wait_s=OPEN_FRAME_SNAPSHOT_BUDGET_S
+            )
+        return transcript_index.start_refresh(root, session_id)
+    finally:
+        transcript_index._REFRESH_EXECUTORS.reset(token)
+
+
 class DesktopSessionBridge:
     def __init__(
         self,
@@ -2279,6 +2823,7 @@ class DesktopSessionBridge:
         executors: Any = None,
         attention_coordinator: AttentionCoordinator | None = None,
         on_computer_escalation: Callable[[dict[str, Any]], None] | None = None,
+        on_facade_detached: Callable[[str], None] | None = None,
     ) -> None:
         self.root, self.session_id, self.cwd = root, session_id, cwd
         # Attention, companion facts and the opening-cut check can outlive their
@@ -2289,6 +2834,21 @@ class DesktopSessionBridge:
         self._open_worker = functools.partial(run_snapshot, executors)
         self._attention_coordinator: AttentionCoordinator | None = attention_coordinator
         self._on_computer_escalation = on_computer_escalation
+        #: Pool hook told when this bridge's facade finishes detaching with
+        #: ``allow_rewarm`` (see ``_DetachWork``). ``None`` for direct bridge
+        #: constructions (tests, reduced apps) — they schedule no prewarm.
+        self._on_facade_detached = on_facade_detached
+        #: Whether the installed cold facade was built AHEAD of a viewer by
+        #: :meth:`prewarm_facade` (so the next acquire must validate it against
+        #: the journal/marker it was built from before serving it).
+        self._facade_prewarmed: bool = False
+        #: The source fingerprint captured when the current facade build
+        #: STARTED (before it read anything). Compared at first real acquire
+        #: so a prewarmed facade can never serve a journal that moved since.
+        self._facade_source_sig: tuple[Any, ...] | None = None
+        #: Set by :meth:`discard_idle_facade` so the detach it triggers (pool
+        #: LRU eviction of a warm entry) never schedules another prewarm.
+        self._warm_discarding: bool = False
         self._refresh_watch_task: asyncio.Task[None] | None = None
         self._refresh_watch_pending: bool = False
         #: A ``resume.SessionRow`` when ANOTHER DEVICE holds this conversation,
@@ -2381,6 +2941,15 @@ class DesktopSessionBridge:
         self.lock = asyncio.Lock()
         self.watch_lock = asyncio.Lock()
         self.move_lock = asyncio.Lock()
+        #: The single-flight cold facade build, if one is in progress (see
+        #: :meth:`_start_facade_build_locked`). Awaited OUTSIDE ``self.lock`` so a
+        #: same-session open arriving during the build joins the build instead of
+        #: queueing behind the bridge lock every other operation needs.
+        self._facade_task: asyncio.Task[AttachedSession] | None = None
+        #: Teardowns currently running OUTSIDE ``self.lock`` (see
+        #: :meth:`_start_detach_locked`). Tracked so :meth:`close` can await any
+        #: teardown still in flight, including one for an earlier facade generation.
+        self._teardown_tasks: set[asyncio.Task[None]] = set()
         self.unsubscribers: list[Any] = []
         #: Per-JOB reference count of the trajectory subscriptions this bridge
         #: holds on its owner connection — the desktop child reader's live path
@@ -2446,6 +3015,21 @@ class DesktopSessionBridge:
         #: leaving A's pane on the cold view with no transition. An attempt's own
         #: membership here cannot be cleared by a later one.
         self.read_attach_outran: set[asyncio.Task[bool]] = set()
+        #: The read-attach task this bridge started for an ownerless cold facade
+        #: and deliberately did not await (see :meth:`acquire`). While it is the
+        #: live task, ``_cold_fields`` does not report it as an ``attaching``
+        #: dial in flight and its settle publishes no redundant cold
+        #: ``frontend.replace``.
+        self._read_attach_ownerless_task: asyncio.Task[bool] | None = None
+        #: Pending read-attach grace waits for opens that carry an
+        #: ``OpenFrameTiming`` (the ``/events`` first frame). ``acquire`` starts
+        #: the bounded wait as its own task and the open's first ``snapshot``
+        #: joins it inside the parallel-read gather, so the grace overlaps the
+        #: history/attention reads instead of running serially before them (see
+        #: :meth:`_await_open_attach_gate`). Keyed by the request's own timing
+        #: carrier, so concurrent opens on one bridge never await each other's
+        #: grace; the entry is dropped when the gate finishes.
+        self._open_attach_gates: dict[OpenFrameTiming, asyncio.Task[None]] = {}
         #: Durable watermark of the earliest cold local snapshot served before
         #: the current facade finished binding; drained into a single bounded
         #: ``HistoryDeltaEvent`` on ``cold: true -> false``.
@@ -2585,7 +3169,12 @@ class DesktopSessionBridge:
         # wait for it, and the frame the attempt publishes when it settles
         # (``_read_attach_settled``) carries the verdict. Reporting ``False``
         # there would say "nothing is coming" over an attach that is.
-        in_flight = self.read_attach_task is not None and not self.read_attach_task.done()
+        in_flight_task = self.read_attach_task
+        in_flight = (
+            in_flight_task is not None
+            and not in_flight_task.done()
+            and in_flight_task is not self._read_attach_ownerless_task
+        )
         verified_at = remote.verified_at
         if remote.is_cold or verified_at is None:
             # NOTHING REPORTS LIVE WITHOUT AN ANSWERED ROUND TRIP (§6 rule 1).
@@ -2641,6 +3230,147 @@ class DesktopSessionBridge:
             "verified_at": verified_at,
         }
 
+    def _start_facade_build_locked(
+        self,
+        *,
+        phase_times: dict[str, float] | None = None,
+        trace_span: str | None = None,
+    ) -> asyncio.Task[AttachedSession]:
+        """Start (or join) this bridge's single-flight cold facade build.
+
+        Called under ``self.lock``; the build itself is awaited OUTSIDE it (see
+        :meth:`acquire`). ``_ensure_facade`` awaits ``open_remote_viewer`` or
+        ``AttachedSession.cold`` — a journal read and model synthesis that can
+        run seconds on a large session — and holding the bridge lock across it
+        made every same-session open (a second tab, a reconnect, a /watch
+        lease) wait the whole build: the defect already fixed for
+        ``attach_existing``, one level up. One flight per bridge: a caller that
+        arrives while the build is running awaits the same task instead of
+        constructing a second facade. A failed build settles the task and the
+        next attempt starts fresh.
+        """
+        running = self._facade_task
+        if running is not None and not running.done():
+            return running
+        # Captured BEFORE the build reads anything: a journal that changes
+        # while the build runs must be seen as a mismatch at the next validate
+        # (never masked), so a prewarmed facade can be rebuilt rather than
+        # serving state that predates the change.
+        self._facade_source_sig = _facade_source_signature(self.root, self.session_id)
+        coro = (
+            self._ensure_facade(phase_times=phase_times, trace_span=trace_span)
+            if phase_times is not None
+            else self._ensure_facade()
+        )
+        task = asyncio.create_task(coro)
+        self._facade_task = task
+
+        def settle(settled: asyncio.Task[AttachedSession]) -> None:
+            if self._facade_task is settled:
+                self._facade_task = None
+            # Retrieve the outcome so a cancelled waiter (or a teardown that
+            # cancelled the orphaned build) never leaves an unretrieved task
+            # exception on the loop; waiters that remain still see it.
+            if not settled.cancelled():
+                settled.exception()
+
+        task.add_done_callback(settle)
+        return task
+
+    async def prewarm_facade(self) -> AttachedSession | None:
+        """Build (or join) this bridge's cold facade ahead of any viewer.
+
+        The AHEAD-OF-TIME half of the F3 prewarm: the heavy work runs where the
+        cold path already runs it (``_ensure_facade`` off the event loop in
+        its own tasks), the single-flight ``_facade_task`` is the SAME task a
+        racing click's ``acquire`` joins via ``_start_facade_build_locked``, so
+        a click during the build never constructs a second facade. This does
+        NOT take a user reference and does NOT bound an owner: a prewarmed
+        facade is the ordinary cold one, only built earlier. ``_facade_prewarmed``
+        marks it so the first real acquire validates the source fingerprint
+        before serving it.
+        """
+        async with self.lock:
+            if self._closing:
+                return None
+            if self.remote is not None:
+                return self.remote
+            running = self._facade_task
+            if running is not None and not running.done():
+                task = running
+            else:
+                self._facade_prewarmed = True
+                task = self._start_facade_build_locked()
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if task.cancelled():
+                # The single-flight build was cancelled by this bridge's own
+                # teardown (close/eviction): not our caller asking to stop, so
+                # the prewarm queue keeps its next candidates.
+                return None
+            raise
+        except Exception:  # noqa: BLE001 — a failed prewarm is just a cold open later
+            logger.debug("facade prewarm failed for %s", self.session_id, exc_info=True)
+            return None
+
+    async def discard_idle_facade(self) -> None:
+        """Drop a prewarmed facade from an idle bridge (pool LRU eviction).
+
+        Runs the same lock-free detach the ordinary teardown uses and marks
+        ``_warm_discarding`` so the detach's completion hook does not schedule
+        another prewarm for the entry just evicted.
+        """
+        detach_task: asyncio.Task[None] | None = None
+        async with self.lock:
+            if self._closing or self.users > 0 or self.dwelling or self.remote is None:
+                return
+            self._facade_prewarmed = False
+            self._warm_discarding = True
+            detach_task = self._start_detach_locked()
+        if detach_task is not None:
+            await asyncio.shield(detach_task)
+
+    def _facade_signature_current(self) -> bool:
+        """Whether the current facade was built from what is on disk NOW."""
+        return self._facade_source_sig == _facade_source_signature(self.root, self.session_id)
+
+    def _start_detach_locked(self) -> asyncio.Task[None]:
+        """Quiesce the bridge state under the lock and start its teardown task.
+
+        Called under ``self.lock``. THE STATE MARK HAPPENS HERE, SYNCHRONOUSLY:
+        every handle the teardown must cancel or await (facade build, dwells,
+        frontend drain, watch/warm loops, read attach, attention pollers), the
+        subscriber unsubscribers and the facade itself are captured and
+        detached from ``self`` before this returns. The teardown BODY then runs
+        in its own task OUTSIDE ``self.lock`` and touches only those captured
+        references — it awaits cancellation and owner-connection disposal that
+        can take seconds on a loaded host, and a same-session open arriving
+        meanwhile sees the already-cleared state and may build a fresh facade
+        immediately instead of waiting the whole teardown. Previously
+        ``release``, dwell expiry and ``close`` held the bridge lock across
+        ``_detach``, so every same-session open arriving at that moment queued
+        behind the full disposal.
+
+        The task is tracked in ``_teardown_tasks`` so ``close`` can await any
+        teardown still in flight (including one started for an earlier facade
+        generation) before the bridge is considered gone.
+        """
+        work = self._quiesce_detach_locked()
+        task = asyncio.create_task(self._finish_detach(work))
+        self._teardown_tasks.add(task)
+
+        def settle(settled: asyncio.Task[None]) -> None:
+            self._teardown_tasks.discard(settled)
+            # Retrieve the outcome so a teardown nobody awaits (its caller
+            # cancelled at the shield) never leaves an unretrieved task
+            # exception on the loop; waiters that remain still see it.
+            if not settled.cancelled():
+                settled.exception()
+
+        task.add_done_callback(settle)
+        return task
+
     async def acquire(
         self,
         *,
@@ -2648,6 +3378,7 @@ class DesktopSessionBridge:
         control_only: bool = False,
         join_warm: bool = False,
         ingress_trace: open_trace.DesktopEventsIngressTrace | None = None,
+        open_timing: OpenFrameTiming | None = None,
     ) -> AttachedSession:
         """Take one reference on this bridge, binding the owner if it is cold.
 
@@ -2667,16 +3398,23 @@ class DesktopSessionBridge:
         reported as a served read.
 
         THE ATTACH RUNS OUTSIDE ``self.lock``, in both envelopes, and that is
-        the fix for the reported 17-20 s reads. The lock orders what it has to —
-        the reference count, facade construction, the epoch/replay reset and
-        ``_detach`` — and used to be held across ``attach_existing`` as well, so
-        every read of a conversation queued behind a control call's 15 s attach
-        and then paid its own 2 s (measured with a SIGSTOPped owner: 16.9-20.0 s,
-        which the renderer's 20 s deadline cut into "the backend could not
-        complete this request"). Holding a reference is what makes leaving the
-        lock safe: ``_detach`` runs only at ``users == 0``, so the facade cannot
-        be disposed under a caller that is still attaching it, and
-        ``attach_existing`` serialises dials on the facade's own ``_bind_lock``.
+        the fix for the reported 17-20 s reads. The lock now orders only what it
+        has to — the reference count, which single-flight task owns a facade
+        build or a teardown, the epoch/replay reset and the read-attach
+        registration — and is no longer held across the cold facade build
+        (``_start_facade_build_locked``), ``attach_existing`` or ``_detach``
+        (``_start_detach_locked``). It used to be held across all three, so a
+        same-session open queued behind another caller's 15 s control attach
+        (measured with a SIGSTOPped owner: 16.9-20.0 s, which the renderer's
+        20 s deadline cut into "the backend could not complete this request")
+        or behind a cold build / teardown in progress. Holding a reference is
+        what makes leaving the lock safe: ``_detach`` runs only at ``users == 0``
+        (or from ``close``), so the facade cannot be disposed under a caller
+        that is still attaching it, ``attach_existing`` serialises dials on the
+        facade's own ``_bind_lock``, and a teardown marks its state synchronously
+        under the lock before disposing outside it (``_quiesce_detach_locked``),
+        so an ``acquire`` arriving during a teardown sees the cleared state and
+        builds a fresh facade without waiting for the old disposal.
 
         A READ DOES NOT WAIT FOR ITS ATTACH beyond ``READ_FIRST_FRAME_GRACE_S``.
         The attempt is a single-flight task (``read_attach_task``): a healthy
@@ -2684,6 +3422,14 @@ class DesktopSessionBridge:
         before, and a busy one answers cold at once while the attach carries on
         behind the paint and announces its outcome as a ``frontend.replace``
         (see :meth:`_read_attach_settled`).
+
+        For the ``/events`` open (the caller that passes ``open_timing``) that
+        bounded wait runs as the bridge's gate task and ``snapshot`` joins it
+        inside its parallel-read gather, so it overlaps the history/attention
+        reads instead of preceding them serially; the frame is still captured
+        only after the gate (or the attach) settles, so the grace and the
+        live-first-frame property are unchanged. Traced opens and every other
+        read route keep the inline wait.
         """
         tracing = open_trace.enabled()
         trace_id = uuid.uuid4().hex if tracing else None
@@ -2716,43 +3462,166 @@ class DesktopSessionBridge:
         task: asyncio.Task[bool] | None = None
         draft_bridge: bool | None = None
         attach_landed: bool | None = None
+        built_cold_here = False
         completed = False
         try:
             lock_wait_at = time.monotonic() if phases is not None else 0.0
+            timing_lock_at = time.monotonic() if open_timing is not None else 0.0
+            facade_task: asyncio.Task[AttachedSession] | None = None
+            remote: AttachedSession | None = None
+            built_facade_here = False
+            warm_hit = False
+            prewarm_stale = False
+            joined_prewarm = False
+            session_missing = False
             async with self.lock:
+                if open_timing is not None:
+                    open_timing.bridge_lock_s = time.monotonic() - timing_lock_at
                 lock_at = time.monotonic() if phases is not None else 0.0
                 if phases is not None:
                     phases["lock_wait_ms"] = (lock_at - lock_wait_at) * 1000
+                # A TEARDOWN NEVER HOLDS THIS LOCK. Its state mark already ran
+                # synchronously under it (see ``_quiesce_detach_locked``): every
+                # handle, subscription list and the previous facade were detached
+                # from ``self`` before the slow disposal task continued outside
+                # the lock. So a reference taken here may build a new facade
+                # immediately, while the old generation's disposal finishes.
                 self.users += 1
                 self.touched = time.monotonic()
                 self._cancel_passive_dwell()
-                try:
-                    facade_at = time.monotonic() if phases is not None else 0.0
-                    remote = (
-                        await self._ensure_facade(phase_times=phases, trace_span=trace_id)
-                        if phases is not None
-                        else await self._ensure_facade()
-                    )
-                    if phases is not None:
-                        phases["facade_ms"] = (time.monotonic() - facade_at) * 1000
-                except BaseException:
-                    self.users -= 1
-                    if self.users == 0 and not self.dwelling:
-                        await self._detach()
-                    raise
-                if read:
-                    if owner_lookup_trace is not None:
-                        # Materialization can clear this marker after we yield
-                        # to the flight; report the bridge scope at scheduling.
-                        draft_bridge = self.draft is not None
-                        task = self._start_read_attach(
-                            remote, owner_lookup_trace=owner_lookup_trace
-                        )
+                self._warm_discarding = False
+                built_facade_here = self.remote is None
+                if not built_facade_here and self._facade_prewarmed:
+                    if (
+                        self.remote_row is None
+                        and not (self.root / "sessions" / self.session_id).is_dir()
+                    ):
+                        # EXTERNALLY DELETED: fail closed exactly as the cold
+                        # path's directory re-check does, rather than rebuilding
+                        # an empty facade over the missing directory. Raised
+                        # after the lock so the reference is still released.
+                        self._facade_prewarmed = False
+                        self._start_detach_locked()
+                        session_missing = True
+                    elif self._facade_signature_current():
+                        # PREWARM HIT: the facade built ahead of the click is
+                        # still built from exactly what is on disk now. It is
+                        # claimed by this real open (no longer a warm entry) and
+                        # the open's facade stage is the (microsecond) handoff.
+                        warm_hit = True
+                        self._facade_prewarmed = False
                     else:
-                        task = self._start_read_attach(remote)
+                        # STALE WARM FACADE: the journal, marker or a folded
+                        # sidecar moved after the prewarm read it. Discard it
+                        # exactly as a teardown would and rebuild cold from
+                        # today's bytes, so the open is byte-identical to a
+                        # cold one (facade_ms real).
+                        prewarm_stale = True
+                        self._facade_prewarmed = False
+                        self._start_detach_locked()
+                        remote = None
+                        built_facade_here = True
+                if built_facade_here:
+                    # THE FACADE BUILD IS SINGLE-FLIGHT AND RUNS OUTSIDE THIS
+                    # LOCK (awaited below): holding the bridge lock across a cold
+                    # build made every same-session open wait the whole build.
+                    # A click that races a prewarm JOINS the prewarm's task here:
+                    # record that so it is a prewarm hit/wait, not a cold miss.
+                    joined_prewarm = (
+                        self._facade_prewarmed
+                        and self._facade_task is not None
+                        and not self._facade_task.done()
+                    )
+                    self._facade_prewarmed = False
+                    facade_task = self._start_facade_build_locked(
+                        phase_times=phases, trace_span=trace_id
+                    )
+                else:
+                    remote = self.remote
                 if phases is not None:
                     phases["lock_held_ms"] = (time.monotonic() - lock_at) * 1000
             try:
+                if session_missing:
+                    raise KeyError("Unknown session")
+                facade_at = time.monotonic() if phases is not None else 0.0
+                timing_facade_at = time.monotonic() if open_timing is not None else 0.0
+                if facade_task is not None:
+                    remote = await asyncio.shield(facade_task)
+                    if phases is not None:
+                        phases["facade_ms"] = (time.monotonic() - facade_at) * 1000
+                    if open_timing is not None:
+                        open_timing.facade_s = time.monotonic() - timing_facade_at
+                elif warm_hit:
+                    # A prewarmed facade answered this open: the build happened
+                    # ahead of the click, so the open's own facade stage is the
+                    # handoff (near zero). The field is still emitted with its
+                    # real near-zero work; a cold build still reports all of it.
+                    if phases is not None:
+                        phases["facade_ms"] = max(0.0, (time.monotonic() - facade_at) * 1000)
+                    if open_timing is not None:
+                        open_timing.facade_s = max(0.0, time.monotonic() - timing_facade_at)
+                if open_timing is not None:
+                    # One cheap diagnostic line per interactive open so the
+                    # prewarm hit rate is trackable live (the ``[open-slow]``
+                    # line only fires on slow opens, which a warm hit never
+                    # is). Numbers and ids only, never conversation content.
+                    # A click that joined an IN-FLIGHT prewarm is a prewarm
+                    # hit/wait, not a cold miss, and queues no cold-click
+                    # follow-up (the facade is already being warmed for it).
+                    open_timing.facade_cold_open = facade_task is not None and not joined_prewarm
+                    # WARNING, not INFO: the desktop sets no LOG_LEVEL, so its
+                    # serve root drops INFO and the diagnostic would be
+                    # invisible in production (same level as ``[open-slow]``).
+                    if warm_hit:
+                        logger.warning(
+                            "[facade-prewarm] decision=hit reason=prewarm session=%s",
+                            self.session_id,
+                        )
+                    elif joined_prewarm:
+                        logger.warning(
+                            "[facade-prewarm] decision=hit reason=prewarm-join session=%s",
+                            self.session_id,
+                        )
+                    elif prewarm_stale:
+                        logger.warning(
+                            "[facade-prewarm] decision=stale reason=fingerprint session=%s",
+                            self.session_id,
+                        )
+                    elif facade_task is not None:
+                        logger.warning(
+                            "[facade-prewarm] decision=miss reason=cold session=%s",
+                            self.session_id,
+                        )
+                    else:
+                        logger.warning(
+                            "[facade-prewarm] decision=hit reason=resident session=%s",
+                            self.session_id,
+                        )
+                assert remote is not None
+                built_cold_here = built_facade_here and bool(getattr(remote, "is_cold", False))
+                warm_cold_here = warm_hit and bool(getattr(remote, "is_cold", False))
+                timing_attach_at = time.monotonic() if (read and open_timing is not None) else 0.0
+                deferred_grace = False
+                if read:
+                    # A SHORT lock section only to register the single-flight
+                    # read-attach task (``_start_read_attach`` needs the lock so
+                    # two readers cannot both find none).
+                    async with self.lock:
+                        attach_lock_at = time.monotonic() if phases is not None else 0.0
+                        if owner_lookup_trace is not None:
+                            # Materialization can clear this marker after we yield
+                            # to the flight; report the bridge scope at scheduling.
+                            draft_bridge = self.draft is not None
+                            task = self._start_read_attach(
+                                remote, owner_lookup_trace=owner_lookup_trace
+                            )
+                        else:
+                            task = self._start_read_attach(remote)
+                        if phases is not None:
+                            phases["lock_held_ms"] = (
+                                phases.get("lock_held_ms", 0.0)
+                                + (time.monotonic() - attach_lock_at) * 1000
+                            )
                 if read:
                     if task is not None:
                         # ``asyncio.wait`` rather than ``wait_for``: this caller stops
@@ -2780,15 +3649,90 @@ class DesktopSessionBridge:
                             if self.remote_row is not None
                             else READ_FIRST_FRAME_GRACE_S
                         )
-                        if phases is not None:
-                            phases["selected_grace_ms"] = grace * 1000
-                        wait_at = time.monotonic() if phases is not None else 0.0
-                        done, _ = await asyncio.wait({task}, timeout=grace)
-                        if phases is not None:
-                            phases["grace_elapsed_ms"] = (time.monotonic() - wait_at) * 1000
-                        attach_landed = bool(done)
-                        if not done:
-                            self.read_attach_outran.add(task)
+                        # A COLD FACADE THIS ACQUIRE BUILT WITH NO OWNER CLAIM
+                        # MIRROR HAS NOTHING TO WAIT FOR. ``LocalOwner.locate``
+                        # answers ``(None, None)`` from the absent
+                        # ``.session.pid`` mirror without scanning or dialling,
+                        # so the attempt cannot land or classify anything the
+                        # cold frame does not already say; waiting would only
+                        # spend up to ``READ_FIRST_FRAME_GRACE_S`` (e.g. behind
+                        # a busy blocking lane) on an answer that cannot change
+                        # the frame. The attempt still runs single-flight (it
+                        # arms the no-owner memo) and is tracked as ownerless so
+                        # the frame does not report a dial in flight. An
+                        # EXISTING owner (claim mirror present) and the peer
+                        # envelope keep the grace unchanged: a healthy owner's
+                        # attach must still land in the first frame.
+                        skip_grace = (
+                            (built_cold_here or warm_cold_here)
+                            and self.remote_row is None
+                            and not self._local_owner_claim_possible()
+                        )
+                        if skip_grace:
+                            if phases is not None:
+                                phases["selected_grace_ms"] = 0.0
+                                phases["grace_elapsed_ms"] = 0.0
+                                phases["grace_skipped"] = True
+                            attach_landed = False
+                            if owner_lookup_trace is not None:
+                                # The acquire trace freezes the owner lookup
+                                # result at acquire exit. Give the lookup that
+                                # justified the skip a bounded chance to land
+                                # (up to the grace this traced request would
+                                # otherwise have spent) so a fast lookup is
+                                # still attributed (none/record/pid_only) and a
+                                # slow or blocked one stays unknown; the
+                                # untraced open keeps the zero-wait skip.
+                                await owner_lookup_trace.wait_recorded(grace)
+                            if task.done():
+                                attach_landed = (
+                                    not task.cancelled()
+                                    and task.exception() is None
+                                    and bool(task.result())
+                                )
+                            else:
+                                self.read_attach_outran.add(task)
+                                self._read_attach_ownerless_task = task
+                        elif open_timing is not None and not tracing:
+                            # THE GRACE WAIT RUNS AS ITS OWN TASK, so the
+                            # first snapshot's parallel reads (history,
+                            # attention, cold asks, title) start now and run
+                            # ALONGSIDE it: same bounded grace, same
+                            # single-flight attempt, same first-frame outcome
+                            # (``snapshot`` joins this gate in its gather
+                            # before capturing state, so an attach landing
+                            # inside the grace is still in the frame). Only
+                            # the ordering changes: the wait no longer
+                            # precedes those reads serially. Traced opens and
+                            # every caller without ``open_timing`` (all other
+                            # read routes) keep the inline wait unchanged.
+                            gate = asyncio.create_task(
+                                self._await_open_attach_gate(
+                                    task,
+                                    grace=grace,
+                                    timing_attach_at=timing_attach_at,
+                                    open_timing=open_timing,
+                                )
+                            )
+                            self._open_attach_gates[open_timing] = gate
+                            gate.add_done_callback(
+                                lambda _done, timing=open_timing: self._open_attach_gates.pop(
+                                    timing, None
+                                )
+                            )
+                            deferred_grace = True
+                        else:
+                            if phases is not None:
+                                phases["selected_grace_ms"] = grace * 1000
+                            wait_at = time.monotonic() if phases is not None else 0.0
+                            done, _ = await asyncio.wait({task}, timeout=grace)
+                            if phases is not None:
+                                phases["grace_elapsed_ms"] = (time.monotonic() - wait_at) * 1000
+                            attach_landed = bool(done)
+                            if not done:
+                                self.read_attach_outran.add(task)
+                    if open_timing is not None and not deferred_grace:
+                        open_timing.attach_s = time.monotonic() - timing_attach_at
                 elif not control_only:
                     # Only skip the bounded ``attach_existing`` probe when an
                     # active warm/engage is spawning a brand-new local runtime
@@ -2900,8 +3844,57 @@ class DesktopSessionBridge:
         )
         task = asyncio.create_task(attach)
         self.read_attach_task = task
+        self._read_attach_ownerless_task = None
         task.add_done_callback(lambda settled: self._read_attach_settled(remote, settled))
         return task
+
+    async def _await_open_attach_gate(
+        self,
+        task: asyncio.Task[bool],
+        *,
+        grace: float,
+        timing_attach_at: float,
+        open_timing: OpenFrameTiming,
+    ) -> None:
+        """Bound the first-frame read-attach wait as its own task (see ``acquire``).
+
+        The same boundary and bookkeeping as the inline wait it replaces for an
+        ``/events`` open: wait up to ``grace`` for the bridge's single-flight
+        attempt, and if it did not land record it as outrun so a later settle
+        owes its ``frontend.replace``. Running it as a task lets ``snapshot``
+        join it inside the parallel-read gather, so the durable reads proceed
+        DURING the grace instead of after it while the frame still waits for the
+        same bound and stays live when the attach lands inside it. ``attach_s``
+        is stamped when the wait ends, so ``attach_ms`` reports the real wait.
+        """
+        try:
+            done, _ = await asyncio.wait({task}, timeout=grace)
+            if not done:
+                self.read_attach_outran.add(task)
+        except asyncio.CancelledError:
+            # The bridge detached (or the loop is closing): its teardown already
+            # cancelled the attach attempt and cleared the outran ledger.
+            pass
+        finally:
+            open_timing.attach_s = time.monotonic() - timing_attach_at
+
+    def _local_owner_claim_possible(self) -> bool:
+        """Whether a local runtime could hold this session's claim mirror.
+
+        ``LocalOwner.locate`` (``find_runtime_record`` -> ``live_runtime_pid``)
+        reads ``<session dir>/.session.pid`` and answers ``(None, None)``
+        without scanning the registry when the mirror is absent, so an absent
+        mirror means a read attach has nothing to find or dial. Anything
+        unexpected (a stat error) answers ``True`` and keeps the existing
+        grace.
+        """
+        try:
+            os.stat(self.root / "sessions" / self.session_id / ".session.pid")
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True
+        return True
 
     def _read_attach_settled(self, remote: AttachedSession, task: asyncio.Task[bool]) -> None:
         """Tell the stream how an attach that outlived its read ended.
@@ -2931,6 +3924,22 @@ class DesktopSessionBridge:
         # correction exactly once per attempt.
         outran = task in self.read_attach_outran
         self.read_attach_outran.discard(task)
+        ownerless = self._read_attach_ownerless_task is task
+        if ownerless:
+            self._read_attach_ownerless_task = None
+            attached = task.exception() is None and bool(task.result())
+            # A skipped ownerless read attach (no claim mirror at acquire) did
+            # not bind the facade. A LIVE facade at settle time is therefore a
+            # rollover this attempt did not cause, which the owner's own update
+            # already carries; treating it as "this attempt landed" published a
+            # redundant cold frontend.replace and bumped the bridge cursor
+            # (test_single_phase_live_open.py::test_m2_...). An unchanged
+            # default cold verdict is already what the frame carried; only a
+            # classified cold reason that arrived meanwhile, or an attempt that
+            # actually attached (an owner appeared in between), falls through
+            # to the normal rollover/correction below.
+            if not attached and (not remote.is_cold or remote.cold_reason == "no-runtime"):
+                return
         if self.remote is not remote or not outran:
             if self.remote is remote and not remote.is_cold and self._cold_snapshot_cut is not None:
                 self._schedule_settle_publish(remote, emit_replace=False)
@@ -3048,7 +4057,8 @@ class DesktopSessionBridge:
                 if cut is None and not want_replace:
                     break
                 if cut is not None and self.remote_row is None:
-                    delta_result = await asyncio.to_thread(
+                    delta_result = await run_snapshot(
+                        self._executors,
                         read_appended_entries_since,
                         self.root / "sessions" / self.session_id,
                         expected_ino=cut.ino,
@@ -3237,6 +4247,7 @@ class DesktopSessionBridge:
             if task is not None and task is not asyncio.current_task():
                 task.cancel()
         self._settle_replace_pending = False
+        self._cancel_frontend_drain()
         self._wire_inflight = None
         self._order_pending.clear()
         self.attention, self.attention_poll_key = {}, None
@@ -3253,7 +4264,12 @@ class DesktopSessionBridge:
     async def _ensure_facade(
         self, *, phase_times: dict[str, float] | None = None, trace_span: str | None = None
     ) -> AttachedSession:
-        """This bridge's facade, constructed cold on first use. Caller holds the lock."""
+        """This bridge's facade, constructed cold on first use.
+
+        Runs single-flight OUTSIDE ``self.lock`` (see
+        :meth:`_start_facade_build_locked`); it installs ``self.remote`` and the
+        epoch/replay reset as one synchronous step once the build resolves.
+        """
         if self.remote is None:
             if self.remote_row is not None:
                 # A PEER'S CONVERSATION IS OPENED AS ITS VIEWER, through the ONE
@@ -3321,7 +4337,9 @@ class DesktopSessionBridge:
                 if self.draft is not None:
                     birth = self.draft.model
                 else:
-                    birth = await open_io.offload(draft_birth_selection, self.root, self.session_id)
+                    birth = await run_open_meta(
+                        self._executors, draft_birth_selection, self.root, self.session_id
+                    )
                 if phase_times is not None:
                     phase_times["birth_await_ms"] = (time.monotonic() - birth_at) * 1000
                 cold_at = time.monotonic() if phase_times is not None else 0.0
@@ -3454,7 +4472,7 @@ class DesktopSessionBridge:
         """
         if self.remote_row is None or not images:
             return images
-        return await asyncio.to_thread(prepare_images_for_owner, self.root, images)
+        return await run_interactive(self._executors, prepare_images_for_owner, self.root, images)
 
     async def stage_ingested_images(self, payloads: list[dict[str, str]]) -> None:
         """Stage payloads that are ALREADY the owner's ingest output.
@@ -3470,7 +4488,7 @@ class DesktopSessionBridge:
         """
         if self.remote_row is None or not payloads:
             return
-        await asyncio.to_thread(stage_images_in_store, self.root, payloads)
+        await run_interactive(self._executors, stage_images_in_store, self.root, payloads)
 
     def note_stream_ended(self, sub: DesktopSubscription) -> None:
         """Record that ``sub``'s stream just ended, for the order-independent guard.
@@ -3525,6 +4543,7 @@ class DesktopSessionBridge:
         return time.monotonic() - self.stream_ended_at < RECONNECT_DWELL_S
 
     async def release(self) -> None:
+        detach_task: asyncio.Task[None] | None = None
         async with self.lock:
             self.users -= 1
             self.touched = time.monotonic()
@@ -3544,7 +4563,14 @@ class DesktopSessionBridge:
                 if self._should_retain_passive_live():
                     self._arm_passive_dwell()
                 else:
-                    await self._detach()
+                    # THE TEARDOWN RUNS IN ITS OWN TASK, OUTSIDE THIS LOCK, and
+                    # this caller still awaits it below: holding the bridge lock
+                    # across ``_detach``'s owner-connection disposal made every
+                    # same-session open arriving at that moment wait the whole
+                    # teardown (up to seconds on a loaded host).
+                    detach_task = self._start_detach_locked()
+        if detach_task is not None:
+            await asyncio.shield(detach_task)
 
     def _should_retain_passive_live(self) -> bool:
         """Whether an already-attached local bridge may stay passively warm.
@@ -3587,6 +4613,7 @@ class DesktopSessionBridge:
 
         async def _detach_if_idle() -> None:
             try:
+                detach_task: asyncio.Task[None] | None = None
                 async with self.lock:
                     if (
                         self.users == 0
@@ -3594,7 +4621,9 @@ class DesktopSessionBridge:
                         and not self._within_stream_grace()
                         and self.remote is not None
                     ):
-                        await self._detach()
+                        detach_task = self._start_detach_locked()
+                if detach_task is not None:
+                    await asyncio.shield(detach_task)
             finally:
                 if self._passive_dwell_task is asyncio.current_task():
                     self._passive_dwell_task = None
@@ -3619,6 +4648,7 @@ class DesktopSessionBridge:
                 if remaining <= 0:
                     break
                 await asyncio.sleep(min(remaining, DWELL_TICK_S))
+            detach_task: asyncio.Task[None] | None = None
             async with self.lock:
                 if (
                     self.users == 0
@@ -3626,7 +4656,9 @@ class DesktopSessionBridge:
                     and not self._within_stream_grace()
                     and self.remote is not None
                 ):
-                    await self._detach()
+                    detach_task = self._start_detach_locked()
+            if detach_task is not None:
+                await asyncio.shield(detach_task)
         finally:
             if self._passive_dwell_task is asyncio.current_task():
                 self._passive_dwell_task = None
@@ -3677,13 +4709,16 @@ class DesktopSessionBridge:
                 # recorded in the PR body rather than implied by this comment.
                 entered_passive = False
                 passive_remote: AttachedSession | None = None
+                detach_task: asyncio.Task[None] | None = None
                 if self.users == 0 and not self.dwelling and not self._within_stream_grace():
                     if self._should_retain_passive_live():
                         self._arm_passive_dwell()
                         entered_passive = True
                         passive_remote = self.remote
                     else:
-                        await self._detach()
+                        detach_task = self._start_detach_locked()
+            if detach_task is not None:
+                await asyncio.shield(detach_task)
             with contextlib.suppress(ConnectionError, RuntimeError):
                 if (
                     entered_passive
@@ -3705,38 +4740,69 @@ class DesktopSessionBridge:
             self._dwell_tasks.pop(sub.id, None)
 
     async def _detach(self) -> None:
+        """Tear the facade down inline, outside ``self.lock``.
+
+        Direct callers only (tests and legacy paths). The bridge's own paths go
+        through :meth:`_start_detach_locked`, which marks the same state under
+        the lock and runs :meth:`_finish_detach` in its own task so the lock is
+        never held across disposal. Must not be called with ``self.lock`` held.
+        """
+        await self._finish_detach(self._quiesce_detach_locked())
+
+    def _quiesce_detach_locked(self) -> "_DetachWork":
+        """Synchronously mark this bridge detached; return what teardown owns.
+
+        THE LOCK-FREE TEARDOWN'S MARK HALF. Called under ``self.lock`` (or by
+        the direct ``_detach`` path) and awaits NOTHING: every captured task is
+        cancelled, every handle and list is detached from ``self`` in one step,
+        so a concurrent ``acquire`` after this point sees ``self.remote is
+        None`` and a clean state it can build a fresh facade over while the
+        previous generation's tasks, subscriptions and facade are disposed
+        outside the lock. Whatever is captured here is owned by the returned
+        record; :meth:`_finish_detach` must touch no ``self`` state.
+        """
+        # A FACADE BUILD IN FLIGHT IS PART OF THE FACADE. Its task would install
+        # ``self.remote`` (and the epoch/replay reset) when it finished, so it is
+        # cancelled with the rest and awaited before disposal: an uncancelled
+        # build could otherwise install a facade over the generation that
+        # replaced it. ``_ensure_facade`` installs state synchronously after its
+        # last await, so a task that had already finished did so before this
+        # mark and its facade is the captured ``self.remote`` below.
+        facade_task = self._facade_task
+        self._facade_task = None
+        current = asyncio.current_task()
+        if facade_task is not None and not facade_task.done() and facade_task is not current:
+            facade_task.cancel()
         # A DWELL CANNOT OUTLIVE THE FACADE IT WAS HOLDING. Every dwell task is
         # cancelled before anything is disposed, because a surviving one would
         # wake on a bridge that no longer holds a runtime, pop a subscription
         # from a pool entry a later open has rebuilt, and assert presence for a
         # viewer nobody can reach. `close()` routes through here too.
         self._cancel_dwells()
-        passive_task = self._passive_dwell_task
+        cancelled_frontend_drain = self._cancel_frontend_drain()
+        # ``_cancel_dwells`` already cancelled any passive dwell task and cleared
+        # these two fields; they are reset again for the direct-caller path.
         self._passive_dwell_task = None
         self._passive_dwell_until = 0.0
-        if passive_task is not None and passive_task is not asyncio.current_task():
-            passive_task.cancel()
-            with contextlib.suppress(BaseException):
-                await passive_task
         settle_task = self._settle_publish_task
         self._settle_publish_task = None
         self._settle_replace_pending = False
         self._cold_snapshot_cut = None
-        if settle_task is not None and settle_task is not asyncio.current_task():
+        if settle_task is not None and settle_task is not current and not settle_task.done():
             settle_task.cancel()
-            with contextlib.suppress(BaseException):
-                await settle_task
-        if self.watch_task is not None:
-            self.watch_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self.watch_task
-            self.watch_task = None
-        if self._refresh_watch_task is not None:
-            self._refresh_watch_task.cancel()
-            with contextlib.suppress(BaseException):
-                await self._refresh_watch_task
-            self._refresh_watch_task = None
+        watch_task = self.watch_task
+        self.watch_task = None
+        if watch_task is not None and watch_task is not current and not watch_task.done():
+            watch_task.cancel()
+        refresh_watch_task = self._refresh_watch_task
+        self._refresh_watch_task = None
         self._refresh_watch_pending = False
+        if (
+            refresh_watch_task is not None
+            and refresh_watch_task is not current
+            and not refresh_watch_task.done()
+        ):
+            refresh_watch_task.cancel()
         # THE LOOP GOES FIRST, before the engage it may be awaiting. Cancelling
         # the engage alone would resume the loop on a cancellation it did not
         # ask for and leave it to interpret that; cancelling the observer first
@@ -3747,21 +4813,37 @@ class DesktopSessionBridge:
         # Its backoff is forgotten here too: the facade it was armed against is
         # being disposed, so the next life of this bridge starts a fresh intent
         # from the base pace rather than inheriting a dead viewer's.
-        if self.lease_warm_task is not None:
-            self.lease_warm_task.cancel()
-            with contextlib.suppress(BaseException):
-                await self.lease_warm_task
-            self.lease_warm_task = None
+        lease_warm_task = self.lease_warm_task
+        self.lease_warm_task = None
+        if (
+            lease_warm_task is not None
+            and lease_warm_task is not current
+            and not lease_warm_task.done()
+        ):
+            lease_warm_task.cancel()
         self._clear_warm_backoff()
         # The read attach goes with the facade it was dialling for: a dial that
         # lands after ``dispose()`` is refused by the facade anyway, but a task
         # left running would still hold a socket until it noticed.
-        if self.read_attach_task is not None:
-            self.read_attach_task.cancel()
-            with contextlib.suppress(BaseException):
-                await self.read_attach_task
-            self.read_attach_task = None
+        read_attach_task = self.read_attach_task
+        self.read_attach_task = None
+        if (
+            read_attach_task is not None
+            and read_attach_task is not current
+            and not read_attach_task.done()
+        ):
+            read_attach_task.cancel()
+        # Pending first-frame grace gates belong to the same teardown: they
+        # only wait on the attempt cancelled above and stamp a dead request's
+        # timing carrier, so cancel them with it rather than leave a task
+        # outliving the facade (the gate swallows its own cancellation).
+        open_attach_gates = tuple(self._open_attach_gates.values())
+        self._open_attach_gates.clear()
+        for gate in open_attach_gates:
+            if gate is not current and not gate.done():
+                gate.cancel()
         self.read_attach_outran.clear()
+        self._read_attach_ownerless_task = None
         # BEFORE `dispose()`, and suppressing the task's own failure as well as
         # the cancellation: an engage that lands after the facade is gone would
         # otherwise hold a freshly spawned runtime resident with no viewer to
@@ -3785,19 +4867,102 @@ class DesktopSessionBridge:
         # here would be a second unlink site that disagrees with the first.
         # Bounded to one small file per navigate-away-during-warm, never a
         # live process (the spawned child is left to the residency drain).
-        if self.warm_task is not None:
-            self.warm_task.cancel()
+        warm_task = self.warm_task
+        self.warm_task = None
+        if warm_task is not None and warm_task is not current and not warm_task.done():
+            warm_task.cancel()
+        unsubscribers = list(self.unsubscribers)
+        self.unsubscribers = []
+        remote = self.remote
+        self.remote = None
+        # A VIEWED FACADE GOING IDLE IS THE "LAST VIEWED" PREWARM TRIGGER: the
+        # pool is told once the disposal below finishes so it can rebuild a
+        # bounded warm entry for a session the user just switched away from.
+        # A warm-eviction discard (``discard_idle_facade``) sets
+        # ``_warm_discarding``: that detach must not schedule its own rebuild.
+        allow_rewarm = (
+            remote is not None
+            and self.stream_ended_at is not None
+            and not self._warm_discarding
+            and not self._closing
+        )
+        self._warm_discarding = False
+        self._facade_prewarmed = False
+        disposals = tuple(self._disposals)
+        attention_task = self.attention_task
+        self.attention_task = None
+        if (
+            attention_task is not None
+            and attention_task is not current
+            and not attention_task.done()
+        ):
+            attention_task.cancel()
+        attention_refresh = self.attention_refresh
+        self.attention_refresh = None
+        if (
+            attention_refresh is not None
+            and attention_refresh is not current
+            and not attention_refresh.done()
+        ):
+            attention_refresh.cancel()
+        self.attention_served_stale = False
+        return _DetachWork(
+            facade_task=facade_task,
+            frontend_drain=cancelled_frontend_drain,
+            settle_task=settle_task,
+            watch_task=watch_task,
+            refresh_watch_task=refresh_watch_task,
+            lease_warm_task=lease_warm_task,
+            read_attach_task=read_attach_task,
+            warm_task=warm_task,
+            unsubscribers=unsubscribers,
+            remote=remote,
+            disposals=disposals,
+            attention_task=attention_task,
+            attention_refresh=attention_refresh,
+            allow_rewarm=allow_rewarm,
+        )
+
+    async def _finish_detach(self, work: "_DetachWork") -> None:
+        """Await the resources a :meth:`_quiesce_detach_locked` mark detached.
+
+        Touches ONLY the captured record: a later facade generation installed on
+        this bridge while this runs is not observable from here and is not
+        disturbed. Cancellation is per task, suppressed, and in the order the
+        facade teardown depends on (the warm loop before the engage, the engage
+        before the facade disposal, attention last).
+        """
+        current = asyncio.current_task()
+        if work.facade_task is not None and work.facade_task is not current:
             with contextlib.suppress(BaseException):
-                await self.warm_task
-            self.warm_task = None
-        for unsubscribe in self.unsubscribers:
+                await work.facade_task
+        if work.frontend_drain is not None and work.frontend_drain is not current:
+            with contextlib.suppress(BaseException):
+                await work.frontend_drain
+        if work.settle_task is not None and work.settle_task is not current:
+            with contextlib.suppress(BaseException):
+                await work.settle_task
+        if work.watch_task is not None and work.watch_task is not current:
+            with contextlib.suppress(asyncio.CancelledError):
+                await work.watch_task
+        if work.refresh_watch_task is not None and work.refresh_watch_task is not current:
+            with contextlib.suppress(BaseException):
+                await work.refresh_watch_task
+        if work.lease_warm_task is not None and work.lease_warm_task is not current:
+            with contextlib.suppress(BaseException):
+                await work.lease_warm_task
+        if work.read_attach_task is not None and work.read_attach_task is not current:
+            with contextlib.suppress(BaseException):
+                await work.read_attach_task
+        if work.warm_task is not None and work.warm_task is not current:
+            with contextlib.suppress(BaseException):
+                await work.warm_task
+        for unsubscribe in work.unsubscribers:
             unsubscribe()
-        self.unsubscribers.clear()
-        remote, self.remote = self.remote, None
-        if remote is not None:
-            await remote.dispose()
-        if self._disposals:
-            await asyncio.gather(*self._disposals, return_exceptions=True)
+        if work.remote is not None:
+            await work.remote.dispose()
+        if work.disposals:
+            await asyncio.gather(*work.disposals, return_exceptions=True)
         # LAST, and suppressing the task's OWN failure rather than only
         # CancelledError: awaiting a task that already died re-raises its
         # exception, and with this block ahead of `dispose()` a store error
@@ -3805,23 +4970,27 @@ class DesktopSessionBridge:
         # subscriptions while `users` had already reached 0, so a later
         # `acquire()` reused a half-torn bridge. A read receipt must never
         # strand a session runtime.
-        if self.attention_task is not None:
-            self.attention_task.cancel()
+        if work.attention_task is not None and work.attention_task is not current:
             with contextlib.suppress(BaseException):
-                await self.attention_task
-            self.attention_task = None
+                await work.attention_task
         # The shared refresh a snapshot stopped waiting on is this bridge's too:
         # it runs in a worker thread that cannot be interrupted, so cancelling
         # only drops the result, and a publish from a detached bridge is moot.
-        if self.attention_refresh is not None:
-            self.attention_refresh.cancel()
+        if work.attention_refresh is not None and work.attention_refresh is not current:
             with contextlib.suppress(BaseException):
-                await self.attention_refresh
-            self.attention_refresh = None
-        self.attention_served_stale = False
+                await work.attention_refresh
+        if work.allow_rewarm:
+            # The facade is fully disposed now, so the bounded warm rebuild the
+            # pool may schedule cannot double-hold it. Best-effort: a hook
+            # failure must never fail a teardown.
+            detached = self._on_facade_detached
+            if detached is not None:
+                with contextlib.suppress(Exception):
+                    detached(self.session_id)
 
     async def close(self, *, terminal_frame: tuple[str, dict[str, Any]] | None = None) -> None:
         self._closing = True
+        cancelled_frontend_drain = self._cancel_frontend_drain()
         self._order_pending.clear()
         if self._order_correction is not None:
             self._order_correction.cancel()
@@ -3843,8 +5012,22 @@ class DesktopSessionBridge:
         for sub in self.subscribers.values():
             self._disconnect(sub, terminal=encoded_terminal)
         self._cancel_dwells()
+        if cancelled_frontend_drain is not None:
+            with contextlib.suppress(BaseException):
+                await cancelled_frontend_drain
         async with self.lock:
-            await self._detach()
+            detach_task = self._start_detach_locked()
+        await asyncio.shield(detach_task)
+        # A teardown of an EARLIER facade generation may still be in flight (a
+        # release started it outside the lock and a reopen built a new facade
+        # before it finished). Closing the bridge means it is gone: wait those
+        # out too, never the current task itself.
+        current = asyncio.current_task()
+        others = [
+            task for task in self._teardown_tasks if task is not detach_task and task is not current
+        ]
+        if others:
+            await asyncio.gather(*others, return_exceptions=True)
 
     @property
     def inline_ui_provider_login_capable(self) -> bool:
@@ -3907,13 +5090,26 @@ class DesktopSessionBridge:
     def _cancel_dwells(self) -> None:
         """Drop every dwelling subscription and cancel its timer.
 
-        Called by teardown (``close``/``_detach``) rather than by the dwell
-        itself: a bridge being disposed must leave nothing asserting presence on
-        its behalf, and a dwell task outliving ``_detach`` would re-pop a
+        Called by teardown (``close`` / ``_start_detach_locked`` / ``_detach``).
+        A bridge being disposed must leave nothing asserting presence on its
+        behalf, and a dwell task outliving the teardown would re-pop a
         subscription from a pool a later open has already rebuilt.
+
+        THE TASK CALLING THIS IS NEVER CANCELLED. A dwell expiry that decides to
+        detach (``_end_dwell``) runs the teardown mark from inside its own dwell
+        task; cancelling that task here left it cancelled at its next await
+        (``await asyncio.shield(detach_task)``), so the task died with a
+        CancelledError instead of completing normally -- and any waiter of the
+        dwell task saw the teardown as a cancellation. Symmetric with
+        ``_cancel_passive_dwell``, which already skips the current task.
         """
+        try:
+            current = asyncio.current_task()
+        except RuntimeError:  # pragma: no cover - defensive, callers are async
+            current = None
         for task in self._dwell_tasks.values():
-            task.cancel()
+            if task is not current:
+                task.cancel()
         self._dwell_tasks.clear()
         for sub_id in [s.id for s in self.subscribers.values() if s.dwelling]:
             self.subscribers.pop(sub_id, None)
@@ -4749,7 +5945,9 @@ class DesktopSessionBridge:
             # not act on. Nothing is handed over here, and the row is one the
             # caller may already read through ``/snapshot``.
             return _unavailable_child_trajectory("unsupported")
-        await asyncio.to_thread(_contained_child_job, self.root, self.session_id, child_id, roster)
+        await run_interactive(
+            self._executors, _contained_child_job, self.root, self.session_id, child_id, roster
+        )
         watchers = await self.watch_trajectory(child_id)
         if watchers == 0:
             return _unavailable_child_trajectory("no-owner")
@@ -4792,10 +5990,91 @@ class DesktopSessionBridge:
             return cast(Callable[[], None], updates(self._frontend))
         return cast(Callable[[], None], remote.subscribe_frontend(self._frontend).unsubscribe)
 
+    #: Full-roster rollovers above this size offload ``update.model_dump`` and
+    #: snapshot bounding to ``executors.snapshot`` via a per-bridge FIFO queue
+    #: so large rosters never stall MainThread while preserving frame ordering.
+    _FRONTEND_OFFLOAD_JOB_THRESHOLD = 32
+
+    def _cancel_frontend_drain(self) -> asyncio.Task[None] | None:
+        """Clear queued frontend rollovers and cancel any active drain task."""
+        pending: deque[Any] | None = getattr(self, "_frontend_pending", None)
+        if pending is not None:
+            pending.clear()
+        task: asyncio.Task[None] | None = getattr(self, "_frontend_drain_task", None)
+        self._frontend_drain_task = None
+        if task is not None and not task.done():
+            try:
+                current = asyncio.current_task()
+            except RuntimeError:
+                current = None
+            if task is not current:
+                task.cancel()
+                return task
+        return None
+
     def _frontend(self, update: FrontendUpdate) -> None:
+        if self._closing:
+            return
         # Keep the runtime's field deltas, not a full snapshot per streamed token.
         # Large roster/usage fields still pass through the shared wire budget; the
         # two trajectory fields below are the exception and are handled there.
+        #
+        # Capture lightweight loop-thread metadata at arrival time so an
+        # offloaded rollover still reflects this exact point on the bridge.
+        cold_fields = self._cold_fields()
+        self._drop_counts_from_a_replaced_connection()
+        watched_jobs = frozenset(self._trajectory_watches)
+        raw_jobs = update.changes.get("jobs") if "jobs" in update.changes else None
+        is_large_rollover = (
+            "jobs" in update.changes
+            and not update.job_deltas
+            and isinstance(raw_jobs, (list, tuple))
+            and len(raw_jobs) > self._FRONTEND_OFFLOAD_JOB_THRESHOLD
+        )
+        pending: (
+            deque[tuple[FrontendUpdate, dict[str, Any], frozenset[str], Any, bool, str]] | None
+        ) = getattr(self, "_frontend_pending", None)
+        drain_task: asyncio.Task[None] | None = getattr(self, "_frontend_drain_task", None)
+        has_queued = bool(pending) or (drain_task is not None and not drain_task.done())
+        if is_large_rollover or has_queued:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+            if loop is not None:
+                wire_capture = self._capture_wire_state() if is_large_rollover else None
+                if pending is None:
+                    pending = deque()
+                    self._frontend_pending = pending
+                pending.append(
+                    (
+                        update,
+                        cold_fields,
+                        watched_jobs,
+                        wire_capture,
+                        is_large_rollover,
+                        self.epoch,
+                    )
+                )
+                if drain_task is None or drain_task.done():
+                    self._frontend_drain_task = loop.create_task(self._drain_frontend_updates())
+                return
+        payload = self._build_frontend_payload(
+            update,
+            cold_fields=cold_fields,
+            watched_jobs=watched_jobs,
+            wire_capture=None,
+        )
+        self._emit_frontend_payload(payload)
+
+    def _build_frontend_payload(
+        self,
+        update: FrontendUpdate,
+        *,
+        cold_fields: dict[str, Any],
+        watched_jobs: frozenset[str],
+        wire_capture: _WireCapture | None,
+    ) -> dict[str, Any]:
         payload = update.model_dump(mode="json")
         # THE COLD PAIR RIDES THIS FRAME TOO, and it is the frame that makes the
         # difference: a read that attached cold and retained its dial learns the
@@ -4805,7 +6084,7 @@ class DesktopSessionBridge:
         # cold/attaching row over a live conversation for the rest of its life.
         # Additive: the same three fields the snapshot carries, so a renderer that
         # knows the pair reads it here and one that does not ignores them.
-        payload.update(self._cold_fields())
+        payload.update(cold_fields)
         # Receipt revisions outlive a runtime epoch. Only the independent durable
         # projection below may update them; a delayed runtime delta must not undo
         # a read made through another process while this stream stays mounted.
@@ -4816,32 +6095,7 @@ class DesktopSessionBridge:
         # reading stays byte-identical to the one this bridge has always
         # published — the unconditional emptiness was a deliberate guarantee and
         # it survives as a filter rather than as a constant.
-        #
-        # NO BOUNDING IS ADDED HERE, deliberately. The owner already scopes and
-        # byte-bounds these rows for THIS connection (``filter_update_
-        # trajectories``, per its ``watched_jobs``), keeping the newest rows
-        # against a per-frame byte share and naming in ``replacements`` every job
-        # that lost one; a second copy of that arithmetic here would restate a
-        # floor/ceiling rule this side cannot reproduce, and the two would drift.
-        #
-        # The replacements list is filtered the same way and never dropped
-        # wholesale: the marker is what says the window is a REPLACEMENT rather
-        # than a suffix, so shipping the rows without it would leave a hole in
-        # the follower's list permanently.
-        #
-        # The filter runs over the DUMPED payload rather than over the update's
-        # own fields, so what goes back on the wire is exactly what
-        # ``model_dump`` produced: nothing here can reintroduce a value JSON
-        # cannot write, and the frame an unwatched session publishes is
-        # byte-identical to the one this bridge has always published.
-        #
-        # The counts are bound to the connection they were taken on first, so a
-        # frame published after the owner was replaced stops passing a job the
-        # NEW connection was never asked to watch. This is the path where a
-        # stale count would matter most: it is the only thing standing between
-        # the runtime's rows and every subscriber's frame.
-        self._drop_counts_from_a_replaced_connection()
-        watched = self._trajectory_watches.__contains__
+        watched = watched_jobs.__contains__
         payload["job_trajectory_appends"] = {
             job_id: rows
             for job_id, rows in (payload.get("job_trajectory_appends") or {}).items()
@@ -4852,11 +6106,34 @@ class DesktopSessionBridge:
             for job_id in (payload.get("job_trajectory_replacements") or [])
             if watched(job_id)
         ]
+        job_deltas = payload.get("job_deltas")
         if "jobs" in update.changes:
-            bounded = self.state()["snapshot"]
-            for key in ("jobs", "usage_components"):
-                if key in payload["changes"]:
-                    payload["changes"][key] = bounded[key]
+            if isinstance(job_deltas, dict) and job_deltas:
+                # Non-rollover update with ``job_deltas`` already present:
+                # never rebuild ``self.state()["snapshot"]`` on MainThread.
+                changed_jobs = payload["changes"].get("jobs")
+                if isinstance(changed_jobs, list) and changed_jobs:
+                    roster_size = job_deltas.get("roster_size")
+                    if not isinstance(roster_size, int) or roster_size < 1:
+                        if self.remote is not None:
+                            roster_size = len(getattr(self._canonical_state(), "jobs", None) or ())
+                        else:
+                            roster_size = len(self.state()["snapshot"].get("jobs") or ())
+                        roster_size = roster_size or len(changed_jobs)
+                    bound_delta_rows_in_place(changed_jobs, roster_size=roster_size)
+                if "usage_components" in payload["changes"] and isinstance(
+                    payload["changes"].get("usage_components"), list
+                ):
+                    bound_usage_delta_in_place(payload)
+            else:
+                bounded = (
+                    _wire_state_of(wire_capture)["snapshot"]
+                    if wire_capture is not None
+                    else self.state()["snapshot"]
+                )
+                for key in ("jobs", "usage_components"):
+                    if key in payload["changes"]:
+                        payload["changes"][key] = bounded[key]
         elif "usage_components" in update.changes:
             # A usage-only delta needs the same two bounds the snapshot applies
             # to ``usage_components`` — capping and (only when the complete
@@ -4871,28 +6148,25 @@ class DesktopSessionBridge:
                 payload["changes"]["usage_components"] = self.state()["snapshot"][
                     "usage_components"
                 ]
-        # A PER-ROW DELTA IS NOT RE-INFLATED. This used to replace
-        # ``changes["jobs"]`` with the bridge's full bounded snapshot, because
-        # the runtime's delta carried the whole roster and the snapshot's bounds
-        # were what kept it on the wire. That is now backwards: the runtime
-        # sends only the rows that moved (``job_deltas``), so substituting the
-        # 185-row snapshot put ~715 KB back on a frame that carried one row —
-        # measured on session 17cd3e74c66f's checkpoint. Bound the CHANGED ROWS
-        # instead, with the same roster share the snapshot and the runtime use,
-        # so an older runtime's unbounded rows still leave here bounded.
-        job_deltas = payload.get("job_deltas")
+        # A PER-ROW DELTA IS NOT RE-INFLATED. Bound the CHANGED ROWS instead,
+        # with the same roster share the snapshot and the runtime use, so an
+        # older runtime's unbounded rows still leave here bounded.
         if isinstance(job_deltas, dict):
             upserted = job_deltas.get("upserted")
             if isinstance(upserted, list) and upserted:
-                # The producer sends the divisor as a scalar. Rebuilding the
-                # snapshot just to COUNT its rows would re-create the per-tick
-                # cost this delta removes — and this branch runs on every tick.
-                # The fallback is for a runtime older than the scalar, which
-                # still needs a correct share.
+                # The producer sends the divisor as a scalar. When absent on an
+                # older runtime, read ``len(jobs)`` by reference instead of
+                # cloning and serializing ``self.state()["snapshot"]``.
                 roster_size = job_deltas.get("roster_size")
                 if not isinstance(roster_size, int) or roster_size < 1:
-                    roster_size = len(self.state()["snapshot"].get("jobs") or ())
+                    if self.remote is not None:
+                        roster_size = len(getattr(self._canonical_state(), "jobs", None) or ())
+                    else:
+                        roster_size = len(self.state()["snapshot"].get("jobs") or ())
                 bound_delta_rows_in_place(upserted, roster_size=roster_size)
+        return payload
+
+    def _emit_frontend_payload(self, payload: dict[str, Any]) -> None:
         self.publish("frontend.update", payload)
         # If a cold snapshot was served earlier and this rollover flipped the
         # local facade live (e.g. retained late sync or warm/engage), flush any
@@ -4920,6 +6194,56 @@ class DesktopSessionBridge:
                 sr if isinstance(sr, dict) else None,
                 settings_results=srs if isinstance(srs, dict) else None,
             )
+
+    async def _drain_frontend_updates(self) -> None:
+        pending: (
+            deque[tuple[FrontendUpdate, dict[str, Any], frozenset[str], Any, bool, str]] | None
+        ) = getattr(self, "_frontend_pending", None)
+        current = asyncio.current_task()
+        try:
+            while pending:
+                if self._closing:
+                    pending.clear()
+                    break
+                update, cold_fields, watched_jobs, wire_capture, off_loop, item_epoch = (
+                    pending.popleft()
+                )
+                if item_epoch != self.epoch:
+                    continue
+                try:
+                    if off_loop:
+                        payload = await run_snapshot(
+                            self._executors,
+                            self._build_frontend_payload,
+                            update,
+                            cold_fields=cold_fields,
+                            watched_jobs=watched_jobs,
+                            wire_capture=wire_capture,
+                        )
+                    else:
+                        payload = self._build_frontend_payload(
+                            update,
+                            cold_fields=cold_fields,
+                            watched_jobs=watched_jobs,
+                            wire_capture=None,
+                        )
+                    if self._closing:
+                        pending.clear()
+                        break
+                    if item_epoch != self.epoch:
+                        continue
+                    self._emit_frontend_payload(payload)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:  # noqa: BLE001 — one bad update must not stall later frames
+                    logger.warning(
+                        "desktop bridge failed to publish frontend update for %s",
+                        self.session_id,
+                        exc_info=True,
+                    )
+        finally:
+            if getattr(self, "_frontend_drain_task", None) is current:
+                self._frontend_drain_task = None
 
     async def refresh_attention(self) -> dict[str, Any]:
         state = await self._read_attention()
@@ -5064,8 +6388,8 @@ class DesktopSessionBridge:
         # offer a banner that opens a canvas-only fork as a sidebar session.
         from local_operator.session.side_conversations import is_side
 
-        if self.remote_row is None and await asyncio.to_thread(
-            is_side, self.root / "sessions" / self.session_id
+        if self.remote_row is None and await run_background(
+            self._executors, is_side, self.root / "sessions" / self.session_id
         ):
             return
         # OFF THE LOOP, like every neighbouring store read in this method's poll
@@ -5073,8 +6397,8 @@ class DesktopSessionBridge:
         # sessions (`session_uses_test_hosting`'s docstring carries the
         # measurements), and it is memoised on `(mtime_ns, size)` so only a miss
         # pays it.
-        if await asyncio.to_thread(
-            session_uses_test_hosting, self.root / "sessions" / self.session_id
+        if await run_background(
+            self._executors, session_uses_test_hosting, self.root / "sessions" / self.session_id
         ):
             return
         try:
@@ -5106,7 +6430,8 @@ class DesktopSessionBridge:
             # on screen already, so a banner on top of it is the interruption
             # the policy exists to prevent. The feed derives `always` instead:
             # its frames are about sessions nobody is looking at.
-            payload = await asyncio.to_thread(
+            payload = await run_background(
+                self._executors,
                 notification_payload,
                 state["kind"],
                 session_dir=self.root / "sessions" / self.session_id,
@@ -5248,7 +6573,7 @@ class DesktopSessionBridge:
                     # nothing about the peer.
                     key = json.dumps(await self._read_attention(), sort_keys=True, default=str)
                 else:
-                    key = await asyncio.to_thread(store.revision)
+                    key = await run_background(self._executors, store.revision)
                 if (key, supported) != self.attention_poll_key:
                     await self._shared_attention_refresh()
                     self.attention_poll_key = (key, supported)
@@ -5360,7 +6685,9 @@ class DesktopSessionBridge:
         )
         return _WireCapture(reference=reference, attention=attention)
 
-    async def _wire_state_off_loop(self, capture: _WireCapture) -> dict[str, Any]:
+    async def _wire_state_off_loop(
+        self, capture: _WireCapture, *, timing: OpenFrameTiming | None = None
+    ) -> dict[str, Any]:
         """:func:`_wire_state_of` on the snapshot pool, coalesced per state.
 
         Opens that captured the SAME canonical object and the same attention
@@ -5395,9 +6722,18 @@ class DesktopSessionBridge:
             entry = inflight
             future = entry.future
         else:
-            work = _snapshot_pool().submit(_wire_state_of, capture)
+            submitted_at = time.monotonic()
+            queue_wait: list[float] = []
+
+            def build() -> dict[str, Any]:
+                # Recorded where the wait actually ends: on the worker thread
+                # when it picks the submitted build up, not on the loop.
+                queue_wait.append(time.monotonic() - submitted_at)
+                return _wire_state_of(capture)
+
+            work = _snapshot_pool().submit(build)
             future = asyncio.wrap_future(work)
-            entry = _WireBuild(capture=capture, work=work, future=future)
+            entry = _WireBuild(capture=capture, work=work, future=future, queue_wait=queue_wait)
             self._wire_inflight = entry
 
             def settled(done: asyncio.Future[dict[str, Any]]) -> None:
@@ -5422,6 +6758,8 @@ class DesktopSessionBridge:
                 # ``future`` and ``settled`` drops the entry. A running build
                 # refuses and finishes normally.
                 entry.work.cancel()
+        if timing is not None and entry.queue_wait:
+            timing.pool_queue_s = entry.queue_wait[0]
         return _own_wire_state(built)
 
     def _cold_verdict(self) -> bool:
@@ -5527,6 +6865,7 @@ class DesktopSessionBridge:
         inline_ui_provider_login: bool = False,
         inline_ui_image_grid: bool = False,
         trace_open_id: str | None = None,
+        open_timing: OpenFrameTiming | None = None,
     ) -> dict[str, Any]:
         """The authoritative snapshot frame.
 
@@ -5544,6 +6883,14 @@ class DesktopSessionBridge:
         started = time.monotonic()
         trace_fields = {} if trace_open_id is None else {"open_id": trace_open_id}
         remote = self.remote
+
+        async def wire_state(capture_obj: _WireCapture) -> dict[str, Any]:
+            # Keep the one-argument call shape when no open timing rides along
+            # (other snapshot callers and existing test doubles).
+            if open_timing is None:
+                return await self._wire_state_off_loop(capture_obj)
+            return await self._wire_state_off_loop(capture_obj, timing=open_timing)
+
         # Whether anything below may have come from a peer's live stream, and so
         # has to be read again if that stream ends before this frame is built.
         from_stream = False
@@ -5615,6 +6962,7 @@ class DesktopSessionBridge:
                 **cast("DiffBindingReadOptions", {"diff_bindings": True} if diff_bindings else {}),
                 deadline=started + OPEN_FRAME_SNAPSHOT_BUDGET_S,
                 _opening_cut=opening_cut,
+                open_timing=open_timing,
                 **inline_ui_opt_in(inline_ui),
                 **inline_ui_provider_login_opt_in(inline_ui_provider_login),
                 **inline_ui_image_grid_opt_in(inline_ui_image_grid),
@@ -5624,8 +6972,25 @@ class DesktopSessionBridge:
             note_stream()
             return page, (time.monotonic() - started) * 1000
 
+        async def _wait_open_attach() -> float:
+            # THE FIRST-FRAME GRACE, JOINED HERE TO OVERLAP THE READS BELOW.
+            # ``acquire`` starts the bounded read-attach wait as a task for an
+            # ``/events`` open (``_await_open_attach_gate``) and this gather
+            # joins it beside the history/attention/cold-ask/title reads, so
+            # the grace no longer runs serially before them. The snapshot is
+            # captured only after the gate finishes, so an attach that lands
+            # inside the grace is still in this frame exactly as before; a
+            # gate already finished has popped itself and needs no wait.
+            gate = self._open_attach_gates.get(open_timing) if open_timing is not None else None
+            if gate is not None:
+                # Shielded: a cancelled snapshot (client gone) must not cancel
+                # the bridge's gate, whose settle bookkeeping runs regardless.
+                await asyncio.shield(gate)
+            return (time.monotonic() - started) * 1000
+
         with open_io.use_worker(self._open_worker):
-            attention_ms, (history, history_ms), cold_asks, stored_title = await asyncio.gather(
+            _, attention_ms, (history, history_ms), cold_asks, stored_title = await asyncio.gather(
+                _wait_open_attach(),
                 _wait_attention(),
                 _read_history(),
                 self._cold_ask_rows(),
@@ -5635,6 +7000,10 @@ class DesktopSessionBridge:
         # each coroutine records its own elapsed ms from ``started`` while running
         # concurrently, and emitting here keeps open_trace stage order deterministic
         # regardless of which off-loop read finished first.
+        if open_timing is not None:
+            open_timing.attention_s = attention_ms / 1000.0
+            if history_ms is not None:
+                open_timing.history_s = history_ms / 1000.0
         if open_trace.enabled():
             open_trace.mark(
                 "a.snap.attention",
@@ -5681,7 +7050,7 @@ class DesktopSessionBridge:
         if opening_cut is not None and opening_cut.attempted and self.remote_row is None:
             probe = opening_cut.start(self.root / "sessions" / self.session_id, self._executors)
             try:
-                state = await self._wire_state_off_loop(capture)
+                state = await wire_state(capture)
             except BaseException:
                 probe.cancel()  # Nobody will read the verdict; don't leak the task.
                 raise
@@ -5731,7 +7100,7 @@ class DesktopSessionBridge:
                         opening_cut.appended_size = new_offset
                         history = spliced
         else:
-            state = await self._wire_state_off_loop(capture)
+            state = await wire_state(capture)
             # THE STREAM ENDED WHILE THIS WAS BEING READ. Every await above is a
             # place that can happen, so the one check is here, after the last of
             # them: a page or a state taken while it was live is not handed to a
@@ -5745,7 +7114,7 @@ class DesktopSessionBridge:
                 seq, epoch = self.sequence, self.epoch
                 if on_capture is not None:
                     on_capture(seq)
-                state = await self._wire_state_off_loop(capture)
+                state = await wire_state(capture)
         if (
             cold_fields.get("cold")
             and self.remote_row is None
@@ -5802,13 +7171,17 @@ class DesktopSessionBridge:
             snapshot = state.get("snapshot")
             if isinstance(snapshot, dict) and not snapshot.get("conversation_title"):
                 snapshot["conversation_title"] = stored_title
-        if open_trace.enabled():
-            open_trace.mark(
-                "a.snap.total",
-                (time.monotonic() - started) * 1000,
-                session=self.session_id,
-                **trace_fields,
-            )
+        if open_timing is not None or open_trace.enabled():
+            snap_elapsed_s = time.monotonic() - started
+            if open_timing is not None:
+                open_timing.snap_total_s = snap_elapsed_s
+            if open_trace.enabled():
+                open_trace.mark(
+                    "a.snap.total",
+                    snap_elapsed_s * 1000,
+                    session=self.session_id,
+                    **trace_fields,
+                )
         if self.remote_row is not None and (
             history.get("cursor_missing") or self._view_is_retained()
         ):
@@ -6131,7 +7504,9 @@ class DesktopSessionBridge:
         # A peer's id may also exist on this disk; never consult that copy.
         if self.remote_row is not None:
             return {}
-        instant = await open_io.offload(fork_instant, self.root / "sessions" / self.session_id)
+        instant = await run_open_meta(
+            self._executors, fork_instant, self.root / "sessions" / self.session_id
+        )
         return {"forked_at": instant} if instant is not None else {}
 
     async def _condensed_history(
@@ -6152,6 +7527,7 @@ class DesktopSessionBridge:
         inline_ui_image_grid: bool = False,
         snapshot_budget: bool,
         opening_cut: _OpeningHistoryCut | None,
+        open_timing: OpenFrameTiming | None = None,
     ) -> dict[str, Any]:
         """Serve one condensed page via ``session.condensed_reader.read_condensed_page``.
 
@@ -6165,10 +7541,13 @@ class DesktopSessionBridge:
         """
         remote = self.remote
         if remote is not None and getattr(remote, "is_cold", False):
-            tail_live = await open_io.offload(self._is_tail_live)
+            tail_live = await run_open_meta(self._executors, self._is_tail_live)
         else:
             tail_live = self._is_tail_live()
+        fork_at = time.monotonic() if open_timing is not None else 0.0
         origin = await self._fork_metadata()
+        if open_timing is not None:
+            open_timing.fork_s = time.monotonic() - fork_at
         # Condensed reads bound the *whole* page. Reserve the added field and
         # its comma, not the two braces of a standalone object.
         budget = None
@@ -6179,26 +7558,136 @@ class DesktopSessionBridge:
                 else CONDENSED_HISTORY_MAX_WIRE_BYTES
             )
             budget = cap - (_row_clip.wire_size(origin) - 1)
-        result = await open_io.offload(
-            read_condensed_page,
-            self.root / "sessions" / self.session_id,
-            before_id=before_id,
-            around_id=around_id,
-            limit_turns=min(limit, CONDENSED_MAX_LIMIT),
-            display_mode=display_mode,
-            hide_cross_session=hide_cross_session,
-            live=tail_live,
-            session_id=self.session_id,
-            journal_order=journal_order,
-            order_ids=order_ids,
-            supplements=self._can_paint_supplements(supplements),
-            diff_bindings=diff_bindings,
-            inline_ui=inline_ui,
-            inline_ui_provider_login=inline_ui_provider_login,
-            inline_ui_image_grid=inline_ui_image_grid,
-            snapshot_budget=snapshot_budget,
-            max_wire_bytes=budget,
+        effective_supplements = self._can_paint_supplements(supplements)
+        limit_turns = min(limit, CONDENSED_MAX_LIMIT)
+        # A QUIET RE-OPEN COSTS A DICT LOOKUP: the same request over the same
+        # journal + publication identity (the cache key's own witness, see
+        # ``condensed_page_cache``) returns the assembled page instead of
+        # decoding/stripping/bounding it again. Any append, compaction or new
+        # companion changes the witness and misses; an APPEND-ONLY miss can
+        # reuse the cached page's older runs (``append_candidate`` ->
+        # ``CondensedAppendBase``) and rebuild only the newest run(s).
+        cache = condensed_page_cache()
+        request_key = (
+            str(self.root),
+            self.session_id,
+            before_id,
+            around_id,
+            limit_turns,
+            display_mode,
+            hide_cross_session,
+            tail_live,
+            journal_order,
+            tuple(order_ids) if order_ids is not None else None,
+            effective_supplements,
+            diff_bindings,
+            inline_ui,
+            inline_ui_provider_login,
+            inline_ui_image_grid,
+            snapshot_budget,
+            budget,
         )
+        cache_key: tuple[Any, ...] | None = None
+        publication_signature: tuple[int, int, float] | None = None
+        header_at = time.monotonic() if open_timing is not None else 0.0
+        head = index_read_model.header(self.root, self.session_id)
+        if head.state == "ready":
+            pub = head.value
+            publication_signature = pub.signature
+            try:
+                companion = os.stat(pub.path)
+            except OSError:
+                companion = None
+            if companion is not None:
+                cache_key = request_key + (
+                    pub.signature,
+                    pub.token_id,
+                    pub.identity,
+                    (
+                        companion.st_dev,
+                        companion.st_ino,
+                        companion.st_size,
+                        companion.st_mtime_ns,
+                    ),
+                )
+        if open_timing is not None:
+            open_timing.header_s = time.monotonic() - header_at
+        result = cache.get(cache_key) if cache_key is not None else None
+        result_size: int | None = None
+        if result is None:
+            candidate: tuple[Any, CondensedPageMeta] | None = None
+            if cache_key is None and head.state == "stale":
+                candidate = cache.append_candidate(request_key)
+            previous = candidate[0] if candidate is not None else None
+            candidate_base = candidate[1].append_base if candidate is not None else None
+            submitted_at = time.monotonic()
+            timing_marks: list[float] = []
+
+            def _read_worker() -> tuple[Any, int | None, Any]:
+                # Worker-side stamp of the page-read start, so the slow-open
+                # line separates the shared-lane queue wait from the read.
+                timing_marks.append(time.monotonic() - submitted_at)
+                try:
+                    base_out: list[Any] = []
+                    read_result, read_size = _read_condensed_sized(
+                        self.root / "sessions" / self.session_id,
+                        want_size=True,
+                        before_id=before_id,
+                        around_id=around_id,
+                        limit_turns=limit_turns,
+                        display_mode=display_mode,
+                        hide_cross_session=hide_cross_session,
+                        live=tail_live,
+                        session_id=self.session_id,
+                        journal_order=journal_order,
+                        order_ids=order_ids,
+                        supplements=effective_supplements,
+                        diff_bindings=diff_bindings,
+                        inline_ui=inline_ui,
+                        inline_ui_provider_login=inline_ui_provider_login,
+                        inline_ui_image_grid=inline_ui_image_grid,
+                        snapshot_budget=snapshot_budget,
+                        max_wire_bytes=budget,
+                        append_base_out=base_out,
+                        **(
+                            {"append_base": candidate_base, "append_previous": previous}
+                            if candidate_base is not None
+                            else {}
+                        ),
+                    )
+                    return read_result, read_size, (base_out[0] if base_out else None)
+                finally:
+                    timing_marks.append(time.monotonic())
+
+            result, result_size, result_base = await open_io.offload(_read_worker)
+            resumed_at = time.monotonic()
+            if open_timing is not None and len(timing_marks) >= 2:
+                open_timing.offload_queue_s = timing_marks[0]
+                open_timing.history_worker_s = timing_marks[1] - (submitted_at + timing_marks[0])
+                open_timing.history_resume_s = max(0.0, resumed_at - timing_marks[1])
+            if (
+                result is not previous
+                and result_size is not None
+                and result.condensed_state == "indexed"
+                and result.source_is_plain is True
+                and result.source_signature is not None
+            ):
+                base_meta = CondensedPageMeta(request_key=request_key, append_base=result_base)
+                if (
+                    cache_key is not None
+                    and not result.needs_index_refresh
+                    and publication_signature is not None
+                    and result.source_signature == publication_signature
+                ):
+                    cache.put_sized(cache_key, result, result_size, meta=base_meta)
+                elif result_base is not None:
+                    # A stale-witness page (append-prefix or extension result)
+                    # is cached in the request's append slot keyed by its own
+                    # verified source anchor, so the next stale read is a hit
+                    # and the next append extends from these runs.
+                    cache.put_sized(
+                        request_key + (_APPEND_CACHE_KEY,), result, result_size, meta=base_meta
+                    )
         if opening_cut is not None:
             opening_cut.attempted = True
             opening_cut.absent = result.source_absent
@@ -6356,6 +7845,7 @@ class DesktopSessionBridge:
         inline_ui_provider_login: bool = False,
         inline_ui_image_grid: bool = False,
         _opening_cut: _OpeningHistoryCut | None = None,
+        open_timing: OpenFrameTiming | None = None,
     ) -> dict[str, Any]:
         """One page of the durable journal.
 
@@ -6501,6 +7991,7 @@ class DesktopSessionBridge:
                 inline_ui_image_grid=inline_ui_image_grid,
                 snapshot_budget=snapshot_budget,
                 opening_cut=_opening_cut,
+                open_timing=open_timing,
             )
         if open_frame:
             # A PEER'S FRAME IS BUILT BY ITS OWNER, AND THE FLAG NOW TRAVELS WITH
@@ -7331,14 +8822,23 @@ class DesktopSessionBridge:
         if index is not None:
             return index
         try:
-            task, _started = index_module.start_refresh(self.root, self.session_id)
+            # Priced against THIS request's budget (the snapshot budget), not the
+            # manifest's longer first-paint wait: a stale index whose hydration
+            # or scan cannot land inside 120 ms must not start its GIL-heavy
+            # decode beside the frame being built; it waits for the paint hold
+            # like any other unpayable refresh.
+            task, _started = _start_index_refresh(
+                self.root, self.session_id, snapshot_budget=True, executors=self._executors
+            )
         except Exception:  # noqa: BLE001 — a refresh is an optimisation, not the answer
             logger.debug("open frame: refresh start failed", exc_info=True)
             return None
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return None
-        if index_module.refresh_paused_for_paint(self.root, self.session_id):
+        if index_module.refresh_paused_for_paint(
+            self.root, self.session_id, wait_s=OPEN_FRAME_SNAPSHOT_BUDGET_S
+        ):
             # A cold, unpayable scan waiting on the paint hold this very open
             # owns (``transcript_index``'s "The paint hold"), or one already
             # running that pauses for that hold ("ITS OWN OPEN TOO" -- the warm
@@ -7509,7 +9009,13 @@ class DesktopSessionBridge:
         try:
             if transcript_index.fresh_resident(self.root, self.session_id) is not None:
                 return
-            task, _started = transcript_index.start_refresh(self.root, self.session_id)
+            # Under a live paint hold (an open frame is being built right now)
+            # this refresh is priced against that frame's snapshot budget; see
+            # ``_start_index_refresh``. Outside one the manifest's wait still
+            # applies.
+            task, _started = _start_index_refresh(
+                self.root, self.session_id, executors=self._executors
+            )
             task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
         except Exception:  # noqa: BLE001 — an optimisation, never the answer
             logger.debug("journal order: resident warm could not start", exc_info=True)
@@ -7584,7 +9090,12 @@ class DesktopSessionBridge:
                         and await self._companion_order_correction()
                     ):
                         return
-                    task, _ = transcript_index.start_refresh(self.root, self.session_id)
+                    # Same budget rule as the resident warm: an open frame is in
+                    # flight under its paint hold, so this correction's refresh
+                    # must not start a GIL-heavy hydration beside that frame.
+                    task, _ = _start_index_refresh(
+                        self.root, self.session_id, executors=self._executors
+                    )
                     await asyncio.shield(task)
                     if self._closing:
                         return
@@ -7683,7 +9194,8 @@ class DesktopSessionBridge:
                 groups.setdefault(original, []).append(id_)
             answered: list[tuple[Any, list[dict[str, Any]]]] = []
             for original, ids in groups.items():
-                result = await asyncio.to_thread(
+                result = await run_background(
+                    self._executors,
                     index_read_model.order_selection,
                     self.root,
                     self.session_id,
@@ -7987,7 +9499,12 @@ class DesktopSessionBridge:
             # the records. The build is single-flight, so concurrent opens share
             # one scan.
             try:
-                task, _started = transcript_index.start_refresh(self.root, self.session_id)
+                # Same budget rule as the other open-path starts: if this read
+                # is an open frame under its paint hold, price the refresh
+                # against the snapshot budget, not the manifest's wait.
+                task, _started = _start_index_refresh(
+                    self.root, self.session_id, executors=self._executors
+                )
                 # Retrieve a failed build's exception: this caller owns no await on
                 # the task (the whole point is not to wait), and an unobserved
                 # failure would surface as a second, misleading traceback at GC.
@@ -8008,7 +9525,8 @@ class DesktopSessionBridge:
                 # The archive read itself is bounded (<=512 ids, byte-capped) but
                 # still file I/O, so it leaves the event loop.
                 read = asyncio.ensure_future(
-                    asyncio.to_thread(
+                    run_snapshot(
+                        self._executors,
                         discover_records,
                         self.root / "sessions" / self.session_id,
                         messages,
@@ -8635,7 +10153,9 @@ class DesktopSessionBridge:
                 "index": {"state": "unsupported"},
                 "checkpoints": [],
             }
-        return await transcript_index.checkpoints_view(self.root, self.session_id)
+        return await transcript_index.checkpoints_view(
+            self.root, self.session_id, executors=self._executors
+        )
 
     async def checkpoints_warm(
         self, *, ids: list[str] | None = None, limit: int | None = None
@@ -8969,9 +10489,12 @@ class DesktopSessionBridge:
         except Exception:  # noqa: BLE001 — background watch refresh never crashes the loop
             logger.debug("background refresh_watch failed for %s", self.session_id, exc_info=True)
         finally:
+            # The pending flag belongs to THIS task's generation: a replacement
+            # refresh task (or a facade built while this one was being torn
+            # down) must not have its own pending rerun cleared here.
             if self._refresh_watch_task is asyncio.current_task():
                 self._refresh_watch_task = None
-            self._refresh_watch_pending = False
+                self._refresh_watch_pending = False
 
     def _arm_lease_warm(self, remote: AttachedSession) -> None:
         """Start the lease-driven warm's retry loop, unless it is already running.
@@ -9030,7 +10553,7 @@ class DesktopSessionBridge:
         wedged socket), a state the loop leaves as soon as it binds or the lease
         lapses. The next SERVED warm records a new pid and earns a fresh probe.
         """
-        verdict = await asyncio.to_thread(self._served_runtime_exited_cleanly)
+        verdict = await run_background(self._executors, self._served_runtime_exited_cleanly)
         if verdict is None:
             return False
         self.warm_probed_pid = self.warm_served_pid
@@ -9607,6 +11130,7 @@ class DesktopSessionBridge:
         inline_ui: bool = False,
         delta_resume: bool = False,
         trace_open_id: str | None = None,
+        open_timing: OpenFrameTiming | None = None,
     ) -> AsyncGenerator[dict[str, Any], None]:
         gen_at = time.monotonic()
         trace_fields = {} if trace_open_id is None else {"open_id": trace_open_id}
@@ -9715,7 +11239,9 @@ class DesktopSessionBridge:
                 sub.captured = True
                 cut_while_down = sub.awaiting_live = self._view_is_retained()
 
-            async def cut_snapshot(trace_id: str | None = None) -> dict[str, Any]:
+            async def cut_snapshot(
+                trace_id: str | None = None, *, timing: OpenFrameTiming | None = None
+            ) -> dict[str, Any]:
                 # ONE argument list for the open snapshot and every in-band
                 # resync snapshot (``RESYNC_MARKER``), so a resync restates the
                 # world in exactly the shape this subscriber negotiated at open.
@@ -9738,6 +11264,7 @@ class DesktopSessionBridge:
                     ),
                     on_capture=captured,
                     trace_open_id=trace_id,
+                    open_timing=timing,
                 )
 
             # Opt-in snapshot-free delta resume: ONLY when the bridge is live
@@ -9770,15 +11297,19 @@ class DesktopSessionBridge:
                 sub.captured = True
                 sub.opened = True
             else:
-                snapshot = await cut_snapshot(trace_open_id)
-                if open_trace.enabled():
-                    open_trace.mark(
-                        "a.gen.snapshot",
-                        (time.monotonic() - gen_at) * 1000,
-                        session=self.session_id,
-                        open_frame=open_frame,
-                        **trace_fields,
-                    )
+                snapshot = await cut_snapshot(trace_open_id, timing=open_timing)
+                if open_timing is not None or open_trace.enabled():
+                    gen_elapsed_s = time.monotonic() - gen_at
+                    if open_timing is not None:
+                        open_timing.gen_snapshot_s = gen_elapsed_s
+                    if open_trace.enabled():
+                        open_trace.mark(
+                            "a.gen.snapshot",
+                            gen_elapsed_s * 1000,
+                            session=self.session_id,
+                            open_frame=open_frame,
+                            **trace_fields,
+                        )
                 # THE PRE-OPEN WINDOW ENDS HERE, AND IT IS CLOSED SYNCHRONOUSLY.
                 # ``snapshot()`` captures its state and sequence with nothing
                 # awaiting between them, and the frames published while it then
@@ -10291,6 +11822,7 @@ async def peer_blob(
     digest: str,
     *,
     member_id: str,
+    executors: Any = None,
 ) -> Any:
     """``digest`` for a peer-held session: store, replica, cache, then one pull.
 
@@ -10308,7 +11840,7 @@ async def peer_blob(
     from local_operator.remote_files import cache as remote_cache
 
     replicas = tuple(dict.fromkeys((member_id, session_id)))
-    blob = await asyncio.to_thread(remote_cache.lookup, root, replicas, digest)
+    blob = await run_interactive(executors, remote_cache.lookup, root, replicas, digest)
     if blob is not None:
         return blob
     if not row.owner_device:
@@ -10367,7 +11899,13 @@ def indexed_owner(root: Path, session_id: str) -> str:
 
 
 async def local_peer_blob(
-    root: Path, session_id: str, digest: str, *, member_id: str, owner: str = ""
+    root: Path,
+    session_id: str,
+    digest: str,
+    *,
+    member_id: str,
+    owner: str = "",
+    executors: Any = None,
 ) -> tuple[Any, SessionRow | None]:
     """``(blob, row)`` for a digest of a session this device holds no directory for.
 
@@ -10386,14 +11924,19 @@ async def local_peer_blob(
     """
     from local_operator.remote_files import cache as remote_cache
 
-    known = owner or await asyncio.to_thread(indexed_owner, root, session_id)
+    known = owner or await run_interactive(executors, indexed_owner, root, session_id)
     if known:
         replicas = tuple(dict.fromkeys((member_id, session_id)))
-        blob = await asyncio.to_thread(remote_cache.lookup, root, replicas, digest)
+        blob = await run_interactive(executors, remote_cache.lookup, root, replicas, digest)
         if blob is not None:
             return blob, None
-    row = await asyncio.to_thread(peer_row, root, session_id, owner=owner, silence_owner=known)
-    return await peer_blob(root, session_id, row, digest, member_id=member_id), row
+    row = await run_interactive(
+        executors, peer_row, root, session_id, owner=owner, silence_owner=known
+    )
+    return (
+        await peer_blob(root, session_id, row, digest, member_id=member_id, executors=executors),
+        row,
+    )
 
 
 async def _fetch_peer(
@@ -11138,6 +12681,222 @@ class _ResidentPin:
     released: bool = False
 
 
+_LIST_PAGE_CACHE_TTL_S: Final[float] = 1.5
+_LIST_PAGE_CACHE_MAX: Final[int] = 8
+#: Maximum on-page sessions to stat-validate per cache hit (all active/running/
+#: bridged rows are always included on top of this cap).
+_LIST_PAGE_WATCHED_ROWS_CAP: Final[int] = 64
+
+
+@dataclass(slots=True)
+class _CachedListPage:
+    """Short-TTL validated sidebar base-page cache entry.
+
+    ``page`` is always local-only (``remote=[]``) and carries the
+    ``status_stamps`` captured BEFORE the producing scan began; joining callers
+    and cache hits always receive those pre-scan stamps (never overwritten with
+    a newer caller's revisions). ``pins`` preserves the exact pin snapshot from
+    that scan so ``include_peers=True`` projects remote rows against the same
+    pin set without a second ``read_pins`` call.
+    """
+
+    page: SessionPage
+    pins: frozenset[str]
+    cached_at: float
+    base_validator: tuple[Any, ...]
+    watched_sessions: tuple[str, ...]
+    sessions_sig: tuple[Any, ...]
+    watched_agents: tuple[str, ...]
+    agents_sig: tuple[Any, ...]
+
+
+class _DesktopPeerRowsRefresher:
+    """Stale-while-revalidate peer listing refresher for desktop sidebar lists.
+
+    Mirrors ``mobile/daemon.py::_PeerRowsRefresher`` while routing blocking
+    ``peer_rows.read_listing(root, ttl_s=0)`` onto the dedicated ``mesh``
+    executor lane (``lop-io-mesh``) so slow peer relay ``socket.recv()`` calls
+    never starve ``lop-io-fast``, ``lop-io-bg``, or ``lop-io-default``.
+    """
+
+    def __init__(self, root: Path, *, executors: Any = None) -> None:
+        self._root = root
+        self._executors = executors
+        self._flight: tuple[asyncio.AbstractEventLoop, asyncio.Task[bool]] | None = None
+
+    def _start(self) -> asyncio.Task[bool]:
+        loop = asyncio.get_running_loop()
+        flight = self._flight
+        if flight is not None and flight[0] is loop and not flight[1].done():
+            return flight[1]
+
+        async def _run() -> bool:
+            from local_operator.session import peer_rows
+
+            try:
+                await run_mesh(self._executors, peer_rows.read_listing, self._root, ttl_s=0)
+                return True
+            except Exception:  # noqa: BLE001 — peer refresh is best-effort
+                logger.debug("desktop list: peer listing refresh failed", exc_info=True)
+                return False
+
+        task = loop.create_task(_run(), name="desktop-peer-rows-refresh")
+
+        def _cleanup(done: asyncio.Task[bool]) -> None:
+            if self._flight is not None and self._flight[1] is done:
+                self._flight = None
+            if not done.cancelled():
+                done.exception()
+
+        task.add_done_callback(_cleanup)
+        self._flight = (loop, task)
+        return task
+
+    def kick(self, *, force: bool = False) -> asyncio.Task[bool] | None:
+        """Start one single-flight background refresh on ``mesh`` without waiting.
+
+        When ``force`` is False (the default, used by boot warmup), returns
+        ``None`` without dialling if ``peer_rows`` already holds a fresh
+        listing (``age < LISTING_TTL_S``).
+        """
+        if not force:
+            from local_operator.session import peer_rows
+
+            age = peer_rows.listing_age_s(self._root)
+            if age is not None and age < peer_rows.LISTING_TTL_S:
+                return None
+        try:
+            return self._start()
+        except RuntimeError:
+            return None
+
+    async def ensure_warm(self) -> None:
+        """Ensure ``peer_rows`` cache is populated without blocking warm/stale reads.
+
+        - Warm (``age < LISTING_TTL_S``): returns immediately (0 ms).
+        - Stale (``age >= LISTING_TTL_S``): kicks ONE single-flight background
+          refresh on ``mesh`` and returns immediately.
+        - Cold (``age is None`` or non-finite, e.g. seeded-only entry): awaits
+          the single-flight ``mesh`` refresh (shielded so a disconnecting
+          caller cannot cancel a shared fan-out). Any refresh failure is
+          absorbed here; callers project strictly with ``cached_only=True`` so
+          the event loop never dials and any seeded row stays intact.
+        """
+        from local_operator.session import peer_rows
+
+        age = peer_rows.listing_age_s(self._root)
+        if age is None or not math.isfinite(age):
+            with contextlib.suppress(Exception):
+                await asyncio.shield(self._start())
+            return
+        if age >= peer_rows.LISTING_TTL_S:
+            self._start()
+
+    async def close(self) -> None:
+        """Cancel and await any in-flight refresh task during shutdown."""
+        flight = self._flight
+        self._flight = None
+        if flight is None:
+            return
+        _loop, task = flight
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(BaseException):
+                await task
+
+
+def _stat_sig(path: Path) -> tuple[int, int, int, int] | None:
+    """Cheap stat fingerprint ``(ino, mtime_ns, ctime_ns, size)``, creating nothing."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+
+
+def _facade_source_signature(root: Path, session_id: str) -> tuple[Any, ...]:
+    """Fingerprint of the durable inputs a cold facade is built from.
+
+    The journal's PHYSICAL source (plain file or archive, resolved exactly as
+    the cold reader resolves it) and the desktop marker (birth model selection)
+    are what a change after a prewarm would make the built facade stale:
+    a moved journal invalidates the deferred record/restored roster, a changed
+    marker changes the seeded model. A few stats, no reads, no writes.
+    """
+    directory = root / "sessions" / session_id
+    try:
+        transcript, _codec = compression.transcript_source(directory)
+    except OSError:
+        transcript = directory / TRANSCRIPT_FILENAME
+    return (
+        _stat_sig(transcript),
+        _stat_sig(directory / DESKTOP_MARKER_NAME),
+        # Sidecars AttachedSession.cold folds into the facade state as well
+        # (attachment/goal via ``_cold_goal``, roster via
+        # ``_restore_cold_subagents``); an absent file is a valid state and
+        # stats as ``None`` both times.
+        _stat_sig(directory / ATTACHMENT_SIDECAR_FILENAME),
+        _stat_sig(directory / GOAL_SIDECAR_NAME),
+        _stat_sig(directory / SUBAGENT_ROSTER_SIDECAR),
+    )
+
+
+def _watched_sessions_sig(root: Path, session_ids: Sequence[str]) -> tuple[Any, ...]:
+    """Stat signature of each watched session's directory and transcript file."""
+    sessions_dir = root / "sessions"
+    sigs: list[Any] = []
+    for sid in session_ids:
+        sdir = sessions_dir / sid
+        sigs.append((sid, _stat_sig(sdir), _stat_sig(sdir / TRANSCRIPT_FILENAME)))
+    return tuple(sigs)
+
+
+def _watched_agents_sig(root: Path, agent_ids: Sequence[str]) -> tuple[Any, ...]:
+    """Stat signature of each bound agent's ``agent.yml`` on a cached page."""
+    agents_dir = root / "agents"
+    return tuple((aid, _stat_sig(agents_dir / aid / "agent.yml")) for aid in agent_ids)
+
+
+def listed_facade_head_ids(root: Path) -> tuple[str, ...]:
+    """Derive the sidebar-head ids to prewarm at boot from the session store.
+
+    Read-only, using the same catalogue listing the sidebar list route reads
+    in the sidebar's own ACTIVITY head order (``sort=activity``): pinned local
+    rows first, then the rest of the local non-archived, non-temporary rows,
+    newest activity first, capped at ``WARM_FACADE_CANDIDATE_LIMIT``. Nothing
+    is written (no file, no cache), so a fresh install and the desktop read
+    plane stay untouched; an unreadable or missing store yields no candidates,
+    never a failure.
+    """
+    try:
+        pins = set(read_pins(root))
+        page = catalogue_page(
+            root,
+            scope=None,
+            cursor=None,
+            limit=WARM_FACADE_CANDIDATE_LIMIT,
+            include_archived=False,
+            include_temporary=False,
+            pinned_off_page=tuple(pins),
+            sort=CATALOGUE_SORT_ACTIVITY,
+        )
+    except Exception:  # noqa: BLE001 — a prewarm hint must never fail boot
+        logger.debug("desktop listed facade head unavailable", exc_info=True)
+        return ()
+    ids: list[str] = []
+    seen: set[str] = set()
+    for entry in page.entries:
+        sid = entry.id
+        if sid in seen or not SESSION_ID.fullmatch(sid):
+            continue
+        if entry.row.archived or entry.row.temporary:
+            continue
+        seen.add(sid)
+        ids.append(sid)
+    ordered = [sid for sid in ids if sid in pins] + [sid for sid in ids if sid not in pins]
+    return tuple(ordered[:WARM_FACADE_CANDIDATE_LIMIT])
+
+
 class DesktopSessions:
     """Bounded adapter cache; canonical identity lives in the session directory."""
 
@@ -11167,8 +12926,16 @@ class DesktopSessions:
         self._list_mutation_epoch: int = 0
         self._inflight_lists: dict[
             tuple[Any, ...],
-            tuple[int, asyncio.AbstractEventLoop, asyncio.Task[SessionPage]],
+            tuple[int, asyncio.AbstractEventLoop, asyncio.Task[tuple[SessionPage, frozenset[str]]]],
         ] = {}
+        #: Short-TTL (1.5 s, max 8 entries) validated local base-page cache for
+        #: ``list()`` (shared by ``include_peers=False`` and ``include_peers=True``).
+        #: Invalidated by ``_list_mutation_epoch``, filesystem doorbells/dirs/index
+        #: files, ``AttentionStore`` revision, active bridges, and watched session
+        #: transcripts.
+        self._list_page_cache: OrderedDict[tuple[Any, ...], _CachedListPage] = OrderedDict()
+        #: Stale-while-revalidate peer listing refresher on the ``mesh`` lane.
+        self._peer_refresher = _DesktopPeerRowsRefresher(root, executors=executors)
         self._inflight_searches: dict[tuple[Any, ...], _SearchFlight] = {}
         #: Session ids with at least one caller inside the HANDOUT window — from
         #: the moment this pool resolves a bridge for them to the moment that
@@ -11232,11 +12999,108 @@ class DesktopSessions:
         self._resident_pins: dict[str, _ResidentPin] = {}
         self._resident_lock = asyncio.Lock()
         self._closed: bool = False
+        #: Bounded LRU of idle cold facades kept built AHEAD of the next open
+        #: (``session_id -> bridge``), most recently warmed last. An entry is
+        #: only a warm CACHE: it holds no user reference, blocks no retirement
+        #: (users/leases/warm tasks are all zero) and is dropped the moment a
+        #: viewer acquires the bridge, a session is forgotten, or the pool
+        #: needs room. Every entry's bridge is also in ``self.bridges``; the
+        #: map is what bounds how many are kept warm and in what order.
+        self._warm_facades: OrderedDict[str, DesktopSessionBridge] = OrderedDict()
+        #: Priority of each warm entry: 0 for user-action FOCUS candidates
+        #: (last-viewed / cold click), 1 for sidebar-list candidates. A list
+        #: candidate never evicts a focus-warmed entry (up to
+        #: ``WARM_FACADE_FOCUS_LIMIT``; older focus entries demote).
+        self._warm_priorities: dict[str, int] = {}
+        #: When a warm entry became focus-protected, used both to demote the
+        #: oldest focus entries past ``WARM_FACADE_FOCUS_LIMIT`` and to demote
+        #: any focus entry past ``WARM_FACADE_FOCUS_TTL_S``.
+        self._warm_focus_at: dict[str, float] = {}
+        #: Recently opened interactive ``/events`` sessions, monotonic stamp of
+        #: last view. ``_note_facade_detached`` uses it to decide whether a
+        #: facade that just went idle is worth rebuilding ahead of the next
+        #: click (a recently viewed conversation is the likeliest switch-back).
+        self._recent_views: OrderedDict[str, float] = OrderedDict()
+        #: Pending prewarm session ids, most likely next open first.
+        self._prewarm_candidates: list[str] = []
+        #: Candidate ids queued by a user action (last-viewed / cold-click
+        #: focus) rather than the sidebar head: kept at the front of the queue
+        #: and allowed to replace list-warmed entries in the bounded LRU.
+        self._prewarm_focus_ids: set[str] = set()
+        #: Why each candidate was queued, for the ``[facade-prewarm]`` line.
+        self._prewarm_reasons: dict[str, str] = {}
+        #: Bounded recent cold-clicked sessions: a click that paid the cold
+        #: facade build proves this conversation is one the user actually
+        #: opens, so its next idle detach re-warms it ahead of the head.
+        self._cold_open_focus: OrderedDict[str, float] = OrderedDict()
+        #: The sidebar head ids last listed, remembered while no desktop feed
+        #: is attached (see :meth:`note_listed_sessions`).
+        self._listed_ids: tuple[str, ...] = ()
+        #: Whether ``_listed_ids`` came from a COMPLETE head request. A partial
+        #: page remembered before the feed attaches must never replace a larger
+        #: remembered head.
+        self._listed_ids_complete: bool = True
+        #: The single background prewarm queue task and its settle timer.
+        self._prewarm_task: asyncio.Task[None] | None = None
+        self._prewarm_timer: asyncio.TimerHandle | None = None
+        #: Idle-facade discards triggered by warm-LRU eviction, tracked so
+        #: ``close`` awaits them and nothing drops a task mid-flight.
+        self._warm_disposals: set[asyncio.Task[None]] = set()
 
     def bump_list_epoch(self) -> int:
         """Advance the write epoch so subsequent ``list()`` calls never join pre-write scans."""
         self._list_mutation_epoch += 1
+        self._list_page_cache.clear()
         return self._list_mutation_epoch
+
+    def _list_base_validator(
+        self,
+        *,
+        mutation_epoch: int,
+        bridges_sig: tuple[tuple[str, int], ...],
+    ) -> tuple[Any, ...] | None:
+        """Capture the complete invalidation vector for ``list()`` base-page caching.
+
+        Runs in a worker thread (never on the event loop). Returns ``None`` if
+        ``AttentionStore.revision()`` fails so degraded attention reads are
+        never cached.
+        """
+        root = self.root
+        try:
+            attention_rev = AttentionStore(root / "attention.db").revision()
+        except (sqlite3.Error, OSError):
+            return None
+        sessions_dir = root / "sessions"
+        tags_dir = root / "tags"
+        return (
+            mutation_epoch,
+            bridges_sig,
+            # Function identities ensure test monkeypatches invalidate cache cleanly.
+            id(catalogue_page),
+            id(read_pins),
+            id(read_session_attachment),
+            id(session_preview),
+            id(last_user_at),
+            _stat_sig(session_list_epoch_path(root)),
+            _stat_sig(sessions_dir),
+            _stat_sig(registry.run_dir(root)),
+            _stat_sig(root / "wakes"),
+            _stat_sig(root / "monitors"),
+            _stat_sig(root / "asks"),
+            _stat_sig(root / "agents"),
+            _stat_sig(root / PINS_FILE),
+            _stat_sig(root / ARCHIVED_FILE),
+            _stat_sig(tags_dir),
+            _stat_sig(tags_dir / "revision"),
+            _stat_sig(tags_dir / "categories.json"),
+            _stat_sig(sessions_dir / _TEMPORARY_CHANGES_NAME),
+            _stat_sig(sessions_dir / _TEMPORARY_STATE_NAME),
+            _stat_sig(sessions_dir / _TEMPORARY_TOMBSTONES_NAME),
+            _stat_sig(root / "notifications.db"),
+            _stat_sig(root / "notifications.db-wal"),
+            _stat_sig(root / "aida" / "state.json"),
+            attention_rev,
+        )
 
     def assert_admitting(self) -> None:
         """Raise ``DaemonRetiring`` when this daemon has LATCHED against new work.
@@ -11908,7 +13772,7 @@ class DesktopSessions:
                 f"session/{session_id}", token, "desktop"
             )
 
-        return await asyncio.to_thread(claim)
+        return await run_interactive(self._executors, claim)
 
     async def _peer_lookup(
         self, session_id: str, digest: str, *, member_id: str, child: bool = False
@@ -11916,7 +13780,13 @@ class DesktopSessions:
         """:func:`local_peer_blob` for this pool; a CHILD route's unknown parent keeps
         the containment refusal it always had, not the generic 404."""
         try:
-            return await local_peer_blob(self.root, session_id, digest, member_id=member_id)
+            return await local_peer_blob(
+                self.root,
+                session_id,
+                digest,
+                member_id=member_id,
+                executors=self._executors,
+            )
         except KeyError:
             if child:
                 raise SubagentChildUnavailable() from None
@@ -11931,7 +13801,7 @@ class DesktopSessions:
                 session_id, digest, member_id=member_id, child=child
             )
             try:
-                return await asyncio.to_thread(_open_blob, blob)
+                return await run_interactive(self._executors, _open_blob, blob)
             except FileNotFoundError:
                 if attempt == 2:
                     raise PeerAttachmentRetryable(session_id, row, pending=False) from None
@@ -12006,7 +13876,7 @@ class DesktopSessions:
             data_b64, mime_type = resolved
             return base64.b64decode(data_b64), mime_type
 
-        result = await asyncio.to_thread(read)
+        result = await run_interactive(self._executors, read)
         if isinstance(result, _OnPeer):
             return await self._peer_file(session_id, digest, member_id=session_id)
         return result
@@ -12032,7 +13902,9 @@ class DesktopSessions:
         if not SESSION_ID.fullmatch(session_id):
             raise KeyError("Unknown session")
         path = self.root / "sessions" / session_id
-        if not await asyncio.to_thread(lambda: path.is_dir() and is_user_session(path)):
+        if not await run_open_meta(
+            self._executors, lambda: path.is_dir() and is_user_session(path)
+        ):
             raise KeyError("Unknown session")
         try:
             return await resolve_card_body(
@@ -12075,7 +13947,7 @@ class DesktopSessions:
                 raise KeyError("No agent picture") from exc
             return data, sha
 
-        return await asyncio.to_thread(read)
+        return await run_interactive(self._executors, read)
 
     async def attachment_waveform(self, session_id: str, digest: str) -> dict[str, Any]:
         """The waveform payload ``{version, bars, peaks}`` for one attachment.
@@ -12115,7 +13987,7 @@ class DesktopSessions:
                 raise KeyError("Unknown waveform")
             return payload
 
-        result = await asyncio.to_thread(read)
+        result = await run_background(self._executors, read)
         if isinstance(result, _OnPeer):
             return await self._peer_waveform(session_id, digest, member_id=session_id)
         return result
@@ -12127,8 +13999,8 @@ class DesktopSessions:
         from local_operator.audiogen.recovery import waveform_payload
 
         blob, _row = await self._peer_lookup(session_id, digest, member_id=member_id, child=child)
-        payload = await asyncio.to_thread(
-            waveform_payload, AttachmentStore(blob.path.parent), digest
+        payload = await run_background(
+            self._executors, waveform_payload, AttachmentStore(blob.path.parent), digest
         )
         if payload is None:
             raise KeyError("Unknown waveform")
@@ -12192,11 +14064,13 @@ class DesktopSessions:
                 raise KeyError("Unknown session")
             return assemble(store)
 
-        result = await asyncio.to_thread(read)
+        result = await run_interactive(self._executors, read)
         if isinstance(result, _OnPeer):
             blob, _row = await self._peer_lookup(session_id, digest, member_id=session_id)
             # ``get`` re-verifies the digest against the bytes, as for a local blob.
-            return await asyncio.to_thread(assemble, AttachmentStore(blob.path.parent))
+            return await run_interactive(
+                self._executors, assemble, AttachmentStore(blob.path.parent)
+            )
         return result
 
     async def child_transcript(
@@ -12275,11 +14149,11 @@ class DesktopSessions:
 
         if entry_id is not None and before_id is not None:
             raise ValueError("entry_id and before_id are mutually exclusive")
-        child_dir = await asyncio.to_thread(probe)
+        child_dir = await run_open_meta(self._executors, probe)
         if isinstance(child_dir, dict):
             return child_dir
         if entry_id is not None:
-            entry = await asyncio.to_thread(read_entry_by_id, child_dir, entry_id)
+            entry = await run_interactive(self._executors, read_entry_by_id, child_dir, entry_id)
             return {
                 "entries": [] if entry is None else [json.loads(entry.to_json())],
                 "has_more": False,
@@ -12356,7 +14230,7 @@ class DesktopSessions:
             data_b64, mime_type = resolved
             return base64.b64decode(data_b64), mime_type
 
-        result = await asyncio.to_thread(read)
+        result = await run_interactive(self._executors, read)
         if isinstance(result, _OnPeer):
             return await self._peer_file(session_id, digest, member_id=child_id, child=True)
         return result
@@ -12413,7 +14287,7 @@ class DesktopSessions:
                 raise KeyError("Unknown session")
             return _diff_page(path, session_id, call_id, start, limit, offset, self.root)
 
-        return await asyncio.to_thread(read)
+        return await run_interactive(self._executors, read)
 
     async def child_tool_call_diff(
         self,
@@ -12439,7 +14313,7 @@ class DesktopSessions:
             child_dir = _contained_child_dir(self.root, session_id, child_id)
             return _diff_page(child_dir, child_dir.name, call_id, start, limit, offset, self.root)
 
-        return await asyncio.to_thread(read)
+        return await run_interactive(self._executors, read)
 
     async def child_attachment_waveform(
         self, session_id: str, child_id: str, digest: str
@@ -12464,7 +14338,7 @@ class DesktopSessions:
                 raise KeyError("Unknown waveform")
             return payload
 
-        result = await asyncio.to_thread(read)
+        result = await run_background(self._executors, read)
         if isinstance(result, _OnPeer):
             return await self._peer_waveform(session_id, digest, member_id=child_id, child=True)
         return result
@@ -12819,7 +14693,7 @@ class DesktopSessions:
         if self._draft_for(session_id) is not None:
             return "draft", None
         path = self.root / "sessions" / session_id
-        if await asyncio.to_thread(lambda: path.is_dir() and _door_may_open(path)):
+        if await run_open_meta(self._executors, lambda: path.is_dir() and _door_may_open(path)):
             return "local", path
         from local_operator.session.remote_open import (
             PeerSessionUnresolved,
@@ -13040,13 +14914,7 @@ class DesktopSessions:
         # and the scan describe one moment.
         excluded_drafts = self._draft_listing_exclusions()
 
-        def rows() -> SessionPage:
-            # IMPORTED HERE, not at module scope: the desktop's mesh reads pull the
-            # network package onto every ``lop serve`` boot, and a listing that did
-            # not ask for peers must not pay for it (the same rule ``routes/auth.py``
-            # states for its own lazy imports).
-            from local_operator.server.utils.desktop_mesh import remote_session_rows
-
+        def rows() -> tuple[SessionPage, frozenset[str]]:
             rest_fence = None
             if workspace_rest_ids and workspace_rest_epoch:
                 from local_operator.server.utils.workspace_rest import (
@@ -13189,6 +15057,13 @@ class DesktopSessions:
             # here must not re-decide them.
             projected: dict[str, dict[str, Any]] = {}
             temporary_rows = _TemporaryRows(self.root)
+            sessions_root = self.root / "sessions"
+            use_fast_binding = (
+                read_session_attachment is _DEFAULT_READ_SESSION_ATTACHMENT
+                and _resume_mod.read_session_attachment is _DEFAULT_READ_SESSION_ATTACHMENT
+                and _resume_mod._load_session_attachment_file
+                is _resume_mod._DEFAULT_LOAD_SESSION_ATTACHMENT_FILE
+            )
             for entry in (*page_entries, *extra_entries):
                 row = entry.row._asdict()
                 # ``SessionRow.team``/``agent`` carry a PEER row's binding into the
@@ -13202,7 +15077,12 @@ class DesktopSessions:
                 # local row's binding is read from its own attachment below, and
                 # publishing a top-level ``null`` would change every local row.
                 row.pop("team_attached", None)
-                stored = read_session_attachment(self.root / "sessions" / entry.id)
+                if use_fast_binding:
+                    bound_team, bound_agent = _catalog_memoized_binding(sessions_root, entry.id)
+                else:
+                    stored = read_session_attachment(sessions_root / entry.id)
+                    bound_team = stored.team if stored else ""
+                    bound_agent = stored.agent if stored else ""
                 # Read once per row: the ownership stamp is the durable carrier of
                 # placement, and its ABSENCE is the statement "no mesh has ever
                 # governed this session" — which is the value the row publishes
@@ -13218,11 +15098,11 @@ class DesktopSessions:
                         # the row already, from ``_asdict``.
                         "background_work": entry.row.background_work,
                         "binding": {
-                            "agent": stored.agent or None if stored else None,
-                            "team": stored.team or None if stored else None,
+                            "agent": bound_agent or None,
+                            "team": bound_team or None,
                         },
                         # Picture identity for the row (see ``SessionRow.agent_id``).
-                        **session_row_fields(self.root, entry.id, stored.agent if stored else ""),
+                        **session_row_fields(self.root, entry.id, bound_agent),
                         "preview": session_preview(self.root / "sessions" / entry.id),
                         # WHEN THE PERSON LAST SENT THIS SESSION A MESSAGE, for
                         # the Running section's order — and computed ONLY for
@@ -13340,85 +15220,232 @@ class DesktopSessions:
                     workspace_rest_epoch,
                     rest_fence,
                 )
-            return SessionPage(
-                rows=[projected[entry.id] for entry in page_entries],
-                off_page=[projected[entry.id] for entry in extra_entries],
-                # MORE ROWS THAN THE PAGE, which is the original question and is
-                # still the right one -- and it IS ``next_cursor``: the catalogue
-                # answers "is there more" once, as the position that more can be
-                # read from, because a boolean beside it would state one fact in
-                # two fields and they could then be stated two ways. What this
-                # field is for is the CLIENT's question ("has history run out?"),
-                # and the invariant the model documents ties the two together on
-                # every answer.
-                truncated=page.next_cursor is not None,
-                next_cursor=page.next_cursor,
-                cursor_missing=page.cursor_missing,
-                counts=_counts_payload(page.counts),
-                # THE PEER HALF, read in THIS worker thread and only when asked:
-                # the projection dials this device's relay, which is a socket read
-                # the request's own loop must not pay, and a listing that did not
-                # ask for peers costs nothing at all — not even the module import.
-                # ``pins`` is the request's own read, so a remote row's pin and a
-                # local row's pin come from one snapshot.
-                remote=(remote_session_rows(self.root, pins=pins) if include_peers else []),
+            return (
+                SessionPage(
+                    rows=[projected[entry.id] for entry in page_entries],
+                    off_page=[projected[entry.id] for entry in extra_entries],
+                    # MORE ROWS THAN THE PAGE, which is the original question and is
+                    # still the right one -- and it IS ``next_cursor``: the catalogue
+                    # answers "is there more" once, as the position that more can be
+                    # read from, because a boolean beside it would state one fact in
+                    # two fields and they could then be stated two ways. What this
+                    # field is for is the CLIENT's question ("has history run out?"),
+                    # and the invariant the model documents ties the two together on
+                    # every answer.
+                    truncated=page.next_cursor is not None,
+                    next_cursor=page.next_cursor,
+                    cursor_missing=page.cursor_missing,
+                    counts=_counts_payload(page.counts),
+                    # Local scan is ALWAYS peer-free so ``include_peers=False`` and
+                    # ``include_peers=True`` share one local cache and one single-
+                    # flight scan; peer rows are warmed on ``mesh`` and overlaid
+                    # below from the same ``pins`` snapshot.
+                    remote=[],
+                ),
+                frozenset(pins),
             )
 
-        # EPOCH-FENCED SINGLE-FLIGHT COALESCING: concurrent sidebar refreshes
-        # with identical parameters share one ``catalogue_page`` scan only when
-        # no desktop write has bumped ``_list_mutation_epoch`` since that scan
-        # started. A write after scan start forces the next read onto a fresh
-        # scan so write-then-read never observes pre-mutation rows.
+        # EPOCH-FENCED SINGLE-FLIGHT COALESCING + SHORT-TTL VALIDATED CACHE:
+        # Decouple ``status_stamps`` per-session revisions AND ``include_peers``
+        # from the local cache/flight keys so ``include_peers=False`` and
+        # ``include_peers=True`` share ONE local scan and ONE validated cache
+        # entry, while preserving the producing scan's pre-scan
+        # ``status_stamps`` on every returned page. Only ``workspace_rest_ids``
+        # bypasses the short-TTL cache.
         loop = asyncio.get_running_loop()
         start_epoch = self._list_mutation_epoch
+        status_epoch = status_stamps[0] if status_stamps is not None else None
+        scope_key = (scope.kind, scope.name) if scope is not None else None
+        excluded_key = frozenset(excluded_drafts)
+        cacheable = not workspace_rest_ids
+        cache_key = (
+            limit,
+            status_epoch,
+            bool(include_archived),
+            bool(include_temporary),
+            scope_key,
+            cursor,
+            bool(with_counts),
+            sort,
+            excluded_key,
+        )
         list_key = (
             limit,
-            (
-                (status_stamps[0], tuple(sorted(status_stamps[1].items())))
-                if status_stamps is not None
-                else None
-            ),
+            status_epoch,
             frozenset(workspace_rest_ids),
             workspace_rest_epoch,
             bool(include_archived),
             bool(include_temporary),
-            bool(include_peers),
-            (scope.kind, scope.name) if scope is not None else None,
+            scope_key,
             cursor,
             bool(with_counts),
             sort,
-            frozenset(excluded_drafts),
+            excluded_key,
         )
+        local_task: asyncio.Task[tuple[SessionPage, frozenset[str]]] | None = None
         existing_flight = self._inflight_lists.get(list_key)
         if existing_flight is not None:
             flight_epoch, flight_loop, flight_task = existing_flight
             if flight_epoch == start_epoch and flight_loop is loop and not flight_task.done():
-                return _copy_session_page(await asyncio.shield(flight_task))
+                local_task = flight_task
 
-        async def _compute() -> SessionPage:
-            computed = await run_interactive(self._executors, rows)
-            if computed.remote:
-                # THE PRECACHE TRIGGER (remote files parity §4): the catalogue poll already
-                # holds every remote row; active ones that moved get their media prepared
-                # in the background (bounded, one pull per owner, never on this request).
-                from local_operator.remote_files import precache
+        if local_task is None:
+            bridges_sig = tuple(
+                (sid, bridge.sequence) for sid, bridge in sorted(self.bridges.items())
+            )
+            cached_candidate: _CachedListPage | None = None
+            if cacheable:
+                entry_cached = self._list_page_cache.get(cache_key)
+                if (
+                    entry_cached is not None
+                    and (time.monotonic() - entry_cached.cached_at) < _LIST_PAGE_CACHE_TTL_S
+                    and entry_cached.base_validator[0] == start_epoch
+                    and entry_cached.base_validator[1] == bridges_sig
+                ):
+                    cached_candidate = entry_cached
 
-                precache.for_root(self.root).observe(computed.remote)
-            return computed
+            def rows_with_cache() -> tuple[SessionPage, frozenset[str], _CachedListPage | None]:
+                if cached_candidate is not None:
+                    current_base = self._list_base_validator(
+                        mutation_epoch=start_epoch, bridges_sig=bridges_sig
+                    )
+                    if (
+                        current_base is not None
+                        and current_base == cached_candidate.base_validator
+                        and _watched_sessions_sig(self.root, cached_candidate.watched_sessions)
+                        == cached_candidate.sessions_sig
+                        and _watched_agents_sig(self.root, cached_candidate.watched_agents)
+                        == cached_candidate.agents_sig
+                    ):
+                        return cached_candidate.page, cached_candidate.pins, None
 
-        task = loop.create_task(_compute())
-        self._inflight_lists[list_key] = (start_epoch, loop, task)
+                pre_validator = (
+                    self._list_base_validator(mutation_epoch=start_epoch, bridges_sig=bridges_sig)
+                    if cacheable
+                    else None
+                )
+                computed, local_pins = rows()
+                if not cacheable or pre_validator is None:
+                    return computed, local_pins, None
+                # Never cache a degraded page so transient store errors retry immediately.
+                all_rows = (*computed.rows, *computed.off_page)
+                if any(row.get("degraded") for row in all_rows):
+                    return computed, local_pins, None
+                # Watch all active/running/bridged rows plus up to the first 64 rows
+                # on the page so transcript appends or sidecar edits invalidate
+                # immediately without waiting out the 1.5 s TTL.
+                watched_list: list[str] = []
+                seen_ids: set[str] = set()
+                agent_list: list[str] = []
+                seen_agents: set[str] = set()
+                bridge_ids = {sid for sid, _ in bridges_sig}
+                for idx, row in enumerate(all_rows):
+                    sid = row.get("id")
+                    if isinstance(sid, str) and sid and sid not in seen_ids:
+                        is_live = (
+                            bool(row.get("active"))
+                            or bool(row.get("background_work"))
+                            or sid in bridge_ids
+                        )
+                        if is_live or idx < _LIST_PAGE_WATCHED_ROWS_CAP:
+                            seen_ids.add(sid)
+                            watched_list.append(sid)
+                    aid = row.get("agent_id")
+                    if isinstance(aid, str) and aid and aid not in seen_agents:
+                        seen_agents.add(aid)
+                        agent_list.append(aid)
+                for sid in bridge_ids:
+                    if sid not in seen_ids:
+                        seen_ids.add(sid)
+                        watched_list.append(sid)
+                watched_sessions = tuple(watched_list)
+                watched_agents = tuple(agent_list)
+                new_entry = _CachedListPage(
+                    page=computed,
+                    pins=local_pins,
+                    cached_at=time.monotonic(),
+                    base_validator=pre_validator,
+                    watched_sessions=watched_sessions,
+                    sessions_sig=_watched_sessions_sig(self.root, watched_sessions),
+                    watched_agents=watched_agents,
+                    agents_sig=_watched_agents_sig(self.root, watched_agents),
+                )
+                return computed, local_pins, new_entry
 
-        def _cleanup(done_task: asyncio.Task[SessionPage]) -> None:
-            current = self._inflight_lists.get(list_key)
-            if current is not None and current[2] is done_task:
-                self._inflight_lists.pop(list_key, None)
-            if not done_task.cancelled():
-                # Consume any unretrieved exception if every waiter cancelled.
-                done_task.exception()
+            async def _compute() -> tuple[SessionPage, frozenset[str]]:
+                computed, local_pins, new_entry = await run_interactive(
+                    self._executors, rows_with_cache
+                )
+                if cacheable and new_entry is not None and self._list_mutation_epoch == start_epoch:
+                    self._list_page_cache[cache_key] = new_entry
+                    self._list_page_cache.move_to_end(cache_key)
+                    while len(self._list_page_cache) > _LIST_PAGE_CACHE_MAX:
+                        self._list_page_cache.popitem(last=False)
+                elif cacheable and cached_candidate is not None and new_entry is None:
+                    # Refresh LRU position on cache hit without extending TTL.
+                    if self._list_page_cache.get(cache_key) is cached_candidate:
+                        self._list_page_cache.move_to_end(cache_key)
+                return computed, local_pins
 
-        task.add_done_callback(_cleanup)
-        return _copy_session_page(await asyncio.shield(task))
+            local_task = loop.create_task(_compute())
+            self._inflight_lists[list_key] = (start_epoch, loop, local_task)
+
+            def _cleanup(done_task: asyncio.Task[tuple[SessionPage, frozenset[str]]]) -> None:
+                current = self._inflight_lists.get(list_key)
+                if current is not None and current[2] is done_task:
+                    self._inflight_lists.pop(list_key, None)
+                if not done_task.cancelled():
+                    # Consume any unretrieved exception if every waiter cancelled.
+                    done_task.exception()
+
+            local_task.add_done_callback(_cleanup)
+
+        if not include_peers:
+            local_page, _local_pins = await asyncio.shield(local_task)
+            return _copy_session_page(local_page)
+
+        # IMPORTED HERE, not at module scope: a listing with ``include_peers=False``
+        # must never import the network stack or touch any mesh socket.
+        from local_operator.server.utils.desktop_mesh import (
+            has_any_network,
+            remote_session_rows,
+        )
+
+        if not has_any_network(self.root):
+            local_page, _local_pins = await asyncio.shield(local_task)
+            return _copy_session_page(local_page)
+
+        # Run the shared local scan and the peer-cache warm concurrently on
+        # separate pools (``interactive`` + ``mesh``): warm/stale listings return
+        # immediately while refreshing in the background, and cold listings pay
+        # max(local, remote) instead of local + remote without parking
+        # ``lop-io-fast`` in blocking relay socket reads.
+        (local_page, local_pins), _ = await asyncio.gather(
+            asyncio.shield(local_task),
+            self._peer_refresher.ensure_warm(),
+        )
+        # ``cached_only=True`` guarantees this event-loop projection NEVER dials
+        # the relay even when a seeded ``started=-inf`` snapshot remains after a
+        # failed mesh refresh or ``peer_rows._CACHE`` clears concurrently.
+        remote = remote_session_rows(self.root, pins=local_pins, cached_only=True)
+        copied = _copy_session_page(local_page)
+        if remote:
+            copied = SessionPage(
+                rows=copied.rows,
+                off_page=copied.off_page,
+                truncated=copied.truncated,
+                next_cursor=copied.next_cursor,
+                cursor_missing=copied.cursor_missing,
+                counts=copied.counts,
+                remote=remote,
+            )
+            # THE PRECACHE TRIGGER (remote files parity §4): the catalogue poll already
+            # holds every remote row; active ones that moved get their media prepared
+            # in the background (bounded, one pull per owner, never on this request).
+            from local_operator.remote_files import precache
+
+            precache.for_root(self.root).observe(remote)
+        return copied
 
     async def search(
         self,
@@ -13650,6 +15677,9 @@ class DesktopSessions:
             return None
         victim = min(idle, key=lambda b: b.touched)
         del self.bridges[victim.session_id]
+        self._warm_facades.pop(victim.session_id, None)
+        self._warm_priorities.pop(victim.session_id, None)
+        self._warm_focus_at.pop(victim.session_id, None)
         return victim
 
     def _retire_bridge(self, victim: DesktopSessionBridge) -> None:
@@ -13899,8 +15929,11 @@ class DesktopSessions:
 
         async def resolve() -> _LocatedSession:
             # Markerless sessions can require a whole journal walk. Keep it off
-            # the fast lane, but don't pin snapshot workers waiting for peers.
-            local = await run_snapshot(self._executors, locate)
+            # the loop and off the shared snapshot pool (another session's page
+            # build must never queue a cold lookup behind seconds of parse);
+            # the open-metadata lane is for this read, and a peer lookup goes
+            # to ``to_thread`` because it can block on the network.
+            local = await run_open_meta(self._executors, locate)
             if local is not None:
                 return local
             return await asyncio.to_thread(self._locate_peer, session_id)
@@ -14246,6 +16279,543 @@ class DesktopSessions:
         async with self.lock:
             return self.bridges.get(session_id)
 
+    def note_viewed(self, session_id: str) -> None:
+        """Record that a viewer opened ``session_id``'s stream (last viewed).
+
+        Loop-only, no lock and no await: the map is a small bounded recency
+        list read by ``_note_facade_detached`` after a view ends. Loop-only
+        mutation never crosses an await, so no lock is needed.
+        """
+        if self._closed:
+            return
+        self._recent_views[session_id] = time.monotonic()
+        self._recent_views.move_to_end(session_id)
+        while len(self._recent_views) > 64:
+            self._recent_views.popitem(last=False)
+
+    def note_facade_cold_open(self, session_id: str) -> None:
+        """Record that a click on ``session_id`` paid the cold facade build.
+
+        Bounded focus marker consumed by :meth:`_note_facade_detached` when the
+        viewer's bridge goes idle: the next switch back to a session the user
+        just clicked must be warm even when the sidebar head ranking never
+        carried it. Nothing is built while the viewer still holds the bridge.
+        Loop-only, no lock and no await.
+        """
+        if self._closed or not SESSION_ID.fullmatch(session_id):
+            return
+        self._cold_open_focus[session_id] = time.monotonic()
+        self._cold_open_focus.move_to_end(session_id)
+        while len(self._cold_open_focus) > WARM_FACADE_CANDIDATE_LIMIT:
+            self._cold_open_focus.popitem(last=False)
+
+    def _forget_prewarm_state(self, session_id: str) -> None:
+        """Drop every prewarm decision recorded for a forgotten session."""
+        self._warm_facades.pop(session_id, None)
+        self._warm_priorities.pop(session_id, None)
+        self._warm_focus_at.pop(session_id, None)
+        self._recent_views.pop(session_id, None)
+        self._cold_open_focus.pop(session_id, None)
+        self._prewarm_reasons.pop(session_id, None)
+        self._prewarm_focus_ids.discard(session_id)
+        self._prewarm_candidates = [sid for sid in self._prewarm_candidates if sid != session_id]
+
+    def note_listed_sessions(self, session_ids: Sequence[str], *, complete: bool = True) -> None:
+        """Remember the sidebar head's local ids for a later prewarm.
+
+        Called by the list route when no desktop feed is attached yet (a bare
+        API/CLI read, or the app's list arriving before its feed): a read must
+        not start heavy background work or its cold-cache writes for a surface
+        nobody has opened. :meth:`activate_listed_facade_prewarm` consumes the
+        remembered ids the moment a desktop feed subscribes — whichever of the
+        list or the feed arrives first, the head is warmed once both exist.
+
+        ``complete`` is False for a PARTIAL page (``limit`` below the bounded
+        head size, e.g. the ``?limit=1`` daemon attach probe): a partial page
+        is only a prefix, so it may fill an empty/smaller partial remembered
+        head but never replaces a larger or complete one.
+        """
+        if self._closed:
+            return
+        clean: list[str] = []
+        seen: set[str] = set()
+        for raw in session_ids:
+            if not isinstance(raw, str) or raw in seen or not SESSION_ID.fullmatch(raw):
+                continue
+            seen.add(raw)
+            clean.append(raw)
+            if len(clean) >= WARM_FACADE_CANDIDATE_LIMIT:
+                break
+        if complete:
+            self._listed_ids = tuple(clean)
+            self._listed_ids_complete = True
+        elif len(clean) > len(self._listed_ids) and (
+            not self._listed_ids or not self._listed_ids_complete
+        ):
+            # A partial page only fills an empty/short partial remembered head
+            # and never replaces a complete one; it stays marked partial.
+            self._listed_ids = tuple(clean)
+            self._listed_ids_complete = False
+
+    def seed_listed_facade_prewarm(self, session_ids: Sequence[str]) -> None:
+        """Arm the sidebar-head prewarm at boot from the store-derived ids.
+
+        :meth:`note_listed_sessions` sanitizes the ids, then
+        :meth:`activate_listed_facade_prewarm` queues them without waiting for
+        a list or event feed to arrive.
+        """
+        if self._closed or self.retiring_probe():
+            return
+        self.note_listed_sessions(session_ids)
+        self.activate_listed_facade_prewarm()
+
+    def activate_listed_facade_prewarm(self) -> None:
+        """Queue the remembered sidebar head now that a desktop feed exists."""
+        listed = self._listed_ids
+        self._listed_ids = ()
+        self._listed_ids_complete = True
+        if listed:
+            self.schedule_facade_prewarm(listed)
+
+    def schedule_facade_prewarm(
+        self,
+        session_ids: Sequence[str],
+        *,
+        delay_s: float | None = None,
+        focus: bool = False,
+        reason: str | None = None,
+    ) -> None:
+        """Queue bounded AHEAD-OF-TIME cold facade builds for likely next opens.
+
+        The sidebar list calls this with its head rows (pinned first, then
+        most-recently-active) and a detaching, viewed bridge calls it with its
+        own session as a FOCUS candidate (``focus=True``). Focus candidates
+        keep their place at the FRONT of the bounded queue across sidebar list
+        polls and may replace list-warmed entries in the LRU, so a session the
+        user actually clicked is never crowded out by an unchanged list head.
+
+        Builds run one at a time on the event loop in the same offloading lanes
+        the cold path uses (``_ensure_facade``), bounded by
+        ``WARM_FACADE_LIMIT`` warm entries and ``WARM_FACADE_CANDIDATE_LIMIT``
+        queued ids, deferred ``WARM_FACADE_DELAY_S`` so neither the list
+        response nor the first paint competes with them, and the queue never
+        evicts a higher-priority warm entry for a lower-priority candidate.
+        """
+        if self._closed or self.retiring_probe():
+            return
+        fresh: list[str] = []
+        seen: set[str] = set()
+        for raw in session_ids:
+            if not isinstance(raw, str) or raw in seen or not SESSION_ID.fullmatch(raw):
+                continue
+            seen.add(raw)
+            fresh.append(raw)
+            if len(fresh) >= WARM_FACADE_CANDIDATE_LIMIT:
+                break
+        if not fresh:
+            return
+        label = reason or ("focus" if focus else "list")
+        if focus:
+            # A user-action candidate outranks every queued list head: put it
+            # first and mark it so list schedules preserve its priority.
+            for sid in fresh:
+                self._prewarm_focus_ids.add(sid)
+                self._prewarm_reasons[sid] = label
+            merged = fresh + [sid for sid in self._prewarm_candidates if sid not in seen]
+        else:
+            # Keep already-queued focus candidates ahead of the fresh list head
+            # so sidebar poll churn cannot displace a just-clicked/just-left
+            # session before its rebuild runs.
+            head = [sid for sid in self._prewarm_candidates if sid in self._prewarm_focus_ids]
+            head_ids = set(head)
+            rest = [
+                sid
+                for sid in self._prewarm_candidates
+                if sid not in self._prewarm_focus_ids and sid not in seen
+            ]
+            fresh = [sid for sid in fresh if sid not in head_ids]
+            for sid in fresh:
+                if sid not in self._prewarm_reasons:
+                    self._prewarm_reasons[sid] = label
+            merged = head + fresh + rest
+        self._prewarm_candidates = merged[:WARM_FACADE_CANDIDATE_LIMIT]
+        keep = set(self._prewarm_candidates)
+        self._prewarm_focus_ids.intersection_update(keep)
+        self._prewarm_reasons = {
+            sid: why for sid, why in self._prewarm_reasons.items() if sid in keep
+        }
+        if self._prewarm_task is not None and not self._prewarm_task.done():
+            return
+        if self._prewarm_timer is not None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        delay = WARM_FACADE_DELAY_S if delay_s is None else max(0.0, delay_s)
+        self._prewarm_timer = loop.call_later(delay, self._start_facade_prewarm_task)
+
+    def _start_facade_prewarm_task(self) -> None:
+        self._prewarm_timer = None
+        if self._closed or self.retiring_probe() or not self._prewarm_candidates:
+            return
+        if self._prewarm_task is not None and not self._prewarm_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._prewarm_task = loop.create_task(self._run_facade_prewarm())
+
+    def _drop_warm_facade(self, session_id: str) -> None:
+        """Drop one warm entry and dispose its facade without closing its bridge."""
+        bridge = self._warm_facades.pop(session_id, None)
+        self._warm_priorities.pop(session_id, None)
+        self._warm_focus_at.pop(session_id, None)
+        if bridge is not None:
+            self._discard_warm_bridge(bridge)
+
+    def _mark_warm_focus(self, session_id: str) -> None:
+        """Mark a warm entry focus-protected, capped and timestamped.
+
+        Protection is bounded in COUNT (``WARM_FACADE_FOCUS_LIMIT`` keeps at
+        least half the LRU reachable by list candidates) and in TIME (an entry
+        older than ``WARM_FACADE_FOCUS_TTL_S`` demotes to list priority).
+        """
+        self._warm_priorities[session_id] = 0
+        self._warm_focus_at[session_id] = time.monotonic()
+        self._trim_focus_protection()
+
+    def _trim_focus_protection(self) -> None:
+        """Demote the oldest focus entries beyond ``WARM_FACADE_FOCUS_LIMIT``."""
+        focus = [sid for sid in self._warm_facades if self._warm_priorities.get(sid) == 0]
+        if len(focus) <= WARM_FACADE_FOCUS_LIMIT:
+            return
+        order = {sid: index for index, sid in enumerate(self._warm_facades)}
+        focus.sort(key=lambda sid: (self._warm_focus_at.get(sid, 0.0), order.get(sid, 0)))
+        for sid in focus[: len(focus) - WARM_FACADE_FOCUS_LIMIT]:
+            self._warm_priorities[sid] = 1
+            self._warm_focus_at.pop(sid, None)
+
+    def _effective_warm_priority(self, session_id: str) -> int:
+        """Current priority of a warm entry, demoting an expired focus entry."""
+        prio = self._warm_priorities.get(session_id, 1)
+        if prio != 0:
+            return prio
+        stamped = self._warm_focus_at.get(session_id)
+        if stamped is not None and (time.monotonic() - stamped) <= WARM_FACADE_FOCUS_TTL_S:
+            return 0
+        self._warm_priorities[session_id] = 1
+        self._warm_focus_at.pop(session_id, None)
+        return 1
+
+    def _select_warm_victim(self, ranked: dict[str, int], current_prio: int) -> str | None:
+        """Pick the warm entry a new candidate at ``current_prio`` may replace.
+
+        Priority is 0 for user-action FOCUS candidates (last-viewed / cold
+        click) and 1 for sidebar-list candidates. Protected are warm entries
+        already ranked in this queue pass at the same or higher priority (0 is
+        higher); everything else is evictable, worst first: stale entries no
+        longer queued, then queued entries farthest down the queue, then
+        lower-priority entries ranked earlier in this pass. Ties take the
+        oldest warm entry. ``None`` means the LRU is full of higher-or-equal
+        priority entries and this candidate must NOT displace them.
+        """
+        remaining = {sid: index for index, sid in enumerate(self._prewarm_candidates)}
+        victim: str | None = None
+        worst_key: tuple[int, int, int, int] | None = None
+        for order, sid in enumerate(self._warm_facades):
+            if sid in ranked:
+                prio = self._effective_warm_priority(sid)
+                if prio <= current_prio:
+                    continue
+                key = (0, 1 - prio, 0, -order)
+            else:
+                prio = self._effective_warm_priority(sid)
+                if prio < current_prio:
+                    continue  # a protected focus entry is never evicted by a list head
+                index = remaining.get(sid)
+                if index is None:
+                    key = (2, 1 - prio, 0, -order)
+                else:
+                    key = (1, 1 - prio, index, -order)
+            if worst_key is None or key > worst_key:
+                worst_key = key
+                victim = sid
+        return victim
+
+    async def _run_facade_prewarm(self) -> None:
+        """Build queued cold facades one at a time, highest priority first."""
+        warmed = 0
+        evicted = 0
+        skipped = 0
+        started = time.monotonic()
+        try:
+            #: ``session_id -> priority`` for warm entries already settled in
+            #: THIS pass (already warm or built here). A candidate may only
+            #: evict an entry of strictly lower priority than itself, or one
+            #: not settled in this pass, so a batch ordered most-likely-first
+            #: fills the LRU with its HEAD instead of cycling its tail.
+            ranked: dict[str, int] = {}
+            while self._prewarm_candidates:
+                if self._closed or self.retiring_probe():
+                    return
+                session_id = self._prewarm_candidates.pop(0)
+                reason = self._prewarm_reasons.pop(session_id, "list")
+                is_focus = session_id in self._prewarm_focus_ids
+                self._prewarm_focus_ids.discard(session_id)
+                prio = 0 if is_focus else 1
+                self._prune_warm_facades()
+                if session_id in self._warm_facades:
+                    # Already warm: refreshing its recency also RANKS it for
+                    # this pass, so a later candidate cannot treat it as stale
+                    # and churn it out (and a repeat list poll builds nothing).
+                    self._warm_facades.move_to_end(session_id)
+                    if prio == 0:
+                        self._mark_warm_focus(session_id)
+                    else:
+                        self._warm_priorities.setdefault(session_id, 1)
+                    ranked[session_id] = prio
+                    skipped += 1
+                    continue
+                bridge = self.bridges.get(session_id)
+                if bridge is not None and (
+                    bridge.remote is not None
+                    or bridge._facade_task is not None
+                    or bridge.users > 0
+                    or bridge.dwelling
+                    or bridge._closing
+                ):
+                    skipped += 1
+                    continue
+                if session_id in self.drafts:
+                    skipped += 1
+                    continue
+                victim: str | None = None
+                if len(self._warm_facades) >= WARM_FACADE_LIMIT:
+                    victim = self._select_warm_victim(ranked, prio)
+                    if victim is None:
+                        logger.debug(
+                            "[facade-prewarm] decision=skip reason=priority session=%s",
+                            session_id,
+                        )
+                        skipped += 1
+                        continue
+                victim_was_warm = victim is not None and victim in self._warm_facades
+                built_at = time.monotonic()
+                # The victim is NOT dropped until the replacement facade is
+                # built and registered: a failed build must leave the existing
+                # warm LRU untouched.
+                ok = await self.prewarm_facade(session_id, replace=victim)
+                if ok:
+                    warmed += 1
+                    if victim is not None and victim_was_warm and victim not in self._warm_facades:
+                        evicted += 1
+                        logger.warning(
+                            "[facade-prewarm] decision=evict reason=cap session=%s",
+                            victim,
+                        )
+                    if prio == 0:
+                        self._mark_warm_focus(session_id)
+                    else:
+                        self._warm_priorities.setdefault(session_id, 1)
+                    ranked[session_id] = prio
+                    logger.warning(
+                        "[facade-prewarm] decision=warm reason=%s session=%s " "warm=%d/%d ms=%.1f",
+                        reason,
+                        session_id,
+                        len(self._warm_facades),
+                        WARM_FACADE_LIMIT,
+                        (time.monotonic() - built_at) * 1000.0,
+                    )
+                else:
+                    skipped += 1
+                # Yield to foreground work between cold builds: each one is a
+                # journal parse and state synthesis that must never run
+                # back-to-back against a click or a stream frame.
+                await asyncio.sleep(0)
+            if warmed or evicted:
+                # Only a pass that actually built or evicted logs: an idle list
+                # poll that finds nothing to do stays silent at default WARNING.
+                logger.warning(
+                    "[facade-prewarm] decision=queue warmed=%d evicted=%d skipped=%d "
+                    "warm=%d/%d ms=%.1f",
+                    warmed,
+                    evicted,
+                    skipped,
+                    len(self._warm_facades),
+                    WARM_FACADE_LIMIT,
+                    (time.monotonic() - started) * 1000.0,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 — a warm-up must never be the failure
+            logger.debug("desktop facade prewarm queue failed", exc_info=True)
+        finally:
+            if self._prewarm_task is asyncio.current_task():
+                self._prewarm_task = None
+
+    async def prewarm_facade(self, session_id: str, *, replace: str | None = None) -> bool:
+        """Build and keep an idle cold facade for ``session_id`` in the warm LRU.
+
+        Returns True only when a warm entry was registered. Never raises and
+        changes no user-visible state: an unknown/refused session, a retiring
+        daemon, a draft, a peer conversation or a failed build is simply no
+        work for a background optimization. The build goes through the SAME
+        door (``session``) and the SAME single-flight task a click would join,
+        under a handout so pool eviction cannot take the bridge mid-build.
+        ``replace`` names the warm entry this registration may evict at the
+        cap; it is dropped only AFTER the new facade is built and ready, so a
+        failed build leaves the previous warm entry in place.
+        """
+        if self._closed or self.retiring_probe() or not SESSION_ID.fullmatch(session_id):
+            return False
+        if session_id in self.drafts:
+            return False
+        bridge: DesktopSessionBridge | None = None
+        try:
+            async with self.session(session_id, prewarm=True) as opened:
+                bridge = opened
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 — a prewarm failure is just a cold open later
+            logger.debug("desktop facade prewarm failed for %s", session_id, exc_info=True)
+            return False
+        if bridge is None:
+            return False
+        return self._register_warm_facade(session_id, bridge, replace=replace)
+
+    def _register_warm_facade(
+        self,
+        session_id: str,
+        bridge: DesktopSessionBridge,
+        *,
+        replace: str | None = None,
+    ) -> bool:
+        """Record ``bridge`` as an idle warm facade, enforcing the LRU bound."""
+        if self._closed or self.retiring_probe():
+            return False
+        if self.bridges.get(session_id) is not bridge:
+            return False
+        if (
+            bridge.remote is None
+            or bridge.users > 0
+            or bridge.dwelling
+            or bridge._closing
+            or not bridge._facade_prewarmed
+        ):
+            return False
+        self._prune_warm_facades()
+        if session_id in self._warm_facades:
+            self._warm_facades.move_to_end(session_id)
+        else:
+            if replace is not None and replace != session_id:
+                self._drop_warm_facade(replace)
+            while len(self._warm_facades) >= WARM_FACADE_LIMIT:
+                # Queue registrations pass the priority-selected victim; direct
+                # callers fall back to the lowest-priority/oldest entry.
+                victim = self._select_warm_victim({}, 1)
+                if victim is None:
+                    self._drop_oldest_warm_facade()
+                else:
+                    self._drop_warm_facade(victim)
+                if len(self._warm_facades) >= WARM_FACADE_LIMIT:
+                    return False
+            self._warm_facades[session_id] = bridge
+        self._warm_priorities.setdefault(session_id, 1)
+        bridge.touched = time.monotonic()
+        return True
+
+    def _prune_warm_facades(self) -> None:
+        """Drop warm entries that are no longer idle warm facades."""
+        for sid in list(self._warm_facades):
+            bridge = self._warm_facades[sid]
+            if (
+                self.bridges.get(sid) is not bridge
+                or bridge.remote is None
+                or bridge.users > 0
+                or bridge.dwelling
+                or bridge._closing
+                or not bridge._facade_prewarmed
+            ):
+                self._warm_facades.pop(sid, None)
+                self._warm_priorities.pop(sid, None)
+                self._warm_focus_at.pop(sid, None)
+
+    def _drop_oldest_warm_facade(self) -> None:
+        if not self._warm_facades:
+            return
+        sid, bridge = self._warm_facades.popitem(last=False)
+        self._warm_priorities.pop(sid, None)
+        self._warm_focus_at.pop(sid, None)
+        self._discard_warm_bridge(bridge)
+
+    def _discard_warm_bridge(self, bridge: DesktopSessionBridge) -> None:
+        """Dispose an evicted warm entry's facade without closing its bridge.
+
+        The bridge stays in ``self.bridges`` (an idle, evictable shell that
+        still remembers its resolved cwd), so the next open of that session
+        pays neither a locate nor a close/reopen round trip — only the cold
+        build it would have paid anyway.
+        """
+        if bridge.users > 0 or bridge.dwelling or bridge._closing:
+            return
+        try:
+            task = asyncio.create_task(bridge.discard_idle_facade())
+        except RuntimeError:
+            return
+
+        def settled(done: asyncio.Task[None]) -> None:
+            self._warm_disposals.discard(done)
+            if not done.cancelled():
+                done.exception()
+
+        self._warm_disposals.add(task)
+        task.add_done_callback(settled)
+
+    def _note_facade_detached(self, session_id: str) -> None:
+        """Queue a bounded warm rebuild for a viewed session gone idle.
+
+        Called by the bridge once a facade that a real viewer had opened has
+        finished detaching (dwell expiry or idle release). A cold-clicked
+        session queued by :meth:`note_facade_cold_open` always qualifies (even
+        after a long view or passive dwell); otherwise only recent views
+        qualify (``WARM_FACADE_VIEW_WINDOW_S``, stamped at stream end). A
+        session the user left long ago, or one gone from the pool, is left
+        cold.
+        """
+        if self._closed or self.retiring_probe():
+            return
+        if session_id not in self.bridges:
+            # Forgotten or evicted: rebuilding would resurrect a bridge the
+            # pool let go of (the reason forget pops ``_recent_views`` too).
+            return
+        reason = ""
+        if session_id in self._cold_open_focus:
+            self._cold_open_focus.pop(session_id, None)
+            reason = "cold-click"
+        else:
+            viewed_at = self._recent_views.get(session_id)
+            if viewed_at is None:
+                return
+            if (time.monotonic() - viewed_at) > WARM_FACADE_VIEW_WINDOW_S:
+                self._recent_views.pop(session_id, None)
+                return
+            reason = "last-viewed"
+        # INFO, not WARNING: a schedule is queued BEFORE the queue pass knows
+        # whether it will build anything (the candidate may already be warm,
+        # busy, or racing a click), and the default desktop WARNING level must
+        # not log a scheduled prewarm that finds nothing to do. Real work is
+        # reported by the gated ``warm``/``evict``/``queue`` WARNING lines.
+        logger.info(
+            "[facade-prewarm] decision=schedule reason=%s session=%s warm=%d/%d",
+            reason,
+            session_id,
+            len(self._warm_facades),
+            WARM_FACADE_LIMIT,
+        )
+        self.schedule_facade_prewarm([session_id], focus=True, reason=reason)
+
     @contextlib.asynccontextmanager
     async def session(
         self,
@@ -14255,14 +16825,21 @@ class DesktopSessions:
         allow_draft: bool = False,
         control_only: bool = False,
         join_warm: bool = False,
+        prewarm: bool = False,
         ingress_trace: open_trace.DesktopEventsIngressTrace | None = None,
         interactive_open: bool = False,
+        timing: OpenFrameTiming | None = None,
     ) -> AsyncIterator[DesktopSessionBridge]:
         """Hand out this session's bridge — or refuse, once the daemon has LATCHED.
 
         ``control_only`` skips only display attachment at acquisition, not
         lookup, draft exclusion, retirement, or the bridge reference lifetime.
         The durable ask transport authenticates separately against its owner.
+
+        ``prewarm`` is the pool's AHEAD-OF-TIME cold facade build (F3): same
+        door, same single-flight build task a real open joins, but it takes no
+        user reference (no ``acquire``/``release``) and skips peer sessions.
+        Callers want :meth:`DesktopSessions.prewarm_facade`, not this directly.
 
         ``read`` says the caller is READING state (``snapshot``, ``history``,
         ``events``, the ``/watch`` presence beat), and it is threaded down to
@@ -14351,6 +16928,7 @@ class DesktopSessions:
         """
         if ingress_trace is not None:
             ingress_trace.mark("desktop.events.pool")
+        locate_at = time.monotonic() if timing is not None else 0.0
         if not SESSION_ID.fullmatch(session_id):
             raise KeyError("Unknown session")
         await self._refuse_deleted_temporary(session_id)
@@ -14358,7 +16936,7 @@ class DesktopSessions:
         # read that would cold-build yields to an /events open's first frame.
         # Keyed on ``interactive_open`` -- the flag the /events route passes --
         # never on ``ingress_trace``, which exists only when tracing is on.
-        if read and not interactive_open:
+        if (read or prewarm) and not interactive_open:
             await self._yield_to_interactive_opens(session_id)
         bridge: DesktopSessionBridge | None = None
         flight: asyncio.Task[_LocatedSession] | None = None
@@ -14439,16 +17017,33 @@ class DesktopSessions:
                     # Refused below, where the owed close can run outside this lock.
                     pass
                 elif bridge is not None:
-                    # Asked on the WARM path too, and that is not redundancy: the cache
-                    # is a cache of the same door, so without this a refusal would be
-                    # one a client could walk past by never having gone cold.
-                    self.assert_admitting()
-                    if bridge.remote_row is not None:
-                        # This is a new ID-only admission, not a continuation
-                        # of the stream already bound to the resident bridge.
-                        flight = self._locate_flight(
-                            session_id, functools.partial(self._locate, session_id)
-                        )
+                    if (
+                        bridge.draft is None
+                        and bridge.remote_row is None
+                        and bridge.remote is None
+                        and not (self.root / "sessions" / session_id).is_dir()
+                    ):
+                        # A RESIDENT SHELL WHOSE DIRECTORY IS GONE: an external
+                        # delete (another process, the temporary sweep) must
+                        # fail closed like the cold locate path's re-check,
+                        # never rebuild an empty facade over the gap. Dropped
+                        # here and closed outside the lock (``doomed``'s rule).
+                        self.bridges.pop(session_id, None)
+                        self._locate_flights.pop(session_id, None)
+                        self._forget_prewarm_state(session_id)
+                        doomed, bridge = bridge, None
+                    else:
+                        # Asked on the WARM path too, and that is not redundancy: the
+                        # cache is a cache of the same door, so without this a refusal
+                        # would be one a client could walk past by never having gone
+                        # cold.
+                        self.assert_admitting()
+                        if bridge.remote_row is not None:
+                            # This is a new ID-only admission, not a continuation
+                            # of the stream already bound to the resident bridge.
+                            flight = self._locate_flight(
+                                session_id, functools.partial(self._locate, session_id)
+                            )
                 elif draft is not None:
                     # THE DRAFT'S OWN BUILD, under the pool lock and with no I/O
                     # at all: mint writes no directory, and once the engage has
@@ -14474,6 +17069,7 @@ class DesktopSessions:
                         executors=self._executors,
                         attention_coordinator=self.attention_coordinator,
                         on_computer_escalation=self._schedule_computer_escalation_announce,
+                        on_facade_detached=self._note_facade_detached,
                     )
                     self.bridges[session_id] = bridge
                 else:
@@ -14542,7 +17138,7 @@ class DesktopSessions:
                     # lock, because it is I/O on the path this method exists to
                     # shorten. Only reached when this caller is the one that builds
                     # the bridge (or lost the race to build it).
-                    unconfirmed = await run_snapshot(
+                    unconfirmed = await run_open_meta(
                         self._executors,
                         _cwd_is_unconfirmed,
                         self.root,
@@ -14597,6 +17193,7 @@ class DesktopSessions:
                                 executors=self._executors,
                                 attention_coordinator=self.attention_coordinator,
                                 on_computer_escalation=self._schedule_computer_escalation_announce,
+                                on_facade_detached=self._note_facade_detached,
                             )
                             self.bridges[session_id] = bridge
             assert bridge is not None  # resolved above: either found or built
@@ -14609,23 +17206,39 @@ class DesktopSessions:
             # operation. A peer lookup can block on the network, so leave it off
             # the local snapshot lane. Do not lend this scope to the route body.
             worker = bridge._open_worker if bridge.remote_row is None else None
+            if timing is not None:
+                timing.locate_s = time.monotonic() - locate_at
             with open_io.use_worker(worker):
-                if ingress_trace is not None:
+                if prewarm:
+                    # Build (or join) the cold facade without taking a user
+                    # reference or dialling an owner. Skipped for a peer
+                    # conversation: its facade is a different, network-bound
+                    # seam and not the local journal parse this warms.
+                    if bridge.remote_row is None:
+                        await bridge.prewarm_facade()
+                elif ingress_trace is not None:
                     await bridge.acquire(
-                        read=read, control_only=control_only, ingress_trace=ingress_trace
+                        read=read,
+                        control_only=control_only,
+                        ingress_trace=ingress_trace,
+                        open_timing=timing,
                     )
                 elif control_only:
-                    await bridge.acquire(read=read, control_only=True)
+                    await bridge.acquire(read=read, control_only=True, open_timing=timing)
                 elif join_warm:
-                    await bridge.acquire(read=read, join_warm=True)
+                    await bridge.acquire(read=read, join_warm=True, open_timing=timing)
                 else:
-                    await bridge.acquire(read=read)
+                    await bridge.acquire(read=read, open_timing=timing)
         finally:
             # The window closes when acquire() returns, success or failure: from
             # here on the bridge is an ordinary resident one, and ``users`` (which
             # acquire/release maintain) is what says whether anyone is using it.
             if taken:
                 self._end_handout(session_id)
+            # A warm entry is consumed by this open (users > 0) or invalidated
+            # by its failure (facade discarded/None): drop it here instead of
+            # leaving it counted against the LRU until the next prune.
+            self._prune_warm_facades()
             if evicted is not None:
                 # AFTER THE POOL LOCK, AND NOT ONE LINE EARLIER. ``close()``
                 # awaits the bridge's own lock and the owner connection's
@@ -14664,8 +17277,9 @@ class DesktopSessions:
                 await self._bound_retiring()
             yield bridge
         finally:
-            with CancelScope(shield=True):
-                await bridge.release()
+            if not prewarm:
+                with CancelScope(shield=True):
+                    await bridge.release()
 
     def _checkpoint_row(self, session_id: str) -> SessionRow | None:
         """The manifest's placement, without the door's unused cwd reconstruction.
@@ -14744,7 +17358,7 @@ class DesktopSessions:
             else:
                 resolve_row = True
         if resolve_row:
-            remote_row = await asyncio.to_thread(self._checkpoint_row, session_id)
+            remote_row = await run_open_meta(self._executors, self._checkpoint_row, session_id)
             self.assert_admitting()
         if remote_row is not None:
             return {
@@ -14752,7 +17366,13 @@ class DesktopSessions:
                 "index": {"state": "unsupported"},
                 "checkpoints": [],
             }
-        return await transcript_index.checkpoints_view(self.root, session_id)
+        return await transcript_index.checkpoints_view(
+            self.root, session_id, executors=self._executors
+        )
+
+    #: Short upper bound on resident watch RPCs so a wedged runtime cannot hold
+    #: ``bridge.watch_lock`` or stall ``_resident_heartbeat`` across beats.
+    _RESIDENT_WATCH_TIMEOUT_S = 2.5
 
     async def _assert_resident_watch_and_warm(
         self, bridge: DesktopSessionBridge
@@ -14766,7 +17386,18 @@ class DesktopSessions:
             # 15 s resident heartbeat never clobbers remote._desktop_visible to False.
             live = bridge._live_leases(include_dwelling=True)
             visible = any(sub.visible and not sub.dwelling for sub in live)
-            await remote.update_desktop_watch(visible=visible, can_notify=True)
+            try:
+                await asyncio.wait_for(
+                    remote.update_desktop_watch(visible=visible, can_notify=True),
+                    timeout=self._RESIDENT_WATCH_TIMEOUT_S,
+                )
+            except TimeoutError:
+                logger.debug(
+                    "resident watch update timed out after %.1fs for %s",
+                    self._RESIDENT_WATCH_TIMEOUT_S,
+                    bridge.session_id,
+                )
+                return "warming" if remote.is_cold else "warm"
         if not remote.is_cold:
             return "warm"
         if not await remote.session_was_stopped():
@@ -14794,7 +17425,10 @@ class DesktopSessions:
             )
             if not has_live_watch:
                 with contextlib.suppress(Exception):
-                    await remote.withdraw_desktop_watch()
+                    await asyncio.wait_for(
+                        remote.withdraw_desktop_watch(),
+                        timeout=self._RESIDENT_WATCH_TIMEOUT_S,
+                    )
         with contextlib.suppress(Exception):
             await pin.stack.aclose()
 
@@ -15039,6 +17673,7 @@ class DesktopSessions:
         place would hand its answer to a later caller.
         """
         await self._unpin_resident_session(session_id)
+        self._forget_prewarm_state(session_id)
         async with self.lock:
             bridge = self.bridges.pop(session_id, None)
             self._locate_flights.pop(session_id, None)
@@ -15069,7 +17704,7 @@ class DesktopSessions:
             return
         from local_operator.session.temporary import CODE_DELETED, deleted_at
 
-        stamp = await asyncio.to_thread(deleted_at, self.root, session_id)
+        stamp = await run_open_meta(self._executors, deleted_at, self.root, session_id)
         if stamp is None:
             return
         await self.forget(session_id)
@@ -15077,6 +17712,30 @@ class DesktopSessions:
 
     async def close(self) -> None:
         self._closed = True
+        timer = self._prewarm_timer
+        self._prewarm_timer = None
+        if timer is not None:
+            timer.cancel()
+        self._prewarm_candidates.clear()
+        self._prewarm_focus_ids.clear()
+        self._prewarm_reasons.clear()
+        self._cold_open_focus.clear()
+        self._listed_ids = ()
+        self._listed_ids_complete = True
+        self._warm_facades.clear()
+        self._warm_priorities.clear()
+        self._warm_focus_at.clear()
+        self._recent_views.clear()
+        prewarm_task = self._prewarm_task
+        self._prewarm_task = None
+        if prewarm_task is not None and prewarm_task is not asyncio.current_task():
+            prewarm_task.cancel()
+            with contextlib.suppress(BaseException):
+                await prewarm_task
+        disposals = list(self._warm_disposals)
+        self._warm_disposals.clear()
+        if disposals:
+            await asyncio.gather(*disposals, return_exceptions=True)
         async with self._resident_lock:
             pins = list(self._resident_pins.values())
             self._resident_pins.clear()
@@ -15086,6 +17745,8 @@ class DesktopSessions:
             await self._teardown_resident_pin(pin, cancel_heartbeat=True)
         inflight: list[asyncio.Task[Any]] = [task for _, _, task in self._inflight_lists.values()]
         self._inflight_lists.clear()
+        self._list_page_cache.clear()
+        await self._peer_refresher.close()
         for fl in self._inflight_searches.values():
             fl.cancel.set()
             inflight.append(fl.task)

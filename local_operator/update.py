@@ -55,6 +55,7 @@ from functools import wraps
 from importlib.metadata import (
     Distribution,
     PackageNotFoundError,
+    PathDistribution,
     distribution,
     distributions,
     version,
@@ -3036,6 +3037,9 @@ def _site_packages(root: Path) -> Path | None:
     return None
 
 
+_DEFAULT_DISTRIBUTIONS = distributions
+
+
 def _distribution_at(root: Path) -> Distribution | None:
     """The ``local-operator`` distribution installed under ``root``, or ``None``.
 
@@ -3043,14 +3047,24 @@ def _distribution_at(root: Path) -> Distribution | None:
     unless it is handed a path, and a generation is by construction NOT on this
     process's path — that is the whole layout — so a bare ``distribution()``
     would answer about the running build no matter which root was asked about.
-    ``distributions(path=...)`` is the documented scoped read, and the name
-    comparison is what keeps it to our distribution inside a tree that also
-    carries every dependency.
+    Fast-paths direct ``local_operator-*.dist-info`` / ``local-operator-*.dist-info``
+    lookup via :class:`PathDistribution` (1 METADATA read instead of opening
+    every package in ``site-packages``), falling back to ``distributions(path=...)``
+    for ``.egg-info``, non-standard layouts, or patched ``distributions``.
     """
     site = _site_packages(root)
     if site is None:
         return None
     try:
+        if distributions is _DEFAULT_DISTRIBUTIONS:
+            for pattern in ("local_operator-*.dist-info", "local-operator-*.dist-info"):
+                for dist_dir in sorted(site.glob(pattern)):
+                    if not dist_dir.is_dir():
+                        continue
+                    candidate = PathDistribution(dist_dir)
+                    name = str(candidate.metadata["Name"] or "").lower().replace("_", "-")
+                    if name == DISTRIBUTION_NAME:
+                        return candidate
         for found in distributions(path=[str(site)]):
             name = str(found.metadata["Name"] or "").lower().replace("_", "-")
             if name == DISTRIBUTION_NAME:
