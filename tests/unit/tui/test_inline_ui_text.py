@@ -332,9 +332,9 @@ def test_widget_values_render_inline_markdown_without_markup_injection() -> None
     segments = list(Console(width=120).render(_markdown(visible)))
     # Inline Markdown is interpreted as prose is: the safe https link is the
     # only link and the marks paint as spans instead of literal markers.
-    assert {
-        segment.style.link for segment in segments if segment.style and segment.style.link
-    } == {"https://example.test"}
+    assert {segment.style.link for segment in segments if segment.style and segment.style.link} == {
+        "https://example.test"
+    }
     rendered = "".join(segment.text for segment in segments)
     assert "click | markup <img> code [31m" in rendered
     assert "*markup*" not in rendered and "`code`" not in rendered
@@ -724,7 +724,7 @@ def test_terminal_bolds_highlighted_series_label_and_series_header() -> None:
     assert "**B**" not in plain and "**S2**" not in plain
 
 
-def test_highlight_label_markup_is_escaped() -> None:
+def test_highlight_label_keeps_inline_markdown_safe() -> None:
     source = _widget("bar", data=[["a*b|c", 1]], highlight=["a*b|c"])
     rendered = terminal_inline_ui(source, streaming=False)
     # `|` is escaped for the table row; `*` stays because intraword emphasis
@@ -1070,6 +1070,42 @@ def test_block_constructs_stay_literal(text: str, painted: str) -> None:
     assert len([token for token in tokens if token.type == "bullet_list_open"]) == 1
     assert painted in flatten(_markdown(described), 120).plain
 
+    # A timeline event's date is the content start of its bullet, where
+    # CommonMark block grammar applies again.
+    timeline = terminal_inline_ui(
+        _widget(
+            "timeline",
+            title="Timeline",
+            events=[{"date": text, "label": "Label", "description": "Desc"}],
+        ),
+        streaming=False,
+    )
+    timeline_tokens = MarkdownIt().enable("table").parse(timeline)
+    assert not (_BLOCK_TOKENS - {"bullet_list_open"}) & {token.type for token in timeline_tokens}
+    assert len([token for token in timeline_tokens if token.type == "bullet_list_open"]) == 1
+    assert len([token for token in timeline_tokens if token.type == "list_item_open"]) == 1
+    assert painted in flatten(_markdown(timeline), 120).plain
+
+
+@pytest.mark.parametrize("date", ["# heading", "1. one", "- nested", "+ plus", "> quote", "```"])
+def test_timeline_date_cannot_open_a_block(date: str) -> None:
+    visible = terminal_inline_ui(
+        _widget(
+            "timeline",
+            title="Timeline",
+            events=[{"date": date, "label": "Label", "description": "Desc"}],
+        ),
+        streaming=False,
+    )
+    tokens = MarkdownIt().enable("table").parse(visible)
+    assert not (_BLOCK_TOKENS - {"bullet_list_open"}) & {token.type for token in tokens}
+    # Only the timeline's own bullet list and its single event item exist; the
+    # event's label and description stay on that item.
+    assert len([token for token in tokens if token.type == "bullet_list_open"]) == 1
+    assert len([token for token in tokens if token.type == "list_item_open"]) == 1
+    flat = flatten(_markdown(visible), 120).plain
+    assert f"{date} — Label — Desc" in flat
+
 
 def test_highlight_wrapping_keeps_markdown_in_a_label() -> None:
     source = _widget("bar", data=[["**Late**", 3], ["Early", 2]], highlight=["**Late**"])
@@ -1081,6 +1117,58 @@ def test_highlight_wrapping_keeps_markdown_in_a_label() -> None:
     assert any(
         segment.text == "Late" and segment.style and segment.style.bold for segment in segments
     )
+
+
+@pytest.mark.parametrize("label", ["a**b", "*x", "x*", "a**", "**a"])
+def test_structural_bold_wrapper_survives_unbalanced_label_markdown(label: str) -> None:
+    # The title and highlighted cells wear a structural `**…**` wrapper. A
+    # label with unbalanced markers must paint literally, every run bold, with
+    # no wrapper marker leaked outside the emphasis.
+    source = _widget("bar", title=label, data=[[label, 1]], highlight=[label])
+    visible = terminal_inline_ui(source, streaming=False)
+    segments = _segments(visible, width=160)
+    plain = "".join(segment.text for segment in segments)
+    assert label in plain and "&#" not in plain
+    assert any(
+        segment.text == label and segment.style and segment.style.bold for segment in segments
+    )
+
+
+@pytest.mark.parametrize(
+    ("label", "wrapped", "painted"),
+    [
+        ("~~Kimi~~", "**~~Kimi~~**", "Kimi"),
+        ("`Kimi`", "**`Kimi`**", "Kimi"),
+        ("*Italic*", "***Italic***", "Italic"),
+        ("2 * 3 * 4", "**2 * 3 * 4**", "2 * 3 * 4"),
+        ("**Late**", "****Late****", "Late"),
+    ],
+)
+def test_balanced_markdown_labels_keep_their_wrapped_spans(
+    label: str, wrapped: str, painted: str
+) -> None:
+    source = _widget("bar", data=[[label, 3]], highlight=[label])
+    visible = terminal_inline_ui(source, streaming=False)
+    assert f"| {wrapped} | 3 |" in visible
+    segments = _segments(visible, width=160)
+    assert painted in "".join(segment.text for segment in segments)
+    assert any(
+        segment.text == painted and segment.style and segment.style.bold for segment in segments
+    )
+
+
+def test_image_syntax_in_widget_text_stays_literal() -> None:
+    cell = "![alt](/tmp/a.png) and ![x](https://example.test/x.png)"
+    visible = terminal_inline_ui(
+        _widget("table", columns=["Label", "Value"], rows=[[cell, 1]]), streaming=False
+    )
+    # Inline-only: an image token would paint outside the cell (Rich's
+    # ImageItem) and empty it, so `![` stays literal text.
+    assert "![" not in visible and "!&#91;alt]" in visible
+    html = MarkdownIt().enable("table").render(visible)
+    assert "<img" not in html
+    flat = flatten(_markdown(visible), 160).plain
+    assert cell in flat and "\U0001f306" not in flat
 
 
 def test_links_follow_the_prose_safety_policy() -> None:

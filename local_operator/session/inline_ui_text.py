@@ -254,6 +254,12 @@ def _inline_markdown(text: str, *, table_cell: bool) -> str:
             out.append(span.replace("|", "\\|") if table_cell else span)
             index = end
             continue
+        if char == "!" and index + 1 < length and text[index + 1] == "[":
+            # Widget text is inline-only: an image token would paint outside
+            # its table cell and empty the cell, so `![` stays literal text.
+            out.append("!" + _escaped_char("["))
+            index += 2
+            continue
         if char == "\\" and index + 1 < length and text[index + 1] in _ASCII_PUNCTUATION:
             out.append(_escaped_char(text[index + 1]))
             index += 2
@@ -298,22 +304,58 @@ def _escape_line_start(markdown: str) -> str:
     return markdown
 
 
+def _literal_text(text: str) -> str:
+    """Every non-alphanumeric character as an entity: text Markdown cannot read."""
+    return "".join(char if char.isalnum() or char == " " else _escaped_char(char) for char in text)
+
+
+def _painted_runs(tokens: Iterable[Any], depth: int = 0) -> Iterator[tuple[str, int]]:
+    """Painted text of an inline token stream with its strong-nesting depth."""
+    for token in tokens:
+        if token.type == "strong_open":
+            depth += 1
+        elif token.type == "strong_close":
+            depth -= 1
+        elif token.type in ("text", "code_inline"):
+            if token.content:
+                yield token.content, depth
+        elif token.type == "image":
+            # Rich renders an image as its emoji plus the alt text.
+            yield f"\U0001f306 {token.content or ''}", depth
+        elif token.children:
+            yield from _painted_runs(token.children, depth)
+
+
 def _visible_text(markdown: str) -> str:
     """The text one inline-Markdown cell paints (markers and entities gone)."""
-    parts: list[str] = []
+    return "".join(text for text, _ in _painted_runs(_MARKDOWN.parseInline(markdown)))
 
-    def collect(tokens: Iterable[Any]) -> None:
-        for token in tokens:
-            if token.type in ("text", "code_inline"):
-                parts.append(token.content)
-            elif token.type == "image":
-                # Rich renders an image as its emoji plus the alt text.
-                parts.append(f"\U0001f306 {token.content or ''}")
-            elif token.children:
-                collect(token.children)
 
-    collect(_MARKDOWN.parseInline(markdown))
-    return "".join(parts)
+def _strong(value: object, *, table_cell: bool = False, suffix: str = "") -> str:
+    """``value`` (plus a structural ``suffix`` such as ``:``) in ``**...**``.
+
+    The wrapper is structural, so the label's own unbalanced markers must not
+    leak a ``**`` outside it or let the bold escape it: when the wrapped
+    Markdown does not paint exactly the label with every run bold, the label
+    is emitted as fully literal text (still bold). Balanced inline Markdown
+    keeps its spans. ``_`` and backtick spans cannot interact with a ``**``
+    delimiter, so only labels carrying ``*`` need the parse check.
+    """
+    if value is None:
+        return ""
+    text = _normalized_text(value)
+    inner = _inline_markdown(text, table_cell=table_cell) + suffix
+    wrapped = f"**{inner}**"
+    if "*" not in inner or _strong_encloses(wrapped, inner):
+        return wrapped
+    return f"**{_literal_text(text)}{suffix}**"
+
+
+def _strong_encloses(wrapped: str, inner: str) -> bool:
+    runs = list(_painted_runs(_MARKDOWN.parseInline(wrapped)))
+    if not runs or any(depth <= 0 for _, depth in runs):
+        return False
+    return "".join(text for text, _ in runs) == _visible_text(inner)
 
 
 def _highlight_label(value: object) -> TypeGuard[str]:
@@ -381,7 +423,6 @@ def _table(
     ) -> list[str]:
         cells = []
         for index, cell in enumerate(values):
-            safe = _safe(cell, table_cell=True)
             # Desktop coerces the first column to text, so a numeric key
             # ("1", 1) emphasises the same row in every viewer.
             if (
@@ -392,11 +433,13 @@ def _table(
                 and isinstance(cell, str)
                 and cell in headers
             ):
-                safe = f"**{safe}**"
+                safe = _strong(cell, table_cell=True)
+            else:
+                safe = _safe(cell, table_cell=True)
             cells.append(safe)
         return cells
 
-    heading = f"**{_safe(title)}**"
+    heading = _strong(title)
     header_cells = row_md(columns, headers=bold_headers)
     body_cells = [row_md(values, labels=bold_labels) for values in rows]
     # Measure the text each cell paints, not the Markdown markers around it,
@@ -412,8 +455,8 @@ def _table(
         out = [heading]
         for values in rows:
             first, *other = zip(columns, values, strict=True)
-            out.extend(["", f"**{_safe(first[0])}:** {_safe(first[1])}", ""])
-            out.extend(f"- **{_safe(label)}:** {_safe(cell)}" for label, cell in other)
+            out.extend(["", f"{_strong(first[0], suffix=':')} {_safe(first[1])}", ""])
+            out.extend(f"- {_strong(label, suffix=':')} {_safe(cell)}" for label, cell in other)
         return "\n".join(out)
     rule = "| " + " | ".join(["---"] * len(columns)) + " |"
     return "\n".join(
@@ -527,7 +570,7 @@ def _validate_actions(value: dict[str, Any]) -> _Widget | None:
     if not isinstance(items, list) or not 0 < len(items) <= _MAX_ACTION_ITEMS:
         return None
     clean_items: list[dict[str, Any]] = []
-    lines = [f"**{_safe(value['title'])}**"]
+    lines = [_strong(value["title"])]
     if value.get("description"):
         lines.extend(["", _safe(value["description"], line_start=True)])
     lines.append("")
@@ -547,7 +590,7 @@ def _validate_actions(value: dict[str, Any]) -> _Widget | None:
         entry: dict[str, Any] = {"label": raw["label"]}
         if "description" in raw:
             entry["description"] = raw["description"]
-        bullet = f"- **{_safe(raw['label'])}**"
+        bullet = f"- {_strong(raw['label'])}"
         if raw.get("description"):
             bullet += f" — {_safe(raw['description'])}"
         if has_target:
@@ -589,7 +632,7 @@ def _validate_preferences(value: dict[str, Any]) -> _Widget | None:
         return None
     clean_fields: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
-    lines = [f"**{_safe(value['title'])}**"]
+    lines = [_strong(value["title"])]
     if value.get("description"):
         lines.extend(["", _safe(value["description"], line_start=True)])
     lines.append("")
@@ -620,7 +663,7 @@ def _validate_preferences(value: dict[str, Any]) -> _Widget | None:
                 if not _text(raw["default"]):
                     return None
                 entry["default"] = raw["default"]
-            bullet = f"- **{_safe(label)}**"
+            bullet = f"- {_strong(label)}"
             hints: list[str] = []
             if raw.get("placeholder"):
                 hints.append(_safe(raw["placeholder"]))
@@ -668,11 +711,10 @@ def _validate_preferences(value: dict[str, Any]) -> _Widget | None:
                     if default:
                         default_note = f" (default: {', '.join(_safe(c) for c in default)})"
             rendered_options = ", ".join(_safe(option) for option in options)
-            safe_label = _safe(label)
             heading = (
-                f"**{safe_label}**"
+                _strong(label)
                 if label.rstrip().endswith(("?", ":", "!"))
-                else f"**{safe_label}:**"
+                else _strong(label, suffix=":")
             )
             lines.append(f"- {heading} {rendered_options}{default_note}")
         clean_fields.append(entry)
@@ -701,7 +743,7 @@ def _validate_computer_setup(value: dict[str, Any]) -> _Widget | None:
         "type": "computer_setup",
         "title": value["title"],
     }
-    lines = [f"**{_safe(value['title'])}**"]
+    lines = [_strong(value["title"])]
     if "description" in value:
         payload["description"] = value["description"]
         if value["description"].strip():
@@ -1086,7 +1128,7 @@ def _validate_timeline(value: dict[str, Any]) -> _Widget | None:
         clean_highlight = [_timeline_trim(e) for e in value["highlight"]]
         highlight_set = set(clean_highlight)
     clean_events: list[dict[str, Any]] = []
-    lines = [f"**{_safe(title)}**", ""]
+    lines = [_strong(title), ""]
     for raw in events:
         if not isinstance(raw, dict) or set(raw) - {"date", "label", "description"}:
             return None
@@ -1110,10 +1152,11 @@ def _validate_timeline(value: dict[str, Any]) -> _Widget | None:
                 entry["description"] = description
         clean_events.append(entry)
         safe_label = _safe(entry["label"])
-        label_md = f"**{safe_label}**" if entry["label"] in highlight_set else safe_label
+        label_md = _strong(entry["label"]) if entry["label"] in highlight_set else safe_label
         # The em-dash separators are structural, outside `_safe`, so they never
-        # travel through text normalization.
-        bullet = f"- {_safe(entry['date'])} — {label_md}"
+        # travel through text normalization. The date is the content start of
+        # its bullet, where CommonMark block grammar applies again.
+        bullet = f"- {_safe(entry['date'], line_start=True)} — {label_md}"
         if "description" in entry:
             bullet += f" — {_safe(entry['description'])}"
         lines.append(bullet)
