@@ -1186,6 +1186,217 @@ def test_step5_exports_cloud_workspace_root_for_the_spawn_gate(tmp_path, monkeyp
     assert seen["password"] == sup._mobile_password
 
 
+# -- Daemon SSE projections drive active_turn and the turn-end mirror ---------
+
+
+def _projection_block(streaming: bool, *, session_id: str = "abcdef123456") -> str:
+    """A daemon-shaped SSE block from GET /api/sessions/{id}/events.
+
+    The daemon emits only `projection` / `projection_delta` / `unchanged`
+    frames; the turn state rides the projection's own `streaming` boolean.
+    """
+    payload = {
+        "session_id": session_id,
+        "kind": "daemon",
+        "streaming": streaming,
+        "stop_reason": "",
+    }
+    return "event: projection\ndata: " + json.dumps(payload, separators=(",", ":")) + "\n\n"
+
+
+class _HistoryLoopback:
+    """Minimal loopback double: answers the turn-end history read."""
+
+    def __init__(self) -> None:
+        self.gets: list[tuple[str, dict[str, Any] | None]] = []
+
+    async def get(self, url: str, **kwargs: Any) -> Any:
+        self.gets.append((url, kwargs.get("params")))
+
+        class _Resp:
+            status_code = 200
+
+            def json(self) -> dict[str, Any]:
+                return {"messages": [{"role": "assistant", "text": "hi"}]}
+
+        return _Resp()
+
+
+def _supervisor_for_sse(
+    tmp_path: Path, loopback: Any
+) -> tuple[CloudRunnerSupervisor, _FakeControl]:
+    (tmp_path / "workspace").mkdir(parents=True, exist_ok=True)
+    ctl = _FakeControl(_bootstrap_fixture(4188))
+    sup = CloudRunnerSupervisor(
+        shared_client=_mock_shared(),
+        workspace_root=tmp_path / "workspace",
+        config_dir=tmp_path / "cfg",
+        control=cast(RunnerControlClient, ctl),
+        loopback_client=cast(httpx.AsyncClient, loopback),
+        start_servers=False,
+        skip_bootstrap_env=True,
+    )
+    sup.state.daemon_session_id = "abcdef123456"
+    sup.state.cloud_session_id = "cs-1"
+    sup.state.active_generation = 4
+    return sup, ctl
+
+
+def test_daemon_projection_streaming_edges_drive_active_turn_and_turn_end_mirror(tmp_path):
+    """Window B retry #9: active_turn latched True at dispatch and never
+    cleared because the daemon only emits `event: projection` frames. The
+    projection's `streaming` boolean drives the turn now: false->true is a
+    turn start, true->false runs the turn-end mirror/snapshot path."""
+    loopback = _HistoryLoopback()
+    sup, ctl = _supervisor_for_sse(tmp_path, loopback)
+
+    async def go():
+        # Idle seed projection: nothing to do.
+        await sup._handle_daemon_sse_block(_projection_block(False))
+        assert sup.state.active_turn is False
+        assert ctl.posts == []
+
+        # false -> true: the daemon started streaming; the turn is active.
+        await sup._handle_daemon_sse_block(_projection_block(True))
+        assert sup.state.active_turn is True
+        assert ctl.posts == []
+
+        # More streaming repaints are not edges: no mirror, no snapshot.
+        await sup._handle_daemon_sse_block(_projection_block(True))
+        assert sup.state.active_turn is True
+        assert ctl.posts == []
+
+        # true -> false: turn ended — the passive turn mirror runs and commits.
+        await sup._handle_daemon_sse_block(_projection_block(False))
+        assert sup.state.active_turn is False
+        assert sup.state.mirror_committed is True
+        assert sup.state.snapshot_dirty is True
+        assert sup.state.turn_counter == 1
+        assert [ep for ep, _ in ctl.posts] == ["sync"]
+        mirrored = ctl.posts[-1][1]
+        assert mirrored["messages_tail"] == [{"role": "assistant", "text": "hi"}]
+        assert mirrored["mirror_committed"] is True
+        assert loopback.gets and loopback.gets[-1][0].endswith("/history")
+        assert "active-turn-0" in sup._seen_turn_end_keys
+
+        # A repeated streaming:false projection is not a second turn end.
+        await sup._handle_daemon_sse_block(_projection_block(False))
+        assert sup.state.turn_counter == 1
+        assert len(ctl.posts) == 1
+
+        # The next turn's edges mirror again.
+        await sup._handle_daemon_sse_block(_projection_block(True))
+        assert sup.state.active_turn is True
+        await sup._handle_daemon_sse_block(_projection_block(False))
+        assert sup.state.active_turn is False
+        assert sup.state.turn_counter == 2
+        assert len(ctl.posts) == 2
+
+    asyncio.run(go())
+
+
+def test_projection_false_after_optimistic_dispatch_is_not_a_turn_end(tmp_path):
+    """Step 8 sets active_turn=True when it dispatches a prompt; the first seed
+    projection can still say streaming:false before the turn begins. That gap
+    clears active_turn without running the mirror path; the real turn's edges
+    then drive it."""
+    loopback = _HistoryLoopback()
+    sup, ctl = _supervisor_for_sse(tmp_path, loopback)
+    sup.state.active_turn = True  # step 8 dispatch set it optimistically
+
+    async def go():
+        await sup._handle_daemon_sse_block(_projection_block(False))
+        assert sup.state.active_turn is False
+        assert ctl.posts == []
+        assert sup.state.turn_counter == 0
+
+        await sup._handle_daemon_sse_block(_projection_block(True))
+        assert sup.state.active_turn is True
+        await sup._handle_daemon_sse_block(_projection_block(False))
+        assert sup.state.active_turn is False
+        assert sup.state.turn_counter == 1
+        assert [ep for ep, _ in ctl.posts] == ["sync"]
+
+    asyncio.run(go())
+
+
+def test_explicit_turn_event_names_still_drive_active_turn(tmp_path):
+    """Compatibility: explicit turn_* SSE names still start and end a turn."""
+    loopback = _HistoryLoopback()
+    sup, ctl = _supervisor_for_sse(tmp_path, loopback)
+
+    async def go():
+        await sup._handle_daemon_sse_block(
+            'event: turn_start\ndata: {"type": "turn_start", "turn_id": "t-1"}'
+        )
+        assert sup.state.active_turn is True
+        await sup._handle_daemon_sse_block(
+            'event: turn_end\ndata: {"type": "turn_end", "turn_id": "t-1"}'
+        )
+        assert sup.state.active_turn is False
+        assert sup.state.turn_counter == 1
+        assert [ep for ep, _ in ctl.posts] == ["sync"]
+
+    asyncio.run(go())
+
+
+class _SSELoopback(_HistoryLoopback):
+    """Loopback double for _mirror_sse_loop: one stream that feeds blocks and ends."""
+
+    def __init__(self, sup: CloudRunnerSupervisor, lines: list[str]) -> None:
+        super().__init__()
+        self._sup = sup
+        self._lines = lines
+        self.params: dict[str, Any] | None = None
+
+    def stream(self, method: str, path: str, **kwargs: Any) -> Any:
+        self.params = dict(kwargs.get("params") or {})
+        outer = self
+
+        class _Ctx:
+            async def __aenter__(self) -> Any:
+                class _Resp:
+                    status_code = 200
+
+                    async def aiter_lines(self):
+                        for line in outer._lines:
+                            yield line
+                        outer._sup.state.terminal = True
+
+                return _Resp()
+
+            async def __aexit__(self, *exc: Any) -> bool:
+                return False
+
+        return _Ctx()
+
+
+def test_mirror_sse_loop_asks_for_full_projections_and_drives_turn_state(tmp_path):
+    """The loop must not request delta frames: a `projection_delta` lacks the
+    full projection's fields, so turn state reads full `projection` frames."""
+    sup, ctl = _supervisor_for_sse(tmp_path, _HistoryLoopback())
+    lines = [
+        "event: projection",
+        'data: {"session_id":"abcdef123456","kind":"daemon","streaming":true,"stop_reason":""}',
+        "",
+        "event: projection",
+        'data: {"session_id":"abcdef123456","kind":"daemon","streaming":false,"stop_reason":""}',
+        "",
+    ]
+    sse = _SSELoopback(sup, lines)
+    sup._loopback_client = cast(httpx.AsyncClient, sse)
+
+    asyncio.run(sup._mirror_sse_loop())
+
+    # Exactly `tail=100`: a `delta=1` request would emit projection_delta
+    # frames without the full projection's `streaming` field.
+    assert sse.params == {"tail": "100"}
+    assert sup.state.active_turn is False
+    assert sup.state.turn_counter == 1
+    assert [ep for ep, _ in ctl.posts] == ["sync"]
+    assert sse.gets and sse.gets[-1][0].endswith("/history")
+
+
 # -- Gateway max_stream_seconds + connector_ready lambda --------------------
 
 

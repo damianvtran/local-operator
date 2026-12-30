@@ -1734,6 +1734,10 @@ class CloudRunnerSupervisor:
         self.state = SupervisorState()
         self._mirror_seq: int = 0
         self._seen_turn_end_keys: set[str] = set()
+        # Whether the current active_turn has shown `streaming: true` on a
+        # daemon projection: a dispatch sets active_turn optimistically before
+        # the turn begins, and only an observed streaming turn can end.
+        self._turn_streaming_seen: bool = False
         self.repo_cwd: Path | None = None
         self.repo_clone_error: str | None = None
         self._repo_url: str = ""
@@ -2859,7 +2863,7 @@ class CloudRunnerSupervisor:
                 async with loopback.stream(
                     "GET",
                     sse_path,
-                    params={"delta": "1", "tail": "100"},
+                    params={"tail": "100"},
                     headers=self._loopback_auth(accept="text/event-stream"),
                     timeout=timeout,
                 ) as resp:
@@ -2929,6 +2933,37 @@ class CloudRunnerSupervisor:
             or "turn_complete" in eff
             or "agent_end" in eff
         )
+        # The daemon's session SSE emits no turn_start/turn_end events: its one
+        # live shape is `event: projection`, whose `streaming` boolean is the
+        # session's own turn state (AgentStartEvent sets it True, AgentEndEvent
+        # clears it). Drive turn state from that — a false->true edge is a turn
+        # start, a true->false edge is the turn end that runs the mirror +
+        # snapshot path below. Without it active_turn latched True at the first
+        # dispatch and never cleared: heartbeats kept reporting active_turn,
+        # the turn-end mirror never ran, and a drain waited out its budget
+        # (Window B retry #9). Explicit turn_* event names above still count
+        # for older producers.
+        if (
+            not turn_started
+            and not turn_ended
+            and kind == "projection"
+            and isinstance(obj, dict)
+            and isinstance(obj.get("streaming"), bool)
+        ):
+            streaming_now = bool(obj["streaming"])
+            if streaming_now:
+                self._turn_streaming_seen = True
+                if not self.state.active_turn:
+                    turn_started = True
+            else:
+                if self.state.active_turn and self._turn_streaming_seen:
+                    turn_ended = True
+                elif self.state.active_turn:
+                    # The dispatch sets active_turn optimistically before the
+                    # turn starts streaming; a still-false projection in that
+                    # gap is "not started yet", not a turn end.
+                    self.state.active_turn = False
+                self._turn_streaming_seen = False
         if turn_started:
             self.state.active_turn = True
             if turn_id and turn_id in self._seen_turn_end_keys:
@@ -2937,6 +2972,7 @@ class CloudRunnerSupervisor:
         if turn_ended:
             was_active = self.state.active_turn
             self.state.active_turn = False
+            self._turn_streaming_seen = False
             dedupe_key = turn_id or f"active-turn-{self.state.turn_counter}"
             already = dedupe_key in self._seen_turn_end_keys
             if not already and (was_active or bool(turn_id)):
