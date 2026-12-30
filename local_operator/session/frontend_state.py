@@ -684,6 +684,19 @@ JOB_LAUNCH_IDS_FRAME_BUDGET_CHARS = 600
 LAUNCH_PROMPT_ELIDED_PLACEHOLDER = "…"
 
 
+#: Fold bucket identity: provider, model, price mode, basis, funding, long
+#: context flag and service tier.
+_FoldKey = tuple[str, str, str, str | None, str | None, bool, str | None]
+
+
+def _nonneg_count(value: Any) -> int:
+    """One token count floored at zero, mirroring ``_usage_field``'s coercion."""
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
 def _folded_components(components: Sequence[Any]) -> list[Any]:
     """Collapse receipts that share a serving identity, without moving money.
 
@@ -728,35 +741,74 @@ def _folded_components(components: Sequence[Any]) -> list[Any]:
     call site, so it is not foldable in the first place.
     """
     from local_operator.model.configure import (
+        _accepted_cost,
         _cache_tokens_are_inside_input,
         _usage_cost,
         _usage_field,
     )
 
-    folded: dict[tuple[str, str, str, str | None, str | None, bool, str | None], Any] = {}
-    order: list[tuple[str, str, str, str | None, str | None, bool, str | None]] = []
+    folded: dict[_FoldKey, dict[str, Any]] = {}
+    order: list[_FoldKey] = []
     passthrough: list[Any] = []
+    # Provider wire shape is pure per provider id; a long child has hundreds
+    # of receipts from one provider, so cache the registry-backed answer.
+    inside_input: dict[str, bool] = {}
+    count = _nonneg_count
     for raw_component in components:
-        provider = str(getattr(raw_component, "provider", "") or "")
-        model_id = str(getattr(raw_component, "model_id", "") or "")
+        if isinstance(raw_component, BaseModel):
+            # Pydantic Usage rows are the hot path (every wire/checkpoint fold
+            # passes validated models). Reading their populated ``__dict__``
+            # directly skips a duck-typed accessor call + Mapping ABC check per
+            # field — thousands of them on a 300-receipt child.
+            fields = raw_component.__dict__
+            provider = str(fields.get("provider") or "")
+            model_id = str(fields.get("model_id") or "")
+            accepted = _accepted_cost(fields.get("usd_cost"))
+            estimated = _accepted_cost(fields.get("estimated_usd_cost"))
+            plain = count(fields.get("input_tokens", 0))
+            read = count(fields.get("cache_read_tokens", 0))
+            written = count(fields.get("cache_write_tokens", 0))
+            write_5m = count(fields.get("cache_write_5m_tokens", 0))
+            write_1h_raw = count(fields.get("cache_write_1h_tokens", 0))
+            output = count(fields.get("output_tokens", 0))
+            reasoning = count(fields.get("reasoning_tokens", 0))
+            reasoning_reported = bool(fields.get("reasoning_tokens_reported", False))
+            billing_basis = fields.get("billing_basis")
+            funding = fields.get("funding")
+            long_context = bool(fields.get("openai_long_context", False))
+            service_tier = fields.get("openai_service_tier")
+            context_tokens = fields.get("context_tokens")
+            account_ref = fields.get("account_ref")
+        else:
+            fields = None
+            provider = str(getattr(raw_component, "provider", "") or "")
+            model_id = str(getattr(raw_component, "model_id", "") or "")
+            accepted = _usage_cost(raw_component)
+            estimated = _accepted_cost(getattr(raw_component, "estimated_usd_cost", None))
+            plain = _usage_field(raw_component, "input_tokens")
+            read = _usage_field(raw_component, "cache_read_tokens")
+            written = _usage_field(raw_component, "cache_write_tokens")
+            write_5m = _usage_field(raw_component, "cache_write_5m_tokens")
+            write_1h_raw = _usage_field(raw_component, "cache_write_1h_tokens")
+            output = _usage_field(raw_component, "output_tokens")
+            reasoning = _usage_field(raw_component, "reasoning_tokens")
+            reasoning_reported = bool(getattr(raw_component, "reasoning_tokens_reported", False))
+            billing_basis = getattr(raw_component, "billing_basis", None)
+            funding = getattr(raw_component, "funding", None)
+            long_context = raw_component.openai_long_context
+            service_tier = raw_component.openai_service_tier
+            context_tokens = getattr(raw_component, "context_tokens", None)
+            account_ref = getattr(raw_component, "account_ref", None)
         if not provider and not model_id:
             # No identity to fold on: pricing would resolve it against the
             # caller's default label, which differs per call site.
             passthrough.append(raw_component)
             continue
-        # The price this receipt would ACTUALLY be billed at, which is the
-        # branch ``cost_for_usage`` takes — not merely whether a field is set.
-        accepted = _usage_cost(raw_component)
-        estimated = _usage_cost({"usd_cost": getattr(raw_component, "estimated_usd_cost", None)})
-        # Normalise the counts through the same floors the pricing path
-        # applies, so summing them afterwards cannot disagree with pricing
-        # them individually. ``input_tokens`` absorbs the OpenAI-shaped
-        # subtraction here; the folded receipt is then already disjoint and
-        # the second application is a no-op.
-        plain = _usage_field(raw_component, "input_tokens")
-        read = _usage_field(raw_component, "cache_read_tokens")
-        written = _usage_field(raw_component, "cache_write_tokens")
-        if _cache_tokens_are_inside_input(provider):
+        cache_inside = inside_input.get(provider)
+        if cache_inside is None:
+            cache_inside = _cache_tokens_are_inside_input(provider)
+            inside_input[provider] = cache_inside
+        if cache_inside:
             # Floor the subtraction HERE, per receipt, then re-add the cache
             # buckets so the stored count keeps this wire's "cached tokens are
             # a SUBSET of input" convention. Pricing the folded receipt runs
@@ -765,26 +817,10 @@ def _folded_components(components: Sequence[Any]) -> list[Any]:
             # floors are already baked in, so the second pass cannot floor a
             # sum that a single malformed row drove negative.
             plain = max(0, plain - read - written) + read + written
-        component = raw_component.model_copy(
-            update={
-                "input_tokens": plain,
-                "cache_read_tokens": read,
-                "cache_write_tokens": written,
-                "cache_write_5m_tokens": _usage_field(raw_component, "cache_write_5m_tokens"),
-                # A malformed TTL subset must be capped per receipt, before
-                # folding; clamping the sum lets it consume another call's 5m
-                # writes and changes the billed amount.
-                "cache_write_1h_tokens": min(
-                    written, _usage_field(raw_component, "cache_write_1h_tokens")
-                ),
-                "output_tokens": _usage_field(raw_component, "output_tokens"),
-                "reasoning_tokens": _usage_field(raw_component, "reasoning_tokens"),
-                # A rejected price must not survive into the folded receipt:
-                # it would be re-summed and could become acceptable.
-                "usd_cost": accepted,
-                "estimated_usd_cost": estimated,
-            }
-        )
+        # A malformed TTL subset must be capped per receipt, before folding;
+        # clamping the sum lets it consume another call's 5m writes and changes
+        # the billed amount.
+        write_1h = min(written, write_1h_raw)
         mode = (
             "reported"
             if accepted is not None
@@ -798,60 +834,100 @@ def _folded_components(components: Sequence[Any]) -> list[Any]:
             provider,
             model_id,
             mode,
-            getattr(component, "billing_basis", None),
-            getattr(component, "funding", None),
-            component.openai_long_context,
-            component.openai_service_tier,
+            billing_basis,
+            funding,
+            long_context,
+            service_tier,
         )
-        existing = folded.get(key)
-        if existing is None:
-            folded[key] = component.model_copy(deep=True)
+        state = folded.get(key)
+        if state is None:
+            # ONE per-bucket base copy. The old shape built a normalised copy
+            # of EVERY component (hundreds per long-running child) and then
+            # another copy per merge; the arithmetic only needs the normalised
+            # scalars, so the base is built once and sums accumulate in plain
+            # Python values until finalisation below.
+            component = raw_component.model_copy(
+                update={
+                    "input_tokens": plain,
+                    "cache_read_tokens": read,
+                    "cache_write_tokens": written,
+                    "cache_write_5m_tokens": write_5m,
+                    "cache_write_1h_tokens": write_1h,
+                    "output_tokens": output,
+                    "reasoning_tokens": reasoning,
+                    # A rejected price must not survive into the folded receipt:
+                    # it would be re-summed and could become acceptable.
+                    "usd_cost": accepted,
+                    "estimated_usd_cost": estimated,
+                }
+            )
+            folded[key] = {
+                "base": component.model_copy(deep=True),
+                "merged": False,
+                "input": plain,
+                "output": output,
+                "read": read,
+                "written": written,
+                "write_5m": write_5m,
+                "write_1h": write_1h,
+                "reasoning": reasoning,
+                "reasoning_reported": reasoning_reported,
+                "usd": accepted,
+                "est": estimated,
+                "context": context_tokens,
+                "account": account_ref,
+            }
             order.append(key)
             continue
-        folded[key] = existing.model_copy(
-            update={
-                "input_tokens": existing.input_tokens + component.input_tokens,
-                "output_tokens": existing.output_tokens + component.output_tokens,
-                "cache_read_tokens": existing.cache_read_tokens + component.cache_read_tokens,
-                "cache_write_tokens": existing.cache_write_tokens + component.cache_write_tokens,
-                "cache_write_5m_tokens": (
-                    existing.cache_write_5m_tokens + component.cache_write_5m_tokens
-                ),
-                "cache_write_1h_tokens": (
-                    existing.cache_write_1h_tokens + component.cache_write_1h_tokens
-                ),
-                "reasoning_tokens": existing.reasoning_tokens + component.reasoning_tokens,
-                "reasoning_tokens_reported": bool(
-                    existing.reasoning_tokens_reported and component.reasoning_tokens_reported
-                ),
-                "usd_cost": (
-                    None
-                    if existing.usd_cost is None
-                    else existing.usd_cost + (component.usd_cost or 0.0)
-                ),
-                "estimated_usd_cost": (
-                    None if estimated is None else (existing.estimated_usd_cost or 0.0) + estimated
-                ),
-                # Occupancy is a level, not a sum: the newest reading wins, the
-                # same rule ``_aggregate_usage`` applies.
-                "context_tokens": (
-                    component.context_tokens
-                    if component.context_tokens is not None
-                    else existing.context_tokens
-                ),
-                # The key does not split on account, so a bucket names one only
-                # while every call folded into it came from it.
-                "account_ref": (
-                    existing.account_ref
-                    if existing.account_ref == getattr(component, "account_ref", None)
-                    else None
-                ),
-                # Nested components are already folded into the buckets above;
-                # keeping them would double-count on the next fold.
-                "cost_components": [],
-            }
+        state["merged"] = True
+        state["input"] += plain
+        state["output"] += output
+        state["read"] += read
+        state["written"] += written
+        state["write_5m"] += write_5m
+        state["write_1h"] += write_1h
+        state["reasoning"] += reasoning
+        state["reasoning_reported"] = bool(state["reasoning_reported"] and reasoning_reported)
+        usd = state["usd"]
+        state["usd"] = None if usd is None else usd + (accepted or 0.0)
+        state["est"] = None if estimated is None else (state["est"] or 0.0) + estimated
+        # Occupancy is a level, not a sum: the newest reading wins, the same
+        # rule ``_aggregate_usage`` applies.
+        if context_tokens is not None:
+            state["context"] = context_tokens
+        # The key does not split on account, so a bucket names one only while
+        # every call folded into it came from it.
+        if state["account"] != account_ref:
+            state["account"] = None
+    results: list[Any] = []
+    for key in order:
+        state = folded[key]
+        base = state["base"]
+        if not state["merged"]:
+            results.append(base)
+            continue
+        results.append(
+            base.model_copy(
+                update={
+                    "input_tokens": state["input"],
+                    "output_tokens": state["output"],
+                    "cache_read_tokens": state["read"],
+                    "cache_write_tokens": state["written"],
+                    "cache_write_5m_tokens": state["write_5m"],
+                    "cache_write_1h_tokens": state["write_1h"],
+                    "reasoning_tokens": state["reasoning"],
+                    "reasoning_tokens_reported": state["reasoning_reported"],
+                    "usd_cost": state["usd"],
+                    "estimated_usd_cost": state["est"],
+                    "context_tokens": state["context"],
+                    "account_ref": state["account"],
+                    # Nested components are already folded into the buckets
+                    # above; keeping them would double-count on the next fold.
+                    "cost_components": [],
+                }
+            )
         )
-    return [folded[key] for key in order] + passthrough
+    return results + passthrough
 
 
 def _capped_components(components: Sequence[Any]) -> list[Any]:
@@ -2363,14 +2439,30 @@ def _wire_value(value: Any) -> Any:
     return value
 
 
-def _job_summary(job: "JobState") -> dict[str, Any]:
-    """Serialize one roster row without visiting its retained trajectory."""
-    values = {
-        name: _wire_value(value)
-        for name, value in job.__dict__.items()
-        if name not in {"trajectory", "todos"}
-    }
+def _job_summary(job: "JobState", *, fold_usage: bool = False) -> dict[str, Any]:
+    """Serialize one roster row without visiting its retained trajectory.
+
+    ``fold_usage`` is the MUTATE summary only: it leaves ``usage`` and
+    ``descendant_usage`` as the frozen model values while every other field is
+    wired, lets :func:`_fold_job_usage_in_place` fold their receipt lists on
+    the model side, and only then serializes the (one or two bucket) result.
+    The old order serialized every receipt to JSON and re-validated it back
+    into ``Usage`` just to fold — ~10 ms of the mutate reducer on a 6-child
+    tick with 320 receipts each. The follower's carried-row rebuild keeps the
+    canonical unfurled row body, which is a state input rather than a frame.
+    """
+    values: dict[str, Any] = {}
+    for name, value in job.__dict__.items():
+        if name in {"trajectory", "todos"}:
+            continue
+        if fold_usage and name in {"usage", "descendant_usage"}:
+            values[name] = value
+        else:
+            values[name] = _wire_value(value)
     values.update({name: _wire_value(value) for name, value in (job.model_extra or {}).items()})
+    if fold_usage:
+        _fold_job_usage_in_place(values)
+        values = {name: _wire_value(value) for name, value in values.items()}
     return to_jsonable_python(values)
 
 
@@ -6714,30 +6806,77 @@ def _bound_job_text_in_place(job: dict[str, Any], *, share: int) -> None:
             job[key] = value[:limit] + "…"
 
 
-def _fold_job_usage_in_place(job: dict[str, Any]) -> None:
-    """Fold one serialized job row's receipt lists, losslessly (see above).
+def _fold_serialized_usage_rows_in_place(container: dict[str, Any], key: str) -> None:
+    """Fold a serialized row's JSON receipt list (the wire-boundary shape)."""
+    rows = container.get(key)
+    # One row cannot fold into anything, so the common case costs a length
+    # check and no validation.
+    if not isinstance(rows, list) or len(rows) <= 1:
+        return
+    try:
+        folded = _folded_components([Usage.model_validate(row) for row in rows])
+    except Exception:  # noqa: BLE001 — odd accounting must not refuse an attach
+        return
+    container[key] = [item.model_dump(mode="json") for item in folded]
 
-    Operates on the already-serialized dict rather than on the model, because
-    this runs at the wire boundary where the payload is plain JSON. The rows
-    are revalidated as ``Usage`` to fold them and dumped straight back, so a
-    malformed row simply stays as it is rather than failing the whole frame —
-    an attach must not be refused because one job's accounting is odd.
+
+def _fold_job_usage_in_place(job: dict[str, Any]) -> None:
+    """Fold one job row's receipt lists, losslessly (see above).
+
+    Accepts BOTH shapes the two callers hand it: an already-serialized row
+    (attach snapshot / desktop bridge, whose JSON receipts are re-validated as
+    ``Usage``) and — on the mutate summary — the still-model-valued ``usage`` /
+    ``descendant_usage`` entries, folded before serialization so hundreds of
+    receipts are never dumped and parsed back. A malformed row simply stays as
+    it is rather than failing the whole frame: an attach must not be refused
+    because one job's accounting is odd.
     """
     # ``usage`` may be absent (a bash job, a child that has not reported a turn)
     # — the two lists live on different objects, so each is checked in turn.
-    for container, key in ((job.get("usage"), "cost_components"), (job, "descendant_usage")):
-        if not isinstance(container, dict):
-            continue
-        rows = container.get(key)
-        # One row cannot fold into anything, so the common case costs a length
-        # check and no validation.
-        if not isinstance(rows, list) or len(rows) <= 1:
-            continue
-        try:
-            folded = _folded_components([Usage.model_validate(row) for row in rows])
-        except Exception:  # noqa: BLE001 — odd accounting must not refuse an attach
-            continue
-        container[key] = [item.model_dump(mode="json") for item in folded]
+    usage = job.get("usage")
+    if isinstance(usage, BaseModel):
+        components = getattr(usage, "cost_components", None)
+        if components is not None and len(components) > 1:
+            if any(getattr(component, "__pydantic_extra__", None) for component in components):
+                # The serialized fold re-validates every receipt as ``Usage``,
+                # whose schema has no ``extra="allow"``; that route drops
+                # unknown receipt fields. Preserve the exact wire shape here
+                # instead of folding the model, which would retain them.
+                serialized = to_jsonable_python(_wire_value(usage))
+                if isinstance(serialized, dict):
+                    _fold_serialized_usage_rows_in_place(serialized, "cost_components")
+                    job["usage"] = serialized
+            else:
+                try:
+                    folded = _folded_components(list(components))
+                except Exception:  # noqa: BLE001 — odd accounting must not refuse a frame
+                    pass
+                else:
+                    job["usage"] = usage.model_copy(update={"cost_components": folded})
+    elif isinstance(usage, dict):
+        _fold_serialized_usage_rows_in_place(usage, "cost_components")
+
+    descendants = job.get("descendant_usage")
+    if isinstance(descendants, (list, _FrozenSequence)) and len(descendants) > 1:
+        first = descendants[0]
+        if isinstance(first, BaseModel):
+            if any(getattr(component, "__pydantic_extra__", None) for component in descendants):
+                # Same rule as the usage container: the wire-bound fold drops
+                # extras because it re-validates each receipt as ``Usage``.
+                rows = [to_jsonable_python(_wire_value(component)) for component in descendants]
+                try:
+                    folded = _folded_components([Usage.model_validate(row) for row in rows])
+                except Exception:  # noqa: BLE001 — odd accounting must not refuse a frame
+                    return
+                job["descendant_usage"] = [item.model_dump(mode="json") for item in folded]
+            else:
+                try:
+                    folded = _folded_components(list(descendants))
+                except Exception:  # noqa: BLE001 — odd accounting must not refuse a frame
+                    return
+                job["descendant_usage"] = [item.model_dump(mode="json") for item in folded]
+        elif isinstance(first, dict):
+            _fold_serialized_usage_rows_in_place(job, "descendant_usage")
 
 
 def bound_delta_rows_in_place(rows: list[Any], *, roster_size: int) -> None:
@@ -9429,7 +9568,7 @@ class FrontendStateStore:
                     # pairs. The viewer loses tool details until a fresh history
                     # fetch. Thaw at this wire boundary, just as snapshots do.
                     trajectory_appends[job_id] = [_wire_value(event) for event in appended]
-                summaries.append(_job_summary(job))
+                summaries.append(_job_summary(job, fold_usage=True))
             # Every roster bound (launch prompts, receipt fold, free text,
             # launch ids, derivable facts) runs on these rows only — a delta
             # re-serializes job rows by its own route, and a bound placed only at
