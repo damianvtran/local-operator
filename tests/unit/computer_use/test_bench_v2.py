@@ -171,6 +171,7 @@ async def test_pointer_scenario_reports_the_missing_capability(
         workdir=isolated_env / "home",
         receipts_dir=isolated_env / "receipts",
     )
+    assert run.exit_code == 1, "an unavailable requested scenario cannot certify a green run"
     for row in run.receipt["scenarios"]:
         assert row["status"] == "skipped"
         assert row["skip_reason"] == "missing capability: user_pointer"
@@ -415,3 +416,57 @@ def test_fake_companion_lease_conflicts_mirror_native_refusal(
     status, body_desktop = acquire("input", "com.example.Notes", session="sess-c")
     assert (status, body_desktop["ok"]) == (200, True)
     assert body_desktop["result"]["lease"]["mode"] == "input"
+
+
+@pytest.mark.asyncio
+async def test_a_normalized_miss_cannot_pass_on_correct_legacy_pixels(
+    bench_script: ModuleType, isolated_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Corrupt only the native hit point after dispatch; keep OK receipts and x/y."""
+    apply = bench_script.FakeCompanion._apply_tabs_action
+    misses = []
+
+    def miss(self: Any, app_id: str, action: dict[str, Any]) -> None:
+        if app_id == bench_scenarios.APP_TABS and action.get("kind") == "click":
+            misses.append((action.get("u"), action.get("v")))
+            action = {**action, "u": 0.9, "v": 0.9}
+        apply(self, app_id, action)
+
+    monkeypatch.setattr(bench_script.FakeCompanion, "_apply_tabs_action", miss)
+    run = await bench_script.run_bench(
+        scenarios=["command_small_target_click"],
+        workdir=isolated_env / "home",
+        receipts_dir=isolated_env / "receipts",
+    )
+    assert misses and all(u is not None and v is not None for u, v in misses)
+    row = _rows(run.receipt)["command_small_target_click"]
+    assert run.exit_code == 1 and row["status"] == "failed"
+    # Even if the planner retries via AX and switches the tab, the original
+    # click failed and the measured one-click contract must turn red.
+    assert "unexpected ref command steps" in row["notes"], row
+
+
+def test_focusing_a_fixture_requires_the_same_turn_lease(
+    bench_script: ModuleType, tmp_path: Path
+) -> None:
+    companion = bench_script.FakeCompanion(tmp_path)
+    target = {"app_id": bench_scenarios.APP_MAIL}
+    _, acquired = companion._lease(
+        "lease",
+        {"operation": "acquire", "mode": "input", "target": target},
+        "owner",
+        None,
+        turn_id="first",
+    )
+    status, refused = companion._dispatch(
+        "/apps",
+        {"operation": "focus", "target": target},
+        "focus",
+        "owner",
+        acquired["result"]["lease_id"],
+        "desktop",
+        turn_id="second",
+    )
+    assert status == 409 and refused["error"]["code"] == "lease_required"
+    assert companion.frontmost_app_id == bench_scenarios.APP_NOTES
+    assert not companion.focus_changes
