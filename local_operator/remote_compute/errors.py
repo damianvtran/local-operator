@@ -475,6 +475,10 @@ REFUSAL_CODES: frozenset[str] = frozenset(
         "invalid_size",
         "relay_not_ready",
         "file_too_large",
+        # Radient Cloud credential-lease routes (design §4.4): a 404 carrying
+        # this code is the flag-off / feature-not-enabled answer, distinct
+        # from a 404 for an unknown or cross-account lease id.
+        "credential_lease_unavailable",
     }
 )
 

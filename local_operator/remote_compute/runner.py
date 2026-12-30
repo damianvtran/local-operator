@@ -2795,8 +2795,26 @@ class CloudRunnerSupervisor:
         if isinstance(payload, Mapping):
             self._apply_credential_leases(payload)
 
+    def _drop_expired_credential_leases(self) -> None:
+        """Drop held leases whose own `expires_at` has passed (local enforcement).
+
+        The server is the authority, but a runner must not keep serving a
+        bearer past its lease's own deadline if a poll is lost or refused.
+        """
+        now = time.time()
+        for lease_id, record in list(self._credential_leases.items()):
+            expires = _parse_iso_epoch(record.get("expires_at"))
+            if expires is not None and expires <= now:
+                self._drop_credential_lease(lease_id)
+
     async def _credential_lease_loop(self) -> None:
-        """Re-poll leases every 60 s; 401 drops everything and stops, 404 stops."""
+        """Re-poll leases every 60 s.
+
+        Each tick first drops locally-expired leases. 401/403 from the lease
+        service drops everything and stops (run token revoked); 404 drops any
+        delivered leases, latches disabled and stops. Other non-2xx answers are
+        logged by status class only and polling continues.
+        """
         if self.control is None:
             return
         while not self.state.supervisor_stopping and not self.state.terminal:
@@ -2804,6 +2822,7 @@ class CloudRunnerSupervisor:
                 await asyncio.sleep(CREDENTIAL_LEASE_REFRESH_INTERVAL_S)
                 if self.state.supervisor_stopping or self.state.terminal:
                     return
+                self._drop_expired_credential_leases()
                 status, payload, _ = await self.control.post(
                     "credentials", self._credential_lease_body(), timeout=20.0
                 )
@@ -2812,12 +2831,16 @@ class CloudRunnerSupervisor:
             except Exception as exc:  # noqa: BLE001 — transient fetch error; retry next tick
                 logger.debug("credential lease tick failed: %s", type(exc).__name__)
                 continue
-            if status == 401:
+            if status in (401, 403):
                 self._drop_all_credential_leases()
                 self._revoke_now()
                 return
             if status == 404:
+                # Service gone after we held leases: fail closed on the held
+                # material and stop polling (the latch skips the loop on a
+                # later boot too).
                 self._credential_leases_disabled = True
+                self._drop_all_credential_leases()
                 return
             if 200 <= status < 300:
                 if isinstance(payload, Mapping):
@@ -2862,11 +2885,14 @@ class CloudRunnerSupervisor:
             and existing.get("delivered")
         ):
             return  # unchanged since last fetch: no store writes, no audit noise
-        # One live lease per key: drop superseded ids so revoke/cleanup cannot
-        # act on a record the server has already replaced.
-        for other_id, record in list(self._credential_leases.items()):
-            if other_id != lease_id and record.get("key") == key:
-                self._credential_leases.pop(other_id, None)
+        # One live lease per key: superseded ids are dropped AFTER this delivery
+        # succeeds (REV-4) — a failed delivery leaves the old record and its
+        # material intact rather than deleting them first.
+        superseded = [
+            other_id
+            for other_id, record in self._credential_leases.items()
+            if other_id != lease_id and record.get("key") == key
+        ]
         raw_token = row.get("access_token")
         token = raw_token if isinstance(raw_token, str) else ""
         expires_at = str(row.get("expires_at") or "")
@@ -2899,6 +2925,10 @@ class CloudRunnerSupervisor:
             "label": str(row.get("label") or ""),
             "delivered": delivered,
         }
+        for old_id in superseded:
+            # The new record is already in place, so _drop_credential_lease sees
+            # a live lease for the same key and only forgets the old id.
+            self._drop_credential_lease(old_id)
 
     def _drop_credential_lease(self, lease_id: str) -> None:
         record = self._credential_leases.pop(lease_id, None)
@@ -2955,10 +2985,71 @@ class CloudRunnerSupervisor:
         except (SecretNotFound, SecretStoreError):
             pass
 
+    def _harden_lease_file_modes(self) -> None:
+        """Restrict the runner config dir to 0700 and auth.db (+ sidecars) to 0600."""
+        try:
+            os.chmod(self.config_dir, 0o700)
+        except OSError:
+            pass
+        for suffix in ("", "-wal", "-shm"):
+            path = self.config_dir / f"auth.db{suffix}"
+            if path.exists():
+                try:
+                    os.chmod(path, 0o600)
+                except OSError:
+                    pass
+
+    def _set_auth_db_secure_delete(self) -> None:
+        """Set ``secure_delete=ON`` on a maintenance connection to auth.db."""
+        import sqlite3
+
+        path = self.config_dir / "auth.db"
+        if not path.exists():
+            return
+        try:
+            conn = sqlite3.connect(str(path))
+        except sqlite3.Error:
+            return
+        try:
+            conn.execute("PRAGMA secure_delete=ON")
+            conn.commit()
+        except sqlite3.Error:
+            pass
+        finally:
+            conn.close()
+
+    def _purge_auth_db_removed_rows(self) -> None:
+        """Overwrite deleted auth.db bytes: ``secure_delete=ON`` + VACUUM + WAL truncate.
+
+        SQLite leaves deleted cell content in free pages and the WAL, so a
+        revoked leased MCP bearer must not survive on disk; rewriting the file
+        under secure_delete is what removes it.
+        """
+        import sqlite3
+
+        path = self.config_dir / "auth.db"
+        if not path.exists():
+            return
+        try:
+            conn = sqlite3.connect(str(path))
+        except sqlite3.Error:
+            return
+        try:
+            conn.execute("PRAGMA secure_delete=ON")
+            conn.execute("VACUUM")
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            conn.commit()
+        except sqlite3.Error:
+            pass
+        finally:
+            conn.close()
+        self._harden_lease_file_modes()
+
     def _write_lease_mcp(self, url: str, token: str, expires_at: str, scope: str) -> None:
         """Store a leased bearer as the `mcp-oauth` row for `identity_key=url`."""
         from local_operator.providers.auth_store import AuthStore
 
+        self._set_auth_db_secure_delete()
         store = AuthStore(db_path=self.config_dir / "auth.db", config_dir=self.config_dir)
         try:
             tokens: dict[str, Any] = {"access_token": token, "token_type": "Bearer"}
@@ -2974,12 +3065,15 @@ class CloudRunnerSupervisor:
             )
         finally:
             store.close()
+        self._set_auth_db_secure_delete()
+        self._harden_lease_file_modes()
 
     def _delete_lease_mcp(self, url: str) -> None:
         if not url:
             return
         from local_operator.providers.auth_store import AuthStore
 
+        self._set_auth_db_secure_delete()
         store = AuthStore(db_path=self.config_dir / "auth.db", config_dir=self.config_dir)
         try:
             for row in store.list_credentials("mcp-oauth"):
@@ -2987,6 +3081,7 @@ class CloudRunnerSupervisor:
                     store.delete_credential(row.id)
         finally:
             store.close()
+        self._purge_auth_db_removed_rows()
 
     # -- Background duty loops ----------------------------------------------
 
@@ -3559,9 +3654,7 @@ class CloudRunnerSupervisor:
             )
             if not self._credential_leases_disabled and self.control is not None:
                 self._tasks.append(
-                    asyncio.create_task(
-                        self._credential_lease_loop(), name="rc-credential-leases"
-                    )
+                    asyncio.create_task(self._credential_lease_loop(), name="rc-credential-leases")
                 )
             await self.state.drain_event.wait()
             code = await self._perform_drain()

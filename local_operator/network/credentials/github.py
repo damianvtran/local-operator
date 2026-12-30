@@ -3595,14 +3595,27 @@ _LEASED_GITHUB_LOCK = threading.Lock()
 
 
 def set_leased_github_token(token: str) -> None:
-    """Set (or clear with ``""``) the in-memory cloud-lease github bearer."""
+    """Set (or clear with ``""``) the in-memory cloud-lease github bearer.
+
+    SINGLE-TENANT-PROCESS INVARIANT. This slot is process-global because a
+    Radient Cloud runner process hosts exactly ONE account's ONE session; the
+    runner's credential-lease applier is the only writer, and it clears the
+    slot on lease drop, local expiry, a 401/403 from the lease service, and
+    teardown. It is never set by an ordinary (multi-tenant) daemon and never
+    persisted — heap only, no file, no log line.
+    """
     global _LEASED_GITHUB_TOKEN
     with _LEASED_GITHUB_LOCK:
         _LEASED_GITHUB_TOKEN = str(token or "")
 
 
 def leased_github_token() -> str:
-    """The in-memory cloud-lease github bearer, or ``""``."""
+    """The in-memory cloud-lease github bearer, or ``""``.
+
+    Single-tenant-process invariant: see :func:`set_leased_github_token` — one
+    cloud runner process serves one account's one session, so a process-global
+    slot cannot cross tenants or sessions.
+    """
     with _LEASED_GITHUB_LOCK:
         return _LEASED_GITHUB_TOKEN
 

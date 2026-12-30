@@ -1857,14 +1857,14 @@ def build_cli_parser() -> LocalizedArgumentParser:
     cloud_credentials_sync_p = cloud_credentials_sub.add_parser(
         "sync",
         parents=[parent_parser],
-        help="Publish credential leases from this device",  # i18n: ignore CLI help summary
+        help="Publish selected credential leases from this device",  # i18n: ignore CLI help summary
     )
     cloud_credentials_sync_p.add_argument(
         "--key",
         dest="keys",
         action="append",
         default=None,
-        help="Credential key to publish (repeatable; default all)",  # i18n: ignore CLI flag help
+        help="Credential key to publish (repeatable)",  # i18n: ignore CLI flag help
     )
     cloud_credentials_sync_p.add_argument(
         "--all",
@@ -1872,6 +1872,13 @@ def build_cli_parser() -> LocalizedArgumentParser:
         action="store_true",
         default=False,
         help="Publish every credential this device can offer",  # i18n: ignore CLI flag help
+    )
+    cloud_credentials_sync_p.add_argument(
+        "--custody",
+        dest="custody_keys",
+        action="append",
+        default=None,
+        help="Opt KEY into refresh_custody (repeatable)",  # i18n: ignore CLI flag help
     )
     cloud_credentials_sync_p.add_argument(
         "--ttl-seconds",

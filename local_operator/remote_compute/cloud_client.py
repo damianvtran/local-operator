@@ -954,13 +954,17 @@ class CloudComputeClient:
 
     @staticmethod
     def _lease_disabled(exc: RemoteComputeError) -> RemoteComputeError:
-        """Map a 404 on the credential-lease routes to the feature-off refusal.
+        """Name the feature-off 404; leave ordinary not-found answers alone.
 
-        The routes are flag-gated on the server (`RADIENT_CLOUD_CREDENTIAL_LEASE_ENABLED`);
-        a 404 means the feature is not enabled for this deployment, not that a
-        lease id was missing, so the caller gets one named error either way.
+        Only a 404 carrying ``credential_lease_unavailable`` is the flag-off
+        answer (the routes are gated on `RADIENT_CLOUD_CREDENTIAL_LEASE_ENABLED`).
+        A 404 for an unknown or cross-account lease id keeps its not-found
+        error, so a revoke never claims the whole feature is disabled.
         """
-        if getattr(exc, "status", None) == 404:
+        if (
+            getattr(exc, "status", None) == 404
+            and getattr(exc, "code", None) == "credential_lease_unavailable"
+        ):
             return RemoteComputeError(
                 "credential leases are not enabled",
                 code="credential_lease_unavailable",

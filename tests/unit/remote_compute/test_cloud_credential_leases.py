@@ -18,7 +18,10 @@ from typing import Any
 import httpx
 import pytest
 
-from local_operator.remote_compute.cloud_client import CloudComputeClient, CLOUD_BASE_PATH
+from local_operator.remote_compute.cloud_client import (
+    CLOUD_BASE_PATH,
+    CloudComputeClient,
+)
 from local_operator.remote_compute.credential_lease_publish import (
     GITHUB_KEY,
     KIND_BEARER,
@@ -30,7 +33,11 @@ from local_operator.remote_compute.credential_lease_publish import (
     format_lease_row,
     sync_credential_leases,
 )
-from local_operator.remote_compute.errors import RemoteComputeError
+from local_operator.remote_compute.errors import (
+    InvalidRequest,
+    RemoteComputeError,
+    RunNotFound,
+)
 
 
 def _client(handler, *, token: str = "oauth-bearer-secret") -> CloudComputeClient:
@@ -141,12 +148,33 @@ def test_list_revoke_and_revoke_all_use_expected_routes():
         lambda c: c.revoke_all_credential_leases(),
     ],
 )
-def test_lease_routes_404_maps_to_feature_off(call):
-    c = _client(lambda req: httpx.Response(404, json={"code": "not_found"}))
+def test_lease_routes_404_unavailable_code_maps_to_feature_off(call):
+    c = _client(lambda req: httpx.Response(404, json={"code": "credential_lease_unavailable"}))
     with pytest.raises(RemoteComputeError) as ei:
         asyncio.run(call(c))
     assert ei.value.status == 404
     assert "credential leases are not enabled" in str(ei.value)
+    assert ei.value.code == "credential_lease_unavailable"
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda c: c.list_credential_leases(),
+        lambda c: c.put_credential_lease(key="github", kind="static", material={}),
+        lambda c: c.revoke_credential_lease("cl_9"),
+        lambda c: c.revoke_all_credential_leases(),
+    ],
+)
+def test_lease_routes_plain_404_stays_not_found(call):
+    # S-5: a 404 for an unknown/cross-account lease id is NOT the feature-off
+    # answer; only code `credential_lease_unavailable` is.
+    c = _client(lambda req: httpx.Response(404, json={"code": "not_found"}))
+    with pytest.raises(RemoteComputeError) as ei:
+        asyncio.run(call(c))
+    assert isinstance(ei.value, RunNotFound)
+    assert ei.value.status == 404
+    assert "credential leases are not enabled" not in str(ei.value)
 
 
 # -- publisher candidates -----------------------------------------------------
@@ -175,9 +203,8 @@ def _discover(endpoint: str | None, revocation: str | None = None):
 
 
 def _iso(moment: float) -> str:
-    return (
-        datetime.datetime.fromtimestamp(moment, tz=datetime.timezone.utc)
-        .strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.datetime.fromtimestamp(moment, tz=datetime.timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
     )
 
 
@@ -230,9 +257,7 @@ def test_mcp_oauth_refresh_custody_candidate_when_client_registration_present(tm
         build_candidates(
             config_dir=tmp_path,
             auth_store=_FakeStore([row]),
-            discover=_discover(
-                "https://auth.example.com/token", "https://auth.example.com/revoke"
-            ),
+            discover=_discover("https://auth.example.com/token", "https://auth.example.com/revoke"),
             secret_names_fn=lambda root: [],
             read_secret_fn=lambda name, root: None,
             github_candidates_fn=lambda root: [],
@@ -241,10 +266,21 @@ def test_mcp_oauth_refresh_custody_candidate_when_client_registration_present(tm
     assert len(candidates) == 1
     c = candidates[0]
     assert c.key == f"mcp:{url}"
-    assert c.kind == KIND_REFRESH_CUSTODY
-    assert c.material["refresh_token"] == "rt-2"
+    # Without --custody only the bearer payload is publishable: the refresh
+    # token and client secret never leave the device in a plain sync.
+    assert c.kind == KIND_BEARER
     assert c.material["access_token"] == "at-2"
-    client = c.material["client"]
+    assert c.material["scope"] == "read write"
+    assert "refresh_token" not in c.material
+    assert "client" not in c.material
+    assert c.for_publish(custody=False) == (KIND_BEARER, c.material)
+    # Custody is an explicit per-key opt-in; the full payload lives apart.
+    kind, material = c.for_publish(custody=True)
+    assert kind == KIND_REFRESH_CUSTODY
+    assert material is c.custody_material
+    assert material["refresh_token"] == "rt-2"
+    assert material["access_token"] == "at-2"
+    client = material["client"]
     assert client["id"] == "cid-1"
     assert client["secret"] == "csec-1"
     assert client["token_endpoint"] == "https://auth.example.com/token"
@@ -360,9 +396,19 @@ def test_github_ladder_app_token_and_gh_candidates(tmp_path: Path, monkeypatch):
     assert len(app_candidates) == 1
     assert app_candidates[0].key == GITHUB_KEY
     assert app_candidates[0].kind == KIND_REFRESH_CUSTODY
-    assert app_candidates[0].material == {
-        "app": {"app_id": "111", "installation_id": "222", "pem": "-----BEGIN KEY-----"}
-    }
+    # A GitHub App has only custodial material: not publishable without --custody.
+    assert app_candidates[0].material == {}
+    assert app_candidates[0].for_publish(custody=False) is None
+    app_custody = app_candidates[0].custody_material
+    assert isinstance(app_custody, dict)
+    app_block = app_custody["app"]
+    assert app_block["app_id"] == "111"
+    assert app_block["installation_id"] == "222"
+    assert app_block["pem"]
+    assert app_candidates[0].for_publish(custody=True) == (
+        KIND_REFRESH_CUSTODY,
+        app_custody,
+    )
 
     # GITHUB_TOKEN-class PAT => static access token; expiry from token_check.
     monkeypatch.setattr(
@@ -438,10 +484,12 @@ def test_sync_puts_each_candidate_and_returns_metadata_rows_only(tmp_path: Path)
                     material={"access_token": "ghp_x"},
                 )
             ],
+            select_all=True,
             ttl_seconds=3600,
         )
     )
     assert [c["key"] for c in client.calls] == [f"mcp:{url}", "secret:MY_TOKEN", "github"]
+    assert [c["kind"] for c in client.calls] == [KIND_BEARER, KIND_STATIC, KIND_STATIC]
     for call in client.calls:
         assert call["ttl_seconds"] == 3600
         assert call["source"]["device_name"]
@@ -483,7 +531,7 @@ def test_sync_keys_filter_and_missing_key_row(tmp_path: Path):
 
 
 def test_sync_404_raises_credential_leases_not_enabled(tmp_path: Path):
-    c = _client(lambda req: httpx.Response(404, json={"code": "not_found"}))
+    c = _client(lambda req: httpx.Response(404, json={"code": "credential_lease_unavailable"}))
 
     def github_fn(root: Path) -> list[LeaseCandidate]:
         return [
@@ -500,6 +548,7 @@ def test_sync_404_raises_credential_leases_not_enabled(tmp_path: Path):
             sync_credential_leases(
                 c,
                 config_dir=tmp_path,
+                keys=["github"],
                 auth_store=_FakeStore([]),
                 discover=_discover(None),
                 secret_names_fn=lambda root: [],
@@ -533,3 +582,503 @@ def test_candidate_repr_and_row_line_never_carry_material():
     assert "action=published" in line
     assert "lease_id=cl_1" in line
     assert "expires_at=2027-01-01T00:00:00Z" in line
+
+
+def test_mcp_oauth_refresh_without_access_token_is_custody_only(tmp_path: Path):
+    url = "https://mcp.example.com/mcp"
+    row = _mcp_row(
+        url,
+        {
+            "tokens": {"refresh_token": "rt-only", "token_type": "Bearer"},
+            "client_info": {"client_id": "cid-1"},
+            "project_id": url,
+        },
+    )
+    candidates = asyncio.run(
+        build_candidates(
+            config_dir=tmp_path,
+            auth_store=_FakeStore([row]),
+            discover=_discover("https://auth.example.com/token"),
+            secret_names_fn=lambda root: [],
+            read_secret_fn=lambda name, root: None,
+            github_candidates_fn=lambda root: [],
+        )
+    )
+    assert len(candidates) == 1
+    c = candidates[0]
+    assert c.kind == KIND_BEARER
+    assert c.material == {}
+    assert c.for_publish(custody=False) is None
+    kind, material = c.for_publish(custody=True)
+    assert kind == KIND_REFRESH_CUSTODY
+    assert material["refresh_token"] == "rt-only"
+
+
+# -- S-1: explicit selection + custody opt-in ---------------------------------
+
+
+class _RecordingAuthStore(_FakeStore):
+    """Fake auth store that records each `list_credentials` call's argument."""
+
+    def __init__(self, rows: list[Any]) -> None:
+        super().__init__(rows)
+        self.requested: list[str | None] = []
+
+    def list_credentials(self, provider: str | None = None) -> list[Any]:
+        self.requested.append(provider)
+        return super().list_credentials(provider)
+
+
+def _sync_seams(candidates: list[LeaseCandidate]):
+    """Seams that ignore the host stores and return exactly ``candidates``."""
+    return {
+        "auth_store": _FakeStore([]),
+        "discover": _discover(None),
+        "secret_names_fn": lambda root: [],
+        "read_secret_fn": lambda name, root: None,
+        "github_candidates_fn": lambda root: list(candidates),
+    }
+
+
+def test_sync_without_selection_puts_nothing(tmp_path: Path):
+    client = _RecordingClient()
+    candidates = [
+        LeaseCandidate(
+            key="github",
+            kind=KIND_STATIC,
+            label="GitHub token",
+            material={"access_token": "ghp_x"},
+        )
+    ]
+    rows = asyncio.run(
+        sync_credential_leases(
+            client,  # type: ignore[arg-type]
+            config_dir=tmp_path,
+            **_sync_seams(candidates),
+        )
+    )
+    assert rows == []
+    assert client.calls == []
+
+
+def test_sync_key_only_publishes_only_the_selected_key(tmp_path: Path):
+    client = _RecordingClient()
+    candidates = [
+        LeaseCandidate(
+            key="github",
+            kind=KIND_STATIC,
+            label="GitHub token",
+            material={"access_token": "ghp_x"},
+        ),
+        LeaseCandidate(
+            key="secret:OTHER",
+            kind=KIND_STATIC,
+            label="Secret OTHER",
+            material={"access_token": "other-value"},
+        ),
+    ]
+    rows = asyncio.run(
+        sync_credential_leases(
+            client,  # type: ignore[arg-type]
+            config_dir=tmp_path,
+            keys=["github"],
+            **_sync_seams(candidates),
+        )
+    )
+    assert [c["key"] for c in client.calls] == ["github"]
+    assert [r["key"] for r in rows] == ["github"]
+
+
+def test_sync_custody_opt_in_only_for_named_key(tmp_path: Path):
+    url = "https://mcp.example.com/mcp"
+    row = _mcp_row(
+        url,
+        {
+            "tokens": {
+                "access_token": "at-cust",
+                "refresh_token": "rt-cust",
+                "token_type": "Bearer",
+                "expires_in": 600,
+            },
+            "tokens_obtained_at": 1_700_000_000.0,
+            "client_info": {"client_id": "cid-1", "client_secret": "csec-1"},
+            "project_id": url,
+        },
+    )
+    key = f"mcp:{url}"
+
+    # Without --custody: bearer only; refresh token / client secret absent.
+    client = _RecordingClient()
+    asyncio.run(
+        sync_credential_leases(
+            client,  # type: ignore[arg-type]
+            config_dir=tmp_path,
+            keys=[key],
+            auth_store=_RecordingAuthStore([row]),
+            discover=_discover("https://auth.example.com/token"),
+            secret_names_fn=lambda root: [],
+            read_secret_fn=lambda name, root: None,
+            github_candidates_fn=lambda root: [],
+        )
+    )
+    assert len(client.calls) == 1
+    assert client.calls[0]["kind"] == KIND_BEARER
+    assert "refresh_token" not in client.calls[0]["material"]
+    assert "client" not in client.calls[0]["material"]
+    assert "csec-1" not in json.dumps(client.calls[0]["material"])
+    assert "rt-cust" not in json.dumps(client.calls[0]["material"])
+
+    # With --custody <key>: full refresh_custody payload.
+    client2 = _RecordingClient()
+    asyncio.run(
+        sync_credential_leases(
+            client2,  # type: ignore[arg-type]
+            config_dir=tmp_path,
+            keys=[key],
+            custody_keys=[key],
+            auth_store=_RecordingAuthStore([row]),
+            discover=_discover("https://auth.example.com/token"),
+            secret_names_fn=lambda root: [],
+            read_secret_fn=lambda name, root: None,
+            github_candidates_fn=lambda root: [],
+        )
+    )
+    assert len(client2.calls) == 1
+    assert client2.calls[0]["kind"] == KIND_REFRESH_CUSTODY
+    mat = client2.calls[0]["material"]
+    assert mat["refresh_token"] == "rt-cust"
+    assert mat["client"]["id"] == "cid-1"
+    assert mat["client"]["secret"] == "csec-1"
+    assert mat["client"]["token_endpoint"] == "https://auth.example.com/token"
+
+
+def test_sync_custody_on_key_without_refresh_material_errors_naming_key(tmp_path: Path):
+    client = _RecordingClient()
+    candidates = [
+        LeaseCandidate(
+            key="github",
+            kind=KIND_STATIC,
+            label="GitHub token",
+            material={"access_token": "ghp_x"},
+        )
+    ]
+    with pytest.raises(InvalidRequest) as ei:
+        asyncio.run(
+            sync_credential_leases(
+                client,  # type: ignore[arg-type]
+                config_dir=tmp_path,
+                keys=["github"],
+                custody_keys=["github"],
+                **_sync_seams(candidates),
+            )
+        )
+    assert "github" in str(ei.value)
+    assert client.calls == []
+
+
+def test_sync_github_app_skipped_without_custody_and_published_with_custody(tmp_path: Path):
+    app = LeaseCandidate(
+        key=GITHUB_KEY,
+        kind=KIND_REFRESH_CUSTODY,
+        label="GitHub App",
+        material={},
+        custody_material={"app": {"app_id": "111", "installation_id": "222", "pem": "fake-pem"}},
+    )
+    client = _RecordingClient()
+    rows = asyncio.run(
+        sync_credential_leases(
+            client,  # type: ignore[arg-type]
+            config_dir=tmp_path,
+            keys=[GITHUB_KEY],
+            **_sync_seams([app]),
+        )
+    )
+    assert client.calls == []
+    assert rows == [
+        {
+            "key": GITHUB_KEY,
+            "kind": KIND_REFRESH_CUSTODY,
+            "label": "GitHub App",
+            "action": "skipped_requires_custody",
+        }
+    ]
+
+    client2 = _RecordingClient()
+    rows2 = asyncio.run(
+        sync_credential_leases(
+            client2,  # type: ignore[arg-type]
+            config_dir=tmp_path,
+            keys=[GITHUB_KEY],
+            custody_keys=[GITHUB_KEY],
+            **_sync_seams([app]),
+        )
+    )
+    assert len(client2.calls) == 1
+    assert client2.calls[0]["kind"] == KIND_REFRESH_CUSTODY
+    assert client2.calls[0]["material"] == app.custody_material
+    assert rows2[0]["action"] == "published"
+
+
+# -- REV-2: CLI command dispatch ----------------------------------------------
+
+
+class _FakeCliCloudClient:
+    instance: "_FakeCliCloudClient | None" = None
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        type(self).instance = self
+        self.calls: list[tuple[str, Any]] = []
+        self.list_payload: dict[str, Any] = {
+            "leases": [
+                {
+                    "lease_id": "cl_list_1",
+                    "key": "github",
+                    "kind": KIND_STATIC,
+                    "status": "synced",
+                    "expires_at": "2027-01-01T00:00:00Z",
+                }
+            ]
+        }
+        self.revoke_payload: dict[str, Any] = {
+            "lease_id": "cl_rev_1",
+            "key": "github",
+            "kind": KIND_STATIC,
+            "status": "revoked",
+            "expires_at": "2027-01-01T00:00:00Z",
+        }
+        self.revoke_all_payload: dict[str, Any] = {"revoked": 2}
+
+    async def list_credential_leases(self) -> dict[str, Any]:
+        self.calls.append(("list", None))
+        return self.list_payload
+
+    async def revoke_credential_lease(self, lease_id: str) -> dict[str, Any]:
+        self.calls.append(("revoke", lease_id))
+        return self.revoke_payload
+
+    async def revoke_all_credential_leases(self) -> dict[str, Any]:
+        self.calls.append(("revoke_all", None))
+        return self.revoke_all_payload
+
+    async def put_credential_lease(self, **kwargs: Any) -> dict[str, Any]:
+        self.calls.append(("put", kwargs))
+        return {"lease_id": "cl_put", "key": kwargs["key"], "kind": kwargs["kind"]}
+
+    async def aclose(self) -> None:
+        self.calls.append(("aclose", None))
+
+
+def _patch_cli(monkeypatch: pytest.MonkeyPatch, *, login: bool = True) -> None:
+    from local_operator.remote_compute import cloud_client as cloud_client_mod
+    from local_operator.remote_compute import credential_lease_publish as publish_mod
+
+    _FakeCliCloudClient.instance = None
+    # The command imports the class at module scope in the publish module and
+    # has_radient_login from cloud_client at call time: patch both seams.
+    monkeypatch.setattr(cloud_client_mod, "CloudComputeClient", _FakeCliCloudClient)
+    monkeypatch.setattr(publish_mod, "CloudComputeClient", _FakeCliCloudClient)
+    monkeypatch.setattr(cloud_client_mod, "has_radient_login", lambda *a, **k: login)
+
+
+def _cli_args(**kwargs: Any) -> SimpleNamespace:
+    base = {
+        "cloud_credentials_command": None,
+        "keys": None,
+        "all_candidates": False,
+        "custody_keys": None,
+        "ttl_seconds": None,
+        "lease_id": "",
+    }
+    base.update(kwargs)
+    return SimpleNamespace(**base)
+
+
+def test_cli_no_radient_login_path(monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    from local_operator.remote_compute.credential_lease_publish import (
+        cloud_credentials_command,
+    )
+
+    _patch_cli(monkeypatch, login=False)
+    rc = cloud_credentials_command(_cli_args(cloud_credentials_command="list"))
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert "Sign in with Radient" in err
+
+
+def test_cli_list_prints_lease_rows(monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    from local_operator.remote_compute.credential_lease_publish import (
+        cloud_credentials_command,
+    )
+
+    _patch_cli(monkeypatch)
+    rc = cloud_credentials_command(_cli_args(cloud_credentials_command="list"))
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "key=github" in out
+    assert "action=synced" in out
+    assert "lease_id=cl_list_1" in out
+    assert _FakeCliCloudClient.instance is not None
+    assert ("list", None) in _FakeCliCloudClient.instance.calls
+    assert ("aclose", None) in _FakeCliCloudClient.instance.calls
+
+
+def test_cli_sync_requires_selection_and_puts_nothing(
+    monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    from local_operator.remote_compute import credential_lease_publish as publish_mod
+    from local_operator.remote_compute.credential_lease_publish import (
+        cloud_credentials_command,
+    )
+
+    _patch_cli(monkeypatch)
+    called: list[Any] = []
+
+    async def fake_sync(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        called.append((args, kwargs))
+        return []
+
+    async def fake_build(**kwargs: Any) -> list[LeaseCandidate]:
+        return [
+            LeaseCandidate(
+                key="github",
+                kind=KIND_STATIC,
+                label="GitHub token",
+                material={"access_token": "ghp_never_printed"},
+            )
+        ]
+
+    monkeypatch.setattr(publish_mod, "sync_credential_leases", fake_sync)
+    monkeypatch.setattr(publish_mod, "build_candidates", fake_build)
+
+    rc = cloud_credentials_command(_cli_args(cloud_credentials_command="sync"))
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert called == []
+    # No API client was even constructed: a bare sync PUTs nothing.
+    assert _FakeCliCloudClient.instance is None
+    assert "key=github kind=static label=GitHub token" in captured.out
+    assert "ghp_never_printed" not in captured.out
+    assert "ghp_never_printed" not in captured.err
+    assert "--key" in captured.err and "--all" in captured.err
+
+
+def test_cli_sync_key_and_all_and_custody_dispatch(monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    from local_operator.remote_compute import credential_lease_publish as publish_mod
+    from local_operator.remote_compute.credential_lease_publish import (
+        cloud_credentials_command,
+    )
+
+    _patch_cli(monkeypatch)
+    calls: list[dict[str, Any]] = []
+
+    async def fake_sync(client: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        calls.append(kwargs)
+        rows = []
+        for key in kwargs.get("keys") or ["github", "secret:MY_TOKEN"]:
+            rows.append(
+                {
+                    "key": key,
+                    "kind": KIND_STATIC,
+                    "action": "published",
+                    "lease_id": "cl_put",
+                    "expires_at": "2027-01-01T00:00:00Z",
+                }
+            )
+        if kwargs.get("keys") == ["github"] and kwargs.get("custody_keys") == ["github"]:
+            pass
+        return rows
+
+    monkeypatch.setattr(publish_mod, "sync_credential_leases", fake_sync)
+
+    rc = cloud_credentials_command(
+        _cli_args(
+            cloud_credentials_command="sync",
+            keys=["github"],
+            custody_keys=["github"],
+            ttl_seconds=1800,
+        )
+    )
+    assert rc == 0
+    assert calls[-1] == {
+        "keys": ["github"],
+        "select_all": False,
+        "custody_keys": ["github"],
+        "ttl_seconds": 1800,
+    }
+    assert "key=github" in capsys.readouterr().out
+
+    rc = cloud_credentials_command(_cli_args(cloud_credentials_command="sync", all_candidates=True))
+    assert rc == 0
+    assert calls[-1] == {
+        "keys": None,
+        "select_all": True,
+        "custody_keys": None,
+        "ttl_seconds": None,
+    }
+    out = capsys.readouterr().out
+    assert "key=github" in out and "key=secret:MY_TOKEN" in out
+
+
+def test_cli_sync_reports_skipped_custody_candidate_on_stderr(
+    monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    from local_operator.remote_compute import credential_lease_publish as publish_mod
+    from local_operator.remote_compute.credential_lease_publish import (
+        cloud_credentials_command,
+    )
+
+    _patch_cli(monkeypatch)
+
+    async def fake_sync(client: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        return [
+            {
+                "key": GITHUB_KEY,
+                "kind": KIND_REFRESH_CUSTODY,
+                "label": "GitHub App",
+                "action": "skipped_requires_custody",
+            }
+        ]
+
+    monkeypatch.setattr(publish_mod, "sync_credential_leases", fake_sync)
+    rc = cloud_credentials_command(_cli_args(cloud_credentials_command="sync", keys=[GITHUB_KEY]))
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert "action=skipped_requires_custody" in captured.out
+    assert "--custody github" in captured.err
+
+
+def test_cli_revoke_and_revoke_all_dispatch(monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    from local_operator.remote_compute.credential_lease_publish import (
+        cloud_credentials_command,
+    )
+
+    _patch_cli(monkeypatch)
+    rc = cloud_credentials_command(
+        _cli_args(cloud_credentials_command="revoke", lease_id="cl_rev_1")
+    )
+    assert rc == 0
+    assert ("revoke", "cl_rev_1") in (
+        _FakeCliCloudClient.instance.calls if _FakeCliCloudClient.instance else []
+    )
+    assert "action=revoked" in capsys.readouterr().out
+
+    rc = cloud_credentials_command(_cli_args(cloud_credentials_command="revoke-all"))
+    assert rc == 0
+    assert ("revoke_all", None) in _FakeCliCloudClient.instance.calls
+    assert "action=revoked_all" in capsys.readouterr().out
+
+
+def test_cli_parser_custody_and_selection_flags() -> None:
+    from local_operator.cli import build_cli_parser
+
+    parser = build_cli_parser()
+    args = parser.parse_args(
+        ["cloud", "credentials", "sync", "--key", "github", "--custody", "github"]
+    )
+    assert args.keys == ["github"]
+    assert args.custody_keys == ["github"]
+    assert args.all_candidates is False
+    bare = parser.parse_args(["cloud", "credentials", "sync"])
+    assert bare.keys is None and bare.custody_keys is None and bare.all_candidates is False
+    all_args = parser.parse_args(["cloud", "credentials", "sync", "--all"])
+    assert all_args.all_candidates is True

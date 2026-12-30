@@ -19,6 +19,16 @@ other than the existing ``gh`` token ladder the mesh already owns):
   * The GitHub source ladder (``network.credentials.github``): GitHub App =>
     ``refresh_custody``; ``GITHUB_TOKEN``-class PAT or ``gh`` CLI token =>
     ``static``.
+
+EXPLICIT SELECTION AND CUSTODY OPT-IN (security boundary):
+  * ``sync`` publishes NOTHING unless the user selects credentials explicitly:
+    ``--key K`` (repeatable) or ``--all``. A bare ``sync`` only previews what
+    could be published (key / kind / label, no material) and exits non-zero.
+  * ``refresh_custody`` is per-credential opt-in via ``--custody <key>``.
+    Without it an MCP OAuth row publishes as ``bearer`` only (access token +
+    expiry + scope — never a refresh token or client secret) and a GitHub App
+    is skipped with a clear message. ``--custody`` on a key with no refresh
+    material is an error naming the key.
 """
 
 from __future__ import annotations
@@ -32,6 +42,7 @@ from pathlib import Path
 from typing import Any
 
 from local_operator.remote_compute.cloud_client import CloudComputeClient
+from local_operator.remote_compute.errors import InvalidRequest
 
 logger = logging.getLogger(__name__)
 
@@ -52,22 +63,39 @@ OWNER_DEVICE_FALLBACK = "owner-device"
 
 @dataclasses.dataclass(frozen=True)
 class LeaseCandidate:
-    """One credential this device can hand to the lease service.
+    """One credential this device can offer the lease service.
 
-    ``material`` is the sealed-payload body (design §4.2); ``repr=False`` keeps
-    it out of logs, tracebacks and pytest failure output.
+    ``material`` is the payload published WITHOUT custody opt-in — it never
+    carries a refresh token or a client secret. ``custody_material`` is the
+    full ``refresh_custody`` payload (design §4.2/§4.6), published only when
+    the user explicitly opts this key in with ``--custody <key>``. Both are
+    ``repr=False`` so no log, traceback or pytest failure output carries them.
     """
 
     key: str
     kind: str
     label: str
     material: dict[str, Any] = dataclasses.field(repr=False)
+    custody_material: dict[str, Any] | None = dataclasses.field(default=None, repr=False)
+
+    def for_publish(self, *, custody: bool) -> tuple[str, dict[str, Any]] | None:
+        """``(kind, material)`` for this publish, or ``None`` when not publishable.
+
+        Without ``custody``: the non-custody payload (``static``/``bearer``),
+        or ``None`` when the credential exists only as custodial material (a
+        GitHub App). With ``custody``: the full ``refresh_custody`` payload when
+        the key has one.
+        """
+        if custody and self.custody_material is not None:
+            return KIND_REFRESH_CUSTODY, self.custody_material
+        if self.material:
+            return self.kind, self.material
+        return None
 
 
 def _iso_epoch(moment: float) -> str:
-    return (
-        datetime.datetime.fromtimestamp(moment, tz=datetime.timezone.utc)
-        .strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.datetime.fromtimestamp(moment, tz=datetime.timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
     )
 
 
@@ -149,6 +177,16 @@ async def _mcp_oauth_candidates(
             client_secret = str(client_info.get("client_secret") or "").strip()
         key = f"{MCP_KEY_PREFIX}{url}"
         label = f"{url} (MCP OAuth)"
+        # Non-custody payload: access token only — NEVER the refresh token or
+        # client secret; custody is an explicit per-key opt-in (--custody).
+        bearer: dict[str, Any] = {}
+        if access:
+            bearer["access_token"] = access
+            if expires_at:
+                bearer["expires_at"] = expires_at
+            if scope:
+                bearer["scope"] = scope
+        custody_material: dict[str, Any] | None = None
         if refresh and client_id:
             token_endpoint, revocation_endpoint = await _token_endpoint_for(url, discover)
             if token_endpoint:
@@ -162,29 +200,21 @@ async def _mcp_oauth_candidates(
                     client["scope"] = scope
                 if revocation_endpoint:
                     client["revocation_endpoint"] = revocation_endpoint
-                material: dict[str, Any] = {"refresh_token": refresh, "client": client}
+                custody_material = {"refresh_token": refresh, "client": client}
                 if access:
-                    material["access_token"] = access
+                    custody_material["access_token"] = access
                 if expires_at:
-                    material["expires_at"] = expires_at
-                out.append(
-                    LeaseCandidate(
-                        key=key,
-                        kind=KIND_REFRESH_CUSTODY,
-                        label=label,
-                        material=material,
-                    )
-                )
-                continue
-        if not access:
+                    custody_material["expires_at"] = expires_at
+        if not bearer and custody_material is None:
             continue  # no usable token on this row
-        material = {"access_token": access}
-        if expires_at:
-            material["expires_at"] = expires_at
-        if scope:
-            material["scope"] = scope
         out.append(
-            LeaseCandidate(key=key, kind=KIND_BEARER, label=label, material=material)
+            LeaseCandidate(
+                key=key,
+                kind=KIND_BEARER,
+                label=label,
+                material=bearer,
+                custody_material=custody_material,
+            )
         )
     return out
 
@@ -273,7 +303,8 @@ def _github_candidates(root: Path) -> list[LeaseCandidate]:
                 key=GITHUB_KEY,
                 kind=KIND_REFRESH_CUSTODY,
                 label="GitHub App",
-                material={
+                material={},
+                custody_material={
                     "app": {
                         "app_id": app.app_id,
                         "installation_id": app.installation_id,
@@ -421,6 +452,8 @@ async def sync_credential_leases(
     *,
     config_dir: Path | None = None,
     keys: list[str] | None = None,
+    select_all: bool = False,
+    custody_keys: list[str] | None = None,
     ttl_seconds: int | None = None,
     auth_store: Any = None,
     discover: Callable[[str], Awaitable[Any]] | None = None,
@@ -428,11 +461,19 @@ async def sync_credential_leases(
     read_secret_fn: Callable[[str, Path], str | None] | None = None,
     github_candidates_fn: Callable[[Path], list[LeaseCandidate]] | None = None,
 ) -> list[dict[str, Any]]:
-    """PUT one lease per selected candidate; returns metadata rows only.
+    """PUT one lease per EXPLICITLY SELECTED candidate; metadata rows only.
 
-    `keys` filters candidates by exact key (``mcp:<url>``, ``secret:NAME``,
-    ``github``); ``None`` selects every candidate. A 404 from the lease route
-    raises :class:`RemoteComputeError` ("credential leases are not enabled").
+    Selection is required: pass ``keys=[...]`` or ``select_all=True``. With
+    neither, nothing is PUT and ``[]`` is returned — publishing never defaults
+    to "every credential on this device".
+
+    ``custody_keys`` opts named keys into ``refresh_custody``; every other
+    candidate publishes its non-custody payload (never a refresh token or a
+    client secret). A custody key with no refresh material raises
+    :class:`InvalidRequest` naming the key. A key that exists only as custodial
+    material (a GitHub App) without custody is skipped with an
+    ``skipped_requires_custody`` row. A 404 from the lease route raises
+    :class:`RemoteComputeError` ("credential leases are not enabled").
     """
     root = _resolve_root(config_dir)
     candidates = await build_candidates(
@@ -444,34 +485,65 @@ async def sync_credential_leases(
         github_candidates_fn=github_candidates_fn,
     )
     rows: list[dict[str, Any]] = []
-    if keys is not None:
+    custody_set = {str(k) for k in (custody_keys or [])}
+    by_key = {c.key: c for c in candidates}
+    for custody_key in sorted(custody_set):
+        cand = by_key.get(custody_key)
+        if cand is None or cand.custody_material is None:
+            raise InvalidRequest(
+                f"--custody {custody_key}: this credential has no refresh material to hold.",
+                code="invalid_request",
+                status=400,
+            )
+    if select_all:
+        selected = list(candidates)
+    elif keys is not None:
         wanted = [str(k) for k in keys]
-        by_key = {c.key: c for c in candidates}
         for key in wanted:
             if key not in by_key:
                 rows.append({"key": key, "kind": "", "action": "no_local_credential"})
-        candidates = [by_key[k] for k in wanted if k in by_key]
+        selected = [by_key[k] for k in dict.fromkeys(wanted) if k in by_key]
+    else:
+        return rows
     source = _device_source(root)
-    for candidate in candidates:
+    for candidate in selected:
+        resolved = candidate.for_publish(custody=candidate.key in custody_set)
+        if resolved is None:
+            rows.append(
+                {
+                    "key": candidate.key,
+                    "kind": candidate.kind,
+                    "label": candidate.label,
+                    "action": "skipped_requires_custody",
+                }
+            )
+            continue
+        kind, material = resolved
         response = await client.put_credential_lease(
             key=candidate.key,
-            kind=candidate.kind,
-            material=candidate.material,
+            kind=kind,
+            material=material,
             ttl_seconds=ttl_seconds,
             label=candidate.label,
             source=source,
         )
-        rows.append(_lease_row(candidate, response if isinstance(response, Mapping) else {}))
+        row = _lease_row(candidate, response if isinstance(response, Mapping) else {})
+        row["kind"] = kind
+        rows.append(row)
     return rows
 
 
 def format_lease_row(row: Mapping[str, Any]) -> str:
-    """One result line: key / kind / action / lease_id / expires_at — never material."""
-    return (
+    """One result line: key / kind / action / lease_id / expires_at (+ label) — never material."""
+    line = (
         f"key={row.get('key', '')} kind={row.get('kind', '')} "
         f"action={row.get('action', '')} lease_id={row.get('lease_id', '')} "
         f"expires_at={row.get('expires_at', '')}"
     )
+    label = row.get("label")
+    if label:
+        line += f" label={label}"
+    return line
 
 
 def cloud_credentials_command(args: Any) -> int:
@@ -487,11 +559,9 @@ def cloud_credentials_command(args: Any) -> int:
             "Usage: lop cloud credentials list|sync|revoke|revoke-all", file=sys.stderr
         )  # i18n: ignore CLI usage line
         return 2
-    if not has_radient_login():
-        print(
-            "Sign in with Radient to manage cloud credential leases.", file=sys.stderr
-        )  # i18n: ignore CLI status line
-        return 1
+    keys: list[str] = []
+    all_candidates = False
+    custody_keys: list[str] | None = None
     if sub == "sync":
         ttl = getattr(args, "ttl_seconds", None)
         if ttl is not None and (not isinstance(ttl, int) or ttl <= 0):
@@ -499,8 +569,36 @@ def cloud_credentials_command(args: Any) -> int:
                 "--ttl-seconds must be a positive integer.", file=sys.stderr
             )  # i18n: ignore CLI usage line
             return 2
+        raw_keys = getattr(args, "keys", None)
+        keys = [str(k) for k in raw_keys] if raw_keys else []
+        all_candidates = bool(getattr(args, "all_candidates", False))
+        raw_custody = getattr(args, "custody_keys", None)
+        custody_keys = [str(k) for k in raw_custody] if raw_custody else None
+        if not keys and not all_candidates:
+            # EXPLICIT SELECTION: a bare sync never publishes. Preview what
+            # could be published (key / kind / label — never material) and
+            # exit non-zero telling the user how to select.
+            try:
+                candidates = asyncio.run(build_candidates())
+            except Exception as exc:  # noqa: BLE001 — mapped message, no traceback
+                print(str(exc) or type(exc).__name__, file=sys.stderr)
+                return 1
+            for cand in candidates:
+                kind = cand.kind if cand.material else KIND_REFRESH_CUSTODY
+                print(f"key={cand.key} kind={kind} label={cand.label}")
+            print(
+                "Pass --key KEY (repeatable) or --all to publish; "
+                "add --custody KEY to hold a refresh token.",
+                file=sys.stderr,
+            )  # i18n: ignore CLI usage line
+            return 2
+    if not has_radient_login():
+        print(
+            "Sign in with Radient to manage cloud credential leases.", file=sys.stderr
+        )  # i18n: ignore CLI status line
+        return 1
 
-    async def _go() -> tuple[int, list[str]]:
+    async def _go() -> tuple[int, list[str], list[str]]:
         client = CloudComputeClient()
         try:
             if sub == "list":
@@ -510,26 +608,34 @@ def cloud_credentials_command(args: Any) -> int:
                 for row in leases if isinstance(leases, list) else []:
                     if isinstance(row, Mapping):
                         lines.append(format_lease_row({**row, "action": row.get("status", "")}))
-                return 0, lines
+                return 0, lines, []
             if sub == "sync":
-                keys = getattr(args, "keys", None)
                 rows = await sync_credential_leases(
                     client,
-                    keys=[str(k) for k in keys] if keys else None,
+                    keys=keys or None,
+                    select_all=all_candidates,
+                    custody_keys=custody_keys,
                     ttl_seconds=getattr(args, "ttl_seconds", None),
                 )
-                return 0, [format_lease_row(row) for row in rows]
+                lines = [format_lease_row(row) for row in rows]
+                notes = [
+                    f"Skipping {row.get('key', '')}: pass --custody {row.get('key', '')} "
+                    "to publish its refresh material."
+                    for row in rows
+                    if row.get("action") == "skipped_requires_custody"
+                ]
+                return 0, lines, notes
             if sub == "revoke":
                 lease_id = str(getattr(args, "lease_id", "") or "")
                 payload = await client.revoke_credential_lease(lease_id)
-                return 0, [format_lease_row({**payload, "action": "revoked"})]
+                return 0, [format_lease_row({**payload, "action": "revoked"})], []
             payload = await client.revoke_all_credential_leases()
-            return 0, [format_lease_row({**payload, "action": "revoked_all"})]
+            return 0, [format_lease_row({**payload, "action": "revoked_all"})], []
         finally:
             await client.aclose()
 
     try:
-        code, lines = asyncio.run(_go())
+        code, lines, notes = asyncio.run(_go())
     except Exception as exc:  # noqa: BLE001 — mapped message, never a traceback
         from local_operator.tunnels.errors import LoginRequired
 
@@ -542,7 +648,9 @@ def cloud_credentials_command(args: Any) -> int:
         return 1
     for line in lines:
         print(line)
-    if not lines:
+    for note in notes:
+        print(note, file=sys.stderr)
+    if not lines and sub == "list":
         print("No credential leases.")  # i18n: ignore CLI status line
     return code
 
