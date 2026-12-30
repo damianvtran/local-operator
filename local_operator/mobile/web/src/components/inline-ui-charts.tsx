@@ -19,11 +19,13 @@ import { useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { CategoryChart, Heatmap, Scatter } from "../inline-ui-parts";
 import type { InlineSeries } from "../inline-series";
 import {
-	MARGIN, NARROW_BELOW, PERCENT_TICKS, type Ticks, alignedTicks, axisLabel, bestTextOn, donutDiameter,
-	exactSum, exactValue, foldSlices, niceTicks, pieShareText, plotHeight, relaxLabels, scale, shareText, snap, thinLabels,
-	tickFormatter, tickTarget, truncate, valueDomain, withUnit,
+	MARGIN, NARROW_BELOW, PERCENT_TICKS, type Measure, type Ticks, alignedTicks, axisLabel, bestTextOn, donutDiameter,
+	exactSum, exactValue, foldSlices, niceTicks, pieShareText, plotHeight, relaxLabels, runsWidth, scale, shareText, snap, thinLabels,
+	tickFormatter, tickTarget, truncateRuns, valueDomain, withUnit,
 } from "../lib/chart-geometry";
+import { inlineRuns, type InlineRun } from "../lib/inline-markdown";
 import { messageRuntime, useLocaleSnapshot } from "../store";
+import { InlineMarkdown, InlineSvgRuns, inlinePlainText } from "./markdown";
 import {
 	type Anchor, ChartBlock, ChartSurface, type DataTable, FILL, HIGHLIGHT_FILL, HIGHLIGHT_LABEL, HIGHLIGHT_STROKE,
 	HIGHLIGHT_SWATCH, HIGHLIGHT_WEIGHT, HeaderRow, LegendItem, type Mark, OTHER_FILL, OTHER_SWATCH, STROKE, SWATCH, type Tip, type TipRow,
@@ -36,6 +38,13 @@ const position = (index: number, count: number, locale: string) => {
 	return t("relay.chart.position", { index: f.format(index + 1), count: f.format(count) });
 };
 const join = (...parts: (string | undefined)[]) => parts.filter(Boolean).join(", ");
+/** Painted runs of an author label, after the ` · ` annotation cut: the chart
+ * labels are inline Markdown (same tokenizer and styling as the transcript),
+ * and every width, truncation and box below operates on these rendered runs —
+ * markers are syntax, never glyphs. */
+const labelRuns = (label: string): InlineRun[] => inlineRuns(axisLabel(label));
+/** Plain rendered text (markers stripped) for live-region announcements. */
+const plain = (text: string) => inlinePlainText(text);
 /**
  * Hover preview for a mouse or pen only (U5). A finger's `pointerenter` fires
  * on touch-down, before the browser knows it is a tap or a scroll, so a press
@@ -83,23 +92,26 @@ function YAxis({ ticks, y, left, right, format, side = "left", grid = true }: {
 
 /** Thinned category labels under the plot (spec §2 "X labels"). */
 function XLabels({ labels, xs, slot, measure, edge, top, width, highlighted }: {
-	labels: readonly string[]; xs: readonly number[]; slot: number; measure: (s: string) => number;
+	labels: readonly string[]; xs: readonly number[]; slot: number; measure: Measure;
 	edge: boolean; top: number; width: number; highlighted?: ReadonlySet<number>;
 }) {
 	// thinLabels places every label (x already shifted inside the SVG), from
 	// the same measurer that sized it, so the drawn boxes are the checked ones.
+	// `runs` are the painted runs (markers stripped, truncation run-safe).
 	return <g>
-		{thinLabels(labels, xs, slot, measure, edge, [0, width]).map(({ index, text, anchor, x }) => (
+		{thinLabels(labels, xs, slot, measure, edge, [0, width]).map(({ index, runs, anchor, x }) => (
 			<text key={index} data-x-label={index} x={x} y={top + 18} textAnchor={anchor}
 				data-highlighted={highlighted?.has(index) ? "" : undefined}
-				className={`${highlighted?.has(index) ? `fill-ink ${HIGHLIGHT_LABEL}` : "fill-ink-muted"} text-meta`}>{text}</text>
+				className={`${highlighted?.has(index) ? `fill-ink ${HIGHLIGHT_LABEL}` : "fill-ink-muted"} text-meta`}>
+				<InlineSvgRuns runs={runs} />
+			</text>
 		))}
 	</g>;
 }
 
-/** Left margin = widest tick label + 8, minimum 28 (spec §1). */
-const gutter = (labels: string[], measure: (s: string) => number) =>
-	Math.max(28, Math.ceil(Math.max(0, ...labels.map(measure))) + 8);
+/** Left margin = widest measured tick label + 8, minimum 28 (spec §1). */
+const gutter = (widths: readonly number[]) =>
+	Math.max(28, Math.ceil(Math.max(0, ...widths)) + 8);
 
 // ---- cartesian: line, bar, histogram, series --------------------------------
 
@@ -173,8 +185,8 @@ function CartesianChart(props: Cartesian) {
 	const seriesHighlighted = (s: number) => highlightSeriesSet.size > 0 && highlightSeriesSet.has(series[s].label);
 	const yFormat = tickFormatter(locale, yTicks, mode === "percent" ? "%" : "");
 	const rFormat = rTicks ? tickFormatter(locale, rTicks) : null;
-	const left = gutter(yTicks.values.map(yFormat), measure);
-	const right = rTicks && rFormat ? gutter(rTicks.values.map(rFormat), measure) : MARGIN.right;
+	const left = gutter(yTicks.values.map((v) => measure(yFormat(v))));
+	const right = rTicks && rFormat ? gutter(rTicks.values.map((v) => measure(rFormat(v)))) : MARGIN.right;
 	const plotW = Math.max(40, width - left - right);
 	const top = MARGIN.top;
 	const bottom = top + plotH;
@@ -233,8 +245,8 @@ function CartesianChart(props: Cartesian) {
 	const tip = (mark: Mark): { tip: Tip; anchor: Anchor } => {
 		const { c, s } = mark;
 		const single = m === 1;
-		const rows: TipRow[] = series.map((ser, i) => ({
-			swatch: SWATCH[i], label: single ? undefined : ser.right ? t("relay.chart.right_axis", { label: ser.label }) : ser.label,
+		const rows: TipRow[] = series.map((_, i) => ({
+			swatch: SWATCH[i], label: single ? undefined : seriesName(i),
 			value: valueText(i, c),
 			highlight: markHighlighted(c, i),
 		}));
@@ -266,14 +278,20 @@ function CartesianChart(props: Cartesian) {
 		return { tip: { heading: labels[c], rows, notes }, anchor };
 	};
 	const seriesName = (s: number) => (series[s].right ? t("relay.chart.right_axis", { label: series[s].label }) : series[s].label);
-	const announce = ({ c, s }: Mark) => join(labels[c], m > 1 ? seriesName(s) : undefined, valueText(s, c), position(c, n, locale));
+	// The visible label renders markdown; the live-region announcement is a
+	// plain-text a11y name, so its markers are stripped.
+	const announce = ({ c, s }: Mark) => join(
+		plain(labels[c]),
+		m > 1 ? (series[s].right ? t("relay.chart.right_axis", { label: plain(series[s].label) }) : plain(series[s].label)) : undefined,
+		plain(valueText(s, c)), position(c, n, locale),
+	);
 
 	const legend = m > 1 && <>{series.map((ser, i) => {
 		const on = seriesHighlighted(i);
 		return (
 			<LegendItem key={i} swatch={on ? HIGHLIGHT_SWATCH : SWATCH[i]} stroke={on ? HIGHLIGHT_STROKE : STROKE[i]} dashed={ser.right}
 				highlighted={on}
-				label={ser.right ? t("relay.chart.right_axis", { label: ser.label }) : ser.label}
+				label={seriesName(i)}
 				onEnter={() => setLegend(i)} onLeave={() => setLegend(null)} active={legendActive === null ? undefined : legendActive === i} />
 		);
 	})}</>;
@@ -345,7 +363,8 @@ function CartesianChart(props: Cartesian) {
  */
 export function useHorizontal(data: readonly (readonly [string, number])[], width: number) {
 	const n = data.length;
-	return n > 12 || data.some(([label]) => Array.from(axisLabel(label)).length > 12) || (width < NARROW_BELOW && n > 6);
+	// Rendered length: markup is syntax, not category text.
+	return n > 12 || data.some(([label]) => Array.from(inlinePlainText(axisLabel(label))).length > 12) || (width < NARROW_BELOW && n > 6);
 }
 
 function HorizontalBars({ value, tableId, width }: { value: CategoryChart; tableId: string; width: number }) {
@@ -356,7 +375,7 @@ function HorizontalBars({ value, tableId, width }: { value: CategoryChart; table
 	const n = data.length;
 	const highlightLabels = new Set(highlight ?? []);
 	const hasHighlight = highlightLabels.size > 0;
-	const labelW = Math.min(Math.round(width * 0.4), Math.max(28, ...data.map(([l]) => Math.ceil(measure(axisLabel(l))))) + 8);
+	const labelW = Math.min(Math.round(width * 0.4), Math.max(28, ...data.map(([l]) => Math.ceil(runsWidth(labelRuns(l), measure)))) + 8);
 	const plotW = Math.max(40, width - labelW - MARGIN.right);
 	// Value ticks: the §2 rule with the target taken from the plot WIDTH, one
 	// tick per ~96px, 3–6 — the spec gives no horizontal target, and this is
@@ -377,7 +396,7 @@ function HorizontalBars({ value, tableId, width }: { value: CategoryChart; table
 	return (
 		<div ref={probe} className="text-meta">
 			<ChartSurface title={title} tableId={tableId} width={width} height={height} plotBottom={rowsH} kind="bar" columns={n} rows={1}
-				hit={hit} tip={tip} announce={({ c }) => join(data[c][0], valueText(c), position(c, n, locale))}
+				hit={hit} tip={tip} announce={({ c }) => join(plain(data[c][0]), plain(valueText(c)), position(c, n, locale))}
 				header={<HeaderRow end={unit} />}>
 				{(active) => <>
 					{ticks.values.map((v, i) => <g key={i}>
@@ -390,7 +409,7 @@ function HorizontalBars({ value, tableId, width }: { value: CategoryChart; table
 							<text x={labelW - 8} y={rowY(c) + 8} dominantBaseline="central" textAnchor="end"
 								data-highlighted={hl ? "" : undefined}
 								className={`fill-ink-muted text-meta${hl ? ` ${HIGHLIGHT_LABEL}` : ""}`}>
-								{truncate(axisLabel(label), measure(axisLabel(label)), labelW - 8, measure)}
+								<InlineSvgRuns runs={truncateRuns(labelRuns(label), labelW - 8, measure)} />
 							</text>
 							{v !== 0 && <path d={barPath(rowY(c), 16, x(0), x(v), true)}
 								data-highlighted={hl ? "" : undefined}
@@ -422,7 +441,7 @@ function ScatterChart({ value, tableId, width }: { value: Scatter; tableId: stri
 	const plotH = plotHeight(width);
 	const yTicks = niceTicks(...valueDomain(data.map(([, v]) => v), "line"), tickTarget(plotH));
 	const yFormat = tickFormatter(locale, yTicks);
-	const left = gutter(yTicks.values.map(yFormat), measure);
+	const left = gutter(yTicks.values.map((v) => measure(yFormat(v))));
 	const plotW = Math.max(40, width - left - MARGIN.right);
 	const xTicks = niceTicks(...valueDomain(data.map(([v]) => v), "line"), tickTarget(plotW));
 	const xFormat = tickFormatter(locale, xTicks);
@@ -440,9 +459,11 @@ function ScatterChart({ value, tableId, width }: { value: Scatter; tableId: stri
 		return best;
 	};
 	const pointName = (i: number) => value.labels?.[i];
+	const axisLine = (label: string, value: number) =>
+		t("relay.chart.axis_value", { label, value: exactValue(locale, value) });
 	const lines = (i: number) => [
-		{ value: t("relay.chart.axis_value", { label: xLabel, value: exactValue(locale, data[i][0]) }), highlight: pointHighlighted(i) },
-		{ value: t("relay.chart.axis_value", { label: yLabel, value: exactValue(locale, data[i][1]) }), highlight: pointHighlighted(i) },
+		{ value: axisLine(xLabel, data[i][0]), highlight: pointHighlighted(i) },
+		{ value: axisLine(yLabel, data[i][1]), highlight: pointHighlighted(i) },
 	];
 	const tip = ({ c }: Mark) => {
 		const i = order[c];
@@ -466,12 +487,18 @@ function ScatterChart({ value, tableId, width }: { value: Scatter; tableId: stri
 	const clampY = (v: number) => Math.max(minY, Math.min(maxY, v));
 	const rows = Math.max(1, Math.ceil((maxY - minY) / CALLOUT_STEP));
 	const placed: { x0: number; x1: number; y: number }[] = [];
-	const callouts: { i: number; text: string; x: number; y: number; anchor: "start" | "end" }[] = [];
+	const callouts: { i: number; text: string; runs: InlineRun[]; x: number; y: number; anchor: "start" | "end" }[] = [];
 	order.forEach((i) => {
 		const name = pointName(i);
 		if (!name || !pointHighlighted(i)) return;
+		let runs = inlineRuns(name);
 		const px = x(data[i][0]);
-		const w = calloutMeasure(name);
+		// A highlighted name wider than the whole plot cannot fit anywhere inside
+		// the SVG: truncate its painted runs to the plot width first, so the box
+		// below always clamps inside [left, plotRight] and glyphs never clip off
+		// the right edge (D2, 390px phone).
+		if (runsWidth(runs, calloutMeasure) > plotW) runs = truncateRuns(runs, plotW, calloutMeasure);
+		const w = runsWidth(runs, calloutMeasure);
 		// Right of the point unless the name would leave the plot (the
 		// desktop's right-edge flip); the other side is the fallback when the
 		// preferred side has no free row.
@@ -503,13 +530,20 @@ function ScatterChart({ value, tableId, width }: { value: Scatter; tableId: stri
 		// 180px phone plot); this fallback only keeps the name inside the plot.
 		const chosen = spot ?? { anchor: sides[0], ...boxOf(sides[0]), y: y0 };
 		placed.push({ x0: chosen.x0, x1: chosen.x1, y: chosen.y });
-		callouts.push({ i, text: name, x: chosen.tx, y: chosen.y, anchor: chosen.anchor });
+		callouts.push({ i, text: runs.map((run) => run.text).join(""), runs, x: chosen.tx, y: chosen.y, anchor: chosen.anchor });
 	});
 	return (
 		<div ref={probe} className="text-meta">
 			<ChartSurface title={title} tableId={tableId} width={width} height={bottom + MARGIN.bottom} plotBottom={bottom} kind="scatter"
 				columns={data.length} rows={1} hit={hit} tip={tip}
-				announce={({ c }) => join(pointName(order[c]) ?? "", ...lines(order[c]).map((l) => l.value), position(c, data.length, locale))}
+				announce={({ c }) => {
+					const i = order[c];
+					return join(
+						plain(pointName(i) ?? ""),
+						plain(axisLine(xLabel, data[i][0])), plain(axisLine(yLabel, data[i][1])),
+						position(c, data.length, locale),
+					);
+				}}
 				header={<HeaderRow start={yLabel} end={xLabel} />}>
 				{(active) => <>
 					<YAxis ticks={yTicks} y={y} left={left} right={left + plotW} format={yFormat} />
@@ -526,7 +560,7 @@ function ScatterChart({ value, tableId, width }: { value: Scatter; tableId: stri
 					})}
 					{callouts.map((callout) => (
 						<text key={`callout-${callout.i}`} data-scatter-callout={callout.text} x={callout.x} y={callout.y} textAnchor={callout.anchor}
-							className={`fill-ink text-meta ${HIGHLIGHT_LABEL} pointer-events-none`}>{callout.text}</text>
+							className={`fill-ink text-meta ${HIGHLIGHT_LABEL} pointer-events-none`}><InlineSvgRuns runs={callout.runs} /></text>
 					))}
 				</>}
 			</ChartSurface>
@@ -598,6 +632,10 @@ function DonutChart({ value, tableId, width }: { value: CategoryChart; tableId: 
 	const labelOf = (i: number) => (slices[i].source === -1
 		? t("relay.chart.other", { count: new Intl.NumberFormat(locale).format(slices[i].folded!.length) })
 		: slices[i].label);
+	// Painted runs of a slice label: author labels are inline Markdown, the
+	// folded "Other (n)" is localized chrome and stays plain text.
+	const labelRunsOf = (i: number): InlineRun[] =>
+		slices[i].source === -1 ? [{ text: labelOf(i) }] : inlineRuns(labelOf(i));
 	const fill = (i: number) => (sliceHighlighted(i) ? HIGHLIGHT_FILL : slices[i].source === -1 ? OTHER_FILL : FILL[i]);
 	const swatch = (i: number) => (sliceHighlighted(i) ? HIGHLIGHT_SWATCH : slices[i].source === -1 ? OTHER_SWATCH : SWATCH[i]);
 	const fraction = (i: number) => slices[i].value / total;
@@ -670,20 +708,23 @@ function DonutChart({ value, tableId, width }: { value: CategoryChart; tableId: 
 	const alsoParts = t("relay.chart.also", { items: "\u0000" }).split("\u0000");
 
 	const readout = (active: Mark | null) => {
-		const lines = active
-			? [labelOf(active.c), valueText(active.c), pct(active.c)]
-			: [t("relay.chart.total"), withUnit(exactSum(locale, data.map(([, v]) => v)), unit)];
+		// The composed value carries the authored unit (`100 \`kg\``), so it is
+		// parsed into painted runs like every other label; only the localized
+		// chrome ("Total") and the percent stay plain text runs.
+		const lines: InlineRun[][] = active
+			? [labelRunsOf(active.c), inlineRuns(valueText(active.c)), [{ text: pct(active.c) }]]
+			: [[{ text: t("relay.chart.total") }], inlineRuns(withUnit(exactSum(locale, data.map(([, v]) => v)), unit))];
 		const maxW = r * 1.6;
 		const start = cy - ((lines.length - 1) * 16) / 2;
 		const activeHighlighted = active ? sliceHighlighted(active.c) : false;
 		return lines.map((line, k) => (
 			<text key={k} x={cx} y={start + k * 16} textAnchor="middle" dominantBaseline="central"
 				className={`text-meta tabular-nums ${k === 1 ? "fill-ink font-semibold" : k === 0 && activeHighlighted ? `fill-ink ${HIGHLIGHT_LABEL}` : "fill-ink-muted"}`}>
-				{truncate(line, measure(line), maxW, measure)}
+				<InlineSvgRuns runs={truncateRuns(line, maxW, measure)} />
 			</text>
 		));
 	};
-	const announce = ({ c }: Mark) => join(labelOf(c), valueText(c), pct(c), position(c, slices.length, locale));
+	const announce = ({ c }: Mark) => join(plain(labelOf(c)), plain(valueText(c)), pct(c), position(c, slices.length, locale));
 
 	return (
 		<div ref={probe} className="text-meta">
@@ -703,7 +744,7 @@ function DonutChart({ value, tableId, width }: { value: CategoryChart; tableId: 
 										className={`flex min-w-0 cursor-pointer items-center gap-1.5 py-1 ${dim((Boolean(active) && active?.c !== i) || (hasHighlight && !hl))}`}
 										onPointerEnter={(e) => mouseOnly(e, () => hover({ c: i, s: 0 }))} onPointerLeave={() => hover(null)} onClick={() => toggle({ c: i, s: 0 })}>
 										<span aria-hidden="true" className={`size-2.5 shrink-0 rounded-[2px] ${swatch(i)}`} />
-										<span className={`min-w-0 truncate text-ink${hl ? ` ${HIGHLIGHT_LABEL}` : ""}`}><bdi>{labelOf(i)}</bdi></span>
+										<span className={`min-w-0 truncate text-ink${hl ? ` ${HIGHLIGHT_LABEL}` : ""}`}><bdi>{slices[i].source === -1 ? labelOf(i) : <InlineMarkdown text={labelOf(i)} />}</bdi></span>
 										<span className="ms-auto text-ink-muted tabular-nums">{pct(i)}</span>
 									</div>
 								);
@@ -718,7 +759,7 @@ function DonutChart({ value, tableId, width }: { value: CategoryChart; tableId: 
 									className={`cursor-pointer py-[5px]${sliceHighlighted(i) ? ` ${HIGHLIGHT_LABEL}` : ""}`}
 									onPointerEnter={(e) => mouseOnly(e, () => hover({ c: i, s: 0 }))} onPointerLeave={() => hover(null)}
 									onClick={() => toggle({ c: i, s: 0 })}>
-									<bdi>{labelOf(i)}</bdi> {pct(i)}{k < small.length - 1 ? ", " : ""}
+									<bdi>{slices[i].source === -1 ? labelOf(i) : <InlineMarkdown text={labelOf(i)} />}</bdi> {pct(i)}{k < small.length - 1 ? ", " : ""}
 								</span>
 							))}
 							{alsoParts[1]}
@@ -753,14 +794,14 @@ function DonutChart({ value, tableId, width }: { value: CategoryChart; tableId: 
 						const tx = ex + (right ? 12 : -12);
 						const room = right ? width - tx - 4 : tx - 4;
 						const pctText = pct(i);
-						const label = truncate(labelOf(i), measure(labelOf(i)), room - measure(pctText) - 8, measure);
+						const label = truncateRuns(labelRunsOf(i), room - measure(pctText) - 8, measure);
 						const hl = sliceHighlighted(i);
 						return <g key={`l${i}`} data-highlighted={hl ? "" : undefined}
 							className={dim((Boolean(active) && active?.c !== i) || (hasHighlight && !hl))}
 							onPointerEnter={() => hover({ c: i, s: 0 })}>
 							<polyline points={`${sx},${sy} ${ex},${ly} ${tx},${ly}`} strokeWidth={1} strokeOpacity={0.6} className="fill-none stroke-ink-muted" />
 							<text x={tx + (right ? 4 : -4)} y={ly} dominantBaseline="central" textAnchor={right ? "start" : "end"} className="text-meta">
-								<tspan className={`fill-ink${hl ? ` ${HIGHLIGHT_LABEL}` : ""}`}>{label}</tspan><tspan className="fill-ink-muted" dx={6}>{pctText}</tspan>
+								<tspan className={`fill-ink${hl ? ` ${HIGHLIGHT_LABEL}` : ""}`}><InlineSvgRuns runs={label} /></tspan><tspan className="fill-ink-muted" dx={6}>{pctText}</tspan>
 							</text>
 						</g>;
 					})}
@@ -777,6 +818,10 @@ function HeatmapChart({ value, tableId, width }: { value: Heatmap; tableId: stri
 	const { uiLocale: locale } = useLocaleSnapshot();
 	const probe = useRef<HTMLDivElement>(null);
 	const measure = useMeasure(probe, width);
+	// Highlighted rows paint font-semibold (HIGHLIGHT_LABEL), so their gutter and
+	// truncation measure in that same 600 face — otherwise a highlighted row
+	// that owns the gutter overruns the SVG edge by the semibold extra advance.
+	const highlightMeasure = useMeasure(probe, width, HIGHLIGHT_WEIGHT);
 	const hatch = `lo-hatch-${useId().replace(/[^a-zA-Z0-9]/g, "")}`;
 	const { columns, rowLabels, rows, unit, title, highlight } = value;
 	const highlightLabels = new Set(highlight ?? []);
@@ -788,7 +833,9 @@ function HeatmapChart({ value, tableId, width }: { value: Heatmap; tableId: stri
 	const lo = numbers.length ? Math.min(...numbers) : 0;
 	const hi = numbers.length ? Math.max(...numbers) : 0;
 	const rowH = width >= NARROW_BELOW ? 28 : 24;
-	const left = Math.min(Math.round(width * 0.4), gutter(rowLabels.map(axisLabel), measure));
+	const rowRuns = rowLabels.map(labelRuns);
+	const rowMeasure = (s: number) => (rowHighlighted(s) ? highlightMeasure : measure);
+	const left = Math.min(Math.round(width * 0.4), gutter(rowRuns.map((runs, s) => runsWidth(runs, rowMeasure(s)))));
 	const cellW = Math.max(4, (width - left) / columns.length);
 	const gridH = rows.length * rowH;
 	const height = gridH + MARGIN.bottom;
@@ -819,9 +866,9 @@ function HeatmapChart({ value, tableId, width }: { value: Heatmap; tableId: stri
 	});
 	const legend = numbers.length > 0 && (
 		<span className="ms-auto inline-flex items-center gap-2 tabular-nums">
-			<bdi>{withUnit(exactValue(locale, lo), unit)}</bdi>
+			<bdi><InlineMarkdown text={withUnit(exactValue(locale, lo), unit)} /></bdi>
 			<span aria-hidden="true" className="inline-block h-2 w-30 rounded-full" style={{ backgroundImage: `linear-gradient(to right, ${mix(FLOOR)}, ${mix(100)})` }} />
-			<bdi>{withUnit(exactValue(locale, hi), unit)}</bdi>
+			<bdi><InlineMarkdown text={withUnit(exactValue(locale, hi), unit)} /></bdi>
 		</span>
 	);
 	const xs = columns.map((_, c) => left + cellW * (c + 0.5));
@@ -829,7 +876,7 @@ function HeatmapChart({ value, tableId, width }: { value: Heatmap; tableId: stri
 		<div ref={probe} className="text-meta">
 			<ChartSurface title={title} tableId={tableId} width={width} height={height} plotBottom={gridH} kind="heatmap" columns={columns.length} rows={rows.length}
 				hit={hit} tip={tip}
-				announce={({ c, s }) => join(rowLabels[s], columns[c], cellText(c, s), position(s * columns.length + c, rows.length * columns.length, locale))}
+				announce={({ c, s }) => join(plain(rowLabels[s]), plain(columns[c]), plain(cellText(c, s)), position(s * columns.length + c, rows.length * columns.length, locale))}
 				header={<HeaderRow>{legend}</HeaderRow>}>
 				{(active) => <>
 					<defs>
@@ -837,13 +884,13 @@ function HeatmapChart({ value, tableId, width }: { value: Heatmap; tableId: stri
 							<line x1={0} y1={0} x2={0} y2={4} strokeWidth={1} className="stroke-hairline-strong" />
 						</pattern>
 					</defs>
-					{rowLabels.map((label, s) => {
+					{rowLabels.map((_, s) => {
 						const hl = rowHighlighted(s);
 						return (
 							<text key={s} x={left - 8} y={s * rowH + rowH / 2} textAnchor="end" dominantBaseline="central"
 								data-highlighted={hl ? "" : undefined}
 								className={`${hl ? "fill-ink" : "fill-ink-muted"} text-meta${hl ? ` ${HIGHLIGHT_LABEL}` : ""}`}>
-								{truncate(axisLabel(label), measure(axisLabel(label)), left - 8, measure)}
+								<InlineSvgRuns runs={truncateRuns(rowRuns[s], left - 8, rowMeasure(s))} />
 							</text>
 						);
 					})}

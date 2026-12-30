@@ -3,7 +3,7 @@ import { ChecklistContext, checklistMarkers, type ChecklistMarker } from "../che
 import type { AssistantPart, ComputerSetupCard, InlineUi } from "../inline-ui-parts";
 import { messageRuntime } from "../store";
 import { CategoryPlot, HeatmapPlot, ScatterPlot, SeriesPlot } from "./inline-ui-charts";
-import { Markdown } from "./markdown";
+import { InlineMarkdown, Markdown } from "./markdown";
 import { InlineImageGrid } from "./inline-image-grid";
 import { InlineTimeline } from "./inline-timeline";
 import { ReplyPanel, replyKey } from "./inline-replies";
@@ -17,7 +17,7 @@ function SortGlyph({ state }: { state: "asc" | "desc" | "none" }) {
 		: state === "desc" ? "M6 2.5V9M6 9 3 6M6 9l3-3"
 			: "M4 3 1.75 5.25M4 3l2.25 2.25M4 3v6.5M8 9l-2.25-2.25M8 9l2.25-2.25M8 9V2.5";
 	return (
-		<svg aria-hidden="true" viewBox="0 0 12 12" className={`size-3 shrink-0 ${state === "none" ? "text-ink-dim" : ""}`}>
+		<svg aria-hidden="true" viewBox="0 0 12 12" className={`mt-[0.2em] size-3 shrink-0 ${state === "none" ? "text-ink-dim" : ""}`}>
 			<path d={d} className="fill-none stroke-current" strokeWidth={1.5} strokeLinecap="round" strokeLinejoin="round" />
 		</svg>
 	);
@@ -103,7 +103,7 @@ function Preview({ title, columns, rows, highlight }: {
 		<div className="min-w-0 rounded-md bg-surface text-body-sm text-ink" data-inline-grid="">
 			<div className="flex items-center gap-1 px-2 pt-1">
 				<span id={captionId} className="min-w-0 text-start font-medium wrap-anywhere">
-					<bdi>{title}</bdi>
+					<bdi><InlineMarkdown text={title} /></bdi>
 				</span>
 				<span className="ms-auto flex shrink-0 items-center">
 					{/* "Clear search" appears only while a query is active and
@@ -180,11 +180,16 @@ function Preview({ title, columns, rows, highlight }: {
 									<th key={i} scope="col" aria-sort={sort?.col === i ? (sort.desc ? "descending" : "ascending") : "none"} className={`${cellClass} font-medium ${numeric[i] ? "text-end" : "text-start"}`}>
 										<button
 											type="button"
-											className={`flex min-h-11 w-full items-center gap-1 font-medium hover:text-ink focus-visible:outline-accent ${numeric[i] ? "justify-end" : "justify-start"}`}
+											className={`flex min-h-11 w-full items-center font-medium hover:text-ink focus-visible:outline-accent ${numeric[i] ? "justify-end" : "justify-start"}`}
 											onClick={() => setSort((prev) => (prev?.col === i ? (prev.desc ? null : { col: i, desc: true }) : { col: i, desc: false }))}
 										>
-											<bdi>{label}</bdi>
-											<SortGlyph state={sort?.col === i ? (sort.desc ? "desc" : "asc") : "none"} />
+											{/* The glyph aligns to the FIRST line of a wrapped header (D5), and the
+											    label sits inside a button, so link syntax paints as styled text
+											    instead of a nested anchor (D3). */}
+											<span className="inline-flex min-w-0 max-w-full items-start gap-1">
+												<bdi className="min-w-0"><InlineMarkdown text={label} links={false} /></bdi>
+												<SortGlyph state={sort?.col === i ? (sort.desc ? "desc" : "asc") : "none"} />
+											</span>
 										</button>
 									</th>
 								))}
@@ -206,7 +211,10 @@ function Preview({ title, columns, rows, highlight }: {
 								<tr key={i} data-highlighted={hl ? "" : undefined} className={`border-t border-hairline ${hl ? "bg-accent-wash font-semibold text-ink" : ""}`}>
 									{row.map((cell, j) => (
 										<td key={j} className={`${cellClass} ${numeric[j] ? "text-end tabular-nums" : "text-start"} ${j === 0 ? (hl ? "font-semibold text-ink" : "font-medium") : ""}`}>
-											<bdi>{cell}</bdi>
+											{/* Row cells are inline Markdown like transcript table cells; the
+											    sort, filter, highlight and copy paths above/below keep the
+											    author's raw strings. */}
+											<bdi>{cell === null ? null : <InlineMarkdown text={String(cell)} />}</bdi>
 										</td>
 									))}
 								</tr>
@@ -241,7 +249,7 @@ function ComputerSetupNotice({ value }: { value: ComputerSetupCard }) {
 					id={titleId}
 					className="min-w-0 flex-1 text-body font-medium [unicode-bidi:isolate]"
 				>
-					{value.title}
+					<InlineMarkdown text={value.title} links={false} />
 				</span>
 				<span aria-hidden className="text-ink-muted">{collapsed ? "▾" : "▴"}</span>
 			</button>
@@ -249,7 +257,7 @@ function ComputerSetupNotice({ value }: { value: ComputerSetupCard }) {
 				<>
 					{value.description?.trim() && (
 						<span className="text-ink-muted [unicode-bidi:isolate]">
-							{value.description.trim()}
+							<InlineMarkdown text={value.description.trim()} />
 						</span>
 					)}
 					<div className="flex flex-wrap items-center gap-2 text-meta text-ink-muted">

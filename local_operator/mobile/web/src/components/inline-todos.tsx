@@ -5,6 +5,7 @@ import { projectTurnTodos, todoPreview } from "../lib/inline-todos";
 import { messageRuntime, useLocaleSnapshot } from "../store";
 import type { TodoItem, TodoPhase, TranscriptEntry } from "../types";
 import { InlineChevron } from "./condense-rows";
+import { InlineMarkdown } from "./markdown";
 import { Spinner } from "./spinner";
 
 const statusKeys = {
@@ -64,10 +65,10 @@ function Step({ item, focus, running, reveal, onPress }: {
 				</span>
 				<span id={id} className={cn("min-w-0 flex-1", open ? "whitespace-pre-wrap [overflow-wrap:anywhere]" : "truncate")}>
 					<span className="sr-only">{messageRuntime.t(statusKeys[state])} </span>
-					<bdi className={status === "dropped" ? "line-through" : undefined}>{item.text}</bdi>
+					<bdi className={status === "dropped" ? "line-through" : undefined}><InlineMarkdown text={item.text} /></bdi>
 					{status === "blocked" && item.reason && (
 						<span className={cn("text-ink-muted", open && "block")}>
-							{!open && " — "}<bdi>{item.reason}</bdi>
+							{!open && " — "}<bdi><InlineMarkdown text={item.reason} /></bdi>
 						</span>
 					)}
 				</span>
@@ -148,7 +149,7 @@ function InlineTodos({ phases, live, running, open, onPress, onStepPress }: {
 						if (!rows.length) return null;
 						return <div key={`${index}:${phase.name}`}>
 							{!preview && phase.name !== "Todos" && (
-								<div className="py-1 text-meta font-medium text-ink-muted [overflow-wrap:anywhere]"><bdi>{phase.name}</bdi></div>
+								<div className="py-1 text-meta font-medium text-ink-muted [overflow-wrap:anywhere]"><bdi><InlineMarkdown text={phase.name} /></bdi></div>
 							)}
 							<ul>{rows}</ul>
 						</div>;
