@@ -13070,6 +13070,10 @@ class DesktopSessions:
         #: The sidebar head ids last listed, remembered while no desktop feed
         #: is attached (see :meth:`note_listed_sessions`).
         self._listed_ids: tuple[str, ...] = ()
+        #: Whether ``_listed_ids`` came from a COMPLETE head request. A partial
+        #: page remembered before the feed attaches must activate as partial so
+        #: it never overwrites a larger persisted head.
+        self._listed_ids_complete: bool = True
         #: Last persisted sidebar-head ids this pool wrote (or read), so repeated
         #: unchanged list polls do no file I/O.
         self._persisted_listed_ids: tuple[str, ...] | None = None
@@ -16379,8 +16383,14 @@ class DesktopSessions:
             clean.append(raw)
             if len(clean) >= WARM_FACADE_CANDIDATE_LIMIT:
                 break
-        if complete or len(clean) > len(self._listed_ids):
+        if complete:
             self._listed_ids = tuple(clean)
+            self._listed_ids_complete = True
+        elif len(clean) > len(self._listed_ids):
+            # A partial page only fills a shorter/empty remembered head and
+            # stays marked partial so activation cannot persist it as complete.
+            self._listed_ids = tuple(clean)
+            self._listed_ids_complete = False
         self._remember_listed_facade_ids(clean, complete=complete)
 
     def seed_listed_facade_prewarm(self, session_ids: Sequence[str]) -> None:
@@ -16424,9 +16434,11 @@ class DesktopSessions:
     def activate_listed_facade_prewarm(self) -> None:
         """Queue the remembered sidebar head now that a desktop feed exists."""
         listed = self._listed_ids
+        complete = self._listed_ids_complete
         self._listed_ids = ()
+        self._listed_ids_complete = True
         if listed:
-            self.schedule_facade_prewarm(listed)
+            self.schedule_facade_prewarm(listed, complete=complete)
 
     def schedule_facade_prewarm(
         self,
@@ -17779,6 +17791,7 @@ class DesktopSessions:
         self._prewarm_reasons.clear()
         self._cold_open_focus.clear()
         self._listed_ids = ()
+        self._listed_ids_complete = True
         self._warm_facades.clear()
         self._warm_priorities.clear()
         self._warm_focus_at.clear()

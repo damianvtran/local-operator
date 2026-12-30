@@ -539,6 +539,53 @@ async def test_a_partial_limit_request_does_not_shrink_the_persisted_listed_head
         await pool.close()
 
 
+async def test_a_partial_page_activated_by_the_feed_does_not_shrink_the_persisted_head(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A ?limit=1 page remembered before the feed must not persist on activate."""
+    monkeypatch.setattr(module, "WARM_FACADE_DELAY_S", 60.0)
+    seeder = module.DesktopSessions(tmp_path)
+    ids = [await seeder.create(str(tmp_path)) for _ in range(5)]
+    seeder.note_listed_sessions(ids)
+    await seeder.close()
+    full = module.read_persisted_listed_facade_ids(tmp_path)
+    assert len(full) == 5
+
+    app = SimpleNamespace(
+        state=SimpleNamespace(config_manager=SimpleNamespace(config_dir=tmp_path), executors=None)
+    )
+    assert routes.arm_boot_listed_facade_prewarm(app) == 5
+    pool = app.state.desktop_sessions
+    assert isinstance(pool, module.DesktopSessions)
+    try:
+        state = SimpleNamespace(
+            config_manager=SimpleNamespace(config_dir=tmp_path), desktop_sessions=pool
+        )
+        request = SimpleNamespace(app=SimpleNamespace(state=state))
+        await routes.list_sessions(
+            cast(Any, request),
+            limit=1,
+            include_archived=False,
+            include_temporary=False,
+            include_peers=False,
+            scope_kind="",
+            scope_name="",
+            cursor="",
+            sort="",
+            with_counts=False,
+            workspace_rest_id=[],
+        )
+        assert len(pool._listed_ids) == 1, "the partial page was remembered"
+        assert pool._listed_ids_complete is False
+
+        # The desktop feed attaching is the documented activation point; the
+        # partial remembered head must not overwrite the five persisted ids.
+        pool.activate_listed_facade_prewarm()
+        assert module.read_persisted_listed_facade_ids(tmp_path) == full
+    finally:
+        await pool.close()
+
+
 async def test_desktop_events_route_activates_remembered_listed_prewarm(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
