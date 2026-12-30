@@ -13458,6 +13458,20 @@ class DesktopSessions:
         #: facade that just went idle is worth rebuilding ahead of the next
         #: click (a recently viewed conversation is the likeliest switch-back).
         self._recent_views: OrderedDict[str, float] = OrderedDict()
+        #: The session the UI's interactive ``/events`` stream last OPENED
+        #: (``note_view_open``): what is actually in view. Distinct from
+        #: ``_recent_views``, which is also stamped when a stream ENDS and so
+        #: records sessions the user already left. The warm queue keeps this id
+        #: sticky: warmed ahead of the list, never demoted by the focus cap/TTL,
+        #: and never a victim of a cap eviction.
+        self._viewed_session: str | None = None
+        #: Cap-evicted warm ids and when they were evicted. A facade dropped at
+        #: the cap may fill a later VACANCY but may not evict another facade
+        #: for ``WARM_FACADE_FOCUS_TTL_S``: a facade that just lost its slot
+        #: must not immediately take one back, or two candidate orders
+        #: ping-pong the same ids (measured live: one warm + one cap evict every
+        #: 10-30 s, the same two ids alternating for minutes).
+        self._warm_evicted_at: OrderedDict[str, float] = OrderedDict()
         #: Pending prewarm session ids, most likely next open first.
         self._prewarm_candidates: list[str] = []
         #: Candidate ids queued by a user action (last-viewed / cold-click
@@ -16780,6 +16794,22 @@ class DesktopSessions:
         while len(self._recent_views) > 64:
             self._recent_views.popitem(last=False)
 
+    def note_view_open(self, session_id: str) -> None:
+        """Record ``session_id`` as the conversation the UI has OPEN.
+
+        Distinct from :meth:`note_viewed`, which is also stamped when a stream
+        ENDS (the after-detach warm window needs that): a stream ending names a
+        session the user has already moved away from, and treating that as the
+        view is how a warm pass came to read ``reason=last-viewed`` for a
+        session that was not the one on screen while another was open. Only an
+        actual ``/events`` open reaches this, so this id is what the warm queue
+        follows: warmed ahead of the sidebar list and never evicted by a list
+        pass. Loop-only, no lock and no await.
+        """
+        if self._closed or not SESSION_ID.fullmatch(session_id):
+            return
+        self._viewed_session = session_id
+
     def note_facade_cold_open(self, session_id: str) -> None:
         """Record that a click on ``session_id`` paid the cold facade build.
 
@@ -16804,6 +16834,9 @@ class DesktopSessions:
         self._warm_focus_at.pop(session_id, None)
         self._recent_views.pop(session_id, None)
         self._cold_open_focus.pop(session_id, None)
+        self._warm_evicted_at.pop(session_id, None)
+        if self._viewed_session == session_id:
+            self._viewed_session = None
         self._prewarm_reasons.pop(session_id, None)
         self._prewarm_focus_ids.discard(session_id)
         self._prewarm_candidates = [sid for sid in self._prewarm_candidates if sid != session_id]
@@ -16901,6 +16934,7 @@ class DesktopSessions:
             recent_views = self._recent_views.copy()
             cold_open_focus = self._cold_open_focus.copy()
             listed_ids = self._listed_ids
+            viewed_session = self._viewed_session
         except RuntimeError:
             # Caught only on an impossible CPython copy race; an empty handoff
             # is better than a failed move (the caller's fallback still warms).
@@ -16918,6 +16952,9 @@ class DesktopSessions:
             and bridge.users > 0
             and not bridge._closing
         ]
+        # The conversation the UI last opened leads even when another session's
+        # stream ended later (which `_recent_views` records as the newest view).
+        add(viewed_session)
         held_set = set(held)
         for sid in reversed(recent_views):
             if sid in held_set:
@@ -17118,13 +17155,47 @@ class DesktopSessions:
             return
         self._prewarm_task = loop.create_task(self._run_facade_prewarm())
 
-    def _drop_warm_facade(self, session_id: str) -> None:
-        """Drop one warm entry and dispose its facade without closing its bridge."""
+    def _drop_warm_facade(self, session_id: str, *, evicted: bool = False) -> None:
+        """Drop one warm entry and dispose its facade without closing its bridge.
+
+        ``evicted`` marks a CAP eviction (room was made for another facade):
+        the id is remembered so a list candidate cannot immediately re-warm it
+        by evicting another facade (see ``_recently_evicted``). Consumed,
+        invalidated or forgotten entries pass the default and are not marked.
+        """
         bridge = self._warm_facades.pop(session_id, None)
         self._warm_priorities.pop(session_id, None)
         self._warm_focus_at.pop(session_id, None)
+        if evicted and bridge is not None:
+            self._note_warm_evicted(session_id)
         if bridge is not None:
             self._discard_warm_bridge(bridge)
+
+    def _note_warm_evicted(self, session_id: str) -> None:
+        """Remember a cap-evicted facade for the queue's recency window."""
+        self._warm_evicted_at[session_id] = time.monotonic()
+        self._warm_evicted_at.move_to_end(session_id)
+        while len(self._warm_evicted_at) > WARM_FACADE_CANDIDATE_LIMIT * 4:
+            self._warm_evicted_at.popitem(last=False)
+
+    def _recently_evicted(self, session_id: str) -> bool:
+        """Whether ``session_id`` was cap-evicted within the recency window.
+
+        The window is the queue's existing recency guard
+        (``WARM_FACADE_FOCUS_TTL_S``, the same time a focus entry keeps its
+        protection). Inside it a list candidate may fill a VACANCY but may
+        not evict another facade: a facade that just lost its slot to another
+        candidate order must not take a slot back straight away, which is the
+        ping-pong two list orders produced live (one warm + one cap evict
+        every 10-30 s on the same two ids).
+        """
+        stamped = self._warm_evicted_at.get(session_id)
+        if stamped is None:
+            return False
+        if (time.monotonic() - stamped) <= WARM_FACADE_FOCUS_TTL_S:
+            return True
+        self._warm_evicted_at.pop(session_id, None)
+        return False
 
     def _mark_warm_focus(self, session_id: str) -> None:
         """Mark a warm entry focus-protected, capped and timestamped.
@@ -17143,13 +17214,22 @@ class DesktopSessions:
         if len(focus) <= WARM_FACADE_FOCUS_LIMIT:
             return
         order = {sid: index for index, sid in enumerate(self._warm_facades)}
-        focus.sort(key=lambda sid: (self._warm_focus_at.get(sid, 0.0), order.get(sid, 0)))
+        # The viewed session sorts last so it is never in the demoted prefix.
+        focus.sort(
+            key=lambda sid: (
+                sid == self._viewed_session,
+                self._warm_focus_at.get(sid, 0.0),
+                order.get(sid, 0),
+            )
+        )
         for sid in focus[: len(focus) - WARM_FACADE_FOCUS_LIMIT]:
             self._warm_priorities[sid] = 1
             self._warm_focus_at.pop(sid, None)
 
     def _effective_warm_priority(self, session_id: str) -> int:
         """Current priority of a warm entry, demoting an expired focus entry."""
+        if session_id == self._viewed_session:
+            return 0  # the open conversation is never demoted
         prio = self._warm_priorities.get(session_id, 1)
         if prio != 0:
             return prio
@@ -17164,39 +17244,37 @@ class DesktopSessions:
         """Pick the warm entry a new candidate at ``current_prio`` may replace.
 
         Priority is 0 for user-action FOCUS candidates (last-viewed / cold
-        click) and 1 for sidebar-list candidates. Protected are warm entries
-        already ranked in this queue pass at the same or higher priority (0 is
-        higher); everything else is evictable, worst first: stale entries no
-        longer queued, then queued entries farthest down the queue, then
-        lower-priority entries ranked earlier in this pass. Ties take the
-        oldest warm entry. ``None`` means the LRU is full of higher-or-equal
-        priority entries and this candidate must NOT displace them.
+        click) and 1 for sidebar-list candidates. The session the UI has OPEN
+        (``_viewed_session``) is NEVER a victim. An entry settled in this pass
+        (``ranked``: already warm or built here) is never a victim either, at
+        ANY priority: a pass bounds its warm set to the LRU's capacity and
+        never evicts a facade it just warmed. Everything else is evictable,
+        worst first: stale entries no longer queued, then queued entries
+        farthest down the queue, then lower-priority entries. Ties take the
+        oldest warm entry. ``None`` means the LRU is full of entries this
+        candidate may not displace.
         """
         remaining = {sid: index for index, sid in enumerate(self._prewarm_candidates)}
         victim: str | None = None
         worst_key: tuple[int, int, int, int] | None = None
         for order, sid in enumerate(self._warm_facades):
+            if sid == self._viewed_session:
+                continue  # sticky: the conversation the UI has open
             if sid in ranked:
-                # THE PRIORITY IT WAS REQUESTED AT IN THIS PASS, not the
-                # trimmed/demoted effective priority: ``_mark_warm_focus`` caps
-                # focus protection to half the LRU and demotes the earliest
-                # built entries, and reading that trim here let a later
-                # same-priority candidate evict the batch's own HEAD (a >8-id
-                # handoff kept only its tail). 'Strictly lower priority'
-                # compares what each candidate asked for.
-                prio = ranked[sid]
-                if prio <= current_prio:
-                    continue
-                key = (0, 1 - prio, 0, -order)
+                # Settled in THIS pass (already warm or built here): never a
+                # victim here. ``_mark_warm_focus`` caps/trims focus entries
+                # mid-batch, so reading priority alone let a later candidate
+                # evict the batch's own head; and a higher-priority candidate
+                # arriving mid-pass could evict what the pass just warmed.
+                continue
+            prio = self._effective_warm_priority(sid)
+            if prio < current_prio:
+                continue  # a protected focus entry is never evicted by a list head
+            index = remaining.get(sid)
+            if index is None:
+                key = (2, 1 - prio, 0, -order)
             else:
-                prio = self._effective_warm_priority(sid)
-                if prio < current_prio:
-                    continue  # a protected focus entry is never evicted by a list head
-                index = remaining.get(sid)
-                if index is None:
-                    key = (2, 1 - prio, 0, -order)
-                else:
-                    key = (1, 1 - prio, index, -order)
+                key = (1, 1 - prio, index, -order)
             if worst_key is None or key > worst_key:
                 worst_key = key
                 victim = sid
@@ -17238,10 +17316,18 @@ class DesktopSessions:
             while self._prewarm_candidates:
                 if self._closed or self.retiring_probe():
                     return
-                session_id = self._prewarm_candidates.pop(0)
+                # THE VIEWED SESSION FIRST: the conversation the UI has open is
+                # the likeliest next warm and is preferred ahead of list order.
+                viewed = self._viewed_session
+                if viewed is not None and viewed in self._prewarm_candidates:
+                    session_id = self._prewarm_candidates.pop(
+                        self._prewarm_candidates.index(viewed)
+                    )
+                else:
+                    session_id = self._prewarm_candidates.pop(0)
                 reason = self._prewarm_reasons.pop(session_id, "list")
                 is_handoff = reason in ("handoff", "handoff-tail")
-                is_focus = session_id in self._prewarm_focus_ids
+                is_focus = session_id in self._prewarm_focus_ids or session_id == viewed
                 self._prewarm_focus_ids.discard(session_id)
                 prio = 0 if is_focus else 1
                 self._prune_warm_facades()
@@ -17275,6 +17361,18 @@ class DesktopSessions:
                     continue
                 victim: str | None = None
                 if len(self._warm_facades) >= WARM_FACADE_LIMIT:
+                    if prio != 0 and self._recently_evicted(session_id):
+                        # A facade this queue evicted at the cap may fill a
+                        # VACANCY (the LRU is full here, so this is not one) but
+                        # never evict another facade within the recency window:
+                        # re-warming it here is the ping-pong itself.
+                        logger.debug(
+                            "[facade-prewarm] decision=skip reason=evicted session=%s",
+                            session_id,
+                        )
+                        skipped += 1
+                        note_handoff(is_handoff, ok=False)
+                        continue
                     victim = self._select_warm_victim(ranked, prio)
                     if victim is None:
                         logger.debug(
@@ -17283,6 +17381,28 @@ class DesktopSessions:
                         )
                         skipped += 1
                         note_handoff(is_handoff, ok=False)
+                        if (
+                            prio == 0
+                            and ranked
+                            and any(
+                                self._effective_warm_priority(sid) > 0 for sid in self._warm_facades
+                            )
+                        ):
+                            # A user-action candidate blocked ONLY by facades
+                            # this pass just settled: keep it (and only it)
+                            # queued for the NEXT pass instead of evicting what
+                            # this pass just warmed. The next pass starts with an
+                            # empty ``ranked`` and can replace the list-priority
+                            # entry this one could not.
+                            self._prewarm_candidates = [session_id] + [
+                                sid
+                                for sid in self._prewarm_candidates
+                                if sid in self._prewarm_focus_ids
+                            ]
+                            self._prewarm_reasons[session_id] = reason
+                            if is_focus:
+                                self._prewarm_focus_ids.add(session_id)
+                            break
                         continue
                 victim_was_warm = victim is not None and victim in self._warm_facades
                 built_at = time.monotonic()
@@ -17499,7 +17619,7 @@ class DesktopSessions:
             self._warm_facades.move_to_end(session_id)
         else:
             if replace is not None and replace != session_id:
-                self._drop_warm_facade(replace)
+                self._drop_warm_facade(replace, evicted=True)
             while len(self._warm_facades) >= WARM_FACADE_LIMIT:
                 # Queue registrations pass the priority-selected victim; direct
                 # callers fall back to the lowest-priority/oldest entry.
@@ -17507,11 +17627,12 @@ class DesktopSessions:
                 if victim is None:
                     self._drop_oldest_warm_facade()
                 else:
-                    self._drop_warm_facade(victim)
+                    self._drop_warm_facade(victim, evicted=True)
                 if len(self._warm_facades) >= WARM_FACADE_LIMIT:
                     return False
             self._warm_facades[session_id] = bridge
         self._warm_priorities.setdefault(session_id, 1)
+        self._warm_evicted_at.pop(session_id, None)
         bridge.touched = time.monotonic()
         return True
 
@@ -17532,11 +17653,17 @@ class DesktopSessions:
                 self._warm_focus_at.pop(sid, None)
 
     def _drop_oldest_warm_facade(self) -> None:
+        """Drop the oldest warm entry, never the viewed session if another exists."""
         if not self._warm_facades:
             return
-        sid, bridge = self._warm_facades.popitem(last=False)
+        sid = next(
+            (key for key in self._warm_facades if key != self._viewed_session),
+            next(iter(self._warm_facades)),
+        )
+        bridge = self._warm_facades.pop(sid)
         self._warm_priorities.pop(sid, None)
         self._warm_focus_at.pop(sid, None)
+        self._note_warm_evicted(sid)
         self._discard_warm_bridge(bridge)
 
     def _discard_warm_bridge(self, bridge: DesktopSessionBridge) -> None:
@@ -17589,6 +17716,12 @@ class DesktopSessions:
                 return
             if (time.monotonic() - viewed_at) > WARM_FACADE_VIEW_WINDOW_S:
                 self._recent_views.pop(session_id, None)
+                return
+            if self._viewed_session is not None and session_id != self._viewed_session:
+                # The UI has moved on: only the conversation it actually has
+                # OPEN is the last-viewed rebuild target. A session it already
+                # left keeps whatever the sidebar head gives it instead of
+                # re-arming as focus and evicting list-warmed entries.
                 return
             reason = "last-viewed"
         # INFO, not WARNING: a schedule is queued BEFORE the queue pass knows
@@ -18555,6 +18688,8 @@ class DesktopSessions:
         self._warm_facades.clear()
         self._warm_priorities.clear()
         self._warm_focus_at.clear()
+        self._warm_evicted_at.clear()
+        self._viewed_session = None
         self._recent_views.clear()
         prewarm_task = self._prewarm_task
         self._prewarm_task = None
