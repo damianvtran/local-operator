@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from markdown_it import MarkdownIt
 from rich.console import Console
 
 from local_operator.session.inline_ui_text import (
@@ -322,15 +323,21 @@ def test_crlf_and_multiple_widgets_without_following_blank_lines() -> None:
     assert visible.endswith("After.")
 
 
-def test_widget_values_never_become_terminal_links_or_markup() -> None:
+def test_widget_values_render_inline_markdown_without_markup_injection() -> None:
     attack = "[click](https://example.test) | *markup* <img> `code`\n\x1b[31m\u202e"
     source = _widget("table", title=attack, columns=["Column | name"], rows=[[attack]])
     visible = terminal_inline_ui(source, streaming=False)
-    assert "https://" not in visible
-    segments = list(Console(width=100).render(_markdown(visible)))
-    assert not any(segment.style and segment.style.link for segment in segments)
+    # Raw HTML stays text (encoded, never an HTML token) and controls are dropped.
+    assert "<img>" not in visible and "&#60;img>" in visible
+    segments = list(Console(width=120).render(_markdown(visible)))
+    # Inline Markdown is interpreted as prose is: the safe https link is the
+    # only link and the marks paint as spans instead of literal markers.
+    assert {
+        segment.style.link for segment in segments if segment.style and segment.style.link
+    } == {"https://example.test"}
     rendered = "".join(segment.text for segment in segments)
-    assert "[click](https://example.test) | *markup* <img> `code`" in rendered
+    assert "click | markup <img> code [31m" in rendered
+    assert "*markup*" not in rendered and "`code`" not in rendered
     assert "Column | name" in rendered
     assert "\x1b" not in rendered and "\u202e" not in rendered
 
@@ -720,7 +727,11 @@ def test_terminal_bolds_highlighted_series_label_and_series_header() -> None:
 def test_highlight_label_markup_is_escaped() -> None:
     source = _widget("bar", data=[["a*b|c", 1]], highlight=["a*b|c"])
     rendered = terminal_inline_ui(source, streaming=False)
-    assert "**a&#42;b&#124;c**" in rendered
+    # `|` is escaped for the table row; `*` stays because intraword emphasis
+    # cannot open, so the painted label is unchanged: bold a*b|c.
+    assert "**a*b\\|c**" in rendered
+    flat = flatten(_markdown(rendered), 80).plain
+    assert "a*b|c" in flat and "&#" not in flat
 
 
 def test_highlight_validation_rejects_bad_shapes_and_keeps_near_misses() -> None:
@@ -904,3 +915,296 @@ def test_series_line_mode_and_heatmap_and_table_highlights() -> None:
         )
         is None
     )
+
+
+# --- Inline Markdown inside terminal widget text -----------------------------
+# The terminal lowering keeps inline Markdown spans (code, strong, em, del,
+# links) so Rich paints widget labels as it paints transcript prose, while
+# every character that could leave its span or break the emitted table/list is
+# still encoded. These tests render through the real TUI Markdown helper and
+# read the painted text and styles back.
+
+_BLOCK_TOKENS = {
+    "fence",
+    "code_block",
+    "heading_open",
+    "bullet_list_open",
+    "ordered_list_open",
+    "blockquote_open",
+    "hr",
+    "html_block",
+}
+
+
+def _segments(visible: str, width: int = 120) -> list[Any]:
+    return list(Console(width=width).render(_markdown(visible)))
+
+
+def test_table_headers_and_cells_render_inline_markdown() -> None:
+    source = _widget(
+        "table",
+        title="Coverage",
+        columns=["Feature", "`places` mounted"],
+        rows=[["Nearby places", "**Yes** — `places` routes"]],
+    )
+    visible = terminal_inline_ui(source, streaming=False)
+    assert "| Feature | `places` mounted |" in visible
+    assert "| Nearby places | **Yes** — `places` routes |" in visible
+    segments = _segments(visible, width=160)
+    plain = "".join(segment.text for segment in segments)
+    assert "places mounted" in plain and "Yes — places routes" in plain
+    assert "`" not in plain and "*" not in plain and "&#" not in plain
+    # Inline code and strong paint with the prose styles, not literal markers.
+    assert any(
+        segment.text == "places" and segment.style and segment.style.bold for segment in segments
+    )
+    assert any(
+        segment.text == "Yes" and segment.style and segment.style.bold for segment in segments
+    )
+
+
+def test_cell_inline_spans_use_the_prose_styles() -> None:
+    cell = "*em* **strong** ~~gone~~ `code` [docs](https://example.test/docs)"
+    visible = terminal_inline_ui(
+        _widget("table", columns=["Label", "Value"], rows=[[cell, 1]]), streaming=False
+    )
+    styles = {
+        segment.text: segment.style
+        for segment in _segments(visible, width=160)
+        if segment.text.strip() and segment.style is not None
+    }
+    assert styles["em"].italic
+    assert styles["strong"].bold
+    assert styles["gone"].strike
+    assert styles["code"].bold and styles["code"].color is not None
+    assert styles["code"].color.name == "cyan"
+    assert styles["docs"].link == "https://example.test/docs"
+    assert styles["docs"].underline
+
+
+def test_literal_edge_cases_stay_literal_in_cells() -> None:
+    for text in ("2 * 3 * 4", "snake_case_name", "a`b"):
+        visible = terminal_inline_ui(
+            _widget("table", columns=["A", "B"], rows=[[text, 1]]), streaming=False
+        )
+        assert text in flatten(_markdown(visible), 120).plain, text
+        assert "&#" not in visible
+
+
+def test_pipe_in_a_cell_never_splits_the_row() -> None:
+    visible = terminal_inline_ui(
+        _widget("table", columns=["A", "B"], rows=[["a*b|c", 1]]), streaming=False
+    )
+    assert "| a*b\\|c | 1 |" in visible
+    cells = [
+        token
+        for token in MarkdownIt().enable("table").parse(visible)
+        if token.type in ("th_open", "td_open")
+    ]
+    assert len(cells) == 4
+    assert "a*b|c" in flatten(_markdown(visible), 120).plain
+
+
+def test_pipe_inside_a_cell_code_span_still_paints_a_pipe() -> None:
+    visible = terminal_inline_ui(
+        _widget("table", columns=["A", "B"], rows=[["`a|b`", 1]]), streaming=False
+    )
+    assert "| `a\\|b` | 1 |" in visible
+    flat = flatten(_markdown(visible), 120).plain
+    assert "a|b" in flat and "\\" not in flat
+
+
+def test_newlines_in_a_cell_are_flattened() -> None:
+    visible = terminal_inline_ui(
+        _widget("table", columns=["A", "B"], rows=[["line one\nline two", 1]]), streaming=False
+    )
+    assert "| line one line two | 1 |" in visible
+    tokens = MarkdownIt().enable("table").parse(visible)
+    assert len([token for token in tokens if token.type == "tr_open"]) == 2
+
+
+def test_html_in_a_cell_stays_text() -> None:
+    cell = "<script>alert(1)</script>"
+    visible = terminal_inline_ui(
+        _widget("table", columns=["A", "B"], rows=[[cell, 1]]), streaming=False
+    )
+    assert "<script>" not in visible and "&#60;script>" in visible
+    html = MarkdownIt().enable("table").render(visible)
+    assert "<script" not in html and "alert(1)" in html
+    assert cell in flatten(_markdown(visible), 120).plain
+
+
+@pytest.mark.parametrize(
+    ("text", "painted"),
+    [
+        ("# heading", "# heading"),
+        ("- list item", "- list item"),
+        ("1. first", "1. first"),
+        ("> quote", "> quote"),
+        ("---", "---"),
+        ("```py\nprint(1)\n```", "py print(1)"),
+        ("[ref]: https://example.test", "[ref]: https://example.test"),
+    ],
+)
+def test_block_constructs_stay_literal(text: str, painted: str) -> None:
+    # Inside a table cell the content is inline, never a block.
+    in_cell = terminal_inline_ui(
+        _widget("table", columns=["A", "B"], rows=[[text, 1]]), streaming=False
+    )
+    cell_tokens = MarkdownIt().enable("table").parse(in_cell)
+    assert not _BLOCK_TOKENS & {token.type for token in cell_tokens}
+    assert len([token for token in cell_tokens if token.type == "tr_open"]) == 2
+    assert painted in flatten(_markdown(in_cell), 120).plain
+
+    # A standalone description paragraph starts a line, so an opener there is
+    # escaped instead of allowed to become a heading, list, fence or definition.
+    described = terminal_inline_ui(
+        _widget(
+            "actions", title="Next", description=text, items=[{"label": "Go", "target": "agents"}]
+        ),
+        streaming=False,
+    )
+    tokens = MarkdownIt().enable("table").parse(described)
+    assert not (_BLOCK_TOKENS - {"bullet_list_open"}) & {token.type for token in tokens}
+    # Only the widget's own item list exists.
+    assert len([token for token in tokens if token.type == "bullet_list_open"]) == 1
+    assert painted in flatten(_markdown(described), 120).plain
+
+
+def test_highlight_wrapping_keeps_markdown_in_a_label() -> None:
+    source = _widget("bar", data=[["**Late**", 3], ["Early", 2]], highlight=["**Late**"])
+    visible = terminal_inline_ui(source, streaming=False)
+    assert "| ****Late**** | 3 |" in visible
+    segments = _segments(visible)
+    plain = "".join(segment.text for segment in segments)
+    assert "Late" in plain and "**" not in plain
+    assert any(
+        segment.text == "Late" and segment.style and segment.style.bold for segment in segments
+    )
+
+
+def test_links_follow_the_prose_safety_policy() -> None:
+    cell = "[docs](https://example.test/docs) and [bad](javascript:alert(1))"
+    visible = terminal_inline_ui(
+        _widget("table", columns=["Label", "Value"], rows=[[cell, 1]]), streaming=False
+    )
+    segments = _segments(visible, width=160)
+    links = {segment.style.link for segment in segments if segment.style and segment.style.link}
+    assert links == {"https://example.test/docs"}
+    plain = "".join(segment.text for segment in segments)
+    assert "[bad](javascript:alert(1))" in plain and "docs" in plain
+
+
+def test_rich_markup_in_widget_text_stays_literal() -> None:
+    cell = "[red]not markup[/red] <b>bold</b>"
+    visible = terminal_inline_ui(
+        _widget("table", columns=["Label", "Value"], rows=[[cell, 1]]), streaming=False
+    )
+    assert "<b>" not in visible and "&#60;b>" in visible
+    flat = flatten(_markdown(visible), 140)
+    assert "[red]not markup[/red] <b>bold</b>" in flat.plain
+    assert all("red" not in str(span.style).lower() for span in flat.spans)
+
+
+def test_table_layout_measures_painted_text_not_markdown_markers() -> None:
+    # Painted headers are 5, 5, 7 and 5 cells wide (total 35 with padding) so
+    # the table fits; counting the ** markers would total 51 and wrongly fall
+    # back to the field/value layout.
+    visible = terminal_inline_ui(
+        _widget(
+            "table",
+            title="Marks",
+            columns=["**Alpha**", "**Bravo**", "**Charlie**", "**Delta**"],
+            rows=[["**a**", "**b**", "**c**", "**d**"]],
+        ),
+        streaming=False,
+    )
+    assert "| **Alpha** | **Bravo** | **Charlie** | **Delta** |" in visible
+    assert "**Alpha:**" not in visible
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        (
+            {"type": "bar", "data": [["`Early`", 8], ["**Late**", 3]], "unit": "*req*"},
+            ("Early", "Late", "req"),
+        ),
+        (
+            {
+                "type": "series",
+                "mode": "grouped",
+                "labels": ["`Q1`", "*Q2*"],
+                "unit": "`pts`",
+                "series": [{"label": "**Red**", "values": [1, 2]}],
+                "highlightSeries": ["**Red**"],
+            },
+            ("Q1", "Q2", "pts", "Red"),
+        ),
+        (
+            {
+                "type": "heatmap",
+                "columns": ["`Coding`", "*Math*"],
+                "rowLabels": ["~~Kimi~~", "GPT"],
+                "rows": [[80, 60], [75, 90]],
+            },
+            ("Coding", "Math", "Kimi", "GPT"),
+        ),
+        (
+            {
+                "type": "scatter",
+                "xLabel": "*Hours*",
+                "yLabel": "`Items`",
+                "data": [[1, 2], [3, 4]],
+                "labels": ["`A`", "**B**"],
+            },
+            ("Hours", "Items", "A", "B"),
+        ),
+        (
+            {
+                "type": "computer_setup",
+                "description": "Press the `shortcut` **once**.",
+                "suggestedShortcut": "alt+space",
+            },
+            ("Press the shortcut once.",),
+        ),
+        (
+            {
+                "type": "actions",
+                "title": "Next *steps*",
+                "description": "Pick **one** below.",
+                "items": [
+                    {
+                        "label": "Open `Agents`",
+                        "description": "See *all* agents",
+                        "target": "agents",
+                    }
+                ],
+            },
+            ("Next steps", "Pick one below.", "Open Agents — See all agents"),
+        ),
+        (
+            {
+                "type": "preferences",
+                "description": "Tell me *how* you work.",
+                "fields": [
+                    {
+                        "id": "style",
+                        "label": "Which **style**?",
+                        "kind": "single",
+                        "options": ["*Fast*", "`Slow`"],
+                        "default": "*Fast*",
+                    }
+                ],
+            },
+            ("Tell me how you work.", "Which style? Fast, Slow (default: Fast)"),
+        ),
+    ],
+)
+def test_chart_and_card_labels_render_inline_markdown(payload, expected) -> None:
+    source = "```lop-ui\n" + json.dumps({"title": "T", **payload}) + "\n```"
+    visible = terminal_inline_ui(source, streaming=False)
+    plain = flatten(_markdown(visible), 120).plain
+    for fragment in expected:
+        assert fragment in plain, fragment
+    assert "`" not in plain and "*" not in plain and "~~" not in plain and "&#" not in plain

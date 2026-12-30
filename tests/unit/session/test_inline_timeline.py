@@ -226,10 +226,17 @@ def test_terminal_fallback_is_vertical_markdown_with_bold_only_on_highlights() -
     # Em-dash separators are literal characters outside `_safe`, never `&#8212;`.
     assert " — " in term and "&#8212;" not in term
     assert "```" not in term and "<script>" not in term
+    # Inline Markdown spans survive so Rich interprets them like prose; the
+    # HTML hazard and the highlight wrapper stay encoded/structural.
+    assert "**Rights & &#60;reform> *now***" in term
+    assert "— Steam *power* —" in term
+    assert "**Factory [Act]**" in term
 
     html = MarkdownIt().enable("table").render(term)
     # Title is <strong> #1, highlighted label is <strong> #2; other labels are not.
     assert html.count("<strong>") == 2 and html.count("</strong>") == 2
+    # Title `*now*` and label `Steam *power*` emphasise like transcript prose.
+    assert html.count("<em>") == 2 and html.count("</em>") == 2
     assert "<ul>" in html and "</ul>" in html and "<table>" not in html
     assert "<script>" not in html and "alert(1)" in html
 
@@ -268,8 +275,8 @@ def test_terminal_fallback_is_vertical_markdown_with_bold_only_on_highlights() -
     tree = Tree()
     tree.feed(html)
     assert len(tree.li_texts) == 3
-    assert tree.strong_texts == ["Rights & <reform> *now*", "Factory [Act]"]
-    assert "Steam *power*" in tree.li_texts[0]
+    assert tree.strong_texts == ["Rights & <reform> now", "Factory [Act]"]
+    assert "Steam power" in tree.li_texts[0]
     assert "1883–1911" in tree.li_texts[1]
     assert "second line" in tree.li_texts[1]
 
@@ -281,8 +288,9 @@ def test_terminal_fallback_is_vertical_markdown_with_bold_only_on_highlights() -
 
     # TUI AssistantBlock's Markdown helper produces the same clean text.
     flat = flatten(_markdown(term), 100).plain
-    for label in ("Steam *power*", "Factory [Act]", "Pension Act"):
+    for label in ("Steam power", "Factory [Act]", "Pension Act"):
         assert label in flat
+    assert "Steam *power*" not in flat and "*now*" not in flat
     assert "&#" not in flat and "lop-ui" not in flat
 
 

@@ -178,7 +178,7 @@ def test_preferences_card_validates_all_field_kinds_and_lowers_to_terminal() -> 
 
     rendered = terminal_inline_ui(_fence(card), streaming=False)
     assert "**Personalize Local Operator**" in rendered
-    assert "**Role or main focus** (e&#46;g&#46; Staff engineer; default: Engineer)" in rendered
+    assert "**Role or main focus** (e.g. Staff engineer; default: Engineer)" in rendered
     assert "**Response style:** Concise, Detailed (default: Concise)" in rendered
     assert "**Daily tools:** GitHub, Linear, Slack (default: GitHub, Slack)" in rendered
 
@@ -207,12 +207,12 @@ def test_preferences_card_validates_all_field_kinds_and_lowers_to_terminal() -> 
         ],
     }
     punct_rendered = terminal_inline_ui(_fence(punctuated), streaming=False)
-    assert "**How should I reply&#63;** Brief, Detailed" in punct_rendered
-    assert "**Pick a tone&#58;** Warm, Neutral" in punct_rendered
-    assert "**Ready to start&#33;** Yes, Later" in punct_rendered
-    assert "&#63;:**" not in punct_rendered
-    assert "&#58;:**" not in punct_rendered
-    assert "&#33;:**" not in punct_rendered
+    # Trailing punctuation stays inside the bold label, unescaped.
+    assert "**How should I reply?** Brief, Detailed" in punct_rendered
+    assert "**Pick a tone:** Warm, Neutral" in punct_rendered
+    assert "**Ready to start!** Yes, Later" in punct_rendered
+    assert "How should I reply?:**" not in punct_rendered
+    assert "Ready to start!:**" not in punct_rendered
 
 
 @pytest.mark.parametrize(
