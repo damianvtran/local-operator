@@ -97,6 +97,74 @@ async def test_a_reconnect_inside_the_dwell_keeps_the_epoch_and_replays_the_outa
         await resumed.aclose()
 
 
+async def test_reconnect_at_capacity_keeps_the_bridge_replay(tmp_path, monkeypatch):
+    """Even the last slot can pass to a reconnect without rotating the bridge."""
+    monkeypatch.setattr(module, "SUBSCRIBER_COUNT", 1)
+    pool = DesktopSessions(tmp_path)
+    sid = await pool.create(str(tmp_path))
+    try:
+        bridge = await _arm_dwell(pool, sid)
+        previous = next(iter(bridge.subscribers.values()))
+        timer = bridge._dwell_tasks[previous.id]
+        epoch, cursor = bridge.epoch, bridge.sequence
+        bridge.publish("event", {"value": "during outage"})
+        async with pool.session(sid) as reopened:
+            sub = reopened.subscribe()
+            assert list(reopened.subscribers) == [sub.id]
+            assert not reopened._dwell_tasks
+            stream = reopened.events(sub, epoch=epoch, after_seq=cursor)
+            try:
+                assert (await anext(stream))["payload"]["gap"] is False
+                assert (await anext(stream))["seq"] == cursor + 1
+                assert (await anext(stream))["type"] == "snapshot"
+                with pytest.raises(asyncio.CancelledError):
+                    await timer
+                assert reopened.epoch == epoch and reopened.remote is not None
+            finally:
+                await stream.aclose()
+            assert list(reopened._dwell_tasks) == [sub.id]
+    finally:
+        await pool.close()
+
+
+async def test_only_disconnected_slots_can_be_reclaimed_for_an_admitted_reader(
+    tmp_path, monkeypatch
+):
+    """A full table can include active readers and overlapping reconnect windows."""
+    monkeypatch.setattr(module, "SUBSCRIBER_COUNT", 3)
+    pool = DesktopSessions(tmp_path)
+    sid = await pool.create(str(tmp_path))
+    try:
+        async with pool.session(sid) as bridge:
+            active, later, earlier = (bridge.subscribe() for _ in range(3))
+            with pytest.raises(ValueError, match="Too many event subscribers"):
+                bridge.subscribe()
+            # Close in reverse registration order. Reclaim the earliest expiry,
+            # leaving the latest deadline to protect the whole bridge.
+            for sub in (earlier, later):
+                stream = bridge.events(sub, epoch=bridge.epoch, after_seq=bridge.sequence)
+                await _drain(stream)
+                await stream.aclose()
+            earlier.dwell_until = later.dwell_until - 1
+            timers = dict(bridge._dwell_tasks)
+            bridge.move_in_progress = True
+            with pytest.raises(module.LegacySubscriberDuringMove):
+                bridge.subscribe()
+            assert bridge._dwell_tasks == timers
+            new = bridge.subscribe(frontend_replace=True)
+            assert list(bridge.subscribers.values()) == [active, later, new]
+            assert bridge._dwell_tasks == {later.id: timers[later.id]}
+            assert not timers[later.id].done()
+            assert not active.overflow and not new.dwelling
+            bridge.move_in_progress = False
+            bridge.subscribe()
+            with pytest.raises(ValueError, match="Too many event subscribers"):
+                bridge.subscribe()
+            assert len(bridge.subscribers) == 3 and not bridge._dwell_tasks
+    finally:
+        await pool.close()
+
+
 async def test_the_dwell_expiry_detaches_and_rotates_the_epoch(tmp_path, monkeypatch):
     """The other half of the contract: the window is BOUNDED, and what it held goes."""
     now = 1000.0

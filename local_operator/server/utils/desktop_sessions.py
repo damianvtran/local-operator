@@ -2723,8 +2723,8 @@ class DesktopSubscription:
     #: True once this subscription has lost its transport but is still holding
     #: the bridge open (see ``_arm_dwell``). A dwelling subscription has no
     #: reader, so ``publish`` skips it, it keeps its place in ``subscribers``
-    #: (it is what ``refresh_watch`` asserts residency from), and it is not
-    #: evictable.
+    #: (it is what ``refresh_watch`` asserts residency from), and it can yield
+    #: that slot to an incoming reader if the table fills.
     dwelling: bool = False
     #: When the dwell lets go, on the module's own clock (``time.monotonic()``
     #: offset). Carried on the subscription rather than inside the task so the
@@ -11433,8 +11433,20 @@ class DesktopSessionBridge:
         the events route reads ``?supplements=1`` and passes it here, and only a
         subscriber that declared it is handed ``supplement_progress`` frames.
         """
+        # A reconnect gets a fresh subscription. Reopening every 500 ms in
+        # the benchmark filled all 32 slots before the first 20 s dwell expired.
+        # The bridge owns the epoch and replay, so the shortest remaining
+        # hold can yield its slot without losing either.
+        # Never displace a reader, including one still building its snapshot.
+        retiring = None
         if len(self.subscribers) >= SUBSCRIBER_COUNT:
-            raise ValueError("Too many event subscribers")
+            retiring = min(
+                (s for s in self.subscribers.values() if s.dwelling),
+                key=lambda s: s.dwell_until,
+                default=None,
+            )
+            if retiring is None:
+                raise ValueError("Too many event subscribers")
         if self.move_in_progress and not frontend_replace:
             # FENCE DURING A MOVE (contract §C). A legacy subscriber arriving
             # while the move is between its preconditions and its publication
@@ -11458,6 +11470,13 @@ class DesktopSessionBridge:
             inline_ui_provider_login_requested=inline_ui_provider_login_requested,
             inline_ui_image_grid_requested=inline_ui_image_grid_requested,
         )
+        if retiring is not None:
+            # Wait for successful admission, then transfer the slot without
+            # yielding so expiry and teardown cannot see a gap between readers.
+            del self.subscribers[retiring.id]
+            timer = self._dwell_tasks.pop(retiring.id, None)
+            if timer is not None:
+                timer.cancel()
         self.subscribers[sub.id] = sub
         return sub
 
