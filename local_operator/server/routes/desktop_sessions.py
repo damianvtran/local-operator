@@ -9884,29 +9884,6 @@ async def events(
     # route's hold is taken, so the count never reaches zero in between, and
     # from here on the snapshot-frame release above is the only one owed.
     early_paint_hold.hand_off(scope)
-    # OVERLAP THE HISTORY READ WITH THE COLD ACQUIRE. The first snapshot's page
-    # read needs neither the facade nor the runtime, only the request's read
-    # flags; on a cold open after a serve move the acquire (locate + facade
-    # build) takes 0.4-1.1 s and the read used to start only after it. Started
-    # here it runs beside the acquire, and the snapshot's ``_condensed_history``
-    # joins it through ``open_timing.history_prefetch`` instead of reading again.
-    prefetch_history = getattr(pool, "prefetch_cold_open_history", None)
-    if callable(prefetch_history):
-        prefetch_history(
-            session_id,
-            open_timing,
-            entry_times=bool(entry_ts),
-            open_frame=bool(open_frame),
-            condensed=bool(condensed),
-            display_mode=display_mode,
-            hide_cross_session=bool(hide_cross_session),
-            journal_order=bool(journal_order),
-            order_ids=order_ids,
-            peer_journal_source=bool(peer_journal_source),
-            supplements=bool(supplements),
-            diff_bindings=bool(diff_bindings),
-            inline_ui=bool(inline_ui),
-        )
     # Keep one acquire for the OPEN handshake. Omit the trace keyword on the
     # untraced path; otherwise carry this request's trace explicitly because the
     # single-flight lookup and bridge are shared by concurrent streams.

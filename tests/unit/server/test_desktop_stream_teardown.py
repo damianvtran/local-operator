@@ -137,7 +137,6 @@ async def test_cold_lookup_uses_meta_lane_and_snapshot_encode_uses_snapshot_work
     monkeypatch.setattr(pool, "_locate", lookup)
     monkeypatch.setattr(routes, "_sse_data", serialize)
     try:
-        sid = await pool.create(str(tmp_path))
         # The marker-present fast path answers synchronously; the off-loop
         # meta-lane contract this test guards is the markerless lookup, whose
         # journal walk must never queue behind snapshot work.
