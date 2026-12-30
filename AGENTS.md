@@ -5265,7 +5265,8 @@ workflow authors must follow these rules so the suite stays fast and affordable.
     changed).
   * **Tier 2 (`scoped-prod`)**: non-hub `local_operator/**` changes run selected
     tests on 1–2 dynamic shards, plus 1 fast Linux e2e smoke shard only when
-    `tui/`, `session/`, `harness/`, or `mcp/` is touched.
+    `tui/`, `session/`, `harness/`, `mcp/`, or `server/` is touched (`server/`
+    also unions the desktop HTTP/ask e2e smoke files on that one shard).
   * **Tier 3A (`hub-subsystem`)**: high-churn hub files (`session/session.py`,
     `harness/types.py`, `harness/loop.py`, `tui/app.py`, `tui/local_operator.tcss`,
     `cli.py`, `session_factory.py`) run the owning subsystem's tests + direct

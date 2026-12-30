@@ -2415,6 +2415,80 @@ def test_a_docs_only_diff_runs_two_cheap_checks_and_code_still_runs_everything()
     assert scope.classify(["scripts/bench_context_budget.py"])["budget"] is True
 
 
+def test_server_only_answer_route_changes_trigger_linux_e2e_smoke_on_pr_gates() -> None:
+    """PR #6089 regression: server-only desktop route PRs must run `tui-e2e`.
+
+    `tui-e2e` lives only in `full-suite.yml` (the PR merge gate) and requires
+    BOTH `needs.changes.outputs.tui != 'false'` (from `ci_scope.py`) AND
+    `needs.changes.outputs.run_e2e != 'false'` (from `merge_gate_plan.py`).
+    `ci_scope.tui` was already true for PR #6089's server-only diff, but
+    `merge_gate_plan` planned Tier 2 `e2e=skip` because `E2E_PROD_PREFIXES`
+    omitted `local_operator/server/`, so `tui-e2e` was skipped and main went red.
+    """
+    from scripts import merge_gate_plan
+
+    scope = _scope()
+    pr6089_server_only = [
+        "local_operator/server/app.py",
+        "local_operator/server/models/desktop_sessions.py",
+        "local_operator/server/routes/desktop_answer_intents.py",
+        "local_operator/server/routes/desktop_sessions.py",
+        "local_operator/server/utils/answer_intents.py",
+        "local_operator/server/utils/desktop_feed.py",
+        "tests/unit/server/test_answer_refusal_disposition.py",
+        "tests/unit/server/test_desktop_answer_intents.py",
+        "tests/unit/server/test_desktop_sessions.py",
+    ]
+    flags = scope.classify(pr6089_server_only)
+    assert flags["tui"] is True and flags["unit"] is True
+    docs_flags = scope.classify(["docs/guide.md"])
+    assert docs_flags["tui"] is False and docs_flags["unit"] is False
+
+    planned = merge_gate_plan.plan(
+        REPO, event="pull_request", base="HEAD^", changed_paths=pr6089_server_only
+    )
+    assert planned.tier == "2" and planned.lane == "tiered", planned.reason
+    assert planned.run_e2e is True and planned.e2e_mode == "smoke"
+    assert planned.e2e_shards == (0,)
+    # The exact cells #6089 broke on main must be in the smoke target list.
+    for required in (
+        "tests/e2e/test_desktop_ask_control_only.py",
+        "tests/e2e/test_desktop_ask_images.py",
+        "tests/e2e/test_desktop_sessions.py",
+    ):
+        assert required in planned.e2e_targets
+
+    # Evaluate the real `tui-e2e` output gates for a PR merge gate whose
+    # precondition passed (`precondition.outputs.run_e2e` is unset on PRs).
+    jobs = yaml.safe_load(FULL_SUITE_YML.read_text())["jobs"]
+    tui_e2e = jobs["tui-e2e"]
+    runs_tui_e2e = (
+        ("true" if flags["tui"] else "false") != "false"
+        and ("true" if planned.run_e2e else "false") != "false"
+        and "" != "false"  # needs.precondition.outputs.run_e2e on pull_request
+    )
+    assert runs_tui_e2e is True
+    # On PR merge gates `tui-e2e` runs Linux-only on one smoke shard [0]; the
+    # unit matrix is Python 3.13-only (never forced to 3.12 or macOS).
+    assert _eval_pr_conditional_matrix(tui_e2e["strategy"]["matrix"]["os"], "pull_request") == [
+        "ubuntu-latest"
+    ]
+    assert list(planned.e2e_shards) == [0]
+    assert _eval_pr_conditional_matrix(
+        jobs["test"]["strategy"]["matrix"]["python-version"], "pull_request"
+    ) == ["3.13"]
+
+    # Pure docs stays fully skipped (Tier 0 `run_e2e=False`, `tui=False`).
+    docs_plan = merge_gate_plan.plan(
+        REPO, event="pull_request", base="HEAD^", changed_paths=["docs/guide.md"]
+    )
+    assert docs_plan.lane == "skip" and docs_plan.run_e2e is False
+    assert not (
+        (str(docs_flags["tui"]).lower() != "false")
+        and (("true" if docs_plan.run_e2e else "false") != "false")
+    )
+
+
 def test_a_python_file_under_docs_is_live_because_flake8_walks_the_whole_tree() -> None:
     """A6. Six tracked `.py` files live under `docs/` (`git ls-files docs/**/*.py`).
 

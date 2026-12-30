@@ -10,6 +10,7 @@ import pytest
 import uvicorn
 from fastapi import FastAPI, HTTPException
 
+from tests.unit.server.answer_outcomes import settled_answer
 from tests.unit.session.test_account_profile_consent import stores as consent_stores
 from tests.unit.session.test_profile_actions import identity, saved
 
@@ -90,9 +91,18 @@ async def test_real_desktop_profile_status_and_answer_without_conversational_gat
                 "/v1/desktop/sessions/other/profile-action-status", json=identity(action)
             )
             assert wrong_session.status_code == 404
-            unknown = await http.post(
-                url + "/answers",
-                json={"epoch": epoch, "request_id": "prv_" + "A" * 32, "approved": True},
+            # #6089: /answers accepts a durable intent (202) past the 75 ms
+            # grace; settle a 202 on the app's applier before asserting its
+            # receipt/refusal. Refusals that depend on a patched state must
+            # settle INSIDE the patch context.
+            unknown = await settled_answer(
+                app,
+                sid,
+                await http.post(
+                    url + "/answers",
+                    json={"epoch": epoch, "request_id": "prv_" + "A" * 32, "approved": True},
+                ),
+                timeout=15.0,
             )
             assert unknown.status_code == 409
             bad = await http.post(
@@ -100,9 +110,19 @@ async def test_real_desktop_profile_status_and_answer_without_conversational_gat
             )
             assert bad.json()["result"]["state"] == "unavailable"
             body = {"epoch": epoch, "request_id": action["action_id"], "approved": True}
-            wrong_epoch = await http.post(url + "/answers", json={**body, "epoch": "old"})
+            wrong_epoch = await settled_answer(
+                app,
+                sid,
+                await http.post(url + "/answers", json={**body, "epoch": "old"}),
+                timeout=15.0,
+            )
             assert wrong_epoch.status_code == 409
-            remembered = await http.post(url + "/answers", json={**body, "remember": True})
+            remembered = await settled_answer(
+                app,
+                sid,
+                await http.post(url + "/answers", json={**body, "remember": True}),
+                timeout=15.0,
+            )
             assert remembered.status_code in (409, 422)
 
             async def no_signer(*args, **kwargs):
@@ -111,12 +131,28 @@ async def test_real_desktop_profile_status_and_answer_without_conversational_gat
             with monkeypatch.context() as no_authority:
                 no_authority.setattr(wire, "_operator_cap", None)
                 no_authority.setattr(wire, "_operator_signature", no_signer)
-                drive = await http.post(url + "/answers", json=body)
+                drive = await settled_answer(
+                    app,
+                    sid,
+                    await http.post(url + "/answers", json=body),
+                    timeout=15.0,
+                )
                 assert drive.status_code == 422, drive.text
-            answered = await http.post(url + "/answers", json=body)
+            answered = await settled_answer(
+                app,
+                sid,
+                await http.post(url + "/answers", json=body),
+                timeout=15.0,
+            )
             assert answered.status_code == 200, answered.text
             assert answered.json()["result"]["detail"] == "succeeded"
-            duplicate = await http.post(url + "/answers", json=body)
+            # Identical retry dedupes to the applied intent's receipt (200).
+            duplicate = await settled_answer(
+                app,
+                sid,
+                await http.post(url + "/answers", json=body),
+                timeout=15.0,
+            )
             assert duplicate.status_code == 200, duplicate.text
             final = await http.post(url + "/profile-action-status", json=identity(action))
             assert final.json()["result"]["state"] == "succeeded"
@@ -157,6 +193,9 @@ async def test_real_desktop_profile_status_and_answer_without_conversational_gat
             row = stores["account"].get_agent_by_name("reviewer")
             assert stores["account"].get_agent_system_prompt(row.id) == SEED_INSTRUCTIONS
     finally:
+        applier = getattr(app.state, "answer_applier", None)
+        if applier is not None:
+            await applier.close()
         server.should_exit = True
         await task
         sock.close()

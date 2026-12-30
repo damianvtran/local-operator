@@ -39,6 +39,7 @@ from tests.e2e.harness import (
     user_turns,
 )
 from tests.notification_opt_in import notification_path_opt_in
+from tests.unit.server.answer_outcomes import settled_answer
 
 pytestmark = pytest.mark.e2e
 
@@ -380,22 +381,34 @@ async def test_canonical_desktop_over_http(headless_tui_env: Path, workspace: Pa
                     "user row and one real scripted provider call; retry did not "
                     "repeat"
                 )
-                stale = await client.post(
-                    target + "/answers",
-                    json={
-                        "epoch": "old-owner",
-                        "request_id": "obsolete",
-                        "approved": True,
-                    },
+                # #6089: /answers may answer 202 past the 75 ms grace and
+                # record the refusal on the durable intent; assert the outcome.
+                stale = await settled_answer(
+                    app,
+                    sid,
+                    await client.post(
+                        target + "/answers",
+                        json={
+                            "epoch": "old-owner",
+                            "request_id": "obsolete",
+                            "approved": True,
+                        },
+                    ),
+                    timeout=30.0,
                 )
                 assert stale.status_code == 409
-                stale = await client.post(
-                    target + "/answers",
-                    json={
-                        "epoch": session.frontend_state.epoch,
-                        "request_id": "obsolete",
-                        "approved": True,
-                    },
+                stale = await settled_answer(
+                    app,
+                    sid,
+                    await client.post(
+                        target + "/answers",
+                        json={
+                            "epoch": session.frontend_state.epoch,
+                            "request_id": "obsolete",
+                            "approved": True,
+                        },
+                    ),
+                    timeout=30.0,
                 )
                 assert stale.status_code == 409
                 assert (await client.get(path + "/aaaaaaaaaaaa")).status_code == 404
@@ -577,21 +590,54 @@ async def test_canonical_desktop_over_http(headless_tui_env: Path, workspace: Pa
                     "question_index": gate["question_index"],
                     "value": "synthetic-answer",
                 }
-                invalid_answer = await client.post(
-                    target + "/answers", json={**answer_body, "question_index": 9}
+                invalid_answer = await settled_answer(
+                    app,
+                    sid,
+                    await client.post(
+                        target + "/answers", json={**answer_body, "question_index": 9}
+                    ),
+                    timeout=30.0,
                 )
                 assert invalid_answer.status_code == 409 and not asking.done()
-                invalid_answer = await client.post(
-                    target + "/answers", json={**answer_body, "approved": True}
+                invalid_answer = await settled_answer(
+                    app,
+                    sid,
+                    await client.post(target + "/answers", json={**answer_body, "approved": True}),
+                    timeout=30.0,
                 )
                 assert invalid_answer.status_code == 422 and not asking.done()
-                answered = await client.post(target + "/answers", json=answer_body)
+                answered = await settled_answer(
+                    app,
+                    sid,
+                    await client.post(target + "/answers", json=answer_body),
+                    timeout=30.0,
+                )
                 assert answered.status_code == 200, answered.text
                 assert "synthetic-answer" not in answered.text
                 assert await asyncio.wait_for(asking, 30) == {
                     "HTTP_TEST_SECRET": ["synthetic-answer"]
                 }
-                assert (await client.post(target + "/answers", json=answer_body)).status_code == 409
+                # #6089 fingerprint dedupe: an identical retry replays the
+                # already-applied receipt (200, never re-applied); a DIFFERENT
+                # competing answer to the now-settled gate still loses 409.
+                replay = await settled_answer(
+                    app,
+                    sid,
+                    await client.post(target + "/answers", json=answer_body),
+                    timeout=30.0,
+                )
+                assert replay.status_code == 200, replay.text
+                competing = await settled_answer(
+                    app,
+                    sid,
+                    await client.post(
+                        target + "/answers",
+                        json={**answer_body, "value": "competing-answer"},
+                    ),
+                    timeout=30.0,
+                )
+                assert competing.status_code == 409, competing.text
+                assert asking.result() == {"HTTP_TEST_SECRET": ["synthetic-answer"]}
                 approving = asyncio.create_task(
                     handle._approval_gate("test-operation", "No side effect in this gate probe")
                 )
@@ -602,13 +648,18 @@ async def test_canonical_desktop_over_http(headless_tui_env: Path, workspace: Pa
                     == "approval",
                 )
                 approval = gate_frame["payload"]["changes"]["pending_gate"]
-                denied = await client.post(
-                    target + "/answers",
-                    json={
-                        "epoch": session.frontend_state.epoch,
-                        "request_id": approval["request_id"],
-                        "approved": False,
-                    },
+                denied = await settled_answer(
+                    app,
+                    sid,
+                    await client.post(
+                        target + "/answers",
+                        json={
+                            "epoch": session.frontend_state.epoch,
+                            "request_id": approval["request_id"],
+                            "approved": False,
+                        },
+                    ),
+                    timeout=30.0,
                 )
                 assert denied.status_code == 200 and await asyncio.wait_for(approving, 30) is False
                 print(
