@@ -630,14 +630,17 @@ with defaults pinned by `DEFAULT_CLASSIFICATION_TEAM_AUTO_ATTACH` and
 | `maxCandidates` | int | `12` | candidates sent per kind, chosen by local relevance when the catalogue is larger (`team` rows additionally capped at 6 after shortlist) |
 | `maxRecommendations` | int | `3` | recommendations injected per message |
 | `teamAutoAttach` | bool | `true` | opening-prompt pre-model-call auto-attach of System 1's team pick (armed only when the request contains `team` candidates), awaited and attached synchronously inside the knowledge-block gather before model call #1's `system_blocks` freeze (at most once per session); `false` = suggestion-only advisory `team:` lines with stock `waitMs` wait |
-| `teamAutoAttachTimeoutMs` | int | `1000` | max pre-model-call wait for opening auto-attach inside the gather, clamped `0`..`10000` and bounded by classification `timeoutMs` (negative integers clamp to `0`; `0` disables auto-attach → advisory mode); a shielded timeout never cancels the classification call, while turn abort (`session.abort()`) ends the wait and cancels the in-flight call |
+| `teamAutoAttachTimeoutMs` | int | `1000` | max pre-model-call wait for opening auto-attach inside the gather, clamped `0`..`10000` and bounded by classification `timeoutMs` (negative integers clamp to `0`; `0` disables auto-attach → advisory mode); the window is admission-anchored AND re-anchored at the vendor phase's actual start (a cold credential probe + roster build can spend the admission-anchored window before the vendor POST begins — the same boundary the vendor POST's own `timeoutMs` is refreshed at), bounded by preflight (`timeoutMs` from admission) + this window; a shielded timeout never cancels the classification call, while turn abort (`session.abort()`) ends the wait and cancels the in-flight call |
 
 `teamAutoAttach` never runs a background watcher and never attaches mid-stream. The opening
 classification leg inside `_select_knowledge_block`'s `asyncio.gather` builds its request
 once and arms auto-attach only if that request carries ≥1 `team` candidate (an empty
 `teams/` registry never arms and pays stock `waitMs`). When armed, it waits up to
 `min(max(waitMs, teamAutoAttachTimeoutMs), _classification_deadline_s(classifier))`
-(fast answers return immediately) raced against the run's `AbortSignal` via
+(fast answers return immediately) — anchored at admission and re-anchored at the
+vendor phase's start when preflight spent the admission-anchored window, so a cold
+`lop exec`/agent-workstream session is not starved of its auto-attach before model
+call #1 — raced against the run's `AbortSignal` via
 `hooks.team_auto_attach_abort_signal`: `session.abort()` (TUI Esc/Stop) cancels the
 classification call, prunes `classification_outstanding` and returns `None` immediately
 (without raising `CancelledError` into `Session.prompt`), while an outer task cancel
