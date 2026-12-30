@@ -298,13 +298,15 @@ class _BenchBridge:
         async def _wire_stub(capture: Any, *, timing: Any = None) -> dict[str, Any]:
             return state
 
-        self.bridge._is_tail_live = lambda: True  # active/unsettled tail (logging shape)
-        self.bridge._shared_attention_refresh = _noop
-        self.bridge._cold_ask_rows = _noop
-        self.bridge._stored_title_fallback = _noop
-        self.bridge._wire_state_off_loop = _wire_stub
-        self.bridge._schedule_order_correction = lambda *_a, **_k: False
-        type(self.bridge).dwelling = property(lambda self: True)
+        # Stub the bridge's background readers with async no-ops; setattr keeps
+        # the test double decoupled from the bridge's concrete attribute types.
+        setattr(self.bridge, "_is_tail_live", lambda: True)  # active tail shape
+        setattr(self.bridge, "_shared_attention_refresh", _noop)
+        setattr(self.bridge, "_cold_ask_rows", _noop)
+        setattr(self.bridge, "_stored_title_fallback", _noop)
+        setattr(self.bridge, "_wire_state_off_loop", _wire_stub)
+        setattr(self.bridge, "_schedule_order_correction", lambda *_a, **_k: False)
+        setattr(type(self.bridge), "dwelling", property(lambda self: True))
         self._state = state
         self._SimpleNamespace = SimpleNamespace
 
@@ -481,7 +483,7 @@ async def main_async(args: argparse.Namespace) -> list[dict[str, Any]]:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description=(__doc__ or "bench").splitlines()[0])
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--cases", default="", help="csv of profile:scenario subsets")
     parser.add_argument("--json", default="")

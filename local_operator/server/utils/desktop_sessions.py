@@ -7632,19 +7632,20 @@ class DesktopSessionBridge:
         stream_observed_stat: os.stat_result | None = None
         if cache_key is None:
             try:
-                observed_source: Any = compression.observe_transcript_source(
+                observed_source = compression.observe_transcript_source(
                     self.root / "sessions" / self.session_id, plain_only=True
                 )
             except OSError:
                 observed_source = None
-            if observed_source is not None:
-                source_name, stream_observed_stat = observed_source
+            if observed_source is not None and isinstance(observed_source[1], os.stat_result):
+                source_name, observed_stat = observed_source
+                stream_observed_stat = observed_stat
                 stream_witness: tuple[Any, ...] = (
                     "stream",
                     source_name,
-                    stream_observed_stat.st_ino,
-                    stream_observed_stat.st_size,
-                    stream_observed_stat.st_mtime_ns,
+                    observed_stat.st_ino,
+                    observed_stat.st_size,
+                    observed_stat.st_mtime_ns,
                     head.state,
                 )
                 if head.state == "stale":
@@ -7744,6 +7745,10 @@ class DesktopSessionBridge:
                 and stream_observed_stat is not None
                 and result_size is not None
                 and result.condensed_state == "streaming"
+                # A wall-clock-truncated page varies with host speed for the
+                # same witness; never latch it in the cache (needs_index_refresh
+                # still drives the index refresh that supersedes it).
+                and not result.wall_budget_hit
                 and result.source_is_plain is True
                 and result.source_signature is not None
                 and result.source_signature

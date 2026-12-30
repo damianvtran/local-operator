@@ -328,6 +328,11 @@ class CondensedPageResult:
     source_is_plain: bool | None = None
     archive_generation: compression.ArchiveGeneration | None = None
     source_absent: bool = False
+    #: The streaming fallback stopped because the WALL-CLOCK budget elapsed (not
+    #: a deterministic row/byte cap). Such a page may differ between two reads of
+    #: the same witness on a slower/faster host, so it must not be cached by
+    #: witness; the streaming page cache excludes it.
+    wall_budget_hit: bool = False
 
 
 @dataclass(frozen=True)
@@ -4093,6 +4098,7 @@ def read_condensed_tail_streaming(
         run_heads_seen = 0
         reached_bof = scan_end == 0
         hit_budget = False
+        wall_budget_hit = False
         bytes_scanned = 0
         stop_walk = False
 
@@ -4108,17 +4114,20 @@ def read_condensed_tail_streaming(
                 for line_idx, raw in enumerate(lines):
                     if line_idx > 0 and (line_idx & 31) == 0 and time.monotonic() >= deadline:
                         hit_budget = True
+                        wall_budget_hit = True
                         break
                     raw_len = len(raw)
                     if not raw.strip() or _can_head_skip_cold_line(raw):
                         if raw_len > 65536 and time.monotonic() >= deadline:
                             hit_budget = True
+                            wall_budget_hit = True
                             break
                         continue
                     entry = TranscriptEntry.from_json(raw.decode("utf-8", errors="replace"))
                     if entry is None:
                         if raw_len > 65536 and time.monotonic() >= deadline:
                             hit_budget = True
+                            wall_budget_hit = True
                             break
                         continue
                     backward_rev.append(entry)
@@ -4152,6 +4161,7 @@ def read_condensed_tail_streaming(
                             break
                     if raw_len > 65536 and time.monotonic() >= deadline:
                         hit_budget = True
+                        wall_budget_hit = True
                         break
                 if hit_budget:
                     break
@@ -4164,8 +4174,10 @@ def read_condensed_tail_streaming(
                 if chunk_start == 0:
                     reached_bof = True
                     break
-                if bytes_scanned >= max_bytes or time.monotonic() >= deadline:
+                wall_deadline = time.monotonic() >= deadline
+                if bytes_scanned >= max_bytes or wall_deadline:
                     hit_budget = True
+                    wall_budget_hit = wall_budget_hit or wall_deadline
                     break
             else:
                 if bytes_scanned >= max_bytes and scan_end > max_bytes:
@@ -4195,6 +4207,7 @@ def read_condensed_tail_streaming(
             source_signature=source_sig,
             source_is_plain=source_is_plain,
             archive_generation=archive_generation,
+            wall_budget_hit=wall_budget_hit,
         )
 
     has_more = (not reached_bof) or hit_budget
@@ -4472,6 +4485,7 @@ def read_condensed_tail_streaming(
         source_signature=source_sig,
         source_is_plain=source_is_plain,
         archive_generation=archive_generation,
+        wall_budget_hit=wall_budget_hit,
     )
 
 
