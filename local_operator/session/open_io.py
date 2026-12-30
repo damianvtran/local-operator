@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import functools
 import threading
-from collections.abc import Awaitable, Callable, Iterator
+import weakref
+from collections.abc import Awaitable, Callable, Hashable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
@@ -216,6 +218,108 @@ async def offload(fn: Callable[_P, _T], /, *args: _P.args, **kwargs: _P.kwargs) 
     if getattr(_lane, "inside", False):
         return fn(*args, **kwargs)
     return await _run_on(_fallback_pool(), fn, args, kwargs, joined_at_loop_shutdown=False)
+
+
+class _Flight:
+    """One shared coalesced read: its driver task and how many callers await it."""
+
+    __slots__ = ("task", "waiters")
+
+    def __init__(self, task: asyncio.Task[Any]) -> None:
+        self.task = task
+        self.waiters = 1
+
+
+#: In-flight coalesced reads per event loop, keyed by the caller's request key.
+#:
+#: WHY PER LOOP. A flight's driver is an ``asyncio.Task`` bound to the loop that
+#: created it and its waiters await that loop's futures; two loops in one
+#: process (tests, an embedded server) must never join each other's task. An
+#: entry is dropped the moment its task finishes or its last awaiter leaves
+#: (see :func:`offload_coalesced`), so nothing is retained between reads; the
+#: weak key only saves explicit cleanup of a table nothing is left to clear.
+_flights_lock = threading.Lock()
+_flights: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[Hashable, _Flight]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _flight_table(loop: asyncio.AbstractEventLoop) -> dict[Hashable, _Flight]:
+    table = _flights.get(loop)
+    if table is None:
+        table = {}
+        _flights[loop] = table
+    return table
+
+
+def _flight_finished(
+    loop: asyncio.AbstractEventLoop, key: Hashable, flight: _Flight, _task: asyncio.Task[Any]
+) -> None:
+    """Drop a finished flight from its loop's table and retrieve its outcome."""
+    with _flights_lock:
+        table = _flights.get(loop)
+        if table is not None and table.get(key) is flight:
+            del table[key]
+    if not flight.task.cancelled():
+        # Retrieved so a shared read whose waiters all left (or whose failure
+        # no remaining waiter saw) never logs "Task exception was never
+        # retrieved" at GC; every awaiter still receives the exception.
+        flight.task.exception()
+
+
+async def offload_coalesced(
+    key: Hashable, fn: Callable[_P, _T], /, *args: _P.args, **kwargs: _P.kwargs
+) -> _T:
+    """Single-flight :func:`offload`: concurrent callers with the same ``key`` share one read.
+
+    WHY. A conversation switch that is slow enough for the client to abort and
+    retry used to queue a SECOND identical page read behind the first on the
+    two-wide open lane (serve-stall incident 2026-12-30: 31 aborted switches
+    against 38 answered ones in 20 minutes, one open paying 30.3 s of queue
+    wait). The same page requested again while its read is queued or running
+    is the same question: join the in-flight read instead of enqueuing
+    duplicate work, and hand every awaiter the same result (or exception).
+
+    WAITER ACCOUNTING. The shared read lives exactly as long as someone awaits
+    it. Each caller's own cancellation (a client disconnect) only leaves its
+    share: a cancelled joiner never keeps the read alive, and a cancelled
+    leader hands it to the joiners that remain. When the LAST awaiter leaves
+    before the read finished, the driver task is cancelled; if the read is
+    still queued on its lane that cancels the pool's pending item and ``fn``
+    never runs (a thread that already started cannot be interrupted -- its
+    result is simply dropped). The registry entry is removed in both exits, so
+    no flight outlives the read or the waiters.
+
+    The driver task copies this task's context, so a lane bound with
+    :func:`use_worker` (or the unbound fallback lane choice) is the same one
+    :func:`offload` would have used.
+    """
+    loop = asyncio.get_running_loop()
+    with _flights_lock:
+        table = _flight_table(loop)
+        flight = table.get(key)
+        if flight is None:
+            task = asyncio.ensure_future(offload(fn, *args, **kwargs))
+            flight = _Flight(task)
+            table[key] = flight
+            task.add_done_callback(functools.partial(_flight_finished, loop, key, flight))
+        else:
+            flight.waiters += 1
+    try:
+        # Shielded: this awaiter's cancellation must not cancel the shared
+        # read while another awaiter is still counting on it.
+        return await asyncio.shield(flight.task)
+    finally:
+        abandoned: asyncio.Task[Any] | None = None
+        with _flights_lock:
+            flight.waiters -= 1
+            if flight.waiters <= 0 and not flight.task.done():
+                table = _flights.get(loop)
+                if table is not None and table.get(key) is flight:
+                    del table[key]
+                abandoned = flight.task
+        if abandoned is not None:
+            abandoned.cancel()
 
 
 async def offload_blocking(fn: Callable[_P, _T], /, *args: _P.args, **kwargs: _P.kwargs) -> _T:

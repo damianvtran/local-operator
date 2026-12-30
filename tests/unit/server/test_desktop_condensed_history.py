@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import threading
+import time
 from collections.abc import MutableMapping
 from pathlib import Path
 from typing import Any
@@ -2367,3 +2369,219 @@ async def test_streaming_history_cached_by_witness_and_emits_read_size_split(
     third = await bridge.history(**read_kwargs, open_timing=third_timing)
     assert third_timing.history_worker_s is not None  # append moved the witness
     assert any(row["id"] == "ac-new-tail" for row in third["entries"])
+
+
+def _condensed_flight_waiters() -> int:
+    """How many callers currently await a coalesced condensed read on this loop."""
+    from local_operator.session import open_io
+
+    with open_io._flights_lock:
+        table = open_io._flights.get(asyncio.get_running_loop())
+        return sum(flight.waiters for flight in table.values()) if table else 0
+
+
+async def _wait_until(predicate: Any, what: str) -> None:
+    deadline = time.monotonic() + 10.0
+    while not predicate():
+        assert time.monotonic() < deadline, f"timed out waiting for {what}"
+        await asyncio.sleep(0.002)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_identical_condensed_opens_share_one_worker_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two opens of the same condensed page at once share ONE worker read.
+
+    Incident 2026-12-30: an aborted switch's retry queued a second identical
+    page read behind the first on the bounded lane (30.3 s queue wait). The
+    same session + same request key is one read: every concurrent opener gets
+    the shared result and the worker runs once; a later quiet re-open is still
+    the cache hit with worker-only timing fields None.
+    """
+    from local_operator.server.utils import desktop_sessions as module
+    from local_operator.session import condensed_page_cache, open_io
+
+    condensed_page_cache.reset_condensed_page_cache()
+    sid = "c0de0000c0a1"
+    _make_dense_journal(tmp_path, sid, turns=4, tools_per_turn=2)
+    _index_session(tmp_path, sid)
+    entered = threading.Event()
+    release = threading.Event()
+    calls: list[str] = []
+    real = module.read_condensed_page
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        calls.append("read")
+        entered.set()
+        assert release.wait(10.0), "test barrier did not release"
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(module, "read_condensed_page", spy)
+    bridge = DesktopSessionBridge(tmp_path, sid, str(tmp_path))
+    first_timing = module.OpenFrameTiming(time.monotonic())
+    first = asyncio.create_task(bridge.history(condensed=True, limit=2, open_timing=first_timing))
+    second: asyncio.Task[Any] | None = None
+    try:
+        await _wait_until(entered.is_set, "the shared read to start")
+        second_timing = module.OpenFrameTiming(time.monotonic())
+        second = asyncio.create_task(
+            bridge.history(condensed=True, limit=2, open_timing=second_timing)
+        )
+        await _wait_until(lambda: _condensed_flight_waiters() == 2, "the second open to join")
+        release.set()
+        left, right = await asyncio.gather(first, second)
+        assert left["entries"] == right["entries"]
+        assert left["condensed_state"] == right["condensed_state"] == "indexed"
+        assert calls == ["read"], "concurrent identical opens share one worker read"
+        assert _condensed_flight_waiters() == 0, "a finished flight is dropped"
+        # Both opens report the shared worker read (the joiner against its own
+        # submission: queue wait is clamped at 0 when the worker was already up).
+        for timing in (first_timing, second_timing):
+            assert timing.history_worker_s is not None and timing.history_worker_s >= 0
+            assert timing.history_read_s is not None and timing.history_size_s is not None
+            assert timing.offload_queue_s is not None and timing.offload_queue_s >= 0
+        assert open_io._flights.get(asyncio.get_running_loop()) in (None, {})
+        # A quiet re-open after the flight is a cache hit: no worker, no timings.
+        third_timing = module.OpenFrameTiming(time.monotonic())
+        third = await bridge.history(condensed=True, limit=2, open_timing=third_timing)
+        assert third["entries"] == left["entries"]
+        assert third_timing.history_worker_s is None
+        assert third_timing.offload_queue_s is None
+        assert calls == ["read"]
+    finally:
+        release.set()
+        pending = [task for task in (first, second) if task is not None and not task.done()]
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_condensed_opens_never_run_a_queued_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A retried-then-aborted open must not leave a read waiting on the lane."""
+    from local_operator.server.utils import desktop_sessions as module
+    from local_operator.server.utils.executors import ServerExecutors
+    from local_operator.session import condensed_page_cache, open_io
+
+    condensed_page_cache.reset_condensed_page_cache()
+    sid = "c0de0000c0a2"
+    _make_dense_journal(tmp_path, sid, turns=4, tools_per_turn=2)
+    _index_session(tmp_path, sid)
+    executors = ServerExecutors(snapshot_workers=1)
+    bridge = DesktopSessionBridge(tmp_path, sid, str(tmp_path), executors=executors)
+    real_worker = bridge._open_worker
+    submitted: list[int] = []
+
+    async def counting_worker(fn: Any, /, *args: Any, **kwargs: Any) -> Any:
+        submitted.append(1)
+        return await real_worker(fn, *args, **kwargs)
+
+    setattr(bridge, "_open_worker", counting_worker)
+    reads: list[str] = []
+    real = module.read_condensed_page
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        reads.append("read")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(module, "read_condensed_page", spy)
+    busy = threading.Event()
+    release = threading.Event()
+    first: asyncio.Task[Any] | None = None
+    second: asyncio.Task[Any] | None = None
+    try:
+
+        def blocker() -> str:
+            busy.set()
+            assert release.wait(10.0), "test barrier did not release"
+            return "blocker"
+
+        with open_io.use_worker(bridge._open_worker):
+            gate = asyncio.create_task(open_io.offload(blocker))
+            await _wait_until(busy.is_set, "the single snapshot worker to be occupied")
+            first = asyncio.create_task(bridge.history(condensed=True, limit=2))
+            second = asyncio.create_task(bridge.history(condensed=True, limit=2))
+            await _wait_until(
+                lambda: len(submitted) >= 2 and _condensed_flight_waiters() == 2,
+                "the shared read to be queued behind the busy worker",
+            )
+            first.cancel()
+            second.cancel()
+            for task in (first, second):
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            assert _condensed_flight_waiters() == 0, "no cancelled opener keeps the read alive"
+            # Let the flight's cancellation reach the pool queue, then free the
+            # lane: a read that was still queued would run right now.
+            for _ in range(10):
+                await asyncio.sleep(0)
+            release.set()
+            assert await gate == "blocker"
+        await asyncio.sleep(0.1)
+        assert reads == [], "cancelled opens must not consume the snapshot lane"
+        # The lane still serves a live open afterwards.
+        assert (await bridge.history(condensed=True, limit=2))["condensed"] is True
+        assert reads == ["read"]
+    finally:
+        release.set()
+        pending = [task for task in (first, second) if task is not None and not task.done()]
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        executors.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_archive_only_condensed_flight_key_carries_its_source_witness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An archive-only session coalesces on the ARCHIVE witness, not request args alone.
+
+    There is no plain transcript.jsonl, so the streaming witness is absent; the
+    raw flight key must still carry the resolved source's stat so two concurrent
+    identical opens cannot merge across an archive replacement.
+    """
+    from local_operator.session import compression, condensed_page_cache, open_io
+
+    condensed_page_cache.reset_condensed_page_cache()
+    sid = "c0de0000c0a3"
+    sdir = _make_dense_journal(tmp_path, sid, turns=2, tools_per_turn=2)
+    outcome = compression.compress_session(sdir)
+    assert outcome.status == "compressed", outcome
+    assert not (sdir / TRANSCRIPT_FILENAME).exists()
+    archive = compression.archive_path(sdir)
+    assert archive is not None
+
+    keys: list[tuple[Any, ...]] = []
+    real_coalesced = open_io.offload_coalesced
+
+    async def recording(key: Any, fn: Any, /, *args: Any, **kwargs: Any) -> Any:
+        keys.append(key)
+        return await real_coalesced(key, fn, *args, **kwargs)
+
+    monkeypatch.setattr(open_io, "offload_coalesced", recording)
+    bridge = DesktopSessionBridge(tmp_path, sid, str(tmp_path))
+    first = await bridge.history(condensed=True, limit=2)
+    second = await bridge.history(condensed=True, limit=2)
+    assert first["entries"] == second["entries"]
+    assert len(keys) == 2
+    assert keys[0][0] == keys[1][0] == "condensed-raw"
+    witness = keys[0][2]
+    assert isinstance(witness, tuple) and witness[0] == archive.name
+    stat = archive.stat()
+    assert witness[1:4] == (stat.st_ino, stat.st_size, stat.st_mtime_ns)
+    assert keys[1] == keys[0], "same archive witness -> same flight key"
+
+    # Replace the archive (new mtime): the raw flight key must move with it.
+    bumped = stat.st_mtime_ns + 1_000_000
+    os.utime(archive, ns=(stat.st_atime_ns, bumped))
+    assert (await bridge.history(condensed=True, limit=2))["entries"] == first["entries"]
+    assert len(keys) == 3
+    assert keys[2][0] == "condensed-raw"
+    assert keys[2][2] is not None and keys[2][2][3] == bumped
+    assert keys[2] != keys[0], "a replaced archive witness must not coalesce with the old one"
