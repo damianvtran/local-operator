@@ -109,10 +109,10 @@ class AttentionCoordinator:
         self._revision: tuple[int, int, int] | None = None
         self._last_authoritative_at: float = 0.0
         self._last_failed: bool = False
-        #: Monotonic time of the last tick that CONFIRMED the store's state at
-        #: ``_revision`` (quiet, unchanged, changed or initial: all four are
-        #: successful checks). Read by ``confirmed_at`` for a bridge whose
-        #: attention was applied at that revision.
+        #: Monotonic time of the last successful tick -- quiet, unchanged,
+        #: changed or initial all affirm the state ``_last_states`` holds for
+        #: every subscribed session. Read by ``confirmed_at`` for a bridge
+        #: whose held attention state equals that entry.
         self._confirmed_at: float = 0.0
         self._task: asyncio.Task[None] | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -128,20 +128,25 @@ class AttentionCoordinator:
         """Whether the shared background poller task is currently live."""
         return self._task is not None and not self._task.done()
 
-    def confirmed_at(self, revision: Any) -> float:
-        """Monotonic time the store was last confirmed at ``revision``, else 0.0.
+    def confirmed_at(self, session_id: str, state: dict[str, Any]) -> float:
+        """Monotonic time the coordinator last confirmed ``state`` for ``session_id``.
 
-        A bridge holds an attention state read at some store ``revision`` (the
-        key half of its ``attention_poll_key``). The shared poll confirms that
-        revision still stands without writing anything back to the bridge: a
-        quiet tick (the DB fingerprint did not move) and an unchanged revision
-        read both mean nothing was written since. A snapshot on that bridge can
-        then answer from the value it already holds instead of paying for
-        another SQLite read inside its bounded wait (``_attention_fresh``).
-        ``0.0`` (never confirmed, or a different revision) leaves the caller on
-        its own read path.
+        WHAT THIS IS FOR. A bridge holds an attention state it got from a push
+        or its own read. On every successful tick the coordinator confirms
+        EVERY subscribed session's state: a quiet tick (the DB fingerprint did
+        not move) and an unchanged revision read confirm the last read still
+        stands, and a changed tick's ``state_many`` reads all subscribed
+        identities in one snapshot. So a write to some OTHER conversation moves
+        the revision without un-confirming this session -- the held state is
+        still the store's answer, and this returns the time the last tick
+        confirmed it (``_confirmed_at``).
+
+        ``0.0`` (never confirmed, unsubscribed, or the coordinator holds a
+        DIFFERENT state for the session) leaves the caller on its own read
+        path.
         """
-        if self._revision is None or self._revision != revision:
+        held = self._last_states.get(session_id)
+        if held is None or held != state:
             return 0.0
         return self._confirmed_at
 
@@ -315,9 +320,9 @@ class AttentionCoordinator:
             return False
 
         # This tick checked the store (its fingerprint, its revision, or both
-        # and the states) and found it consistent with ``_revision``: that is
-        # the confirmation ``confirmed_at`` hands to a bridge holding a value
-        # read at that revision.
+        # and the states): every subscribed session's held state is the store's
+        # answer as of now, which is the confirmation ``confirmed_at`` hands to
+        # a bridge holding that state.
         self._confirmed_at = time.monotonic()
 
         if outcome == "quiet":

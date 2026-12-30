@@ -3086,10 +3086,11 @@ class DesktopSessionBridge:
         #: without letting unrelated coordinator polls mask a still-blocked read.
         self._attention_applied_seq = 0
         #: Monotonic time ``self.attention`` was last CONFIRMED against the store:
-        #: a read landed (this bridge's own refresh, or a poll push carrying a
-        #: ``state_many`` read). The shared coordinator's quiet ticks confirm the
-        #: same thing through :meth:`AttentionCoordinator.confirmed_at` without
-        #: writing back to the bridge. A snapshot inside
+        #: a read landed (this bridge's own refresh -- the only source for a
+        #: peer's conversation -- or a poll push carrying a ``state_many`` read).
+        #: The shared coordinator's ticks confirm every subscribed session's
+        #: held state again through :meth:`AttentionCoordinator.confirmed_at`
+        #: without writing back to the bridge. A snapshot inside
         #: ``ATTENTION_SNAPSHOT_FRESH_S`` of a confirmation answers from the value
         #: in hand instead of paying for another read (see ``_attention_fresh``).
         self._attention_confirmed_at = 0.0
@@ -6876,10 +6877,13 @@ class DesktopSessionBridge:
     def _attention_fresh(self) -> bool:
         """Whether ``self.attention`` answers a snapshot without another read.
 
-        THE VALUE IN HAND MAY ALREADY BE THE ANSWER. ``self.attention`` is read
-        from the store by this bridge's own refresh and by the shared
-        coordinator's ``state_many`` push, and the coordinator's poll confirms
-        the store unchanged at that revision on every tick (``confirmed_at``).
+        THE VALUE IN HAND MAY ALREADY BE THE ANSWER. ``self.attention`` is
+        read from the store by this bridge's own refresh and by the shared
+        coordinator's ``state_many`` push; ``_attention_confirmed_at`` is the
+        time a read landed, and the coordinator confirms every subscribed
+        session's state on each successful tick (``confirmed_at`` -- a write to
+        some other conversation moves the revision but not this session's
+        state, and a changed tick's ``state_many`` re-reads all of them).
         While a confirmation is within ``ATTENTION_SNAPSHOT_FRESH_S`` the
         snapshot serves the value it holds instead of starting a fresh SQLite
         read inside the ``ATTENTION_SNAPSHOT_WAIT_S`` window: under load that
@@ -6889,6 +6893,11 @@ class DesktopSessionBridge:
         already had. A store write the poll has not seen yet moves the revision
         on its next tick, fails this check, and still publishes its
         ``attention`` frame through the ordinary changed path.
+
+        A bridge the coordinator does not poll (a peer's conversation, whose
+        read is its own in-memory state) is answered by the confirmation the
+        standalone poll stamps when the remote state it re-read equals the one
+        applied.
         """
         state = self.attention
         if not state:
@@ -6903,15 +6912,13 @@ class DesktopSessionBridge:
         )
         if bool(state.get("supported")) != supported_now:
             return False
-        key = self.attention_poll_key
+        confirmed_at = self._attention_confirmed_at
         coordinator = self._attention_coordinator
-        if coordinator is not None and key is not None:
-            # The coordinator owns the answer for a bridge it polls: its
-            # confirmation must name the same revision this bridge applied
-            # (a moved revision means a state read is pending, so read).
-            confirmed_at = coordinator.confirmed_at(key[0])
-        else:
-            confirmed_at = self._attention_confirmed_at
+        if coordinator is not None:
+            # ``supported`` is this bridge's attach projection; what the
+            # coordinator confirmed is the store state it read.
+            store_state = {k: v for k, v in state.items() if k != "supported"}
+            confirmed_at = max(confirmed_at, coordinator.confirmed_at(self.session_id, store_state))
         return (time.monotonic() - confirmed_at) <= ATTENTION_SNAPSHOT_FRESH_S
 
     def _shared_attention_refresh(self) -> asyncio.Task[dict[str, Any]]:

@@ -1322,3 +1322,54 @@ async def test_a_write_the_poll_has_not_confirmed_is_served_then_published(
             )
     finally:
         await pool.close()
+
+
+@pytest.mark.asyncio
+async def test_a_write_to_an_unrelated_conversation_keeps_a_bridges_attention_fresh(
+    tmp_path, monkeypatch
+):
+    """A store write for another conversation must not disable A's freshness.
+
+    ``attention.db`` is one store for every conversation: publishing an
+    unrelated completion moves its revision, and the coordinator's changed tick
+    re-reads all subscribed sessions in one ``state_many``. A's held state is
+    still the store's answer, so the snapshot keeps answering from it without a
+    refresh read, and the following tick confirms it again.
+    """
+    pool = DesktopSessions(tmp_path)
+    # Manual ticks only: the poll loop's first tick establishes the baseline,
+    # then this cadence parks it so the test drives the next ticks itself.
+    pool.attention_coordinator._poll_interval_s = 3600.0
+    sid = await pool.create(str(tmp_path))
+    token = _publish(tmp_path, sid, "result-a")
+    unrelated = "abcdef012345"
+    try:
+        async with pool.session(sid) as bridge:
+            await _first_poll_committed(bridge, token)
+            refreshes = 0
+            original = bridge._shared_attention_refresh
+
+            def counting_refresh():
+                nonlocal refreshes
+                refreshes += 1
+                return original()
+
+            monkeypatch.setattr(bridge, "_shared_attention_refresh", counting_refresh)
+
+            _publish(tmp_path, unrelated, "result-other")
+            assert await pool.attention_coordinator.tick() is True
+            frame = await bridge.snapshot()
+            assert refreshes == 0, "an unrelated conversation's write disabled the reuse"
+            snapshot = frame["payload"]["frontend"]["snapshot"]
+            assert snapshot["attention"]["completion_token"] == token
+            assert bridge.attention_served_stale is False
+
+            # The next tick (nothing moved) confirms A's held state again.
+            assert await pool.attention_coordinator.tick() is False
+            again = await bridge.snapshot()
+            assert refreshes == 0
+            assert (
+                again["payload"]["frontend"]["snapshot"]["attention"]["completion_token"] == token
+            )
+    finally:
+        await pool.close()
