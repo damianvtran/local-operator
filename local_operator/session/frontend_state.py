@@ -10124,6 +10124,11 @@ class FrontendStateStore:
                 # value stays the fallback for a host that exposes neither
                 # attribute.
                 "cwd": session_cwd or state.cwd,
+                # A busy owner's off-loop bind serves this snapshot before
+                # refresh_from_session can run. Viewers treat every owner
+                # snapshot as live, so restore only THIS owner's MCP round
+                # here. Cold viewers read the checkpoint itself as history.
+                "mcp_startup": _json_value(getattr(session, "mcp_startup", None)),
                 "usage_components": _capped_components(state.usage_components),
                 # The checkpoint describes a previous runtime, not a scheduler
                 # to restart. Keep its progress visible without claiming an
