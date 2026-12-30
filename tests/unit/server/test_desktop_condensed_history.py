@@ -2289,3 +2289,81 @@ async def test_append_base_locate_is_bounded_on_large_journals(
     # first row is outside it: exactly one bounded locate, and no unbounded one.
     assert windows == [bound], windows
     assert (tmp_path / "sessions" / sid / TRANSCRIPT_FILENAME).stat().st_size > bound
+
+
+@pytest.mark.asyncio
+async def test_streaming_history_cached_by_witness_and_emits_read_size_split(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A streaming first-paint page is cached by journal witness and times read vs sizing."""
+    import time
+
+    from local_operator.server.utils import desktop_sessions as module
+    from local_operator.session import condensed_page_cache
+    from local_operator.session.attached import AttachedSession
+    from local_operator.session.frontend_state import FrontendSessionState
+
+    sid = "a1b2c3d4e5f6"
+    sdir = _make_dense_journal(tmp_path, sid, turns=5, tools_per_turn=4, unsettled_tail=True)
+    condensed_page_cache.reset_condensed_page_cache()
+    bridge = DesktopSessionBridge(tmp_path, sid, str(tmp_path))
+    remote = AttachedSession(
+        config_dir=tmp_path,
+        session_id=sid,
+        takeover_factory=module._no_takeover,
+        surface="desktop",
+    )
+    remote._install_frontend(
+        FrontendSessionState(session_id=sid, epoch="e-stream", cwd=str(tmp_path), streaming=True)
+    )
+    bridge.remote = remote
+    monkeypatch.setattr(bridge, "_is_tail_live", lambda: True)
+    monkeypatch.setattr(bridge, "_schedule_order_correction", lambda *a, **k: False)
+    monkeypatch.setattr(ti, "arm_refresh", lambda *a, **k: None)
+    marker = sdir / ".session.pid"
+    marker.write_text(str(os.getpid()))
+
+    read_kwargs: dict[str, Any] = dict(
+        limit=None,
+        entry_times=False,
+        open_frame=True,
+        condensed=True,
+        display_mode="by-turn",
+        hide_cross_session=False,
+        snapshot_budget=True,
+        journal_order=True,
+        supplements=False,
+        diff_bindings=False,
+    )
+    timing = module.OpenFrameTiming(time.monotonic())
+    first = await bridge.history(**read_kwargs, open_timing=timing)
+    assert first["condensed_state"] == "streaming"
+    assert timing.history_worker_s is not None and timing.history_worker_s >= 0
+    assert timing.history_read_s is not None and timing.history_size_s is not None
+    assert timing.history_read_s >= 0 and timing.history_size_s >= 0
+    assert timing.history_read_s + timing.history_size_s <= timing.history_worker_s + 1e-6
+
+    second_timing = module.OpenFrameTiming(time.monotonic())
+    second = await bridge.history(**read_kwargs, open_timing=second_timing)
+    assert second["entries"] == first["entries"]
+    assert second["next_before_id"] == first["next_before_id"]
+    # Same journal witness: cache hit, the worker never ran this time.
+    assert second_timing.history_worker_s is None
+
+    with (sdir / TRANSCRIPT_FILENAME).open("ab") as handle:
+        handle.write(
+            _line(
+                "ac-new-tail",
+                1_800_000_000.0,
+                "message",
+                {
+                    "role": "assistant",
+                    "content": [],
+                    "tool_calls": [{"id": "call-new", "name": "bash", "arguments": {"op": "run"}}],
+                },
+            )
+        )
+    third_timing = module.OpenFrameTiming(time.monotonic())
+    third = await bridge.history(**read_kwargs, open_timing=third_timing)
+    assert third_timing.history_worker_s is not None  # append moved the witness
+    assert any(row["id"] == "ac-new-tail" for row in third["entries"])

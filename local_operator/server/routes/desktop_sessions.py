@@ -9654,6 +9654,8 @@ def _slow_open_fields(
         "offload_queue_ms": ms(timing.offload_queue_s),
         "history_worker_ms": ms(timing.history_worker_s),
         "history_resume_ms": ms(timing.history_resume_s),
+        "history_read_ms": ms(timing.history_read_s),
+        "history_size_ms": ms(timing.history_size_s),
     }
 
 
@@ -9675,7 +9677,8 @@ def _log_slow_open(session_id: str, timing: OpenFrameTiming, now: float) -> dict
         "snap_total_ms=%.1f gen_snapshot_ms=%.1f encode_ms=%.1f "
         "locate_ms=%.1f bridge_lock_ms=%.1f facade_ms=%.1f attach_ms=%.1f "
         "subscribe_ms=%.1f fork_ms=%.1f header_ms=%.1f offload_queue_ms=%.1f "
-        "history_worker_ms=%.1f history_resume_ms=%.1f",
+        "history_worker_ms=%.1f history_resume_ms=%.1f history_read_ms=%.1f "
+        "history_size_ms=%.1f",
         stages["session"],
         stages["chars"],
         stages["open_ms"],
@@ -9697,6 +9700,8 @@ def _log_slow_open(session_id: str, timing: OpenFrameTiming, now: float) -> dict
         stages["offload_queue_ms"],
         stages["history_worker_ms"],
         stages["history_resume_ms"],
+        stages["history_read_ms"],
+        stages["history_size_ms"],
     )
     return stages
 

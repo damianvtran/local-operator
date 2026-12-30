@@ -7377,3 +7377,204 @@ def test_first_paint_snapshot_wire_cap_is_capped_and_paginates_the_rest(tmp_path
         seen = ids + seen
         cursor = page.next_before_id if page.has_more else None
     assert seen == expected_ids
+
+
+def _live_tail_lines(pairs: int, payload: str, *, start_ts: float = 1_700_000_000.0) -> list[bytes]:
+    lines: list[bytes] = [
+        _entry_line(
+            "u-live",
+            start_ts,
+            "message",
+            {"role": "user", "content": [{"type": "text", "text": "go"}]},
+        ),
+        _entry_line(
+            "att-live",
+            start_ts + 0.05,
+            "custom",
+            {"custom_type": "attention_started", "details": {"turn": 0}},
+        ),
+    ]
+    for k in range(pairs):
+        cid = f"call-live-{k}"
+        lines.append(
+            _entry_line(
+                f"ac-live-{k}",
+                start_ts + 1.0 + k * 2.0,
+                "message",
+                {
+                    "role": "assistant",
+                    "content": [],
+                    "tool_calls": [{"id": cid, "name": "bash", "arguments": {"op": "run"}}],
+                },
+            )
+        )
+        lines.append(
+            _entry_line(
+                f"tr-live-{k}",
+                start_ts + 2.0 + k * 2.0,
+                "message",
+                {
+                    "role": "tool",
+                    "tool_call_id": cid,
+                    "tool_name": "bash",
+                    "content": [{"type": "text", "text": payload}],
+                    "is_error": False,
+                },
+            )
+        )
+        if k % 9 == 0:
+            lines.append(
+                _entry_line(
+                    f"att-mid-{k}",
+                    start_ts + 2.5 + k * 2.0,
+                    "custom",
+                    {"custom_type": "attention_started", "details": {"turn": k + 1}},
+                )
+            )
+    return lines
+
+
+def test_bounded_raw_live_tail_matches_generic_path_in_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The bounded raw live-tail fast path is byte-identical to the generic walk."""
+    sid = "a1b2c3d4e5f6"
+    sdir = tmp_path / "sessions" / sid
+    sdir.mkdir(parents=True)
+    payload = "x" * 6000
+    (sdir / TRANSCRIPT_FILENAME).write_bytes(b"".join(_live_tail_lines(60, payload)))
+    kwargs: dict[str, Any] = dict(
+        limit_turns=12,
+        live=True,
+        session_id=sid,
+        journal_order=True,
+        supplements=True,
+        diff_bindings=False,
+        snapshot_budget=True,
+        max_wire_bytes=None,
+    )
+    calls: list[bool] = []
+    real_fast = condensed_reader._bounded_raw_tail_snapshot
+
+    def spy_fast(*args: Any, **k: Any) -> Any:
+        out = real_fast(*args, **k)
+        calls.append(out is not None)
+        return out
+
+    monkeypatch.setattr(condensed_reader, "_bounded_raw_tail_snapshot", spy_fast)
+    fast = condensed_reader.read_condensed_page(sdir, **kwargs)
+    assert calls and any(calls), "fast bounded raw-tail path was not exercised"
+    assert fast.condensed_state == "streaming"
+    assert fast.has_more is True
+    ids = [row["id"] for row in fast.entries]
+    assert ids and len(ids) == len(set(ids))
+    ts = [row["ts"] for row in fast.entries]
+    assert ts == sorted(ts), "kept rows are not in chronological order"
+    # An invocation marker inside the kept tail must stamp the same flags.
+    assert any(row.get("invocation_start") is True for row in fast.entries)
+
+    monkeypatch.setattr(condensed_reader, "_bounded_raw_tail_snapshot", lambda *a, **k: None)
+    generic = condensed_reader.read_condensed_page(sdir, **kwargs)
+    assert fast == generic
+
+
+def test_append_prefix_live_tail_bailout_skips_full_suffix_parse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stale companion past the re-projection bound answers without parsing the suffix."""
+    sid = "b1c2d3e4f5a6"
+    sdir = tmp_path / "sessions" / sid
+    sdir.mkdir(parents=True)
+    old_lines: list[bytes] = [
+        _entry_line(
+            "u-old",
+            1_700_000_000.0,
+            "message",
+            {"role": "user", "content": [{"type": "text", "text": "old"}]},
+        )
+    ]
+    ts = 1_700_000_001.0
+    for k in range(140):
+        cid = f"call-old-{k}"
+        old_lines.append(
+            _entry_line(
+                f"ac-old-{k}",
+                ts + k * 2.0,
+                "message",
+                {
+                    "role": "assistant",
+                    "content": [],
+                    "tool_calls": [{"id": cid, "name": "bash", "arguments": {"op": "run"}}],
+                },
+            )
+        )
+        old_lines.append(
+            _entry_line(
+                f"tr-old-{k}",
+                ts + k * 2.0 + 0.5,
+                "message",
+                {
+                    "role": "tool",
+                    "tool_call_id": cid,
+                    "tool_name": "bash",
+                    "content": [{"type": "text", "text": f"out {k}"}],
+                    "is_error": False,
+                },
+            )
+        )
+    old_lines.append(
+        _entry_line(
+            "ans-old",
+            ts + 400.0,
+            "message",
+            {"role": "assistant", "content": [{"type": "text", "text": "done"}]},
+        )
+    )
+    old_lines.append(
+        _entry_line(
+            "ca-old",
+            ts + 401.0,
+            "custom",
+            {
+                "custom_type": "completion_attention",
+                "details": {"anchor": "ans-old", "kind": "closed"},
+            },
+        )
+    )
+    journal = sdir / TRANSCRIPT_FILENAME
+    journal.write_bytes(b"".join(old_lines))
+    idx = ti.refresh_index(tmp_path, sid)
+    assert idx is not None
+    assert index_read_model.publish(tmp_path, sid, idx)
+    ti._reset_for_tests()
+    index_read_model.reset_for_tests()
+    # Append a new live active run after the settled long companion tail.
+    with journal.open("ab") as handle:
+        handle.write(b"".join(_live_tail_lines(60, "y" * 6000, start_ts=ts + 500.0)))
+
+    def no_suffix_parse(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("full appended-suffix parse must be skipped for the bailout page")
+
+    monkeypatch.setattr(condensed_reader, "_read_appended_suffix", no_suffix_parse)
+    kwargs: dict[str, Any] = dict(
+        limit_turns=12,
+        live=True,
+        session_id=sid,
+        journal_order=True,
+        snapshot_budget=True,
+        max_wire_bytes=None,
+    )
+    fast = condensed_reader.read_condensed_page(sdir, **kwargs)
+    assert fast.condensed_state == "streaming"
+    assert fast.has_more is True and fast.source_signature is not None
+    ids = [row["id"] for row in fast.entries]
+    assert ids and len(ids) == len(set(ids))
+    assert any(i.startswith("tr-live-") for i in ids)
+
+    # Forced generic path (no fast page anywhere) must produce the same page.
+    monkeypatch.undo()
+    monkeypatch.setattr(condensed_reader, "_bounded_raw_tail_snapshot", lambda *a, **k: None)
+    ti._reset_for_tests()
+    index_read_model.reset_for_tests()
+    generic = condensed_reader.read_condensed_page(sdir, **kwargs)
+    assert fast == generic

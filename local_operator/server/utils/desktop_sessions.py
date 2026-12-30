@@ -712,6 +712,8 @@ class OpenFrameTiming:
         "offload_queue_s",
         "history_worker_s",
         "history_resume_s",
+        "history_read_s",
+        "history_size_s",
     )
 
     def __init__(self, route_at: float) -> None:
@@ -738,6 +740,8 @@ class OpenFrameTiming:
         self.offload_queue_s: float | None = None
         self.history_worker_s: float | None = None
         self.history_resume_s: float | None = None
+        self.history_read_s: float | None = None
+        self.history_size_s: float | None = None
 
 
 @dataclass(slots=True)
@@ -794,16 +798,20 @@ class _ColdSnapshotCut:
 
 
 def _read_condensed_sized(
-    directory: Any, *, want_size: bool, **kwargs: Any
+    directory: Any, *, want_size: bool, phase_out: list[float] | None = None, **kwargs: Any
 ) -> tuple[Any, int | None]:
     """Read one condensed page in a worker and size it there for the page cache.
 
     Sizing a page walks its reachable objects (milliseconds on a large page), so
     keep it off the event loop just like ``page_cache._read_and_publish``.
     ``read_condensed_page`` is resolved from this module's globals so a test spy
-    patching it still observes the real call.
+    patching it still observes the real call. ``phase_out`` (when given) gets
+    one monotonic mark after the page read so the open's worker stage can split
+    the read itself from the cache-sizing walk that follows it.
     """
     result = read_condensed_page(directory, **kwargs)
+    if phase_out is not None:
+        phase_out.append(time.monotonic())
     if want_size and result is not kwargs.get("append_previous"):
         return result, size_condensed_page(result)
     return result, None
@@ -7611,7 +7619,45 @@ class DesktopSessionBridge:
                 )
         if open_timing is not None:
             open_timing.header_s = time.monotonic() - header_at
+        # A STREAMING PAGE HAS A WITNESS TOO: the streamed fallback (and the
+        # append-prefix bailout that lands there) used to be recomputed on
+        # every open while the journal was unchanged and no companion was
+        # published/usable, because only ``condensed_state == "indexed"`` pages
+        # were cached. Key the streaming result by the same request arguments
+        # plus the plain journal's file identity and the head state/identity it
+        # was served under: an append changes the stat, a published companion
+        # changes the head state/token, so a cached streaming answer can never
+        # mask an indexed one or a grown journal.
+        streaming_key: tuple[Any, ...] | None = None
+        stream_observed_stat: os.stat_result | None = None
+        if cache_key is None:
+            try:
+                observed_source: Any = compression.observe_transcript_source(
+                    self.root / "sessions" / self.session_id, plain_only=True
+                )
+            except OSError:
+                observed_source = None
+            if observed_source is not None:
+                source_name, stream_observed_stat = observed_source
+                stream_witness: tuple[Any, ...] = (
+                    "stream",
+                    source_name,
+                    stream_observed_stat.st_ino,
+                    stream_observed_stat.st_size,
+                    stream_observed_stat.st_mtime_ns,
+                    head.state,
+                )
+                if head.state == "stale":
+                    stale_pub = head.value
+                    stream_witness = stream_witness + (
+                        stale_pub.signature,
+                        stale_pub.token_id,
+                        stale_pub.identity,
+                    )
+                streaming_key = request_key + stream_witness
         result = cache.get(cache_key) if cache_key is not None else None
+        if result is None and streaming_key is not None:
+            result = cache.get(streaming_key)
         result_size: int | None = None
         if result is None:
             candidate: tuple[Any, CondensedPageMeta] | None = None
@@ -7621,6 +7667,7 @@ class DesktopSessionBridge:
             candidate_base = candidate[1].append_base if candidate is not None else None
             submitted_at = time.monotonic()
             timing_marks: list[float] = []
+            read_marks: list[float] = []
 
             def _read_worker() -> tuple[Any, int | None, Any]:
                 # Worker-side stamp of the page-read start, so the slow-open
@@ -7631,6 +7678,7 @@ class DesktopSessionBridge:
                     read_result, read_size = _read_condensed_sized(
                         self.root / "sessions" / self.session_id,
                         want_size=True,
+                        phase_out=read_marks,
                         before_id=before_id,
                         around_id=around_id,
                         limit_turns=limit_turns,
@@ -7664,6 +7712,10 @@ class DesktopSessionBridge:
                 open_timing.offload_queue_s = timing_marks[0]
                 open_timing.history_worker_s = timing_marks[1] - (submitted_at + timing_marks[0])
                 open_timing.history_resume_s = max(0.0, resumed_at - timing_marks[1])
+                if read_marks:
+                    worker_started = submitted_at + timing_marks[0]
+                    open_timing.history_read_s = max(0.0, read_marks[0] - worker_started)
+                    open_timing.history_size_s = max(0.0, timing_marks[1] - read_marks[0])
             if (
                 result is not previous
                 and result_size is not None
@@ -7687,6 +7739,30 @@ class DesktopSessionBridge:
                     cache.put_sized(
                         request_key + (_APPEND_CACHE_KEY,), result, result_size, meta=base_meta
                     )
+            elif (
+                streaming_key is not None
+                and stream_observed_stat is not None
+                and result_size is not None
+                and result.condensed_state == "streaming"
+                and result.source_is_plain is True
+                and result.source_signature is not None
+                and result.source_signature
+                == (
+                    stream_observed_stat.st_ino,
+                    stream_observed_stat.st_size,
+                    stream_observed_stat.st_mtime,
+                )
+            ):
+                # Streaming result for an unchanged plain journal: reuse it on
+                # the next open instead of re-reading/streaming the tail while
+                # nothing moved (the background refresh still runs via
+                # ``needs_index_refresh`` and a publish changes the key).
+                cache.put_sized(
+                    streaming_key,
+                    result,
+                    result_size,
+                    meta=CondensedPageMeta(request_key=request_key),
+                )
         if opening_cut is not None:
             opening_cut.attempted = True
             opening_cut.absent = result.source_absent
