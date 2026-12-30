@@ -2253,8 +2253,9 @@ explicitly stopped, the transcript is empty (absent or zero-byte plain file, no
 archive), any `attachment.json` is readable and resolves locally (a team
 attachment carries the completed `local-team-binding.json` create wrote and a
 `validate_target`-resolvable team/agent; a missing, half-written or foreign
-binding, an unreadable attachment, an unresolvable target or an unbound
-`mesh.json` stamp keeps direct admission's restore/`409 unresolved_attachment`),
+binding, an unreadable attachment, an unresolvable target, or an unbound
+`mesh.json` stamp with no completed `local-team-binding.json` superseding it
+keeps direct admission's restore/`409 unresolved_attachment`),
 and the request is an
 ordinary `mode="prompt"` with no raw `audio`, pinned `queue`/`both` delivery or
 on-screen Computer directive, `POST .../{id}/messages` writes the durable

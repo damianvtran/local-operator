@@ -2594,6 +2594,14 @@ def _cold_queue_target_resolves(root: pathlib.Path, stored: Any) -> bool:
     ``unresolved_attachment`` refusal instead of a queued promise the runtime
     drain would have to refuse asynchronously. The boot drain still runs the
     owner-side ``check_attachment`` authority check on delivery.
+
+    KNOWN WINDOW (review round 1, MINOR): a team/profile deleted AFTER this
+    probe passes but BEFORE the boot drain reaches the row (or the live pass
+    rechecks) makes the delivered ``handle.prompt`` raise
+    ``unresolved_attachment``; the drain re-spools the row and logs it loudly,
+    so nothing is lost and the owed-turn wake row stays for a later admission.
+    Closing it would require holding the target registry across the whole
+    runtime boot, which is not worth the coupling for an edit this rare.
     """
     from local_operator.agents import AgentRegistry
     from local_operator.server.utils.desktop_profiles import validate_target

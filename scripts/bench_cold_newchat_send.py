@@ -97,7 +97,7 @@ def _seed_targets(root: Path) -> None:
     TeamRegistry(root).create_team(TeamEditFields(name="lopdev", manager="manager"))
 
 
-def _install_legacy_predicate() -> None:
+def _install_legacy_predicate() -> Any:
     """Replace the cold-queue predicate with the PRE-FIX attachment exclusion."""
     from local_operator.server.routes import desktop_sessions
 

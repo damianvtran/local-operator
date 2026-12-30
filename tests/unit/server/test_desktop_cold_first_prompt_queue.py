@@ -1031,9 +1031,10 @@ async def test_boot_transition_queue_holds_real_bridge_until_delivery(
 async def test_cold_queue_excludes_attachment_and_prebinding_sidecars(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """``attachment.json`` (team OR agent, or unreadable) and half-written
-    ``local-team-binding.json`` stay on direct admission; prewarm record WITH
-    ``live-inbox-v1`` on a clean empty chat still queues."""
+    """Unreadable ``attachment.json``, a team attachment without a resolvable
+    team and authorized binding, an agent naming an unresolvable profile, and a
+    half-written ``local-team-binding.json`` stay on direct admission; a prewarm
+    record WITH ``live-inbox-v1`` on a clean empty chat still queues."""
     from types import SimpleNamespace
 
     from local_operator.session.runtime.types import LIVE_INBOX_CAPABILITY
