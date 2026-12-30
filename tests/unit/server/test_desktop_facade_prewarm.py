@@ -1543,3 +1543,70 @@ async def test_prewarm_handoff_ids_is_safe_from_the_watchdog_thread(
         assert handoff and handoff[0] == sid
     finally:
         await pool.close()
+
+
+async def test_a_list_pass_after_the_handoff_keeps_the_carried_head(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The first list-priority pass after the move must not evict the carried head.
+
+    Handoff order is most-hot first; the protected focus half must be the HEAD
+    (including the just-viewed session), while only the least-hot tail is
+    exposed to list-priority eviction.
+    """
+    pool = module.DesktopSessions(tmp_path)
+    ids = [await pool.create(str(tmp_path)) for _ in range(module.WARM_FACADE_LIMIT + 4)]
+
+    async def cold(*args: Any, **kwargs: Any) -> Any:
+        return _remote()
+
+    monkeypatch.setattr(module.AttachedSession, "cold", cold)
+    monkeypatch.setattr(module.DesktopSessionBridge, "_poll_attention", _idle_attention)
+    try:
+        handoff = list(reversed(ids[: module.WARM_FACADE_LIMIT]))
+        assert pool.seed_prewarm_handoff(handoff) == module.WARM_FACADE_LIMIT
+        for _ in range(500):
+            if (
+                pool._prewarm_task is None
+                and pool._prewarm_timer is None
+                and not (pool._prewarm_candidates)
+            ):
+                break
+            await asyncio.sleep(0.01)
+        assert list(pool._warm_facades) == handoff
+        head = handoff[: module.WARM_FACADE_FOCUS_LIMIT]
+        assert all(
+            pool._effective_warm_priority(sid) == 0 for sid in head
+        ), "the most-hot carried half is focus-protected"
+        assert all(pool._effective_warm_priority(sid) == 1 for sid in handoff[len(head) :])
+
+        # One non-carried list row after the handoff pass drained: the head stays.
+        pool.seed_listed_facade_prewarm([ids[module.WARM_FACADE_LIMIT]])
+        for _ in range(500):
+            if (
+                pool._prewarm_task is None
+                and pool._prewarm_timer is None
+                and not (pool._prewarm_candidates)
+            ):
+                break
+            await asyncio.sleep(0.01)
+        assert set(head) <= set(pool._warm_facades), "the carried head survived the list pass"
+        assert handoff[0] in pool._warm_facades, "the just-viewed session stayed warm"
+
+        # The realistic first sidebar-list poll: non-carried pinned rows first,
+        # then the carried rows. The protected head still stays warm.
+        listed = ids[module.WARM_FACADE_LIMIT :] + handoff
+        pool.schedule_facade_prewarm(listed, delay_s=0.0)
+        for _ in range(500):
+            if (
+                pool._prewarm_task is None
+                and pool._prewarm_timer is None
+                and not (pool._prewarm_candidates)
+            ):
+                break
+            await asyncio.sleep(0.01)
+        assert set(head) <= set(pool._warm_facades), "the carried head survived the list poll"
+        assert handoff[0] in pool._warm_facades
+        assert len(pool._warm_facades) == module.WARM_FACADE_LIMIT
+    finally:
+        await pool.close()

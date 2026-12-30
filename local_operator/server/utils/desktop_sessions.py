@@ -16726,21 +16726,38 @@ class DesktopSessions:
     def seed_prewarm_handoff(self, session_ids: Sequence[str]) -> int:
         """Arm the pre-move warm set FIRST and immediately (a serve move).
 
-        Queued ahead of any sidebar head as FOCUS candidates with NO settle
-        delay: this is the arriving image's replacement for its first list
-        request, and a click can land within the first second after readiness.
-        Bounded to the warm LRU's capacity (``_clean_handoff_ids``) so a longer
-        list can never evict the head it just built. Only a PRE-EXISTING settle
-        timer (one a list/feed activation armed before this) is pulled in; a
-        timer this call just created at zero delay is left alone.
+        Queued ahead of any sidebar head with NO settle delay: this is the
+        arriving image's replacement for its first list request, and a click can
+        land within the first second after readiness. Bounded to the warm LRU's
+        capacity (``_clean_handoff_ids``) so a longer list can never evict the
+        head it just built.
+
+        ONLY THE FIRST ``WARM_FACADE_FOCUS_LIMIT`` IDS ARE SEEDED AS FOCUS; the
+        rest of the carried set is queued at list priority. Focus protection is
+        deliberately capped to half the LRU (so sidebar-list candidates are
+        never starved), and ``_trim_focus_protection`` demotes the OLDEST focus
+        entries — which for a batch built in handoff order is its HEAD (the
+        most-hot, just-viewed sessions). Seeding all eight as focus therefore
+        protected the tail and left the head evictable by the first list pass
+        after the move (review round 2 MAJOR); seeding the head as focus puts
+        the protected half on the ids that matter and exposes only the
+        least-hot tail. Build order stays the handed-off order either way.
+
+        Only a PRE-EXISTING settle timer (one a list/feed activation armed
+        before this) is pulled in; a timer this call just created at zero delay
+        is left alone.
         """
         if self._closed or self.retiring_probe():
             return 0
         clean = _clean_handoff_ids(session_ids)
         if not clean:
             return 0
+        head = clean[:WARM_FACADE_FOCUS_LIMIT]
+        tail = clean[WARM_FACADE_FOCUS_LIMIT:]
         before_timer = self._prewarm_timer
-        self.schedule_facade_prewarm(clean, focus=True, delay_s=0.0, reason="handoff")
+        self.schedule_facade_prewarm(head, focus=True, delay_s=0.0, reason="handoff")
+        if tail:
+            self.schedule_facade_prewarm(tail, focus=False, delay_s=0.0, reason="handoff-tail")
         timer = self._prewarm_timer
         if (
             timer is not None
