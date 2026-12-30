@@ -126,4 +126,10 @@ def test_lifespan_boot_prewarms_the_carried_hot_session_first(
         assert portal.call(_wait_settled, pool, expected), "handoff and store head both drained"
         assert list(pool._warm_facades)[0] == hot
         assert pool._warm_priorities.get(hot) == 0, "warmed as a handoff focus candidate"
+        warmed = module._read_prewarm_handoff_record(root).get("warmed")
+        assert isinstance(warmed, dict), "the boot pass records its outcome durably"
+        assert warmed["first"] == hot
+        assert warmed["first_settled"] is True
+        assert isinstance(warmed["first_at"], float)
+        assert warmed["ids"][0]["id"] == hot and warmed["ids"][0]["settled"] is True
     assert not module.prewarm_handoff_path(root).exists(), "the handoff was consumed"

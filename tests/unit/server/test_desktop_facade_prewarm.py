@@ -1659,6 +1659,140 @@ async def test_a_viewed_session_on_a_full_warm_lru_leads_the_handoff_and_arrives
         await pool.close()
 
 
+async def test_handoff_starts_now_without_a_timer_tick_and_records_settled_warm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The handoff pass starts synchronously, and its outcome lands on disk.
+
+    Two defects the serve move exposed: the zero-delay timer left the carried
+    conversation's build behind the rest of boot (the first open then joined
+    that in-flight build for its whole duration), and the only trace of
+    whether the carried id actually ended warm was a stderr WARNING line.
+    """
+    seeder = module.DesktopSessions(tmp_path)
+    sid = await seeder.create(str(tmp_path))
+    await seeder.close()
+    entered = asyncio.Event()
+    gate = asyncio.Event()
+    remote = _remote()
+
+    async def slow_cold(*args: Any, **kwargs: Any) -> Any:
+        entered.set()
+        await gate.wait()
+        return remote
+
+    monkeypatch.setattr(module.AttachedSession, "cold", slow_cold)
+    monkeypatch.setattr(module.DesktopSessionBridge, "_poll_attention", _idle_attention)
+    assert module.write_prewarm_handoff(tmp_path, [sid]) == 1
+    caplog.set_level(logging.WARNING, logger=module.logger.name)
+
+    pool = module.DesktopSessions(tmp_path)
+    try:
+        assert pool.seed_prewarm_handoff([sid]) == 1
+        assert pool._prewarm_timer is None, "no timer tick left before the pass starts"
+        assert pool._prewarm_task is not None, "the prewarm task was created synchronously"
+        await asyncio.wait_for(entered.wait(), timeout=2.0)
+
+        # The first open joins the in-flight warm build: it takes the facade
+        # (``users > 0``), so the warm LRU registration is refused although
+        # the click WAS served warm.
+        timing = module.OpenFrameTiming(0.0)
+        viewer_entered = asyncio.Event()
+        release_viewer = asyncio.Event()
+        seen_remote: list[Any] = []
+
+        async def viewer() -> None:
+            async with pool.session(sid, control_only=True, timing=timing) as opened:
+                seen_remote.append(opened.remote)
+                viewer_entered.set()
+                await release_viewer.wait()
+
+        opener = asyncio.create_task(viewer())
+        for _ in range(4):
+            await asyncio.sleep(0)
+        gate.set()
+        await asyncio.wait_for(viewer_entered.wait(), timeout=2.0)
+        release_viewer.set()
+        await asyncio.wait_for(opener, timeout=2.0)
+        assert seen_remote == [remote]
+        assert timing.facade_cold_open is False
+        assert timing.facade_s is not None and timing.facade_s * 1000.0 < 50.0
+        for _ in range(300):
+            if pool._prewarm_task is None and not pool._prewarm_candidates:
+                break
+            await asyncio.sleep(0.01)
+        assert "[facade-prewarm] handoff warmed: 1/1 ids, first=warm" in caplog.text
+        record = module._read_prewarm_handoff_record(tmp_path)
+        warmed = record.get("warmed")
+        assert isinstance(warmed, dict), "the handoff outcome is durable, not log-only"
+        assert warmed["first"] == sid
+        assert warmed["first_settled"] is True
+        assert isinstance(warmed["first_at"], float)
+        assert warmed["first_ms"] is not None and warmed["first_ms"] > 0.0
+        assert warmed["ids"] == [{"id": sid, "settled": True, "ms": warmed["ids"][0]["ms"]}]
+        assert warmed["seen"] == 1 and warmed["warm"] == 1
+        assert isinstance(record.get("written"), dict), "written half preserved"
+    finally:
+        gate.set()
+        await pool.close()
+
+
+async def test_arm_boot_handoff_prewarm_seeds_synchronously_and_keeps_the_carried_head(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The lifespan's eager arm consumes, seeds and starts before any await.
+
+    And the follow-up store-head task with ``carried`` must not consume again
+    or re-queue the carried id behind the fresh sidebar rows.
+    """
+    builds: list[str] = []
+
+    async def cold(session_id: str, *args: Any, **kwargs: Any) -> Any:
+        builds.append(session_id)
+        return _remote()
+
+    monkeypatch.setattr(module.AttachedSession, "cold", cold)
+    monkeypatch.setattr(module.DesktopSessionBridge, "_poll_attention", _idle_attention)
+    seeder = module.DesktopSessions(tmp_path)
+    a = await seeder.create(str(tmp_path))
+    b = await seeder.create(str(tmp_path))
+    hot = await seeder.create(str(tmp_path))
+    await seeder.close()
+    assert module.write_prewarm_handoff(tmp_path, [hot]) == 1
+    monkeypatch.setattr(routes, "listed_facade_head_ids", lambda root: (a, b, hot))
+    app = SimpleNamespace(
+        state=SimpleNamespace(config_manager=SimpleNamespace(config_dir=tmp_path), executors=None)
+    )
+    caplog.set_level(logging.WARNING, logger=module.logger.name)
+    carried = routes.arm_boot_handoff_prewarm(app)
+    assert carried == (hot,)
+    pool = app.state.desktop_sessions
+    assert isinstance(pool, module.DesktopSessions)
+    try:
+        assert not module.prewarm_handoff_path(tmp_path).exists(), "consumed synchronously"
+        assert pool._prewarm_timer is None, "no zero-delay timer turn before the build"
+        assert pool._prewarm_task is not None, "pass started synchronously"
+        assert pool._prewarm_candidates == [hot]
+        await routes.arm_boot_listed_facade_prewarm(app, carried=carried)
+        for _ in range(300):
+            if (
+                pool._prewarm_task is None
+                and pool._prewarm_timer is None
+                and not pool._prewarm_candidates
+            ):
+                break
+            await asyncio.sleep(0.01)
+        assert builds[0] == hot, "the carried id is built first"
+        assert set(pool._warm_facades) == {hot, a, b}
+        assert list(pool._warm_facades)[0] == hot
+        assert pool._warm_priorities.get(hot) == 0
+        assert caplog.text.count("[facade-prewarm] handoff consumed: 1 ids, seeded=1") == 1
+        record = module._read_prewarm_handoff_record(tmp_path)
+        assert isinstance(record.get("warmed"), dict)
+    finally:
+        await pool.close()
+
+
 async def test_handoff_logs_written_consumed_and_first_warmed_at_warning(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
