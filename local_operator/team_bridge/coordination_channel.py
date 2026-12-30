@@ -24,14 +24,21 @@ from .types import OwnerSnapshot
 GENERATION = re.compile("[0-9a-f]{32}")
 
 
-def _path(root: Path, owner: OwnerSnapshot, session: str) -> Path:
-    # A uid-owned directory with a short name also fits Darwin's 104-byte
-    # sockaddr_un even for long config paths. Both processes must agree
-    # independently of their launchers' TMPDIR settings.
+def _uid() -> int:
+    """Require both a verifiable file owner and kernel peer authentication.
+
+    An owner number synthesized on a system without getuid would match
+    Windows' placeholder st_uid. Refuse before touching any socket path.
+    """
     from local_operator.secrets import peer
 
-    if not peer.PEER_AUTHENTICATION_SUPPORTED:
-        raise RuntimeError("coordination requires local peer authentication")
+    if peer.PEER_AUTHENTICATION_SUPPORTED and hasattr(os, "getuid"):
+        return os.getuid()
+    raise RuntimeError("coordination requires local peer authentication")
+
+
+def _path(root: Path, owner: OwnerSnapshot, session: str) -> Path:
+    uid = _uid()
     key = json.dumps(
         [
             str(root.resolve()),
@@ -42,14 +49,20 @@ def _path(root: Path, owner: OwnerSnapshot, session: str) -> Path:
         ]
     )
     name = hashlib.sha256(key.encode()).hexdigest()[:32]
-    return Path("/tmp") / f"lop-bridge-{os.getuid()}-{name}" / "receiver.sock"
+    # Keep the rendezvous in the enrollment's private state directory.
+    # Deep roots need a short owner-only fallback for Darwin's 104-byte
+    # sockaddr_un. Both processes must agree even with different TMPDIRs.
+    path = root.resolve() / "team_bridge" / "coordination" / f"{name}.sock"
+    if len(os.fsencode(path)) < 104:
+        return path
+    return Path("/tmp") / f"lop-bridge-{uid}-{name}" / "receiver.sock"
 
 
 def _private(path: Path) -> None:
     info = path.parent.lstat()
     if (
         not stat.S_ISDIR(info.st_mode)
-        or info.st_uid != os.getuid()
+        or info.st_uid != _uid()
         or stat.S_IMODE(info.st_mode) != 0o700
     ):
         raise PermissionError
@@ -119,14 +132,12 @@ class Receiver:
         if self._server is not None:
             self._server.close()
             self._server = None
-        path, self._path = self._path, None
-        if path is not None:
-            try:
-                if path.lstat().st_ino == self._inode and path.is_socket():
-                    path.unlink()
-                    path.parent.rmdir()
-            except OSError:
-                pass
+        # The event loop owns the socket file. Python 3.13+ removes its
+        # own inode on close. On 3.12 only the inert name remains and the
+        # next start_unix_server replaces it under ConnectorLock. Neither
+        # the path nor its contents can revive a generation.
+        self._path = None
+        self._inode = 0
 
 
 async def current(root: Path, owner: OwnerSnapshot, session: str) -> str:
@@ -134,7 +145,7 @@ async def current(root: Path, owner: OwnerSnapshot, session: str) -> str:
     path = _path(root, owner, session)
     _private(path)
     info = path.lstat()
-    if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+    if not stat.S_ISSOCK(info.st_mode) or info.st_uid != _uid() or info.st_mode & 0o077:
         raise PermissionError
     async with asyncio.timeout(2):
         reader, writer = await asyncio.open_unix_connection(path, limit=64)

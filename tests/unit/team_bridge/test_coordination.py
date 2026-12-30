@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import tempfile
 import time
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
@@ -57,6 +58,9 @@ class Pilot:
             notify={"bep_a": "all"}, active={"bep_a": True}, mentioned={"bep_a"}
         )
         self.work = item()
+        self.page: list[dict[str, Any]] | None = None
+        self.previous: dict[str, dict[str, Any]] = {}
+        self.lose_response = ""
         self.rooms = [ROOM]
         self.receiver = coordination_channel.Receiver()
         self.runner = asyncio.Runner()
@@ -146,11 +150,13 @@ class Pilot:
         if not self.registered or data.get("generation") != self.generation:
             return httpx.Response(403, json={})
         if action == "inbox":
+            page = self.page if self.page is not None else [self.work]
+            if data.get("work_id"):
+                current = {**self.previous, self.work["work_id"]: self.work}
+                selected = current.get(data["work_id"])
+                page = [selected] if selected else []
             return self.answer(
-                {
-                    "managed_conversation_ids": self.rooms,
-                    "items": [] if self.paused else [self.work],
-                }
+                {"managed_conversation_ids": self.rooms, "items": [] if self.paused else page}
             )
         assert self.server.admits and data["epoch"] == self.work["epoch"]
         assert data["work_id"] == self.work["work_id"]
@@ -164,6 +170,8 @@ class Pilot:
             self.work.update(epoch=self.work["epoch"] + 1, state="observing")
         elif action == "advise" and "body" in data:
             self.work["state"] = "observing"
+        if self.lose_response == action:
+            return httpx.Response(503, json={})
         return self.answer(self.work)
 
     @staticmethod
@@ -200,17 +208,20 @@ class Pilot:
 
 
 @pytest.fixture
-def pilot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Pilot]:
+def pilot(monkeypatch: pytest.MonkeyPatch) -> Iterator[Pilot]:
     from local_operator.secrets import peer
 
     if not peer.PEER_AUTHENTICATION_SUPPORTED:
         pytest.skip("Local peer credentials are unavailable")
-    instance = Pilot(tmp_path, monkeypatch)
-    try:
-        yield instance
-    finally:
-        instance.receiver.close()
-        instance.runner.close()
+    # Keep the socket and its 3.12 stale name inside this fixture even
+    # when the default pytest root exceeds sockaddr_un's length limit.
+    with tempfile.TemporaryDirectory(dir="/tmp") as root:
+        instance = Pilot(Path(root), monkeypatch)
+        try:
+            yield instance
+        finally:
+            instance.receiver.close()
+            instance.runner.close()
 
 
 def test_screen_admit_wake_once_and_answer(pilot: Pilot) -> None:
@@ -481,7 +492,11 @@ def test_nonce_served_only_to_the_current_designated_runtime(
     monkeypatch.setattr(routing, "live_capable_record", lambda *_: None)
     assert not pilot.act("inbox")["ok"] and len(pilot.calls) == count
     pilot.restart()
-    assert not path.exists() and not pilot.act("inbox")["ok"]
+    # Restore the valid peer to prove the listener itself stopped. On
+    # Python 3.12 a stale socket name can still exist after close.
+    monkeypatch.setattr(routing, "live_capable_record", lambda *_: SimpleNamespace(pid=os.getpid()))
+    assert not pilot.act("inbox")["ok"] and len(pilot.calls) == count
+    assert not pilot.receiver.generation
 
 
 def test_insecure_or_stale_socket_cannot_inherit_registration(pilot: Pilot) -> None:
@@ -519,3 +534,120 @@ def test_platform_without_peer_auth_never_registers(
     finally:
         pilot.receiver.close()
         pilot.runner.close()
+
+
+def test_missing_uid_cannot_match_a_placeholder_file_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_operator.secrets import peer
+
+    monkeypatch.setattr(peer, "PEER_AUTHENTICATION_SUPPORTED", True)
+    monkeypatch.delattr(os, "getuid", raising=False)
+    with pytest.raises(RuntimeError, match="requires local peer authentication"):
+        coordination_channel._path(tmp_path, rig._owner("a", 1), SESSION)
+
+
+def _one_claim(pilot: Pilot) -> None:
+    from local_operator.team_bridge.responders.policy import policy_path
+
+    policy = policy_path(pilot.root)
+    policy.parent.mkdir(parents=True, exist_ok=True)
+    policy.write_text(
+        f"version: 1\nresponders:\n  {ROOM}:\n    enabled: true\n"
+        f"    consent_version: responder_consent_v1\n    consent_sha256: '{'a'*64}'\n"
+        "    autonomy_tier: T0\n    min_severity: sev2\n    max_concurrent_claims: 1\n"
+    )
+    pilot.work.update(incident=True, severity="sev2")
+
+
+def test_short_inbox_tail_never_certifies_spare_incident_capacity(pilot: Pilot) -> None:
+    _one_claim(pilot)
+    other = "e" * 64
+    held = item(
+        incident=True,
+        severity="sev2",
+        state="held",
+        work_id=other,
+        delivery_id="f" * 64,
+        source_message_id="bcmsg_fade1023",
+        root_message_id="bcmsg_fade1023",
+    )
+    pilot.previous[other] = held
+    pilot.page = [held] + [
+        item(state="answered", work_id=f"{n:064x}", delivery_id=f"{n+50:064x}") for n in range(49)
+    ]
+    pilot.run()
+    pilot.page = [pilot.work]
+    pilot.run()
+    assert not pilot.notices and not pilot.act("accept")["ok"]
+    assert any(call.get("work_id") == other for call in pilot.calls)
+    assert not any(call["action"] == "accept" for call in pilot.calls)
+    # A later epoch can still hold the same work and consume the only slot.
+    held.update(epoch=2)
+    assert not pilot.act("accept")["ok"]
+    assert pilot.store.coordination_claims(pilot.owner, pilot.generation, ROOM) == {(other, 2)}
+    # A positive, work-specific reconciliation frees capacity on a later pass.
+    held.update(state="observing", epoch=3)
+    pilot.run()
+    assert len(pilot.notices) == 1 and pilot.act("accept")["ok"]
+    assert pilot.act("handoff", target_id=BACKUP)["ok"]
+    assert not pilot.store.coordination_claims(pilot.owner, pilot.generation, ROOM)
+
+
+def test_unknown_accept_stays_reserved_until_verified_terminal_work(pilot: Pilot) -> None:
+    _one_claim(pilot)
+    pilot.run()
+    pilot.lose_response = "accept"
+    assert not pilot.act("accept")["ok"]
+    pilot.lose_response = ""
+    assert pilot.store.coordination_claims(pilot.owner, pilot.generation, ROOM) == {(WORK, 1)}
+    prior = pilot.work
+    other = "e" * 64
+    pilot.work = item(work_id=other, delivery_id="f" * 64, incident=True, severity="sev2")
+    for state in (None, "offered", "held"):
+        if state:
+            pilot.previous[WORK] = {**prior, "state": state}
+        assert not pilot.act("accept", work_id=other)["ok"]
+        assert pilot.events.count("accept") == 1
+    pilot.previous[WORK] = {**prior, "state": "answered"}
+    assert pilot.act("accept", work_id=other)["ok"]
+    assert pilot.events.count("accept") == 2
+    assert pilot.act("complete", work_id=other, body="Ready")["ok"]
+    assert not pilot.store.coordination_claims(pilot.owner, pilot.generation, ROOM)
+
+
+def test_racing_claims_and_delayed_release_cannot_overrun_room(pilot: Pilot) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from local_operator.team_bridge.store import Store, StoreRefused
+
+    pilot.run()
+    old = pilot.generation
+    ready = Barrier(2)
+
+    def take(work: str) -> bool:
+        ready.wait(timeout=10)
+        try:
+            Store(pilot.root).coordination_claims(
+                pilot.owner, old, ROOM, acquire=(work, 1), limit=1
+            )
+        except StoreRefused as exc:
+            assert exc.code == "claim_capacity"
+            return False
+        return True
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(take, [WORK, "e" * 64]))
+    assert sorted(results) == [False, True]
+    prior = pilot.store.coordination_claims(pilot.owner, old, ROOM).pop()
+    pilot.restart()
+    pilot.run()
+    new = pilot.generation
+    assert new != old
+    assert not pilot.store.coordination_claims(pilot.owner, new, ROOM)
+    other = (prior[0], 2)
+    pilot.store.coordination_claims(pilot.owner, new, ROOM, acquire=other, limit=1)
+    with pytest.raises(StoreRefused, match="stale_registration"):
+        pilot.store.coordination_claims(pilot.owner, old, ROOM, release=other)
+    assert pilot.store.coordination_claims(pilot.owner, new, ROOM, release=prior) == {other}

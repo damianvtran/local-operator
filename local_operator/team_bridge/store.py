@@ -5127,6 +5127,107 @@ class Store:
                 [(_owner_key(owner), owner.enrollment_generation, room) for room in rooms],
             )
 
+    @staticmethod
+    def _coordination_scope(owner: OwnerSnapshot, generation: str) -> tuple[str, int, str]:
+        # Only a non-replayable equality check goes to disk. The server's
+        # random nonce stays in memory and must come from the live receiver.
+        if not re.fullmatch("[0-9a-f]{32}", generation):
+            raise StoreRefused("invalid_registration")
+        digest = hashlib.sha256(generation.encode("ascii")).hexdigest()
+        return (_owner_key(owner), owner.enrollment_generation, digest)
+
+    def start_coordination_claims(self, owner: OwnerSnapshot, generation: str) -> None:
+        """Install the new registration before the receiver lends it to a session.
+
+        A successful register transaction withdraws all prior native offers and
+        claims. No other event, including an empty page, resets this ledger.
+        """
+        scope = self._coordination_scope(owner, generation)
+        with self._connect() as conn:
+            self._init(conn)
+            self._begin_write(conn)
+            self._require_live(conn, owner)
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS coordination_receiver ("
+                "owner TEXT PRIMARY KEY, enrollment INTEGER NOT NULL, digest TEXT NOT NULL)"
+            )
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS coordination_claims ("
+                "owner TEXT NOT NULL, enrollment INTEGER NOT NULL, digest TEXT NOT NULL, "
+                "room TEXT NOT NULL, work TEXT NOT NULL, epoch INTEGER NOT NULL, "
+                "PRIMARY KEY(owner,enrollment,digest,room,work,epoch))"
+            )
+            conn.execute(
+                "DELETE FROM coordination_claims WHERE owner=? AND (enrollment!=? OR digest!=?)",
+                scope,
+            )
+            conn.execute("INSERT OR REPLACE INTO coordination_receiver VALUES (?,?,?)", scope)
+
+    def coordination_claims(
+        self,
+        owner: OwnerSnapshot,
+        generation: str,
+        room: str,
+        *,
+        acquire: tuple[str, int] | None = None,
+        limit: int = 0,
+        observed: bool = False,
+        release: tuple[str, int] | None = None,
+    ) -> set[tuple[str, int]]:
+        """Atomically reserve before HTTP. Count both confirmed and uncertain holds.
+
+        Never hold SQLite over the wire. Concurrent tool calls re-check capacity
+        after taking the write lock. A late reply from a replaced receiver or an
+        old work epoch cannot delete a successor's reservation. Only an observed
+        live hold can reassert an existing reservation without a second accept.
+        """
+        from .responders.policy import _MAX_CONCURRENT_CLAIMS
+        from .types import CONVERSATION_ID_PATTERN
+
+        scope = self._coordination_scope(owner, generation)
+        self._reservation_field("room", room, re.compile(CONVERSATION_ID_PATTERN))
+        if acquire is not None and release is not None:
+            raise StoreRefused("invalid_claim")
+        key = acquire or release
+        if key is not None:
+            self._reservation_field("work", key[0], _HEX64)
+            if type(key[1]) is not int or not 0 < key[1] < 2**63:
+                raise StoreRefused("invalid_claim")
+        with self._connect() as conn:
+            self._init(conn)
+            self._begin_write(conn)
+            self._require_live(conn, owner)
+            if not conn.execute(
+                "SELECT 1 FROM coordination_receiver WHERE owner=? AND enrollment=? AND digest=?",
+                scope,
+            ).fetchone():
+                raise StoreRefused("stale_registration")
+            where = " WHERE owner=? AND enrollment=? AND digest=? AND room=?"
+            params = (*scope, room)
+            if release is not None:
+                conn.execute(
+                    "DELETE FROM coordination_claims" + where + " AND work=? AND epoch=?",
+                    (*params, *release),
+                )
+            slots = {
+                (row[0], row[1])
+                for row in conn.execute(
+                    "SELECT work,epoch FROM coordination_claims" + where + " LIMIT ?",
+                    (*params, _MAX_CONCURRENT_CLAIMS + 1),
+                )
+            }
+            if len(slots) > _MAX_CONCURRENT_CLAIMS:
+                raise StoreRefused("claim_capacity")
+            if acquire is not None and not (observed and acquire in slots):
+                ceiling = _MAX_CONCURRENT_CLAIMS if observed else limit
+                if not len(slots) < ceiling <= _MAX_CONCURRENT_CLAIMS or acquire in slots:
+                    raise StoreRefused("claim_capacity")
+                conn.execute(
+                    "INSERT INTO coordination_claims VALUES (?,?,?,?,?,?)", (*params, *acquire)
+                )
+                slots.add(acquire)
+            return slots
+
     def coordination_receipt(
         self,
         owner: OwnerSnapshot,

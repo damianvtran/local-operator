@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 import logging
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -127,24 +127,16 @@ def _incident_policy(
     store: Store,
     owner: OwnerSnapshot,
     item: dict[str, Any],
-    items: list[dict[str, Any]],
-) -> None:
-    """The local file can narrow the live route. It cannot authorize a new one."""
+    generation: str,
+) -> int:
+    """Only durable reservations can prove local capacity. Inbox pages cannot."""
     if not item["incident"]:
-        return
+        return 0
     from .responders.policy import admit_alert, load_policy
 
     room = item["conversation_id"]
     hourly = store.coordination_incident_count(owner, room, item["work_id"])
-    active = sum(
-        other["work_id"] != item["work_id"]
-        and other["state"] == "held"
-        and other["incident"]
-        and other["conversation_id"] == room
-        for other in items
-    )
-    # A full bounded page cannot prove spare claim capacity.
-    _require(len(items) < 50 or item["state"] != "offered")
+    slots = store.coordination_claims(owner, generation, room)
     admitted = admit_alert(
         load_policy(store.config_dir),
         conversation_id=room,
@@ -153,9 +145,66 @@ def _incident_policy(
         hook_id=item.get("hook_id"),
         now=datetime.now(UTC),
         alerts_last_hour=hourly,
-        active_claims=active,
+        active_claims=len(slots - {(item["work_id"], item["epoch"])}),
     )
-    _require(admitted.admitted and admitted.channel and admitted.channel.may_claim)
+    if not admitted.admitted or not admitted.channel or not admitted.channel.may_claim:
+        raise Unavailable
+    return admitted.channel.max_concurrent_claims
+
+
+async def _recheck_capacity(
+    store: Store,
+    owner: OwnerSnapshot,
+    room: str,
+    generation: str,
+    client: Any,
+    guard: Callable[[], None],
+) -> None:
+    """Only exact authenticated reads can retire uncertain claims.
+
+    A timeout can follow a committed accept. Missing, inaccessible and still
+    offered work therefore keeps its slot, even after a client-side deadline.
+    Never infer absence from a cursor or a page length. The policy ceiling
+    bounds this reconciliation to ten work IDs per full room.
+    """
+    from .responders.policy import load_policy
+
+    channel = load_policy(store.config_dir).channel(room)
+    if not channel:
+        return
+    slots = store.coordination_claims(owner, generation, room)
+    if len(slots) < channel.max_concurrent_claims:
+        return
+    for work, epoch in slots:
+        page = await client.coordinate(
+            owner, "inbox", guard=guard, work_id=work, generation=generation
+        )
+        guard()
+        items = page["items"]
+        _require(isinstance(items, list) and len(items) <= 1)
+        if not items:
+            continue
+        current = items[0]
+        _validate(current, _rooms(page))
+        _require(current["work_id"] == work and current["conversation_id"] == room)
+        _require(current["incident"] and current["epoch"] >= epoch)
+        # A later epoch can itself be held. Account for the successor
+        # before retiring the older row so there is never a free-slot gap.
+        if current["epoch"] > epoch:
+            _track_held(store, owner, current, generation)
+        if current["epoch"] > epoch or current["state"] in ("answered", "observing", "unhandled"):
+            store.coordination_claims(owner, generation, room, release=(work, epoch))
+
+
+def _track_held(store: Store, owner: OwnerSnapshot, item: dict[str, Any], generation: str) -> None:
+    if item["incident"] and item["state"] == "held":
+        store.coordination_claims(
+            owner,
+            generation,
+            item["conversation_id"],
+            acquire=(item["work_id"], item["epoch"]),
+            observed=True,
+        )
 
 
 def _notice(item: dict[str, Any]) -> str:
@@ -176,7 +225,7 @@ async def _notify(
     owner: OwnerSnapshot,
     session: str,
     item: dict[str, Any],
-    items: list[dict[str, Any]],
+    generation: str,
 ) -> None:
     """Retries reuse one mailbox id. An offer after observing is a new delivery."""
     from local_operator.mobile.peer_send import DELIVERY_DELIVERED, DELIVERY_MAILBOX
@@ -192,7 +241,7 @@ async def _notify(
     if item["state"] not in _LIVE or store.coordination_receipt(owner, session, delivery):
         return
     _admitted(store, owner, session, item)
-    _incident_policy(store, owner, item, items)
+    _incident_policy(store, owner, item, generation)
     _require(not engagement_hold(session, store.config_dir))
     handoff = CardHandoff("peer-" + delivery[:32])
     token = CARD_HANDOFF.set(handoff)
@@ -268,6 +317,7 @@ async def poll(
                 isinstance(generation, str)
                 and coordination_channel.GENERATION.fullmatch(generation)
             )
+            store.start_coordination_claims(owner, generation)
             receiver.generation = generation
         try:
             data = await client.coordinate(
@@ -287,11 +337,22 @@ async def poll(
     store.defer_coordinated(owner, rooms)
     items = data["items"]
     _require(isinstance(items, list) and len(items) <= 50)
+    # Record verified existing holds before examining ANY offer, even one
+    # appearing earlier in the same page. They remain across cursor advances.
+    for item in items:
+        if isinstance(item, dict) and item.get("incident") and item.get("state") == "held":
+            _validate(item, rooms)
+            _track_held(store, owner, item, receiver.generation)
+    checked = set()
     for item in items:
         try:
             guard()
             _validate(item, rooms)
-            await _notify(store, owner, session, item, items)
+            room = item["conversation_id"]
+            if item["incident"] and item["state"] == "offered" and room not in checked:
+                checked.add(room)
+                await _recheck_capacity(store, owner, room, receiver.generation, client, guard)
+            await _notify(store, owner, session, item, receiver.generation)
         except Exception:  # noqa: BLE001 - a single bad/unscreened item cannot starve its peers
             logger.info("bridge: coordination notification withheld code=not_ready")
     return rooms
@@ -441,18 +502,16 @@ async def execute(runtime: Any, args: dict[str, Any]) -> dict[str, Any]:
             _require(item["state"] in ("answered", "unhandled"))
             _admitted(store, owner, session, item)
             return _visible(item)
-        if item["incident"] and action == "accept":
-            current = await runtime.client.coordinate(
-                owner, "inbox", guard=guard, generation=generation
-            )
-            items = current["items"]
-            _require(item["conversation_id"] in _rooms(current) and item in items)
+        room = item["conversation_id"]
+        _track_held(store, owner, item, generation)
+        if item["incident"] and action == "accept" and item["state"] == "offered":
+            await _recheck_capacity(store, owner, room, generation, runtime.client, guard)
 
         def current_guard() -> None:
             guard()
             _validate(item, rooms)
             _admitted(store, owner, session, item)
-            _incident_policy(store, owner, item, items)
+            _incident_policy(store, owner, item, generation)
 
         current_guard()
         if action == "inbox":
@@ -474,6 +533,13 @@ async def execute(runtime: Any, args: dict[str, Any]) -> dict[str, Any]:
                     for p in item["participants"]
                 )
             )
+
+        if item["incident"] and action == "accept":
+            # Serialize competitors at SQLite's write boundary before sending.
+            # Never undo on transport failure or cancellation. The next offer
+            # rechecks this exact work instead of guessing whether HTTP landed.
+            limit = _incident_policy(store, owner, item, generation)
+            store.coordination_claims(owner, generation, room, acquire=(work, epoch), limit=limit)
 
         result = await runtime.client.coordinate(
             owner,
@@ -509,6 +575,8 @@ async def execute(runtime: Any, args: dict[str, Any]) -> dict[str, Any]:
                 else "observing" if action == "advise" and body else "held"
             )
             _require(result["epoch"] == epoch and result["state"] == expected)
+        if item["incident"] and action in ("handoff", "decline", "complete"):
+            store.coordination_claims(owner, generation, room, release=(work, epoch))
         return _visible(result)
     except Exception:  # noqa: BLE001 - omit bodies, tokens and server errors
         return _error(
