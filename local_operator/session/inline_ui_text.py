@@ -7,7 +7,7 @@ import math
 import re
 import unicodedata
 import urllib.parse
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from decimal import Decimal, DecimalException
 from typing import Any, Literal, NotRequired, TypeAlias, TypedDict, TypeGuard
 
@@ -766,6 +766,110 @@ def _validate_image_grid(value: dict[str, Any]) -> _Widget | None:
     }
     fallback = f"**{_md_escape_inline(title)}**\n\n" + "\n\n".join(markdown_images)
     return {"payload": payload, "terminal": fallback}
+
+
+def _rewrite_image_grid_payload(
+    payload: dict[str, Any], fn: Callable[[str], str | None]
+) -> dict[str, Any] | None:
+    """Re-serialize a validated ``image_grid`` payload with pinned ``src`` values.
+
+    ``fn`` maps one validated ``src`` to its pinned path (or ``None`` to keep
+    the original). Items without a ``label`` gain one equal to the ORIGINAL
+    basename so a pinned digest filename never silently replaces the caption
+    the viewer already showed; items that had a label keep it. Returns ``None``
+    when nothing changed or the rewritten payload no longer validates.
+    """
+    rewritten_images: list[dict[str, Any]] = []
+    changed = False
+    for item in payload["images"]:
+        src = item["src"]
+        entry: dict[str, Any] = {"src": src}
+        if "label" in item:
+            entry["label"] = item["label"]
+        else:
+            basename = src.rstrip("/").rsplit("/", 1)[-1]
+            # A basename that cannot be a valid label (blank, over 128 UTF-16
+            # units, control/bidi chars) would fail re-validation; leave the
+            # fence untouched rather than change the tile caption silently.
+            if _grid_label_text(basename) is None:
+                return None
+            entry["label"] = basename
+        pinned = fn(src)
+        if isinstance(pinned, str) and pinned != src:
+            entry["src"] = pinned
+            changed = True
+        rewritten_images.append(entry)
+    if not changed:
+        return None
+    candidate = {
+        "type": "image_grid",
+        "title": payload["title"],
+        "columns": payload["columns"],
+        "images": rewritten_images,
+    }
+    if _validate_image_grid(candidate) is None:
+        return None
+    return candidate
+
+
+def rewrite_image_grid_srcs(source: str, fn: Callable[[str], str | None]) -> str:
+    """Rewrite ``src`` values inside valid ``lop-ui`` ``image_grid`` fences.
+
+    Scans with the same CommonMark block grammar and closed-fence rule as
+    :func:`_parts`, and touches ONLY a top-level ``lop-ui`` fence whose payload
+    validates as ``image_grid`` (via :func:`_decode`). For each such fence,
+    ``fn(original_src)`` is offered every item's validated ``src``; when it
+    returns a path the payload is re-serialized (unlabeled items gain their
+    original basename as ``label``) and re-validated with
+    :func:`_validate_image_grid`. Invalid fences, non-grid widgets, nested or
+    unclosed fences, and all other text stay byte-identical. Returns ``source``
+    itself when no fence changed.
+    """
+    if "lop-ui" not in source or ("`" not in source and "~" not in source):
+        return source
+    starts = [0, *(match.end() for match in _LINE_END.finditer(source))]
+    edits: list[tuple[int, int, str]] = []
+    for token in _MARKDOWN.parse(source):
+        if token.type != "fence" or token.level or token.map is None:
+            continue
+        info = token.info.strip()
+        if info.split(maxsplit=1)[:1] != [_TAG] or info != _TAG:
+            continue
+        start, end = token.map
+        if end <= start + 1 or end - 1 >= len(starts):
+            continue
+        high = starts[end] if end < len(starts) else len(source)
+        last_line = source[starts[end - 1] : high].strip(" \t\r\n")
+        if not (last_line.startswith(token.markup) and not last_line.strip(token.markup[0])):
+            continue
+        widget = _decode(token.content)
+        if widget is None or widget["payload"].get("type") != "image_grid":
+            continue
+        rewritten = _rewrite_image_grid_payload(widget["payload"], fn)
+        if rewritten is None:
+            continue
+        serialized = json.dumps(rewritten, ensure_ascii=False, separators=(",", ":"))
+        # Re-decode through the same validator the readers use: the rewritten
+        # fence must project to the identical schema, not merely parse.
+        if _decode(serialized) is None:
+            continue
+        content_start = starts[start + 1]
+        content_end = starts[end - 1]
+        # Keep the fence's own line ending so rewriting a CRLF document never
+        # mixes terminators inside one block.
+        region = source[content_start:content_end] or source[starts[start] : content_start]
+        newline = "\r\n" if region.endswith("\r\n") else ("\r" if region.endswith("\r") else "\n")
+        edits.append((content_start, content_end, serialized + newline))
+    if not edits:
+        return source
+    pieces: list[str] = []
+    cursor = 0
+    for lo, hi, replacement in edits:
+        pieces.append(source[cursor:lo])
+        pieces.append(replacement)
+        cursor = hi
+    pieces.append(source[cursor:])
+    return "".join(pieces)
 
 
 # ECMAScript WhiteSpace + LineTerminator set — JS `.trim()` strips U+FEFF (BOM)

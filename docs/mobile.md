@@ -792,6 +792,23 @@ assistant message marked with `source_version == 1`.
   (`U+202A–U+202E`, `U+2066–U+2069`) controls; when omitted, viewers caption
   the tile with the filename basename.
   `src` is a local path only — never a URL or a cwd-relative path.
+- **Write-time pinning (durable tiles).** At transcript-write time
+  (`_message_entry` in `session/transcript.py`) every `image_grid` tile whose
+  `src` the route would serve right now is copied into the content-addressed
+  pinned store `<config_dir>/inline-images/<sha256[:32]>.<ext>` (0600 files in
+  a 0700 directory, atomic publication, never deleted, outside
+  `attachment_gc.py`'s `<config_dir>/attachments` root; `<ext>` is the lowercase
+  written raster suffix from the grid allowlist). The stored fence
+  (`inline_ui_source_blocks`) and the fallback Markdown `F` in the row's `text`
+  are rewritten so `src`/`dest` point at the pinned path from then on; an item
+  that had no `label` gains its **original basename** as `label` so the caption
+  does not silently become the digest filename, while items that had a label
+  keep it. Pinned tiles are immutable and content-addressed: overwriting or
+  deleting the original (including reclaiming the whole scratchpad) leaves the
+  transcript's bytes intact, and re-pinning identical bytes is idempotent.
+  Pinning is best-effort: if the store cannot be written, or the source is
+  missing/refused, the message write still succeeds and the row keeps the
+  original `src` values. Rows without an `image_grid` fence are byte-identical.
 - **Placement `span` and `F` fallback.** The basis `text` (and the transcript row's
   `text`) is **byte-identical for every viewer** and always contains the Markdown
   fallback `F` (`**<title>**` followed by `![alt](dest)` lines, where `dest` is
@@ -839,14 +856,26 @@ assistant message marked with `source_version == 1`.
     resolved path must lie inside at least one allowed root: the session's live
     `cwd` (or its durable recorded cwd for an ended session), the user's home
     (`~`), the session's own scratchpad (`<session dir>/scratchpad`),
-    `tempfile.gettempdir()`, `/tmp`, or `/var/tmp`. Both the written suffix and the
+    `<config_dir>/inline-images`, `tempfile.gettempdir()`, `/tmp`, or
+    `/var/tmp`. Both the written suffix and the
     resolved target suffix must be in the 9-entry raster suffix allowlist
     (`.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.bmp`, `.heic`, `.heif`, `.avif` —
     **no `.svg`, `.html`, `+xml`, text or video**), and the `Content-Type` comes
     from that table alone. `supplements.denylist.is_sensitive_for_supplements`
     must allow the path (credential/config rules apply; only this session's own
-    scratchpad root carve-out applies, never another session's). The file must be
-    an existing regular non-empty file of at most **20 MiB**.
+    scratchpad root carve-out applies, never another session's). The one
+    exception inside the config dir is the **pinned-store carve-out**, checked
+    before the denylist: the resolver accepts a file only when it is the
+    literal (non-symlink) path of a file directly in
+    `<config_dir>/inline-images` (no subdirectory), its filename matches
+    `^[0-9a-f]{32}\.[a-z0-9]+$` with the suffix in `INLINE_IMAGE_TYPES`, it is a
+    regular non-empty file within the 20 MiB cap, and
+    `sha256(bytes).hexdigest()[:32]` equals the digest in the filename; such a
+    file returns the normal `SessionMedia` success path. Wrong digest,
+    non-digest name, subdirectory, symlink, or other suffix falls through to
+    the existing policy and is refused (the denylist itself,
+    `supplements/denylist.py`, is unchanged). The file must be an existing
+    regular non-empty file of at most **20 MiB**.
   - **Response headers and status codes.** `200` returns the exact bytes with
     `Content-Type` from `INLINE_IMAGE_TYPES`, `ETag: "<sha256 hex>"` (the sha256 of
     the served bytes), `Cache-Control: private, no-cache` (always revalidate via

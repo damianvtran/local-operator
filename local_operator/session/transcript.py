@@ -97,6 +97,7 @@ from local_operator.session.channel_spend import (
 )
 from local_operator.session.creation import (
     ensure_session_created_at,
+    read_session_cwd,
     record_session_cwd,
     session_created_at,
 )
@@ -1750,8 +1751,42 @@ def _read_inline_ui_blocks(value: object) -> tuple[tuple[int, str], ...]:
     return tuple(blocks)
 
 
+def _pin_image_grid_blocks(
+    directory: Path, cwd: str, blocks: tuple[tuple[int, str], ...]
+) -> tuple[tuple[int, str], ...]:
+    """Rewrite each valid `image_grid` fence's `src` to its pinned store path.
+
+    Best-effort: :func:`~local_operator.session.inline_image_store.pin_inline_image`
+    never raises and returns ``None`` for a source the relay route would refuse,
+    in which case that item keeps its original path. Only text blocks that
+    contain a ``lop-ui`` fence can change; every other block stays identical.
+    """
+    from local_operator.session.inline_image_store import pin_inline_image
+    from local_operator.session.inline_ui_text import rewrite_image_grid_srcs
+
+    pin_cwd = cwd
+    if not pin_cwd:
+        pin_cwd = read_session_cwd(directory)
+    return tuple(
+        (
+            index,
+            rewrite_image_grid_srcs(
+                text, lambda src: pin_inline_image(directory, src, cwd=pin_cwd)
+            ),
+        )
+        for index, text in blocks
+    )
+
+
 def _message_entry(
-    id_: str, ts: float, type_: str, payload: dict[str, Any], message: Message | CustomMessage
+    id_: str,
+    ts: float,
+    type_: str,
+    payload: dict[str, Any],
+    message: Message | CustomMessage,
+    *,
+    directory: Path | None = None,
+    cwd: str = "",
 ) -> TranscriptEntry:
     entry = TranscriptEntry(id_, ts, type_, payload)
     if not isinstance(message, Message) or message.role != "assistant":
@@ -1771,11 +1806,30 @@ def _message_entry(
         for i, block in enumerate(payload.get("content", ()))
         if is_text_block(block)
     )
-    source = "".join(text for _, text in blocks)
+    original_source = "".join(text for _, text in blocks)
+    source = original_source
+    if directory is not None and "lop-ui" in source:
+        # Pin every grid raster the relay route could serve BEFORE projecting to
+        # fallback Markdown, so both the stored fence (`inline_ui_source_blocks`)
+        # and the fallback `text` link to immutable content-addressed bytes and
+        # survive scratchpad reclamation or an overwritten original. A failure
+        # here must never fail the message write: keep the original blocks.
+        try:
+            pinned_blocks = _pin_image_grid_blocks(directory, cwd, blocks)
+        except Exception:  # noqa: BLE001 -- best-effort durability, never fatal
+            logger.warning(
+                "inline image pinning failed; keeping original image_grid srcs",
+                exc_info=True,
+            )
+            pinned_blocks = blocks
+        blocks = pinned_blocks
+        source = "".join(text for _, text in blocks)
     text = project_inline_ui(source, streaming=False, source_version=1, capabilities=frozenset())[
         "text"
     ]
-    if text != source:
+    # Compare against the ORIGINAL source: a row with no rendered inline UI stays
+    # byte-identical (no source blocks, no payload rewrite).
+    if text != original_source:
         entry.inline_ui_source_version = 1
         entry.inline_ui_source_blocks = blocks
         replace_text_content(payload, text)
@@ -5259,7 +5313,15 @@ class Transcript:
                 if producer_command_id is not None:
                     payload["producer_command_id"] = producer_command_id
                 rows.append(
-                    _message_entry(message.id, time.time(), ENTRY_MESSAGE, payload, message)
+                    _message_entry(
+                        message.id,
+                        time.time(),
+                        ENTRY_MESSAGE,
+                        payload,
+                        message,
+                        directory=self.directory,
+                        cwd=read_session_cwd(self.directory),
+                    )
                 )
             if _file_captures is not None:
                 from local_operator.session.file_provenance import NATIVE_TYPES
@@ -5347,7 +5409,17 @@ class Transcript:
                     payload = {"kind": kind, **encode_message_payload(item, self._attachments)}
                     if producer_command_id is not None:
                         payload["producer_command_id"] = producer_command_id
-                    rows.append(_message_entry(item.id, now, ENTRY_MESSAGE, payload, item))
+                    rows.append(
+                        _message_entry(
+                            item.id,
+                            now,
+                            ENTRY_MESSAGE,
+                            payload,
+                            item,
+                            directory=self.directory,
+                            cwd=read_session_cwd(self.directory),
+                        )
+                    )
                 else:
                     custom_type = item[0]
                     details = item[1]
@@ -5441,7 +5513,17 @@ class Transcript:
                     "kind": kind,
                     **encode_message_payload(message, self._attachments),
                 }
-                rows.append(_message_entry(entry.id, entry.ts, entry.type, payload, message))
+                rows.append(
+                    _message_entry(
+                        entry.id,
+                        entry.ts,
+                        entry.type,
+                        payload,
+                        message,
+                        directory=self.directory,
+                        cwd=read_session_cwd(self.directory),
+                    )
+                )
             return rows
 
         return await self._commit(build)
