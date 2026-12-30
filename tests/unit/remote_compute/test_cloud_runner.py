@@ -551,12 +551,12 @@ class _FakeAwsCall:
 
 class _FakeBotocoreSession:
     def __init__(self, s3_outcome: Any, ssm_outcome: Any, init_error: Exception | None = None):
-        self.put_object = _FakeAwsCall(s3_outcome)
+        self.list_buckets = _FakeAwsCall(s3_outcome)
         self.get_parameter = _FakeAwsCall(ssm_outcome)
         self.init_error = init_error
         self.create_client_calls: list[tuple[str, dict[str, Any]]] = []
         self._clients = {
-            "s3": SimpleNamespace(put_object=self.put_object),
+            "s3": SimpleNamespace(list_buckets=self.list_buckets),
             "ssm": SimpleNamespace(get_parameter=self.get_parameter),
         }
 
@@ -633,7 +633,7 @@ def test_task_role_probe_botocore_denied_when_boto3_missing(
     # Simulate pure wheel /opt/lop: botocore present, boto3 absent.
     monkeypatch.setitem(sys.modules, "boto3", cast(Any, None))
     fake_session = _FakeBotocoreSession(
-        ClientError({"Error": {"Code": denied_code}}, "PutObject"),
+        ClientError({"Error": {"Code": denied_code}}, "ListBuckets"),
         ClientError({"Error": {"Code": denied_code}}, "GetParameter"),
     )
     monkeypatch.setattr("botocore.session.get_session", lambda: fake_session)
@@ -651,9 +651,7 @@ def test_task_role_probe_botocore_denied_when_boto3_missing(
         cfg = kw["config"]
         assert cfg.connect_timeout == 3 and cfg.read_timeout == 3
         assert cfg.retries == {"max_attempts": 1} and cfg.proxies == {}
-    assert fake_session.put_object.calls == [
-        {"Bucket": "radient-task-role-permission-probe", "Key": "probe", "Body": b"x"}
-    ]
+    assert fake_session.list_buckets.calls == [{}]
     assert fake_session.get_parameter.calls == [{"Name": "/radient/prod/run-token-probe"}]
 
 
@@ -685,7 +683,7 @@ def test_task_role_probe_boto3_fallback_when_botocore_session_absent(
 
     assert out == {"task_role_checked": True, "boto3_available": True, "region": "ca-central-1"}
     assert [name for name, _ in fake_boto3.client_calls] == ["s3", "ssm"]
-    assert inner.put_object.calls and inner.get_parameter.calls
+    assert inner.list_buckets.calls and inner.get_parameter.calls
 
 
 @pytest.mark.parametrize("missing_module", ["botocore.session", "botocore"])
@@ -716,17 +714,17 @@ def test_task_role_probe_neither_sdk_importable_reports_unchecked_false(
 @pytest.mark.parametrize(
     "s3_outcome,ssm_outcome,match",
     [
-        ({"ResponseMetadata": {"HTTPStatusCode": 200}}, _ecs_denied(), "allowed S3 PutObject"),
+        ({"ResponseMetadata": {"HTTPStatusCode": 200}}, _ecs_denied(), "allowed S3 ListBuckets"),
         (_ecs_denied(), {"ResponseMetadata": {"HTTPStatusCode": 200}}, "allowed SSM GetParameter"),
         (
             _ecs_client_error("NoSuchBucket"),
             _ecs_denied(),
-            "S3 PutObject probe was not AccessDenied",
+            "S3 ListBuckets probe was not AccessDenied",
         ),
         (
             _ecs_client_error("InvalidAccessKeyId"),
             _ecs_denied(),
-            "S3 PutObject probe was not AccessDenied",
+            "S3 ListBuckets probe was not AccessDenied",
         ),
         (
             _ecs_denied(),
@@ -1084,13 +1082,13 @@ class _Call:
         self.calls.append(kw)
         raise ClientError({"Error": {"Code": self.code}}, "Op")
 
-put_object = _Call("AccessDenied")
+list_buckets = _Call("AccessDenied")
 get_parameter = _Call("AccessDeniedException")
 
 from types import SimpleNamespace
 
 clients = {
-    "s3": SimpleNamespace(put_object=put_object),
+    "s3": SimpleNamespace(list_buckets=list_buckets),
     "ssm": SimpleNamespace(get_parameter=get_parameter),
 }
 created = []
@@ -1120,7 +1118,7 @@ out = _probe_task_role_zero_permissions(run_token="tok-1234567890")
 assert out == {"task_role_checked": True, "boto3_available": False, "region": "ca-central-1"}, out
 assert sys.modules["boto3"] is None
 assert created == ["s3", "ssm"]
-assert len(put_object.calls) == 1 and len(get_parameter.calls) == 1
+assert len(list_buckets.calls) == 1 and len(get_parameter.calls) == 1
 import local_operator
 assert local_operator.__file__.startswith(sys.argv[1] + os.sep), local_operator.__file__
 print("RESULT:" + json.dumps(out))

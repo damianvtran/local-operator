@@ -1079,7 +1079,7 @@ def _task_role_probe_clients(
 
 
 def _probe_task_role_zero_permissions(*, run_token: str) -> dict[str, Any]:
-    """Verify task IAM role has ZERO permissions (S3 PutObject + SSM GetParameter denied).
+    """Verify task IAM role has ZERO permissions (S3 ListBuckets + SSM GetParameter denied).
 
     ``task_role_checked`` is True only when both calls were denied by IAM via
     ``ClientError`` with an explicit denial code; skipped or errored probes
@@ -1136,13 +1136,19 @@ def _probe_task_role_zero_permissions(*, run_token: str) -> dict[str, Any]:
     from botocore.exceptions import ClientError  # type: ignore[import-not-found]
 
     denied_codes = {"AccessDenied", "AccessDeniedException", "UnauthorizedOperation", "403"}
+    # ListBuckets, not PutObject on a probe bucket: S3 answers NoSuchBucket
+    # (404, not an IAM denial) for a bucket that does not exist, so a
+    # nonexistent-bucket write could never prove the zero-permission role this
+    # probe exists to verify. ListBuckets names no resource, so a task role
+    # with no S3 permissions is answered AccessDenied — the same check the
+    # image probes.py 4a uses.
     try:
-        s3.put_object(Bucket="radient-task-role-permission-probe", Key="probe", Body=b"x")
+        s3.list_buckets()
     except ClientError as exc:
         code = str((exc.response.get("Error") or {}).get("Code", ""))
         if code not in denied_codes:
             raise IsolationProbeError(
-                "Task role S3 PutObject probe was not AccessDenied."
+                "Task role S3 ListBuckets probe was not AccessDenied."
             ) from None
     except Exception as exc:  # noqa: BLE001 — timeouts/transport errors are never IAM denials
         return {
@@ -1152,7 +1158,7 @@ def _probe_task_role_zero_permissions(*, run_token: str) -> dict[str, Any]:
             "region": region,
         }
     else:
-        raise IsolationProbeError("Task role unexpectedly allowed S3 PutObject.")
+        raise IsolationProbeError("Task role unexpectedly allowed S3 ListBuckets.")
     try:
         ssm.get_parameter(Name="/radient/prod/run-token-probe")
     except ClientError as exc:
