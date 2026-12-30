@@ -13031,25 +13031,6 @@ class _DesktopPeerRowsRefresher:
 _LOCATE_FAST_MARKER_MAX_BYTES = 64 * 1024
 
 
-class _ColdOpenHistoryStub:
-    """Cold-facade surface an ahead-of-time condensed page read needs.
-
-    Only the request-key inputs are read off it: ``is_cold`` drives the
-    tail-live check (which reads the runtime record via the bridge), the
-    supplement read method advertises the reader capability a cold
-    ``AttachedSession`` has, and the inline capabilities are the cold
-    viewer's (false). Nothing here dials or renders.
-    """
-
-    is_cold = True
-    _runtime_record = None
-    inline_ui_provider_login_capable = False
-    inline_ui_image_grid_capable = False
-
-    async def supplements_for(self, anchors: Any) -> dict[str, Any]:  # pragma: no cover
-        return {}
-
-
 def _stat_sig(path: Path) -> tuple[int, int, int, int] | None:
     """Cheap stat fingerprint ``(ino, mtime_ns, ctime_ns, size)``, creating nothing."""
     try:
@@ -17363,8 +17344,14 @@ class DesktopSessions:
         if self._closed or self._interactive_opens > 0:
             return None
         resident = self.bridges.get(session_id)
-        if resident is not None and resident.users > 0:
-            # Already being opened by a click: its own read is the one to run.
+        if (
+            resident is None
+            or resident.remote is None
+            or not resident._facade_prewarmed
+            or resident.users > 0
+        ):
+            # Only a live warm-facade entry has a first paint to warm, and a
+            # click already opening it owns the read.
             return None
         return self._schedule_open_history_warm(session_id, self._OPEN_HISTORY_SHAPE)
 
@@ -17389,39 +17376,32 @@ class DesktopSessions:
         return task
 
     async def _warm_open_history_task(self, session_id: str, read_options: dict[str, Any]) -> None:
-        # A bridge-shaped reader with a COLD stub facade: the condensed read
-        # needs no runtime, and this keeps every request-key input (tail_live,
-        # supplement capability, inline caps) identical to what a cold click's
-        # bridge computes, so the assembled page lands under the same key.
-        probe = DesktopSessionBridge(
-            self.root,
-            session_id,
-            str(self.root),
-            retiring=self.retiring_probe,
-            executors=self._executors,
-        )
-        # A closing bridge schedules no order-correction task and arms no
-        # index refresh (see ``_schedule_order_correction`` / this method's
-        # caller); the probe has nobody to notify, so never let it spawn work
-        # that ``pool.close()`` does not track.
-        probe._closing = True
-        probe.remote = cast(Any, _ColdOpenHistoryStub())
+        # Obtain the prewarmed bridge THROUGH THE DOOR (``session(prewarm=True)``),
+        # like every other caller of a bridge in this module. The same bridge a
+        # click will receive computes the request key from the same cold facade,
+        # so the condensed page lands under exactly the key that click looks up,
+        # and the guard's single-construction-site contract stays intact.
         try:
-            await probe.history(
-                limit=None,
-                entry_times=bool(read_options.get("entry_times", False)),
-                open_frame=bool(read_options.get("open_frame", False)),
-                condensed=bool(read_options.get("condensed", False)),
-                display_mode=read_options.get("display_mode", "by-turn"),
-                hide_cross_session=bool(read_options.get("hide_cross_session", False)),
-                snapshot_budget=True,
-                journal_order=bool(read_options.get("journal_order", False)),
-                order_ids=read_options.get("order_ids"),
-                peer_journal_source=bool(read_options.get("peer_journal_source", False)),
-                supplements=bool(read_options.get("supplements", False)),
-                diff_bindings=bool(read_options.get("diff_bindings", False)),
-                inline_ui=bool(read_options.get("inline_ui", False)),
-            )
+            async with self.session(session_id, prewarm=True) as bridge:
+                if bridge.users > 0 or not bridge._facade_prewarmed:
+                    # A click consumed the warm facade while this task queued:
+                    # its own read is the one to run, not a duplicate.
+                    return
+                await bridge.history(
+                    limit=None,
+                    entry_times=bool(read_options.get("entry_times", False)),
+                    open_frame=bool(read_options.get("open_frame", False)),
+                    condensed=bool(read_options.get("condensed", False)),
+                    display_mode=read_options.get("display_mode", "by-turn"),
+                    hide_cross_session=bool(read_options.get("hide_cross_session", False)),
+                    snapshot_budget=True,
+                    journal_order=bool(read_options.get("journal_order", False)),
+                    order_ids=read_options.get("order_ids"),
+                    peer_journal_source=bool(read_options.get("peer_journal_source", False)),
+                    supplements=bool(read_options.get("supplements", False)),
+                    diff_bindings=bool(read_options.get("diff_bindings", False)),
+                    inline_ui=bool(read_options.get("inline_ui", False)),
+                )
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 — an ahead-of-time warm is only a cache fill

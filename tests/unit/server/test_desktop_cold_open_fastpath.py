@@ -181,26 +181,24 @@ async def test_warm_open_history_fills_the_page_cache_for_a_prewarmed_session(
         return real_read(directory, **kwargs)
 
     monkeypatch.setattr(module, "_read_condensed_sized", counting)
-    probes: list[Any] = []
-    real_schedule = module.DesktopSessionBridge._schedule_order_correction
+    readers: list[Any] = []
+    real_history = module.DesktopSessionBridge.history
 
-    def observe(self: Any, *args: Any, **kwargs: Any) -> bool:
-        probes.append(self)
-        return real_schedule(self, *args, **kwargs)
+    async def observe_history(self: Any, *args: Any, **kwargs: Any) -> Any:
+        readers.append(self)
+        return await real_history(self, *args, **kwargs)
 
-    monkeypatch.setattr(module.DesktopSessionBridge, "_schedule_order_correction", observe)
+    monkeypatch.setattr(module.DesktopSessionBridge, "history", observe_history)
     pool = module.DesktopSessions(tmp_path)
     try:
-        pool.warm_open_history(SID)
-        warm = list(pool._history_warm_tasks)
-        assert warm
-        await asyncio.gather(*warm)
+        assert await pool.prewarm_facade(SID) is True
+        warm = pool.warm_open_history(SID)
+        assert warm is not None
+        await asyncio.gather(warm)
         assert len(reads) == 1
-        assert probes, "the warm read exercised the condensed-history path"
-        assert all(probe._closing for probe in probes)
-        assert all(
-            probe._order_correction is None for probe in probes
-        ), "a closing warm probe must not arm an order-correction task"
+        assert readers and all(
+            reader is pool.bridges[SID] for reader in readers
+        ), "the warm read must run on the door-handed warm bridge, not a probe"
         timing = module.OpenFrameTiming(time.monotonic())
         async with pool.session(
             SID, read=True, allow_draft=True, interactive_open=True, timing=timing
@@ -297,8 +295,11 @@ async def test_every_acquirer_joins_one_unconfirmed_probe(
         await pool.close()
 
 
-async def test_close_cancels_an_inflight_history_warm(tmp_path: Path) -> None:
+async def test_close_cancels_an_inflight_history_warm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     await _seed(tmp_path)
+    _install_cold_facade(monkeypatch, tmp_path, SID)
     started = asyncio.Event()
     cancelled = asyncio.Event()
 
@@ -313,6 +314,7 @@ async def test_close_cancels_an_inflight_history_warm(tmp_path: Path) -> None:
     module.DesktopSessions._warm_open_history_task = parked  # type: ignore[method-assign]
     pool = module.DesktopSessions(tmp_path)
     try:
+        assert await pool.prewarm_facade(SID) is True
         task = pool.warm_open_history(SID)
         assert task is not None
         await asyncio.wait_for(started.wait(), 5)
