@@ -1788,6 +1788,36 @@ def _pin_image_grid_blocks(
     return per_block
 
 
+def _normalize_native_provenance_rows(rows: list[TranscriptEntry]) -> list[TranscriptEntry]:
+    """Strip a native provenance fact down to its bookkeeping payload.
+
+    Native provenance facts are BOOKKEEPING, never conversation messages.
+    Existing replay/audit/display decoders already skip ``ENTRY_CUSTOM``; no old
+    client must understand a new hidden flag. Called for every message commit
+    that carries file-capture bindings (``append_messages`` and the mixed
+    ``append_batch``), before proof publication, so metadata failures cannot
+    create phantom transcript cards.
+    """
+    from local_operator.session.file_provenance import NATIVE_TYPES
+
+    return [
+        (
+            TranscriptEntry(
+                row.id,
+                row.ts,
+                ENTRY_CUSTOM,
+                {
+                    "custom_type": row.payload["custom_type"],
+                    "details": row.payload.get("details", {}),
+                },
+            )
+            if row.payload.get("custom_type") in NATIVE_TYPES
+            else row
+        )
+        for row in rows
+    ]
+
+
 def _message_entry(
     id_: str,
     ts: float,
@@ -5334,29 +5364,7 @@ class Transcript:
                     )
                 )
             if _file_captures is not None:
-                from local_operator.session.file_provenance import NATIVE_TYPES
-
-                # Native provenance facts are BOOKKEEPING, never conversation
-                # messages. Existing replay/audit/display decoders already skip
-                # ENTRY_CUSTOM; no old client must understand a new hidden flag.
-                # Classify even empty/failed captures, before proof publication,
-                # so metadata failures cannot create phantom transcript cards.
-                rows = [
-                    (
-                        TranscriptEntry(
-                            row.id,
-                            row.ts,
-                            ENTRY_CUSTOM,
-                            {
-                                "custom_type": row.payload["custom_type"],
-                                "details": row.payload.get("details", {}),
-                            },
-                        )
-                        if row.payload.get("custom_type") in NATIVE_TYPES
-                        else row
-                    )
-                    for row in rows
-                ]
+                rows = _normalize_native_provenance_rows(rows)
             if checkpoint is not None:
                 rows.append(
                     TranscriptEntry(
@@ -5454,27 +5462,7 @@ class Transcript:
                         )
                     )
             if _file_captures is not None:
-                from local_operator.session.file_provenance import NATIVE_TYPES
-
-                # Native provenance facts are BOOKKEEPING, never conversation
-                # messages (the rule append_messages states); the same
-                # normalisation applies to a mixed batch.
-                rows = [
-                    (
-                        TranscriptEntry(
-                            row.id,
-                            row.ts,
-                            ENTRY_CUSTOM,
-                            {
-                                "custom_type": row.payload["custom_type"],
-                                "details": row.payload.get("details", {}),
-                            },
-                        )
-                        if row.payload.get("custom_type") in NATIVE_TYPES
-                        else row
-                    )
-                    for row in rows
-                ]
+                rows = _normalize_native_provenance_rows(rows)
             if _file_captures:
                 # Only sealed native tickets can add receipts. Generic/imported
                 # commits keep their exact old row builder and cannot issue.

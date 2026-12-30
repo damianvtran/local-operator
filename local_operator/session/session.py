@@ -18068,12 +18068,14 @@ class Session:
         # error. It is cheap for every OTHER prompt: the check is one truthiness
         # test when ``audio`` is empty, which is every send but the recording.
         arrived_at_epoch = self._abort_epoch
-        # THE TURN'S PHASE CLOCK. ``admitted_at`` is the runtime handle's own
-        # monotonic arrival of this prompt when it passed one (``serving``), so
-        # the waits BEFORE this coroutine ran are on the same scale; every other
-        # caller starts the clock here. Stamped cheaply, read once at the first
-        # provider dispatch (:meth:`_log_turn_phases`).
-        self._turn_phases = {"admission": float(admitted_at or time.monotonic())}
+        # THE TURN'S ADMISSION STAMP. ``admitted_at`` is the runtime handle's
+        # own monotonic arrival of this prompt when it passed one (``serving``),
+        # so the waits BEFORE this coroutine ran are on the same scale; every
+        # other caller starts the clock here. It is published on
+        # ``_turn_phases`` only once this prompt OWNS the turn lock below: a
+        # turn it waits out (a wake, a job delivery) must never stamp — or
+        # consume — this prompt's clock.
+        phase_admission = float(admitted_at or time.monotonic())
         # A PERSON'S PROMPT IS VISIBLE FROM HERE UNTIL IT HOLDS THE LOCK, so a
         # Team Bridge body follow-up that wins the lock first (queued on the
         # FIFO before this acquire, or across the expansion's await) yields
@@ -18147,6 +18149,7 @@ class Session:
             # row (goal loop, serving chrome) is not the operator's words,
             # so it must not park a wake either.
             self._operator_turn_open = not harness_injected
+            self._turn_phases = {"admission": phase_admission}
         voice_note_armed = False
         on_screen_armed = False
         try:
@@ -18424,6 +18427,10 @@ class Session:
             # window from ``_last_operator_turn_end``, stamped when the
             # operator's message was admitted in ``_run_turn``.
             self._operator_turn_open = False
+            # This prompt's phase clock ends with it: the lock is about to go
+            # free, so nothing may stamp a later run onto it (or log it) after
+            # this point.
+            self._turn_phases = None
             # D8: anything queued after the pipeline's own flush (or on an
             # early exit before it) lands before the lock goes free.
             # Release in its own ``finally`` (R2-1): see the helper.

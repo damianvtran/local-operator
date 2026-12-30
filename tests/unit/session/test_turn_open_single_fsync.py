@@ -15,11 +15,12 @@ import asyncio
 import logging
 import os
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
+from local_operator.harness.types import Message
 from local_operator.session.session import Session
 from local_operator.session.transcript import Transcript
-from local_operator.harness.types import Message
 
 
 class _Owner:
@@ -48,7 +49,7 @@ def test_turn_open_rows_share_one_commit_with_capture_bound(tmp_path: Path) -> N
     message = Message.user("Open Slack.")
     stub = _Stub(transcript, message.id)
 
-    async def _run() -> tuple[list, int]:
+    async def _run() -> tuple[list[Any], int]:
         await transcript.append_message(Message.user("prime"))
         journal_ino = (sdir / "transcript.jsonl").stat().st_ino
         fsyncs = 0
@@ -101,7 +102,9 @@ def test_turn_phase_line_logs_once_with_deltas(caplog) -> None:
         stub._log_turn_phases()
         stub._log_turn_phases()  # once per turn
 
-    lines = [record.getMessage() for record in caplog.records if "turn phases:" in record.getMessage()]
+    lines = [
+        record.getMessage() for record in caplog.records if "turn phases:" in record.getMessage()
+    ]
     assert len(lines) == 1, lines
     assert "turn_open=0ms" in lines[0]
     assert "attention_started=500ms" in lines[0]
