@@ -539,6 +539,10 @@ ERROR_BY_CODE: dict[str, type[RemoteComputeError] | _LoginRequiredSentinel] = {
     "capacity_unavailable": CapacityUnavailable,
     "admission_unavailable": CapacityUnavailable,
     "not_configured": Conflict,
+    # Flag-off answer for the credential-lease routes (design §4.4): the
+    # feature is not enabled on this deployment — a configuration answer, so
+    # the same class as `not_configured`.
+    "credential_lease_unavailable": Conflict,
     "org_mfa_enrollment_required": LOGIN_REQUIRED,
     "org_mfa_reauth_required": LOGIN_REQUIRED,
     "billing_inactive": BillingInactive,
