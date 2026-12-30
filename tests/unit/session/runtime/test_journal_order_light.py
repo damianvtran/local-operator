@@ -152,11 +152,13 @@ async def test_a_row_still_being_written_has_no_number(tmp_path):
     source = _source(transcript.path)
     answer = order.lookup({"torn": source})
     assert answer is not None and answer.number("torn", source) is None
+    assert answer.source == source and answer.scan_end == len(whole)
     with transcript.path.open("ab") as handle:
         handle.write(b',"type":"custom","payload":{}}\n')
     source = _source(transcript.path)
     answer = order.lookup({"torn": source})
     assert answer is not None and answer.number("torn", source) == whole.count(b"\n")
+    assert answer.scan_end == source[1]
 
 
 @pytest.mark.asyncio
@@ -269,6 +271,51 @@ async def test_a_row_that_lands_while_the_file_is_read_is_numbered_too(tmp_path,
     numbered = {row["id"]: row["journal_seq"] for f in frames for row in f.get("rows", [])}
     assert numbered == {first.id: 3, second.id: 4}
     assert not any(frame.get("reconcile") for frame in frames)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("viewers", [False, True])
+async def test_append_between_eof_and_stat_stays_pending(tmp_path, monkeypatch, viewers):
+    transcript = await _journal(tmp_path)
+    ti.refresh_index(tmp_path, SID)
+    ti._reset_for_tests()
+    built = _forbid_build(monkeypatch)
+    loop = asyncio.get_running_loop()
+    eof, release = asyncio.Event(), threading.Event()
+    stats = []
+
+    def fstat(fd):
+        # The first stat opens the scan. Stop the reader at its closing stat
+        # so the second commit is visible to stat but absent from the read.
+        if len(stats) == 1:
+            loop.call_soon_threadsafe(eof.set)
+            assert release.wait(10)
+        st = os.fstat(fd)
+        stats.append(st.st_size)
+        return st
+
+    monkeypatch.setattr(journal_order, "os", SimpleNamespace(fstat=fstat))
+    frames = []
+    unsubscribe = _handle(transcript).subscribe_events(frames.append, has_viewers=lambda: viewers)
+    try:
+        first = await transcript.append_message(Message.user("scanned"))
+        await asyncio.wait_for(eof.wait(), timeout=10)
+        second = await transcript.append_message(Message.user("after EOF"))
+        release.set()
+        await _until(
+            lambda: any(f.get("reconcile") for f in frames)
+            or sum(len(f.get("rows", [])) for f in frames) >= 2
+        )
+    finally:
+        release.set()
+        unsubscribe()
+    assert stats[0] < stats[1] == transcript.path.stat().st_size
+    assert not any(f.get("reconcile") for f in frames)
+    assert [(row["id"], row["journal_seq"]) for f in frames for row in f["rows"]] == [
+        (first.id, 3),
+        (second.id, 4),
+    ]
+    assert built == []
 
 
 @pytest.mark.asyncio

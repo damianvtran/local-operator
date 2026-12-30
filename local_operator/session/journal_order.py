@@ -109,6 +109,18 @@ class OrderAnswer:
     generation: str
     source: Source
     rows: Mapping[str, int] = field(repr=False)
+    scan_end: int | None = None
+
+    def appended_after_scan(self, source: Source) -> bool:
+        """Whether a new notification lies beyond the complete lines we read.
+
+        The closing stat can include an append that raced EOF. Keep that stat
+        intact for rewrite checks, but let the relay retry rows beyond the
+        scan instead of treating them as missing. A resident index already
+        carries the size of its own snapshot.
+        """
+        end = self.source[1] if self.scan_end is None else self.scan_end
+        return source[0] == self.source[0] and source[1] > end
 
     def number(self, row_id: str, source: Source) -> int | None:
         """``row_id``'s number, or ``None`` when this file cannot vouch for it.
@@ -208,7 +220,7 @@ class JournalOrder:
             self._cursor = None
             return None
         self._cursor = (inode, generation, *resume, st.st_size, st.st_mtime)
-        return OrderAnswer(generation, (inode, st.st_size, st.st_mtime), rows)
+        return OrderAnswer(generation, (inode, st.st_size, st.st_mtime), rows, scan_end=offset)
 
 
 def _step_back(handle: BinaryIO, offset: int, number: int, ids: Collection[str]) -> tuple[int, int]:
