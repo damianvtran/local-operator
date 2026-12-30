@@ -29,6 +29,7 @@ package exports only the manager surface; consumers must drive lifecycle.
 from __future__ import annotations
 
 import asyncio
+import functools
 import importlib.util
 import logging
 import os
@@ -2610,7 +2611,15 @@ class McpManager:
         become deferred tools; pending without cache contribute nothing until
         the background continuation swaps them in and fires on_tools_changed.
         """
-        configs, sources = load_all_mcp_configs(self.cwd, boundary=self._boundary)
+        # Config discovery reads and parses every MCP config source (project,
+        # user, tool configs) synchronously. On the runtime's deferred wiring
+        # task that ran on the session's event loop right after publication,
+        # blocking the first prompt's ACK and the first snapshot frame behind
+        # it (measured: the wiring's first synchronous stretch on the loop
+        # before its first await). Off the loop it overlaps frame delivery.
+        configs, sources = await asyncio.get_running_loop().run_in_executor(
+            None, functools.partial(load_all_mcp_configs, self.cwd, boundary=self._boundary)
+        )
         self._drop_removed_servers(configs)
         return await self._connect_round(configs, sources)
 
@@ -2635,7 +2644,9 @@ class McpManager:
             continuation.cancel()
             gate_task.cancel()
         self._pending_continuations.clear()
-        configs, sources = load_all_mcp_configs(self.cwd, boundary=self._boundary)
+        configs, sources = await asyncio.get_running_loop().run_in_executor(
+            None, functools.partial(load_all_mcp_configs, self.cwd, boundary=self._boundary)
+        )
         self._drop_removed_servers(configs)
         loop = asyncio.get_running_loop()
         for name in list(self._connections):

@@ -2521,8 +2521,10 @@ _COLD_QUEUE_WARM_STOP_POLL_S = 5.0
 _COLD_QUEUE_WARM_TASKS: set[asyncio.Task[None]] = set()
 
 
-def _cold_queue_conversation_eligible(directory: pathlib.Path) -> bool:
-    """Sync predicate (run in a thread): brand-new local chat with no binding owed.
+def _cold_queue_conversation_evidence(
+    directory: pathlib.Path,
+) -> "tuple[bool, Any]":
+    """Sync predicate (run in a thread): brand-new local chat + stored attachment.
 
     0. The directory is a local-door session (``_door_may_open``). Peer / hidden
        origin sessions resolve to a remote bridge; taking ``control_only=True``
@@ -2530,35 +2532,89 @@ def _cold_queue_conversation_eligible(directory: pathlib.Path) -> bool:
     1. The conversation is empty (no transcript / zero-byte plain, no archive).
        Non-empty follow-ups belong on direct ``admit_prompt`` (with our
        in-queue ``TurnInFlight`` retry + dispose spool), never inbox spool.
-    2. No ``attachment.json`` (team OR agent metadata must be restored and
-       authority-checked by ``admit_prompt`` — see ``smoke_team_session_upgrade``)
-       and no ``local-team-binding.json`` or unbound ``mesh.json`` origin stamp
-       (a team binding exists or was interrupted mid-write; direct admission
-       restores ``local-team-binding.json`` or raises 409 ``unresolved_attachment``).
+    2. ``attachment.json`` is readable, and a TEAM attachment carries the
+       completed local authority create wrote (``bind_session_attachment`` ->
+       ``authorize_named_team``): an absent, half-written or foreign
+       ``local-team-binding.json`` stays on direct admission, which restores it
+       or raises ``409 unresolved_attachment``. A binding with NO team
+       attachment is inconsistent evidence and stays there too. An AGENT
+       attachment has no local binding and is allowed; the caller still has to
+       prove the named target resolves (``_cold_queue_target_resolves``), so an
+       unresolved profile keeps the typed refusal on the wire.
+    3. An unbound ``mesh.json`` origin stamp (``needs_reauthorization``) stays on
+       direct admission: a peer-placed session owes an authority re-check the
+       route owns.
+
+    Returns ``(eligible, stored_attachment)``; ``stored_attachment`` is what
+    the async caller resolves for a team/agent target.
     """
     from local_operator.network.move_team import (
         LOCAL_BINDING_NAME,
+        has_local_authority,
         needs_reauthorization,
     )
     from local_operator.resume import read_session_attachment_evidence
     from local_operator.server.utils.desktop_sessions import _door_may_open
 
     if not (directory.is_dir() and _door_may_open(directory)):
-        return False
+        return False, None
     if not _conversation_is_empty(directory):
-        return False
+        return False, None
     try:
         stored = read_session_attachment_evidence(directory)
     except Exception:  # noqa: BLE001 — unreadable attachment evidence: direct refusal owns it
-        return False
-    if stored is not None and (stored.team or stored.agent):
-        return False
-    if (directory / LOCAL_BINDING_NAME).exists():
-        return False
+        return False, None
+    binding_path = directory / LOCAL_BINDING_NAME
+    if stored is not None and stored.team:
+        if not binding_path.exists():
+            return False, None
+        try:
+            if needs_reauthorization(directory) or not has_local_authority(directory, stored.team):
+                return False, None
+        except Exception:  # noqa: BLE001 — unreadable binding: direct admission owns it
+            return False, None
+    elif binding_path.exists():
+        return False, None
     try:
         if (directory / "mesh.json").is_file() and needs_reauthorization(directory):
-            return False
+            return False, None
     except OSError:
+        return False, None
+    return True, stored
+
+
+def _cold_queue_target_resolves(root: pathlib.Path, stored: Any) -> bool:
+    """Whether a brand-new chat's stored attachment resolves locally NOW.
+
+    Runs in a worker (``run_interactive``): builds the same agent/team
+    registries the desktop create route builds and asks ``validate_target``,
+    the predicate ``create``'s own admission used. A target that no longer
+    resolves (a team deleted, a profile removed between create and send) stays
+    on direct admission, so the sender receives the typed
+    ``unresolved_attachment`` refusal instead of a queued promise the runtime
+    drain would have to refuse asynchronously. The boot drain still runs the
+    owner-side ``check_attachment`` authority check on delivery.
+
+    KNOWN WINDOW (review round 1, MINOR): a team/profile deleted AFTER this
+    probe passes but BEFORE the boot drain reaches the row (or the live pass
+    rechecks) makes the delivered ``handle.prompt`` raise
+    ``unresolved_attachment``; the drain re-spools the row and logs it loudly,
+    so nothing is lost and the owed-turn wake row stays for a later admission.
+    Closing it would require holding the target registry across the whole
+    runtime boot, which is not worth the coupling for an edit this rare.
+    """
+    from local_operator.agents import AgentRegistry
+    from local_operator.server.utils.desktop_profiles import validate_target
+    from local_operator.teams import TeamRegistry
+
+    try:
+        agents = AgentRegistry(root)
+        teams = TeamRegistry(root)
+        if stored.team:
+            validate_target(agents, teams, "team", stored.team)
+        if stored.agent:
+            validate_target(agents, teams, "agent", stored.agent)
+    except Exception:  # noqa: BLE001 — unresolved/unreadable target: direct admission owns it
         return False
     return True
 
@@ -2644,9 +2700,14 @@ async def _cold_queue_session_eligible(
 ) -> bool:
     if not _cold_queue_body_eligible(body):
         return False
-    return await run_open_meta(
-        target, _cold_queue_conversation_eligible, root / "sessions" / session_id
+    eligible, stored = await run_open_meta(
+        target, _cold_queue_conversation_evidence, root / "sessions" / session_id
     )
+    if not eligible:
+        return False
+    if stored is not None and (stored.team or stored.agent):
+        return await run_interactive(target, _cold_queue_target_resolves, root, stored)
+    return True
 
 
 def _pending_held_command_ids(directory: pathlib.Path, command_ids: list[str]) -> set[str]:
