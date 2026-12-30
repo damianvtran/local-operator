@@ -13073,14 +13073,29 @@ def listed_facade_head_ids(root: Path) -> tuple[str, ...]:
 #: the arriving image's boot prewarm consumes it ONCE before deriving the
 #: sidebar head from the session store. One-shot and pid-scoped: an ordinary
 #: stop/start gets a new pid, and a stale file is unlinked on the next boot
-#: either way. The name is deliberately not ``<pid>.json`` so the serve
-#: record namespace's scanners never read it as a daemon record.
-PREWARM_HANDOFF_FILENAME = "prewarm-handoff.json"
+#: either way.
+#:
+#: NOT A ``.json`` NAME, DELIBERATELY: ``run/serve`` is the serve-record
+#: namespace, and every reader of it (``session.runtime.registry.scan``,
+#: ``server.registry``, ``update._entry_names`` / ``_serve_records_under``)
+#: globs ``*.json`` and treats each one as a ``ServeRecord`` — an unparseable
+#: one is reaped by a sweep and marks the namespace unreadable for install
+#: pruning. ``lop update`` runs those reaping scans every 0.2 s while the moved
+#: daemon boots, so a ``.json`` handoff would be deleted before the successor
+#: could read it (review round 1 BLOCKER). The ``generation`` boot counter
+#: beside the records lives under its own non-``.json`` name for the same
+#: reason; the scanners filter on the suffix, not on the directory.
+PREWARM_HANDOFF_FILENAME = "prewarm-handoff"
 
 #: How long a move handoff stays valid. The exec plus the next image's import
 #: and lifespan is ~20-30 s on a loaded host; five minutes covers that with
 #: margin and keeps a long-abandoned file from warming unrelated sessions.
 PREWARM_HANDOFF_MAX_AGE_S = 300.0
+
+#: At most the warm LRU's capacity: the arriving image can keep no more than
+#: ``WARM_FACADE_LIMIT`` facades warm, and ids beyond that only churn the head
+#: it just built (review round 1 BLOCKER 2).
+PREWARM_HANDOFF_LIMIT = WARM_FACADE_LIMIT
 
 
 def prewarm_handoff_path(config_dir: Path) -> Path:
@@ -13096,7 +13111,7 @@ def _clean_handoff_ids(session_ids: Sequence[str]) -> tuple[str, ...]:
             continue
         seen.add(raw)
         clean.append(raw)
-        if len(clean) >= WARM_FACADE_CANDIDATE_LIMIT:
+        if len(clean) >= PREWARM_HANDOFF_LIMIT:
             break
     return tuple(clean)
 
@@ -16639,31 +16654,50 @@ class DesktopSessions:
     def prewarm_handoff_ids(self) -> tuple[str, ...]:
         """The pool's hot set in priority order, for the image replacing this one.
 
-        Read-only and loop-only. A serve move (``server/reload``) execs a new
-        image sharing this pid and nothing else in memory, so the arriving
-        image's boot prewarm only has the store-derived sidebar head (pinned
-        rows first), which cannot know which conversations this image kept warm
-        or the user was just on. This carries that order across: warm facades
-        most-recently-touched first (focus-protected ahead of list-warmed), then
-        queued focus candidates, the rest of the queue, recently viewed
-        sessions, cold-click focus, and the remembered sidebar head — bounded
-        and validated like every other prewarm queue.
+        Read-only, and callable OFF the loop (the loop watchdog's
+        ``emergency_restart`` runs it from its own thread): every container is
+        snapshotted with C-level copies before it is read, so a concurrent
+        loop-thread mutation cannot raise "changed size during iteration". A
+        serve move (``server/reload``) execs a new image sharing this pid and
+        nothing else in memory, so the arriving image's boot prewarm only has
+        the store-derived sidebar head (pinned rows first), which cannot know
+        which conversations this image kept warm or the user was just on. This
+        carries that order across: warm facades most-recently-touched first
+        (focus-protected ahead of list-warmed), then queued focus candidates,
+        the rest of the queue, recently viewed sessions, cold-click focus, and
+        the remembered sidebar head — bounded to the warm LRU's capacity
+        (``PREWARM_HANDOFF_LIMIT``): a handoff bigger than the pool can keep
+        warm would evict its own head.
         """
         ordered: list[str] = []
         seen: set[str] = set()
 
         def add(raw: Any) -> None:
-            if len(ordered) >= WARM_FACADE_CANDIDATE_LIMIT:
+            if len(ordered) >= PREWARM_HANDOFF_LIMIT:
                 return
             if not isinstance(raw, str) or raw in seen or not SESSION_ID.fullmatch(raw):
                 return
             seen.add(raw)
             ordered.append(raw)
 
+        try:
+            warm_facades = self._warm_facades.copy()
+            warm_priorities = self._warm_priorities.copy()
+            bridges = self.bridges.copy()
+            candidates = self._prewarm_candidates[:]
+            focus_ids = self._prewarm_focus_ids.copy()
+            recent_views = self._recent_views.copy()
+            cold_open_focus = self._cold_open_focus.copy()
+            listed_ids = self._listed_ids
+        except RuntimeError:
+            # Caught only on an impossible CPython copy race; an empty handoff
+            # is better than a failed move (the caller's fallback still warms).
+            return ()
+
         warm = [
             sid
-            for sid, bridge in self._warm_facades.items()
-            if self.bridges.get(sid) is bridge
+            for sid, bridge in warm_facades.items()
+            if bridges.get(sid) is bridge
             and bridge.remote is not None
             and bridge.users == 0
             and not bridge.dwelling
@@ -16672,20 +16706,20 @@ class DesktopSessions:
         ]
         recent_warm = list(reversed(warm))
         for sid in recent_warm:
-            if self._warm_priorities.get(sid) == 0:
+            if warm_priorities.get(sid) == 0:
                 add(sid)
         for sid in recent_warm:
             add(sid)
-        for sid in self._prewarm_candidates:
-            if sid in self._prewarm_focus_ids:
+        for sid in candidates:
+            if sid in focus_ids:
                 add(sid)
-        for sid in self._prewarm_candidates:
+        for sid in candidates:
             add(sid)
-        for sid in reversed(self._recent_views):
+        for sid in reversed(recent_views):
             add(sid)
-        for sid in reversed(self._cold_open_focus):
+        for sid in reversed(cold_open_focus):
             add(sid)
-        for sid in self._listed_ids:
+        for sid in listed_ids:
             add(sid)
         return tuple(ordered)
 
@@ -16695,17 +16729,24 @@ class DesktopSessions:
         Queued ahead of any sidebar head as FOCUS candidates with NO settle
         delay: this is the arriving image's replacement for its first list
         request, and a click can land within the first second after readiness.
-        A settle timer a list/feed activation already armed is pulled in so its
-        wait does not outlive the wake.
+        Bounded to the warm LRU's capacity (``_clean_handoff_ids``) so a longer
+        list can never evict the head it just built. Only a PRE-EXISTING settle
+        timer (one a list/feed activation armed before this) is pulled in; a
+        timer this call just created at zero delay is left alone.
         """
         if self._closed or self.retiring_probe():
             return 0
         clean = _clean_handoff_ids(session_ids)
         if not clean:
             return 0
+        before_timer = self._prewarm_timer
         self.schedule_facade_prewarm(clean, focus=True, delay_s=0.0, reason="handoff")
         timer = self._prewarm_timer
-        if timer is not None and (self._prewarm_task is None or self._prewarm_task.done()):
+        if (
+            timer is not None
+            and timer is before_timer
+            and (self._prewarm_task is None or self._prewarm_task.done())
+        ):
             timer.cancel()
             self._prewarm_timer = None
             try:
@@ -16884,7 +16925,14 @@ class DesktopSessions:
         worst_key: tuple[int, int, int, int] | None = None
         for order, sid in enumerate(self._warm_facades):
             if sid in ranked:
-                prio = self._effective_warm_priority(sid)
+                # THE PRIORITY IT WAS REQUESTED AT IN THIS PASS, not the
+                # trimmed/demoted effective priority: ``_mark_warm_focus`` caps
+                # focus protection to half the LRU and demotes the earliest
+                # built entries, and reading that trim here let a later
+                # same-priority candidate evict the batch's own HEAD (a >8-id
+                # handoff kept only its tail). 'Strictly lower priority'
+                # compares what each candidate asked for.
+                prio = ranked[sid]
                 if prio <= current_prio:
                     continue
                 key = (0, 1 - prio, 0, -order)

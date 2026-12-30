@@ -98,11 +98,16 @@ def test_lifespan_boot_prewarms_the_carried_hot_session_first(
     assert len(expected) == 3
     hot = expected[-1]  # the store-derived head would warm it last
     assert module.write_prewarm_handoff(root, [hot]) == 1
-    monkeypatch.setattr(module, "WARM_FACADE_DELAY_S", 60.0)
+    monkeypatch.setattr(module, "WARM_FACADE_DELAY_S", 0.0)
 
-    async def _wait_warm(pool: Any, sid: str) -> bool:
-        for _ in range(400):
-            if sid in pool._warm_facades:
+    async def _wait_settled(pool: Any, expected_ids: list[str]) -> bool:
+        for _ in range(500):
+            if (
+                set(pool._warm_facades) == set(expected_ids)
+                and pool._prewarm_task is None
+                and pool._prewarm_timer is None
+                and not pool._prewarm_candidates
+            ):
                 return True
             await asyncio.sleep(0.01)
         return False
@@ -115,7 +120,10 @@ def test_lifespan_boot_prewarms_the_carried_hot_session_first(
         portal.call(_await_task, task)
         pool = getattr(app.state, "desktop_sessions", None)
         assert isinstance(pool, module.DesktopSessions)
-        assert portal.call(_wait_warm, pool, hot), "the carried hot facade was warmed"
+        # Wait for BOTH schedules (handoff + store head) to drain: the store
+        # head lands either before or during the handoff build, and must not
+        # re-queue the carried session behind the listed rows.
+        assert portal.call(_wait_settled, pool, expected), "handoff and store head both drained"
         assert list(pool._warm_facades)[0] == hot
         assert pool._warm_priorities.get(hot) == 0, "warmed as a handoff focus candidate"
     assert not module.prewarm_handoff_path(root).exists(), "the handoff was consumed"

@@ -603,7 +603,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     # memory, and a client can open a conversation within the first second of
     # readiness (measured: open 1.2 s after the moved image published its
     # record). The task first consumes the one-shot hot-set handoff the leaving
-    # image wrote (prewarm-handoff.json, pid-scoped) and queues it with NO settle
+    # image wrote (prewarm-handoff, pid-scoped) and queues it with NO settle
     # delay, then derives the sidebar head read-only from the session store (the
     # same catalogue listing the list route reads) as the unchanged fallback.
     # Runs as a background task so the facade builds overlap the rest of boot;

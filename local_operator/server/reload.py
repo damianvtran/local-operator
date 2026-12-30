@@ -511,11 +511,7 @@ class ReloadWatch:
             try:
                 _exec(plan)
             finally:
-                if handoff is not None:
-                    try:
-                        handoff.unlink()
-                    except OSError:
-                        pass
+                _discard_handoff(handoff)
         finally:
             # Successful exec never returns. Every refusal restores the SAME old
             # daemon, without cancelling runs or rolling back installed B.
@@ -729,18 +725,20 @@ def emergency_restart(app: Any) -> str | None:
     try:
         _exec(resolved)
     except OSError as error:
-        if handoff is not None:
-            try:
-                handoff.unlink()
-            except OSError:
-                pass
         return f"re-exec failed: {error!r}"
-    if handoff is not None:
-        try:
-            handoff.unlink()
-        except OSError:
-            pass
+    finally:
+        _discard_handoff(handoff)
     return "re-exec returned without replacing the process"  # pragma: no cover
+
+
+def _discard_handoff(path: Path | None) -> None:
+    """Remove a move handoff after a failed or returning exec (best-effort)."""
+    if path is None:
+        return
+    try:
+        path.unlink()
+    except OSError:
+        pass
 
 
 def capture_move_handoff(app: Any) -> Path | None:

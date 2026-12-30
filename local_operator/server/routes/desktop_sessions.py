@@ -1946,9 +1946,17 @@ async def arm_boot_listed_facade_prewarm(app: Any) -> int:
             getattr(app.state, "executors", None), listed_facade_head_ids, config_dir
         )
         if ids:
-            if pool is None:
-                pool = pool_for(app)
-            pool.seed_listed_facade_prewarm(list(ids))
+            # The store head often CONTAINS the carried ids (a pinned or
+            # recently-active handoff session is on it too). Re-queueing them
+            # as list candidates would move a handoff-warmed entry to the end
+            # of the queue pass and mark it list-priority; the handoff already
+            # placed them first, so the fallback adds only ids it did not carry.
+            carried = set(handoff)
+            fresh = [sid for sid in ids if sid not in carried]
+            if fresh:
+                if pool is None:
+                    pool = pool_for(app)
+                pool.seed_listed_facade_prewarm(fresh)
         return len(dict.fromkeys((*handoff, *ids)))
     except Exception:  # noqa: BLE001 — a warm-up hint must never fail boot
         logger.debug("boot listed facade prewarm unavailable", exc_info=True)
