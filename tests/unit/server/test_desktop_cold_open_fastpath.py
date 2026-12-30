@@ -280,6 +280,10 @@ async def test_every_acquirer_joins_one_unconfirmed_probe(
     try:
         first = asyncio.create_task(use())
         await asyncio.wait_for(started.wait(), 5)
+        # Let the first acquirer park on the probe before the second starts:
+        # without the doubt held on the bridge, the second returns immediately
+        # with "confirmed" while the first is still waiting.
+        await asyncio.sleep(0.2)
         second = asyncio.create_task(use())
         await asyncio.sleep(0.05)
         assert not second.done(), "the second acquirer must join the pending probe"

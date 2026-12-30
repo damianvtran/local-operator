@@ -54,6 +54,7 @@ def _ms(value: float | None) -> float | None:
 
 async def _build(root: Path) -> None:
     import bench_history_worker as fixture
+
     from local_operator.session import index_read_model
     from local_operator.session import transcript_index as ti
 
