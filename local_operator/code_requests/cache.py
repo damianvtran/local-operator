@@ -73,6 +73,7 @@ import stat
 import threading
 import time
 from collections import OrderedDict
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Mapping
 from urllib.parse import quote
@@ -155,9 +156,26 @@ def _safe_host(host: str) -> str:
     return name
 
 
+def _project_prefix(root: str, host: str, project: str) -> tuple[Path, str]:
+    return fetch_dir(root) / _safe_host(host), quote(project, safe="")
+
+
+# Most refs in a poll share a repository. Memoize only the pure path components,
+# never the file's existence, contents, or resolved symlink target. Key by root,
+# host and unescaped project, so distinct configurations and subgroups stay
+# separate. Bound both the number and size of retained keys: a journal can name
+# thousands of unrelated projects, or a path too large for the filesystem.
+_cached_project_prefix = lru_cache(maxsize=128)(_project_prefix)
+_PREFIX_KEY_MAX_CHARS = 1024
+
+
 def entry_path(config_dir: str | Path, *, host: str, project: str, number: int) -> Path:
-    filename = f"{quote(project, safe='')}__{int(number)}.json"
-    return fetch_dir(config_dir) / _safe_host(host) / filename
+    root = os.fspath(config_dir)
+    if len(root) + len(host) + len(project) <= _PREFIX_KEY_MAX_CHARS:
+        directory, stem = _cached_project_prefix(root, host, project)
+    else:
+        directory, stem = _project_prefix(root, host, project)
+    return directory / f"{stem}__{int(number)}.json"
 
 
 def dirty_path(config_dir: str | Path, session_id: str) -> Path:
@@ -762,6 +780,7 @@ def _reset_for_tests() -> None:
         _SWEPT_AT = 0.0
         _SWEEP_CURSOR = 0
         _SWEEP_HOST_CURSORS.clear()
+    _cached_project_prefix.cache_clear()
     _COOLING.clear()
     _COOLING_STEP.clear()
     _KEY_BACKOFF.clear()

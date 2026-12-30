@@ -538,3 +538,38 @@ def test_negative_hits_only_probe_the_host_directory(
     path = cache.entry_path(tmp_path, host=REF.host, project=REF.project, number=REF.number)
     path.write_text(_disk_payload("open"), encoding="utf-8")
     assert cache.read_entry(tmp_path, REF) is not None
+
+
+def test_project_prefix_reuse_is_scoped_and_bounded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original = cache.quote
+    calls = 0
+
+    def count_quote(value: str, *, safe: str) -> str:
+        nonlocal calls
+        calls += 1
+        return original(value, safe=safe)
+
+    monkeypatch.setattr(cache, "quote", count_quote)
+
+    def path(root: Path, host: str, project: str, number: int) -> Path:
+        return cache.entry_path(root, host=host, project=project, number=number)
+
+    first = path(tmp_path, "example.org", "a/b", 1)
+    assert path(tmp_path, "example.org", "a/b", 2) == first.with_name("a%2Fb__2.json")
+    assert calls == 1
+    info = cache._cached_project_prefix.cache_info
+    assert path(tmp_path / "other", "example.org", "a/b", 1) != first
+    assert path(tmp_path, "other.org", "a/b", 1) != first
+    assert path(tmp_path, "example.org", "a%2Fb", 1) != first
+
+    # A long externally supplied name keeps its ordinary spelling without
+    # retaining it. An unbounded stream of different projects stays capped.
+    before = info()
+    large = "x" * (cache._PREFIX_KEY_MAX_CHARS + 1)
+    assert path(tmp_path, "example.org", large, 1).name == large + "__1.json"
+    assert info() == before
+    for number in range(1500):
+        path(tmp_path, "example.org", f"a/{number}", number)
+    assert info().currsize == 128

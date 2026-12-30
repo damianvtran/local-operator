@@ -690,13 +690,14 @@ async def test_badge_burst_shares_pending_reads_but_not_auth_or_old_results(desk
     modes = []
 
     async def observe(app, work, *args):
-        result = await original(app, work, *args)
         if work is desktop_code_requests._read_poll:
             modes.append(args[-2:])
             if len(modes) == 1:
+                result = await original(app, work, *args)
                 dispatched.set()
                 await release.wait()
-        return result
+                return result
+        return await original(app, work, *args)
 
     monkeypatch.setattr(desktop_code_requests, "run_background", observe)
     # Match the server tests' deadlock guard. The assertion is the number
@@ -710,8 +711,14 @@ async def test_badge_burst_shares_pending_reads_but_not_auth_or_old_results(desk
         # arriving while it is in flight must be visible to the next readers.
         assert ledger.touch_index(root, SESSION)
         late = [asyncio.create_task(client.get(badge)) for _ in range(8)]
+        # A badge for another session must queue behind this one, leaving
+        # capacity to serve a full read without releasing the held badge.
+        sibling = "edba09876543"
+        (root / "sessions" / sibling).mkdir()
+        queued = asyncio.create_task(client.get(badge.replace(SESSION, sibling)))
         full = await asyncio.wait_for(client.get(url), timeout=20.0)
         assert len(full.json()["result"]["rows"]) == 1
+        assert modes == [(False, True), (False, False)]
     finally:
         release.set()
     previous = (await first).json()["result"]
@@ -719,7 +726,8 @@ async def test_badge_burst_shares_pending_reads_but_not_auth_or_old_results(desk
     assert all(item["summary_only"] and not item["rows"] for item in current)
     assert all(item["revision"] == full.json()["result"]["revision"] for item in current)
     assert previous["revision"] < current[0]["revision"]
-    assert modes.count((False, True)) == 2
+    assert (await queued).json()["result"]["session_id"] == sibling
+    assert modes.count((False, True)) == 3
     assert modes.count((False, False)) == 1
     await asyncio.gather(*list(desktop_code_requests._FETCH_KICKS.values()))
 
@@ -767,3 +775,84 @@ async def test_failed_badge_projection_still_rescans_a_stale_index(desktop, monk
     assert response.status_code == 200
     assert response.json()["result"]["total_count"] == 2
     await asyncio.gather(*list(desktop_code_requests._FETCH_KICKS.values()))
+
+
+def test_badge_projects_only_ranked_rows_and_observes_sibling_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Badge counts cover all rows; only the top five need full wire projection."""
+    rows = []
+    for n in range(1, 14):
+        ref = parse_any(f"https://github.com/o/r/pull/{n}")
+        assert ref is not None
+        rows.append(
+            {
+                "key": ref.key,
+                "ref": ref.to_payload(),
+                "relation": "opened" if n == 1 else "mentioned",
+                "last_at": {6: 4, 7: 1, 8: 5}.get(n, 2),
+                "evidence": [{"rule": "full listing only"}],
+            }
+        )
+        if n == 13:
+            continue  # missing entry
+        state = {10: "closed", 11: "merged"}.get(n, "open")
+        entry = {
+            "pieces": {} if n == 9 else {"summary": {}},
+            "summary": None if n == 12 else {"state": state, "draft": n == 1, "body": "preview"},
+            "ci": {"failed": 1} if n != 8 else {},
+            "lanes": (
+                [{"lane": "agent", "state": "findings_open", "detail": "extra"}] if n >= 7 else []
+            ),
+        }
+        assert code_requests_cache.write_entry(tmp_path, entry, ref=ref)
+    rows.append({"ref": {}})  # malformed ref is link-only
+    path = ledger.index_path(tmp_path, SESSION)
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"schema": ledger.INDEX_SCHEMA, "rows": rows}), encoding="utf-8")
+    projected: list[int] = []
+    original = desktop_code_requests.service.view_row
+
+    def observe(raw, entry):
+        result = original(raw, entry)
+        projected.append(result.get("number", 0))
+        return result
+
+    monkeypatch.setattr(desktop_code_requests.service, "view_row", observe)
+
+    def listing(summary: bool) -> dict[str, Any]:
+        return desktop_code_requests._listing(
+            tmp_path, SESSION, include_tool_mentions=False, scan_state="ready", summary_only=summary
+        ).model_dump()
+
+    badge = listing(True)
+    assert badge["counts"] == {
+        "total": 14,
+        "opened": 1,
+        "mentioned": 13,
+        "open": 8,
+        "draft": 1,
+        "closed": 1,
+        "merged": 1,
+        "link_only": 3,
+        "ci_failed": 7,
+        "findings_open": 2,
+        "needs_attention": 8,
+    }
+    assert badge["attention_cause"] == "ci_failed"
+    assert projected == [7, 6, 1, 2, 3]  # priority, timestamp, original index order
+    assert [row["number"] for row in badge["rows"]] == projected
+    assert badge["rows"][0]["summary"]["body_excerpt"] == "preview"
+    assert badge["rows"][0]["lanes"] == [{"lane": "agent", "state": "findings_open"}]
+    assert badge["rows"][0]["evidence"] == []
+
+    # Replace just the fetch entry, leaving the session index revision alone.
+    target = code_requests_cache.entry_path(tmp_path, host="github.com", project="o/r", number=7)
+    sibling = target.with_suffix(".tmp")
+    sibling.write_text(json.dumps({"schema": code_requests_cache.ENTRY_SCHEMA}), encoding="utf-8")
+    sibling.replace(target)
+    projected.clear()
+    assert listing(True)["counts"]["needs_attention"] == 7
+    assert projected == [6, 1, 2, 3, 4]
+    projected.clear()
+    assert len(listing(False)["rows"]) == len(projected) == 14

@@ -803,15 +803,16 @@ def convention_comments(entry: Mapping[str, Any]) -> list[dict[str, Any]]:
     return out
 
 
+def row_entry(config_dir: Any, raw: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Use the same validated ref and disk lookup for badges and full listings."""
+    ref = Ref.from_payload(raw.get("ref"))
+    return fetch_cache.read_entry(config_dir, ref) if ref is not None else None
+
+
 def view_rows(config_dir: Any, rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     """Merge every index row with its stored entry (no network, no writes)."""
-    out: list[dict[str, Any]] = []
     with fetch_cache.batch_dir_mtimes():
-        for raw in rows:
-            ref = Ref.from_payload(raw.get("ref") if isinstance(raw.get("ref"), Mapping) else None)
-            entry = fetch_cache.read_entry(config_dir, ref) if ref is not None else None
-            out.append(view_row(raw, entry))
-    return out
+        return [view_row(raw, row_entry(config_dir, raw)) for raw in rows]
 
 
 async def show(
