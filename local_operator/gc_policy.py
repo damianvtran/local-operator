@@ -52,12 +52,15 @@ import time
 logger = logging.getLogger("local_operator.gc_policy")
 
 #: Target CPython cyclic-GC thresholds for long-lived server/runtime/relay
-#: processes. Reference counting still frees acyclic objects immediately; raising
-#: Gen-0 (25x above CPython 3.14's default ``2000``) alongside Gen-1/Gen-2
-#: thresholds from the defaults (``(2000, 10, 10)`` on 3.14+, ``(700, 10, 10)``
-#: on 3.12-3.13) lets refcounting reclaim short-lived request/JSON transients
-#: before cyclic GC wakes up while still collecting true cycles cleanly.
-SERVE_GC_THRESHOLDS: tuple[int, int, int] = (50_000, 50, 50)
+#: processes. Paired with :func:`freeze_startup_heap` (which moves boot-time
+#: objects into the permanent generation), ``(4_000, 15, 25)`` raises Gen-0 2x,
+#: Gen-1 1.5x, and Gen-2 2.5x above CPython 3.14.5+'s classic 3-generation
+#: default ``(2000, 10, 10)`` (``(700, 10, 10)`` on 3.12-3.13). Reference
+#: counting still frees acyclic short-lived request/JSON transients immediately
+#: before cyclic GC wakes up, while keeping Gen-0 12.5x smaller and Gen-1 ~40x
+#: smaller than the earlier ``(50_000, 50, 50)`` setting that batched up to
+#: ~458k survivors on CPython 3.14.7 into 6-29 s stop-the-world pauses.
+SERVE_GC_THRESHOLDS: tuple[int, int, int] = (4_000, 15, 25)
 
 #: Log a diagnostic WARNING when any single cyclic-GC pause reaches this many
 #: milliseconds so future heap regressions surface with ground-truth telemetry.

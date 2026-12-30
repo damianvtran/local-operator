@@ -7634,3 +7634,308 @@ def test_bounded_raw_tail_honors_wall_deadline_in_inner_loop(
     assert entered == [None]
     assert res.wall_budget_hit is True
     assert len(res.entries) <= 1
+
+
+def test_cold_append_prefix_settled_large_run_new_turn_and_metadata_skip_path3(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fix 1a: cold append-prefix with settled >256-row last run stays indexed.
+
+    Both (i) a new settled turn (optionally preceded by silent metadata) and
+    (ii) a pure non-structural custom suffix leave ``runs[-1]`` unchanged, so
+    a cold open partitions only ``suffix_entries`` in O(suffix) instead of
+    bailing out to Path 3 streaming, with 100% byte-identical output.
+    """
+    import time
+
+    lines: list[bytes] = []
+    # Turn 0 has >256 rows (100 tool calls -> 304 rows) and is settled.
+    lines.extend(_build_turn_lines(0, num_tools=100))
+    sid = "sess-cold-append-1a"
+    sdir = _write_session_journal(tmp_path, sid, lines)
+    _build_index_and_companion(tmp_path, sid)
+    ti._reset_for_tests()
+    journal = sdir / TRANSCRIPT_FILENAME
+
+    # Case (ii): pure non-structural custom suffix (unanchored completion_attention
+    # + disabled supplement_v1) on a cold open must leave runs[-1] untouched.
+    with journal.open("ab") as fh:
+        fh.write(
+            _entry_line(
+                "meta-ca-unanchored",
+                1_700_050_000.0,
+                "custom",
+                {"custom_type": "completion_attention", "details": {"kind": "closed"}},
+            )
+        )
+        fh.write(
+            _entry_line(
+                "meta-supp-disabled",
+                1_700_050_001.0,
+                "custom",
+                {"custom_type": "supplement_v1", "details": {"anchor": "ans-0"}},
+            )
+        )
+
+    pread_counts: list[int] = []
+    orig_pread = condensed_reader._pread_entries_by_seq
+
+    def _counting_pread(*args: Any, **kwargs: Any) -> dict[int, TranscriptEntry]:
+        ranges = args[1] if len(args) > 1 else kwargs["ranges_by_seq"]
+        pread_counts.append(len(ranges))
+        return orig_pread(*args, **kwargs)
+
+    monkeypatch.setattr(condensed_reader, "_pread_entries_by_seq", _counting_pread)
+    meta_page = condensed_reader.read_condensed_page(
+        sdir,
+        limit_turns=12,
+        live=False,
+        session_id=sid,
+        journal_order=True,
+        supplements=False,
+        snapshot_budget=True,
+    )
+    assert meta_page.condensed_state == "indexed"
+    assert meta_page.needs_index_refresh is True
+    assert all(c < 256 for c in pread_counts), f"unexpected full last-run pread: {pread_counts}"
+
+    # Case (i): rebuild companion at current offset, then append a silent marker
+    # followed by a complete settled turn 1.
+    _build_index_and_companion(tmp_path, sid)
+    ti._reset_for_tests()
+    with journal.open("ab") as fh:
+        fh.write(
+            _entry_line(
+                "meta-spend-pre",
+                1_700_090_000.0,
+                "custom",
+                {
+                    "custom_type": SESSION_SPEND_CUSTOM_TYPE,
+                    "details": {"version": 1, "micro": 42, "calls": 1, "priced_calls": 1},
+                },
+            )
+        )
+        fh.write(b"".join(_build_turn_lines(1, num_tools=4, base_ts=1_700_100_000.0)))
+
+    pread_counts.clear()
+    t0 = time.monotonic()
+    fast_page = condensed_reader.read_condensed_page(
+        sdir,
+        limit_turns=12,
+        live=False,
+        session_id=sid,
+        journal_order=True,
+        snapshot_budget=True,
+    )
+    elapsed_ms = (time.monotonic() - t0) * 1000.0
+    assert fast_page.condensed_state == "indexed"
+    assert fast_page.needs_index_refresh is True
+    assert all(c < 256 for c in pread_counts), f"must not pread 304-row run: {pread_counts}"
+    assert elapsed_ms < 200.0, f"cold append-prefix open took {elapsed_ms:.1f} ms"
+    ids = [e["id"] for e in fast_page.entries]
+    assert "u-0" in ids and "ans-0" in ids and "u-1" in ids and "ans-1" in ids
+    assert any(seg.get("run_key") == "ans-1" for seg in fast_page.collapsed_segments)
+
+    # Byte-identical against full inline re-projection AND against a fresh companion.
+    monkeypatch.setattr(condensed_reader, "_APPEND_REPROJECT_MAX_ROWS", 10**9)
+    reproj_page = condensed_reader.read_condensed_page(
+        sdir,
+        limit_turns=12,
+        live=False,
+        session_id=sid,
+        journal_order=True,
+        snapshot_budget=True,
+    )
+    assert fast_page.entries == reproj_page.entries
+    assert fast_page.collapsed_segments == reproj_page.collapsed_segments
+    assert fast_page.has_more == reproj_page.has_more
+    assert fast_page.next_before_id == reproj_page.next_before_id
+
+    _build_index_and_companion(tmp_path, sid)
+    ti._reset_for_tests()
+    exact_page = condensed_reader.read_condensed_page(
+        sdir,
+        limit_turns=12,
+        live=False,
+        session_id=sid,
+        journal_order=True,
+        snapshot_budget=True,
+    )
+    assert fast_page.entries == exact_page.entries
+    assert fast_page.collapsed_segments == exact_page.collapsed_segments
+    assert fast_page.has_more == exact_page.has_more
+    assert fast_page.next_before_id == exact_page.next_before_id
+
+
+def test_append_bound_stream_max_seconds_is_capped_and_honors_wall_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fix 1b: _APPEND_BOUND_STREAM_MAX_SECONDS is finite (0.250 s) and bounds slow bailouts."""
+    assert condensed_reader._APPEND_BOUND_STREAM_MAX_SECONDS == pytest.approx(0.250)
+
+    lines = _build_turn_lines(0, num_tools=100)  # 304 rows > _APPEND_REPROJECT_MAX_ROWS
+    sid = "sess-append-wall-cap"
+    sdir = _write_session_journal(tmp_path, sid, lines)
+    _build_index_and_companion(tmp_path, sid)
+    ti._reset_for_tests()
+    with (sdir / TRANSCRIPT_FILENAME).open("ab") as fh:
+        # Bare user row (no attention_started) triggers _AppendReprojectBoundFallback.
+        fh.write(
+            _entry_line(
+                "u-next",
+                1_700_999_000.0,
+                "message",
+                {"role": "user", "content": [{"type": "text", "text": "next"}]},
+            )
+        )
+
+    # Simulate severe host contention advancing monotonic clock past 0.250 s.
+    clock_calls = 0
+
+    def _slow_monotonic() -> float:
+        nonlocal clock_calls
+        clock_calls += 1
+        return 100.0 if clock_calls <= 1 else 101.0
+
+    monkeypatch.setattr(condensed_reader.time, "monotonic", _slow_monotonic)
+    page = condensed_reader.read_condensed_page(
+        sdir,
+        limit_turns=12,
+        live=False,
+        session_id=sid,
+        journal_order=True,
+        snapshot_budget=True,
+    )
+    assert page.condensed_state == "streaming"
+    assert page.wall_budget_hit is True
+    assert page.needs_index_refresh is True
+    assert page.entries and page.entries[-1]["id"] == "u-next"
+
+
+def test_path3_live_false_unsettled_tail_uses_raw_fast_path_byte_identically(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fix 1c-(1): live=False unsettled tail with attention_started uses fast raw path."""
+    sid = "sess-path3-unsettled-live-false"
+    sdir = _write_session_journal(
+        tmp_path,
+        sid,
+        _live_tail_lines(60, "z" * 6000),
+    )
+    kwargs: dict[str, Any] = dict(
+        limit_turns=12,
+        live=False,
+        session_id=sid,
+        journal_order=True,
+        snapshot_budget=True,
+    )
+
+    fast_hits: list[bool] = []
+    real_fast = condensed_reader._bounded_raw_tail_snapshot
+
+    def _spy_fast(*args: Any, **k: Any) -> Any:
+        out = real_fast(*args, **k)
+        fast_hits.append(out is not None)
+        return out
+
+    monkeypatch.setattr(condensed_reader, "_bounded_raw_tail_snapshot", _spy_fast)
+    fast = condensed_reader.read_condensed_page(sdir, **kwargs)
+    assert fast_hits and any(fast_hits), "live=False unsettled tail must use raw fast path"
+    assert fast.condensed_state == "streaming"
+    assert fast.collapsed_segments == []
+    assert fast.has_more is True
+
+    monkeypatch.setattr(condensed_reader, "_bounded_raw_tail_snapshot", lambda *a, **k: None)
+    generic = condensed_reader.read_condensed_page(sdir, **kwargs)
+    assert fast == generic
+
+
+def test_path3_live_false_settled_multi_turn_early_wire_stop_is_fast_and_byte_identical(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fix 1c-(2): live=False settled multi-turn journal stops early once wire_budget fills."""
+    import time
+
+    lines: list[bytes] = []
+    big_answer = "A" * 160_000
+    for turn in range(12):
+        turn_lines = _build_turn_lines(turn, num_tools=40, base_ts=1_700_000_000.0 + turn * 1000.0)
+        # Replace final answer text with a 160 KiB answer so turns 10+11 exceed 256 KiB.
+        replaced: list[bytes] = []
+        for raw in turn_lines:
+            if f'"ans-{turn}"'.encode() in raw and b'"role":"assistant"' in raw:
+                replaced.append(
+                    _entry_line(
+                        f"ans-{turn}",
+                        1_700_000_000.0 + turn * 1000.0 + 60.0,
+                        "message",
+                        {"role": "assistant", "content": [{"type": "text", "text": big_answer}]},
+                    )
+                )
+            else:
+                replaced.append(raw)
+        lines.extend(replaced)
+
+    sid = "sess-path3-settled-early-stop"
+    sdir = _write_session_journal(tmp_path, sid, lines)
+
+    kwargs: dict[str, Any] = dict(
+        limit_turns=12,
+        live=False,
+        session_id=sid,
+        journal_order=True,
+        snapshot_budget=True,
+    )
+
+    raw_fast_results: list[bool] = []
+    real_raw_fast = condensed_reader._bounded_raw_tail_snapshot
+
+    def _spy_raw_fast(*args: Any, **k: Any) -> Any:
+        out = real_raw_fast(*args, **k)
+        raw_fast_results.append(out is not None)
+        return out
+
+    early_stop_hits: list[bool] = []
+    real_early_stop = condensed_reader._try_streaming_early_wire_stop
+
+    def _spy_early_stop(*args: Any, **k: Any) -> Any:
+        out = real_early_stop(*args, **k)
+        early_stop_hits.append(out is not None)
+        return out
+
+    run_boundaries_seen = 0
+    real_boundary = condensed_reader._is_run_boundary_entry
+
+    def _counting_boundary(entry: TranscriptEntry) -> tuple[bool, bool, bool]:
+        nonlocal run_boundaries_seen
+        res = real_boundary(entry)
+        if res[0]:
+            run_boundaries_seen += 1
+        return res
+
+    monkeypatch.setattr(condensed_reader, "_bounded_raw_tail_snapshot", _spy_raw_fast)
+    monkeypatch.setattr(condensed_reader, "_try_streaming_early_wire_stop", _spy_early_stop)
+    monkeypatch.setattr(condensed_reader, "_is_run_boundary_entry", _counting_boundary)
+
+    t0 = time.monotonic()
+    fast = condensed_reader.read_condensed_page(sdir, **kwargs)
+    elapsed_ms = (time.monotonic() - t0) * 1000.0
+
+    # Settled tail MUST decline raw fast path (preserving collapsed bars!) and
+    # stop early in the generic backward walker after scanning only 2 turns.
+    assert raw_fast_results == [False]
+    assert early_stop_hits and any(early_stop_hits)
+    assert (
+        run_boundaries_seen <= 3
+    ), f"expected early stop before turn 12, saw {run_boundaries_seen}"
+    assert elapsed_ms < 200.0, f"early-stop streaming took {elapsed_ms:.1f} ms"
+    assert fast.condensed_state == "streaming"
+    assert fast.has_more is True
+    assert fast.collapsed_segments, "settled collapsed segments must be preserved when live=False"
+    assert any(seg.get("run_key") == "ans-11" for seg in fast.collapsed_segments)
+
+    # Compare against full generic walk (early stop disabled) for 100% byte-identity.
+    monkeypatch.setattr(condensed_reader, "_try_streaming_early_wire_stop", lambda *a, **k: None)
+    monkeypatch.setattr(condensed_reader, "_bounded_raw_tail_snapshot", lambda *a, **k: None)
+    generic = condensed_reader.read_condensed_page(sdir, **kwargs)
+    assert fast == generic

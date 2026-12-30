@@ -5440,13 +5440,13 @@ class AttachedSession:
         if store is None:
             return
         callback = self._local_cwd_callback
+        # SILENT locally when a desktop cwd callback is installed, then one
+        # explicit publication through the caller's own frame. See
+        # :meth:`set_local_cwd_callback` for why a notify here would be dropped
+        # by the renderer rather than rendered.
+        store.patch_scalars(cwd=cwd, notify=(callback is None))
         if callback is None:
-            store.replace_and_notify(store.state.model_copy(update={"cwd": cwd}))
             return
-        # SILENT locally, then one explicit publication through the caller's own
-        # frame. See :meth:`set_local_cwd_callback` for why a notify here would
-        # be dropped by the renderer rather than rendered.
-        store.replace(store.state.model_copy(update={"cwd": cwd}))
         try:
             callback(cwd)
         except Exception as error:  # noqa: BLE001 — re-raised as the move's own outcome
@@ -9042,7 +9042,10 @@ class AttachedSession:
         """
         if state.session_id != self._session_id:
             raise ConnectionError("frontend state belongs to another session")
-        if self._frontend_store is None or self._frontend_store.state.epoch != state.epoch:
+        if (
+            self._frontend_store is None
+            or self._frontend_store.state_reference().epoch != state.epoch
+        ):
             if self._gate_task is not None:
                 self._gate_task.cancel()
                 self._gate_task = None
@@ -10055,14 +10058,14 @@ class AttachedSession:
         corrected store by its next read.
         """
         store = self._frontend_store
-        claimed = bool(self._streaming) or (
-            store is not None and bool(getattr(store.state, "streaming", False))
-        )
+        ref = store.state_reference() if store is not None else None
+        store_streaming = bool(getattr(ref, "streaming", False))
+        claimed = bool(self._streaming) or store_streaming
         if not claimed:
             return
         self._streaming = False
-        if store is not None and bool(getattr(store.state, "streaming", False)):
-            store.replace(store.state.model_copy(update={"streaming": False}))
+        if store is not None and store_streaming:
+            store.patch_scalars(streaming=False, notify=False)
         logger.warning(
             "runtime retired for a refresh while a turn looked live; dropped the "
             "liveness claim for %s without synthesising a turn end",
@@ -10179,8 +10182,9 @@ class AttachedSession:
         cut_off = ""
         store = self._frontend_store
         if store is not None:
-            outcome = str(getattr(store.state, "last_turn_outcome", "") or "")
-            cut_off = str(getattr(store.state, "last_turn_cut_off", "") or "")
+            ref = store.state_reference()
+            outcome = str(getattr(ref, "last_turn_outcome", "") or "")
+            cut_off = str(getattr(ref, "last_turn_cut_off", "") or "")
         # ``force`` because ``_apply_frontend_facades`` already cleared
         # ``_streaming`` when the snapshot says the turn ended, and the
         # usual early-return would swallow the synthesised end.
@@ -11948,6 +11952,16 @@ class AttachedSession:
         def pending() -> dict[str, tuple[str, str]]:
             return cast(dict[str, tuple[str, str]], self.__dict__.get("_settings_pending", {}))
 
+        def notify_store_snapshot() -> None:
+            store = self.__dict__.get("_frontend_store")
+            if store is None:
+                return
+            notify = getattr(store, "notify_current_snapshot", None)
+            if callable(notify):
+                notify()
+            elif hasattr(store, "replace_and_notify"):
+                store.replace_and_notify(store.state)
+
         async def run() -> None:
             try:
                 detail = await client.set_model(
@@ -11960,16 +11974,12 @@ class AttachedSession:
             except (ConnectionError, TimeoutError):
                 pending().pop(request_id, None)
                 logger.debug("attach: model switch to %s not answered", label, exc_info=True)
-                store = self.__dict__.get("_frontend_store")
-                if store is not None and hasattr(store, "replace_and_notify"):
-                    store.replace_and_notify(store.state)
+                notify_store_snapshot()
                 return
             except Exception as exc:  # noqa: BLE001 — the refusal IS the notice
                 if pending().pop(request_id, None) is None:
                     return  # the outcome push already reported it
-                store = self.__dict__.get("_frontend_store")
-                if store is not None and hasattr(store, "replace_and_notify"):
-                    store.replace_and_notify(store.state)
+                notify_store_snapshot()
                 self._deliver(
                     _settings_notice(
                         _nt.model_switch_refused(model=label, reason=str(exc)), kind="error"

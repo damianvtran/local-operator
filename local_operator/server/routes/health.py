@@ -22,20 +22,24 @@ from local_operator.server.utils.executors import (
 router = APIRouter(tags=["Health"])
 
 #: How long one reading of the install's identity (``version``,
-#: ``install_kind``) is reused by ``/health``.
+#: ``install_kind``) is reused by ``/health`` before scheduling a background
+#: stale-while-revalidate refresh.
 #:
-#: WHY A CACHE ON A LIVENESS PROBE (serve stall, 2026-11-15). The two readings
-#: are a few dozen filesystem calls -- ``direct_url.json``, dist-info metadata,
-#: ``realpath`` walks -- and each call releases and re-takes the GIL. While a
-#: worker thread is busy building a large snapshot, every re-take waits up to
-#: ``sys.getswitchinterval()`` (5 ms default; 1 ms in a serving loop — see
-#: :mod:`local_operator.gil_tuning`), so the probe's OWN reads stretched
-#: ``/health`` and held the loop: a real-path sampler with two stream clients on
-#: a 33 MB session attributed ~40% of the loop's busy samples to these reads.
-#: Five seconds keeps the freshness the comment below asks for (an in-place
-#: ``lop-update`` shows within one poll of a 10 s poller) while a probe burst
-#: pays for the reading once.
-INSTALL_IDENTITY_TTL_S = 5.0
+#: WHY A CACHE + STALE-WHILE-REVALIDATE ON A LIVENESS PROBE (serve stalls,
+#: 2026-11-15 and 2026-12-30). The two readings are a few dozen filesystem
+#: calls -- ``direct_url.json``, dist-info metadata, ``realpath`` walks -- and
+#: each call releases and re-takes the GIL. While a worker thread is busy,
+#: every re-take waits up to ``sys.getswitchinterval()`` (5 ms default; 1 ms in
+#: a serving loop — see :mod:`local_operator.gil_tuning`). With the earlier 5 s
+#: TTL and synchronous wait on TTL expiry, a 10 s desktop ``/health`` poller
+#: missed the TTL on EVERY poll and blocked ``/health`` for up to 1 s under
+#: load (logging a WARNING every 10 s even though a valid cached identity was
+#: already in hand). Thirty seconds avoids firing disk walks on every 10 s
+#: poll, and warm TTL misses return the cached identity immediately while ONE
+#: single-flight background task refreshes it off-loop so an editable checkout
+#: or in-place ``lop-update`` still appears on the next poll without ever
+#: stalling ``/health``.
+INSTALL_IDENTITY_TTL_S = 30.0
 _install_identity: tuple[float, str, str] | None = None
 
 #: What ``/health`` reports when the identity read has NEVER answered in this
@@ -141,14 +145,14 @@ async def _refresh_install_identity(
 ) -> tuple[str, str]:
     """The body of the shared read: one thread hop, then fill the cache.
 
-    ``asked_at`` is the ``time.monotonic()`` of the probe that started the
-    read, taken on the loop BEFORE it, as the inline version did: the TTL
-    measures from when a probe asked, not from when a thread finished. Written
-    here rather than by the waiters so a late answer still lands.
+    Records ``max(asked_at, time.monotonic())`` as the cache timestamp so a
+    slow background refresh still grants a full TTL window after completing
+    (while frozen test clocks keep ``asked_at``). Written here rather than by
+    the waiters so a background or late answer still lands.
     """
     global _install_identity, _identity_read_failing
     version, kind = await run_health(executors, _read_install_identity_from_disk)
-    _install_identity = (asked_at, version, kind)
+    _install_identity = (max(asked_at, time.monotonic()), version, kind)
     if _identity_read_failing:
         _identity_read_failing = False
         logger.info("/health install identity: the read is answering again")
@@ -156,10 +160,13 @@ async def _refresh_install_identity(
 
 
 def _consume_outcome(task: "asyncio.Task[tuple[str, str]]") -> None:
-    # A read every waiter abandoned may still FAIL later; retrieve that so
-    # asyncio does not log "exception was never retrieved" for it.
+    # A background stale-while-revalidate refresh (or a cold read every waiter
+    # abandoned) may still fail later; retrieve the exception so asyncio never
+    # logs "Task exception was never retrieved" and surface it once per streak.
     if not task.cancelled():
-        task.exception()
+        exc = task.exception()
+        if exc is not None:
+            _unanswered(f"{type(exc).__name__}: {exc}")
 
 
 def _unanswered(why: str) -> None:
@@ -178,12 +185,16 @@ def _unanswered(why: str) -> None:
 async def _read_install_identity(executors: ServerExecutors | None) -> tuple[str, str]:
     """``(version, install_kind)``, re-read at most every ``INSTALL_IDENTITY_TTL_S``.
 
-    A TTL hit does no read and no thread hop. On a miss the probe joins the
-    shared read (starting it when none is running) and waits for it up to that
-    read's deadline; when it does not answer in time (or raises), the last
-    known identity is served -- WITHOUT refreshing its timestamp, so the next
-    probe tries again -- or :data:`UNKNOWN_IDENTITY` when there has never been
-    one. See :data:`_identity_read` for the why.
+    * **TTL hit:** returns cached ``(version, install_kind)`` immediately with
+      no read and no thread hop.
+    * **Warm stale probe (stale-while-revalidate):** when a cached identity
+      already exists and the TTL has elapsed, starts ONE single-flight
+      background refresh if none is already running on this loop and
+      immediately returns the cached identity without blocking ``/health``.
+    * **Cold probe (no cached identity yet):** joins the shared read (starting
+      it when none is running) and waits up to ``INSTALL_IDENTITY_READ_TIMEOUT_S``;
+      on timeout or error, logs once per streak and returns
+      :data:`UNKNOWN_IDENTITY`.
     """
     global _identity_read, _identity_read_started
     now = time.monotonic()
@@ -199,13 +210,16 @@ async def _read_install_identity(executors: ServerExecutors | None) -> tuple[str
         task.add_done_callback(_consume_outcome)
         _identity_read = task
         _identity_read_started = loop.time()
+    if cached is not None:
+        # Stale-while-revalidate: never block /health once a warm identity is
+        # known; the single-flight background task updates the cache off-loop.
+        return cached[1], cached[2]
     remaining = _identity_read_started + INSTALL_IDENTITY_READ_TIMEOUT_S - loop.time()
-    fallback = (cached[1], cached[2]) if cached is not None else UNKNOWN_IDENTITY
     if not task.done() and remaining <= 0:
         _unanswered(
             f"the shared read is still running past its {INSTALL_IDENTITY_READ_TIMEOUT_S:g} s bound"
         )
-        return fallback
+        return UNKNOWN_IDENTITY
     try:
         return await asyncio.wait_for(asyncio.shield(task), max(remaining, 0.0))
     except asyncio.TimeoutError as exc:
@@ -217,12 +231,12 @@ async def _read_install_identity(executors: ServerExecutors | None) -> tuple[str
             _unanswered(f"the read raised {type(exc).__name__}: {exc}")
         else:
             _unanswered(f"no answer within {INSTALL_IDENTITY_READ_TIMEOUT_S:g} s")
-        return fallback
+        return UNKNOWN_IDENTITY
     except asyncio.CancelledError:
         raise
     except Exception as exc:  # noqa: BLE001 -- an unreadable identity is "unknown", never a 500
         _unanswered(f"{type(exc).__name__}: {exc}")
-        return fallback
+        return UNKNOWN_IDENTITY
 
 
 @router.get(

@@ -103,13 +103,15 @@ def test_the_identity_fields_are_additive_for_an_older_client() -> None:
 
 @pytest.mark.asyncio
 async def test_a_probe_burst_reads_the_install_identity_once(test_app_client, monkeypatch):
-    """Serve stall, 2026-11-15: ``/health``'s own install reads held the loop.
+    """Serve stalls, 2026-11-15 & 2026-12-30: stale-while-revalidate on ``/health``.
 
-    Under a busy snapshot worker each of the reading's filesystem calls waits
-    out a GIL switch interval, so the probe reuses one reading for
-    ``INSTALL_IDENTITY_TTL_S`` -- and still re-reads after it, so an in-place
-    ``lop-update`` shows within one poll.
+    A probe burst inside ``INSTALL_IDENTITY_TTL_S`` pays for one reading. Once
+    the TTL expires, ``/health`` returns the warm cached identity immediately
+    while triggering a single background refresh so an editable checkout or
+    in-place ``lop-update`` appears on the very next poll without blocking.
     """
+    import asyncio
+
     from local_operator import update
     from local_operator.server.routes import health
 
@@ -123,6 +125,7 @@ async def test_a_probe_burst_reads_the_install_identity_once(test_app_client, mo
     monkeypatch.setattr(update, "installed_version", counted)
     monkeypatch.setattr(health.time, "monotonic", lambda: clock["now"])
     monkeypatch.setattr(health, "_install_identity", None)
+    monkeypatch.setattr(health, "_identity_read", None)
 
     first = (await test_app_client.get("/health")).json()["result"]
     clock["now"] += health.INSTALL_IDENTITY_TTL_S / 2
@@ -131,7 +134,14 @@ async def test_a_probe_burst_reads_the_install_identity_once(test_app_client, mo
 
     clock["now"] += health.INSTALL_IDENTITY_TTL_S
     third = (await test_app_client.get("/health")).json()["result"]
-    assert calls["n"] == 2 and third["version"] == "9.9.2"
+    # Warm stale probe returns cached identity immediately while refreshing off-loop.
+    assert third["version"] == "9.9.1"
+    refresh_task = health._identity_read
+    assert refresh_task is not None
+    await asyncio.wait_for(refresh_task, timeout=2.0)
+
+    fourth = (await test_app_client.get("/health")).json()["result"]
+    assert calls["n"] == 2 and fourth["version"] == "9.9.2"
 
 
 @pytest.fixture
@@ -344,3 +354,125 @@ async def test_concurrent_cold_probes_join_one_healthy_read(
     warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
     assert warnings == []
     assert not getattr(health, "_identity_read_failing", False)
+
+
+@pytest.mark.asyncio
+async def test_warm_stale_probe_never_blocks_on_slow_disk_and_picks_up_editable_change(
+    test_app_client, monkeypatch, fresh_identity_reader, caplog
+):
+    """Stale-while-revalidate: warm ``/health`` never stalls on a slow disk refresh.
+
+    Even when the disk read takes longer than ``INSTALL_IDENTITY_READ_TIMEOUT_S``,
+    a warm probe answers immediately with the cached identity, starts at most
+    ONE background refresh without logging a 1 s timeout warning, and serves
+    the updated version on the next poll once the background refresh lands.
+    """
+    import asyncio
+    import logging
+    import threading
+
+    from local_operator import update
+
+    health = fresh_identity_reader
+    # Use a long cold-read timeout (10 s) while blocking the disk read on an
+    # unreleased Event: returning before `release.set()` proves structurally
+    # (independent of host CPU load) that warm `/health` never waits on disk.
+    monkeypatch.setattr(health, "INSTALL_IDENTITY_READ_TIMEOUT_S", 10.0)
+
+    entered = threading.Event()
+    release = threading.Event()
+    entries = {"n": 0}
+
+    def slow_editable_read() -> str:
+        entries["n"] += 1
+        entered.set()
+        release.wait(timeout=15.0)
+        return "9.10.0"
+
+    monkeypatch.setattr(update, "installed_version", slow_editable_read)
+    # Seed a warm but TTL-expired cached identity.
+    health._install_identity = (
+        time.monotonic() - health.INSTALL_IDENTITY_TTL_S - 5.0,
+        "9.9.0",
+        "editable",
+    )
+    caplog.set_level(logging.WARNING, logger="local_operator.server.routes.health")
+
+    loop = asyncio.get_running_loop()
+    try:
+        t0 = loop.time()
+        resp1 = await test_app_client.get("/health")
+        elapsed1 = loop.time() - t0
+        # A second overlapping warm stale poll also returns immediately and joins
+        # the same single-flight background refresh instead of spawning a second one.
+        t1 = loop.time()
+        resp2 = await test_app_client.get("/health")
+        elapsed2 = loop.time() - t1
+
+        assert resp1.status_code == 200 and resp2.status_code == 200
+        assert resp1.json()["result"]["version"] == "9.9.0"
+        assert resp2.json()["result"]["version"] == "9.9.0"
+        # Both warm polls returned well below the 10 s cold timeout while the
+        # background disk read is still blocked on `release`.
+        assert elapsed1 < 2.0 and elapsed2 < 2.0, (elapsed1, elapsed2)
+        # Yield the event loop so the scheduled background task enters the worker thread.
+        deadline = loop.time() + 2.0
+        while not entered.is_set() and loop.time() < deadline:
+            await asyncio.sleep(0.01)
+        assert entered.is_set(), "background refresh never entered the worker thread"
+        assert not release.is_set()
+        assert entries["n"] == 1
+        assert caplog.records == []
+    finally:
+        release.set()
+
+    refresh_task = health._identity_read
+    assert refresh_task is not None
+    await asyncio.wait_for(refresh_task, timeout=2.0)
+
+    # Next poll serves the newly refreshed editable version immediately.
+    resp3 = await test_app_client.get("/health")
+    assert resp3.status_code == 200
+    assert resp3.json()["result"]["version"] == "9.10.0"
+    assert entries["n"] == 1
+    assert caplog.records == []
+
+
+@pytest.mark.asyncio
+async def test_cold_probe_timeout_still_logs_warning_and_returns_unknown(
+    test_app_client, monkeypatch, fresh_identity_reader, caplog
+):
+    """Cold probes with no cached identity still enforce the read timeout and warn once."""
+    import asyncio
+    import logging
+    import threading
+
+    from local_operator import update
+
+    health = fresh_identity_reader
+    monkeypatch.setattr(health, "INSTALL_IDENTITY_READ_TIMEOUT_S", 0.05)
+
+    release = threading.Event()
+
+    def stuck_cold() -> str:
+        release.wait(timeout=5.0)
+        return "9.11.0"
+
+    monkeypatch.setattr(update, "installed_version", stuck_cold)
+    caplog.set_level(logging.WARNING, logger="local_operator.server.routes.health")
+
+    try:
+        resp = await test_app_client.get("/health")
+        assert resp.status_code == 200
+        result = resp.json()["result"]
+        assert (result["version"], result["install_kind"]) == ("unknown", "unknown")
+        assert any("did not answer" in rec.getMessage() for rec in caplog.records)
+        assert health._identity_read_failing is True
+    finally:
+        release.set()
+
+    if health._identity_read is not None:
+        await asyncio.wait_for(health._identity_read, timeout=2.0)
+    assert health._identity_read_failing is False
+    resp_after = await test_app_client.get("/health")
+    assert resp_after.json()["result"]["version"] == "9.11.0"
