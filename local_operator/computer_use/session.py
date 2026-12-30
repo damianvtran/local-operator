@@ -2571,6 +2571,7 @@ class ComputerSession(Session):
         location_device_id: str | None = None,
         inline_ui: bool | None = None,
         on_screen: bool = False,
+        admitted_at: float | None = None,
     ) -> None:
         """Hybrid dual-process turn entry: System-1 fast reflex || System-2 reasoning."""
         # Harness injections, loop iterations, or multimodal/file prompts bypass Lane 1,
@@ -2618,6 +2619,7 @@ class ComputerSession(Session):
                 location_device_id=location_device_id,
                 inline_ui=inline_ui,
                 on_screen=on_screen,
+                admitted_at=admitted_at,
             )
             return
 
@@ -2869,6 +2871,7 @@ class ComputerSession(Session):
                 location_device_id=location_device_id,
                 inline_ui=inline_ui,
                 on_screen=on_screen,
+                admitted_at=admitted_at,
             )
 
             # Fallback finalizer if super().prompt() returned after pre-output

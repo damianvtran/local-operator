@@ -7716,6 +7716,12 @@ class Session:
         #: run, and branding it with a cut-off is the false verdict this evidence
         #: gate exists to refuse.
         self._attention_run_request_dispatched: bool = False
+        #: The monotonic phase clock of ONE admitted prompt
+        #: (``admission`` → ``turn_open`` → ``attention_started`` → ``user_row``
+        #: → ``request``). Armed in :meth:`prompt`, read once by
+        #: :meth:`_log_turn_phases` at the first provider dispatch. ``None``
+        #: for every path that never entered ``prompt``.
+        self._turn_phases: dict[str, float] | None = None
         #: True when a PERSON'S (or a peer session's) words opened this run —
         #: ``prompt()`` or ``receive_peer_message`` — rather than a harness
         #: delivery (job result, wake, monitor, resume catch-up). The ask is
@@ -17942,6 +17948,7 @@ class Session:
         location_device_id: str | None = None,
         inline_ui: bool | None = None,
         on_screen: bool = False,
+        admitted_at: float | None = None,
     ) -> None:
         """Run one user turn to completion (awaitable) or raise.
 
@@ -18061,6 +18068,14 @@ class Session:
         # error. It is cheap for every OTHER prompt: the check is one truthiness
         # test when ``audio`` is empty, which is every send but the recording.
         arrived_at_epoch = self._abort_epoch
+        # THE TURN'S ADMISSION STAMP. ``admitted_at`` is the runtime handle's
+        # own monotonic arrival of this prompt when it passed one (``serving``),
+        # so the waits BEFORE this coroutine ran are on the same scale; every
+        # other caller starts the clock here. It is published on
+        # ``_turn_phases`` only once this prompt OWNS the turn lock below: a
+        # turn it waits out (a wake, a job delivery) must never stamp — or
+        # consume — this prompt's clock.
+        phase_admission = float(admitted_at or time.monotonic())
         # A PERSON'S PROMPT IS VISIBLE FROM HERE UNTIL IT HOLDS THE LOCK, so a
         # Team Bridge body follow-up that wins the lock first (queued on the
         # FIFO before this acquire, or across the expansion's await) yields
@@ -18134,6 +18149,7 @@ class Session:
             # row (goal loop, serving chrome) is not the operator's words,
             # so it must not park a wake either.
             self._operator_turn_open = not harness_injected
+            self._turn_phases = {"admission": phase_admission}
         voice_note_armed = False
         on_screen_armed = False
         try:
@@ -18411,6 +18427,10 @@ class Session:
             # window from ``_last_operator_turn_end``, stamped when the
             # operator's message was admitted in ``_run_turn``.
             self._operator_turn_open = False
+            # This prompt's phase clock ends with it: the lock is about to go
+            # free, so nothing may stamp a later run onto it (or log it) after
+            # this point.
+            self._turn_phases = None
             # D8: anything queued after the pipeline's own flush (or on an
             # early exit before it) lands before the lock goes free.
             # Release in its own ``finally`` (R2-1): see the helper.
@@ -20996,10 +21016,20 @@ class Session:
             )
             captures = self._file_owner().take([message])
             append_batch: Any = getattr(self._transcript, "append_batch", None)
-            if leading_custom is not None and not captures and append_batch is not None:
+            if leading_custom is not None:
+                self._turn_phase_mark("attention_started")
+            if leading_custom is not None and append_batch is not None:
+                # ONE fsync for the marker AND the admitted row. The batch
+                # carries the file-provenance captures it used to refuse: a
+                # ticket is bound for every attended admission (empty captures
+                # included), so testing ``not captures`` sent every real prompt
+                # down the two-commit fallback below — ``attention_started``
+                # and the user row landed an fsync apart (measured 1.12 s apart
+                # on a loaded host, 2026-12-30 vs 8 ms on an idle one).
                 await append_batch(
                     [leading_custom, message],
                     producer_command_id=producer_command_id,
+                    _file_captures=captures,
                 )
             else:
                 if leading_custom is not None:
@@ -34281,6 +34311,42 @@ class Session:
                 ),
             )
 
+    def _turn_phase_mark(self, name: str) -> None:
+        """Stamp one admission→request phase on this turn's monotonic clock.
+
+        Armed in :meth:`prompt`. A no-op (``None``) for every run that never
+        entered ``prompt`` — a wake, a steer-only run, a headless delivery —
+        where an admission clock has nothing to say. First stamp wins, so a
+        re-entered path cannot move a mark it already set.
+        """
+        phases = getattr(self, "_turn_phases", None)
+        if phases is not None:
+            phases.setdefault(name, time.monotonic())
+
+    def _log_turn_phases(self) -> None:
+        """Emit ONE INFO line naming where an admitted turn spent its time.
+
+        Deltas from ``admission`` so a slow turn attributes itself in the log
+        instead of needing a repro: the waits the 2026-12-30 voice turn could
+        not be asked about (admission → turn open → ``attention_started`` →
+        durable user row → first provider request). Once per turn: a second
+        dispatch is a continuation, not the clock.
+        """
+        phases = getattr(self, "_turn_phases", None)
+        if not phases or "logged" in phases:
+            return
+        phases["logged"] = 1.0
+        order = ("admission", "turn_open", "attention_started", "user_row", "request")
+        start = phases.get("admission")
+        if start is None:
+            return
+        parts = [
+            f"{name}={max(0.0, phases[name] - start) * 1000:.0f}ms"
+            for name in order
+            if name in phases
+        ]
+        logger.info("turn phases: %s", " ".join(parts))
+
     async def _run_turn_pipeline(
         self,
         initial: list[AgentMessage],
@@ -34384,6 +34450,7 @@ class Session:
                 note_open(producer_command_id or "")
             except Exception:  # noqa: BLE001 — an instrument never fails a turn
                 logger.debug("could not open the turn journal row", exc_info=True)
+        self._turn_phase_mark("turn_open")
         # Not in `_run_turn`: compaction can continue the SAME input turn. A
         # new input re-arms pending, but doesn't re-open accounted blocked work.
         self._todo_pending_seen.clear()
@@ -35847,6 +35914,7 @@ class Session:
                     # and why no failure of its own can reach this turn.
                     self._fork_audio_sidecars(message)
                 elif pending_attention_started is not None:
+                    self._turn_phase_mark("attention_started")
                     await self._transcript.append_custom(
                         pending_attention_started[0], pending_attention_started[1]
                     )
@@ -35855,6 +35923,7 @@ class Session:
                     # The append completed under Transcript's fsync boundary;
                     # only now may a producer discard its retained command.
                     admitted.set_result(None)
+                    self._turn_phase_mark("user_row")
 
             # Completion-verification turn-start baseline (git HEAD, bounded
             # workspace stat walk + fingerprints, passive-discovery
@@ -35919,6 +35988,7 @@ class Session:
             # ``--wake`` asks for attention, and it gets the attention of the
             # turn already running.
             if pending_attention_started is not None:
+                self._turn_phase_mark("attention_started")
                 await self._transcript.append_custom(
                     pending_attention_started[0], pending_attention_started[1]
                 )
@@ -36128,6 +36198,8 @@ class Session:
 
                 def mark_dispatch() -> None:
                     self._attention_run_request_dispatched = True
+                    self._turn_phase_mark("request")
+                    self._log_turn_phases()
                     if self._tracked_held_job_results:
                         carried_job_ids.update(
                             message.id
