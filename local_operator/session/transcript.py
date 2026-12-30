@@ -5396,6 +5396,7 @@ class Transcript:
         *,
         producer_command_id: str | None = None,
         preserve_mtime: bool = False,
+        _file_captures: Mapping[str, Any] | None = None,
     ) -> list[TranscriptEntry]:
         """Durably commit mixed custom bookkeeping + message rows in ONE ``fsync``.
 
@@ -5403,12 +5404,22 @@ class Transcript:
         before the user message row) while cutting admission durability from 2
         fsyncs to 1 and avoiding orphaned ``attention_started`` rows if user
         message validation/encoding raises.
+
+        ``_file_captures`` is the same provenance-binding argument
+        :meth:`append_messages` takes, on the same worker/finish boundary: a
+        message row admitted with a capture ticket must be able to ride the
+        SAME batch as the custom marker ahead of it. Without it every attended
+        prompt (whose admission always binds a ticket, even an empty one) fell
+        back to two commits — the ``attention_started`` marker and the user row
+        an fsync apart, measured at 1.12 s on a loaded host (2026-12-30).
         """
         if not items:
             return []
         msg_count = sum(1 for item in items if isinstance(item, (Message, CustomMessage)))
         if producer_command_id is not None and msg_count != 1:
             raise ValueError("producer admission requires exactly one message")
+
+        provenance_pending: list[dict[str, Any]] = []
 
         def build() -> list[TranscriptEntry]:
             now = time.time()
@@ -5442,9 +5453,46 @@ class Transcript:
                             {"custom_type": custom_type, "details": details},
                         )
                     )
+            if _file_captures is not None:
+                from local_operator.session.file_provenance import NATIVE_TYPES
+
+                # Native provenance facts are BOOKKEEPING, never conversation
+                # messages (the rule append_messages states); the same
+                # normalisation applies to a mixed batch.
+                rows = [
+                    (
+                        TranscriptEntry(
+                            row.id,
+                            row.ts,
+                            ENTRY_CUSTOM,
+                            {
+                                "custom_type": row.payload["custom_type"],
+                                "details": row.payload.get("details", {}),
+                            },
+                        )
+                        if row.payload.get("custom_type") in NATIVE_TYPES
+                        else row
+                    )
+                    for row in rows
+                ]
+            if _file_captures:
+                # Only sealed native tickets can add receipts. Generic/imported
+                # commits keep their exact old row builder and cannot issue.
+                from local_operator.session.file_provenance import prepare_batch
+
+                rows, pending = prepare_batch(self, rows, _file_captures)
+                provenance_pending.extend(pending)
             return rows
 
-        return await self._commit(build, preserve_mtime=preserve_mtime)
+        def finish(rows: list[TranscriptEntry], source: tuple[int, int, float]) -> None:
+            if provenance_pending:
+                from local_operator.session.file_provenance import finish_batch
+
+                finish_batch(self, rows, provenance_pending, end=source[1])
+
+        return await self._commit(
+            build, preserve_mtime=preserve_mtime, _file_finish=finish if _file_captures else None
+        )
 
     async def append_imported(
         self,

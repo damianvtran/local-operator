@@ -1081,6 +1081,11 @@ class _PromptCommand:
     mesh_origin: dict[str, Any] | None = None
     # Frozen before queue/spool; never serialized into inbox/receipt JSON.
     _file_capture: Any = None
+    #: Monotonic arrival of this prompt at the runtime handle (``prompt()``),
+    #: threaded to ``Session.prompt`` as ``admitted_at`` so the turn phase
+    #: clock (``Session._log_turn_phases``) measures the waits BEFORE the
+    #: session was called — reserve, queue, drain — on the same scale.
+    admitted_monotonic: float = 0.0
     #: ADR 0009: the connection's surface, decided by the control server, or
     #: ``None`` for an in-process caller (``Session.prompt`` then stamps ``tui``).
     input_surface: str | None = None
@@ -6228,6 +6233,7 @@ class ServingSessionHandle(SessionHandle):
             location_device_id=location_device_id,
             inline_ui=inline_ui,
             on_screen=on_screen,
+            admitted_monotonic=time.monotonic(),
         )
         position = len(self._prompt_queue) + 1
         legacy_prompt = "message_id" not in inspect.signature(self._session.prompt).parameters
@@ -7718,6 +7724,8 @@ class ServingSessionHandle(SessionHandle):
                         # never sees documents on its exact old call shape.
                         if "documents" in parameters:
                             fields["documents"] = command.documents
+                        if "admitted_at" in parameters and command.admitted_monotonic:
+                            fields["admitted_at"] = command.admitted_monotonic
                         await self._session.prompt(command.text, command.images, **fields)
                     else:
                         # Legacy tests/third-party handles have no admission seam;
