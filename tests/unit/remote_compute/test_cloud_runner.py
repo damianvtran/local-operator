@@ -14,6 +14,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+import threading
 import time
 import urllib.request
 import uuid
@@ -1034,10 +1035,10 @@ def test_supervisor_boot_exits_nonzero_before_daemon_when_task_role_unchecked(
         },
     )
 
-    def _forbidden_image_probes(*a: Any, **k: Any) -> dict[str, Any]:
-        raise AssertionError("image probes must not run after unchecked task role")
-
-    monkeypatch.setattr(runner_mod, "run_image_probes_strict", _forbidden_image_probes)
+    # Step 3's default path runs isolation and image probes concurrently, so
+    # image probes are stubbed rather than asserted absent; the unchecked task
+    # role must still fail the run closed before the daemon.
+    monkeypatch.setattr(runner_mod, "run_image_probes_strict", lambda *a, **k: {"stubbed": True})
 
     sup = CloudRunnerSupervisor(
         shared_client=_mock_shared(),
@@ -1058,6 +1059,105 @@ def test_supervisor_boot_exits_nonzero_before_daemon_when_task_role_unchecked(
     assert captured["start_bodies"] == [] and captured["commands"] == []
     assert not any(ep == "sync" and body.get("status") == "ready" for ep, body in control.posts)
     assert sup.relay_connector is None
+
+
+def _probe_supervisor(tmp_path: Path, shared: httpx.AsyncClient) -> CloudRunnerSupervisor:
+    sup = CloudRunnerSupervisor(
+        shared_client=shared,
+        workspace_root=tmp_path / "workspace",
+        config_dir=tmp_path / "cfg",
+        start_servers=False,
+        skip_bootstrap_env=True,
+    )
+    sup._run_token = "run-token-abcdefghijklmnop"
+    return sup
+
+
+def test_run_probes_sync_runs_isolation_and_image_probes_concurrently(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Both probes are independent; each must be in flight before either returns.
+
+    A barrier of 2 would break (timeout) under the old sequential order, so this
+    pins concurrency as well as the merged report shape.
+    """
+    barrier = threading.Barrier(2, timeout=5.0)
+    calls: dict[str, dict[str, Any]] = {}
+
+    def fake_isolation(**kwargs: Any) -> dict[str, Any]:
+        calls["isolation"] = kwargs
+        barrier.wait()
+        return {"prctl_verified": True, "isolation_ok": True}
+
+    def fake_image(run_token: str, **kwargs: Any) -> dict[str, Any]:
+        calls["image"] = {"run_token": run_token, **kwargs}
+        barrier.wait()
+        return {"image_ok": True, "probes": ["4a"]}
+
+    monkeypatch.setattr(runner_mod, "run_isolation_probes", fake_isolation)
+    monkeypatch.setattr(runner_mod, "run_image_probes_strict", fake_image)
+    shared = _mock_shared()
+    sup = _probe_supervisor(tmp_path, shared)
+    conn = _connection(4191)
+
+    out = sup._run_probes_sync({"connection": conn})
+
+    assert out == {
+        "prctl_verified": True,
+        "isolation_ok": True,
+        "image_probes": {"image_ok": True, "probes": ["4a"]},
+    }
+    assert calls["isolation"] == {
+        "run_token": "run-token-abcdefghijklmnop",
+        "connection": conn,
+        "shared_client": shared,
+    }
+    assert calls["image"] == {
+        "run_token": "run-token-abcdefghijklmnop",
+        "scratch_dir": tmp_path / "workspace" / "tmp" / "probes",
+    }
+
+
+def test_run_probes_sync_propagates_isolation_probe_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """A failing isolation probe must still fail the run closed (exit 1)."""
+    called: list[str] = []
+
+    def failing_isolation(**kwargs: Any) -> dict[str, Any]:
+        raise IsolationProbeError("probe 4f failed: ps present")
+
+    def fake_image(*a: Any, **k: Any) -> dict[str, Any]:
+        called.append("image")
+        return {"image_ok": True}
+
+    monkeypatch.setattr(runner_mod, "run_isolation_probes", failing_isolation)
+    monkeypatch.setattr(runner_mod, "run_image_probes_strict", fake_image)
+    sup = _probe_supervisor(tmp_path, _mock_shared())
+
+    with pytest.raises(IsolationProbeError, match="probe 4f failed"):
+        sup._run_probes_sync({"connection": _connection(4192)})
+    # The pool joins its worker on exit, so the concurrent image probe ran.
+    assert called == ["image"]
+
+
+def test_run_probes_sync_propagates_image_probe_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """An image-probe failure must propagate just like the sequential code did."""
+
+    def fake_isolation(**kwargs: Any) -> dict[str, Any]:
+        return {"isolation_ok": True}
+
+    def failing_image(*a: Any, **k: Any) -> dict[str, Any]:
+        raise IsolationProbeError("probe 4a failed: rc=1")
+
+    monkeypatch.setattr(runner_mod, "run_isolation_probes", fake_isolation)
+    monkeypatch.setattr(runner_mod, "run_image_probes_strict", failing_image)
+    sup = _probe_supervisor(tmp_path, _mock_shared())
+
+    with pytest.raises(IsolationProbeError, match="probe 4a failed"):
+        sup._run_probes_sync({"connection": _connection(4193)})
 
 
 def test_task_role_probe_pure_python_subprocess_never_loads_boto3(
@@ -1719,7 +1819,10 @@ def _bootstrap_fixture(gateway_port: int = 4188) -> dict[str, Any]:
     }
 
 
-def test_full_runner_lifecycle_strict_order_ready_and_seq_drain(tmp_path: Path):
+def test_full_runner_lifecycle_strict_order_ready_and_seq_drain(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+):
+    caplog.set_level(logging.INFO, logger="local_operator.remote_compute.runner")
     captured: dict[str, Any] = {"start_bodies": [], "resume_bodies": [], "commands": []}
     daemon_app = _make_daemon_asgi(captured)
     loopback = httpx.AsyncClient(
@@ -1841,6 +1944,26 @@ def test_full_runner_lifecycle_strict_order_ready_and_seq_drain(tmp_path: Path):
     ]
     assert drain_syncs
     assert sup.gateway.revoked is True
+
+    # Phase timing is observable from INFO logs in order and never carries the
+    # run token.
+    messages = [
+        r.getMessage() for r in caplog.records if r.name == "local_operator.remote_compute.runner"
+    ]
+    phases = [m.split()[2] for m in messages if m.startswith("runner phase ")]
+    assert phases == [
+        "step2_bootstrap",
+        "step3_probes",
+        "step4_restore",
+        "step4b_repo",
+        "step5_daemon",
+        "step6_gateway",
+        "step7_relay",
+        "step8_ready",
+    ]
+    ready_line = next(m for m in messages if m.startswith("runner ready in "))
+    assert ready_line.endswith("s") and ready_line.split()[3].endswith("s")
+    assert "run-token-abcdefghijklmnop" not in caplog.text
 
 
 def test_probe_failure_aborts_before_daemon_or_session_or_relay(tmp_path: Path):

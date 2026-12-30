@@ -2833,6 +2833,20 @@ def _start_index_refresh(
         transcript_index._REFRESH_EXECUTORS.reset(token)
 
 
+@functools.lru_cache(maxsize=None)
+def _local_build_advertises(feature_key: str) -> bool:
+    """Whether THIS build's ``GET /v1/capabilities`` advertises ``feature_key``.
+
+    The same map the renderer negotiates against (``server/features.py``),
+    read as the build fact it is: a build that stops advertising an inline-UI
+    family stops serving it on the local cold-inline-UI path with it, and no
+    second constant can drift from that map.
+    """
+    from local_operator.server.features import static_feature_flags
+
+    return int(static_feature_flags().get(feature_key, 0) or 0) >= 1
+
+
 class DesktopSessionBridge:
     def __init__(
         self,
@@ -5103,11 +5117,45 @@ class DesktopSessionBridge:
         if others:
             await asyncio.gather(*others, return_exceptions=True)
 
+    def _cold_local_owner_unanswered(self) -> bool:
+        """A LOCAL session whose owner facade has no connected capability answer yet.
+
+        Reads for a local session are projected by THIS server process out of
+        the journal (``journal_inline_ui``, ``_attach_page_inline_ui``, the
+        condensed reader), so before an authenticated owner connection exists --
+        the ordinary cold or still-attaching open -- the authority for what may
+        be projected is this build's ``GET /v1/capabilities`` advertisement, not
+        the dial-time negotiation of a connection that never answered.
+
+        Once a client is connected and synced (``is_cold`` is False, or the
+        connected client is mid-resync) its negotiated answer is authoritative,
+        including a "no". A peer-owned session never qualifies: the peer serves
+        the read and its build is known only from the negotiated connection.
+        """
+        if self.remote_row is not None:
+            return False
+        remote = self.remote
+        if remote is None or not bool(getattr(remote, "is_cold", False)):
+            return False
+        connection = self._owner_connection()
+        return connection is None or not bool(getattr(connection, "connected", False))
+
     @property
     def inline_ui_provider_login_capable(self) -> bool:
-        """Whether the authenticated owner accepted base AND provider reads."""
+        """Whether reads here may carry inline-UI provider-login placements.
+
+        A connected owner's negotiated answer (viewer declaration AND owner
+        record advertisement) is authoritative. A cold/attaching LOCAL facade
+        resolves from this build's advertisement instead, because the desktop
+        server itself projects the overlay for the read. Callers still require
+        the viewer's own opt-in, so no client gains a card it never requested.
+        """
         remote = self.remote
-        return bool(remote and getattr(remote, "inline_ui_provider_login_capable", False))
+        if remote is not None and getattr(remote, "inline_ui_provider_login_capable", False):
+            return True
+        return self._cold_local_owner_unanswered() and _local_build_advertises(
+            "inline_ui_provider_login"
+        )
 
     def _sub_provider_login_capable(self, sub: DesktopSubscription) -> bool:
         """Resolve a subscriber's effective provider-login capability live.
@@ -5127,9 +5175,21 @@ class DesktopSessionBridge:
 
     @property
     def inline_ui_image_grid_capable(self) -> bool:
-        """Whether the authenticated owner accepted base AND image-grid reads."""
+        """Whether reads here may carry inline-UI image_grid placements.
+
+        Resolved like ``inline_ui_provider_login_capable``: a connected owner's
+        negotiated answer first, this build's advertisement for a cold or
+        attaching local facade, never for a peer-owned session. Resolving from
+        the live connection alone dropped the widget from every cold open's
+        first page (the transcript painted the Markdown fallback images and
+        snapped to the grid once the runtime attached).
+        """
         remote = self.remote
-        return bool(remote and getattr(remote, "inline_ui_image_grid_capable", False))
+        if remote is not None and getattr(remote, "inline_ui_image_grid_capable", False):
+            return True
+        return self._cold_local_owner_unanswered() and _local_build_advertises(
+            "inline_ui_image_grid"
+        )
 
     def _sub_image_grid_capable(self, sub: DesktopSubscription) -> bool:
         """Resolve a subscriber's effective image-grid capability live.
@@ -7798,6 +7858,51 @@ class DesktopSessionBridge:
         # open") contract; the stage-level history_s is still measured around
         # this method by the snapshot path.
         if result is None:
+            # ONE WORKER READ PER IDENTICAL PAGE. Two switches asking for the
+            # same page at once (an aborted open's retry, the snapshot and the
+            # SSE open frame) are the same question: share the in-flight read
+            # instead of queueing a duplicate on the bounded lane, and let the
+            # shared read die when its last awaiter leaves (see
+            # ``open_io.offload_coalesced``). The flight key is the cache key
+            # the page would be stored under -- its request arguments plus the
+            # source witness -- so differing witnesses never merge.
+            raw_witness: tuple[Any, ...] | None = None
+            if cache_key is None and streaming_key is None:
+                # An archive-only session (no plain transcript.jsonl) has no
+                # streaming witness, but its archive can still be replaced:
+                # observe the resolved source (plain or archive) so two
+                # identical opens cannot coalesce ACROSS a replacement.
+                try:
+                    raw_source = compression.observe_transcript_source(
+                        self.root / "sessions" / self.session_id, plain_only=False
+                    )
+                except OSError:
+                    raw_source = None
+                if raw_source is not None:
+                    raw_name, raw_stat = raw_source
+                    raw_witness = (
+                        raw_name,
+                        raw_stat.st_ino,
+                        raw_stat.st_size,
+                        raw_stat.st_mtime_ns,
+                        head.state,
+                    )
+                    if head.state == "stale":
+                        raw_stale_pub = head.value
+                        raw_witness = raw_witness + (
+                            raw_stale_pub.signature,
+                            raw_stale_pub.token_id,
+                            raw_stale_pub.identity,
+                        )
+            flight_key: tuple[Any, ...] = (
+                ("condensed-indexed", cache_key)
+                if cache_key is not None
+                else (
+                    ("condensed-streaming", streaming_key)
+                    if streaming_key is not None
+                    else ("condensed-raw", request_key, raw_witness)
+                )
+            )
             candidate: tuple[Any, CondensedPageMeta] | None = None
             if cache_key is None and head.state == "stale":
                 candidate = cache.append_candidate(request_key)
@@ -7807,9 +7912,11 @@ class DesktopSessionBridge:
             timing_marks: list[float] = []
             read_marks: list[float] = []
 
-            def _read_worker() -> tuple[Any, int | None, Any]:
+            def _read_worker() -> tuple[Any, int | None, Any, list[float], list[float], float]:
                 # Worker-side stamp of the page-read start, so the slow-open
-                # line separates the shared-lane queue wait from the read.
+                # line separates the shared-lane queue wait from the read. The
+                # marks ride the shared result: a coalesced joiner reports the
+                # same worker execution against its OWN submission time.
                 timing_marks.append(time.monotonic() - submitted_at)
                 try:
                     base_out: list[Any] = []
@@ -7840,20 +7947,44 @@ class DesktopSessionBridge:
                             else {}
                         ),
                     )
-                    return read_result, read_size, (base_out[0] if base_out else None)
+                    return (
+                        read_result,
+                        read_size,
+                        base_out[0] if base_out else None,
+                        timing_marks,
+                        read_marks,
+                        submitted_at,
+                    )
                 finally:
                     timing_marks.append(time.monotonic())
 
-            result, result_size, result_base = await open_io.offload(_read_worker)
+            (
+                result,
+                result_size,
+                result_base,
+                shared_marks,
+                shared_read_marks,
+                shared_submitted_at,
+            ) = await open_io.offload_coalesced(flight_key, _read_worker)
             resumed_at = time.monotonic()
-            if open_timing is not None and len(timing_marks) >= 2:
-                open_timing.offload_queue_s = timing_marks[0]
-                open_timing.history_worker_s = timing_marks[1] - (submitted_at + timing_marks[0])
-                open_timing.history_resume_s = max(0.0, resumed_at - timing_marks[1])
-                if read_marks:
-                    worker_started = submitted_at + timing_marks[0]
-                    open_timing.history_read_s = max(0.0, read_marks[0] - worker_started)
-                    open_timing.history_size_s = max(0.0, timing_marks[1] - read_marks[0])
+            # A COALESCED JOINER STILL REPORTS A REAL WORKER READ. It shared
+            # the flight's worker execution, so the worker fields are filled
+            # from the SHARED marks against this open's own submission -- queue
+            # wait is 0 when the worker had already started -- while a cache
+            # hit still leaves every worker-only field None (the worker ran
+            # nowhere on that open).
+            if open_timing is not None and len(shared_marks) >= 2:
+                # ``shared_marks[0]`` is an offset from the leader's submission;
+                # ``shared_marks[1]`` and ``shared_read_marks[0]`` are absolute
+                # monotonic stamps (the worker-side ones).
+                worker_started = shared_submitted_at + shared_marks[0]
+                worker_ended = shared_marks[1]
+                open_timing.offload_queue_s = max(0.0, worker_started - submitted_at)
+                open_timing.history_worker_s = max(0.0, worker_ended - worker_started)
+                open_timing.history_resume_s = max(0.0, resumed_at - worker_ended)
+                if shared_read_marks:
+                    open_timing.history_read_s = max(0.0, shared_read_marks[0] - worker_started)
+                    open_timing.history_size_s = max(0.0, worker_ended - shared_read_marks[0])
             if (
                 result is not previous
                 and result_size is not None
