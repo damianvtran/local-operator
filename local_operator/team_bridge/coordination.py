@@ -17,6 +17,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from . import coordination_channel
 from .client import BridgeRefusal
 from .store import Store
 from .types import CONVERSATION_ID_PATTERN, OwnerSnapshot, is_conversation_message_id
@@ -25,6 +26,7 @@ logger = logging.getLogger(__name__)
 _ID = re.compile("[a-f0-9]{64}")
 _ACTIONS = ("inbox", "accept", "renew", "decline", "handoff", "advise", "complete")
 _LIVE = {"offered", "held", "advice_requested"}
+_PASSIVE = {"observing", "test"}
 _VISIBLE = _LIVE | {"observing", "test", "answered", "unhandled"}
 
 
@@ -68,7 +70,10 @@ def _validate(item: dict[str, Any], rooms: set[str]) -> None:
     _require(item["conversation_id"] in rooms and item["state"] in _VISIBLE)
     _require(all(_id(item[k]) for k in ("work_id", "delivery_id", "participant_id")))
     _require(type(item["epoch"]) is int and item["epoch"] >= 0 and type(item["incident"]) is bool)
-    if item["state"] != "test":
+    if item["state"] == "test":
+        _require(not item["incident"] and item["epoch"] == 0)
+        _require(item["source_message_id"] == item["root_message_id"] == "")
+    else:
         _require(
             all(
                 is_conversation_message_id(item[k])
@@ -121,7 +126,6 @@ def _admitted(store: Store, owner: OwnerSnapshot, session: str, item: dict[str, 
 def _incident_policy(
     store: Store,
     owner: OwnerSnapshot,
-    session: str,
     item: dict[str, Any],
     items: list[dict[str, Any]],
 ) -> None:
@@ -131,7 +135,7 @@ def _incident_policy(
     from .responders.policy import admit_alert, load_policy
 
     room = item["conversation_id"]
-    _, hourly = store.coordination_receipt(owner, session, item["delivery_id"])
+    hourly = store.coordination_incident_count(owner, room, item["work_id"])
     active = sum(
         other["work_id"] != item["work_id"]
         and other["state"] == "held"
@@ -179,15 +183,16 @@ async def _notify(
 
     from .connector.wake import CARD_HANDOFF, CardHandoff, deliver_wake, engagement_hold
 
-    if item["state"] not in _LIVE:
-        # The server records monitoring and test receipts. An observer may
-        # receive updates, but observation alone must never start a paid turn.
-        return
     delivery = item["delivery_id"]
-    if store.coordination_receipt(owner, session, delivery)[0]:
+    if item["state"] in _PASSIVE:
+        # Preserve a discoverable inbox even before Aida has a first turn.
+        # Never engage a runtime, consume an incident budget or imply a role.
+        store.coordination_passive(owner, session, notice=(item["work_id"], delivery))
+        return
+    if item["state"] not in _LIVE or store.coordination_receipt(owner, session, delivery):
         return
     _admitted(store, owner, session, item)
-    _incident_policy(store, owner, session, item, items)
+    _incident_policy(store, owner, item, items)
     _require(not engagement_hold(session, store.config_dir))
     handoff = CardHandoff("peer-" + delivery[:32])
     token = CARD_HANDOFF.set(handoff)
@@ -197,7 +202,8 @@ async def _notify(
         CARD_HANDOFF.reset(token)
     if handoff.outcome is not None:
         _require(handoff.outcome.state in (DELIVERY_DELIVERED, DELIVERY_MAILBOX))
-    store.coordination_receipt(owner, session, delivery, record=True, incident=item["incident"])
+    incident = (item["conversation_id"], item["work_id"]) if item["incident"] else None
+    store.coordination_receipt(owner, session, delivery, record=True, incident=incident)
 
 
 async def poll(
@@ -207,6 +213,7 @@ async def poll(
     client: Any,
     *,
     routes_only: bool = False,
+    receiver: coordination_channel.Receiver | None = None,
 ) -> set[str]:
     """Heartbeat and refresh routes even on an idle feed. Only the receiver registers."""
     from local_operator.aida.state import is_aida_session
@@ -231,26 +238,53 @@ async def poll(
         guard()
         _require(not CONNECTOR_COALESCER.pending_keys() and store.coordination_drained(owner))
 
+    async def discover() -> set[str]:
+        data = await client.coordinate(owner, "inbox", guard=guard, rooms_only=True)
+        guard()
+        rooms = _rooms(data)
+        store.defer_coordinated(owner, rooms)
+        return rooms
+
     guard()
-    try:
-        data = await client.coordinate(owner, "inbox", guard=guard, rooms_only=routes_only)
-    except BridgeRefusal as failure:
-        if routes_only or failure.http_status != 403:
-            raise
-        # A stale receiver must not register until earlier autonomous cards
-        # have drained. This projection needs no heartbeat, grants no work and
-        # lets ordinary rooms drain even during first boot or recovery.
-        rooms = await poll(owner, config_dir, access, client, routes_only=True)
-        if CONNECTOR_COALESCER.pending_keys() or not store.coordination_drained(owner):
-            return rooms
-        drained()
-        await client.coordinate(owner, "register", guard=drained)
-        data = await client.coordinate(owner, "inbox", guard=guard)
+    if routes_only or receiver is None:
+        return await discover()
+
+    # Only the run_forever instance holding the connector lock has a receiver.
+    # Neither an old server heartbeat nor an earlier process proves our drain.
+    if not receiver.matches(config_dir, owner, session):
+        receiver.close()
+    for attempt in range(2):
+        if not receiver.generation:
+            rooms = await discover()
+            if CONNECTOR_COALESCER.pending_keys() or not store.coordination_drained(owner):
+                return rooms
+            # Test local transport availability BEFORE negotiating a generation.
+            await receiver.bind(config_dir, owner, session)
+            drained()
+            result = await client.coordinate(owner, "register", guard=drained)
+            drained()
+            generation = result["generation"]
+            _require(
+                isinstance(generation, str)
+                and coordination_channel.GENERATION.fullmatch(generation)
+            )
+            receiver.generation = generation
+        try:
+            data = await client.coordinate(
+                owner, "inbox", guard=guard, generation=receiver.generation
+            )
+            break
+        except BridgeRefusal as failure:
+            if failure.http_status != 403:
+                raise
+            receiver.close()
+            if attempt:
+                raise
+    else:
+        raise Unavailable
     guard()
     rooms = _rooms(data)
     store.defer_coordinated(owner, rooms)
-    if routes_only:
-        return rooms
     items = data["items"]
     _require(isinstance(items, list) and len(items) <= 50)
     for item in items:
@@ -268,20 +302,26 @@ def extend_schema(parameters: dict[str, Any]) -> None:
     props = parameters["properties"]
     props["op"]["enum"].append("coordinate")
     props.update(
-        action={"type": "string", "enum": list(_ACTIONS)},
+        action={
+            "type": "string",
+            "enum": list(_ACTIONS),
+            "description": "Use inbox alone for recent observation and test receipts. "
+            "For assigned work include its work_id and epoch.",
+        },
         work_id={"type": "string", "pattern": "^[0-9a-f]{64}$"},
-        epoch={"type": "integer", "minimum": 1},
+        epoch={"type": "integer", "minimum": 0},
         target_id={"type": "string", "pattern": "^[0-9a-f]{64}$"},
     )
 
 
 def _validate_action(args: dict[str, Any]) -> None:
-    # The epoch is mandatory even on a read. Never replace a stale lease
+    # An assigned work read still needs an epoch. Never replace a stale lease
     # with the latest one behind a queued tool call or approval.
     _require(args.keys() <= {"op", "action", "work_id", "epoch", "body", "target_id"})
     action = args["action"]
     _require(action in _ACTIONS and _id(args["work_id"]))
-    _require(type(args["epoch"]) is int and 0 < args["epoch"] < 2**63)
+    _require(type(args["epoch"]) is int and 0 <= args["epoch"] < 2**63)
+    _require(args["epoch"] or action == "inbox")
     target = args.get("target_id", "")
     body = args.get("body", "")
     _require(isinstance(target, str) and isinstance(body, str))
@@ -321,6 +361,15 @@ def _visible(item: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _passive_view(items: list[dict[str, Any]]) -> dict[str, Any]:
+    """No participants, labels, messages or advice enter a passive receipt."""
+    from local_operator.harness.message_types import BRIDGE_BODY_READ_HEAD
+
+    keys = ("state", "work_id", "conversation_id", "epoch")
+    rows = [{key: item[key] for key in keys} for item in items]
+    return {"ok": True, "content": BRIDGE_BODY_READ_HEAD + "\n\n" + json.dumps({"passive": rows})}
+
+
 async def execute(runtime: Any, args: dict[str, Any]) -> dict[str, Any]:
     """One reviewed action on one live item. Never retry an uncertain write."""
     from . import agent_attachments, secret_guard
@@ -342,6 +391,26 @@ async def execute(runtime: Any, args: dict[str, Any]) -> dict[str, Any]:
 
     try:
         guard()
+        if args == {"op": "coordinate", "action": "inbox"}:
+            generation = await coordination_channel.current(config_dir, owner, session)
+            notices = []
+            for work, delivery in store.coordination_passive(owner, session):
+                _require(_id(work) and _id(delivery))
+                page = await runtime.client.coordinate(
+                    owner, "inbox", guard=guard, work_id=work, generation=generation
+                )
+                guard()
+                _require(isinstance(page["items"], list) and len(page["items"]) <= 1)
+                for item in page["items"]:
+                    _validate(item, _rooms(page))
+                    if (
+                        item["state"] in _PASSIVE
+                        and item["work_id"] == work
+                        and item["delivery_id"] == delivery
+                    ):
+                        notices.append(item)
+            guard()
+            return _passive_view(notices)
         _validate_action(args)
         action, work, epoch = args["action"], args["work_id"], args["epoch"]
         body, target = args.get("body", ""), args.get("target_id", "")
@@ -353,7 +422,10 @@ async def execute(runtime: Any, args: dict[str, Any]) -> dict[str, Any]:
 
         # Current membership, assignment and epoch are fetched before *each*
         # mutation. Never trust an old mailbox card or transcript as authority.
-        page = await runtime.client.coordinate(owner, "inbox", guard=guard, work_id=work)
+        generation = await coordination_channel.current(config_dir, owner, session)
+        page = await runtime.client.coordinate(
+            owner, "inbox", guard=guard, work_id=work, generation=generation
+        )
         rooms = _rooms(page)
         items = page["items"]
         _require(isinstance(items, list) and len(items) == 1)
@@ -362,12 +434,17 @@ async def execute(runtime: Any, args: dict[str, Any]) -> dict[str, Any]:
         _require(item["work_id"] == work and item["epoch"] == epoch)
         if item["state"] not in _LIVE:
             # A lost response can be reconciled, never re-posted blindly.
-            _require(action == "inbox" and item["state"] in ("observing", "answered", "unhandled"))
+            _require(action == "inbox")
             guard()
+            if item["state"] in _PASSIVE:
+                return _passive_view([item])
+            _require(item["state"] in ("answered", "unhandled"))
             _admitted(store, owner, session, item)
             return _visible(item)
         if item["incident"] and action == "accept":
-            current = await runtime.client.coordinate(owner, "inbox", guard=guard)
+            current = await runtime.client.coordinate(
+                owner, "inbox", guard=guard, generation=generation
+            )
             items = current["items"]
             _require(item["conversation_id"] in _rooms(current) and item in items)
 
@@ -375,7 +452,7 @@ async def execute(runtime: Any, args: dict[str, Any]) -> dict[str, Any]:
             guard()
             _validate(item, rooms)
             _admitted(store, owner, session, item)
-            _incident_policy(store, owner, session, item, items)
+            _incident_policy(store, owner, item, items)
 
         current_guard()
         if action == "inbox":
@@ -402,6 +479,7 @@ async def execute(runtime: Any, args: dict[str, Any]) -> dict[str, Any]:
             owner,
             action,
             guard=current_guard,
+            generation=generation,
             work_id=work,
             epoch=epoch,
             target_id=target,

@@ -5134,16 +5134,19 @@ class Store:
         delivery_id: str,
         *,
         record: bool = False,
-        incident: bool = False,
-    ) -> tuple[bool, int]:
-        """Remember only opaque wake IDs. Never persist advice, bodies or authority.
+        incident: tuple[str, str] | None = None,
+    ) -> bool:
+        """Deduplicate mailbox deliveries separately from the per-room alert budget.
 
-        Consult this ledger *after* live admission. A new epoch, request for
-        advice or returned advice has its own delivery ID. Thirty days matches
-        hub retention. Count distinct incident wakes conservatively for the
-        local hourly limit, including wakes across a connector restart.
+        Advice and promotion have fresh delivery IDs on the same work. Recording
+        them can never restart the clock or consume another incident slot.
+        The local session and enrollment scope deliveries, while the incident
+        budget belongs to the owner and room even across a receiver restart.
         """
+        from .types import CONVERSATION_ID_PATTERN
+
         self._reservation_field("delivery_id", delivery_id, _HEX64)
+        self._reservation_field("session", session_id, _SESSION_TOKEN)
         with self._connect() as conn:
             self._init(conn)
             self._begin_write(conn)
@@ -5162,9 +5165,21 @@ class Store:
                 )
                 conn.execute(
                     "INSERT OR IGNORE INTO coordination_receipts VALUES (?,?,?,?,?,?)",
-                    (*scope, delivery_id, int(incident), now),
+                    (*scope, delivery_id, int(incident is not None), now),
                 )
-            known = (
+                if incident:
+                    room, work = incident
+                    self._reservation_field("room", room, re.compile(CONVERSATION_ID_PATTERN))
+                    self._reservation_field("work", work, _HEX64)
+                    self._incident_table(conn)
+                    conn.execute(
+                        "DELETE FROM coordination_incidents WHERE created<?", (now - 30 * 86400,)
+                    )
+                    conn.execute(
+                        "INSERT OR IGNORE INTO coordination_incidents VALUES (?,?,?,?)",
+                        (scope[0], room, work, now),
+                    )
+            return (
                 conn.execute(
                     "SELECT 1 FROM coordination_receipts WHERE owner_key=? AND generation=? "
                     "AND session=? AND delivery=?",
@@ -5172,12 +5187,73 @@ class Store:
                 ).fetchone()
                 is not None
             )
-            count = conn.execute(
-                "SELECT COUNT(*) FROM coordination_receipts WHERE owner_key=? AND incident=1 "
-                "AND created>? AND delivery!=?",
-                (scope[0], now - 3600, delivery_id),
-            ).fetchone()[0]
-            return known, int(count)
+
+    @staticmethod
+    def _incident_table(conn: sqlite3.Connection) -> None:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS coordination_incidents ("
+            "owner_key TEXT NOT NULL, room TEXT NOT NULL, work TEXT NOT NULL, "
+            "created REAL NOT NULL, PRIMARY KEY(owner_key,room,work))"
+        )
+
+    def coordination_incident_count(self, owner: OwnerSnapshot, room: str, work: str) -> int:
+        """Already counted alerts need no new budget. Live policy still applies."""
+        with self._connect() as conn:
+            self._init(conn)
+            self._require_live(conn, owner)
+            self._incident_table(conn)
+            row = conn.execute(
+                "SELECT MAX(work=?), SUM(created>?) FROM coordination_incidents "
+                "WHERE owner_key=? AND room=?",
+                (work, time.time() - 3600, _owner_key(owner), room),
+            ).fetchone()
+            return 0 if row[0] else int(row[1] or 0)
+
+    def coordination_passive(
+        self, owner: OwnerSnapshot, session: str, *, notice: tuple[str, str] | None = None
+    ) -> list[tuple[str, str]]:
+        """The designated session's last ten passive delivery references.
+
+        A test has no source and a monitor may have no session history. Keep
+        references here instead of engaging the session. The tool must re-fetch
+        the exact delivery under live authority before showing even its room.
+        """
+        self._reservation_field("session", session, _SESSION_TOKEN)
+        with self._connect() as conn:
+            self._init(conn)
+            self._begin_write(conn)
+            self._require_live(conn, owner)
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS coordination_passive ("
+                "owner_key TEXT NOT NULL, generation INTEGER NOT NULL, session TEXT NOT NULL, "
+                "work TEXT NOT NULL, delivery TEXT NOT NULL, created REAL NOT NULL, "
+                "PRIMARY KEY(owner_key,generation,session,delivery))"
+            )
+            scope = (_owner_key(owner), owner.enrollment_generation, session)
+            now = time.time()
+            conn.execute("DELETE FROM coordination_passive WHERE created<?", (now - 30 * 86400,))
+            if notice:
+                work, delivery = notice
+                self._reservation_field("work", work, _HEX64)
+                self._reservation_field("delivery", delivery, _HEX64)
+                conn.execute(
+                    "INSERT OR IGNORE INTO coordination_passive VALUES (?,?,?,?,?,?)",
+                    (*scope, work, delivery, now),
+                )
+                conn.execute(
+                    "DELETE FROM coordination_passive WHERE rowid IN ("
+                    "SELECT rowid FROM coordination_passive WHERE owner_key=? AND generation=? "
+                    "AND session=? ORDER BY created DESC, rowid DESC LIMIT -1 OFFSET 10)",
+                    scope,
+                )
+            return [
+                (row[0], row[1])
+                for row in conn.execute(
+                    "SELECT work,delivery FROM coordination_passive WHERE owner_key=? "
+                    "AND generation=? AND session=? ORDER BY created DESC, rowid DESC LIMIT 10",
+                    scope,
+                )
+            ]
 
     def promote_staggered_reservation(
         self, owner: OwnerSnapshot, *, conversation_id: str, message_id: str, now: float

@@ -8317,6 +8317,7 @@ class TeamBridgeClient:
         *,
         guard: Callable[[], None],
         rooms_only: bool = False,
+        generation: str = "",
         work_id: str = "",
         epoch: int | None = None,
         target_id: str = "",
@@ -8337,6 +8338,10 @@ class TeamBridgeClient:
             payload.update(protocol="coordination_v1", drained=True)
         if rooms_only:
             payload["rooms_only"] = True
+        if action != "register" and not rooms_only:
+            if not re.fullmatch("[0-9a-f]{32}", generation):
+                raise ValueError("receiver registration required")
+            payload["generation"] = generation
         if work_id:
             payload["work_id"] = work_id
         if epoch is not None:

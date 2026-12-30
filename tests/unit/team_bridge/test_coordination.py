@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import time
+from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -13,8 +17,9 @@ import pytest
 
 from local_operator.aida.state import write_state
 from local_operator.harness.types import ToolContext
+from local_operator.team_bridge import coordination_channel
 from local_operator.team_bridge.client import TeamBridgeClient
-from local_operator.team_bridge.connector import coalesce, wake
+from local_operator.team_bridge.connector import coalesce, loop, routing, wake
 from local_operator.team_bridge.tool import BridgeRuntime, build_bridge_tool
 from tests.unit.team_bridge import test_conversation_delivery as rig
 from tests.unit.team_bridge.test_client import FakeRow, FakeStore
@@ -53,7 +58,20 @@ class Pilot:
         )
         self.work = item()
         self.rooms = [ROOM]
+        self.receiver = coordination_channel.Receiver()
+        self.runner = asyncio.Runner()
+        self.generation = ""
+        self.registrations = 0
         self.registered = False
+        monkeypatch.setattr(
+            routing,
+            "live_capable_record",
+            lambda root, session: (
+                SimpleNamespace(pid=os.getpid())
+                if session == SESSION and root == self.root
+                else None
+            ),
+        )
         self.calls: list[dict[str, Any]] = []
         self.notices: list[tuple[str, str]] = []
         self.events: list[str] = []
@@ -113,12 +131,19 @@ class Pilot:
         action = data["action"]
         if self.fail_read:
             return httpx.Response(503, json={})
+        if action == "register" or data.get("rooms_only"):
+            assert "generation" not in data
         if action == "register":
             assert data["protocol"] == "coordination_v1" and data["drained"] is True
             self.registered = True
-        if action == "register" or data.get("rooms_only"):
+            self.registrations += 1
+            self.generation = f"{self.registrations:032x}"
+            return self.answer(
+                {"managed_conversation_ids": self.rooms, "items": [], "generation": self.generation}
+            )
+        if data.get("rooms_only"):
             return self.answer({"managed_conversation_ids": self.rooms, "items": []})
-        if not self.registered:
+        if not self.registered or data.get("generation") != self.generation:
             return httpx.Response(403, json={})
         if action == "inbox":
             return self.answer(
@@ -128,7 +153,7 @@ class Pilot:
                 }
             )
         assert self.server.admits and data["epoch"] == self.work["epoch"]
-        assert data["work_id"] == WORK
+        assert data["work_id"] == self.work["work_id"]
         self.events.append(action)
         if action == "accept":
             self.work["state"] = "held"
@@ -146,10 +171,24 @@ class Pilot:
         return httpx.Response(200, json={"msg": "OK", "result": data})
 
     def run(self) -> dict[str, Any]:
-        return rig._run(self.owner, self.root)
+        return self.runner.run(
+            loop.run_iteration(
+                self.owner,
+                config_dir=self.root,
+                access=SimpleNamespace(credential_id=self.owner.credential_id),
+                auth_store=None,
+                receiver=self.receiver,
+            )
+        )
+
+    def restart(self) -> None:
+        self.receiver.close()
+        self.receiver = coordination_channel.Receiver()
 
     def act(self, action: str, context: Any = None, **kwargs: Any) -> dict[str, Any]:
         args = {"op": "coordinate", "action": action, "work_id": WORK, "epoch": 1, **kwargs}
+        if kwargs.get("passive"):
+            args = {"op": "coordinate", "action": action}
 
         async def invoke() -> dict[str, Any]:
             assert self.tool is not None
@@ -157,12 +196,21 @@ class Pilot:
             assert result.details is not None
             return result.details
 
-        return asyncio.run(invoke())
+        return self.runner.run(invoke())
 
 
 @pytest.fixture
-def pilot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Pilot:
-    return Pilot(tmp_path, monkeypatch)
+def pilot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Pilot]:
+    from local_operator.secrets import peer
+
+    if not peer.PEER_AUTHENTICATION_SUPPORTED:
+        pytest.skip("Local peer credentials are unavailable")
+    instance = Pilot(tmp_path, monkeypatch)
+    try:
+        yield instance
+    finally:
+        instance.receiver.close()
+        instance.runner.close()
 
 
 def test_screen_admit_wake_once_and_answer(pilot: Pilot) -> None:
@@ -208,7 +256,11 @@ def test_observation_then_offer_retries_same_mailbox_identity(pilot: Pilot) -> N
     pilot.work["state"] = "observing"
     pilot.run()
     assert not pilot.notices and not pilot.act("accept")["ok"]
+    pilot.run()
+    assert pilot.store.coordination_passive(pilot.owner, SESSION) == [(WORK, DELIVERY)]
+    assert "observing" in pilot.act("inbox", passive=True)["content"]
     pilot.work.update(state="offered", epoch=2, delivery_id="e" * 64)
+    assert WORK not in pilot.act("inbox", passive=True)["content"]
     pilot.uncertain = True
     pilot.run()
     pilot.uncertain = False
@@ -268,9 +320,16 @@ def test_native_incident_policy_applies_before_claim(pilot: Pilot) -> None:
         f"version: 1\nresponders:\n  {ROOM}:\n    enabled: true\n"
         f"    consent_version: responder_consent_v1\n    consent_sha256: '{'a'*64}'\n"
         "    autonomy_tier: T0\n    min_severity: sev2\n    allowed_app_ids: [iap_12345678]\n"
+        "    budgets:\n      max_alerts_per_hour: 1\n"
     )
     pilot.run()
     assert pilot.notices and pilot.act("accept")["ok"]
+    assert pilot.act("advise", target_id=BACKUP)["ok"]
+    pilot.work.update(delivery_id="e" * 64, untrusted_advice="Advice returning to holder")
+    pilot.run()
+    assert len(pilot.notices) == 2
+    assert "Advice returning" in pilot.act("inbox")["content"]
+    assert pilot.act("renew")["ok"]
     policy.unlink()
     assert not pilot.act("renew")["ok"]
 
@@ -308,3 +367,155 @@ def test_discovery_failure_never_delivers_a_legacy_card(pilot: Pilot) -> None:
     pilot.fail_read = True
     pilot.run()
     assert not pilot.registered and not pilot.notices and not pilot.legacy[SESSION]
+
+
+def test_test_receipt_without_source_is_passive_bounded_and_live(pilot: Pilot) -> None:
+    pilot.work.update(
+        state="test", incident=False, epoch=0, source_message_id="", root_message_id=""
+    )
+    pilot.run()
+    pilot.run()
+    assert not pilot.notices and not pilot.legacy[SESSION]
+    assert pilot.store.coordination_passive(pilot.owner, SESSION) == [(WORK, DELIVERY)]
+    status = pilot.act("inbox", passive=True)
+    assert status["ok"] and WORK in status["content"] and ROOM in status["content"]
+    assert "source_message_id" not in status["content"] and BACKUP not in status["content"]
+    assert pilot.act("inbox", epoch=0)["ok"] and not pilot.act("accept", epoch=0)["ok"]
+    pilot.paused = True
+    assert WORK not in pilot.act("inbox", passive=True)["content"]
+    for n in range(12):
+        pilot.store.coordination_passive(pilot.owner, SESSION, notice=(WORK, f"{n:064x}"))
+    assert len(pilot.store.coordination_passive(pilot.owner, SESSION)) == 10
+
+
+def test_distinct_incident_count_survives_rotation_and_is_room_scoped(pilot: Pilot) -> None:
+    from local_operator.team_bridge.responders.policy import policy_path
+
+    policy = policy_path(pilot.root)
+    policy.parent.mkdir(parents=True, exist_ok=True)
+    policy.write_text(
+        f"version: 1\nresponders:\n  {ROOM}:\n    enabled: true\n"
+        f"    consent_version: responder_consent_v1\n    consent_sha256: '{'a'*64}'\n"
+        "    autonomy_tier: T0\n    min_severity: sev2\n"
+        "    budgets:\n      max_alerts_per_hour: 1\n"
+    )
+    pilot.work.update(incident=True, severity="sev2")
+    pilot.run()
+    assert pilot.act("accept")["ok"] and pilot.act("complete", body="Done")["ok"]
+    pilot.restart()
+    other = "e" * 64
+    assert pilot.store.coordination_incident_count(pilot.owner, "bcv_01020304", other) == 0
+    assert pilot.store.coordination_incident_count(pilot.owner, ROOM, WORK) == 0
+    assert pilot.store.coordination_incident_count(pilot.owner, ROOM, other) == 1
+    pilot.work.update(work_id=other, delivery_id="f" * 64, state="offered")
+    pilot.run()
+    assert len(pilot.notices) == 1 and not pilot.act("accept", work_id=other)["ok"]
+    assert pilot.events.count("accept") == 1
+
+
+def test_restart_never_renews_an_old_registration_before_claim_drains(pilot: Pilot) -> None:
+    pilot.enable("")
+    pilot.run()
+    assert pilot.store.claim_body_reservation(
+        pilot.owner,
+        conversation_id=ROOM,
+        message_id=rig.MESSAGE_ID,
+        claim_token="test",
+        turn_token="turn",
+        now=time.time(),
+        ttl=120,
+    )
+    pilot.enable()
+    pilot.registered = True
+    old = pilot.generation = "d" * 32
+    pilot.restart()
+    pilot.run()
+    assert pilot.calls and all(call.get("rooms_only") is True for call in pilot.calls)
+    assert not pilot.notices and not pilot.receiver.generation
+    assert not pilot.act("accept")["ok"]
+    assert pilot.store.release_body_claim(
+        pilot.owner,
+        conversation_id=ROOM,
+        message_id=rig.MESSAGE_ID,
+        claim_token="test",
+        now=time.time(),
+        reason="claim_lost",
+    )
+    pilot.run()
+    assert pilot.registrations == 1 and pilot.generation != old and pilot.notices
+    assert all("generation" not in call for call in pilot.calls if call.get("rooms_only"))
+    assert pilot.calls[-1]["generation"] == pilot.generation
+    assert pilot.act("accept")["ok"]
+
+
+def test_rejected_generation_rechecks_drain_and_never_retries_a_write(pilot: Pilot) -> None:
+    pilot.run()
+    old = pilot.generation
+    pilot.registered = False
+    assert not pilot.act("accept")["ok"]
+    assert not any(call["action"] == "accept" for call in pilot.calls)
+    pilot.calls.clear()
+    pilot.work.update(state="observing", epoch=2)
+    pilot.run()
+    assert pilot.registrations == 2 and pilot.generation != old
+    assert "register" in [call["action"] for call in pilot.calls]
+    assert pilot.calls[-3]["rooms_only"] and pilot.calls[-2]["action"] == "register"
+    assert pilot.calls[-1]["generation"] == pilot.generation
+    assert not pilot.act("accept")["ok"]
+    assert old not in str(pilot.notices)
+
+
+def test_nonce_served_only_to_the_current_designated_runtime(
+    pilot: Pilot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pilot.run()
+    path = coordination_channel._path(pilot.root, pilot.owner, SESSION)
+    assert path.is_socket() and path.stat().st_mode & 0o777 == 0o600
+    assert path.parent.stat().st_mode & 0o777 == 0o700
+    assert pilot.act("inbox")["ok"]
+    count = len(pilot.calls)
+    monkeypatch.setattr(
+        routing, "live_capable_record", lambda *_: SimpleNamespace(pid=os.getppid())
+    )
+    assert not pilot.act("inbox")["ok"] and len(pilot.calls) == count
+    monkeypatch.setattr(routing, "live_capable_record", lambda *_: None)
+    assert not pilot.act("inbox")["ok"] and len(pilot.calls) == count
+    pilot.restart()
+    assert not path.exists() and not pilot.act("inbox")["ok"]
+
+
+def test_insecure_or_stale_socket_cannot_inherit_registration(pilot: Pilot) -> None:
+    import socket
+
+    path = coordination_channel._path(pilot.root, pilot.owner, SESSION)
+    path.parent.mkdir(mode=0o700)
+    try:
+        path.parent.chmod(0o755)
+        pilot.run()
+        assert not pilot.registered and not pilot.notices
+        path.parent.chmod(0o700)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as abandoned:
+            abandoned.bind(str(path))
+        pilot.run()
+        assert pilot.registered and pilot.act("inbox")["ok"]
+    finally:
+        pilot.receiver.close()
+        path.unlink(missing_ok=True)
+        if path.parent.exists():
+            path.parent.rmdir()
+
+
+def test_platform_without_peer_auth_never_registers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_operator.secrets import peer
+
+    monkeypatch.setattr(peer, "PEER_AUTHENTICATION_SUPPORTED", False)
+    pilot = Pilot(tmp_path, monkeypatch)
+    try:
+        pilot.run()
+        assert not pilot.notices and not pilot.legacy[SESSION] and not pilot.registered
+        assert not pilot.act("inbox")["ok"]
+    finally:
+        pilot.receiver.close()
+        pilot.runner.close()

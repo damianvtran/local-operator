@@ -2482,9 +2482,9 @@ def _card_handoff_settled(
       owed and held. The retry re-sends the SAME id (deduplicated), never a
       fresh one, so this is not a resend-a-new-card loop.
 
-    No typed outcome (a cold target with no durable history, whose errand
-    carries no id, or a test double): nothing more is known than before, so
-    today's at-least-once behaviour stands — a documented residual.
+    A cold target without history returns no typed outcome. Its errand
+    carries the same mailbox identity as a later history-bearing attempt,
+    so the receiving session can deduplicate a lost acknowledgment.
     """
 
     from local_operator.mobile.peer_send import (
