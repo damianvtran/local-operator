@@ -2368,6 +2368,42 @@ def _headless_owner(tmp_path) -> Session:
 
 
 @pytest.mark.asyncio
+async def test_a_busy_owner_does_not_announce_the_previous_mcp_round(tmp_path) -> None:
+    """The busy-owner bind takes a snapshot before the session loop can refresh it."""
+    import asyncio
+
+    from local_operator.session.mcp_status import McpStartupOutcome
+    from local_operator.session.runtime.serving import ServingSessionHandle
+
+    failure = McpStartupOutcome(configured=("docs",), failures={"docs": "unreachable"})
+    owner = _headless_owner(tmp_path)
+    try:
+        owner.mcp_startup = failure
+        owner.refresh_frontend_state()
+        await owner._frontend_state_store.checkpoint(owner._transcript)
+    finally:
+        await owner.dispose()
+
+    resumed = _headless_owner(tmp_path)
+    handle = ServingSessionHandle(resumed, asyncio.get_running_loop(), cwd=str(tmp_path))
+    updates: list[FrontendUpdate] = []
+    subscription = handle.subscribe_frontend_nowait(updates.append)
+    try:
+        first = subscription.sync.snapshot
+        assert first.checkpoint_id, "the owner must have restored the checkpoint"
+        assert first.mcp_startup is None, "the previous owner's failures are history"
+
+        # An identical failure in this owner's round must reach the same viewer.
+        resumed.mcp_startup = failure
+        resumed.refresh_frontend_state()
+        rounds = [u.changes["mcp_startup"] for u in updates if "mcp_startup" in u.changes]
+        assert [report["failures"] for report in rounds] == [failure.failures]
+    finally:
+        subscription.unsubscribe()
+        await handle.dispose()
+
+
+@pytest.mark.asyncio
 async def test_a_headless_restore_publishes_the_level_the_session_runs(tmp_path) -> None:
     """The reported symptom, end to end on a real ``Session``.
 
