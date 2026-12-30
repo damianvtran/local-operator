@@ -722,8 +722,8 @@ def test_find_runtime_record_o1_fast_path_skips_ps_and_glob(
     )
     monkeypatch.setattr(
         registry,
-        "zombie_states",
-        lambda _pids: (_ for _ in ()).throw(AssertionError("ps/zombie_states must not run")),
+        "process_samples",
+        lambda _pids: (_ for _ in ()).throw(AssertionError("ps/process_samples must not run")),
     )
     monkeypatch.setattr(
         procstate,
@@ -777,8 +777,11 @@ def test_find_runtime_record_falls_back_on_mismatch_or_stale_heartbeat(
     monkeypatch.setattr(registry, "is_zombie", lambda p: (zombie_checked.append(p) or False))
     monkeypatch.setattr(
         registry,
-        "zombie_states",
-        lambda pids: (batch_checked.extend(pids) or {p: False for p in pids}),
+        "process_samples",
+        lambda pids: (
+            batch_checked.extend(pids)
+            or {p: procstate.ProcessSample(zombie=False, birth=None) for p in pids}
+        ),
     )
     monkeypatch.setattr(procstate, "is_zombie", lambda p: (zombie_checked.append(p) or False))
     monkeypatch.setattr(

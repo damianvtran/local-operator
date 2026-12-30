@@ -27,6 +27,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from local_operator import procstate
 from local_operator.session.runtime import reclaim, roster
 from local_operator.session.runtime.reclaim import Fleet, RuntimeProcess, SocketEvidence
 from local_operator.session.runtime.roster import (
@@ -365,6 +366,30 @@ def test_the_row_json_carries_every_required_field(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
+def test_reused_pid_is_never_dialled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    session = tmp_path / "sessions" / "s1"
+    session.mkdir(parents=True)
+    (session / ".execution-lease").write_text(
+        json.dumps(dict(pid=MINE, generation="test", birth_scheme="test", birth_token="old"))
+    )
+    monkeypatch.setattr(procstate, "birth_scheme", lambda: "test")
+    monkeypatch.setattr(
+        roster,
+        "process_samples",
+        lambda pids: {MINE: procstate.ProcessSample(zombie=False, birth="new")},
+    )
+    dialled: list[int] = []
+    rows = build(
+        tmp_path,
+        processes=[proc()],
+        fleet=view(tmp_path, records=[record(MINE, heartbeat_at=time.time() - 1800)]),
+        connect=lambda port, timeout: dialled.append(port) or True,
+    )
+    assert rows[0].state == "stale"
+    assert rows[0].reachability == REACHABLE_GONE
+    assert not dialled
+
+
 def test_a_zombie_is_never_dialled_and_never_reported_live(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -386,7 +411,11 @@ def test_a_zombie_is_never_dialled_and_never_reported_live(
 
     # A FRESH heartbeat, deliberately: this is the harder of the two zombie rows,
     # and the one the derived policy was leaving as ``live``.
-    monkeypatch.setattr(roster, "zombie_states", lambda pids: {MINE: True})
+    monkeypatch.setattr(
+        roster,
+        "process_samples",
+        lambda pids: {MINE: procstate.ProcessSample(zombie=True, birth=None)},
+    )
     rows = build(
         tmp_path,
         processes=[proc()],

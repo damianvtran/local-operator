@@ -66,7 +66,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from local_operator.procstate import zombie_states
+from local_operator.procstate import process_samples
 from local_operator.session.runtime import registry
 from local_operator.session.runtime.reclaim import (
     REFUSAL_GONE,
@@ -437,7 +437,7 @@ def build_roster(
     # pid with no census row) and there is one now:
     #
     #   * ``registry.classify`` owns live/wedged/stale, and it is asked with the
-    #     ZOMBIE ANSWER SUPPLIED (the ``zombie`` keyword exists for exactly this:
+    #     PROCESS SAMPLE SUPPLIED (zombie state and PID reuse from a single probe:
     #     the policy decides when to SPEND the probe, a caller holding the answer
     #     supplies it), so ``state`` is the registry's verdict under the true
     #     liveness; a record whose owner is a zombie is ``stale`` whatever its
@@ -448,7 +448,7 @@ def build_roster(
     #   * a row with NO record has no state to derive from and asks signal-0, plus
     #     the same batched zombie answer.
     #
-    # ONE FORK: ``zombie_states`` is a single ``ps`` over a pid LIST (and no fork at
+    # ONE FORK: ``process_samples`` is a single ``ps`` over a pid LIST (and no fork at
     # all on Linux, where it reads /proc). The list is FILTERED BY SIGNAL-0 first,
     # exactly as ``registry.scan``'s derived path filters its own batch before
     # spending the probe: a pid that is not there is ``stale`` whatever ``ps``
@@ -456,7 +456,7 @@ def build_roster(
     # nothing. The alternative — ``pid_alive(pid, check_zombie=True)`` per row — is
     # a ``ps`` fork per row, measured at 3.9 ms each, i.e. the ~150 ms this roster
     # cannot spend on the 36 record-less rows it exists to name.
-    zombies = zombie_states([pid for pid in pids if registry.pid_alive(pid)])
+    samples = process_samples([pid for pid in pids if registry.pid_alive(pid)])
     states: dict[int, str] = {}
     alive: dict[int, bool] = {}
     for pid in pids:
@@ -464,12 +464,18 @@ def build_roster(
         # store's first (its row is this roster's own), else the sibling's.
         here = view.records.get(pid)
         source = here if here is not None else foreign.get(pid)
-        zombie = bool(zombies.get(pid, False))
+        sample = samples.get(pid)
         if source is not None:
-            states[pid] = registry.classify(source, now=moment, zombie=zombie).state
+            states[pid] = registry.classify(
+                source,
+                now=moment,
+                sample=sample,
+                check_zombie=False,
+                session_root=view.root if here is not None else Path(roots[pid]),
+            ).state
             alive[pid] = states[pid] != "stale"
         else:
-            alive[pid] = registry.pid_alive(pid) and not zombie
+            alive[pid] = registry.pid_alive(pid) and not (sample and sample.zombie)
 
     if probe:
         alive_ports: dict[int, int] = {

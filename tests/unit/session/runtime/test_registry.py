@@ -64,6 +64,167 @@ def test_scan_marks_a_stale_heartbeat_wedged(tmp_path: Path) -> None:
     assert results[record.pid] == "wedged"
 
 
+def _quiet_session(root: Path) -> SessionRecord:
+    """Build a hung runtime, with a real PID so signal-0 always answers yes."""
+    import json
+
+    record = make_record()
+    record.started_at -= 3600
+    record.heartbeat_at -= 1800
+    directory = registry.ensure_run_dir(root)
+    (directory / f"{record.pid}.json").write_text(json.dumps(record.to_json()))
+    return record
+
+
+def _lease(root: Path, record: SessionRecord, **changes: object) -> Path:
+    import json
+
+    session = root / "sessions" / record.session_id
+    session.mkdir(parents=True, exist_ok=True)
+    path = session / ".execution-lease"
+    claim = dict(pid=record.pid, generation="test", birth_scheme="test", birth_token="old")
+    path.write_text(json.dumps({**claim, **changes}))
+    return path
+
+
+def test_quiet_reused_pid_is_stale_and_only_a_writer_sweeps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A system process inherited an exec runtime's PID at reboot. It cannot answer."""
+    record = _quiet_session(tmp_path)
+    claim = _lease(tmp_path, record)
+    path = registry.record_path(record.pid, tmp_path)
+    # A mixed-version record can omit a current field and have an unknown one.
+    import json
+
+    payload = json.loads(path.read_text())
+    payload.pop("started")
+    payload["newer"] = True
+    path.write_text(json.dumps(payload))
+    original = path.read_bytes()
+    monkeypatch.setattr(procstate, "birth_scheme", lambda: "test")
+    calls: list[list[int]] = []
+
+    def sample(pids: list[int]) -> dict[int, procstate.ProcessSample]:
+        calls.append(list(pids))
+        return {pid: procstate.ProcessSample(zombie=False, birth="new") for pid in pids}
+
+    monkeypatch.setattr(registry, "process_samples", sample)
+    assert registry.scan(tmp_path, reap=False)[0][1] == "stale"
+    assert calls == [[record.pid]]
+    assert path.read_bytes() == original
+    assert registry.scan(tmp_path)[0][1] == "stale"
+    assert not path.exists()
+    assert (path.parent / registry.REAPED_DIRNAME / path.name).read_bytes() == original
+    assert claim.exists(), "discovery never reaps the independently owned lease"
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "same",
+        "missing",
+        "torn",
+        "list",
+        "incomplete",
+        "legacy",
+        "other-pid",
+        "other-scheme",
+        "unknown",
+    ],
+)
+def test_quiet_owner_stays_wedged_without_proof_of_reuse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    record = _quiet_session(tmp_path)
+    claim = _lease(tmp_path, record)
+    birth = "new"
+    if case == "same":
+        birth = "old"
+    elif case == "missing":
+        claim.unlink()
+    elif case == "torn":
+        claim.write_text("{")
+    elif case == "list":
+        claim.write_text("[]")
+    elif case == "incomplete":
+        _lease(tmp_path, record, generation=None)
+    elif case == "legacy":
+        _lease(tmp_path, record, birth_token=None)
+    elif case == "other-pid":
+        _lease(tmp_path, record, pid=record.pid + 1)
+    elif case == "other-scheme":
+        _lease(tmp_path, record, birth_scheme="not-comparable")
+    monkeypatch.setattr(procstate, "birth_scheme", lambda: "test")
+    monkeypatch.setattr(
+        registry,
+        "process_samples",
+        lambda pids: {
+            pid: procstate.ProcessSample(zombie=False, birth=None if case == "unknown" else birth)
+            for pid in pids
+        },
+    )
+    assert registry.scan(tmp_path)[0][1] == "wedged"
+    assert registry.record_path(record.pid, tmp_path).exists()
+
+
+def test_fresh_or_cheap_scan_skips_identity_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Healthy reads and the desktop doorbell stay free of lease and process probes."""
+    from local_operator import session_lease
+
+    def unexpected(*args: object) -> None:
+        pytest.fail("the cheap path probed a process or read a lease")
+
+    monkeypatch.setattr(registry, "process_samples", unexpected)
+    monkeypatch.setattr(session_lease, "_read_claim", unexpected)
+    record = _quiet_session(tmp_path)
+    assert registry.scan(tmp_path, check_zombie=False)[0][1] == "wedged"
+    registry.publish(record, root=tmp_path)
+    assert registry.scan(tmp_path)[0][1] == "live"
+
+
+def test_reused_pid_scan_preserves_a_republished_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stale = _quiet_session(tmp_path)
+    _lease(tmp_path, stale)
+    replacement = make_record()
+    replacement.session_id = "successor"
+    monkeypatch.setattr(procstate, "birth_scheme", lambda: "test")
+
+    def sample(pids: list[int]) -> dict[int, procstate.ProcessSample]:
+        registry.publish(replacement, root=tmp_path)
+        return {pid: procstate.ProcessSample(zombie=False, birth="new") for pid in pids}
+
+    monkeypatch.setattr(registry, "process_samples", sample)
+    assert registry.scan(tmp_path)[0][1] == "stale"
+    assert [(r.session_id, s) for r, s in registry.scan(tmp_path)] == [("successor", "live")]
+
+
+def test_failed_reuse_sweep_cannot_unlink_a_successor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stale = _quiet_session(tmp_path)
+    _lease(tmp_path, stale)
+    path = registry.record_path(stale.pid, tmp_path)
+    monkeypatch.setattr(procstate, "birth_scheme", lambda: "test")
+    monkeypatch.setattr(
+        registry,
+        "process_samples",
+        lambda pids: {stale.pid: procstate.ProcessSample(zombie=False, birth="new")},
+    )
+
+    def fail_move(source: Path, destination: Path) -> None:
+        source.write_text("successor")
+        raise OSError("competing sweep")
+
+    monkeypatch.setattr(os, "replace", fail_move)
+    assert registry.scan(tmp_path)[0][1] == "stale"
+    assert path.read_text() == "successor"
+
+
 def test_scan_reaps_dead_pid_records(tmp_path: Path) -> None:
     """A proven-dead record leaves discovery, and does NOT leave the machine.
 
@@ -181,11 +342,11 @@ def test_scan_passes_the_zombie_policy_through(
 
     probes: list[list[int]] = []
 
-    def spy(pids: list[int]) -> dict[int, bool]:
+    def spy(pids: list[int]) -> dict[int, procstate.ProcessSample]:
         probes.append(list(pids))
         return {}
 
-    monkeypatch.setattr(registry, "zombie_states", spy)
+    monkeypatch.setattr(registry, "process_samples", spy)
     record = make_record()  # this process: alive, so the zombie branch is reachable
     record.heartbeat_at = time.time() - HEARTBEAT_TIMEOUT_S - 1
     directory = registry.ensure_run_dir(tmp_path)
@@ -334,7 +495,7 @@ def test_a_zombie_population_costs_one_probe_not_one_per_corpse(
     zombie records, which is round 1's Q1 symptom again.
 
     Counted as FORKS, and asserted platform-neutrally by counting the two probe
-    entry points rather than ``subprocess``: ``zombie_states`` is the batch and
+    entry points rather than ``subprocess``: ``process_samples`` is the batch and
     ``is_zombie`` is the per-pid fallback, so "one batch, no singles" is the
     property on macOS (where both fork) and on Linux (where neither does).
     """
@@ -344,18 +505,18 @@ def test_a_zombie_population_costs_one_probe_not_one_per_corpse(
     singles: list[int] = []
     batches: list[list[int]] = []
     real_is_zombie = registry.is_zombie
-    real_states = registry.zombie_states
+    real_states = registry.process_samples
 
     def counted_single(pid: int) -> bool:
         singles.append(pid)
         return real_is_zombie(pid)
 
-    def counted_batch(pids: list[int]) -> dict[int, bool]:
+    def counted_batch(pids: list[int]) -> dict[int, procstate.ProcessSample]:
         batches.append(list(pids))
         return real_states(list(pids))
 
     monkeypatch.setattr(registry, "is_zombie", counted_single)
-    monkeypatch.setattr(registry, "zombie_states", counted_batch)
+    monkeypatch.setattr(registry, "process_samples", counted_batch)
     directory = registry.ensure_run_dir(tmp_path)
     try:
         for index, child in enumerate(children):
@@ -414,7 +575,7 @@ def test_a_batch_that_answers_nothing_falls_back_to_the_probe(
         write_record(child.pid, "z1")
         write_record(living_pid, "z2")
         # The whole batch fails: no answer for anybody.
-        monkeypatch.setattr(registry, "zombie_states", lambda pids: {})
+        monkeypatch.setattr(registry, "process_samples", lambda pids: {})
         states = {record.pid: state for record, state in registry.scan(root=tmp_path, reap=False)}
         assert states[child.pid] == "stale", "a missing answer was read as a verdict"
         assert states[living_pid] == "wedged"
@@ -424,7 +585,11 @@ def test_a_batch_that_answers_nothing_falls_back_to_the_probe(
         # not — the fallback is per record, not per scan. ``reap=False`` above and
         # here because a reaping scan would move the corpse's record aside and the
         # second scenario would find nothing to classify.
-        monkeypatch.setattr(registry, "zombie_states", lambda pids: {living_pid: False})
+        monkeypatch.setattr(
+            registry,
+            "process_samples",
+            lambda pids: {living_pid: procstate.ProcessSample(zombie=False, birth=None)},
+        )
         singles.clear()
         states = {record.pid: state for record, state in registry.scan(root=tmp_path, reap=False)}
         assert states == {living_pid: "wedged", child.pid: "stale"}
