@@ -2626,6 +2626,19 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "just read; never a directory and never under sessions/",
     ),
     (
+        "local_operator/server/utils/desktop_sessions.py::_write_prewarm_handoff_record",
+        "os.replace",
+        "same-directory `.prewarm-handoff-record.*.tmp` FILE -> "
+        "run/serve/prewarm-handoff-record FILE; fixed run-namespace name beside the "
+        "handoff marker, never a directory and never under sessions/",
+    ),
+    (
+        "local_operator/server/utils/desktop_sessions.py::_write_prewarm_handoff_record",
+        "os.unlink",
+        "removes only the `.prewarm-handoff-record.*.tmp` staging FILE this call created "
+        "on a failed write",
+    ),
+    (
         "local_operator/server/reload.py::_discard_handoff",
         "<path>.unlink",
         "removes the fixed run/serve/prewarm-handoff FILE capture_move_handoff "

@@ -1297,6 +1297,111 @@ async def test_a_move_handoff_is_one_shot_pid_scoped_and_bounded(tmp_path: Path)
     assert not path.exists()
 
 
+async def test_the_outcome_record_shows_the_written_then_consumed_handoff(tmp_path: Path) -> None:
+    """A move leaves a durable record beside the marker of what was written and seeded."""
+    import json
+
+    record_path = module.prewarm_handoff_record_path(tmp_path)
+    assert not record_path.exists()
+    assert module.write_prewarm_handoff(tmp_path, ["c977b809dbfe", "1375449bf925"]) == 2
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    assert record["consumed"] is None and record["skipped"] is None
+    assert record["written"]["pid"] == os.getpid()
+    assert record["written"]["ids"] == ["c977b809dbfe", "1375449bf925"]
+    assert record["written"]["count"] == 2
+    assert isinstance(record["written"]["at"], float)
+    assert (record_path.stat().st_mode & 0o777) == 0o600
+    assert record_path.suffix != ".json", "invisible to the *.json serve-record scanners"
+
+    assert module.consume_prewarm_handoff(tmp_path) == ("c977b809dbfe", "1375449bf925")
+    assert not module.prewarm_handoff_path(tmp_path).exists(), "one-shot marker still removed"
+    consumed = json.loads(record_path.read_text(encoding="utf-8"))
+    assert consumed["consumed"]["pid"] == os.getpid()
+    assert consumed["consumed"]["seeded"] == 2
+    assert consumed["consumed"]["first"] == "c977b809dbfe"
+    assert isinstance(consumed["consumed"]["at"], float)
+    assert "reason" not in consumed["consumed"]
+    assert consumed["written"]["ids"] == ["c977b809dbfe", "1375449bf925"], "write is kept"
+    assert consumed["skipped"] is None
+
+    # A fresh write starts a new cycle and clears the previous consume.
+    assert module.write_prewarm_handoff(tmp_path, ["c977b809dbfe"]) == 1
+    fresh = json.loads(record_path.read_text(encoding="utf-8"))
+    assert fresh["written"]["ids"] == ["c977b809dbfe"]
+    assert fresh["written"]["count"] == 1
+    assert fresh["consumed"] is None
+
+
+async def test_a_rejected_handoff_is_recorded_as_consumed_with_zero_seeded(
+    tmp_path: Path,
+) -> None:
+    """A present-but-rejected marker still records why nothing was seeded."""
+    import json
+    import time
+
+    path = module.prewarm_handoff_path(tmp_path)
+    record_path = module.prewarm_handoff_record_path(tmp_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    path.write_text("{not json", encoding="utf-8")
+    assert module.consume_prewarm_handoff(tmp_path) == ()
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    assert record["consumed"]["seeded"] == 0
+    assert record["consumed"]["first"] is None
+    assert record["consumed"]["reason"] == "unreadable"
+    assert not path.exists()
+
+    assert module.write_prewarm_handoff(tmp_path, ["c977b809dbfe"]) == 1
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    raw["pid"] = os.getpid() + 1
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    assert module.consume_prewarm_handoff(tmp_path) == ()
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    assert record["consumed"]["seeded"] == 0
+    assert record["consumed"]["reason"] == "other-pid"
+    assert record["written"]["ids"] == ["c977b809dbfe"], "rebuilt from the marker itself"
+
+    assert module.write_prewarm_handoff(tmp_path, ["c977b809dbfe"]) == 1
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    raw["written_at"] = time.time() - module.PREWARM_HANDOFF_MAX_AGE_S - 1.0
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    assert module.consume_prewarm_handoff(tmp_path) == ()
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    assert record["consumed"]["reason"] == "stale"
+    assert not path.exists()
+
+
+async def test_a_skipped_handoff_is_recorded_written_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No valid ids records the attempt so a reader can tell it was skipped."""
+    import json
+
+    assert module.write_prewarm_handoff(tmp_path, ["not-an-id"]) == 0
+    record = json.loads(module.prewarm_handoff_record_path(tmp_path).read_text(encoding="utf-8"))
+    assert record["written"] is None and record["consumed"] is None
+    assert record["skipped"]["pid"] == os.getpid()
+    assert record["skipped"]["reason"] == "no valid session ids"
+    assert not module.prewarm_handoff_path(tmp_path).exists()
+
+
+async def test_an_unwritable_record_path_never_breaks_write_or_consume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The record is observe-only: a broken path leaves the handoff working."""
+    blocker = tmp_path / "blocker"
+    blocker.write_text("not a directory", encoding="utf-8")
+    monkeypatch.setattr(
+        module, "prewarm_handoff_record_path", lambda config_dir: blocker / "record"
+    )
+    assert module.write_prewarm_handoff(tmp_path, ["c977b809dbfe"]) == 1
+    assert module.prewarm_handoff_path(tmp_path).exists()
+    assert module.consume_prewarm_handoff(tmp_path) == ("c977b809dbfe",)
+    assert not module.prewarm_handoff_path(tmp_path).exists(), "one-shot removal still happens"
+    module.record_prewarm_handoff_skipped(tmp_path, "test")
+    assert module.write_prewarm_handoff(tmp_path, ["not-an-id"]) == 0
+
+
 async def test_the_moved_images_boot_prewarm_warms_the_handoff_first(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1405,12 +1510,16 @@ async def test_the_handoff_is_invisible_to_the_serve_record_namespace(tmp_path: 
 
     rows = serve_registry.scan(tmp_path)
     assert len(rows) == 1, "only the real serve record is seen"
+    record_path = module.prewarm_handoff_record_path(tmp_path)
+    assert record_path.exists(), "the outcome record was written beside the marker"
     assert path.exists(), "a reaping serve scan must not delete the handoff"
+    assert record_path.exists(), "a reaping serve scan must not delete the outcome record"
 
     namespace = update._serve_records_under(tmp_path)
     assert namespace.unreadable is False, namespace.note
     assert path.exists()
     assert module.consume_prewarm_handoff(tmp_path) == ("c977b809dbfe",)
+    assert record_path.exists(), "the outcome record outlives the one-shot marker"
 
 
 async def test_a_handoff_larger_than_the_warm_lru_keeps_its_hot_head(

@@ -741,6 +741,16 @@ def _discard_handoff(path: Path | None) -> None:
         pass
 
 
+def _record_handoff_skipped(config_dir: Path, reason: str) -> None:
+    """Best-effort observe-only "not written" record for a move handoff."""
+    try:
+        from local_operator.server.utils import desktop_sessions
+
+        desktop_sessions.record_prewarm_handoff_skipped(config_dir, reason)
+    except Exception:  # noqa: BLE001 — observe-only: never break a move
+        logger.warning("[facade-prewarm] handoff skipped record not written", exc_info=True)
+
+
 def capture_move_handoff(app: Any) -> Path | None:
     """Write this pool's hot set for the image about to replace this one.
 
@@ -753,18 +763,21 @@ def capture_move_handoff(app: Any) -> Path | None:
     contract — a move must never fail because a hint could not be written.
     Returns the file path (for cleanup if the exec fails) or ``None``.
     """
+    config_dir: Path | None = None
     try:
         state = getattr(app, "state", None)
         pool = getattr(state, "desktop_sessions", None)
         ids_of = getattr(pool, "prewarm_handoff_ids", None)
         config_manager = getattr(state, "config_manager", None)
-        config_dir = getattr(config_manager, "config_dir", None)
-        if not callable(ids_of) or config_dir is None:
+        raw_config_dir = getattr(config_manager, "config_dir", None)
+        if not callable(ids_of) or raw_config_dir is None:
             logger.warning("[facade-prewarm] handoff not written: no desktop pool with a hot set")
             return None
+        config_dir = Path(raw_config_dir)
         raw_ids = ids_of()
         if not isinstance(raw_ids, (list, tuple)) or not raw_ids:
             logger.warning("[facade-prewarm] handoff not written: pool hot set is empty")
+            _record_handoff_skipped(config_dir, "pool hot set is empty")
             return None
         ids = tuple(raw_ids)
         from local_operator.server.utils.desktop_sessions import (
@@ -772,12 +785,14 @@ def capture_move_handoff(app: Any) -> Path | None:
             write_prewarm_handoff,
         )
 
-        if not write_prewarm_handoff(Path(config_dir), ids):
+        if not write_prewarm_handoff(config_dir, ids):
             logger.warning("[facade-prewarm] handoff not written: no valid session ids")
             return None
-        return prewarm_handoff_path(Path(config_dir))
+        return prewarm_handoff_path(config_dir)
     except Exception:  # noqa: BLE001 — a warm hint never blocks a move
         logger.warning("[facade-prewarm] handoff not written", exc_info=True)
+        if config_dir is not None:
+            _record_handoff_skipped(config_dir, "handoff write failed")
         return None
 
 
