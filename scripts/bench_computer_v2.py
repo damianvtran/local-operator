@@ -179,6 +179,7 @@ class FakeCompanion:
         self.frontmost_app_id = APP_NOTES
         self.focus_changes: list[tuple[str, float]] = []
         self.extra_apps: list[dict[str, Any]] = []
+        self.roster_unavailable = False
         self.png_b64_by_tab = {
             ref: _tiny_png_b64(color=color) for ref, color in _TAB_COLORS.items()
         }
@@ -761,6 +762,8 @@ class FakeCompanion:
                 },
             )
         if path == "/apps":
+            if self.roster_unavailable and params.get("operation") == "list":
+                return self._err(504, req_id, "timeout", "Running apps could not be read.")
             # A focus receipt is not evidence that the app came to the front.
             # Expose the changed state independently on /status and /apps.
             if params.get("operation") in ("focus", "launch"):

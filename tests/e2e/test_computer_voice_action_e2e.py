@@ -56,7 +56,7 @@ pytestmark = pytest.mark.e2e
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["idle", "steer", "blocked"])
+@pytest.mark.parametrize("case", ["idle", "steer", "blocked", "missing_roster"])
 async def test_computer_audio_reaches_app_before_background_response(
     headless_tui_env: Path, workspace: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
@@ -75,6 +75,7 @@ async def test_computer_audio_reaches_app_before_background_response(
     if case == "blocked":
         ComputerPolicyStore(root).block_app(APP_MAIL)
     companion = FakeCompanion(root)
+    companion.roster_unavailable = case == "missing_roster"
     # Place Mail well beyond the first screenful. A canned answer independent
     # of the information actually shown to the fast model hides roster bugs.
     companion.extra_apps = [
@@ -150,7 +151,8 @@ async def test_computer_audio_reaches_app_before_background_response(
                 if signal is not None and signal.aborted:
                     return
                 await asyncio.sleep(0.02)
-            yield StreamTextDelta(delta="Done.")
+            answer = "Done." if companion.focus_changes else "I could not switch apps."
+            yield StreamTextDelta(delta=answer)
         yield StreamEndEvent(stop_reason="stop")
 
     roots = _Roots(root.parent, root, workspace, root.parent, root)
@@ -159,9 +161,10 @@ async def test_computer_audio_reaches_app_before_background_response(
     host = ComputerHostClient(root)
     try:
         companion.start()
+        opening = time.perf_counter()
         created = await client.post(
             "/v1/desktop/computer/session",
-            json={"binding": "bench", "create": True, "cwd": str(workspace)},
+            json={"binding": "default", "create": True, "cwd": str(workspace)},
         )
         assert created.status_code == 200, created.text
         sid = created.json()["result"]["session_id"]
@@ -199,6 +202,7 @@ async def test_computer_audio_reaches_app_before_background_response(
         enabled = await client.post("/v1/desktop/voice", json={"op": "enable", "session_id": sid})
         assert enabled.status_code == 200, enabled.text
         assert (await host.status(session_id=sid)).frontmost_app_id == APP_NOTES
+        setup_ms = (time.perf_counter() - opening) * 1000
         if case == "steer":
             # A genuine first take keeps the owner's turn streaming. Wait for
             # its projection too, since this is how the voice route chooses
@@ -216,6 +220,15 @@ async def test_computer_audio_reaches_app_before_background_response(
                     reflex_requests and app.state.desktop_sessions.bridges[sid].remote.is_streaming
                 ):
                     await asyncio.sleep(0.02)
+            # Only this warm case fires the desktop's speech-onset request.
+            # The idle case measures the first take immediately after enable.
+            onset = await client.post("/v1/desktop/computer/prewarm", json={})
+            assert onset.status_code == 200 and onset.json()["result"]["prewarmed"], onset.text
+            cache = session._desktop_context_cache
+            assert cache is not None
+            async with asyncio.timeout(60):
+                while not ((snap := cache.peek()) and (APP_MAIL, "Mail") in snap.running_apps):
+                    await asyncio.sleep(0.02)
         take = str(uuid.uuid4())
         started = time.perf_counter()
         result = await client.post(
@@ -232,15 +245,31 @@ async def test_computer_audio_reaches_app_before_background_response(
         async with asyncio.timeout(60):
             while True:
                 ledger = session.active_ledger
-                if ledger and ledger.utterance == utterance and ledger.receipts:
-                    break
-                if reflex_requests and utterance in reflex_requests[-1][1]:
+                if ledger and ledger.utterance == utterance:
+                    if case == "missing_roster" and session._turn_bus().events("handoff"):
+                        break
+                    if ledger.receipts:
+                        break
+                if (
+                    case != "missing_roster"
+                    and reflex_requests
+                    and utterance in reflex_requests[-1][1]
+                ):
                     assert APP_MAIL in reflex_requests[-1][1], reflex_requests
                 await asyncio.sleep(0.02)
         assert len(reflex_requests) == (2 if case == "steer" else 1)
         assert ledger.reflex_route == "test/fast"
         foreground = (await host.status(session_id=sid)).frontmost_app_id
-        if case == "blocked":
+        if case == "missing_roster":
+            # An admitted turn is not a switch. Unknown desktop facts require
+            # a real handoff and an unchanged host, never a scripted success.
+            assert APP_MAIL not in reflex_requests[-1][1]
+            assert companion.wire("/apps") and not ledger.receipts
+            [handoff] = session._turn_bus().events("handoff")
+            assert handoff.payload["utterance"] == utterance
+            assert handoff.payload["background_turn_active"]
+            assert foreground == APP_NOTES and not companion.focus_changes
+        elif case == "blocked":
             assert ledger.receipts[-1].status == "refused_safety", ledger.receipts
             assert (ledger.receipts[-1].error or "").startswith("policy_blocked:")
             assert foreground == APP_NOTES and not companion.focus_changes
@@ -250,7 +279,8 @@ async def test_computer_audio_reaches_app_before_background_response(
             [(target, landed)] = companion.focus_changes
             assert target == APP_MAIL
             print(
-                f"{case} fixture upload to transcript {(transcript_times[0]-started)*1000:.1f} ms, "
+                f"{case} fixture session setup {setup_ms:.1f} ms, "
+                f"upload to transcript {(transcript_times[0]-started)*1000:.1f} ms, "
                 f"ACK {(ack_times[ledger.generation]-started)*1000:.1f} ms, "
                 f"admission {(admitted-started)*1000:.1f} ms, "
                 f"fast model {(reflex_requests[-1][0]-started)*1000:.1f} ms, "
@@ -275,7 +305,7 @@ async def test_computer_audio_reaches_app_before_background_response(
                 await asyncio.sleep(0.02)
         assert hud[0]["state"] == "ack" and hud[0]["await_settlement"]
         assert hud[-1]["outcome"] == "complete", hud
-        assert len(companion.focus_changes) == (0 if case == "blocked" else 1)
+        assert len(companion.focus_changes) == (1 if case in ("idle", "steer") else 0)
         assert not companion.leases
     finally:
         release_background.set()
