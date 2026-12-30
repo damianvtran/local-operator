@@ -144,14 +144,16 @@ async def test_vision_model_spec_async_resolves_off_loop_and_serialises(
     meter = asyncio.create_task(_ticker(stop, gaps))
     await asyncio.sleep(0.03)  # let the meter tick once before the call starts
     try:
-        first, second = await asyncio.gather(
+        first, second, status = await asyncio.gather(
             adapter._vision_model_spec_async(),
             adapter._vision_model_spec_async(),
+            adapter.route_status(),
         )
     finally:
         stop.set()
         await meter
 
+    assert status["system1_available"] is True
     assert first is not None and second is not None
     assert first.model_id == "gpt-4o-mini" and second.model_id == "gpt-4o-mini"
     assert len(cold_resolutions) == 1, "serialised: one cold resolution, not two"

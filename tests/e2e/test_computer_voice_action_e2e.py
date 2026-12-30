@@ -1,0 +1,347 @@
+"""Headless Computer voice turn: uploaded bytes to an observed foreground change.
+
+Run with pytest -m e2e -n0 -s tests/e2e/test_computer_voice_action_e2e.py.
+The WAV, transcription, model responses and desktop are synthetic. Everything
+between those boundaries uses the desktop HTTP routes, attached runtime,
+ComputerSession, policy, tool and companion protocol. No mic, display or paid
+provider is needed. The fixture has automatic tool approval but no exceptions
+to app policy. Time the effect separately from admission and the HUD.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import io
+import json
+import os
+import secrets
+import time
+import uuid
+import wave
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from local_operator.analytics import recorder
+from local_operator.computer_use.backend import ComputerHostClient
+from local_operator.computer_use.dual_process import TurnActionLedger
+from local_operator.computer_use.policy import ComputerPolicyStore
+from local_operator.computer_use.session import ComputerSession
+from local_operator.computer_use.tool import build_computer_tool
+from local_operator.harness.types import (
+    ComputerHudDisplayEvent,
+    ModelSpec,
+    StreamEndEvent,
+    StreamStartEvent,
+    StreamTextDelta,
+)
+from local_operator.providers.model_tiers import (
+    ProviderModelTierResolver,
+    ResolvedModelTiers,
+    TierTarget,
+)
+from local_operator.session.runtime.server import RuntimeServer
+from local_operator.session.runtime.serving import ServingSessionHandle
+from local_operator.session.transcript import Transcript
+from local_operator.stt import AudioPath, SttOutcome
+from scripts.bench_computer_live import (
+    _create_runtime_session,
+    _pump_events,
+    _Roots,
+    _write_config,
+)
+from scripts.bench_computer_v2 import APP_MAIL, APP_NOTES, FakeCompanion
+
+pytestmark = pytest.mark.e2e
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["idle", "steer", "blocked", "missing_roster"])
+async def test_computer_audio_reaches_app_before_background_response(
+    headless_tui_env: Path, workspace: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    root = headless_tui_env.resolve()
+    monkeypatch.setenv("HOME", str(root.parent))
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(root))
+    monkeypatch.delenv("LOCAL_OPERATOR_DESKTOP_ORIGINS", raising=False)
+    token = secrets.token_hex(32)
+    monkeypatch.setenv("LOCAL_OPERATOR_DESKTOP_TOKEN", token)
+    _write_config(root, hosting="test", model_name="mock")
+
+    # The server normally keeps both daemons for the life of the process.
+    # Each case has its own disposable root. Avoid retaining its inbox or
+    # recording synthetic turns, and restore any existing recorder on exit.
+    monkeypatch.setattr(
+        "local_operator.notifications.items.warm_shared_project_registry", lambda root: None
+    )
+    silent = recorder.AnalyticsRecorder()
+    silent.close()
+    monkeypatch.setattr(recorder, "_recorder", silent)
+
+    def no_launch(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("a lost fixture must never launch the host companion")
+
+    monkeypatch.setattr(ComputerHostClient, "launch_verified_companion", no_launch)
+    if case == "blocked":
+        ComputerPolicyStore(root).block_app(APP_MAIL)
+    companion = FakeCompanion(root)
+    companion.roster_unavailable = case == "missing_roster"
+    # Place Mail well beyond the first screenful. A canned answer independent
+    # of the information actually shown to the fast model hides roster bugs.
+    companion.extra_apps = [
+        {
+            "app_id": f"com.example.App{i}",
+            "name": f"App{i}",
+            "pid": 5000 + i,
+            "frontmost": False,
+            "windows": [],
+        }
+        for i in range(14)
+    ]
+    audio = io.BytesIO()
+    with wave.open(audio, "wb") as writer:
+        writer.setnchannels(1)
+        writer.setsampwidth(2)
+        writer.setframerate(16000)
+        writer.writeframes(b"\x01\x00\xff\xff" * 8000)
+    utterance = "Go to Mail"
+    transcript_times: list[float] = []
+
+    async def transcribe(path: Path, **kwargs: Any) -> SttOutcome:
+        assert path.read_bytes() == audio.getvalue()
+        transcript_times.append(time.perf_counter())
+        return SttOutcome(text=utterance, path=AudioPath.PROVIDER_STT_GROQ, attempts=())
+
+    monkeypatch.setattr("local_operator.stt.cascade.transcribe_audio", transcribe)
+    tiers = ResolvedModelTiers(
+        large=TierTarget("test", "mock", source="session_default"),
+        fast=TierTarget("test", "fast", source="same_provider"),
+        mid=None,
+        mini=None,
+    )
+    monkeypatch.setattr(ComputerSession, "resolve_model_tiers", lambda _: tiers)
+    monkeypatch.setattr(
+        TierTarget, "to_model_spec", lambda t: ModelSpec(provider=t.provider, model_id=t.model_id)
+    )
+    # The fast loop can finish and retire session.active_ledger before the
+    # HTTP client resumes. Capture this take's ledger at its ACK, while the
+    # session still owns it, so later assertions see even a short-lived turn.
+    take_ack: asyncio.Future[tuple[TurnActionLedger, float]] = (
+        asyncio.get_running_loop().create_future()
+    )
+    reflex_requests: list[tuple[float, str]] = []
+
+    def on_event(event: Any) -> None:
+        if (
+            isinstance(event, ComputerHudDisplayEvent)
+            and event.state == "ack"
+            and event.await_settlement
+            and not take_ack.done()
+        ):
+            active = session.active_ledger
+            if (
+                active is not None
+                and active.utterance == utterance
+                and active.turn_id == event.turn_id
+                and active.generation == event.generation
+            ):
+                take_ack.set_result((active, time.perf_counter()))
+
+    release_background = asyncio.Event()
+    background_started = asyncio.Event()
+
+    async def stream(request: Any, signal: Any = None):
+        yield StreamStartEvent()
+        if request.purpose == "computer_reflex":
+            prompt = str(request.messages[-1].content)
+            reflex_requests.append((time.perf_counter(), prompt))
+            decision: dict[str, Any] = {"intent_class": "delegate_or_plan"}
+            if utterance in prompt and APP_MAIL in prompt and request.model.model_id == "fast":
+                decision = dict(
+                    intent_class="safe_immediate_action",
+                    action_kind="focus_app",
+                    confidence=0.99,
+                    needs_system2=False,
+                    target_app_id=APP_MAIL,
+                    hud_text="Mail focused.",
+                )
+            yield StreamTextDelta(delta=json.dumps(decision))
+        else:
+            # An acknowledgment or a claim by the slow loop cannot pass this
+            # check. The app must change before it is allowed to answer.
+            background_started.set()
+            while not release_background.is_set():
+                if signal is not None and signal.aborted:
+                    return
+                await asyncio.sleep(0.02)
+            answer = "Done." if companion.focus_changes else "I could not switch apps."
+            yield StreamTextDelta(delta=answer)
+        yield StreamEndEvent(stop_reason="stop")
+
+    roots = _Roots(root.parent, root, workspace, root.parent, root)
+    client, client_cm, server, serving, listener = await _create_runtime_session(roots, token)
+    runtime = handle = pump = None
+    host = ComputerHostClient(root)
+    try:
+        companion.start()
+        opening = time.perf_counter()
+        created = await client.post(
+            "/v1/desktop/computer/session",
+            json={"binding": "default", "create": True, "cwd": str(workspace)},
+        )
+        assert created.status_code == 200, created.text
+        sid = created.json()["result"]["session_id"]
+        directory = root / "sessions" / sid
+        tool = build_computer_tool(None)
+        assert tool is not None
+        session = ComputerSession(
+            transcript=Transcript(directory),
+            model=tiers.large.to_model_spec(),
+            stream_fn=stream,
+            tools=[tool],
+            system_blocks_provider=lambda *_: [],
+            cwd=str(workspace),
+        )
+        session.subscribe(on_event)
+        session._tier_resolver = ProviderModelTierResolver(config_dir=root)
+        session.set_conversation_name("Computer voice", user_set=True)
+        handle = ServingSessionHandle(
+            session,
+            asyncio.get_running_loop(),
+            cwd=str(workspace),
+            config_dir=root,
+            auto_approve=True,
+        )
+        runtime = RuntimeServer(handle, kind="daemon")
+        await runtime.start_in_process()
+        (directory / ".session.pid").write_text(str(os.getpid()))
+        frames: list[dict[str, Any]] = []
+        pump = asyncio.create_task(
+            _pump_events(client, f"/v1/desktop/sessions/{sid}/events", frames)
+        )
+        async with asyncio.timeout(60):  # Deadlock guard, not a latency assertion.
+            while not any(frame["type"] == "snapshot" for frame in frames):
+                await asyncio.sleep(0.02)
+        enabled = await client.post("/v1/desktop/voice", json={"op": "enable", "session_id": sid})
+        assert enabled.status_code == 200, enabled.text
+        assert (await host.status(session_id=sid)).frontmost_app_id == APP_NOTES
+        setup_ms = (time.perf_counter() - opening) * 1000
+        if case == "steer":
+            # A genuine first take keeps the owner's turn streaming. Wait for
+            # its projection too, since this is how the voice route chooses
+            # between prompting and steering.
+            from local_operator.server.app import app
+
+            prior = await client.post(
+                "/v1/desktop/voice/utterance",
+                data={"session_id": sid, "request_id": str(uuid.uuid4()), "text": "Plan a trip"},
+            )
+            assert prior.status_code == 200, prior.text
+            async with asyncio.timeout(60):
+                await background_started.wait()
+                while not (
+                    reflex_requests and app.state.desktop_sessions.bridges[sid].remote.is_streaming
+                ):
+                    await asyncio.sleep(0.02)
+            # Only this warm case fires the desktop's speech-onset request.
+            # The idle case measures the first take immediately after enable.
+            onset = await client.post("/v1/desktop/computer/prewarm", json={})
+            assert onset.status_code == 200 and onset.json()["result"]["prewarmed"], onset.text
+            cache = session._desktop_context_cache
+            assert cache is not None
+            async with asyncio.timeout(60):
+                while not ((snap := cache.peek()) and (APP_MAIL, "Mail") in snap.running_apps):
+                    await asyncio.sleep(0.02)
+        take = str(uuid.uuid4())
+        started = time.perf_counter()
+        result = await client.post(
+            "/v1/desktop/voice/utterance",
+            data={"session_id": sid, "request_id": take},
+            files={"file": ("take.wav", audio.getvalue(), "audio/wav")},
+        )
+        admitted = time.perf_counter()
+        assert result.status_code == 200, result.text
+        admission = result.json()["result"]["admission"]
+        assert admission["command_id"] == take
+        assert admission["detail"] == ("steering queued" if case == "steer" else "prompt admitted")
+        assert len(transcript_times) == 1
+        async with asyncio.timeout(60):
+            ledger, acked = await take_ack
+            while not ledger.receipts:
+                if case == "missing_roster" and session._turn_bus().events("handoff"):
+                    break
+                if (
+                    case != "missing_roster"
+                    and reflex_requests
+                    and utterance in reflex_requests[-1][1]
+                ):
+                    assert APP_MAIL in reflex_requests[-1][1], reflex_requests
+                await asyncio.sleep(0.02)
+        assert len(reflex_requests) == (2 if case == "steer" else 1)
+        assert ledger.reflex_route == "test/fast"
+        foreground = (await host.status(session_id=sid)).frontmost_app_id
+        if case == "missing_roster":
+            # An admitted turn is not a switch. Unknown desktop facts require
+            # a real handoff and an unchanged host, never a scripted success.
+            assert APP_MAIL not in reflex_requests[-1][1]
+            assert companion.wire("/apps") and not ledger.receipts
+            [handoff] = session._turn_bus().events("handoff")
+            assert handoff.payload["utterance"] == utterance
+            assert handoff.payload["background_turn_active"]
+            assert foreground == APP_NOTES and not companion.focus_changes
+        elif case == "blocked":
+            assert ledger.receipts[-1].status == "refused_safety", ledger.receipts
+            assert (ledger.receipts[-1].error or "").startswith("policy_blocked:")
+            assert foreground == APP_NOTES and not companion.focus_changes
+        else:
+            assert ledger.receipts[-1].status == "succeeded", ledger.receipts
+            assert foreground == APP_MAIL
+            [(target, landed)] = companion.focus_changes
+            assert target == APP_MAIL
+            print(
+                f"{case} fixture session setup {setup_ms:.1f} ms, "
+                f"upload to transcript {(transcript_times[0]-started)*1000:.1f} ms, "
+                f"ACK {(acked-started)*1000:.1f} ms, "
+                f"admission {(admitted-started)*1000:.1f} ms, "
+                f"fast model {(reflex_requests[-1][0]-started)*1000:.1f} ms, "
+                f"focus {(landed-started)*1000:.1f} ms"
+            )
+        # Let the brain finish only after observing the result, then verify
+        # the negotiated HUD completion actually crossed the desktop stream.
+        release_background.set()
+        async with asyncio.timeout(60):
+            while True:
+                hud = [
+                    frame["payload"]
+                    for frame in frames
+                    if frame.get("type") == "event"
+                    and frame["payload"].get("turn_id") == ledger.turn_id
+                    and frame["payload"].get("generation") == ledger.generation
+                    and frame["payload"].get("type")
+                    in {"computer_hud_display", "computer_turn_settled"}
+                ]
+                if hud and hud[-1]["type"] == "computer_turn_settled":
+                    break
+                await asyncio.sleep(0.02)
+        assert hud[0]["state"] == "ack" and hud[0]["await_settlement"]
+        assert hud[-1]["outcome"] == "complete", hud
+        assert len(companion.focus_changes) == (1 if case in ("idle", "steer") else 0)
+        assert not companion.leases
+    finally:
+        release_background.set()
+        if pump is not None:
+            pump.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await pump
+        await client_cm.__aexit__(None, None, None)
+        server.should_exit = True
+        await asyncio.wait_for(serving, 30)
+        listener.close()
+        if runtime is not None:
+            await runtime.aclose()
+        if handle is not None:
+            await handle.dispose()
+        await host.aclose()
+        companion.stop()

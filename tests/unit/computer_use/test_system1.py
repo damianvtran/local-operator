@@ -685,3 +685,40 @@ async def test_real_vision_call_times_out_closed(
         assert res.error is not None and "timed out" in res.error
     finally:
         await adapter.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stated", [True, False])
+async def test_command_vision_uses_fast_when_legacy_mini_is_absent(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stated: bool
+) -> None:
+    from local_operator.providers.model_tiers import (
+        ProviderModelTierResolver,
+        ResolvedModelTiers,
+        TierTarget,
+    )
+
+    adapter, _ = _configured_vision_adapter(monkeypatch, tmp_path, _text_reply("{}"))
+    tiers = ResolvedModelTiers(
+        large=TierTarget("google-vertex", "gemini-4-neon"),
+        mid=None,
+        mini=None,
+        fast=TierTarget("google-vertex", "gemini-3.8-flash"),
+    )
+    monkeypatch.setattr(ProviderModelTierResolver, "resolve", lambda *a, **kw: tiers)
+    if not stated:
+        original = TierTarget.to_model_spec
+
+        def _no_fast_vision_metadata(target: TierTarget) -> Any:
+            spec = original(target)
+            if target == tiers.fast:
+                return spec.model_copy(update={"supports_images_stated": False})
+            return spec
+
+        monkeypatch.setattr(TierTarget, "to_model_spec", _no_fast_vision_metadata)
+    try:
+        status = await adapter.route_status()
+        expected = "gemini-3.8-flash" if stated else "gemini-4-neon"
+        assert status["preferred_system1_route"] == f"google-vertex:{expected}"
+    finally:
+        await adapter.aclose()

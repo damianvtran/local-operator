@@ -181,6 +181,7 @@ class ActionLedger:
         self._lock = threading.Lock()
         self._entries: deque[ActionRecord] = deque(maxlen=self._maxlen)
         self._seq = 0
+        self._focus_seq: int | None = None
 
     def __len__(self) -> int:
         now = self._clock()
@@ -224,6 +225,7 @@ class ActionLedger:
         now = self._clock()
         with self._lock:
             self._seq += 1
+            self._focus_seq = self._seq if kind in ("open_app", "focus_app") else None
             self._prune_locked(now)
             self._entries.append(
                 ActionRecord(
@@ -269,6 +271,11 @@ class ActionLedger:
         with self._lock:
             return self._find_locked(fingerprint, now, owner=owner) is not None
 
+    def invalidate_focus(self) -> None:
+        """A foreground mutation without a reflex fingerprint can change focus too."""
+        with self._lock:
+            self._focus_seq = None
+
     def seen_by_other(
         self,
         kind: str,
@@ -281,7 +288,12 @@ class ActionLedger:
         fingerprint = fingerprint_action(kind, target, params, grid=self._grid)
         now = self._clock()
         with self._lock:
-            return self._find_locked(fingerprint, now, other_than=owner) is not None
+            entry = self._find_locked(fingerprint, now, other_than=owner)
+            # A historical focus is not proof that an app is still in front.
+            # Keep the audit trail, but only suppress replay of the latest one.
+            if entry is not None and entry.kind in ("open_app", "focus_app"):
+                return entry.seq == self._focus_seq
+            return entry is not None
 
     def owner_of(
         self,

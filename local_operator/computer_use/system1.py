@@ -952,13 +952,7 @@ class System1VisualAdapter:
             return {}
 
     def _vision_model_spec(self) -> Any | None:
-        """Resolve the user's fast (``mini``) tier for this machine, zero network I/O.
-
-        Provider-agnostic: the configured provider's session spec is resolved
-        through :class:`ProviderModelTierResolver`, which yields that provider's
-        ``mini`` tier (or its cross-provider fallback candidate) and the
-        ``large`` tier when no fast tier exists.
-        """
+        """Resolve the configured vision route. Metadata may require network I/O."""
         if self._model_spec_resolved:
             return self._model_spec_cache
         self._model_spec_resolved = True
@@ -981,8 +975,21 @@ class System1VisualAdapter:
                 session_id=self._session_id,
             )
             tiers = resolver.resolve(session_spec)
-            target = tiers.mini or tiers.large
-            self._model_spec_cache = target.to_model_spec()
+            # A provider may have vision-capable, metadata-ranked fast models
+            # without a legacy mini roster. Do not silently pay for a large
+            # model on every step of such a command.
+            target = tiers.mini or tiers.fast or tiers.large
+            spec = target.to_model_spec()
+            # The fast classifier can also propose a fallback on incomplete
+            # metadata. Preserve the old command route unless the configured
+            # adapter itself confirms that the new target accepts images.
+            if (
+                tiers.mini is None
+                and tiers.fast is not None
+                and not (spec.supports_images and spec.supports_images_stated)
+            ):
+                spec = tiers.large.to_model_spec()
+            self._model_spec_cache = spec
         except Exception:  # noqa: BLE001 — unresolved tier degrades to unavailable
             logger.debug("system1 vision tier resolution failed", exc_info=True)
             self._model_spec_cache = None
@@ -991,7 +998,7 @@ class System1VisualAdapter:
     async def _vision_model_spec_async(self) -> Any | None:
         """``_vision_model_spec`` resolved in a worker thread, for async callers.
 
-        The first resolution is NOT the zero-I/O path its docstring promises:
+        The first resolution may need the network:
         ``resolver.resolve`` / ``target.to_model_spec`` reach
         ``resolve_model_info``, which fetches the provider listing and the price
         catalogues synchronously when the registry row cannot answer (measured
@@ -1028,11 +1035,10 @@ class System1VisualAdapter:
         return self._stream_fn
 
     async def route_status(self) -> dict[str, Any]:
-        """Strictly local, metadata-only description of the System 1 route (no secrets)."""
-        return await asyncio.to_thread(self._route_status_local)
-
-    def _route_status_local(self) -> dict[str, Any]:
-        spec = self._vision_model_spec()
+        """Report the same route a command will use, including during a cold start."""
+        # Join the planner's lock. An independent thread could see "resolved"
+        # before the spec landed and incorrectly report that no fast tier exists.
+        spec = await self._vision_model_spec_async()
         route: str | None = None
         if spec is not None:
             from local_operator.decision_models import canonical_model_id

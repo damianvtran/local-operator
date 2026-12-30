@@ -673,7 +673,9 @@ async def test_steer_is_owned_only_by_the_run_that_consumes_it(
     events: list[Any] = []
 
     async def _stream(request: Any, signal: Any = None) -> Any:
-        users = [m.text for m in request.messages if m.role == "user"]
+        # The turn bus appends an ephemeral user-role context block after
+        # the delivered steer. It is not a second user instruction.
+        users = [m.text for m in request.messages if m.role == "user" and not m._ephemeral]
         requests.append(users)
         if users and users[-1] == correction:
             reply = _text("Fresh: five.")
@@ -941,7 +943,9 @@ async def test_stopped_superseded_turn_withdraws_pending_steer_ack(isolated_env:
     events: list[Any] = []
 
     async def _stream(request: Any, signal: Any = None) -> Any:
-        users = [m.text for m in request.messages if m.role == "user"]
+        # The turn bus appends an ephemeral user-role context block after
+        # the delivered steer. It is not a second user instruction.
+        users = [m.text for m in request.messages if m.role == "user" and not m._ephemeral]
         requests.append(users)
         reply = _text("Fresh: five.") if users and users[-1] == correction else _text("Old: seven.")
         for event in reply:

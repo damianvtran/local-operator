@@ -8,7 +8,8 @@ and writes a JSON receipt plus a Markdown summary.
 
 Every receipt is honest about what ran: a scenario that needs a real companion
 or a product feature that does not exist yet is reported ``skipped`` with the
-missing capability named.
+missing capability named. A skipped explicit ``--scenario`` or ``--smoke`` case
+also fails the command. Only the mixed full inventory expects unavailable hosts.
 
 Tiers
 -----
@@ -175,6 +176,10 @@ class FakeCompanion:
         # The APP_TABS fixture: one screenshot per active tab so a real tab
         # switch changes the frame digest the ``command`` loop compares.
         self.active_tab = "e5"
+        self.frontmost_app_id = APP_NOTES
+        self.focus_changes: list[tuple[str, float]] = []
+        self.extra_apps: list[dict[str, Any]] = []
+        self.roster_unavailable = False
         self.png_b64_by_tab = {
             ref: _tiny_png_b64(color=color) for ref, color in _TAB_COLORS.items()
         }
@@ -287,6 +292,8 @@ class FakeCompanion:
         params: Mapping[str, Any],
         session_id: str | None,
         lease_id: str | None,
+        turn_id: str | None = None,
+        worker_id: str | None = None,
     ) -> tuple[int, dict[str, Any]]:
         """``/lease`` route with the native conflict/refusal semantics."""
         operation = params.get("operation")
@@ -314,7 +321,10 @@ class FakeCompanion:
                 "lease_id": f"bench-lease-{uuid.uuid4().hex[:8]}",
                 "mode": mode,
                 "session_id": session_id or "bench",
-                "worker_id": None,
+                # Reflex dispatch rechecks the exact owner against /status
+                # after acquisition. Omitting turn_id makes a real turn fail.
+                "turn_id": turn_id,
+                "worker_id": worker_id,
                 "target": clean_target,
                 "acquired_at": now,
                 "expires_at": now + float(ttl_s),
@@ -407,13 +417,18 @@ class FakeCompanion:
                 self.active_tab = ref
             return
         if kind in ("click", "double_click"):
-            raw_x, raw_y = action.get("x"), action.get("y")
-            if not isinstance(raw_x, (int, float)) or not isinstance(raw_y, (int, float)):
-                return
-            # Fixture frames carry no capture_bounds: model_visible pixel (x, y)
-            # is logical point (x + 0.5, y + 0.5).
-            lx = float(raw_x) + 0.5
-            ly = float(raw_y) + 0.5
+            # The native host uses normalized points in preference to the
+            # integer fallback. Ignoring them masks a miss whenever u/v and
+            # the legacy model pixel disagree. This fixture covers 800x500 pt.
+            if "u" in action or "v" in action:
+                lx = 800 * float(action["u"])
+                ly = 500 * float(action["v"])
+            else:
+                raw_x, raw_y = action.get("x"), action.get("y")
+                if not isinstance(raw_x, (int, float)) or not isinstance(raw_y, (int, float)):
+                    return
+                lx = float(raw_x) + 0.5
+                ly = float(raw_y) + 0.5
             if not (_TAB_TOP <= ly <= _TAB_TOP + _TAB_HEIGHT):
                 return
             hits = [(x0, ref) for ref, _, x0 in _TAB_FIXTURE if x0 <= lx <= x0 + _TAB_WIDTH]
@@ -705,6 +720,7 @@ class FakeCompanion:
         lease_id: str | None,
         cursor_scope: str,
         worker_id: str | None = None,
+        turn_id: str | None = None,
     ) -> tuple[int, dict[str, Any]]:
         self._record(path, params, cursor_scope)
         if path == "/status":
@@ -716,7 +732,8 @@ class FakeCompanion:
                     "app_version": "0.2.0-bench",
                     "capabilities": sorted(_known_capabilities()),
                     "permissions": dict(self.permissions),
-                    "frontmost_app_id": APP_NOTES,
+                    "secure_input": False,
+                    "frontmost_app_id": self.frontmost_app_id,
                     "displays": [
                         {
                             "display_id": "main",
@@ -745,6 +762,28 @@ class FakeCompanion:
                 },
             )
         if path == "/apps":
+            if self.roster_unavailable and params.get("operation") == "list":
+                return self._err(504, req_id, "timeout", "Running apps could not be read.")
+            # A focus receipt is not evidence that the app came to the front.
+            # Expose the changed state independently on /status and /apps.
+            if params.get("operation") in ("focus", "launch"):
+                target = params.get("target") or {}
+                with self._lock:
+                    lease = self._live_leases_locked().get(lease_id or "")
+                    if not (
+                        lease
+                        and lease["mode"] == "input"
+                        and lease["session_id"] == session_id
+                        and lease["worker_id"] == worker_id
+                        and lease["turn_id"] == turn_id
+                        and lease["target"] == target
+                    ):
+                        return self._err(409, req_id, "lease_required", "No matching input lease.")
+                    for app_id in (APP_MAIL, APP_NOTES):
+                        if app_id.lower() == str(target.get("app_id")).lower():
+                            self.frontmost_app_id = app_id
+                            self.focus_changes.append((app_id, time.perf_counter()))
+            notes_active = self.frontmost_app_id == APP_NOTES
             return self._ok(
                 req_id,
                 {
@@ -753,36 +792,37 @@ class FakeCompanion:
                             "app_id": APP_NOTES,
                             "name": "Notes",
                             "pid": 4242,
-                            "active": True,
+                            "frontmost": notes_active,
                             "windows": [
                                 {
                                     "window_id": "w1",
                                     "app_id": APP_NOTES,
                                     "title": "Untitled",
                                     "bounds": {"x": 10, "y": 20, "width": 800, "height": 500},
-                                    "focused": True,
+                                    "focused": notes_active,
                                     "onscreen": True,
                                 }
                             ],
                         },
+                        *self.extra_apps,
                         {
                             "app_id": APP_MAIL,
                             "name": "Mail",
                             "pid": 4300,
-                            "active": False,
+                            "frontmost": not notes_active,
                             "windows": [
                                 {
                                     "window_id": "w2",
                                     "app_id": APP_MAIL,
                                     "title": "Inbox",
                                     "bounds": {"x": 60, "y": 60, "width": 900, "height": 560},
-                                    "focused": False,
+                                    "focused": not notes_active,
                                     "onscreen": True,
                                 }
                             ],
                         },
                     ],
-                    "focused_window_id": "w1",
+                    "focused_window_id": "w1" if notes_active else "w2",
                 },
             )
         if path == "/observe":
@@ -819,7 +859,7 @@ class FakeCompanion:
                 },
             )
         if path == "/lease":
-            return self._lease(req_id, params, session_id, lease_id)
+            return self._lease(req_id, params, session_id, lease_id, turn_id, worker_id)
         if path == "/permissions/guide":
             permission = str(params.get("permission", "accessibility"))
             return self._ok(
@@ -888,6 +928,7 @@ class FakeCompanion:
                     envelope.get("lease_id"),
                     self.headers.get(_CURSOR_SCOPE_HEADER, "app"),
                     envelope.get("worker_id"),
+                    envelope.get("turn_id"),
                 )
                 self._send_json(status, payload)
 
@@ -1804,7 +1845,11 @@ async def run_bench(
 
     comparison: dict[str, Any] | None = None
     exit_code = 0
-    if any(r.status == "failed" for r in receipts):
+    # A green process exit is often the only signal seen by automation.
+    # Unavailable live cases are expected in the mixed default inventory,
+    # but explicitly requested or CI smoke cases must actually pass.
+    require_all = bool(scenarios) or smoke
+    if any(r.status == "failed" or (require_all and r.status == "skipped") for r in receipts):
         exit_code = 1
     if compare:
         if baseline is None:
