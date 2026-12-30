@@ -7520,14 +7520,15 @@ async def test_the_events_route_negotiates_the_replacement_flag(move_api, monkey
 
         # The inline-UI pair is the fifth hand-off on this seam. Every request
         # above omitted both, so each carried the route's defaults. The base
-        # flag arrives as sent; the provider flag the subscription ACTS on also
-        # needs the authenticated owner's advertisement (this bridge has none),
-        # while the raw request is kept so a cold/attach acquisition can
-        # revalidate it before the first replay or snapshot.
+        # flag arrives as sent; the provider flag the subscription ACTS on on a
+        # cold LOCAL bridge resolves from this build's own ``/v1/capabilities``
+        # advertisement (the desktop server projects the journal itself until an
+        # owner connection answers; ``_cold_local_owner_unanswered``), while the
+        # raw request is kept so a later acquisition can still revalidate it.
         assert set(inline_ui_flags) == {(False, False, False)}, "a default carried inline UI"
         for params, expected in (
             ({"inline_ui": 1}, (True, False, False)),
-            ({"inline_ui": 1, "inline_ui_provider_login": 1}, (True, False, True)),
+            ({"inline_ui": 1, "inline_ui_provider_login": 1}, (True, True, True)),
             # A provider opt-in without the base opt-in grants nothing.
             ({"inline_ui_provider_login": 1}, (False, False, True)),
         ):
@@ -7537,13 +7538,17 @@ async def test_the_events_route_negotiates_the_replacement_flag(move_api, monkey
         # The image-grid hand-off mirrors provider_login on the same seam and is
         # recorded as ``(inline_ui_image_grid, inline_ui_image_grid_requested)``:
         # slot 0 is the EFFECTIVE flag the subscription acts on (base
-        # ``inline_ui`` AND grid opt-in AND the authenticated owner's
-        # advertisement, via ``_image_grid_read_capable``), and slot 1 is the RAW
-        # request kept so a cold/attach acquisition can revalidate it once an
-        # owner advertisement lands. This bridge has no owner advertisement, so
-        # only the raw half of a grid opt-in is True here.
+        # ``inline_ui`` AND grid opt-in AND the owner/build advertisement, via
+        # ``_image_grid_read_capable``), and slot 1 is the RAW request kept so a
+        # later acquisition can revalidate it. This bridge is a COLD local one
+        # (no connected owner yet) and its effective flag resolves True from the
+        # build advertisement — the cold-open first paint must carry the grid;
+        # the viewer opt-in is still what enables it.
+        assert bridge.remote is not None and bridge.remote.is_cold is True
+        assert bridge.remote_row is None
+        assert bridge.inline_ui_image_grid_capable is True
         for params, expected_grid in (
-            ({"inline_ui": 1, "inline_ui_image_grid": 1}, (False, True)),
+            ({"inline_ui": 1, "inline_ui_image_grid": 1}, (True, True)),
             # A grid opt-in without the base opt-in records the raw request but
             # never enables the effective flag.
             ({"inline_ui_image_grid": 1}, (False, True)),
@@ -7552,28 +7557,6 @@ async def test_the_events_route_negotiates_the_replacement_flag(move_api, monkey
             grid_resp = await client.get(url, params=params)
             assert grid_resp.status_code == 200, grid_resp.text
             assert inline_grid_flags[-1] == expected_grid, params
-
-        # Pin owner-capability gating explicitly: without a capable-owner case,
-        # a route that hardcoded the effective flag to False would pass above.
-        # Patch the class-level read-only property inside its own patch context
-        # so it cannot leak into the provider_login assertions above (or undo
-        # this test's outer ``subscribe``/``events`` patches on exit).
-        with monkeypatch.context() as grid_patch:
-            grid_patch.setattr(
-                type(bridge),
-                "inline_ui_image_grid_capable",
-                property(lambda self: True),
-            )
-            for params, expected_grid in (
-                ({"inline_ui": 1, "inline_ui_image_grid": 1}, (True, True)),
-                # Base ``inline_ui`` still gates the effective flag even with
-                # both the grid opt-in and the owner advertisement present.
-                ({"inline_ui_image_grid": 1}, (False, True)),
-                ({}, (False, False)),
-            ):
-                grid_resp = await client.get(url, params=params)
-                assert grid_resp.status_code == 200, grid_resp.text
-                assert inline_grid_flags[-1] == expected_grid, params
 
 
 @pytest.mark.asyncio
@@ -12334,18 +12317,19 @@ async def test_inline_widget_history_and_stream_negotiate_on_desktop_http(move_a
 
 @pytest.mark.asyncio
 async def test_image_grid_history_sse_and_capabilities_negotiate(move_api, monkeypatch):
-    """image_grid placements need inline_ui=1 AND inline_ui_image_grid=1; text keeps F."""
+    """image_grid placements need inline_ui=1 AND inline_ui_image_grid=1; text keeps F.
+
+    The session is opened COLD (no runtime attached, no capability monkeypatch):
+    the first snapshot/history/SSE frames must already carry the placement from
+    this build's advertisement, otherwise the transcript paints the Markdown
+    fallback images and snaps to the grid once the runtime attaches.
+    """
     import json as _json
 
     from local_operator.harness.types import Message
     from local_operator.session.inline_ui_text import _utf16_length
 
     client, app, root = move_api
-    monkeypatch.setattr(
-        DesktopSessionBridge,
-        "inline_ui_image_grid_capable",
-        property(lambda self: True),
-    )
     work = root / "grid-work"
     work.mkdir()
     pool = app.state.desktop_sessions
@@ -12511,6 +12495,152 @@ async def test_image_grid_history_sse_and_capabilities_negotiate(move_api, monke
     assert 'type":"bar"' in plain_sse.text.replace(" ", "")
     # F fallback prose (and text) still present in non-grid subscriber's frames.
     assert "Before" in plain_sse.text
+
+
+@pytest.mark.asyncio
+async def test_cold_local_first_stream_snapshot_carries_image_grid(tmp_path: Path) -> None:
+    """A cold local open's FIRST stream frame already carries the grid placement.
+
+    No runtime is attached yet, so no authenticated owner connection has
+    answered its capability dial. The desktop server still projects the journal
+    itself (``journal_inline_ui``), so the subscriber's effective image_grid
+    capability must resolve from THIS build's ``/v1/capabilities`` advertisement
+    — resolving from the live connection alone shipped the Markdown fallback
+    images on first paint and snapped to the grid once the runtime attached.
+    A viewer that never opted in still receives no placement, and a peer-owned
+    session keeps the negotiated-connection requirement.
+    """
+    from local_operator.harness.types import Message
+
+    root = tmp_path / "cold-grid"
+    root.mkdir()
+    pool = DesktopSessions(root)
+    sid = await pool.create(str(root))
+    journal = Transcript(root / "sessions" / sid)
+    await journal.append_message(Message.user("Compare screenshots."))
+    grid = {
+        "type": "image_grid",
+        "title": "Shots",
+        "columns": 2,
+        "images": [
+            {"src": "/tmp/b.png", "label": "Before"},
+            {"src": "/tmp/a.png", "label": "After"},
+        ],
+    }
+    answer = Message.assistant("Lead\n\n```lop-ui\n" + json.dumps(grid) + "\n```\n\nTail")
+    answer._inline_ui_source_version = 1
+    await journal.append_message(answer)
+
+    try:
+        async with pool.session(sid, read=True) as bridge:
+            assert bridge.remote_row is None
+            assert bridge.remote is not None and bridge.remote.is_cold is True
+            assert bridge.inline_ui_image_grid_capable is True
+
+            async def first_snapshot_row(sub: Any) -> dict[str, Any]:
+                stream = bridge.events(
+                    sub,
+                    epoch=bridge.epoch,
+                    after_seq=bridge.sequence,
+                    open_frame=True,
+                    condensed=True,
+                    display_mode="by-turn",
+                    inline_ui=True,
+                )
+                try:
+                    while True:
+                        frame = await asyncio.wait_for(anext(stream), timeout=20)
+                        if frame.get("type") == "snapshot":
+                            history = frame["payload"]["history"]
+                            ui = history.get("inline_ui") or {}
+                            return (ui.get("messages") or {}).get(answer.id) or {}
+                finally:
+                    await stream.aclose()
+
+            requested_row = await first_snapshot_row(
+                bridge.subscribe(
+                    inline_ui=True,
+                    inline_ui_image_grid=True,
+                    inline_ui_image_grid_requested=True,
+                )
+            )
+            requested_types = [w["payload"]["type"] for w in requested_row.get("widgets", [])]
+            assert requested_types == ["image_grid"], requested_types
+            assert isinstance(requested_row["widgets"][0].get("span"), int)
+            assert requested_row["widgets"][0]["span"] > 0
+
+            # Negative control: a subscriber that never opted in gets no placement.
+            base_row = await first_snapshot_row(
+                bridge.subscribe(
+                    inline_ui=True,
+                    inline_ui_image_grid=False,
+                    inline_ui_image_grid_requested=False,
+                )
+            )
+            assert not base_row.get("widgets"), base_row
+
+            # A PEER-owned session never resolves from the local build: the peer
+            # serves its own read and its build is known only from the dial.
+            bridge.remote_row = cast(Any, SimpleNamespace(owner_device="other-device"))
+            try:
+                assert bridge.inline_ui_image_grid_capable is False
+                assert bridge.inline_ui_provider_login_capable is False
+            finally:
+                bridge.remote_row = None
+    finally:
+        await pool.close()
+
+
+@pytest.mark.asyncio
+async def test_cold_local_provider_login_reads_resolve_without_a_connected_owner(
+    move_api,
+) -> None:
+    """A cold local session still serves provider-login cards to an opting viewer.
+
+    Same class as the image_grid cold-open gap: ``_provider_login_read_capable``
+    went through the live connect client, which a cold facade never has. A
+    viewer that does not send ``inline_ui_provider_login=1`` still gets no card.
+    """
+    from local_operator.harness.types import Message
+
+    client, app, root = move_api
+    work = root / "provider-login-cold"
+    work.mkdir()
+    pool = app.state.desktop_sessions
+    sid = await pool.create(str(work))
+    journal = Transcript(root / "sessions" / sid)
+    await journal.append_message(Message.user("Sign in please."))
+    card = '```lop-ui\n{"type":"provider-login","target":{"kind":"mcp_plugin","id":"notion"}}\n```'
+    answer = Message.assistant(f"Sign in first.\n\n{card}\n\nThen continue.")
+    answer._inline_ui_source_version = 1
+    await journal.append_message(answer)
+    url = f"/v1/desktop/sessions/{sid}"
+    caps = await client.get("/v1/capabilities")
+    assert caps.json()["result"]["features"]["inline_ui_provider_login"] == 1
+
+    def widget_types(response: Any) -> list[str]:
+        page = response.json()["result"]
+        if "payload" in page:
+            page = page["payload"]["history"]
+        row = ((page.get("inline_ui") or {}).get("messages") or {}).get(answer.id) or {}
+        return [w["payload"]["type"] for w in row.get("widgets", [])]
+
+    requested = await client.get(
+        f"{url}/history", params={"inline_ui": 1, "inline_ui_provider_login": 1}
+    )
+    assert requested.status_code == 200
+    assert widget_types(requested) == ["provider-login"]
+    snapshot = await client.get(
+        url,
+        params={"open_frame": 1, "inline_ui": 1, "inline_ui_provider_login": 1},
+    )
+    assert snapshot.status_code == 200
+    assert widget_types(snapshot) == ["provider-login"]
+
+    # Negative control: base inline_ui alone never enables provider cards.
+    base = await client.get(f"{url}/history", params={"inline_ui": 1})
+    assert base.status_code == 200
+    assert widget_types(base) == []
 
 
 @pytest.mark.asyncio
