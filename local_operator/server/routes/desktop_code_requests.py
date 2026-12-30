@@ -20,13 +20,14 @@ runtime is asleep answers as fast as a live one. The refresh path is the same sh
 runs the scanner against the journal on a worker thread, which needs the session's
 directory and nothing else.
 
-**GET never blocks on the network**, and in this slice it does not block on the DISK
-either: a journal that has moved since the last scan gets a background refresh started
+**GET never blocks on the network** or scans the journal inline. A journal
+that has moved since the last scan gets a background refresh started
 (``asyncio.create_task`` over the scanner's own thread hop) while the response carries
 the last known rows and ``scan_state: "refreshing"``. On top of that, eligible rows —
 dirty, past their TTL, or never fetched — schedule ONE single-flight FETCH pass whose
-result reaches the client through the feed frame and the next GET. That is what makes a
-poll cheap: one stat, one small JSON read, and tasks that are single-flight per session.
+result reaches the client through the feed frame and the next GET. A listing may
+still need hundreds of fetch-cache probes. Share pending reads and bound their
+concurrency across sessions to keep polling from monopolising server workers.
 
 **What the caller may trust.** ``rows`` is derived, never authoritative: the event rows
 in the transcript are the record, this file is a projection of them, and the fetch cache
@@ -61,6 +62,8 @@ from local_operator.server.models.desktop_code_requests import (
 )
 from local_operator.server.models.schemas import CRUDResponse
 from local_operator.server.routes.desktop_sessions import reply
+from local_operator.server.utils.executors import run_background
+from local_operator.server.utils.shared_reads import SharedReads
 
 logger = logging.getLogger(__name__)
 
@@ -520,6 +523,35 @@ def _start_scan(config_dir: Path, session_dir: Path, session_id: str, *, force: 
     _ensure_scan_task(config_dir, session_dir, session_id, force=force)
 
 
+def _poll_reads(app: Any) -> SharedReads:
+    """Keep listings and their fetch plans within half the usual background pool.
+
+    One app, one event loop. Unrelated polls must leave workers for session
+    opens even when every tab is looking at a different conversation.
+    """
+    reads = getattr(app.state, "code_request_reads", None)
+    if reads is None:
+        reads = app.state.code_request_reads = SharedReads(concurrency=2)
+    return reads
+
+
+def _read_poll(
+    config_dir: Path, session_id: str, include_tool_mentions: bool, summary_only: bool
+) -> tuple[dict[str, Any], list[Mapping[str, Any]], bool] | None:
+    """One worker hop, including the potentially large wire projection."""
+    if not _session_exists(config_dir, session_id):
+        return None
+    scan_state, needs_scan = _scan_state(config_dir, session_id)
+    listing, rows = _listing_with_raw(
+        config_dir,
+        session_id,
+        include_tool_mentions=include_tool_mentions,
+        scan_state=scan_state,
+        summary_only=summary_only,
+    )
+    return listing.model_dump(), rows, needs_scan
+
+
 @router.get(
     "/v1/desktop/sessions/{session_id}/code-requests",
     response_model=CRUDResponse[CodeRequestListing],
@@ -544,35 +576,38 @@ async def code_requests(
     the full response unchanged.
     """
     config_dir = _config_dir(request)
-    if not await asyncio.to_thread(_session_exists, config_dir, session_id):
+    app = request.app
+    # A closed badge never includes the collapsed mentions. Share that read
+    # independently of the drawer's include parameter, but never across apps,
+    # sessions or differently shaped results. No completed payload is cached.
+    expand = not summary_only and include == "mentions_tool"
+
+    async def read() -> dict[str, Any] | None:
+        result = await run_background(app, _read_poll, config_dir, session_id, expand, summary_only)
+        if result is None:
+            return None
+        payload, raw_rows, needs_scan = result
+        if needs_scan:
+            _start_scan(config_dir, _session_dir(config_dir, session_id), session_id, force=False)
+        # Schedule once per read, not once per waiting client. The plan can reuse
+        # these rows without rereading the ledger or delaying the HTTP response.
+        _schedule_fetch_kick(app, config_dir, session_id, raw_rows)
+        return payload
+
+    payload = await _poll_reads(app).run((config_dir, session_id, expand, summary_only), read)
+    if payload is None:
         raise HTTPException(
             404,
             _wd.session_not_found(session_id=session_id).envelope(code="session_not_found"),
         )
-    # Run _scan_state (which reads the incremental scan cache) off the event loop.
-    scan_state, needs_scan = await asyncio.to_thread(_scan_state, config_dir, session_id)
-    if needs_scan:
-        _start_scan(config_dir, _session_dir(config_dir, session_id), session_id, force=False)
-    listing, raw_rows = await asyncio.to_thread(
-        _listing_with_raw,
-        config_dir,
-        session_id,
-        include_tool_mentions=(include or "") == "mentions_tool",
-        scan_state=scan_state,
-        summary_only=summary_only,
-    )
-    # Detach fetch planning/scheduling into a single-flight background task and
-    # reuse raw_rows already read above — GET never blocks on planning or reads
-    # the ledger twice.
-    _schedule_fetch_kick(config_dir, session_id, raw_rows)
-    return reply(listing.model_dump())
+    return reply(payload)
 
 
 def _schedule_fetch_kick(
-    config_dir: Path, session_id: str, rows: list[Mapping[str, Any]] | None = None
+    app: Any, config_dir: Path, session_id: str, rows: list[Mapping[str, Any]]
 ) -> None:
     """Launch at most one detached background fetch-kick task per session."""
-    if rows is not None and not rows:
+    if not rows:
         return
     key = (str(config_dir), session_id)
     existing = _FETCH_KICKS.get(key)
@@ -581,7 +616,16 @@ def _schedule_fetch_kick(
 
     async def _run() -> None:
         try:
-            await _maybe_kick_fetch_refresh(config_dir, session_id, rows=rows)
+            # Planning itself walks the per-ref cache. Use the same admission
+            # limit as the listing so detached plans cannot flood another pool.
+            planned = await _poll_reads(app).run(
+                ("plan", config_dir, session_id),
+                lambda: run_background(app, service.plan, config_dir, session_id, rows),
+            )
+            if planned.refs:
+                service.schedule_session_refresh(config_dir, session_id, rows)
+        except Exception:  # noqa: BLE001 - a kick is an optimisation, never a fault
+            logger.debug("could not schedule a code-request fetch refresh", exc_info=True)
         finally:
             if _FETCH_KICKS.get(key) is asyncio.current_task():
                 _FETCH_KICKS.pop(key, None)
@@ -592,30 +636,6 @@ def _schedule_fetch_kick(
         )
     except RuntimeError:
         logger.debug("no event loop to schedule a code-request fetch kick on")
-
-
-async def _maybe_kick_fetch_refresh(
-    config_dir: Path,
-    session_id: str,
-    *,
-    rows: list[Mapping[str, Any]] | None = None,
-) -> None:
-    """Plan (cheap, off-loop) and schedule one background fetch pass. Never raises."""
-    try:
-        if rows is None:
-            entry = await asyncio.to_thread(ledger.read_index, config_dir, session_id)
-            loaded = entry.get("rows") if isinstance(entry, Mapping) else None
-            if not isinstance(loaded, list) or not loaded:
-                return
-            rows = loaded
-        if not rows:
-            return
-        planned = await asyncio.to_thread(service.plan, config_dir, session_id, rows)
-        if not planned.refs:
-            return
-        service.schedule_session_refresh(config_dir, session_id, rows)
-    except Exception:  # noqa: BLE001 - a kick is an optimisation, never a fault
-        logger.debug("could not schedule a code-request fetch refresh", exc_info=True)
 
 
 @router.post(

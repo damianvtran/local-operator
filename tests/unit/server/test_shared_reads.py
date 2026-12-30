@@ -69,3 +69,44 @@ async def test_a_failure_or_a_hang_up_does_not_strand_the_next_caller() -> None:
     assert await stays == 7
     assert await reads.run("k", working) == 7
     assert not reads._running and not reads._queued
+
+
+async def test_bounded_reads_withdraw_abandoned_queue_but_hold_dispatched_slots() -> None:
+    reads = SharedReads(concurrency=1)
+    started = asyncio.Event()
+    finish = asyncio.Event()
+    calls: list[str] = []
+
+    async def block() -> None:
+        started.set()
+        await finish.wait()
+
+    async def record(label: str) -> None:
+        calls.append(label)
+
+    first = asyncio.create_task(reads.run("a", block))
+    await started.wait()
+    # Simulate a worker already doing blocking I/O. Losing its last caller must
+    # not free the slot early, and a retry must not join abandoned queued work.
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    abandoned = asyncio.create_task(reads.run("b", lambda: record("abandoned")))
+    same_key = asyncio.create_task(reads.run("a", lambda: record("also abandoned")))
+    await _settle()
+    assert not calls
+    for task in (abandoned, same_key):
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    live = asyncio.create_task(reads.run("b", lambda: record("retry")))
+    peer = asyncio.create_task(reads.run("b", lambda: record("duplicate")))
+    await _settle()
+    assert not calls
+    peer.cancel()
+    finish.set()
+    await live
+    with pytest.raises(asyncio.CancelledError):
+        await peer
+    assert calls == ["retry"]
+    assert not reads._queued and not reads._running and not reads._waiters

@@ -24,7 +24,18 @@ _T = TypeVar("_T")
 
 
 class SharedReads:
-    def __init__(self) -> None:
+    def __init__(self, *, concurrency: int | None = None) -> None:
+        """Optionally limit read-heavy pollers across keys before submitting work.
+
+        Bounded readers stay joinable while waiting for capacity. They can also
+        withdraw a queued run when the last caller leaves. Once dispatched, a
+        run owns its slot through completion: cancelling a thread's asyncio
+        wrapper would leave the worker running outside the limit.
+        """
+        if concurrency is not None and concurrency < 1:
+            raise ValueError("concurrency must be positive")
+        self._slots = asyncio.Semaphore(concurrency) if concurrency is not None else None
+        self._waiters: dict[asyncio.Task[Any], int] = {}
         self._running: dict[Hashable, asyncio.Task[Any]] = {}
         self._queued: dict[Hashable, asyncio.Task[Any]] = {}
 
@@ -37,9 +48,25 @@ class SharedReads:
             # A caller that is cancelled leaves the shared run to the others, so
             # nobody may be left to collect a failure: read it here.
             task.add_done_callback(_consume_failure)
-            (self._running if running is None else self._queued)[key] = task
+            if running is None and self._slots is None:
+                self._running[key] = task
+            else:
+                self._queued[key] = task
         # Shielded: one client hanging up must not cancel everyone's read.
-        return await asyncio.shield(task)
+        if self._slots is None:
+            return await asyncio.shield(task)
+        self._waiters[task] = self._waiters.get(task, 0) + 1
+        try:
+            return await asyncio.shield(task)
+        finally:
+            self._waiters[task] -= 1
+            if not self._waiters[task]:
+                del self._waiters[task]
+                if self._queued.get(key) is task:
+                    # Remove before cancelling: a new caller must never join
+                    # a task about to receive CancelledError.
+                    del self._queued[key]
+                    task.cancel()
 
     async def _run(
         self,
@@ -49,15 +76,22 @@ class SharedReads:
     ) -> _T:
         me = asyncio.current_task()
         assert me is not None
+        acquired = False
         try:
             if previous is not None:
                 # ``wait`` never raises the previous run's own failure here.
                 await asyncio.wait({previous})
-                # From here on a new caller is too late for this run.
+            if self._slots is not None:
+                await self._slots.acquire()
+                acquired = True
+            # From here on a new caller is too late for this run.
+            if self._queued.get(key) is me:
                 self._running[key] = me
-                self._queued.pop(key, None)
+                del self._queued[key]
             return await read()
         finally:
+            if acquired and self._slots is not None:
+                self._slots.release()
             for table in (self._running, self._queued):
                 if table.get(key) is me:
                     del table[key]
