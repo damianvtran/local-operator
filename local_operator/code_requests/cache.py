@@ -283,7 +283,7 @@ def _file_token(path: Path) -> tuple[int, int, int] | None:
     return _stat_token(info)
 
 
-def _memory_get(host: str, key: str, token: tuple[int, int, int] | None) -> dict[str, Any] | None:
+def _memory_get(host: str, key: str, path: Path) -> dict[str, Any] | None:
     """The memoized entry for ``key``, only if its disk token still matches.
 
     A mismatch (or an unverifiable ``None`` token) drops the memory copy and
@@ -297,6 +297,13 @@ def _memory_get(host: str, key: str, token: tuple[int, int, int] | None) -> dict
         if stored is None:
             return None
         stored_token, entry = stored
+    # Only positive hits need this stat. Missing refs already share their
+    # directory stamp across a batch, and a cold read fstats its own handle.
+    # Keep I/O outside the lock and never evict a concurrent writer's update.
+    token = _file_token(path)
+    with _LOCK:
+        if bucket.get(key) is not stored:
+            return None
         if stored_token is None or token is None or stored_token != token:
             bucket.pop(key, None)
             return None
@@ -371,7 +378,7 @@ def _write_json(path: Path, payload: Mapping[str, Any]) -> bool:
 def read_entry(config_dir: str | Path, ref: Ref) -> dict[str, Any] | None:
     """One ref's entry: memory (disk-validated) first, then negative cache, then disk."""
     path = entry_path(config_dir, host=ref.host, project=ref.project, number=ref.number)
-    in_memory = _memory_get(ref.host, ref.key, _file_token(path))
+    in_memory = _memory_get(ref.host, ref.key, path)
     if in_memory is not None and in_memory.get("schema") == ENTRY_SCHEMA:
         return in_memory
     host_dir = path.parent

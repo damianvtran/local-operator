@@ -508,3 +508,33 @@ def test_sweep_byte_cap_includes_top_level_scan_caches_evicting_orphans_first(
     assert cache.sweep(cfg2, now=now, min_interval_s=0.0, max_bytes=600) == 1
     assert not orph2.exists()
     assert keep2.exists()
+
+
+def test_negative_hits_only_probe_the_host_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    refs = [REF, *(_ref(f"https://github.com/o/r/pull/{n}") for n in range(1, 5))]
+    for ref in refs:
+        assert cache.read_entry(tmp_path, ref) is None
+
+    original = Path.stat
+    stats: list[Path] = []
+
+    def count_stat(path: Path, **kwargs: Any) -> os.stat_result:
+        if path.is_relative_to(tmp_path):
+            stats.append(path)
+        return original(path, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", count_stat)
+    with cache.batch_dir_mtimes():
+        for ref in refs:
+            assert cache.read_entry(tmp_path, ref) is None
+    host_dir = cache.fetch_dir(tmp_path) / "github.com"
+    assert stats == [host_dir]
+
+    # A sibling process creates the host directory and populates a missing
+    # entry. The next batch sees it even though this reader never wrote it.
+    host_dir.mkdir(parents=True)
+    path = cache.entry_path(tmp_path, host=REF.host, project=REF.project, number=REF.number)
+    path.write_text(_disk_payload("open"), encoding="utf-8")
+    assert cache.read_entry(tmp_path, REF) is not None

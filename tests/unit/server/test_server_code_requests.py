@@ -669,3 +669,101 @@ async def test_fetched_row_without_body_serializes_null_body_excerpt(desktop):
     summary = rows[0]["summary"]
     assert summary["body_excerpt"] is None
     assert "body" not in summary
+
+
+@pytest.mark.asyncio
+async def test_badge_burst_shares_pending_reads_but_not_auth_or_old_results(desktop, monkeypatch):
+    import asyncio
+
+    client, root = desktop
+    ledger.refresh(root, SESSION, _seed_session(root), context=CWD)
+    # Pin the old revision well before the touch, regardless of clock resolution.
+    path = ledger.index_path(root, SESSION)
+    index = json.loads(path.read_text(encoding="utf-8"))
+    index["updated_at"] = 1.0
+    path.write_text(json.dumps(index), encoding="utf-8")
+    url = f"/v1/desktop/sessions/{SESSION}/code-requests"
+    badge = f"{url}?summary_only=1"
+    dispatched = asyncio.Event()
+    release = asyncio.Event()
+    original = desktop_code_requests.run_background
+    modes = []
+
+    async def observe(app, work, *args):
+        result = await original(app, work, *args)
+        if work is desktop_code_requests._read_poll:
+            modes.append(args[-2:])
+            if len(modes) == 1:
+                dispatched.set()
+                await release.wait()
+        return result
+
+    monkeypatch.setattr(desktop_code_requests, "run_background", observe)
+    # Match the server tests' deadlock guard. The assertion is the number
+    # of actual reads, independent of how long a worker takes on a busy host.
+    first = asyncio.create_task(client.get(badge))
+    try:
+        await asyncio.wait_for(dispatched.wait(), timeout=20.0)
+        denied = await client.get(badge, headers={"Authorization": "Bearer invalid"})
+        assert denied.status_code == 401
+        # The first read has already captured the old revision. A refresh
+        # arriving while it is in flight must be visible to the next readers.
+        assert ledger.touch_index(root, SESSION)
+        late = [asyncio.create_task(client.get(badge)) for _ in range(8)]
+        full = await asyncio.wait_for(client.get(url), timeout=20.0)
+        assert len(full.json()["result"]["rows"]) == 1
+    finally:
+        release.set()
+    previous = (await first).json()["result"]
+    current = [reply.json()["result"] for reply in await asyncio.gather(*late)]
+    assert all(item["summary_only"] and not item["rows"] for item in current)
+    assert all(item["revision"] == full.json()["result"]["revision"] for item in current)
+    assert previous["revision"] < current[0]["revision"]
+    assert modes.count((False, True)) == 2
+    assert modes.count((False, False)) == 1
+    await asyncio.gather(*list(desktop_code_requests._FETCH_KICKS.values()))
+
+
+@pytest.mark.asyncio
+async def test_failed_badge_projection_still_rescans_a_stale_index(desktop, monkeypatch):
+    """A broken derived row must not prevent the journal from repairing it."""
+    import asyncio
+
+    client, root = desktop
+    _seed_urls_session(root, [PR])
+    directory = root / "sessions" / SESSION
+    ledger.refresh(root, SESSION, directory, context=CWD)
+    path = ledger.index_path(root, SESSION)
+    index = json.loads(path.read_text(encoding="utf-8"))
+    assert len(index["rows"]) == 1
+    index["updated_at"] = "invalid"
+    path.write_text(json.dumps(index), encoding="utf-8")
+    journal = directory / "transcript.jsonl"
+    row = json.loads(journal.read_text(encoding="utf-8"))
+    row["id"] = "a2"
+    row["payload"]["content"] = [{"text": PR.replace("/1904", "/1905")}]
+    with journal.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(row) + "\n")
+
+    # Hold the real scanner until the first response fails, so it cannot race
+    # the broken projection and make a missing repair indistinguishable from a hit.
+    release = asyncio.Event()
+
+    async def context(cwd: str) -> HostContext:
+        await release.wait()
+        return CWD
+
+    monkeypatch.setattr(desktop_code_requests, "load_context_async", context)
+    url = f"/v1/desktop/sessions/{SESSION}/code-requests?summary_only=1"
+    try:
+        with pytest.raises(ValueError, match="invalid"):
+            await client.get(url)
+        scan = desktop_code_requests._IN_FLIGHT.get((str(root), SESSION))
+        assert scan is not None, "failed projection must not suppress journal repair"
+    finally:
+        release.set()
+    assert await scan
+    response = await client.get(url)
+    assert response.status_code == 200
+    assert response.json()["result"]["total_count"] == 2
+    await asyncio.gather(*list(desktop_code_requests._FETCH_KICKS.values()))
