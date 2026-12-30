@@ -7,8 +7,9 @@ import math
 import re
 import unicodedata
 import urllib.parse
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from decimal import Decimal, DecimalException
+from functools import lru_cache
 from typing import Any, Literal, NotRequired, TypeAlias, TypedDict, TypeGuard
 
 from markdown_it import MarkdownIt
@@ -33,7 +34,9 @@ _MAX_SAFE_INTEGER = (1 << 53) - 1
 # handing Rich a table that will ellipsize the very digits users asked for.
 _NARROW_TABLE_CELLS = 50
 _TAG = "lop-ui"
-_MARKDOWN = MarkdownIt().enable("table")
+# Mirrors Rich's Markdown parser (``MarkdownIt().enable("strikethrough").enable("table")``)
+# so visible-width measurement sees the same inline spans the TUI paints.
+_MARKDOWN = MarkdownIt().enable("strikethrough").enable("table")
 _LINE_END = re.compile(r"\r\n|\r|\n")
 _MAYBE_OPENER = re.compile(r" {0,3}(?:`{3,}|~{3,})[ \t]*([a-z-]*)[ \t]*")
 _SHORT_OPENER = re.compile(r"( {0,3})(`{1,2}|~{1,2})")
@@ -165,19 +168,194 @@ def _exact_cell(value: int | Decimal) -> str:
     return str(value)
 
 
-def _safe(value: object) -> str:
+def _safe(value: object, *, table_cell: bool = False, line_start: bool = False) -> str:
+    """Terminal Markdown for one authored widget string.
+
+    Inline spans — code, strong, em, del and (validated) links — pass through
+    so Rich paints a widget label exactly as it paints transcript prose. What
+    is rewritten is only what could escape its span or break the structure
+    around it: ``<`` (HTML tag or autolink), ``\\`` (which could escape one of
+    our own delimiters), a table cell's ``|`` (the column separator) and the
+    first character of a standalone paragraph (which could open a block).
+    Entities keep the visible character while handing CommonMark plain text.
+    """
     if value is None:
         return ""
-    # Encode Markdown punctuation (including URL colons and table pipes) so
-    # the Markdown parser emits literal text, even after TUI bare-URL linking.
-    # Drop terminal/format controls and flatten line breaks before encoding.
+    markdown = _inline_markdown(_normalized_text(value), table_cell=table_cell)
+    return _escape_line_start(markdown) if line_start else markdown
+
+
+# ASCII punctuation CommonMark lets a backslash escape: ``\\*`` renders ``*``.
+_ASCII_PUNCTUATION = frozenset("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
+_THEMATIC_BREAK_RE = re.compile(r"^([-*_])(?:[ \t]*\1){2,}$")
+_BULLET_START_RE = re.compile(r"^[-+*](?:[ \t]|$)")
+_HEADING_START_RE = re.compile(r"^#{1,6}(?:[ \t]|$)")
+_ORDERED_MARKER_RE = re.compile(r"^(\d{1,9})([.)])(?=[ \t]|$)")
+_LINK_DEFINITION_RE = re.compile(r"^\[[^\]\n]+\]:")
+# Characters that can open or close an inline span (or an entity) in a cell.
+_INLINE_MARKUP_RE = re.compile(r"[\\`*_~\[\]<>&|]")
+
+
+def _normalized_text(value: object) -> str:
+    """Control-free, single-line text for one terminal Markdown span.
+
+    Every whitespace character (line breaks included) becomes one space, so a
+    cell can never start a new block; terminal/format controls (C0, C1, bidi
+    overrides, BOM) are dropped before anything can quote them.
+    """
     pieces = []
     for char in str(value):
         if char.isspace():
             pieces.append(" ")
         elif not unicodedata.category(char).startswith("C"):
-            pieces.append(char if char.isalnum() else f"&#{ord(char)};")
+            pieces.append(char)
     return "".join(pieces).strip()
+
+
+def _escaped_char(char: str) -> str:
+    return f"&#{ord(char)};"
+
+
+def _inline_markdown(text: str, *, table_cell: bool) -> str:
+    """Neutralize structural characters while keeping CommonMark inline spans.
+
+    Code spans are copied verbatim (nothing inside them is Markdown), except
+    for a table cell's ``|`` which is escaped as ``\\|``: the GFM table rule
+    splits and unescapes cells BEFORE inline parsing, so the span still paints
+    a bare ``|``. Outside code spans ``<`` and ``\\`` become entities so no
+    HTML tag, autolink or backslash escape can form, and a backslash-escaped
+    punctuation character is emitted as the literal character it renders.
+    """
+    out: list[str] = []
+    index = 0
+    length = len(text)
+    while index < length:
+        char = text[index]
+        if char == "`":
+            run_end = index
+            while run_end < length and text[run_end] == "`":
+                run_end += 1
+            run = run_end - index
+            cursor = run_end
+            close_end = -1
+            while cursor < length:
+                if text[cursor] != "`":
+                    cursor += 1
+                    continue
+                closer_end = cursor
+                while closer_end < length and text[closer_end] == "`":
+                    closer_end += 1
+                if closer_end - cursor == run:
+                    close_end = closer_end
+                    break
+                cursor = closer_end
+            end = close_end if close_end != -1 else run_end
+            span = text[index:end]
+            out.append(span.replace("|", "\\|") if table_cell else span)
+            index = end
+            continue
+        if char == "!" and index + 1 < length and text[index + 1] == "[":
+            # Widget text is inline-only: an image token would paint outside
+            # its table cell and empty the cell, so `![` stays literal text.
+            out.append("!" + _escaped_char("["))
+            index += 2
+            continue
+        if char == "\\" and index + 1 < length and text[index + 1] in _ASCII_PUNCTUATION:
+            out.append(_escaped_char(text[index + 1]))
+            index += 2
+            continue
+        if char == "|" and table_cell:
+            out.append("\\|")
+        elif char in "<\\":
+            out.append(_escaped_char(char))
+        else:
+            out.append(char)
+        index += 1
+    return "".join(out)
+
+
+def _escape_line_start(markdown: str) -> str:
+    """Stop text that starts a paragraph line from opening a block.
+
+    Block syntax is the only Markdown a single-line value can still reach,
+    and only at its first character: a heading, quote or list marker, a
+    thematic break, a fence or a link reference definition. A backslash
+    escape renders the character and closes the construct. Shapes that only
+    ``look`` like an opener (``#tag``, ``1.5``, a real link) stay untouched.
+    """
+    if not markdown:
+        return markdown
+    first = markdown[0]
+    if first == ">" or _HEADING_START_RE.match(markdown) or _BULLET_START_RE.match(markdown):
+        return "\\" + markdown
+    if _THEMATIC_BREAK_RE.match(markdown):
+        return "\\" + markdown
+    if first in "`~":
+        run = 1
+        while run < len(markdown) and markdown[run] == first:
+            run += 1
+        return "\\" + markdown if run >= 3 else markdown
+    if _LINK_DEFINITION_RE.match(markdown):
+        return "\\" + markdown
+    ordered = _ORDERED_MARKER_RE.match(markdown)
+    if ordered is not None:
+        end = ordered.end(1)
+        return markdown[:end] + "\\" + markdown[end:]
+    return markdown
+
+
+def _literal_text(text: str) -> str:
+    """Every non-alphanumeric character as an entity: text Markdown cannot read."""
+    return "".join(char if char.isalnum() or char == " " else _escaped_char(char) for char in text)
+
+
+def _painted_runs(tokens: Iterable[Any], depth: int = 0) -> Iterator[tuple[str, int]]:
+    """Painted text of an inline token stream with its strong-nesting depth."""
+    for token in tokens:
+        if token.type == "strong_open":
+            depth += 1
+        elif token.type == "strong_close":
+            depth -= 1
+        elif token.type in ("text", "code_inline"):
+            if token.content:
+                yield token.content, depth
+        elif token.type == "image":
+            # Rich renders an image as its emoji plus the alt text.
+            yield f"\U0001f306 {token.content or ''}", depth
+        elif token.children:
+            yield from _painted_runs(token.children, depth)
+
+
+def _visible_text(markdown: str) -> str:
+    """The text one inline-Markdown cell paints (markers and entities gone)."""
+    return "".join(text for text, _ in _painted_runs(_MARKDOWN.parseInline(markdown)))
+
+
+def _strong(value: object, *, table_cell: bool = False, suffix: str = "") -> str:
+    """``value`` (plus a structural ``suffix`` such as ``:``) in ``**...**``.
+
+    The wrapper is structural, so the label's own unbalanced markers must not
+    leak a ``**`` outside it or let the bold escape it: when the wrapped
+    Markdown does not paint exactly the label with every run bold, the label
+    is emitted as fully literal text (still bold). Balanced inline Markdown
+    keeps its spans. ``_`` and backtick spans cannot interact with a ``**``
+    delimiter, so only labels carrying ``*`` need the parse check.
+    """
+    if value is None:
+        return ""
+    text = _normalized_text(value)
+    inner = _inline_markdown(text, table_cell=table_cell) + suffix
+    wrapped = f"**{inner}**"
+    if "*" not in inner or _strong_encloses(wrapped, inner):
+        return wrapped
+    return f"**{_literal_text(text)}{suffix}**"
+
+
+def _strong_encloses(wrapped: str, inner: str) -> bool:
+    runs = list(_painted_runs(_MARKDOWN.parseInline(wrapped)))
+    if not runs or any(depth <= 0 for _, depth in runs):
+        return False
+    return "".join(text for text, _ in runs) == _visible_text(inner)
 
 
 def _highlight_label(value: object) -> TypeGuard[str]:
@@ -237,15 +415,14 @@ def _table(
     bold_labels: frozenset[str] = frozenset(),
     bold_headers: frozenset[str] = frozenset(),
 ) -> str:
-    def row(
+    def row_md(
         values: Sequence[object],
         *,
         labels: frozenset[str] = frozenset(),
         headers: frozenset[str] = frozenset(),
-    ) -> str:
+    ) -> list[str]:
         cells = []
         for index, cell in enumerate(values):
-            safe = _safe(cell)
             # Desktop coerces the first column to text, so a numeric key
             # ("1", 1) emphasises the same row in every viewer.
             if (
@@ -256,14 +433,20 @@ def _table(
                 and isinstance(cell, str)
                 and cell in headers
             ):
-                safe = f"**{safe}**"
+                safe = _strong(cell, table_cell=True)
+            else:
+                safe = _safe(cell, table_cell=True)
             cells.append(safe)
-        return "| " + " | ".join(cells) + " |"
+        return cells
 
-    heading = f"**{_safe(title)}**"
+    heading = _strong(title)
+    header_cells = row_md(columns, headers=bold_headers)
+    body_cells = [row_md(values, labels=bold_labels) for values in rows]
+    # Measure the text each cell paints, not the Markdown markers around it,
+    # so a code or bold label keeps its natural column width.
     widths = [
-        max(3, *(cell_len(str(cell)) for cell in cells if cell is not None))
-        for cells in zip(columns, *rows, strict=True)
+        max(3, *(_visible_width(cells[column]) for cells in (header_cells, *body_cells)))
+        for column in range(len(columns))
     ]
     if sum(widths) + 3 * len(columns) + 1 > _NARROW_TABLE_CELLS and rows:
         # Paragraphs and lists wrap at the available width; cells in the
@@ -272,19 +455,34 @@ def _table(
         out = [heading]
         for values in rows:
             first, *other = zip(columns, values, strict=True)
-            out.extend(["", f"**{_safe(first[0])}:** {_safe(first[1])}", ""])
-            out.extend(f"- **{_safe(label)}:** {_safe(cell)}" for label, cell in other)
+            out.extend(["", f"{_strong(first[0], suffix=':')} {_safe(first[1])}", ""])
+            out.extend(f"- {_strong(label, suffix=':')} {_safe(cell)}" for label, cell in other)
         return "\n".join(out)
     rule = "| " + " | ".join(["---"] * len(columns)) + " |"
     return "\n".join(
         [
             heading,
             "",
-            row(columns, headers=bold_headers),
+            "| " + " | ".join(header_cells) + " |",
             rule,
-            *(row(values, labels=bold_labels) for values in rows),
+            *("| " + " | ".join(cells) + " |" for cells in body_cells),
         ]
     )
+
+
+def _visible_width(markdown: str) -> int:
+    # Only these characters can change what an inline cell paints; plain text
+    # (the common case) is already its own painted width.
+    if _INLINE_MARKUP_RE.search(markdown) is None:
+        return cell_len(markdown)
+    return _painted_width(markdown)
+
+
+@lru_cache(maxsize=2048)
+def _painted_width(markdown: str) -> int:
+    # Streaming re-lowers the same settled rows on every flush; identical cell
+    # Markdown always paints the same width.
+    return cell_len(_visible_text(markdown))
 
 
 def _series(
@@ -372,9 +570,9 @@ def _validate_actions(value: dict[str, Any]) -> _Widget | None:
     if not isinstance(items, list) or not 0 < len(items) <= _MAX_ACTION_ITEMS:
         return None
     clean_items: list[dict[str, Any]] = []
-    lines = [f"**{_safe(value['title'])}**"]
+    lines = [_strong(value["title"])]
     if value.get("description"):
-        lines.extend(["", _safe(value["description"])])
+        lines.extend(["", _safe(value["description"], line_start=True)])
     lines.append("")
     for raw in items:
         if not isinstance(raw, dict):
@@ -392,7 +590,7 @@ def _validate_actions(value: dict[str, Any]) -> _Widget | None:
         entry: dict[str, Any] = {"label": raw["label"]}
         if "description" in raw:
             entry["description"] = raw["description"]
-        bullet = f"- **{_safe(raw['label'])}**"
+        bullet = f"- {_strong(raw['label'])}"
         if raw.get("description"):
             bullet += f" — {_safe(raw['description'])}"
         if has_target:
@@ -434,9 +632,9 @@ def _validate_preferences(value: dict[str, Any]) -> _Widget | None:
         return None
     clean_fields: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
-    lines = [f"**{_safe(value['title'])}**"]
+    lines = [_strong(value["title"])]
     if value.get("description"):
-        lines.extend(["", _safe(value["description"])])
+        lines.extend(["", _safe(value["description"], line_start=True)])
     lines.append("")
     for raw in fields:
         if not isinstance(raw, dict):
@@ -465,7 +663,7 @@ def _validate_preferences(value: dict[str, Any]) -> _Widget | None:
                 if not _text(raw["default"]):
                     return None
                 entry["default"] = raw["default"]
-            bullet = f"- **{_safe(label)}**"
+            bullet = f"- {_strong(label)}"
             hints: list[str] = []
             if raw.get("placeholder"):
                 hints.append(_safe(raw["placeholder"]))
@@ -513,11 +711,10 @@ def _validate_preferences(value: dict[str, Any]) -> _Widget | None:
                     if default:
                         default_note = f" (default: {', '.join(_safe(c) for c in default)})"
             rendered_options = ", ".join(_safe(option) for option in options)
-            safe_label = _safe(label)
             heading = (
-                f"**{safe_label}**"
+                _strong(label)
                 if label.rstrip().endswith(("?", ":", "!"))
-                else f"**{safe_label}:**"
+                else _strong(label, suffix=":")
             )
             lines.append(f"- {heading} {rendered_options}{default_note}")
         clean_fields.append(entry)
@@ -546,11 +743,11 @@ def _validate_computer_setup(value: dict[str, Any]) -> _Widget | None:
         "type": "computer_setup",
         "title": value["title"],
     }
-    lines = [f"**{_safe(value['title'])}**"]
+    lines = [_strong(value["title"])]
     if "description" in value:
         payload["description"] = value["description"]
         if value["description"].strip():
-            lines.extend(["", _safe(value["description"])])
+            lines.extend(["", _safe(value["description"], line_start=True)])
     lines.append("")
     if "suggestedShortcut" in value:
         chord = value["suggestedShortcut"].strip().lower()
@@ -931,7 +1128,7 @@ def _validate_timeline(value: dict[str, Any]) -> _Widget | None:
         clean_highlight = [_timeline_trim(e) for e in value["highlight"]]
         highlight_set = set(clean_highlight)
     clean_events: list[dict[str, Any]] = []
-    lines = [f"**{_safe(title)}**", ""]
+    lines = [_strong(title), ""]
     for raw in events:
         if not isinstance(raw, dict) or set(raw) - {"date", "label", "description"}:
             return None
@@ -955,10 +1152,11 @@ def _validate_timeline(value: dict[str, Any]) -> _Widget | None:
                 entry["description"] = description
         clean_events.append(entry)
         safe_label = _safe(entry["label"])
-        label_md = f"**{safe_label}**" if entry["label"] in highlight_set else safe_label
-        # The em-dash separators stay outside `_safe` so CommonMark/Rich render
-        # a real dash rather than literal `&#8212;` text.
-        bullet = f"- {_safe(entry['date'])} — {label_md}"
+        label_md = _strong(entry["label"]) if entry["label"] in highlight_set else safe_label
+        # The em-dash separators are structural, outside `_safe`, so they never
+        # travel through text normalization. The date is the content start of
+        # its bullet, where CommonMark block grammar applies again.
+        bullet = f"- {_safe(entry['date'], line_start=True)} — {label_md}"
         if "description" in entry:
             bullet += f" — {_safe(entry['description'])}"
         lines.append(bullet)
