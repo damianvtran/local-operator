@@ -82,6 +82,8 @@ RUNNER_MAX_STREAM_SECONDS = 1800.0
 HEARTBEAT_INTERVAL_S = 15.0
 GATEWAY_LEASE_RENEW_INTERVAL_S = 5.0
 DIRTY_SNAPSHOT_INTERVAL_S = 60.0
+#: Credential-lease re-poll cadence (design §4.7: every 60 s).
+CREDENTIAL_LEASE_REFRESH_INTERVAL_S = 60.0
 ROLL_DRAIN_BEFORE_DEADLINE_S = 300.0
 DEFAULT_SEGMENT_DURATION_S = 7200.0
 GRACEFUL_DRAIN_BUDGET_S = 90.0  # inside Fargate stopTimeout 120
@@ -1759,6 +1761,12 @@ class CloudRunnerSupervisor:
         self._gateway_server: Any = None
         self._relay_ready_event: asyncio.Event | None = None
         self.turn_drain_wait_s: float = max(0.0, GRACEFUL_DRAIN_BUDGET_S - 35.0)
+        # Credential leases (design §4.7). Metadata only in memory; the material
+        # lives in the daemon's secret store / auth.db / the in-memory github
+        # hook, never in a log or snapshot. `_credential_leases_disabled` latches
+        # a 404 (lease service not enabled) so the poll loop is never started.
+        self._credential_leases: dict[str, dict[str, Any]] = {}
+        self._credential_leases_disabled: bool = False
 
     # -- Helpers ------------------------------------------------------------
 
@@ -2751,6 +2759,235 @@ class CloudRunnerSupervisor:
         self.state.mirror_committed = ok
         return ok
 
+    # -- Credential leases (design §4.7) -------------------------------------
+
+    def _credential_lease_body(self) -> dict[str, Any]:
+        return {
+            "active_generation": int(self.state.active_generation),
+            "cloud_session_id": self.state.cloud_session_id,
+        }
+
+    async def _fetch_credential_leases(self) -> None:
+        """Fetch leases once the daemon is up, before the session starts/drains.
+
+        404 means the lease service is not enabled (flag off): log and skip, and
+        never start the poll loop. Any other refusal or transport error is a
+        status/exception class only — boot must not fail over credentials.
+        """
+        if self.control is None:
+            return
+        try:
+            status, payload, _ = await self.control.post(
+                "credentials", self._credential_lease_body(), timeout=20.0
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — a lease fetch must not abort boot
+            logger.warning("credential lease fetch failed: %s", type(exc).__name__)
+            return
+        if status == 404:
+            self._credential_leases_disabled = True
+            logger.info("credential leases are not enabled on this server")
+            return
+        if not (200 <= status < 300):
+            logger.warning("credential lease fetch refused (HTTP %sxx)", max(0, status) // 100)
+            return
+        if isinstance(payload, Mapping):
+            self._apply_credential_leases(payload)
+
+    async def _credential_lease_loop(self) -> None:
+        """Re-poll leases every 60 s; 401 drops everything and stops, 404 stops."""
+        if self.control is None:
+            return
+        while not self.state.supervisor_stopping and not self.state.terminal:
+            try:
+                await asyncio.sleep(CREDENTIAL_LEASE_REFRESH_INTERVAL_S)
+                if self.state.supervisor_stopping or self.state.terminal:
+                    return
+                status, payload, _ = await self.control.post(
+                    "credentials", self._credential_lease_body(), timeout=20.0
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 — transient fetch error; retry next tick
+                logger.debug("credential lease tick failed: %s", type(exc).__name__)
+                continue
+            if status == 401:
+                self._drop_all_credential_leases()
+                self._revoke_now()
+                return
+            if status == 404:
+                self._credential_leases_disabled = True
+                return
+            if 200 <= status < 300:
+                if isinstance(payload, Mapping):
+                    self._apply_credential_leases(payload)
+            elif status:
+                logger.warning(
+                    "credential lease refresh refused (HTTP %sxx)", max(0, status) // 100
+                )
+
+    def _apply_credential_leases(self, payload: Mapping[str, Any]) -> None:
+        """Apply one runner credentials response: deliver leases, drop revoked."""
+        revoked = payload.get("revoked")
+        if isinstance(revoked, list):
+            for lease_id in revoked:
+                if isinstance(lease_id, str) and lease_id:
+                    self._drop_credential_lease(lease_id)
+        leases = payload.get("leases")
+        if not isinstance(leases, list):
+            return
+        for row in leases:
+            if not isinstance(row, Mapping):
+                continue
+            try:
+                self._deliver_credential_lease(row)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 — one bad lease must not abort the rest
+                logger.warning("credential lease apply failed: %s", type(exc).__name__)
+
+    def _deliver_credential_lease(self, row: Mapping[str, Any]) -> None:
+        lease_id = str(row.get("lease_id") or "").strip()
+        key = str(row.get("key") or "").strip()
+        kind = str(row.get("kind") or "").strip()
+        if not lease_id or not key:
+            return
+        version = row.get("material_version")
+        existing = self._credential_leases.get(lease_id)
+        if (
+            existing is not None
+            and existing.get("key") == key
+            and existing.get("material_version") == version
+            and existing.get("delivered")
+        ):
+            return  # unchanged since last fetch: no store writes, no audit noise
+        # One live lease per key: drop superseded ids so revoke/cleanup cannot
+        # act on a record the server has already replaced.
+        for other_id, record in list(self._credential_leases.items()):
+            if other_id != lease_id and record.get("key") == key:
+                self._credential_leases.pop(other_id, None)
+        raw_token = row.get("access_token")
+        token = raw_token if isinstance(raw_token, str) else ""
+        expires_at = str(row.get("expires_at") or "")
+        scope = str(row.get("scope") or "")
+        delivered = False
+        if kind in ("static", "bearer", "refresh_custody") and token:
+            if key.startswith("secret:"):
+                name = key[len("secret:") :].strip()
+                if name:
+                    self._write_lease_secret(name, token)
+                    delivered = True
+            elif key.startswith("mcp:"):
+                url = key[len("mcp:") :].strip()
+                if url:
+                    self._write_lease_mcp(url, token, expires_at, scope)
+                    delivered = True
+            elif key == "github":
+                from local_operator.network.credentials import github
+
+                github.set_leased_github_token(token)
+                delivered = True
+            else:
+                logger.info("credential lease key %s is not deliverable here", key)
+        self._credential_leases[lease_id] = {
+            "key": key,
+            "kind": kind,
+            "material_version": version,
+            "expires_at": expires_at,
+            "scope": scope,
+            "label": str(row.get("label") or ""),
+            "delivered": delivered,
+        }
+
+    def _drop_credential_lease(self, lease_id: str) -> None:
+        record = self._credential_leases.pop(lease_id, None)
+        if record is None:
+            return
+        key = str(record.get("key") or "")
+        if not key:
+            return
+        if any(other.get("key") == key for other in self._credential_leases.values()):
+            return  # a newer lease for the same key is still live
+        try:
+            if key.startswith("secret:"):
+                self._delete_lease_secret(key[len("secret:") :].strip())
+            elif key.startswith("mcp:"):
+                self._delete_lease_mcp(key[len("mcp:") :].strip())
+            elif key == "github":
+                from local_operator.network.credentials import github
+
+                github.set_leased_github_token("")
+        except Exception as exc:  # noqa: BLE001 — drop is best effort, never fatal
+            logger.debug("credential lease drop failed: %s", type(exc).__name__)
+
+    def _drop_all_credential_leases(self) -> None:
+        for lease_id in list(self._credential_leases):
+            self._drop_credential_lease(lease_id)
+
+    def _write_lease_secret(self, name: str, value: str) -> None:
+        """Write NAME=value into the daemon's encrypted secret store only."""
+        from local_operator.secrets import access
+        from local_operator.secrets.errors import SecretExists
+
+        store = access.open_store(self.config_dir, create=True)
+        data = value.encode("utf-8")
+        try:
+            store.set(name, data, description="Radient Cloud credential lease")
+        except SecretExists:
+            store.update(name, data)
+
+    def _delete_lease_secret(self, name: str) -> None:
+        if not name:
+            return
+        from local_operator.secrets import keys as secret_keys
+        from local_operator.secrets.errors import SecretNotFound, SecretStoreError
+        from local_operator.secrets.store import SecretStore
+
+        # Key file directly: a delete on the runner must not try to start (or
+        # ask) a secret broker the task does not have.
+        try:
+            master_key = secret_keys.load_master_key(self.config_dir)
+        except SecretStoreError:
+            return
+        try:
+            SecretStore(master_key, base=self.config_dir).delete(name)
+        except (SecretNotFound, SecretStoreError):
+            pass
+
+    def _write_lease_mcp(self, url: str, token: str, expires_at: str, scope: str) -> None:
+        """Store a leased bearer as the `mcp-oauth` row for `identity_key=url`."""
+        from local_operator.providers.auth_store import AuthStore
+
+        store = AuthStore(db_path=self.config_dir / "auth.db", config_dir=self.config_dir)
+        try:
+            tokens: dict[str, Any] = {"access_token": token, "token_type": "Bearer"}
+            if scope:
+                tokens["scope"] = scope
+            now = time.time()
+            expires_epoch = _parse_iso_epoch(expires_at)
+            if expires_epoch is not None:
+                tokens["expires_in"] = max(1, int(expires_epoch - now))
+            store.upsert_credential(
+                "mcp-oauth",
+                {"project_id": url, "tokens": tokens, "tokens_obtained_at": now},
+            )
+        finally:
+            store.close()
+
+    def _delete_lease_mcp(self, url: str) -> None:
+        if not url:
+            return
+        from local_operator.providers.auth_store import AuthStore
+
+        store = AuthStore(db_path=self.config_dir / "auth.db", config_dir=self.config_dir)
+        try:
+            for row in store.list_credentials("mcp-oauth"):
+                if row.identity_key == url:
+                    store.delete_credential(row.id)
+        finally:
+            store.close()
+
     # -- Background duty loops ----------------------------------------------
 
     async def _heartbeat_once(self) -> None:
@@ -3178,6 +3415,12 @@ class CloudRunnerSupervisor:
             self._shared_client = None
         if self.control is not None and not self._external_control:
             await self.control.aclose()
+        # Clear held credential-lease material and its injected store rows so
+        # teardown leaves nothing live (best effort; never fatal).
+        try:
+            self._drop_all_credential_leases()
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("credential lease cleanup failed: %s", type(exc).__name__)
         # Clear in-memory credentials on exit so teardown heap holds nothing live.
         self._run_token = ""
         self._mobile_password = ""
@@ -3289,6 +3532,12 @@ class CloudRunnerSupervisor:
             # Step 7: RelayConnector with run-token refresh callback.
             await self._step7_start_relay(bootstrap)
 
+            # Step 7b: credential leases. Fetched after the daemon is up and
+            # BEFORE the session starts/drains queued commands so the first
+            # turn sees the leased material; 404 (service not enabled) never
+            # fails boot and skips the poll loop.
+            await self._fetch_credential_leases()
+
             # Step 8: create/resume local session, report ready, drain queued commands.
             dsid = await self._step8_start_session_and_drain(bootstrap)
             self.state.daemon_session_id = dsid
@@ -3297,7 +3546,8 @@ class CloudRunnerSupervisor:
                 self._install_signal_handlers()
 
             # Runtime duty tasks (15s heartbeat, 5s lease renew, 60s dirty snapshot,
-            # loopback SSE turn-end mirror, 2h segment roll / revoke watchdog).
+            # loopback SSE turn-end mirror, 2h segment roll / revoke watchdog,
+            # 60s credential lease refresh when the lease service is enabled).
             self._tasks.extend(
                 [
                     asyncio.create_task(self._heartbeat_loop(), name="rc-heartbeat"),
@@ -3307,6 +3557,12 @@ class CloudRunnerSupervisor:
                     asyncio.create_task(self._roll_watchdog_loop(), name="rc-roll-watchdog"),
                 ]
             )
+            if not self._credential_leases_disabled and self.control is not None:
+                self._tasks.append(
+                    asyncio.create_task(
+                        self._credential_lease_loop(), name="rc-credential-leases"
+                    )
+                )
             await self.state.drain_event.wait()
             code = await self._perform_drain()
             self.state.exit_code = code
@@ -3808,6 +4064,24 @@ def _parse_deadline_unix(value: Any) -> float:
             dt = dt.replace(tzinfo=_dt.timezone.utc)
         return dt.timestamp()
     return 0.0
+
+
+def _parse_iso_epoch(value: Any) -> float | None:
+    """Parse an ISO-8601 timestamp into epoch seconds, or ``None`` when unreadable."""
+    import datetime as _dt
+
+    if not isinstance(value, str) or not value.strip():
+        return None
+    raw = value.strip()
+    if raw.replace(".", "", 1).isdigit():
+        return float(raw) if float(raw) > 0 else None
+    try:
+        dt = _dt.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=_dt.timezone.utc)
+    return dt.timestamp()
 
 
 def _self_test_fd_scrub_child() -> int:

@@ -3586,6 +3586,26 @@ def apply_grant_narrowing(outcome: Any, *, client: Any, root: Path | None = None
 #: a withdrawn share or a panic is not an outage and keeps its existing copy.
 OUTAGE_REFUSALS: frozenset[str] = frozenset({"owner_offline", "owner_unreachable", "owner_busy"})
 
+#: In-process github bearer delivered by the Radient Cloud credential lease
+#: service (design §4.7; slice S2). The cloud runner sets it when a ``github``
+#: lease is applied and clears it on revoke/teardown. Heap only — never a file,
+#: never a log line — and empty means "no cloud lease on this process".
+_LEASED_GITHUB_TOKEN: str = ""
+_LEASED_GITHUB_LOCK = threading.Lock()
+
+
+def set_leased_github_token(token: str) -> None:
+    """Set (or clear with ``""``) the in-memory cloud-lease github bearer."""
+    global _LEASED_GITHUB_TOKEN
+    with _LEASED_GITHUB_LOCK:
+        _LEASED_GITHUB_TOKEN = str(token or "")
+
+
+def leased_github_token() -> str:
+    """The in-memory cloud-lease github bearer, or ``""``."""
+    with _LEASED_GITHUB_LOCK:
+        return _LEASED_GITHUB_TOKEN
+
 
 def borrowed_git_env(
     *,
@@ -3612,6 +3632,12 @@ def borrowed_git_env(
     grant cache's partition) and nothing else; see the module docstring.
     """
     try:
+        # A process holding a Radient Cloud `github` lease serves THAT bearer
+        # (the lease service is the authority for it) with the same env contract
+        # as a mesh grant: gh rides GH_TOKEN/GITHUB_TOKEN.
+        leased = leased_github_token()
+        if leased:
+            return git_env_for_token(leased), leased
         if client is None:
             client = _client_for(root)
         if client is None:
