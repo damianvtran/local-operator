@@ -440,7 +440,9 @@ async def test_list_route_remembers_head_until_an_attached_feed_then_schedules(
     monkeypatch.setattr(
         pool, "schedule_facade_prewarm", lambda ids, **kw: scheduled.append(list(ids))
     )
-    monkeypatch.setattr(pool, "note_listed_sessions", lambda ids: remembered.append(list(ids)))
+    monkeypatch.setattr(
+        pool, "note_listed_sessions", lambda ids, **kw: remembered.append(list(ids))
+    )
     state = SimpleNamespace(
         config_manager=SimpleNamespace(config_dir=tmp_path),
         desktop_sessions=pool,
@@ -479,6 +481,60 @@ async def test_list_route_remembers_head_until_an_attached_feed_then_schedules(
         )
         await list_once()
         assert scheduled and session_id in scheduled[-1]
+    finally:
+        await pool.close()
+
+
+async def test_a_partial_limit_request_does_not_shrink_the_persisted_listed_head(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The ?limit=1 attach probe must never clobber the durable listed head."""
+    monkeypatch.setattr(module, "WARM_FACADE_DELAY_S", 60.0)
+    pool = module.DesktopSessions(tmp_path)
+    ids = [await pool.create(str(tmp_path)) for _ in range(5)]
+    state = SimpleNamespace(
+        config_manager=SimpleNamespace(config_dir=tmp_path),
+        desktop_sessions=pool,
+    )
+    request = SimpleNamespace(app=SimpleNamespace(state=state))
+
+    async def list_with(limit: int) -> None:
+        await routes.list_sessions(
+            cast(Any, request),
+            limit=limit,
+            include_archived=False,
+            include_temporary=False,
+            include_peers=False,
+            scope_kind="",
+            scope_name="",
+            cursor="",
+            sort="",
+            with_counts=False,
+            workspace_rest_id=[],
+        )
+
+    try:
+        await list_with(100)
+        full = module.read_persisted_listed_facade_ids(tmp_path)
+        assert len(full) == 5 and set(full) == set(ids), "the full head was persisted"
+        remembered_head = pool._listed_ids
+        assert remembered_head == full
+
+        await list_with(1)
+        assert (
+            module.read_persisted_listed_facade_ids(tmp_path) == full
+        ), "a partial page must not shrink the persisted head"
+        assert pool._listed_ids == remembered_head, "nor the remembered head"
+
+        # The attached-feed branch schedules from the same partial page; it
+        # must not shrink the durable head either.
+        state.desktop_feed = SimpleNamespace(
+            subscribers={"sub-1": object()}, status_stamps=lambda: None
+        )
+        await list_with(100)
+        assert module.read_persisted_listed_facade_ids(tmp_path) == full
+        await list_with(1)
+        assert module.read_persisted_listed_facade_ids(tmp_path) == full
     finally:
         await pool.close()
 
@@ -950,9 +1006,13 @@ async def test_boot_arms_prewarm_from_the_persisted_list_without_a_list_request(
     app = SimpleNamespace(
         state=SimpleNamespace(config_manager=SimpleNamespace(config_dir=tmp_path), executors=None)
     )
+    store_before = module.listed_facade_ids_path(tmp_path).stat()
     try:
         armed = routes.arm_boot_listed_facade_prewarm(app)
         assert armed == 2
+        assert (
+            module.listed_facade_ids_path(tmp_path).stat().st_ino == store_before.st_ino
+        ), "boot saw an identical persisted head and skipped rewriting it"
         pool = app.state.desktop_sessions
         assert isinstance(pool, module.DesktopSessions)
         for _ in range(300):

@@ -143,6 +143,7 @@ from local_operator.server.utils.desktop_sessions import (
     SessionDeletionRefused,
     SubagentChildUnavailable,
     TemporaryRefusal,
+    WARM_FACADE_CANDIDATE_LIMIT,
     facade_of,
     move_session,
     read_persisted_listed_facade_ids,
@@ -4026,18 +4027,22 @@ async def list_sessions(
         # `is not None` would let a later bare API read warm and write cache
         # records): the remembered ids activate when the feed connects
         # (``GET /v1/desktop/events``). Whichever arrives first works.
+        # A page shorter than the bounded head (``?limit=1`` attach probe) is
+        # only a prefix: it warms its own row but never shrinks the durable
+        # listed head the next boot prewarms from.
+        complete_head = limit >= WARM_FACADE_CANDIDATE_LIMIT
         if engine is not None and bool(engine.subscribers):
             schedule_prewarm = getattr(pool, "schedule_facade_prewarm", None)
             if callable(schedule_prewarm) and candidates:
-                schedule_prewarm(candidates)
+                schedule_prewarm(candidates, complete=complete_head)
             else:
                 remember_listed = getattr(pool, "note_listed_sessions", None)
                 if callable(remember_listed) and not candidates:
-                    remember_listed(candidates)
+                    remember_listed(candidates, complete=complete_head)
         else:
             remember_listed = getattr(pool, "note_listed_sessions", None)
             if callable(remember_listed):
-                remember_listed(candidates)
+                remember_listed(candidates, complete=complete_head)
     return Response(content=encoded, media_type="application/json")
 
 

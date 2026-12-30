@@ -16353,7 +16353,7 @@ class DesktopSessions:
         self._prewarm_focus_ids.discard(session_id)
         self._prewarm_candidates = [sid for sid in self._prewarm_candidates if sid != session_id]
 
-    def note_listed_sessions(self, session_ids: Sequence[str]) -> None:
+    def note_listed_sessions(self, session_ids: Sequence[str], *, complete: bool = True) -> None:
         """Remember the sidebar head's local ids for a later prewarm.
 
         Called by the list route when no desktop feed is attached yet (a bare
@@ -16362,6 +16362,11 @@ class DesktopSessions:
         nobody has opened. :meth:`activate_listed_facade_prewarm` consumes the
         remembered ids the moment a desktop feed subscribes — whichever of the
         list or the feed arrives first, the head is warmed once both exist.
+
+        ``complete`` is False for a PARTIAL page (``limit`` below the bounded
+        head size, e.g. the ``?limit=1`` daemon attach probe): a partial page
+        is only a prefix, so it may fill an empty/smaller remembered head but
+        never shrinks or overwrites a larger one.
         """
         if self._closed:
             return
@@ -16374,26 +16379,44 @@ class DesktopSessions:
             clean.append(raw)
             if len(clean) >= WARM_FACADE_CANDIDATE_LIMIT:
                 break
-        self._listed_ids = tuple(clean)
-        self._remember_listed_facade_ids(clean)
+        if complete or len(clean) > len(self._listed_ids):
+            self._listed_ids = tuple(clean)
+        self._remember_listed_facade_ids(clean, complete=complete)
 
     def seed_listed_facade_prewarm(self, session_ids: Sequence[str]) -> None:
         """Arm the sidebar-head prewarm at boot from the persisted ids.
 
-        The daemon reload path: :meth:`note_listed_sessions` sanitizes and
-        persists the loaded ids, then :meth:`activate_listed_facade_prewarm`
-        queues them without waiting for a list or event feed to arrive.
+        The daemon reload path: :meth:`note_listed_sessions` sanitizes the
+        loaded ids (an identical already-persisted file is not rewritten), then
+        :meth:`activate_listed_facade_prewarm` queues them without waiting for
+        a list or event feed to arrive.
         """
         if self._closed or self.retiring_probe():
             return
+        self._persisted_listed_ids = read_persisted_listed_facade_ids(self.root)
         self.note_listed_sessions(session_ids)
         self.activate_listed_facade_prewarm()
 
-    def _remember_listed_facade_ids(self, session_ids: Sequence[str]) -> None:
-        """Persist the last listed head ids (ids only, existing sessions only)."""
+    def _remember_listed_facade_ids(
+        self, session_ids: Sequence[str], *, complete: bool = True
+    ) -> None:
+        """Persist the last listed head ids (ids only, existing sessions only).
+
+        A partial page never shrinks a larger persisted head. Unchanged polls
+        short-circuit before any directory stat or file I/O.
+        """
+        raw = tuple(session_ids)
+        if raw == self._persisted_listed_ids:
+            return
         sessions_dir = self.root / "sessions"
-        existing = tuple(sid for sid in session_ids if (sessions_dir / sid).is_dir())
+        existing = tuple(sid for sid in raw if (sessions_dir / sid).is_dir())
+        if self._persisted_listed_ids is None:
+            # First remember in this pool: treat what is already on disk as the
+            # baseline so a boot-seeded head is not rewritten byte-for-byte.
+            self._persisted_listed_ids = read_persisted_listed_facade_ids(self.root)
         if existing == self._persisted_listed_ids:
+            return
+        if not complete and len(existing) <= len(self._persisted_listed_ids):
             return
         _write_persisted_listed_facade_ids(self.root, existing)
         self._persisted_listed_ids = existing
@@ -16412,6 +16435,7 @@ class DesktopSessions:
         delay_s: float | None = None,
         focus: bool = False,
         reason: str | None = None,
+        complete: bool = True,
     ) -> None:
         """Queue bounded AHEAD-OF-TIME cold facade builds for likely next opens.
 
@@ -16454,8 +16478,9 @@ class DesktopSessions:
         else:
             # The sidebar head is the likeliest next open across a daemon
             # reload too, so remember the bounded ids (ids only) under the
-            # config dir for the next boot's prewarm.
-            self._remember_listed_facade_ids(listed)
+            # config dir for the next boot's prewarm. A partial page is only
+            # a prefix and never shrinks a larger persisted head.
+            self._remember_listed_facade_ids(listed, complete=complete)
             # Keep already-queued focus candidates ahead of the fresh list head
             # so sidebar poll churn cannot displace a just-clicked/just-left
             # session before its rebuild runs.
