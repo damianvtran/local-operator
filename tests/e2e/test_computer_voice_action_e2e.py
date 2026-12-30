@@ -24,6 +24,7 @@ from typing import Any
 
 import pytest
 
+from local_operator.analytics import recorder
 from local_operator.computer_use.backend import ComputerHostClient
 from local_operator.computer_use.policy import ComputerPolicyStore
 from local_operator.computer_use.session import ComputerSession
@@ -67,6 +68,16 @@ async def test_computer_audio_reaches_app_before_background_response(
     token = secrets.token_hex(32)
     monkeypatch.setenv("LOCAL_OPERATOR_DESKTOP_TOKEN", token)
     _write_config(root, hosting="test", model_name="mock")
+
+    # The server normally keeps both daemons for the life of the process.
+    # Each case has its own disposable root. Avoid retaining its inbox or
+    # recording synthetic turns, and restore any existing recorder on exit.
+    monkeypatch.setattr(
+        "local_operator.notifications.items.warm_shared_project_registry", lambda root: None
+    )
+    silent = recorder.AnalyticsRecorder()
+    silent.close()
+    monkeypatch.setattr(recorder, "_recorder", silent)
 
     def no_launch(*args: Any, **kwargs: Any) -> None:
         pytest.fail("a lost fixture must never launch the host companion")
