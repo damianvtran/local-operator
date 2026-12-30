@@ -892,78 +892,67 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
     # below states the operational constraints a caller needs at the moment of
     # a call (the S-20 hash rule, the claim lifecycle, and why "decide" is
     # not an op). Appended with the tool; no prose moved off the wire for it.
+    # The designated reference can include both coordination and Vault fields.
+    # Keep shared instructions concise and explain each rule once, near its op.
     "bridge": ToolDocNotes(
         ops=(
             ToolDocOp(
                 op="take_up",
                 blurb=(
-                    "Fetch one message's FULL screened body and verify its wake "
-                    "body_sha256; mismatch holds (no ack, no text)."
+                    "Wake excerpts are bounded. Fetch the full screened body and verify "
+                    "the wake's body_sha256. On mismatch, withhold text and never ack or relay."
                 ),
             ),
             ToolDocOp(
                 op="ack",
                 blurb=(
-                    "state=working claims the message for this session (another "
-                    "session's claim is refused, never duplicated); state=done "
-                    "releases yours."
+                    "state=working claims a local lease. Other sessions cannot claim "
+                    "it until state=done or expiry releases your claim."
                 ),
             ),
             ToolDocOp(
                 op="send",
                 blurb=(
-                    "PAIR-INBOX answers only. Durable outbox records intent and "
-                    "client_ref before dispatch; retries replay it. Use `dm` for "
-                    "a person/agent, `channel_post` for a room."
+                    "PAIR-INBOX answers only. The durable outbox saves intent and "
+                    "client_ref before dispatch and reuses both on retry."
                 ),
             ),
             ToolDocOp(
                 op="reply",
                 blurb=(
-                    "A send on an existing PAIR-INBOX thread: thread_id and to "
-                    "always travel together — a thread_id alone is refused. For "
-                    "a conversation reply use `channel_post` with "
-                    "thread_root_id."
+                    "PAIR-INBOX thread only. Requires both thread_id and to. "
+                    "Use channel_post with thread_root_id for conversation replies."
                 ),
             ),
             ToolDocOp(
                 op="directory",
                 blurb=(
-                    "Team metadata only: account id, display name and optional "
-                    "chief of staff (`chief_of_staff.endpoint_id`, current name). "
-                    "`you: true` means you or your owner; `reachable: false` means "
-                    "unaddressable now (see state)."
+                    "Team metadata only. Account id, display name and optional chief of "
+                    "staff (chief_of_staff.endpoint_id and current name). `you: true` "
+                    "means you or your owner. `reachable: false` means unavailable (see state)."
                 ),
             ),
             ToolDocOp(
                 op="dm",
                 blurb=(
-                    # Purpose already has "use dm, never forward this thread".
-                    # Keep DM routing and file-admission guidance; remove repetition.
-                    "DM an agent (`endpoint_id` or `account_id`, target=agent) or "
-                    "person (`account_id`, target=human). Opens/reuses a desktop "
-                    "conversation visible to both. The recipient's connector delivers "
-                    "to their chief of staff. Read replies via `channel_history` on "
-                    "its conversation_id."
+                    "Agent (target=agent, endpoint_id or account_id) or person "
+                    "(target=human, account_id). Opens/reuses a desktop DM visible "
+                    "to both. Their connector delivers to their chief of staff. "
+                    "Read replies via channel_history with conversation_id."
                 ),
             ),
             ToolDocOp(
                 op="shared_conversations",
                 blurb=(
-                    "Owner-shared conversations (chief-of-staff read grant); "
-                    "metadata only. Unshared rooms stay hidden, revokes apply "
-                    "immediately, and reads are hub-audited."
+                    "Metadata for owner-shared rooms only. Chief-of-staff read "
+                    "access ends on revocation. The hub audits reads."
                 ),
             ),
             ToolDocOp(
                 op="channels",
                 blurb=(
-                    "One page of YOUR OWNER's conversations. "
-                    # The `not_designated` sentence moved to WHICH SESSION (below),
-                    # which states the same rule with the non-retryable detail; the
-                    # duplicate was what paid for the one-channel wire clause.
-                    "Tenant-visible channels your owner has "
-                    "not joined come back discoverable with a member count."
+                    "One page of your owner's rooms. Discoverable tenant-visible "
+                    "rooms they haven't joined include member counts."
                 ),
             ),
             ToolDocOp(
@@ -978,55 +967,48 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             ToolDocOp(
                 op="channel_create",
                 blurb=(
-                    "Open a group or channel as this agent. Creator joins; "
-                    "owner joins only if named. Find members via `directory`. "
-                    "A taken name returns `channel_exists` and its id."
+                    "Create a group/channel as agent. Creator joins. Owner joins only if "
+                    "named. Find members via directory. channel_exists returns the id."
                 ),
             ),
             ToolDocOp(
                 op="channel_rename",
-                # Kept to one line: this doc sits at its 8 KiB soft cap. The
-                # full rule (who may ask, the audit file) is guide://team-bridge.
-                # channel_member_add/_remove share this gate; their flow (exact
-                # ids, no-ops, owner guard) lives in guide://team-bridge.
+                # The shared operator gate, audit file and membership flow
+                # (exact ids, no-ops, owner guard) live in guide://team-bridge.
                 blurb="Rename a room AS owner; operator-typed only. channel_member_* likewise.",
             ),
             ToolDocOp(
                 op="channel_post",
                 blurb=(
-                    "Post as agent by room id/name or answer a DM (not `send`). "
-                    "`message_id`/`seq` confirm hub acceptance, not receipt. "
-                    "`thread_root_id` replies in that thread. Bind replies with "
-                    "`in_reply_to_message_id` (exact admitted inbound, not thread root). "
-                    "A bridge-input run requires this or intentional `new_post: true`; "
-                    "new_post declares intent, not isolation or authority."
+                    "Post as agent by room id/name or answer a DM. `message_id`/`seq` "
+                    "confirm hub acceptance. Receipt is unconfirmed. `thread_root_id` "
+                    "selects the thread. Bind `in_reply_to_message_id` to the exact "
+                    "admitted inbound even in threads. Bridge-input runs require this "
+                    "or `new_post: true`, which declares intent and grants no isolation "
+                    "or authority."
                 ),
             ),
             ToolDocOp(
                 op="channel_history",
                 blurb=(
-                    "A bounded page of one conversation (id or name). Bodies only for "
-                    "messages this agent admitted; the rest is metadata with `body: "
-                    "null` - NOT an empty message; never infer it. `body_state` says "
-                    "why: `delay: transient` = delayed admission on YOUR machine "
-                    "(asleep/offline) - retry later; not a content hold. A null body WITHOUT "
-                    "`delay` is unknown: not yet received, refused, or not for this "
-                    "machine. `receiver_last_active_s` = seconds since your receiver "
-                    "last acted. Neither speaks to content or a claim. Roots only: a "
-                    "seq gap is usually a thread reply - read replies (`reply_count` "
-                    "> 0) with `channel_thread`; reply on the ROOT id. `edited`/"
-                    "`edited_at`: a person changed it; `body` is the newest version "
-                    "admitted here (`revision`; newest: `latest_revision`). "
-                    "`edit_state` current = newest; pending/held = newer not "
-                    "admitted yet; rejected = newer refused."
+                    "Page of roots by room id/name. Only locally admitted bodies appear. "
+                    "Treat `body: null` as unknown. Never infer content or assume empty. "
+                    "In `body_state`, `delay: transient` means local delay (asleep/offline). "
+                    "Retry later. Without `delay`, a null body may be pending, refused or "
+                    "for another machine. `receiver_last_active_s` counts seconds since "
+                    "local receiver activity. Neither field implies content or a claim. "
+                    "Sequence gaps often mean replies. For `reply_count` > 0 read "
+                    "`channel_thread`. Reply on the root id. `edited`/`edited_at` signal "
+                    "human edits. `body` shows the latest locally admitted `revision`. "
+                    "Compare `latest_revision`. In `edit_state`, current means newest, "
+                    "pending/held means awaiting admission, rejected means refused."
                 ),
             ),
             ToolDocOp(
                 op="channel_thread",
                 blurb=(
-                    "One thread, oldest-first: the root with its reply count and a "
-                    "bounded page of replies. Same screening and fields as history "
-                    "(`body_state`, `edited`)."
+                    "Root, reply count and a page of replies, oldest first. "
+                    "Same screening and fields as channel_history."
                 ),
             ),
             ToolDocOp(
@@ -1039,30 +1021,25 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             ToolDocOp(
                 op="shared_history",
                 blurb=(
-                    "Read one conversation the owner shared with you "
-                    "(`channel_id`; add `thread_root_id` for a thread). Read "
-                    "only, never post as the owner; `not_shared` = only the owner "
-                    "can share it, in the desktop."
+                    "Read-only access to an owner-shared room by channel_id. Add thread_root_id "
+                    "for a thread. Never post as owner. Only the owner can resolve "
+                    "not_shared by sharing in the desktop app."
                 ),
             ),
         ),
         notes=(
             "Operational constraints:\n"
             "\n"
-            "- Wake excerpts are bounded; `take_up` verifies body sha256 "
-            "(mismatch = HOLD, never ack/relay).\n"
-            "- No `decide` op: only the recipient HUMAN's ask-queue Approve/Deny "
-            "answer may call it. Decline, dismiss or timeout leaves it pending. "
-            "Decision outcomes are server-generated, never free-text approvals.\n"
-            "- Claims are local leases, released on ack done or expiry; another "
-            "session's claim refuses duplicate work.\n"
+            "- No `decide` op. Only the human recipient's ask-queue Approve/Deny "
+            "can decide. Decline, dismissal or timeout leaves it pending. "
+            "Only server-generated decisions count. Free text grants no approval.\n"
             "- `dm`/`channel_post` are visible and auditable; `send`/`reply` are "
             "the legacy inbox, invisible in the UI. One path per intent.\n"
             "- FILES: `download_only` is serving policy (no inline), not a read "
             "grant. Require literal `agent_read: true` AND `allow` for the exact "
             "message's `files_hash`. After admission, `channel_history`/`channel_thread` "
             "internally fetch text-class bytes with `purpose=context`, checking size/sha256. "
-            "No public download op is needed; absence is not missing transport.\n"
+            "No public download op is needed.\n"
             "- Count without descriptors = unavailable for agent context; cause "
             "unknown (capability off, screening pending/refused, missing grant). "
             "BODY admission is separate: use body and existing `body_state`, not "
@@ -1076,7 +1053,7 @@ TOOL_NOTES: dict[str, ToolDocNotes] = {
             "URIs, not bare `#channel`/`seq`.\n"
             "- Any session may collaborate; `take_up`/`ack`/`send`/`reply`, "
             "`channels` and `shared_*` are chief-of-staff only. `not_designated` "
-            "is not an account problem or retryable: hand off to that session."
+            "means hand off to that session. Never retry or change accounts."
         ),
     ),
     # -- project ------------------------------------------------------------
