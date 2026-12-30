@@ -842,6 +842,106 @@ async def test_checkpoints_view_missing_journal_is_ready_empty(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_checkpoint_burst_shares_only_the_cold_probe(tmp_path, monkeypatch):
+    """Disconnecting the first reader must leave the other readers' probe running."""
+    from local_operator.session import open_io
+
+    write_rows(tmp_path, [user("u1", 1.0), assistant("a1", 1.1)])
+    refreshed(tmp_path)
+    ti._reset_for_tests()  # Cold process, valid publication, no companion.
+    read = ti._read_raw
+    release = threading.Event()
+    entered = asyncio.Event()
+    joined = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    reads = []
+    offload = open_io.offload_coalesced
+    requests = 0
+
+    def blocking_read(*args):
+        reads.append(threading.get_ident())
+        loop.call_soon_threadsafe(entered.set)
+        if len(reads) == 3:  # Also release if three independent decodes started.
+            loop.call_soon_threadsafe(joined.set)
+        assert release.wait(10)
+        return read(*args)
+
+    async def observe_join(*args, **kwargs):
+        nonlocal requests
+        requests += 1
+        if requests == 3:
+            joined.set()
+        return await offload(*args, **kwargs)
+
+    monkeypatch.setattr(ti, "_read_raw", blocking_read)
+    monkeypatch.setattr(open_io, "offload_coalesced", observe_join)
+    leader = asyncio.create_task(ti.checkpoints_view(tmp_path, SID))
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        peers = [asyncio.create_task(ti.checkpoints_view(tmp_path, SID)) for _ in range(2)]
+        await asyncio.wait_for(joined.wait(), 5)
+        leader.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await leader
+    finally:
+        release.set()
+    first, second = await asyncio.gather(*peers)
+    assert len(reads) == 1 and reads[0] != threading.get_ident()
+    assert first == second and first["index"]["state"] == "ready"
+    first["checkpoints"][1]["naming"]["state"] = "changed"
+    assert second["checkpoints"][1]["naming"]["state"] == "pending"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["append", "replace", "naming", "other_root"])
+async def test_checkpoint_probe_never_hides_a_concurrent_write(tmp_path, monkeypatch, change):
+    """A later reader must not join a decode pinned to older journal or head bytes."""
+    write_rows(tmp_path, [user("u1", 1.0), assistant("a1", 1.1)])
+    refreshed(tmp_path)
+    ti._reset_for_tests()
+    read = ti._read_raw
+    entered, release = threading.Event(), threading.Event()
+
+    def saved_bytes(*args):
+        result = read(*args)
+        if not entered.is_set():
+            entered.set()
+            assert release.wait(10)
+        return result
+
+    monkeypatch.setattr(ti, "_read_raw", saved_bytes)
+    old = asyncio.create_task(ti.checkpoints_view(tmp_path, SID))
+    try:
+        assert await asyncio.to_thread(entered.wait, 5)
+        if change == "append":
+            write_rows(tmp_path, [user("u2", 2.0)])
+        elif change == "other_root":
+            tmp_path = tmp_path / "other"
+            write_rows(tmp_path, [user("u2", 1.0), assistant("a2", 1.1)])
+            refreshed(tmp_path)
+        elif change == "replace":
+            path = journal_path(tmp_path)
+            st = path.stat()
+            replacement = path.with_suffix(".replacement")
+            replacement.write_bytes(path.read_bytes().replace(b"u1", b"u2"))
+            os.utime(replacement, ns=(st.st_atime_ns, st.st_mtime_ns))
+            os.replace(replacement, path)
+        else:
+            assert ti.patch_naming(tmp_path, SID, {"u1": {"name": "New", "summary": "Done."}})
+        fresh = await asyncio.wait_for(ti.checkpoints_view(tmp_path, SID, wait_s=5), 5)
+    finally:
+        release.set()
+        await old
+    # A late decoder must not repopulate the resident cache with superseded bytes.
+    for view in (fresh, await ti.checkpoints_view(tmp_path, SID)):
+        assert view["index"]["state"] == "ready"
+        if change == "naming":
+            assert view["checkpoints"][1]["naming"]["name"] == "New"
+        else:
+            assert "u2" in [row["id"] for row in view["checkpoints"]]
+
+
+@pytest.mark.asyncio
 async def test_checkpoints_view_builds_the_manifest_off_the_event_loop(tmp_path, monkeypatch):
     write_rows(tmp_path, [user("u1", 1.0), assistant("a1", 1.1)])
     index = refreshed(tmp_path)
