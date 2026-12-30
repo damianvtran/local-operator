@@ -275,7 +275,9 @@ def test_mcp_oauth_refresh_custody_candidate_when_client_registration_present(tm
     assert "client" not in c.material
     assert c.for_publish(custody=False) == (KIND_BEARER, c.material)
     # Custody is an explicit per-key opt-in; the full payload lives apart.
-    kind, material = c.for_publish(custody=True)
+    published = c.for_publish(custody=True)
+    assert published is not None
+    kind, material = published
     assert kind == KIND_REFRESH_CUSTODY
     assert material is c.custody_material
     assert material["refresh_token"] == "rt-2"
@@ -609,7 +611,9 @@ def test_mcp_oauth_refresh_without_access_token_is_custody_only(tmp_path: Path):
     assert c.kind == KIND_BEARER
     assert c.material == {}
     assert c.for_publish(custody=False) is None
-    kind, material = c.for_publish(custody=True)
+    published = c.for_publish(custody=True)
+    assert published is not None
+    kind, material = published
     assert kind == KIND_REFRESH_CUSTODY
     assert material["refresh_token"] == "rt-only"
 
@@ -1057,14 +1061,17 @@ def test_cli_revoke_and_revoke_all_dispatch(monkeypatch: pytest.MonkeyPatch, cap
         _cli_args(cloud_credentials_command="revoke", lease_id="cl_rev_1")
     )
     assert rc == 0
-    assert ("revoke", "cl_rev_1") in (
-        _FakeCliCloudClient.instance.calls if _FakeCliCloudClient.instance else []
-    )
+    instance = _FakeCliCloudClient.instance
+    assert instance is not None
+    assert ("revoke", "cl_rev_1") in instance.calls
     assert "action=revoked" in capsys.readouterr().out
 
     rc = cloud_credentials_command(_cli_args(cloud_credentials_command="revoke-all"))
     assert rc == 0
-    assert ("revoke_all", None) in _FakeCliCloudClient.instance.calls
+    # Each command builds its own client, so re-read the latest instance.
+    instance_all = _FakeCliCloudClient.instance
+    assert instance_all is not None
+    assert ("revoke_all", None) in instance_all.calls
     assert "action=revoked_all" in capsys.readouterr().out
 
 
