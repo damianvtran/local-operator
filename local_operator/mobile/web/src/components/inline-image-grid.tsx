@@ -19,6 +19,7 @@ import { inlineImageUrl } from "../api";
 import type { ImageGrid } from "../inline-ui-parts";
 import { messageRuntime } from "../store";
 import { cn } from "../lib/cn";
+import { InlineMarkdown, inlinePlainText } from "./markdown";
 import { useModalLayer } from "./ui/use-modal-layer";
 
 // Static class names only so Tailwind's source scanner emits every branch
@@ -47,7 +48,11 @@ function GridTile({
 	onOpen: (index: number, element: HTMLElement) => void;
 }) {
 	const [state, setState] = useState<"loading" | "loaded" | "error">("loading");
-	const caption = item.label ?? imageBasename(item.src);
+	const captionSource = item.label ?? imageBasename(item.src);
+	// The visible caption paints inline Markdown like transcript text; the
+	// attributes that name or describe the tile (aria-label, alt, title) are
+	// plain text with the markers stripped.
+	const caption = inlinePlainText(captionSource);
 	const url = inlineImageUrl(sessionId, item.src);
 	return (
 		<figure className="m-0 flex min-w-0 flex-col gap-1" data-image-tile={index}>
@@ -90,7 +95,7 @@ function GridTile({
 				title={caption}
 				className="line-clamp-2 min-w-0 break-words text-meta leading-snug text-ink-muted"
 			>
-				<bdi dir="auto">{caption}</bdi>
+				<bdi dir="auto"><InlineMarkdown text={captionSource} /></bdi>
 			</figcaption>
 		</figure>
 	);
@@ -121,9 +126,9 @@ export function InlineImageGrid({
 	);
 
 	return (
-		<section className="@container min-w-0" data-inline-image-grid="" data-columns={value.columns} aria-label={value.title}>
+		<section className="@container min-w-0" data-inline-image-grid="" data-columns={value.columns} aria-label={inlinePlainText(value.title)}>
 			<h3 className="mb-2 mt-0 min-w-0 text-body-sm font-medium text-ink">
-				<bdi dir="auto">{value.title}</bdi>
+				<bdi dir="auto"><InlineMarkdown text={value.title} /></bdi>
 			</h3>
 			<div
 				className={GRID_CLASSES[value.columns] ?? GRID_CLASSES[2]}
@@ -169,7 +174,9 @@ function ImageGridLightbox({
 	returnFocusRef: React.RefObject<HTMLElement | null>;
 }) {
 	const current = images[index];
-	const label = current.label ?? imageBasename(current.src);
+	const labelSource = current.label ?? imageBasename(current.src);
+	// Dialog name and image alt are plain text; the painted caption is inline Markdown.
+	const label = inlinePlainText(labelSource);
 	const { dialogRef, closeRef } = useModalLayer({ open: true, onClose, returnFocusRef });
 	const hasMany = images.length > 1;
 	return createPortal(
@@ -208,7 +215,7 @@ function ImageGridLightbox({
 				onClick={(e) => e.stopPropagation()}
 			>
 				<div className="min-w-0 flex-1">
-					<p className="m-0 line-clamp-2 text-body-sm"><bdi dir="auto">{label}</bdi></p>
+					<p className="m-0 line-clamp-2 text-body-sm"><bdi dir="auto"><InlineMarkdown text={labelSource} /></bdi></p>
 					{hasMany ? (
 						<p className="m-0 text-meta text-white/75 tabular-nums" aria-live="polite">
 							{messageRuntime.t("relay.chart.position", { index: String(index + 1), count: String(images.length) })}

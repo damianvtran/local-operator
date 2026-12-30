@@ -11,6 +11,8 @@
  * (`chart-geometry.test.ts`) instead of through rendered SVG.
  */
 
+import { inlineRuns, inlineTokens, type InlineRun } from "./inline-markdown";
+
 /** Narrow/wide breakpoint on the chart's own content width (spec §1). */
 export const NARROW_BELOW = 520;
 
@@ -229,17 +231,50 @@ export function pieShareText(locale: string, fraction: number): string {
 
 // ---- x labels ----------------------------------------------------------------
 
-/** Axis text is the part before the first ` · ` (`Nov 24 · rollout` → `Nov 24`). */
+/** Width of rendered text at the chart label font. `style`, when passed, is
+ * the inline-Markdown run the text paints in, so a measurer can pick the bold
+ * or monospace face; a plain-text caller (tick numbers) omits it. */
+export type Measure = (text: string, style?: InlineRun) => number;
+
+/** Rendered width of styled label runs — the painted glyphs, never markers. */
+export function runsWidth(runs: readonly InlineRun[], measure: Measure): number {
+	return runs.reduce((total, run) => total + measure(run.text, run), 0);
+}
+
+/** Rendered plain text of runs (what the label paints, markers stripped). */
+const runsText = (runs: readonly InlineRun[]) => runs.map((run) => run.text).join("");
+
+/**
+ * Axis text is the part before the first ` · ` (`Nov 24 · rollout` → `Nov 24`).
+ * The separator is prose, so a ` · ` inside an inline span (`` `a · b` ``) is
+ * content, not an annotation split.
+ */
 export function axisLabel(label: string): string {
 	const cut = label.indexOf(" · ");
-	return cut === -1 ? label : label.slice(0, cut);
+	if (cut === -1) return label;
+	for (const token of inlineTokens(label)) {
+		if (token.kind !== "text") continue;
+		const at = token.text.indexOf(" · ");
+		if (at !== -1) return label.slice(0, token.start + at);
+	}
+	return label;
 }
 
 /**
- * One drawn x label. `x` is where the renderer puts the text with
- * `text-anchor = anchor`; `left`/`right` is its measured box at that anchor.
+ * One drawn x label. `runs` are the painted runs (a truncated label ends in an
+ * `…` run), `text` their rendered plain text. `x` is where the renderer puts
+ * the label with `text-anchor = anchor`; `left`/`right` is its measured box at
+ * that anchor.
  */
-export type ShownLabel = { index: number; text: string; anchor: "start" | "middle" | "end"; x: number; left: number; right: number };
+export type ShownLabel = {
+	index: number;
+	runs: readonly InlineRun[];
+	text: string;
+	anchor: "start" | "middle" | "end";
+	x: number;
+	left: number;
+	right: number;
+};
 
 /** Minimum clear space between two shown x-label boxes (X2). */
 export const LABEL_GAP = 4;
@@ -254,6 +289,12 @@ export const LABEL_GAP = 4;
  * with centred boxes only, so a start-anchored `Oct 25` ran into the next
  * label (QA Q1); this one checks every adjacent shown pair.
  *
+ * Labels are inline-Markdown source: each is cut at the ` · ` annotation and
+ * parsed into painted runs FIRST, and every width below is the rendered text
+ * (markers stripped, run styles measured) — so `**Nov 24**` occupies exactly
+ * the box its bold glyphs paint and a truncated label can never expose a
+ * stray backtick (truncation drops painted glyphs, not source characters).
+ *
  * - Stride: start at k = ceil((maxLabelW + 12) / slot); show 0, k, 2k… and
  *   always the last (dropping the one before it when they collide); if any
  *   adjacent pair is closer than LABEL_GAP, or a box leaves the bounds, try
@@ -267,27 +308,29 @@ export const LABEL_GAP = 4;
  * label length and n ≤ 32, provided the first and last anchors leave room for
  * two one-glyph truncations.
  *
+ * @param labels    the payload's label source for each category (inline Markdown)
  * @param positions the x of each category's mark, in px
  * @param measure   text width in px at the label font — pass the renderer's
- *                  own measurer so the boxes here are the boxes on screen
+ *                  own measurer so the boxes here are the boxes on screen; it
+ *                  receives each run's style so bold/code advance is real
  * @param bounds    the horizontal extent labels must stay inside (the SVG)
  */
 export function thinLabels(
 	labels: readonly string[],
 	positions: readonly number[],
 	slot: number,
-	measure: (text: string) => number,
+	measure: Measure,
 	edgeAnchored: boolean,
 	bounds: readonly [number, number] = [-Infinity, Infinity],
 ): ShownLabel[] {
 	const n = labels.length;
 	if (n === 0) return [];
 	const [lo, hi] = bounds;
-	const texts = labels.map(axisLabel);
-	const widths = texts.map(measure);
+	const runs = labels.map((label) => inlineRuns(axisLabel(label)));
+	const widths = runs.map((labelRuns) => runsWidth(labelRuns, measure));
 	const anchorOf = (i: number): ShownLabel["anchor"] =>
 		!edgeAnchored || n === 1 ? "middle" : i === 0 ? "start" : i === n - 1 ? "end" : "middle";
-	const place = (i: number, text: string, w: number): ShownLabel => {
+	const place = (i: number, labelRuns: readonly InlineRun[], w: number): ShownLabel => {
 		const anchor = anchorOf(i);
 		let x = positions[i];
 		let left = anchor === "start" ? x : anchor === "end" ? x - w : x - w / 2;
@@ -297,17 +340,17 @@ export function thinLabels(
 			left += shift;
 			x += shift;
 		}
-		return { index: i, text, anchor, x, left, right: left + w };
+		return { index: i, runs: labelRuns, text: runsText(labelRuns), anchor, x, left, right: left + w };
 	};
 	/** The label at `i`, truncated to at most `budget` px, placed at its anchor. */
 	const fitTo = (i: number, budget: number): ShownLabel => {
-		const cut = truncate(texts[i], widths[i], budget, measure);
-		return place(i, cut, cut === texts[i] ? widths[i] : measure(cut));
+		const cut = truncateRuns(runs[i], budget, measure);
+		return place(i, cut, runsWidth(cut, measure));
 	};
-	const whole = (i: number) => place(i, texts[i], widths[i]);
+	const whole = (i: number) => place(i, runs[i], widths[i]);
 	const clear = (a: ShownLabel, b: ShownLabel) => b.left - a.right >= LABEL_GAP - 1e-6;
 	const inside = (label: ShownLabel) => label.left >= lo - 0.5 && label.right <= hi + 0.5;
-	const withinBounds = (i: number) => (w: number) => inside(place(i, "", w));
+	const withinBounds = (i: number) => (w: number) => inside(place(i, [], w));
 
 	if (n === 1) return [fitTo(0, widthWhere(widths[0], withinBounds(0)))];
 
@@ -324,17 +367,17 @@ export function thinLabels(
 
 	// Only the two ends are left. Keep the first whole (within the bounds) and
 	// give the last whatever room remains: "the space it actually has".
-	const lastMin = minimalWidth(texts[n - 1], widths[n - 1], measure);
+	const lastMin = minimalWidth(runs[n - 1], widths[n - 1], measure);
 	let first = fitTo(0, widthWhere(widths[0], withinBounds(0)));
 	const lastFits = (w: number) => {
-		const box = place(n - 1, "", w);
+		const box = place(n - 1, [], w);
 		return box.left - first.right >= LABEL_GAP && inside(box);
 	};
 	let room = widthWhere(widths[n - 1], lastFits);
 	if (room < lastMin) {
 		// Not even `X…` fits beside a whole first label: the first yields.
-		const lastBox = place(n - 1, "", lastMin);
-		first = fitTo(0, widthWhere(widths[0], (w) => withinBounds(0)(w) && lastBox.left - place(0, "", w).right >= LABEL_GAP));
+		const lastBox = place(n - 1, [], lastMin);
+		first = fitTo(0, widthWhere(widths[0], (w) => withinBounds(0)(w) && lastBox.left - place(0, [], w).right >= LABEL_GAP));
 		room = lastMin;
 	}
 	return [first, fitTo(n - 1, room)];
@@ -353,32 +396,56 @@ function widthWhere(max: number, ok: (w: number) => boolean): number {
 }
 
 /** Narrowest truncation of a label: its first glyph and `…` (or itself). */
-function minimalWidth(text: string, width: number, measure: (text: string) => number): number {
-	const chars = Array.from(text);
-	if (chars.length <= 1) return width;
-	return Math.min(width, measure(`${chars[0]}…`));
+function minimalWidth(runs: readonly InlineRun[], width: number, measure: Measure): number {
+	const first = runs[0];
+	const chars = Array.from(runsText(runs));
+	if (!first || chars.length <= 1) return width;
+	return Math.min(width, measure(`${chars[0]}…`, first));
 }
 
 /**
- * Truncate to `budget` px with a trailing ellipsis (binary search on length).
- * A budget too small for any glyph yields a bare `…`, never the whole text:
- * returning the full label there was how an over-long label overlapped.
+ * Truncate styled label runs to `budget` px with a trailing ellipsis. Runs are
+ * the RENDERED label (markers already stripped), so truncation drops painted
+ * glyphs and can never split inline syntax or expose a stray backtick — and
+ * each kept glyph carries its own bold/code style into the new `…`-terminated
+ * run list. A budget too small for any glyph yields a bare `…`, never the
+ * whole label: returning the full label there was how an over-long label
+ * overlapped.
  */
-export function truncate(text: string, width: number, budget: number, measure: (text: string) => number): string {
-	if (width <= budget) return text;
-	const chars = Array.from(text);
+export function truncateRuns(runs: readonly InlineRun[], budget: number, measure: Measure): InlineRun[] {
+	if (runsWidth(runs, measure) <= budget) return [...runs];
+	const glyphs: { ch: string; style: InlineRun }[] = [];
+	for (const run of runs) {
+		const style = { ...run };
+		for (const ch of Array.from(run.text)) glyphs.push({ ch, style });
+	}
+	const prefix = (count: number): InlineRun[] => {
+		const out: InlineRun[] = [];
+		for (let i = 0; i < count; i++) {
+			const { ch, style } = glyphs[i];
+			const last = out[out.length - 1];
+			const same = last && last.code === style.code && last.bold === style.bold
+				&& last.em === style.em && last.del === style.del;
+			if (same) last.text += ch;
+			else out.push({ ...style, text: ch });
+		}
+		return out;
+	};
+	const ellipsis = measure("…");
 	let lo = 0;
-	let hi = chars.length;
+	let hi = glyphs.length;
 	while (lo < hi) {
 		const mid = Math.ceil((lo + hi) / 2);
-		if (measure(`${chars.slice(0, mid).join("")}…`) <= budget) lo = mid;
+		if (runsWidth(prefix(mid), measure) + ellipsis <= budget) lo = mid;
 		else hi = mid - 1;
 	}
-	return `${chars.slice(0, lo).join("")}…`;
+	return lo > 0 ? [...prefix(lo), { text: "…" }] : [{ text: "…" }];
 }
 
-/** Fallback text width when no canvas is available: 6.6 px per 12px char. */
-export const estimateWidth = (text: string) => Array.from(text).length * 6.6;
+/** Fallback text width when no canvas is available: 6.6 px per 12px char,
+ * with the semibold (+3%) and monospace (+9%) advance a styled run paints. */
+export const estimateWidth = (text: string, style?: InlineRun) =>
+	Array.from(text).length * 6.6 * (style?.bold ? 1.03 : 1) * (style?.code ? 1.09 : 1);
 
 // ---- donut -------------------------------------------------------------------
 

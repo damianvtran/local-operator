@@ -15,8 +15,10 @@ import {
 	type KeyboardEvent, type PointerEvent, type ReactNode,
 	useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState,
 } from "react";
-import { estimateWidth, stepIndex } from "../lib/chart-geometry";
+import { type Measure, estimateWidth, stepIndex } from "../lib/chart-geometry";
+import type { InlineRun } from "../lib/inline-markdown";
 import { messageRuntime } from "../store";
+import { InlineMarkdown, inlinePlainText } from "./markdown";
 
 /** Column-major mark address: c = category/slice/column, s = series/row. */
 export type Mark = { c: number; s: number };
@@ -97,19 +99,46 @@ function measuringContext(): CanvasRenderingContext2D | null {
 	return sharedContext;
 }
 
-/** Builds a cached measurer for one font; the estimate when there is no canvas. */
-export function textMeasurer(font: string | null, context: CanvasRenderingContext2D | null = measuringContext()) {
+/** Builds a cached measurer for one font; the estimate when there is no canvas.
+ *
+ * The returned measurer takes the RENDERED text plus, optionally, the inline-
+ * Markdown run it paints in: strong runs measure in the semibold (600) face
+ * and code runs in the monospace family, so marked-up chart labels are sized
+ * by the glyphs the browser actually draws — markers are never measured and
+ * bold/code runs are never under-measured into a clipped gutter. */
+export function textMeasurer(font: string | null, context: CanvasRenderingContext2D | null = measuringContext(), monoFamily?: string | null): Measure {
 	const cache = new Map<string, number>();
-	return (text: string) => {
-		let w = cache.get(text);
+	// The shorthand is "<weight> 12px <family>": swap the leading weight token
+	// or the family tail, keeping the probe's size and face.
+	const face = (weight: string | null, family: string | null) => {
+		if (!font) return null;
+		const parts = font.split(" ");
+		const w = weight ?? parts[0];
+		const size = parts[1] ?? "12px";
+		const rest = family ?? parts.slice(2).join(" ");
+		return `${w} ${size} ${rest || "sans-serif"}`;
+	};
+	const boldFont = face(HIGHLIGHT_WEIGHT, null);
+	const monoFont = face(null, monoFamily || "monospace");
+	const monoBoldFont = face(HIGHLIGHT_WEIGHT, monoFamily || "monospace");
+	return (text: string, style?: InlineRun) => {
+		const selected = !style
+			? font
+			: style.code
+				? (style.bold ? monoBoldFont : monoFont)
+				: style.bold ? boldFont : font;
+		const key = `${selected ?? ""}\u0000${text}`;
+		let w = cache.get(key);
 		if (w === undefined) {
 			let measured: number | undefined;
-			if (font && context?.measureText) {
-				context.font = font;
+			if (selected && context?.measureText) {
+				context.font = selected;
 				measured = context.measureText(text)?.width;
 			}
-			w = measured !== undefined && Number.isFinite(measured) && (measured > 0 || text === "") ? measured : estimateWidth(text);
-			cache.set(text, w);
+			w = measured !== undefined && Number.isFinite(measured) && (measured > 0 || text === "")
+				? measured
+				: estimateWidth(text, style);
+			cache.set(key, w);
 		}
 		return w;
 	};
@@ -135,6 +164,7 @@ export function textMeasurer(font: string | null, context: CanvasRenderingContex
  */
 export function useMeasure(ref: React.RefObject<HTMLElement | null>, width: number, weight?: string) {
 	const [font, setFont] = useState<string | null>(null);
+	const [monoFamily, setMono] = useState<string | null>(null);
 	const [fontsVersion, setFontsVersion] = useState(0);
 	useLayoutEffect(() => {
 		const node = ref.current;
@@ -142,6 +172,9 @@ export function useMeasure(ref: React.RefObject<HTMLElement | null>, width: numb
 		const style = getComputedStyle(node);
 		const next = `${style.fontWeight || "400"} 12px ${style.fontFamily || "sans-serif"}`;
 		setFont((prev) => (prev === next ? prev : next));
+		// Code runs paint in the app's monospace token (font-mono → --font-mono).
+		const mono = style.getPropertyValue?.("--font-mono")?.trim() || "monospace";
+		setMono((prev) => (prev === mono ? prev : mono));
 	}, [ref, width, fontsVersion]);
 	useEffect(() => {
 		const fonts = typeof document === "undefined" ? undefined : document.fonts;
@@ -155,7 +188,7 @@ export function useMeasure(ref: React.RefObject<HTMLElement | null>, width: numb
 	const face = weight && font ? font.replace(/^\S+/, weight) : font;
 	// A new measurer per font (and per fonts-ready pass) drops widths cached
 	// against the fallback face.
-	return useMemo(() => textMeasurer(face), [face, fontsVersion]);
+	return useMemo(() => textMeasurer(face, undefined, monoFamily), [face, monoFamily, fontsVersion]);
 }
 
 export type DataTable = {
@@ -211,10 +244,12 @@ export function ChartBlock({ title, table, toggleLabel, children }: {
 	}, [open, width, table]);
 	// Name the emphasised rows AND columns in the description the chart root
 	// points at, so a screen-reader user hears which items a `highlight` or
-	// `highlightColumns` payload singled out.
+	// `highlightColumns` payload singled out. Highlight matching stays exact
+	// raw-string matching; this sentence is a plain-text a11y name, so inline
+	// Markdown markers are stripped (the author's source stays in the payload).
 	const emphasised = table.rows.filter((row) => row.highlight)
-		.map((row) => row.label ?? row.cells.join(", "));
-	const emphasisedColumns = table.columns.filter((_, i) => table.highlightColumns?.[i]);
+		.map((row) => row.label !== undefined ? inlinePlainText(row.label) : row.cells.map(inlinePlainText).join(", "));
+	const emphasisedColumns = table.columns.filter((_, i) => table.highlightColumns?.[i]).map(inlinePlainText);
 	const emphasisedText = table.caption ?? [...emphasised, ...emphasisedColumns].join(", ");
 	const hasCorner = table.rows.some((row) => row.label !== undefined);
 	// Timeline (corner Date + Event/Details) gets fixed shares so long Details
@@ -229,7 +264,7 @@ export function ChartBlock({ title, table, toggleLabel, children }: {
 		// border or fill: the chart sits on the message ground (spec §1), so the
 		// desktop's translucent window ground shows through on the relay too.
 		<section className="my-4 min-w-0 text-ink">
-			<div id={titleId} className="text-start text-body-sm font-medium wrap-anywhere"><bdi>{title}</bdi></div>
+			<div id={titleId} className="text-start text-body-sm font-medium wrap-anywhere"><bdi><InlineMarkdown text={title} /></bdi></div>
 			<div ref={ref} className="mt-1 min-w-0">{width > 0 && children({ width, titleId, tableId })}</div>
 			<button type="button" aria-expanded={open} aria-controls={tableId} onClick={() => setOpen(!open)}
 				className="mt-3 inline-flex min-h-11 items-center gap-1 rounded-sm text-meta text-ink-muted focus-visible:outline-accent">
@@ -248,20 +283,20 @@ export function ChartBlock({ title, table, toggleLabel, children }: {
 					{textColWidths && <colgroup>{textColWidths.map((w, i) => <col key={i} className={w} />)}</colgroup>}
 					<thead className="text-ink-muted">
 						<tr className="h-7">
-							{hasCorner && <th scope="col" className={`px-2 ${table.textColumns ? "py-1.5 align-top " : ""}text-start font-medium wrap-anywhere`}><bdi>{table.corner ?? ""}</bdi></th>}
+							{hasCorner && <th scope="col" className={`px-2 ${table.textColumns ? "py-1.5 align-top " : ""}text-start font-medium wrap-anywhere`}><bdi><InlineMarkdown text={table.corner ?? ""} /></bdi></th>}
 							{table.columns.map((column, i) => <th key={i} scope="col" data-highlighted={table.highlightColumns?.[i] ? "" : undefined}
-								className={`px-2 ${table.textColumns ? "py-1.5 align-top text-start" : "text-end"} wrap-anywhere ${table.highlightColumns?.[i] ? "font-semibold text-ink" : "font-medium"}`}><bdi>{column}</bdi></th>)}
+								className={`px-2 ${table.textColumns ? "py-1.5 align-top text-start" : "text-end"} wrap-anywhere ${table.highlightColumns?.[i] ? "font-semibold text-ink" : "font-medium"}`}><bdi><InlineMarkdown text={column} /></bdi></th>)}
 						</tr>
 					</thead>
 					<tbody>
 						{table.rows.map((row, i) => (
 							<tr key={i} data-highlighted={row.highlight ? "" : undefined}
 								className={`h-7 border-t border-hairline ${row.highlight ? "font-semibold" : ""}`}>
-								{row.label !== undefined && <th scope="row" className={`px-2 ${table.textColumns ? "py-1.5 align-top " : ""}text-start wrap-anywhere ${row.highlight ? "font-semibold text-ink" : "font-normal text-ink-muted"}`}><bdi>{row.label}</bdi></th>}
+								{row.label !== undefined && <th scope="row" className={`px-2 ${table.textColumns ? "py-1.5 align-top " : ""}text-start wrap-anywhere ${row.highlight ? "font-semibold text-ink" : "font-normal text-ink-muted"}`}><bdi><InlineMarkdown text={row.label} /></bdi></th>}
 								{row.cells.map((cell, j) => <td key={j} data-highlighted={row.highlight ? "" : undefined}
 									className={table.textColumns
 										? `px-2 py-1.5 align-top text-start wrap-anywhere ${row.highlight ? "font-semibold" : "font-normal"}`
-										: `px-2 text-end tabular-nums whitespace-nowrap ${row.highlight ? "font-semibold" : ""}`}><bdi>{cell}</bdi></td>)}
+										: `px-2 text-end tabular-nums whitespace-nowrap ${row.highlight ? "font-semibold" : ""}`}><bdi><InlineMarkdown text={cell} /></bdi></td>)}
 							</tr>
 						))}
 					</tbody>
@@ -276,7 +311,7 @@ function TipLine({ row }: { row: TipRow }) {
 	return (
 		<div className="flex items-center gap-2" data-highlighted={row.highlight ? "" : undefined}>
 			{row.swatch && <span aria-hidden="true" className={`size-2 shrink-0 rounded-[2px] ${row.swatch}`} />}
-			{row.label && <span className={`min-w-0 truncate ${row.highlight ? "font-semibold text-ink" : "text-ink-muted"}`}><bdi>{row.label}</bdi></span>}
+			{row.label && <span className={`min-w-0 truncate ${row.highlight ? "font-semibold text-ink" : "text-ink-muted"}`}><bdi><InlineMarkdown text={row.label} /></bdi></span>}
 			<span className="ms-auto font-semibold whitespace-nowrap text-ink tabular-nums"><bdi>{row.value}</bdi></span>
 		</div>
 	);
@@ -326,7 +361,7 @@ function Tooltip({ tip, anchor, width, limit }: { tip: Tip; anchor: Anchor; widt
 	return (
 		<div ref={ref} data-chart-tooltip="" aria-hidden="true"
 			className="pointer-events-none absolute top-0 left-0 z-10 max-w-64 min-w-24 rounded-sm bg-elevated px-2 py-1 text-meta text-ink shadow-overlay">
-			{tip.heading && <div className="text-ink-muted wrap-anywhere"><bdi>{tip.heading}</bdi></div>}
+			{tip.heading && <div className="text-ink-muted wrap-anywhere"><bdi><InlineMarkdown text={tip.heading} /></bdi></div>}
 			{tip.rows.map((row, i) => <TipLine key={i} row={row} />)}
 			{tip.notes?.map((note, i) => <div key={i} className="text-ink-muted"><bdi>{note}</bdi></div>)}
 		</div>
@@ -535,7 +570,7 @@ export function ChartSurface(props: SurfaceProps) {
 	const shown = active && valid(active) ? tip(active) : null;
 	return (
 		<div ref={root} role="group" tabIndex={0} aria-roledescription={messageRuntime.t("relay.chart.role")}
-			aria-label={title} aria-describedby={tableId} onKeyDown={onKeyDown} onFocus={onFocus} onBlur={onBlur}
+			aria-label={inlinePlainText(title)} aria-describedby={tableId} onKeyDown={onKeyDown} onFocus={onFocus} onBlur={onBlur}
 			dir="ltr" style={{ direction: "ltr" }} className="relative rounded-sm text-meta outline-offset-4">
 			{header}
 			<div className="relative" style={{ touchAction: "pan-y" }}
@@ -553,13 +588,15 @@ export function ChartSurface(props: SurfaceProps) {
 	);
 }
 
-/** Legend/unit row, 16px tall, 8px above the plot (spec §1 block rhythm). */
-export function HeaderRow({ start, end, children }: { start?: ReactNode; end?: ReactNode; children?: ReactNode }) {
+/** Legend/unit row, 16px tall, 8px above the plot (spec §1 block rhythm).
+ * `start`/`end` are author axis text (units, scatter x/y labels), painted as
+ * inline Markdown like every other widget label. */
+export function HeaderRow({ start, end, children }: { start?: string; end?: string; children?: ReactNode }) {
 	return (
 		<div className="mb-2 flex min-h-4 flex-wrap items-center gap-x-3 gap-y-1 text-meta leading-4 text-ink-muted">
-			{start && <span className="min-w-0 truncate"><bdi>{start}</bdi></span>}
+			{start && <span className="min-w-0 truncate"><bdi><InlineMarkdown text={start} /></bdi></span>}
 			{children}
-			{end && <span className="ms-auto min-w-0 truncate"><bdi>{end}</bdi></span>}
+			{end && <span className="ms-auto min-w-0 truncate"><bdi><InlineMarkdown text={end} /></bdi></span>}
 		</div>
 	);
 }
@@ -580,7 +617,7 @@ export function LegendItem({ swatch, stroke, label, dashed, active, highlighted,
 			{dashed
 				? <svg aria-hidden="true" width={12} height={2} className="shrink-0 overflow-visible"><line x1={0} x2={12} y1={1} y2={1} strokeWidth={2} strokeDasharray="4 2" className={stroke} /></svg>
 				: <span aria-hidden="true" className={`size-2.5 shrink-0 rounded-[2px] ${swatch}`} />}
-			<span className={`truncate text-ink ${highlighted ? HIGHLIGHT_LABEL : ""}`}><bdi>{label}</bdi></span>
+			<span className={`truncate text-ink ${highlighted ? HIGHLIGHT_LABEL : ""}`}><bdi><InlineMarkdown text={label} /></bdi></span>
 		</span>
 	);
 }

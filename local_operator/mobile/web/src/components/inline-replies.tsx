@@ -5,6 +5,7 @@ import { cn } from "../lib/cn";
 import { messageRuntime } from "../store";
 import { Chip } from "./ui/chip";
 import { Sheet } from "./ui/sheet";
+import { InlineMarkdown, inlinePlainText } from "./markdown";
 
 // A reprojected part is a new JS object. Keep answers on the semantic slot,
 // not on DOM mounts, and never carry them into a replacement question.
@@ -18,14 +19,16 @@ type Target = { key: string; index: number; mode: "text" | "prompt" | "review" }
 type SheetState = { values: Values; sent?: number };
 
 function formatReply(card: Extract<ReplyCard, { type: "preferences" }>, values: Values) {
-	// The composer previews precisely the visible answers, in field order.
+	// The composer previews precisely the visible answers, in field order, as
+	// plain text: the labels the user saw (markers stripped) so the draft reads
+	// the way the card did.
 	const lines: string[] = [];
 	card.fields.forEach((field, i) => {
 		const raw = values[i];
 		const value = Array.isArray(raw) ? raw.map(item => item.trim()).join(", ") : raw?.trim();
-		if (value) lines.push(`- ${field.label.trim()}: ${value}`);
+		if (value) lines.push(`- ${inlinePlainText(field.label).trim()}: ${value}`);
 	});
-	return lines.length ? `${card.title.trim()}:\n${lines.join("\n")}` : "";
+	return lines.length ? `${inlinePlainText(card.title).trim()}:\n${lines.join("\n")}` : "";
 }
 
 function useReplies(blocked: boolean) {
@@ -79,7 +82,7 @@ function useReplies(blocked: boolean) {
 		return {
 			target: active,
 			title: messageRuntime.t("relay.composer.inline_reply.replying_to", {
-				label: isolate(field?.label ?? item?.label ?? source.title),
+				label: isolate(inlinePlainText(field?.label ?? item?.label ?? source.title)),
 			}),
 			placeholder: field?.kind === "text" ? field.placeholder || messageRuntime.t("relay.composer.inline_reply.optional") : undefined,
 			text: mode === "review" ? formatted : String(values[index] ?? prompt),
@@ -161,11 +164,11 @@ function Field({ source, field, index, value, disabled }: {
 	if (field.kind === "text") return <button type="button" disabled={disabled}
 		onClick={() => model?.stage({ key: source, mode: "text", index })}
 		className="flex min-h-11 w-full items-center gap-2 rounded-sm border border-control bg-sunken px-2 py-1.5 text-start active:bg-elevated focus-visible:outline-accent">
-		<bdi className="font-medium">{field.label}</bdi>
+		<bdi className="font-medium"><InlineMarkdown text={field.label} /></bdi>
 		<bdi className="min-w-0 flex-1 text-end text-ink-muted">{value || messageRuntime.t("relay.composer.inline_reply.optional")}</bdi>
 		<span aria-hidden className="text-accent">✎</span>
 	</button>;
-	return <fieldset className="min-w-0" role={multi ? "group" : "radiogroup"} aria-label={field.label}
+	return <fieldset className="min-w-0" role={multi ? "group" : "radiogroup"} aria-label={inlinePlainText(field.label)}
 		onKeyDown={multi || disabled ? undefined : event => {
 			if (event.target !== document.activeElement || !(event.target instanceof HTMLButtonElement) ||
 				event.nativeEvent.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
@@ -182,7 +185,7 @@ function Field({ source, field, index, value, disabled }: {
 			model?.write(source, index, field.options[next]);
 			radios[next].focus();
 		}}>
-		<legend className="mb-1.5 max-w-full font-medium"><bdi>{field.label}</bdi>{" "}
+		<legend className="mb-1.5 max-w-full font-medium"><bdi><InlineMarkdown text={field.label} /></bdi>{" "}
 			<span className="text-meta font-normal text-ink-muted">{multi ? messageRuntime.t("relay.asks.card.choose_any") : messageRuntime.t("relay.composer.inline_reply.choose_one")}</span>
 		</legend>
 		<div className="flex flex-wrap gap-1.5">
@@ -195,7 +198,7 @@ function Field({ source, field, index, value, disabled }: {
 						model?.write(source, index, multi
 							? selected ? picked.filter(item => item !== option) : [...picked, option]
 							: selected ? "" : option);
-					}}><bdi>{option}</bdi></Choice>;
+					}}><bdi><InlineMarkdown text={option} /></bdi></Choice>;
 			})}
 		</div>
 	</fieldset>;
@@ -216,14 +219,14 @@ export function ReplyPanel({ source, card }: { source: string; card: ReplyCard }
 				if (!collapsed && active?.key === source) model?.reply?.close();
 				setCollapsed(!collapsed);
 			}}>
-			<bdi id={titleId} className="min-w-0 flex-1 text-body font-medium">{card.title}</bdi>
+			<bdi id={titleId} className="min-w-0 flex-1 text-body font-medium"><InlineMarkdown text={card.title} /></bdi>
 			{sent ? <span className="text-meta text-accent">{messageRuntime.t("relay.composer.inline_reply.sent")}</span> : null}
 			<span aria-hidden className="text-ink-muted">{collapsed ? "▾" : "▴"}</span>
 		</button>
 		{!collapsed && <>
-			{card.description && <bdi className="text-ink-muted">{card.description}</bdi>}
+			{card.description && <bdi className="text-ink-muted"><InlineMarkdown text={card.description} /></bdi>}
 			{card.type === "actions" ? card.items.map((item, index) => {
-				const label = <><bdi>{item.label}</bdi>{item.description && <bdi className="block text-meta text-ink-muted">{item.description}</bdi>}</>;
+				const label = <><bdi><InlineMarkdown text={item.label} /></bdi>{item.description && <bdi className="block text-meta text-ink-muted"><InlineMarkdown text={item.description} /></bdi>}</>;
 				if ("target" in item) return <div key={index} className="text-ink-muted">{label}{" "}· {messageRuntime.t("relay.composer.inline_reply.desktop")}</div>;
 				return <Choice kind="prompt" key={index} index={index} disabled={disabled || sent}
 					selected={sheet?.sent === index || (active?.key === source && active.index === index)}

@@ -18,6 +18,7 @@ import { cn } from "../lib/cn";
 import { type ChecklistMarker, useChecklistItem } from "../checklist";
 import { messageRuntime } from "../store";
 import { isolateTechnicalRuns } from "../lib/bidi";
+import { inlinePlainText, inlineTokens, type InlineRun } from "../lib/inline-markdown";
 import { diagramKey, shouldDrawDiagram } from "../lib/diagram-fence";
 import { DiagramBlock } from "./diagram-block";
 import { AskIdChip } from "./ask-id";
@@ -31,14 +32,42 @@ import { allowsReveal, revealText, settleReveals } from "../lib/stream-reveal";
 /* ------------------------------------------------------------------ */
 
 /**
- * Inline parsing is a longest-match-first token walk. Order matters: code
- * spans first (nothing nests inside them), then links, then bold, then
- * strike, then italic. The image alternative sits last on purpose: it is the
- * only branch that can match at a leading `!`, so it wins `![alt](src)` at
- * that index without shifting the capture-group numbers of branches 1–8.
+ * Inline Markdown for compact UI positions (inline-ui widgets, captions,
+ * header cells) rendered with the transcript's own inline renderer — the
+ * tokens, classes and safe-href rules are literally the prose ones. Inline
+ * spans only: block constructs stay literal text because these strings are
+ * labels, not documents.
  */
-const INLINE_RE =
-	/(`[^`]+`)|\[([^\]]+)\]\(([^)\s]+)\)|\*\*([^*]+)\*\*|__([^_]+)__|~~([^~]+)~~|\*([^*\n]+)\*|_([^_\n]+)_|!\[([^\]]*)\]\(([^)\s]+)\)/g;
+export const InlineMarkdown = memo(function InlineMarkdown({ text }: { text: string }) {
+	return <>{renderInline(text)}</>;
+});
+
+/**
+ * Inline Markdown runs inside an SVG `<text>`. HTML tags paint nothing in SVG
+ * (see the scatter callouts), so each styled run is a `<tspan>` carrying the
+ * same utility tokens the prose renderer uses: `font-semibold` (strong),
+ * `font-mono` (code — no background chip in SVG), `italic` (em),
+ * `line-through fill-ink-muted` (del). Plain runs stay bare text nodes so an
+ * unstyled label's DOM is unchanged. A link paints its visible label only:
+ * an SVG chart label is not a navigable target on this surface (safe links
+ * render as `<a>` where the surface is HTML).
+ */
+export function InlineSvgRuns({ runs }: { runs: readonly InlineRun[] }) {
+	return <>{runs.map((run, index) => {
+		const className = [
+			run.bold && "font-semibold",
+			run.code && "font-mono",
+			run.em && "italic",
+			run.del && "line-through fill-ink-muted",
+		].filter(Boolean).join(" ");
+		return className
+			? <tspan key={index} className={className}>{run.text}</tspan>
+			: <Fragment key={index}>{run.text}</Fragment>;
+	})}</>;
+}
+
+export { inlinePlainText, inlineRuns } from "../lib/inline-markdown";
+export type { InlineRun } from "../lib/inline-markdown";
 
 type ProseReveal = { node: HTMLSpanElement | null; settled: boolean; attach: (node: HTMLSpanElement | null) => void };
 type ProsePart = { start: number; reveal?: ProseReveal };
@@ -143,7 +172,6 @@ function renderInline(
 	sessionChips = false,
 ): ReactNode[] {
 	const out: ReactNode[] = [];
-	let last = 0;
 	const prose = (start: number, end: number, isolate: boolean) => {
 		const raw = text.slice(start, end);
 		const value = isolate ? isolateTechnicalRuns(raw) : raw;
@@ -173,17 +201,22 @@ function renderInline(
 			return <Prose key={`p${start + at}`} text={piece} from={local} />;
 		});
 	};
-	for (const m of text.matchAll(INLINE_RE)) {
-		const idx = m.index ?? 0;
-		if (idx > last) {
+	/* One tokenizer (lib/inline-markdown) feeds every renderer: this HTML walk,
+	   the SVG run renderer and label measurement. */
+	const tokens = inlineTokens(text);
+	for (const [i, token] of tokens.entries()) {
+		if (token.kind === "text") {
 			/* Plain prose: paths and URLs get an isolate so an RTL paragraph cannot
-			   detach their leading "/" or trailing punctuation (QA Q-6). */
-			out.push(prose(last, idx, true));
+			   detach their leading "/" or trailing punctuation (QA Q-6). A gap
+			   between matches is isolated; the trailing run is the paragraph tail
+			   and stays verbatim, as the original tail pass did. */
+			out.push(prose(token.start, token.start + token.text.length, i < tokens.length - 1));
+			continue;
 		}
-		const [full, code, linkText, href, bold1, bold2, strike, italic1, italic2, imgAlt, imgSrc] = m;
+		const idx = token.start;
 		const ref = from !== undefined && idx >= from ? revealText : undefined;
-		if (code !== undefined) {
-			const inner = code.slice(1, -1);
+		if (token.kind === "code") {
+			const inner = token.text;
 			/* ONE ID AND NOTHING ELSE, the desktop's rule: a span that also holds a
 			   command stays a code span, because the reader was shown a command. */
 			if (askChips && isAskId(inner)) out.push(<AskIdChip key={idx} id={inner} />);
@@ -196,29 +229,30 @@ function renderInline(
 					{inner}
 				</code>,
 			);
-		} else if (imgSrc !== undefined) {
+		} else if (token.kind === "image") {
 			/* Phone web has no local-file-by-path route: remote http(s) images link
 			   out like ordinary links, while local paths show their caption text
 			   (never a broken <img>, and never the literal leading `!`). `alt`
 			   begins at `![` + 2 in the source string, so `prose` keeps reveal
 			   offsets and optional ask chips on that exact span. */
-			const alt = imgAlt ?? "";
-			if (/^https?:\/\//i.test(imgSrc)) {
+			const alt = token.alt;
+			if (/^https?:\/\//i.test(token.src)) {
 				out.push(
 					<a
 						key={idx} ref={ref}
-						href={imgSrc}
+						href={token.src}
 						target="_blank"
 						rel="noopener noreferrer"
 						className="text-info underline underline-offset-2"
 					>
-						{alt || imgSrc || "image"}
+						{alt || token.src || "image"}
 					</a>,
 				);
 			} else if (alt) {
 				out.push(prose(idx + 2, idx + 2 + alt.length, true));
 			}
-		} else if (linkText !== undefined && href !== undefined) {
+		} else if (token.kind === "link") {
+			const { text: linkText, href } = token;
 			const sessionId = sessionChips ? parseSessionHref(href) : null;
 			if (sessionId !== null) {
 				out.push(
@@ -248,19 +282,19 @@ function renderInline(
 				/* Unsafe scheme: render the visible text, drop the target. */
 				out.push(<span key={idx} ref={ref}>{linkText}</span>);
 			}
-		} else if (bold1 !== undefined || bold2 !== undefined) {
+		} else if (token.kind === "strong") {
 			out.push(
 				<strong key={idx} ref={ref} className="font-semibold">
-					{renderInline(bold1 ?? bold2 ?? "", undefined, askChips, sessionChips)}
+					{renderInline(token.text, undefined, askChips, sessionChips)}
 				</strong>,
 			);
-		} else if (strike !== undefined) {
+		} else if (token.kind === "del") {
 			out.push(
 				<s key={idx} ref={ref} className="text-ink-muted">
-					{strike}
+					{token.text}
 				</s>,
 			);
-		} else if (italic1 !== undefined || italic2 !== undefined) {
+		} else {
 			/* CHIPS INSIDE EMPHASIS, BUT NOTHING ELSE CHANGES when chips are off:
 			   parsing the italic body recursively turned backticks and links inside
 			   `*...*` into code/links for every Markdown consumer, which is a
@@ -268,16 +302,12 @@ function renderInline(
 			out.push(
 				<em key={idx} ref={ref}>
 					{askChips || sessionChips
-						? renderInline(italic1 ?? italic2 ?? "", undefined, askChips, sessionChips)
-						: (italic1 ?? italic2)}
+						? renderInline(token.text, undefined, askChips, sessionChips)
+						: token.text}
 				</em>,
 			);
-		} else {
-			out.push(full);
 		}
-		last = idx + full.length;
 	}
-	if (last < text.length) out.push(prose(last, text.length, false));
 	return out;
 }
 
@@ -502,12 +532,10 @@ function tableContext(): CanvasRenderingContext2D | null {
 	return tableProbe;
 }
 
-/** A cell's VISIBLE text: inline-markdown markers are syntax, not content. */
+/** A cell's VISIBLE text: inline-markdown markers are syntax, not content —
+ * the same rendered text every other surface paints for that source. */
 export function markdownTableText(cell: string): string {
-	return cell
-		.replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
-		.replace(/[*_~`]/g, "")
-		.trim();
+	return inlinePlainText(cell).trim();
 }
 
 /**

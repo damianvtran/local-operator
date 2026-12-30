@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
 	PERCENT_TICKS, alignedTicks, axisLabel, donutDiameter, estimateWidth, exactValue, foldSlices, niceTicks,
-	plotHeight, relaxLabels, stepIndex, thinLabels, tickFormatter, tickTarget, valueDomain, withUnit,
+	plotHeight, relaxLabels, runsWidth, stepIndex, thinLabels, tickFormatter, tickTarget, truncateRuns, valueDomain, withUnit,
 } from "./chart-geometry";
+import { inlinePlainText, inlineRuns } from "./inline-markdown";
 
 describe("sizing (spec §1)", () => {
 	it("derives the plot height from the measured width", () => {
@@ -260,6 +261,56 @@ describe("donut fold (spec §3)", () => {
 		const sorted = [...ys].sort((a, b) => a - b);
 		for (let i = 1; i < sorted.length; i++) expect(sorted[i] - sorted[i - 1]).toBeGreaterThanOrEqual(18);
 		expect(Math.max(...ys)).toBeLessThanOrEqual(216);
+	});
+});
+
+
+describe("inline markdown labels (chart-geometry)", () => {
+	it("strips markers and measures each styled run with its own face", () => {
+		const seen: { text: string; bold?: boolean; code?: boolean }[] = [];
+		const measure = (text: string, style?: { bold?: boolean; code?: boolean }) => {
+			seen.push({ text, ...style });
+			return Array.from(text).length * 7 * (style?.bold ? 1.1 : 1) * (style?.code ? 1.2 : 1);
+		};
+		const runs = inlineRuns("**Bold** and `code`");
+		expect(runs).toEqual([
+			{ text: "Bold", bold: true },
+			{ text: " and " },
+			{ text: "code", code: true },
+		]);
+		expect(runsWidth(runs, measure)).toBeCloseTo(4 * 7 * 1.1 + 5 * 7 + 4 * 7 * 1.2);
+		expect(seen.map((s) => s.text)).toEqual(["Bold", " and ", "code"]);
+		expect(seen[0].bold).toBe(true);
+		expect(seen[2].code).toBe(true);
+		expect(inlinePlainText("**Bold** and `code`")).toBe("Bold and code");
+	});
+	it("truncates painted runs to the budget without splitting markup", () => {
+		const measure = (text: string, style?: { bold?: boolean; code?: boolean }) =>
+			Array.from(text).length * 10 * (style?.bold ? 1.5 : 1) * (style?.code ? 1.25 : 1);
+		const runs = inlineRuns("**abcdefghij** `klmnop`");
+		const cut = truncateRuns(runs, 55, measure);
+		expect(cut[0]).toMatchObject({ bold: true, text: "abc" });
+		expect(cut.at(-1)!.text).toBe("…");
+		expect(runsWidth(cut, measure)).toBeLessThanOrEqual(55);
+		expect(cut.some((r) => r.text.includes("`") || r.text.includes("*"))).toBe(false);
+		expect(truncateRuns(runs, 1, measure)).toEqual([{ text: "…" }]);
+		expect(truncateRuns(runs, 1000, measure)).toEqual(runs);
+	});
+	it("never cuts the ` · ` annotation inside an inline span", () => {
+		expect(axisLabel("`a · b`")).toBe("`a · b`");
+		expect(axisLabel("**Nov 24** · rollout")).toBe("**Nov 24**");
+	});
+	it("thins markdown labels by painted width and exposes runs for rendering", () => {
+		const measure = (text: string, style?: { bold?: boolean; code?: boolean }) =>
+			Array.from(text).length * 7 * (style?.code ? 1.5 : 1);
+		const labels = ["`cccccccc`", "short", "another"];
+		const xs = [40, 140, 240];
+		const shown = thinLabels(labels, xs, 100, measure, false, [0, 360]);
+		expect(shown[0].text).toBe("cccccccc");
+		expect(shown[0].runs).toEqual([{ text: "cccccccc", code: true }]);
+		expect(shown.every((label) => !/[*`]/.test(label.text))).toBe(true);
+		// 8 glyphs × 7 × 1.5 = 84px boxes, not 8 × 7 = 56.
+		expect(shown[0].right - shown[0].left).toBeCloseTo(84);
 	});
 });
 

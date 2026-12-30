@@ -12,6 +12,7 @@ import { useId } from "react";
 import type { Timeline } from "../inline-ui-parts";
 import { messageRuntime, useLocaleSnapshot } from "../store";
 import { ChartBlock, type DataTable } from "./inline-chart-frame";
+import { InlineMarkdown, inlinePlainText } from "./markdown";
 
 const t = messageRuntime.t;
 
@@ -28,7 +29,7 @@ export function InlineTimeline({ value }: { value: Timeline }) {
 	// lives inside the collapsed `hidden` table panel where AT cannot reach it
 	// as the list's own description unless referenced from outside it.
 	const highlightSummary = hasMatchedHighlight
-		? new Intl.ListFormat(locale, { type: "unit", style: "short" }).format(highlightLabels)
+		? new Intl.ListFormat(locale, { type: "unit", style: "short" }).format(highlightLabels.map(inlinePlainText))
 		: "";
 	const hlSummaryId = useId();
 	const table: DataTable = {
@@ -63,13 +64,13 @@ export function InlineTimeline({ value }: { value: Timeline }) {
 									    rail column stretches unbroken across the 20px inter-item gap. */}
 									<div className={last ? "min-w-0 flex-1" : "min-w-0 flex-1 pb-5"}>
 										<p className={hl ? "text-start text-meta font-medium text-ink wrap-anywhere" : "text-start text-meta text-ink-muted wrap-anywhere"}>
-											<bdi>{event.date}</bdi>
+											<bdi><InlineMarkdown text={event.date} /></bdi>
 										</p>
 										<p className={hl ? "mt-0.5 text-start text-body-sm font-semibold text-accent wrap-anywhere" : "mt-0.5 text-start text-body-sm font-medium text-ink wrap-anywhere"}>
-											<bdi>{event.label}</bdi>
+											<bdi><InlineMarkdown text={event.label} /></bdi>
 										</p>
 										{event.description?.trim() ? (
-											<p className="mt-1 text-start text-body-sm text-ink-muted wrap-anywhere"><bdi>{event.description}</bdi></p>
+											<p className="mt-1 text-start text-body-sm text-ink-muted wrap-anywhere"><bdi><InlineMarkdown text={event.description} /></bdi></p>
 										) : null}
 									</div>
 								</li>
