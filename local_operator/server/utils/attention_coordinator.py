@@ -109,6 +109,11 @@ class AttentionCoordinator:
         self._revision: tuple[int, int, int] | None = None
         self._last_authoritative_at: float = 0.0
         self._last_failed: bool = False
+        #: Monotonic time of the last successful tick -- quiet, unchanged,
+        #: changed or initial all affirm the state ``_last_states`` holds for
+        #: every subscribed session. Read by ``confirmed_at`` for a bridge
+        #: whose held attention state equals that entry.
+        self._confirmed_at: float = 0.0
         self._task: asyncio.Task[None] | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._wake: asyncio.Event | None = None
@@ -122,6 +127,28 @@ class AttentionCoordinator:
     def running(self) -> bool:
         """Whether the shared background poller task is currently live."""
         return self._task is not None and not self._task.done()
+
+    def confirmed_at(self, session_id: str, state: dict[str, Any]) -> float:
+        """Monotonic time the coordinator last confirmed ``state`` for ``session_id``.
+
+        WHAT THIS IS FOR. A bridge holds an attention state it got from a push
+        or its own read. On every successful tick the coordinator confirms
+        EVERY subscribed session's state: a quiet tick (the DB fingerprint did
+        not move) and an unchanged revision read confirm the last read still
+        stands, and a changed tick's ``state_many`` reads all subscribed
+        identities in one snapshot. So a write to some OTHER conversation moves
+        the revision without un-confirming this session -- the held state is
+        still the store's answer, and this returns the time the last tick
+        confirmed it (``_confirmed_at``).
+
+        ``0.0`` (never confirmed, unsubscribed, or the coordinator holds a
+        DIFFERENT state for the session) leaves the caller on its own read
+        path.
+        """
+        held = self._last_states.get(session_id)
+        if held is None or held != state:
+            return 0.0
+        return self._confirmed_at
 
     def register(self, session_id: str, *, auto_start: bool = True) -> AttentionSubscription:
         """Subscribe ``session_id`` and lazily start the shared poller."""
@@ -147,6 +174,7 @@ class AttentionCoordinator:
             self._revision = None
             self._last_authoritative_at = 0.0
             self._last_failed = False
+            self._confirmed_at = 0.0
             self._last_states.clear()
             if task is not None and not task.done():
                 task.cancel()
@@ -280,6 +308,8 @@ class AttentionCoordinator:
                 return False
             self._last_failed = True
             self._fingerprint = None
+            # A failed tick confirmed nothing: the bridge's own round must run.
+            self._confirmed_at = 0.0
             for sub in list(self._subscribers.values()):
                 sub.error = error
                 sub.has_update = True
@@ -288,6 +318,12 @@ class AttentionCoordinator:
 
         if not self._subscribers:
             return False
+
+        # This tick checked the store (its fingerprint, its revision, or both
+        # and the states): every subscribed session's held state is the store's
+        # answer as of now, which is the confirmation ``confirmed_at`` hands to
+        # a bridge holding that state.
+        self._confirmed_at = time.monotonic()
 
         if outcome == "quiet":
             # A subscriber that registered for a session already present in
@@ -359,6 +395,7 @@ class AttentionCoordinator:
         self._revision = None
         self._last_authoritative_at = 0.0
         self._last_failed = False
+        self._confirmed_at = 0.0
         if task is not None:
             task.cancel()
             with contextlib.suppress(BaseException):

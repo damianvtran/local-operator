@@ -79,7 +79,10 @@ from local_operator.resume import (
 )
 from local_operator.server.models.desktop_sessions import AdmissionStatus, MoveReceipt
 from local_operator.server.retire import RETIRING_MESSAGE, DaemonRetiring
-from local_operator.server.utils.attention_coordinator import AttentionCoordinator
+from local_operator.server.utils.attention_coordinator import (
+    AUTHORITATIVE_INTERVAL_S,
+    AttentionCoordinator,
+)
 from local_operator.server.utils.executors import (
     run_background,
     run_interactive,
@@ -613,6 +616,17 @@ _LEASE_WARM_POLL_S = 1.0
 #: is ~1 ms, so this is only ever spent against a writer holding the lock; the
 #: refresh keeps going and publishes an ``attention`` frame when it lands.
 ATTENTION_SNAPSHOT_WAIT_S = 0.05
+
+#: How old a store-confirmed attention value may be and still answer the
+#: snapshot's first frame without starting another read (``_attention_fresh``).
+#: One authoritative poll interval: the shared coordinator confirms the store
+#: on every tick (``POLL_INTERVAL_S``, 1 s) and re-checks it against the stat
+#: fingerprint authoritatively every ``AUTHORITATIVE_INTERVAL_S``, and the
+#: standalone poll loop re-reads the revision at the same 1 s cadence. The
+#: window lets a late tick still count, while a poll that has stopped
+#: confirming for longer leaves the snapshot on its own bounded read exactly
+#: as before.
+ATTENTION_SNAPSHOT_FRESH_S = AUTHORITATIVE_INTERVAL_S
 
 #: One metadata observation, not a second tail read. Give a contended executor
 #: a small slice of the first-frame budget; when it misses, use the ordinary
@@ -3071,6 +3085,15 @@ class DesktopSessionBridge:
         #: capture time whether its shielded refresh landed before capture
         #: without letting unrelated coordinator polls mask a still-blocked read.
         self._attention_applied_seq = 0
+        #: Monotonic time ``self.attention`` was last CONFIRMED against the store:
+        #: a read landed (this bridge's own refresh -- the only source for a
+        #: peer's conversation -- or a poll push carrying a ``state_many`` read).
+        #: The shared coordinator's ticks confirm every subscribed session's
+        #: held state again through :meth:`AttentionCoordinator.confirmed_at`
+        #: without writing back to the bridge. A snapshot inside
+        #: ``ATTENTION_SNAPSHOT_FRESH_S`` of a confirmation answers from the value
+        #: in hand instead of paying for another read (see ``_attention_fresh``).
+        self._attention_confirmed_at = 0.0
         #: Pace for the next lease-driven attempt, valid only between an attempt
         #: that failed and the retry it earned; ``warm_not_before`` is the
         #: monotonic deadline, ``warm_backoff_s`` the value it was set from so
@@ -6257,7 +6280,7 @@ class DesktopSessionBridge:
         return await self._apply_attention_state(state, from_refresh=True)
 
     async def _apply_attention_state(
-        self, state: dict[str, Any], *, from_refresh: bool = False
+        self, state: dict[str, Any], *, from_refresh: bool = False, confirmed: bool = False
     ) -> dict[str, Any]:
         remote = self.remote
         state["supported"] = bool(
@@ -6265,6 +6288,13 @@ class DesktopSessionBridge:
             and (remote.is_cold or getattr(remote, "supports_completion_ack", False))
         )
         changed = state != self.attention
+        if confirmed or from_refresh:
+            # A read carried this state (this bridge's own refresh, or the
+            # coordinator's ``state_many`` push): it confirms what the bridge
+            # holds against the store as of now, which is what lets the next
+            # snapshot answer from the value instead of reading again
+            # (``_attention_fresh``). The supported-flip re-apply is NOT one.
+            self._attention_confirmed_at = time.monotonic()
         # The initial snapshot owns the baseline; later changes have their
         # own receipt clock rather than borrowing a runtime sequence. A
         # snapshot that went out WITHOUT confirmed attention (the store was
@@ -6517,7 +6547,9 @@ class DesktopSessionBridge:
                     key = sub.revision
                     if (key, supported) != self.attention_poll_key:
                         if sub.state is not None:
-                            await self._apply_attention_state(copy.deepcopy(sub.state))
+                            await self._apply_attention_state(
+                                copy.deepcopy(sub.state), confirmed=True
+                            )
                         else:
                             await self._shared_attention_refresh()
                         self.attention_poll_key = (key, supported)
@@ -6584,6 +6616,12 @@ class DesktopSessionBridge:
                 if (key, supported) != self.attention_poll_key:
                     await self._shared_attention_refresh()
                     self.attention_poll_key = (key, supported)
+                else:
+                    # The store still answers the revision (or, for a peer, the
+                    # state) this bridge's ``attention`` was read at: that poll
+                    # IS a confirmation, and keeps the value fresh for the
+                    # snapshot's open path (``_attention_fresh``).
+                    self._attention_confirmed_at = time.monotonic()
                 if failing:
                     logger.info(
                         "attention poll recovered for %s after %d failure(s)",
@@ -6836,6 +6874,53 @@ class DesktopSessionBridge:
         # engine (its index entry exists) while showing nothing.
         return (rows or None), sum(1 for row in rows if store.is_outstanding(row.get("status")))
 
+    def _attention_fresh(self) -> bool:
+        """Whether ``self.attention`` answers a snapshot without another read.
+
+        THE VALUE IN HAND MAY ALREADY BE THE ANSWER. ``self.attention`` is
+        read from the store by this bridge's own refresh and by the shared
+        coordinator's ``state_many`` push; ``_attention_confirmed_at`` is the
+        time a read landed, and the coordinator confirms every subscribed
+        session's state on each successful tick (``confirmed_at`` -- a write to
+        some other conversation moves the revision but not this session's
+        state, and a changed tick's ``state_many`` re-reads all of them).
+        While a confirmation is within ``ATTENTION_SNAPSHOT_FRESH_S`` the
+        snapshot serves the value it holds instead of starting a fresh SQLite
+        read inside the ``ATTENTION_SNAPSHOT_WAIT_S`` window: under load that
+        read is regularly not dispatched before the window closes, so the
+        frame would go out stale (``attention_served_stale``) and the refresh
+        would publish an ``attention`` frame after it for a value the bridge
+        already had. A store write the poll has not seen yet moves the revision
+        on its next tick, fails this check, and still publishes its
+        ``attention`` frame through the ordinary changed path.
+
+        A bridge the coordinator does not poll (a peer's conversation, whose
+        read is its own in-memory state) is answered by the confirmation the
+        standalone poll stamps when the remote state it re-read equals the one
+        applied.
+        """
+        state = self.attention
+        if not state:
+            return False
+        # A capability answer that moved since the stored state was applied (a
+        # runtime attached or went cold) is not something a cached value can
+        # carry: let the read re-apply it.
+        remote = self.remote
+        supported_now = bool(
+            remote is not None
+            and (remote.is_cold or getattr(remote, "supports_completion_ack", False))
+        )
+        if bool(state.get("supported")) != supported_now:
+            return False
+        confirmed_at = self._attention_confirmed_at
+        coordinator = self._attention_coordinator
+        if coordinator is not None:
+            # ``supported`` is this bridge's attach projection; what the
+            # coordinator confirmed is the store state it read.
+            store_state = {k: v for k, v in state.items() if k != "supported"}
+            confirmed_at = max(confirmed_at, coordinator.confirmed_at(self.session_id, store_state))
+        return (time.monotonic() - confirmed_at) <= ATTENTION_SNAPSHOT_FRESH_S
+
     def _shared_attention_refresh(self) -> asyncio.Task[dict[str, Any]]:
         """The one in-flight attention read, started if none is running.
 
@@ -6924,6 +7009,10 @@ class DesktopSessionBridge:
 
         async def _wait_attention() -> float:
             nonlocal attention_timed_out
+            if self._attention_fresh():
+                # Confirmed already: there is no read to wait for, so the
+                # snapshot answers from the value in hand at once.
+                return (time.monotonic() - started) * 1000
             refresh = self._shared_attention_refresh()
             try:
                 await asyncio.wait_for(asyncio.shield(refresh), timeout=ATTENTION_SNAPSHOT_WAIT_S)

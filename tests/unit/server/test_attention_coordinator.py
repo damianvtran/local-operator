@@ -388,3 +388,63 @@ def test_attention_store_inode_memoization_skips_redundant_pragma_and_rechecks_o
     _publish(store, _sid(1), seq=1)
     assert counts["adopt_wal"] == 1
     assert counts["uninitialized"] >= 1
+
+
+@pytest.mark.asyncio
+async def test_confirmed_at_names_the_state_the_last_tick_confirmed_for_a_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``confirmed_at`` is the shared poll's confirmation of ONE session's state.
+
+    A bridge chains its snapshot reuse off this answer, so it must be 0.0 for a
+    state the coordinator does not hold for that session, must survive a write
+    to SOME OTHER conversation (which moves the store revision but not this
+    session's state), and must be withdrawn by a failed tick and by the last
+    unsubscribe (nothing is polled any more).
+    """
+    store = AttentionStore(tmp_path / "attention.db")
+    _publish(store, _sid(0), seq=1)
+    coordinator = AttentionCoordinator(store, poll_interval_s=60.0, authoritative_interval_s=300.0)
+    try:
+        sub = coordinator.register(_sid(0), auto_start=False)
+        assert await coordinator.tick() is True
+        state = sub.state
+        assert state is not None
+        assert coordinator.confirmed_at(_sid(0), state) > 0.0
+        # Not the state held for this session, and no such session at all.
+        assert coordinator.confirmed_at(_sid(0), {**state, "completion_token": "x"}) == 0.0
+        assert coordinator.confirmed_at(_sid(1), state) == 0.0
+
+        # A write to an UNRELATED conversation moves the store revision; the
+        # state held for this session is unchanged, so it stays confirmed.
+        _publish(store, _sid(1), seq=1)
+        stamp = coordinator.confirmed_at(_sid(0), state)
+        assert await coordinator.tick() is True
+        assert coordinator.confirmed_at(_sid(0), state) >= stamp
+
+        # A quiet tick (the fingerprint did not move) confirms it again.
+        quiet_stamp = coordinator.confirmed_at(_sid(0), state)
+        assert await coordinator.tick() is False
+        assert coordinator.confirmed_at(_sid(0), state) >= quiet_stamp
+
+        # A failed tick confirmed nothing: the poll's answer is withdrawn.
+        real_revision = store.revision
+
+        def broken_revision() -> tuple[int, int, int]:
+            raise sqlite3.OperationalError("database is locked")
+
+        _publish(store, _sid(1), seq=2)  # moves the fingerprint -> tick reads revision
+        monkeypatch.setattr(store, "revision", broken_revision)
+        assert await coordinator.tick() is False
+        assert coordinator.confirmed_at(_sid(0), state) == 0.0
+
+        # Recovery confirms the state the next tick read.
+        monkeypatch.setattr(store, "revision", real_revision)
+        assert await coordinator.tick() is True
+        assert coordinator.confirmed_at(_sid(0), state) > 0.0
+
+        # With no subscriber nothing is polled, so nothing is confirmed.
+        coordinator.unregister(sub)
+        assert coordinator.confirmed_at(_sid(0), state) == 0.0
+    finally:
+        await coordinator.close()

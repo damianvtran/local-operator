@@ -1197,3 +1197,179 @@ async def test_snapshot_does_not_publish_redundant_attention_when_refresh_lands_
             assert bridge2.replay[-1][0]["type"] == "attention"
     finally:
         await pool2.close()
+
+
+@pytest.mark.asyncio
+async def test_a_confirmed_attention_answers_the_snapshot_without_another_read(
+    tmp_path, monkeypatch
+):
+    """A poll-confirmed attention value serves the first frame with no new read.
+
+    The shared coordinator confirms the store unchanged at the revision the
+    bridge's ``attention`` was applied at on every tick. The snapshot must
+    answer from that value -- no refresh task, no ``attention_served_stale``,
+    no extra ``attention`` frame -- instead of spending
+    ``ATTENTION_SNAPSHOT_WAIT_S`` on a read whose answer is already in hand.
+    """
+    pool = DesktopSessions(tmp_path)
+    sid = await pool.create(str(tmp_path))
+    token = _publish(tmp_path, sid, "result-confirmed")
+    try:
+        async with pool.session(sid) as bridge:
+            await _first_poll_committed(bridge, token)
+            refreshes = 0
+            original = bridge._shared_attention_refresh
+
+            def counting_refresh():
+                nonlocal refreshes
+                refreshes += 1
+                return original()
+
+            monkeypatch.setattr(bridge, "_shared_attention_refresh", counting_refresh)
+            frame = await bridge.snapshot()
+            assert refreshes == 0, "the snapshot read the store for a confirmed value"
+            assert bridge.attention_served_stale is False
+            snapshot = frame["payload"]["frontend"]["snapshot"]
+            assert snapshot["attention"]["completion_token"] == token
+            assert snapshot["attention"]["unseen"] is True
+            assert bridge.sequence == 0
+            assert len(bridge.replay) == 0
+    finally:
+        await pool.close()
+
+
+@pytest.mark.asyncio
+async def test_an_expired_confirmation_falls_back_to_the_bounded_read(tmp_path, monkeypatch):
+    """Outside the freshness window the snapshot keeps its own bounded read."""
+    from local_operator.server.utils import desktop_sessions as desktop_sessions_util
+
+    pool = DesktopSessions(tmp_path)
+    sid = await pool.create(str(tmp_path))
+    token = _publish(tmp_path, sid, "result-expired")
+    try:
+        async with pool.session(sid) as bridge:
+            await _first_poll_committed(bridge, token)
+            monkeypatch.setattr(desktop_sessions_util, "ATTENTION_SNAPSHOT_FRESH_S", 0.0)
+            refreshes = 0
+            original = bridge._shared_attention_refresh
+
+            def counting_refresh():
+                nonlocal refreshes
+                refreshes += 1
+                return original()
+
+            monkeypatch.setattr(bridge, "_shared_attention_refresh", counting_refresh)
+            frame = await bridge.snapshot()
+            assert refreshes == 1, "the expired confirmation skipped the read"
+            assert bridge.attention_served_stale is False
+            snapshot = frame["payload"]["frontend"]["snapshot"]
+            assert snapshot["attention"]["completion_token"] == token
+    finally:
+        await pool.close()
+
+
+@pytest.mark.asyncio
+async def test_a_write_the_poll_has_not_confirmed_is_served_then_published(
+    tmp_path,
+):
+    """The reuse window never loses a completion: the poll still publishes it.
+
+    With the coordinator's cadence parked (manual ticks only), a completion
+    written after the last confirmation is served from that confirmation by the
+    next snapshot -- the window's accepted staleness -- and the following
+    coordinator tick publishes the ``attention`` frame that carries it.
+    """
+    pool = DesktopSessions(tmp_path)
+    # Manual ticks only: the poll loop's first tick establishes the baseline,
+    # then this cadence parks it so the test drives the next tick itself.
+    pool.attention_coordinator._poll_interval_s = 3600.0
+    sid = await pool.create(str(tmp_path))
+    first = _publish(tmp_path, sid, "result-first")
+    try:
+        async with pool.session(sid) as bridge:
+            await _first_poll_committed(bridge, first)
+            confirmed = await bridge.snapshot()
+            assert (
+                confirmed["payload"]["frontend"]["snapshot"]["attention"]["completion_token"]
+                == first
+            )
+
+            second = _publish(tmp_path, sid, "result-second")
+            # No tick has run: the bridge's last confirmation is the only answer.
+            served = await bridge.snapshot()
+            assert (
+                served["payload"]["frontend"]["snapshot"]["attention"]["completion_token"] == first
+            )
+            assert bridge.attention_served_stale is False
+
+            watcher = bridge.subscribe()
+            assert await pool.attention_coordinator.tick() is True
+            deadline = time.monotonic() + DEADLOCK_GUARD_S
+            published = None
+            while time.monotonic() < deadline:
+                item = await asyncio.wait_for(watcher.queue.get(), timeout=DEADLOCK_GUARD_S)
+                assert item is not None
+                if item[0]["type"] == "attention":
+                    published = item[0]
+                    break
+            assert published is not None
+            assert published["payload"]["completion_token"] == second
+            assert bridge.attention["completion_token"] == second
+            # The applied push is a confirmation again: the next snapshot is free.
+            after = await bridge.snapshot()
+            assert (
+                after["payload"]["frontend"]["snapshot"]["attention"]["completion_token"] == second
+            )
+    finally:
+        await pool.close()
+
+
+@pytest.mark.asyncio
+async def test_a_write_to_an_unrelated_conversation_keeps_a_bridges_attention_fresh(
+    tmp_path, monkeypatch
+):
+    """A store write for another conversation must not disable A's freshness.
+
+    ``attention.db`` is one store for every conversation: publishing an
+    unrelated completion moves its revision, and the coordinator's changed tick
+    re-reads all subscribed sessions in one ``state_many``. A's held state is
+    still the store's answer, so the snapshot keeps answering from it without a
+    refresh read, and the following tick confirms it again.
+    """
+    pool = DesktopSessions(tmp_path)
+    # Manual ticks only: the poll loop's first tick establishes the baseline,
+    # then this cadence parks it so the test drives the next ticks itself.
+    pool.attention_coordinator._poll_interval_s = 3600.0
+    sid = await pool.create(str(tmp_path))
+    token = _publish(tmp_path, sid, "result-a")
+    unrelated = "abcdef012345"
+    try:
+        async with pool.session(sid) as bridge:
+            await _first_poll_committed(bridge, token)
+            refreshes = 0
+            original = bridge._shared_attention_refresh
+
+            def counting_refresh():
+                nonlocal refreshes
+                refreshes += 1
+                return original()
+
+            monkeypatch.setattr(bridge, "_shared_attention_refresh", counting_refresh)
+
+            _publish(tmp_path, unrelated, "result-other")
+            assert await pool.attention_coordinator.tick() is True
+            frame = await bridge.snapshot()
+            assert refreshes == 0, "an unrelated conversation's write disabled the reuse"
+            snapshot = frame["payload"]["frontend"]["snapshot"]
+            assert snapshot["attention"]["completion_token"] == token
+            assert bridge.attention_served_stale is False
+
+            # The next tick (nothing moved) confirms A's held state again.
+            assert await pool.attention_coordinator.tick() is False
+            again = await bridge.snapshot()
+            assert refreshes == 0
+            assert (
+                again["payload"]["frontend"]["snapshot"]["attention"]["completion_token"] == token
+            )
+    finally:
+        await pool.close()
