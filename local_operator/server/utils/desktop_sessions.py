@@ -125,6 +125,7 @@ from local_operator.session.attention import (
     acknowledge_session_receipt,
 )
 from local_operator.session.catalog import (
+    CATALOGUE_SORT_ACTIVITY,
     DECORATION_ATTENTION,
     CatalogueScope,
     ScopeCensus,
@@ -12858,12 +12859,13 @@ def _watched_agents_sig(root: Path, agent_ids: Sequence[str]) -> tuple[Any, ...]
 def listed_facade_head_ids(root: Path) -> tuple[str, ...]:
     """Derive the sidebar-head ids to prewarm at boot from the session store.
 
-    Read-only, using the same catalogue listing the sidebar list route reads:
-    pinned local rows first, then the rest of the local non-archived,
-    non-temporary rows, in catalogue order and capped at
-    ``WARM_FACADE_CANDIDATE_LIMIT``. Nothing is written (no file, no cache), so
-    a fresh install and the desktop read plane stay untouched; an unreadable or
-    missing store yields no candidates, never a failure.
+    Read-only, using the same catalogue listing the sidebar list route reads
+    in the sidebar's own ACTIVITY head order (``sort=activity``): pinned local
+    rows first, then the rest of the local non-archived, non-temporary rows,
+    newest activity first, capped at ``WARM_FACADE_CANDIDATE_LIMIT``. Nothing
+    is written (no file, no cache), so a fresh install and the desktop read
+    plane stay untouched; an unreadable or missing store yields no candidates,
+    never a failure.
     """
     try:
         pins = set(read_pins(root))
@@ -12875,7 +12877,7 @@ def listed_facade_head_ids(root: Path) -> tuple[str, ...]:
             include_archived=False,
             include_temporary=False,
             pinned_off_page=tuple(pins),
-            sort="",
+            sort=CATALOGUE_SORT_ACTIVITY,
         )
     except Exception:  # noqa: BLE001 — a prewarm hint must never fail boot
         logger.debug("desktop listed facade head unavailable", exc_info=True)

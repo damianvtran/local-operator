@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import shutil
 from pathlib import Path
 from types import SimpleNamespace
@@ -1125,6 +1126,32 @@ async def test_store_derived_candidates_skip_deleted_archived_temporary_and_lead
         pinned,
         kept,
     ), "pinned first, then the rest; deleted/archived/temporary skipped"
+
+
+async def test_store_derived_boot_head_follows_activity_order_not_birth_order(
+    tmp_path: Path,
+) -> None:
+    """The desktop sidebar head is read in activity order; boot must match it."""
+    from local_operator.session.creation import ensure_session_created_at
+
+    recently_active = "aaaaaaaaaaaa"
+    newer_but_idle = "bbbbbbbbbbbb"
+    for session_id, created, activity in (
+        (recently_active, 1_000.0, 5_000.0),
+        (newer_but_idle, 2_000.0, 3_000.0),
+    ):
+        directory = tmp_path / "sessions" / session_id
+        directory.mkdir(parents=True)
+        ensure_session_created_at(directory, created)
+        transcript = directory / "transcript.jsonl"
+        transcript.write_text("{}\n", encoding="utf-8")
+        os.utime(transcript, (activity, activity))
+
+    listed = module.listed_facade_head_ids(tmp_path)
+    assert listed == (
+        recently_active,
+        newer_but_idle,
+    ), "an old-created recently-active session leads the boot head"
 
 
 async def test_an_open_during_boot_prewarm_joins_the_single_flight_build(
