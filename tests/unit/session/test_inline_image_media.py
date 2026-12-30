@@ -325,3 +325,97 @@ def test_overwrite_returns_fresh_bytes_without_memo_staleness(roots: dict[str, P
     second = resolve_inline_image(roots["dir"], str(path), cwd=str(roots["work"]))
     assert isinstance(second, SessionMedia)
     assert second.data == second_bytes and second.media_id != first.media_id
+
+
+def _pinned_file(cfg: Path, data: bytes, suffix: str = ".png") -> Path:
+    store = cfg / "inline-images"
+    store.mkdir(parents=True, exist_ok=True)
+    path = store / f"{hashlib.sha256(data).hexdigest()[:32]}{suffix}"
+    path.write_bytes(data)
+    return path
+
+
+def test_pinned_store_accepts_digest_verified_file(roots: dict[str, Path]) -> None:
+    pinned = _pinned_file(roots["cfg"], PNG)
+    media = resolve_inline_image(roots["dir"], str(pinned), cwd=str(roots["work"]))
+    assert isinstance(media, SessionMedia)
+    assert media.data == PNG
+    assert media.mime == "image/png"
+    assert media.media_id == hashlib.sha256(PNG).hexdigest()
+    # The pinned store is its own root even with no live cwd.
+    again = resolve_inline_image(roots["dir"], str(pinned), cwd="")
+    assert isinstance(again, SessionMedia) and again.data == PNG
+
+
+def test_pinned_store_refuses_wrong_digest_name(roots: dict[str, Path]) -> None:
+    work = str(roots["work"])
+    pinned = _pinned_file(roots["cfg"], PNG)
+    # Right shape, wrong digest prefix.
+    wrong = pinned.with_name("0" * 32 + ".png")
+    wrong.write_bytes(PNG)
+    assert resolve_inline_image(roots["dir"], str(wrong), cwd=work) == INLINE_IMAGE_MISSING
+    # Right digest name, different bytes (a tampered/overwritten store file).
+    pinned.write_bytes(PNG + b"changed")
+    assert resolve_inline_image(roots["dir"], str(pinned), cwd=work) == INLINE_IMAGE_MISSING
+
+
+def test_pinned_store_refuses_non_digest_names_subdirs_and_other_config_files(
+    roots: dict[str, Path],
+) -> None:
+    work = str(roots["work"])
+    store = roots["cfg"] / "inline-images"
+    store.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256(PNG).hexdigest()[:32]
+    for name in ("before.png", digest[:31] + ".png", digest.upper() + ".png", digest + ".tar.gz"):
+        plain = store / name
+        plain.write_bytes(PNG)
+        assert resolve_inline_image(roots["dir"], str(plain), cwd=work) == INLINE_IMAGE_MISSING
+
+    nested = store / "sub"
+    nested.mkdir()
+    nested_pin = nested / f"{digest}.png"
+    nested_pin.write_bytes(PNG)
+    assert resolve_inline_image(roots["dir"], str(nested_pin), cwd=work) == INLINE_IMAGE_MISSING
+
+    # Unrelated config-dir files keep the existing denylist refusal, even with
+    # a raster suffix and content whose digest matches its own name.
+    secrets = roots["cfg"] / "secrets"
+    secrets.mkdir()
+    secret_pin = secrets / f"{digest}.png"
+    secret_pin.write_bytes(PNG)
+    assert resolve_inline_image(roots["dir"], str(secret_pin), cwd=work) == INLINE_IMAGE_MISSING
+    cfg_pic = roots["cfg"] / "store.png"
+    cfg_pic.write_bytes(PNG)
+    assert resolve_inline_image(roots["dir"], str(cfg_pic), cwd=work) == INLINE_IMAGE_MISSING
+
+
+def test_pinned_store_refuses_symlinks_and_wrong_suffix(roots: dict[str, Path]) -> None:
+    work = str(roots["work"])
+    pinned = _pinned_file(roots["cfg"], PNG)
+    # A symlink in an allowed root pointing into the store must not borrow its
+    # acceptance: the literal written path is judged by the normal policy.
+    alias = roots["work"] / "alias.png"
+    alias.symlink_to(pinned)
+    assert resolve_inline_image(roots["dir"], str(alias), cwd=work) == INLINE_IMAGE_MISSING
+    # A symlink planted INSIDE the store is refused too.
+    inside = pinned.with_name(hashlib.sha256(PNG + b"x").hexdigest()[:32] + ".png")
+    inside.symlink_to(pinned)
+    assert resolve_inline_image(roots["dir"], str(inside), cwd=work) == INLINE_IMAGE_MISSING
+    # Only raster suffixes in INLINE_IMAGE_TYPES pass; the suffix allowlist and
+    # denylist are unchanged for everything else.
+    for suffix in (".txt", ".svg", ".html"):
+        wrong_ext = pinned.with_name(pinned.stem + suffix)
+        wrong_ext.write_bytes(PNG)
+        assert resolve_inline_image(roots["dir"], str(wrong_ext), cwd=work) == INLINE_IMAGE_MISSING
+
+
+def test_pinned_store_respects_size_cap(
+    roots: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = PNG + b"x" * 64
+    pinned = _pinned_file(roots["cfg"], data)
+    monkeypatch.setattr("local_operator.session.media.INLINE_IMAGE_MAX_BYTES", 32)
+    assert (
+        resolve_inline_image(roots["dir"], str(pinned), cwd=str(roots["work"]))
+        == INLINE_IMAGE_TOO_LARGE
+    )

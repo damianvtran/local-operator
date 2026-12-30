@@ -340,6 +340,14 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "maintenance sweeps; neither is a session directory entry and neither travels with "
         "session sync/move.",
     ),
+    "local_operator/session/inline_image_store.py": (
+        1,
+        "``INLINE_IMAGES_DIRNAME`` ('inline-images') names the global config-root "
+        "pinned `image_grid` store (<config_dir>/inline-images/) that "
+        "resolve_inline_image's pinned-store carve-out reads. It is never an entry "
+        "of a session directory and is not copied by session sync: like the "
+        "attachment store, the pinned store is host-global and content-addressed.",
+    ),
     "local_operator/session/list_signal.py": (
         1,
         "``SESSION_LIST_EPOCH_NAME`` ('session_list_epoch') names the host-local cross-process "
