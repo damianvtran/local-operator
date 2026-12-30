@@ -38,8 +38,8 @@ import { allowsReveal, revealText, settleReveals } from "../lib/stream-reveal";
  * spans only: block constructs stay literal text because these strings are
  * labels, not documents.
  */
-export const InlineMarkdown = memo(function InlineMarkdown({ text }: { text: string }) {
-	return <>{renderInline(text)}</>;
+export const InlineMarkdown = memo(function InlineMarkdown({ text, links = true }: { text: string; links?: boolean }) {
+	return <>{renderInline(text, undefined, false, false, links)}</>;
 });
 
 /**
@@ -170,6 +170,11 @@ function renderInline(
 	from?: number,
 	askChips = false,
 	sessionChips = false,
+	/* Interactive hosts (buttons, labels, role=button) pass false: a real <a>
+	   nested inside them is invalid, focus-broken markup whose activation
+	   competes with the host control. Safe link labels then paint as styled
+	   text without an anchor. */
+	links = true,
 ): ReactNode[] {
 	const out: ReactNode[] = [];
 	const prose = (start: number, end: number, isolate: boolean) => {
@@ -237,24 +242,34 @@ function renderInline(
 			   offsets and optional ask chips on that exact span. */
 			const alt = token.alt;
 			if (/^https?:\/\//i.test(token.src)) {
-				out.push(
-					<a
+				const label = alt || token.src || "image";
+				out.push(links
+					? <a
 						key={idx} ref={ref}
 						href={token.src}
 						target="_blank"
 						rel="noopener noreferrer"
 						className="text-info underline underline-offset-2"
-					>
-						{alt || token.src || "image"}
-					</a>,
-				);
+					>{label}</a>
+					: <span key={idx} ref={ref} className="text-info underline underline-offset-2">{label}</span>);
 			} else if (alt) {
 				out.push(prose(idx + 2, idx + 2 + alt.length, true));
 			}
 		} else if (token.kind === "link") {
 			const { text: linkText, href } = token;
 			const sessionId = sessionChips ? parseSessionHref(href) : null;
-			if (sessionId !== null) {
+			if (!links) {
+				/* No anchor inside an interactive host: keep the label, paint it
+				   like a link when the target was a safe one, drop the target. */
+				out.push(
+					<span
+						key={idx} ref={ref}
+						className={/^https?:\/\//i.test(href) ? "text-info underline underline-offset-2" : undefined}
+					>
+						{linkText}
+					</span>,
+				);
+			} else if (sessionId !== null) {
 				out.push(
 					<SessionMentionPill
 						key={idx}
@@ -285,7 +300,7 @@ function renderInline(
 		} else if (token.kind === "strong") {
 			out.push(
 				<strong key={idx} ref={ref} className="font-semibold">
-					{renderInline(token.text, undefined, askChips, sessionChips)}
+					{renderInline(token.text, undefined, askChips, sessionChips, links)}
 				</strong>,
 			);
 		} else if (token.kind === "del") {
@@ -302,7 +317,7 @@ function renderInline(
 			out.push(
 				<em key={idx} ref={ref}>
 					{askChips || sessionChips
-						? renderInline(token.text, undefined, askChips, sessionChips)
+						? renderInline(token.text, undefined, askChips, sessionChips, links)
 						: token.text}
 				</em>,
 			);
@@ -871,7 +886,7 @@ const MarkdownBlock = memo(function MarkdownBlock({ block: b, from, askChips = f
 					const task = tasks?.get(start + offset);
 					const indent = source?.slice(source.lastIndexOf("\n", offset - 1) + 1, offset).match(/^[ \t]*/)?.[0].replace(/\t/g, "    ").length ?? 0;
 					return <li key={offset} style={mixed ? {marginInlineStart: `${indent * 0.75 + (task ? 0 : 2.875)}rem`} : undefined} className={task ? "list-none" : undefined}>
-						{task ? <TaskItem task={task}>{renderInline(line.slice(3).trimStart(), undefined, askChips, sessionChips)}</TaskItem> : inline(i)}
+						{task ? <TaskItem task={task}>{renderInline(line.slice(3).trimStart(), undefined, askChips, sessionChips, false)}</TaskItem> : inline(i)}
 					</li>;
 				})}
 			</List>;

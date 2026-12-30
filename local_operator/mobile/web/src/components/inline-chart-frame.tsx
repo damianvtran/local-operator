@@ -306,13 +306,17 @@ export function ChartBlock({ title, table, toggleLabel, children }: {
 	);
 }
 
-/** One data row of the tooltip: swatch · label · exact value. */
+/** One data row of the tooltip: swatch · label · exact value. The value can
+ * carry the composed unit (`5 **USD**`) or a translated axis sentence with
+ * its authored label, so it paints inline Markdown too; the tooltip is
+ * aria-hidden and pointer-transparent, so its links stay styled text rather
+ * than focusable anchors. */
 function TipLine({ row }: { row: TipRow }) {
 	return (
 		<div className="flex items-center gap-2" data-highlighted={row.highlight ? "" : undefined}>
 			{row.swatch && <span aria-hidden="true" className={`size-2 shrink-0 rounded-[2px] ${row.swatch}`} />}
-			{row.label && <span className={`min-w-0 truncate ${row.highlight ? "font-semibold text-ink" : "text-ink-muted"}`}><bdi><InlineMarkdown text={row.label} /></bdi></span>}
-			<span className="ms-auto font-semibold whitespace-nowrap text-ink tabular-nums"><bdi>{row.value}</bdi></span>
+			{row.label && <span className={`min-w-0 truncate ${row.highlight ? "font-semibold text-ink" : "text-ink-muted"}`}><bdi><InlineMarkdown text={row.label} links={false} /></bdi></span>}
+			<span className="ms-auto font-semibold whitespace-nowrap text-ink tabular-nums"><bdi><InlineMarkdown text={row.value} links={false} /></bdi></span>
 		</div>
 	);
 }
@@ -361,7 +365,7 @@ function Tooltip({ tip, anchor, width, limit }: { tip: Tip; anchor: Anchor; widt
 	return (
 		<div ref={ref} data-chart-tooltip="" aria-hidden="true"
 			className="pointer-events-none absolute top-0 left-0 z-10 max-w-64 min-w-24 rounded-sm bg-elevated px-2 py-1 text-meta text-ink shadow-overlay">
-			{tip.heading && <div className="text-ink-muted wrap-anywhere"><bdi><InlineMarkdown text={tip.heading} /></bdi></div>}
+			{tip.heading && <div className="text-ink-muted wrap-anywhere"><bdi><InlineMarkdown text={tip.heading} links={false} /></bdi></div>}
 			{tip.rows.map((row, i) => <TipLine key={i} row={row} />)}
 			{tip.notes?.map((note, i) => <div key={i} className="text-ink-muted"><bdi>{note}</bdi></div>)}
 		</div>

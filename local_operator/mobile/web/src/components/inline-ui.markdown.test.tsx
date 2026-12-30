@@ -14,6 +14,7 @@ import { AssistantContent } from "./inline-ui";
 import { InlineImageGrid } from "./inline-image-grid";
 import { InlineTimeline } from "./inline-timeline";
 import { Markdown } from "./markdown";
+import { formatReply } from "./inline-replies";
 import { Transcript } from "./transcript";
 
 afterEach(cleanup);
@@ -157,6 +158,168 @@ describe("inline-ui markdown: HTML widget surfaces", () => {
 		const cell = container.querySelector("tbody td bdi")!;
 		expect(cell.textContent).toBe(text);
 		expect(cell.querySelector("h1, ul, li, pre, blockquote, code")).toBeNull();
+	});
+
+	it("keeps literal edge cases literal while ordinary emphasis still paints (D1)", () => {
+		for (const literal of ["2 * 3 * 4", "snake_case_name", "unmatched ` tick"]) {
+			const { container, unmount } = show({ type: "table", title: "T", columns: ["A"], rows: [[literal]] });
+			const cell = container.querySelector("tbody td bdi")!;
+			expect(cell.textContent).toBe(literal);
+			expect(cell.querySelector("em, strong, code, s")).toBeNull();
+			unmount();
+		}
+		const mixed = "*em* _em_ **strong** __strong__ ~~del~~";
+		const { container } = render(
+			<>
+				<div data-prose=""><Markdown text={mixed} /></div>
+				<AssistantContent text="" overlay={[{ kind: "ui", value: { type: "table", title: "T", columns: ["A"], rows: [[mixed]] } }]} />
+			</>,
+		);
+		const cell = container.querySelector("tbody td bdi")!;
+		expect([...cell.querySelectorAll("em")].map((n) => n.textContent)).toEqual(["em", "em"]);
+		expect([...cell.querySelectorAll("strong")].map((n) => n.textContent)).toEqual(["strong", "strong"]);
+		expect(cell.querySelector("s")?.textContent).toBe("del");
+		expect(cell.textContent).toBe("em em strong strong del");
+		// One tokenizer: the widget HTML is byte-identical to the transcript's prose.
+		expect(cell.innerHTML).toBe(container.querySelector("[data-prose] p span")!.innerHTML);
+	});
+
+	it("keeps fenced code and other block constructs literal in inline positions (M3)", () => {
+		const fenced = "```js\nconst a = 1\n```";
+		const { container, unmount } = show({ type: "table", title: "Blocks", columns: ["A"], rows: [[fenced]] });
+		const cell = container.querySelector("tbody td bdi")!;
+		expect(cell.textContent).toBe(fenced);
+		expect(cell.querySelector("code")).toBeNull();
+		unmount();
+
+		const mixed = "Run `x` then:\n```js\nconst a = `y` *z*\n```";
+		const m = show({ type: "table", title: "Mixed", columns: ["A"], rows: [[mixed]] });
+		const mcell = m.container.querySelector("tbody td bdi")!;
+		expect(mcell.textContent).toBe("Run x then:\n```js\nconst a = `y` *z*\n```");
+		expect([...mcell.querySelectorAll("code")].map((node) => node.textContent)).toEqual(["x"]);
+		expect(mcell.querySelector("em")).toBeNull();
+		m.unmount();
+
+		const blocks = "# **Heading**\n- **item**\n> *quoted*";
+		const b = show({ type: "table", title: "Lines", columns: ["A"], rows: [[blocks]] });
+		const bcell = b.container.querySelector("tbody td bdi")!;
+		expect(bcell.textContent).toBe(blocks);
+		expect(bcell.querySelector("strong, em, code")).toBeNull();
+	});
+
+	it("never nests links inside interactive hosts; non-interactive text keeps real anchors (D3)", () => {
+		const noNestedLinks = (root: HTMLElement) =>
+			expect(root.querySelectorAll("button a, label a, [role='button'] a")).toHaveLength(0);
+
+		const table = show({
+			type: "table", title: "T",
+			columns: ["[Docs](https://example.com/x)"],
+			rows: [["[Row](https://example.com/y)"]],
+		});
+		noNestedLinks(table.container);
+		const header = screen.getByRole("button", { name: "Docs" });
+		expect(header.querySelector("span.text-info")?.textContent).toBe("Docs");
+		const rowLink = table.container.querySelector("tbody a")!;
+		expect(rowLink.getAttribute("href")).toBe("https://example.com/y");
+		expect(rowLink.getAttribute("target")).toBe("_blank");
+		expect(rowLink.getAttribute("rel")).toBe("noopener noreferrer");
+		table.unmount();
+
+		const actions: InlineUi = {
+			type: "actions",
+			title: "[Brief](https://example.com/b)",
+			description: "[Info](https://example.com/i)",
+			items: [
+				{ label: "[Run](https://example.com/r) **now**", description: "[See](https://example.com/s)", prompt: "go" },
+				{ label: "[Open](https://example.com/o)", target: "projects" },
+			],
+		};
+		const a = show(actions);
+		noNestedLinks(a.container);
+		expect(screen.getByRole("button", { name: /Run now/ }).querySelector("strong")?.textContent).toBe("now");
+		expect(a.container.querySelector("button a[href='https://example.com/i']")).toBeNull();
+		expect(a.container.querySelector("a[href='https://example.com/i']")).toBeTruthy();
+		expect(a.container.querySelector("a[href='https://example.com/o']")).toBeTruthy();
+		expect(a.container.querySelector("button a[href='https://example.com/o']")).toBeNull();
+		a.unmount();
+
+		const prefs = show({
+			type: "preferences", title: "[Prefs](https://example.com/p)",
+			fields: [{ id: "k", kind: "single", label: "[Pick](https://example.com/l)",
+				options: ["[Opt](https://example.com/o)", "Plain"], default: "Plain" }],
+		});
+		noNestedLinks(prefs.container);
+		expect(screen.getByRole("radio", { name: "Opt" })).toBeTruthy();
+		expect(prefs.container.querySelector("legend a[href='https://example.com/l']")).toBeTruthy();
+		prefs.unmount();
+
+		const setup = show({
+			type: "computer_setup", title: "[Enable](https://example.com/e) it",
+			description: "[Read](https://example.com/d)", suggestedShortcut: "Alt+Space",
+		});
+		noNestedLinks(setup.container);
+		expect(screen.getByRole("button", { name: /Enable it/ }).querySelector("span.text-info")?.textContent).toBe("Enable");
+		expect(setup.container.querySelector("a[href='https://example.com/d']")).toBeTruthy();
+		setup.unmount();
+
+		const task = render(
+			<Markdown
+				text="- [ ] [Docs](https://example.com/x) run"
+				tasks={new Map([[2, { message_id: "m", index: 0, source: "", initial: false }]])}
+			/>,
+		);
+		noNestedLinks(task.container);
+		expect(task.container.querySelector("label span.text-info")?.textContent).toBe("Docs");
+		expect(task.container.querySelector("label input[type='checkbox']")).toBeTruthy();
+	});
+
+	it("keeps raw authored strings in the composed reply payload (formatReply, m1)", () => {
+		const card = {
+			type: "preferences" as const,
+			title: "**Brief**",
+			fields: [
+				{ id: "size", kind: "single" as const, label: "`Size`", options: ["`Short`", "**Long**"], default: "`Short`" },
+				{ id: "notes", kind: "text" as const, label: "_Notes_" },
+			],
+		};
+		expect(formatReply(card, { 0: "`Short`" })).toBe("**Brief**:\n- `Size`: `Short`");
+		expect(formatReply(card, { 0: "**Long**", 1: "plain" })).toBe("**Brief**:\n- `Size`: **Long**\n- _Notes_: plain");
+		expect(formatReply(card, {})).toBe("");
+	});
+
+	it("keeps image_grid basename fallbacks literal; only authored labels are markdown (M2)", () => {
+		const grid: ImageGrid = {
+			type: "image_grid", title: "Files", columns: 2,
+			images: [
+				{ src: "/tmp/photo_album_final.png" },
+				{ src: "/tmp/`v1`.png" },
+				{ src: "/tmp/after.png", label: "**After** `run`" },
+			],
+		};
+		const { container } = render(<InlineImageGrid value={grid} sessionId="s" />);
+		const tiles = [...container.querySelectorAll("figure button")] as HTMLButtonElement[];
+		expect(tiles).toHaveLength(3);
+		const figcaptions = [...container.querySelectorAll("figure figcaption")];
+		expect(figcaptions[0].textContent).toBe("photo_album_final.png");
+		expect(figcaptions[0].querySelector("em")).toBeNull();
+		expect(tiles[0].getAttribute("aria-label")).toBe("photo_album_final.png");
+		expect(container.querySelector("img")?.getAttribute("alt")).toBe("photo_album_final.png");
+		expect(figcaptions[0].getAttribute("title")).toBe("photo_album_final.png");
+		expect(figcaptions[1].textContent).toBe("`v1`.png");
+		expect(figcaptions[1].querySelector("code")).toBeNull();
+		expect(tiles[1].getAttribute("aria-label")).toBe("`v1`.png");
+		expect(figcaptions[2].querySelector("strong")?.textContent).toBe("After");
+		expect(figcaptions[2].querySelector("code")?.textContent).toBe("run");
+		expect(tiles[2].getAttribute("aria-label")).toBe("After run");
+
+		fireEvent.click(tiles[0]);
+		const dialog = screen.getByRole("dialog");
+		expect(dialog.getAttribute("aria-label")).toBe("photo_album_final.png");
+		expect(dialog.querySelector("img")?.getAttribute("alt")).toBe("photo_album_final.png");
+		expect(dialog.querySelector("p")?.textContent).toBe("photo_album_final.png");
+		fireEvent.keyDown(window, { key: "Escape" });
+		fireEvent.click(tiles[1]);
+		expect(screen.getByRole("dialog").querySelector("p")?.textContent).toBe("`v1`.png");
 	});
 
 	it("renders actions and preferences labels as markdown with plain a11y names", () => {
@@ -372,6 +535,92 @@ describe("inline-ui markdown: SVG chart labels", () => {
 		expect(label.querySelector("tspan.font-semibold")?.textContent?.startsWith("lorem")).toBe(true);
 	});
 
+	it("renders composed units and scatter axis labels through markdown; announcements stay plain (M1)", () => {
+		// Bar: unit as strong in the composed value and tooltip; live region plain.
+		const bar = show({ type: "bar", title: "Spend", unit: "**USD**", data: [["Alpha", 3], ["Beta", 5]] });
+		const barChart = screen.getByRole("group", { name: "Spend" });
+		const live = barChart.querySelector("[aria-live]")!;
+		act(() => barChart.focus());
+		fireEvent.keyDown(barChart, { key: "ArrowRight" });
+		const tip = bar.container.querySelector("[data-chart-tooltip]")!;
+		expect(tip.querySelector("strong")?.textContent).toBe("USD");
+		expect(tip.textContent).toContain("5 USD");
+		expect(tip.textContent).not.toContain("**");
+		expect(live.textContent).toBe("Beta, 5 USD, 2 of 2");
+		expect(live.textContent).not.toMatch(/[*`~]/);
+		bar.unmount();
+
+		// Pie: unit as a code chip in the centre readout; legend still styled.
+		const pie = show({
+			type: "pie", title: "Mass", unit: "`kg`",
+			data: [["Alpha", 60], ["Beta", 40]],
+		});
+		const plot = pie.container.querySelector('[data-inline-plot="pie"]')!;
+		expect(plot.textContent).toContain("100 kg");
+		expect(plot.textContent).not.toContain("`");
+		fireEvent.click(pie.container.querySelector('[data-pie-legend="0"]')!);
+		expect(plot.querySelector("tspan.font-mono")?.textContent).toBe("kg");
+		expect(plot.textContent).toContain("60 kg");
+		expect(screen.getByRole("group", { name: "Mass" }).querySelector("[aria-live]")!.textContent).toBe("Alpha, 60 kg, 60%, 1 of 2");
+		pie.unmount();
+
+		// Heatmap: bold unit in the legend/header cell, plain live announcement.
+		const heat = show({
+			type: "heatmap", title: "Lat", unit: "**ms**",
+			columns: ["c"], rowLabels: ["r"], rows: [[1]],
+		});
+		expect(heat.container.querySelector("strong")?.textContent).toBe("ms");
+		expect(heat.container.textContent).toContain("1 ms");
+		const heatChart = screen.getByRole("group", { name: "Lat" });
+		act(() => heatChart.focus());
+		expect(heatChart.querySelector("[aria-live]")!.textContent).toBe("r, c, 1 ms, 1 of 1");
+		heat.unmount();
+
+		// Scatter: bold x axis title + code y axis title compose into tooltip lines.
+		const scatter = show({
+			type: "scatter", title: "Points", xLabel: "**Cost**", yLabel: "`Score`",
+			data: [[1, 2]], labels: ["P"], highlight: [[1, 2]],
+		});
+		act(() => screen.getByRole("group", { name: "Points" }).focus());
+		const st = scatter.container.querySelector("[data-chart-tooltip]")!;
+		expect(st.querySelector("strong")?.textContent).toBe("Cost");
+		expect(st.querySelector("code")?.textContent).toBe("Score");
+		expect(st.textContent).toContain("Cost: 1");
+		expect(st.textContent).toContain("Score: 2");
+		expect(st.textContent).not.toMatch(/[*`]/);
+		const slive = screen.getByRole("group", { name: "Points" }).querySelector("[aria-live]")!.textContent ?? "";
+		expect(slive).toContain("Cost: 1");
+		expect(slive).toContain("Score: 2");
+		expect(slive).not.toMatch(/[*`]/);
+	});
+
+	it("clamps truncated scatter callouts inside the SVG right edge at 390px (D2)", () => {
+		const rect = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(() => (
+			{ width: 390, height: 0, left: 0, top: 0, right: 390, bottom: 0, x: 0, y: 0, toJSON: () => ({}) } as DOMRect));
+		try {
+			const name = "Extremely long highlighted point name for the 390px phone plot";
+			const { container } = show({
+				type: "scatter", title: "Wide", xLabel: "X", yLabel: "Y",
+				data: [[1, 2], [9, 8]], labels: [name, "Other"], highlight: [[1, 2]],
+			});
+			const plot = container.querySelector('[data-inline-plot="scatter"]')!;
+			const width = Number(plot.getAttribute("width"));
+			const callout = plot.querySelector("[data-scatter-callout]")!;
+			const text = callout.textContent ?? "";
+			expect(text.endsWith("…")).toBe(true);
+			expect(callout.getAttribute("data-scatter-callout")).toBe(text);
+			// No canvas in happy-dom: the fallback estimate is 6.6px per glyph,
+			// exactly what the placement used here.
+			const w = Array.from(text).length * 6.6;
+			const x = Number(callout.getAttribute("x"));
+			const left = callout.getAttribute("text-anchor") === "end" ? x - w : x;
+			expect(left).toBeGreaterThanOrEqual(-0.5);
+			expect(left + w).toBeLessThanOrEqual(width + 0.5);
+		} finally {
+			rect.mockRestore();
+		}
+	});
+
 	it("measures rendered text with the bold and monospace faces, never markers", () => {
 		const calls: { font: string; text: string }[] = [];
 		const canvas = {
@@ -410,6 +659,18 @@ describe("inline-ui markdown: SVG chart labels", () => {
 			expect(row(c.container).textContent).toBe("code");
 			expect(row(c.container).getAttribute("x")).toBe("34");
 			expect(calls.some((call) => call.font.includes("monospace") && call.text === "code")).toBe(true);
+			c.unmount();
+			calls.length = 0;
+			// A highlighted heatmap row paints font-semibold (HIGHLIGHT_LABEL), so
+			// its gutter and truncation measure in the 600 face: "Highlighted row"
+			// (15 glyphs) is 15 × 7 × 1.1 = 115.5px, not 105px, and the label box
+			// stays inside the SVG instead of overrunning the left edge (D4).
+			const d = show({ type: "heatmap", title: "D", columns: ["c"], rowLabels: ["Highlighted row"], rows: [[1]], highlight: ["Highlighted row"] });
+			const label = row(d.container);
+			expect(label.textContent).toBe("Highlighted row");
+			expect(calls.some((call) => call.font.startsWith("600 12px") && call.text === "Highlighted row")).toBe(true);
+			const x = Number(label.getAttribute("x"));
+			expect(x - 115.5).toBeGreaterThanOrEqual(-0.001);
 		} finally {
 			spy.mockRestore();
 		}

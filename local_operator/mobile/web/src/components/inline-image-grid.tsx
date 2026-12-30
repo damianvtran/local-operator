@@ -48,11 +48,12 @@ function GridTile({
 	onOpen: (index: number, element: HTMLElement) => void;
 }) {
 	const [state, setState] = useState<"loading" | "loaded" | "error">("loading");
-	const captionSource = item.label ?? imageBasename(item.src);
-	// The visible caption paints inline Markdown like transcript text; the
-	// attributes that name or describe the tile (aria-label, alt, title) are
-	// plain text with the markers stripped.
-	const caption = inlinePlainText(captionSource);
+	const label = item.label;
+	// Only an AUTHORED label is inline Markdown. The basename fallback is a
+	// filename, not prose: it paints literally (no emphasis/code parsing of
+	// `photo_album_final.png`) and names the tile verbatim.
+	const fallback = imageBasename(item.src);
+	const caption = label !== undefined ? inlinePlainText(label) : fallback;
 	const url = inlineImageUrl(sessionId, item.src);
 	return (
 		<figure className="m-0 flex min-w-0 flex-col gap-1" data-image-tile={index}>
@@ -95,7 +96,7 @@ function GridTile({
 				title={caption}
 				className="line-clamp-2 min-w-0 break-words text-meta leading-snug text-ink-muted"
 			>
-				<bdi dir="auto"><InlineMarkdown text={captionSource} /></bdi>
+				<bdi dir="auto">{label !== undefined ? <InlineMarkdown text={label} /> : fallback}</bdi>
 			</figcaption>
 		</figure>
 	);
@@ -174,9 +175,11 @@ function ImageGridLightbox({
 	returnFocusRef: React.RefObject<HTMLElement | null>;
 }) {
 	const current = images[index];
-	const labelSource = current.label ?? imageBasename(current.src);
-	// Dialog name and image alt are plain text; the painted caption is inline Markdown.
-	const label = inlinePlainText(labelSource);
+	// Only an authored label is inline Markdown; a basename fallback stays a
+	// literal filename. Dialog name and image alt are always plain text.
+	const authored = current.label;
+	const fallback = imageBasename(current.src);
+	const label = authored !== undefined ? inlinePlainText(authored) : fallback;
 	const { dialogRef, closeRef } = useModalLayer({ open: true, onClose, returnFocusRef });
 	const hasMany = images.length > 1;
 	return createPortal(
@@ -215,7 +218,7 @@ function ImageGridLightbox({
 				onClick={(e) => e.stopPropagation()}
 			>
 				<div className="min-w-0 flex-1">
-					<p className="m-0 line-clamp-2 text-body-sm"><bdi dir="auto"><InlineMarkdown text={labelSource} /></bdi></p>
+					<p className="m-0 line-clamp-2 text-body-sm"><bdi dir="auto">{authored !== undefined ? <InlineMarkdown text={authored} /> : fallback}</bdi></p>
 					{hasMany ? (
 						<p className="m-0 text-meta text-white/75 tabular-nums" aria-live="polite">
 							{messageRuntime.t("relay.chart.position", { index: String(index + 1), count: String(images.length) })}

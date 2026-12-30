@@ -283,7 +283,7 @@ function CartesianChart(props: Cartesian) {
 	const announce = ({ c, s }: Mark) => join(
 		plain(labels[c]),
 		m > 1 ? (series[s].right ? t("relay.chart.right_axis", { label: plain(series[s].label) }) : plain(series[s].label)) : undefined,
-		valueText(s, c), position(c, n, locale),
+		plain(valueText(s, c)), position(c, n, locale),
 	);
 
 	const legend = m > 1 && <>{series.map((ser, i) => {
@@ -396,7 +396,7 @@ function HorizontalBars({ value, tableId, width }: { value: CategoryChart; table
 	return (
 		<div ref={probe} className="text-meta">
 			<ChartSurface title={title} tableId={tableId} width={width} height={height} plotBottom={rowsH} kind="bar" columns={n} rows={1}
-				hit={hit} tip={tip} announce={({ c }) => join(plain(data[c][0]), valueText(c), position(c, n, locale))}
+				hit={hit} tip={tip} announce={({ c }) => join(plain(data[c][0]), plain(valueText(c)), position(c, n, locale))}
 				header={<HeaderRow end={unit} />}>
 				{(active) => <>
 					{ticks.values.map((v, i) => <g key={i}>
@@ -491,8 +491,13 @@ function ScatterChart({ value, tableId, width }: { value: Scatter; tableId: stri
 	order.forEach((i) => {
 		const name = pointName(i);
 		if (!name || !pointHighlighted(i)) return;
-		const runs = inlineRuns(name);
+		let runs = inlineRuns(name);
 		const px = x(data[i][0]);
+		// A highlighted name wider than the whole plot cannot fit anywhere inside
+		// the SVG: truncate its painted runs to the plot width first, so the box
+		// below always clamps inside [left, plotRight] and glyphs never clip off
+		// the right edge (D2, 390px phone).
+		if (runsWidth(runs, calloutMeasure) > plotW) runs = truncateRuns(runs, plotW, calloutMeasure);
 		const w = runsWidth(runs, calloutMeasure);
 		// Right of the point unless the name would leave the plot (the
 		// desktop's right-edge flip); the other side is the fallback when the
@@ -525,7 +530,7 @@ function ScatterChart({ value, tableId, width }: { value: Scatter; tableId: stri
 		// 180px phone plot); this fallback only keeps the name inside the plot.
 		const chosen = spot ?? { anchor: sides[0], ...boxOf(sides[0]), y: y0 };
 		placed.push({ x0: chosen.x0, x1: chosen.x1, y: chosen.y });
-		callouts.push({ i, text: inlinePlainText(name), runs, x: chosen.tx, y: chosen.y, anchor: chosen.anchor });
+		callouts.push({ i, text: runs.map((run) => run.text).join(""), runs, x: chosen.tx, y: chosen.y, anchor: chosen.anchor });
 	});
 	return (
 		<div ref={probe} className="text-meta">
@@ -535,7 +540,7 @@ function ScatterChart({ value, tableId, width }: { value: Scatter; tableId: stri
 					const i = order[c];
 					return join(
 						plain(pointName(i) ?? ""),
-						axisLine(plain(xLabel), data[i][0]), axisLine(plain(yLabel), data[i][1]),
+						plain(axisLine(xLabel, data[i][0])), plain(axisLine(yLabel, data[i][1])),
 						position(c, data.length, locale),
 					);
 				}}
@@ -703,9 +708,12 @@ function DonutChart({ value, tableId, width }: { value: CategoryChart; tableId: 
 	const alsoParts = t("relay.chart.also", { items: "\u0000" }).split("\u0000");
 
 	const readout = (active: Mark | null) => {
+		// The composed value carries the authored unit (`100 \`kg\``), so it is
+		// parsed into painted runs like every other label; only the localized
+		// chrome ("Total") and the percent stay plain text runs.
 		const lines: InlineRun[][] = active
-			? [labelRunsOf(active.c), [{ text: valueText(active.c) }], [{ text: pct(active.c) }]]
-			: [[{ text: t("relay.chart.total") }], [{ text: withUnit(exactSum(locale, data.map(([, v]) => v)), unit) }]];
+			? [labelRunsOf(active.c), inlineRuns(valueText(active.c)), [{ text: pct(active.c) }]]
+			: [[{ text: t("relay.chart.total") }], inlineRuns(withUnit(exactSum(locale, data.map(([, v]) => v)), unit))];
 		const maxW = r * 1.6;
 		const start = cy - ((lines.length - 1) * 16) / 2;
 		const activeHighlighted = active ? sliceHighlighted(active.c) : false;
@@ -716,7 +724,7 @@ function DonutChart({ value, tableId, width }: { value: CategoryChart; tableId: 
 			</text>
 		));
 	};
-	const announce = ({ c }: Mark) => join(plain(labelOf(c)), valueText(c), pct(c), position(c, slices.length, locale));
+	const announce = ({ c }: Mark) => join(plain(labelOf(c)), plain(valueText(c)), pct(c), position(c, slices.length, locale));
 
 	return (
 		<div ref={probe} className="text-meta">
@@ -810,6 +818,10 @@ function HeatmapChart({ value, tableId, width }: { value: Heatmap; tableId: stri
 	const { uiLocale: locale } = useLocaleSnapshot();
 	const probe = useRef<HTMLDivElement>(null);
 	const measure = useMeasure(probe, width);
+	// Highlighted rows paint font-semibold (HIGHLIGHT_LABEL), so their gutter and
+	// truncation measure in that same 600 face — otherwise a highlighted row
+	// that owns the gutter overruns the SVG edge by the semibold extra advance.
+	const highlightMeasure = useMeasure(probe, width, HIGHLIGHT_WEIGHT);
 	const hatch = `lo-hatch-${useId().replace(/[^a-zA-Z0-9]/g, "")}`;
 	const { columns, rowLabels, rows, unit, title, highlight } = value;
 	const highlightLabels = new Set(highlight ?? []);
@@ -822,7 +834,8 @@ function HeatmapChart({ value, tableId, width }: { value: Heatmap; tableId: stri
 	const hi = numbers.length ? Math.max(...numbers) : 0;
 	const rowH = width >= NARROW_BELOW ? 28 : 24;
 	const rowRuns = rowLabels.map(labelRuns);
-	const left = Math.min(Math.round(width * 0.4), gutter(rowRuns.map((runs) => runsWidth(runs, measure))));
+	const rowMeasure = (s: number) => (rowHighlighted(s) ? highlightMeasure : measure);
+	const left = Math.min(Math.round(width * 0.4), gutter(rowRuns.map((runs, s) => runsWidth(runs, rowMeasure(s)))));
 	const cellW = Math.max(4, (width - left) / columns.length);
 	const gridH = rows.length * rowH;
 	const height = gridH + MARGIN.bottom;
@@ -853,9 +866,9 @@ function HeatmapChart({ value, tableId, width }: { value: Heatmap; tableId: stri
 	});
 	const legend = numbers.length > 0 && (
 		<span className="ms-auto inline-flex items-center gap-2 tabular-nums">
-			<bdi>{withUnit(exactValue(locale, lo), unit)}</bdi>
+			<bdi><InlineMarkdown text={withUnit(exactValue(locale, lo), unit)} /></bdi>
 			<span aria-hidden="true" className="inline-block h-2 w-30 rounded-full" style={{ backgroundImage: `linear-gradient(to right, ${mix(FLOOR)}, ${mix(100)})` }} />
-			<bdi>{withUnit(exactValue(locale, hi), unit)}</bdi>
+			<bdi><InlineMarkdown text={withUnit(exactValue(locale, hi), unit)} /></bdi>
 		</span>
 	);
 	const xs = columns.map((_, c) => left + cellW * (c + 0.5));
@@ -863,7 +876,7 @@ function HeatmapChart({ value, tableId, width }: { value: Heatmap; tableId: stri
 		<div ref={probe} className="text-meta">
 			<ChartSurface title={title} tableId={tableId} width={width} height={height} plotBottom={gridH} kind="heatmap" columns={columns.length} rows={rows.length}
 				hit={hit} tip={tip}
-				announce={({ c, s }) => join(plain(rowLabels[s]), plain(columns[c]), cellText(c, s), position(s * columns.length + c, rows.length * columns.length, locale))}
+				announce={({ c, s }) => join(plain(rowLabels[s]), plain(columns[c]), plain(cellText(c, s)), position(s * columns.length + c, rows.length * columns.length, locale))}
 				header={<HeaderRow>{legend}</HeaderRow>}>
 				{(active) => <>
 					<defs>
@@ -877,7 +890,7 @@ function HeatmapChart({ value, tableId, width }: { value: Heatmap; tableId: stri
 							<text key={s} x={left - 8} y={s * rowH + rowH / 2} textAnchor="end" dominantBaseline="central"
 								data-highlighted={hl ? "" : undefined}
 								className={`${hl ? "fill-ink" : "fill-ink-muted"} text-meta${hl ? ` ${HIGHLIGHT_LABEL}` : ""}`}>
-								<InlineSvgRuns runs={truncateRuns(rowRuns[s], left - 8, measure)} />
+								<InlineSvgRuns runs={truncateRuns(rowRuns[s], left - 8, rowMeasure(s))} />
 							</text>
 						);
 					})}
