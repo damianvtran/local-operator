@@ -1619,15 +1619,34 @@ def test_the_roster_note_renders_only_when_the_live_enum_supports_it(
 
 @pytest.mark.parametrize("vault_open", [False, True])
 def test_the_designated_bridge_reference_fits_the_cap(tmp_path, monkeypatch, vault_open) -> None:
-    from types import SimpleNamespace
-
     from local_operator.aida.state import write_state
+    from local_operator.team_bridge.client import TeamBridgeClient
+    from local_operator.team_bridge.tool import BridgeRuntime
+    from local_operator.team_bridge.types import OwnerSnapshot
     from local_operator.vault_agent import eligibility
 
     monkeypatch.setattr(eligibility, "is_open", lambda _root: vault_open)
     session_id = "sess_docs_cos"
     write_state(tmp_path, {"session_id": session_id})
-    runtime = SimpleNamespace(config_dir=tmp_path, session_id=session_id)
+    # The designated schema checks coordination against the bound endpoint
+    # even when the feature is off. Building the reference needs no hub request.
+    owner = OwnerSnapshot(
+        credential_id=1,
+        account_id="acc_docs",
+        tenant_id="ten_docs",
+        endpoint_id="bep_docs",
+        canonical_base_url="https://bridge-docs.example/v1",
+        enrollment_generation=1,
+    )
+    runtime = BridgeRuntime(
+        client=TeamBridgeClient(
+            tmp_path, base_url=owner.canonical_base_url, credential_id=owner.credential_id
+        ),
+        config_dir=tmp_path,
+        tenant_id=owner.tenant_id,
+        owner=owner,
+        session_id=session_id,
+    )
     context = ToolContext(bridge_runtime=runtime, session_id=session_id, ancestor_session_ids=())
     # Simulate a verified host context; the roster tests exercise real session boot.
     context.bind_bridge_roster_root(session_id, ())
