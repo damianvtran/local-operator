@@ -725,7 +725,8 @@ def test_a_schema_version_move_discards_the_index_and_its_state(tmp_path, monkey
     assert query(root)["total"] == before
 
 
-def test_recovery_drops_only_the_derived_tables(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize("missing_table", [False, True], ids=["empty-index", "missing-table"])
+def test_recovery_drops_only_the_derived_tables(tmp_path, monkeypatch, missing_table) -> None:
     """A corrupt derived index rebuilds; names and tags are never lost."""
     root = config_root(monkeypatch, tmp_path)
     seed(root)
@@ -735,15 +736,31 @@ def test_recovery_drops_only_the_derived_tables(tmp_path, monkeypatch) -> None:
     tag = MetadataStore(root).create_tag("kept-by-tag")
     service.set_tags(root, row["id"], [tag["id"]])
 
+    # The service read starts a writer. Join it before forcing damage and
+    # inspect the empty projection through the store: another list request
+    # would restart the writer and let it backfill while we check the reset.
+    assert indexer.stop_started(indexer.ensure_started(root))
     with store.write() as connection:
-        connection.execute("DELETE FROM idx_assets")
-        connection.execute("DELETE FROM idx_counts")
-    assert query(root)["total"] == 0
+        # Prove the projection exists and reflects the edit in the same
+        # transaction that damages it. Recovery must handle both shapes.
+        projected = connection.execute(
+            "SELECT effective_name FROM idx_assets WHERE asset_id = ?", (row["id"],)
+        ).fetchone()
+        assert projected is not None and projected[0] == "Kept"
+        if missing_table:
+            connection.execute("DROP TABLE idx_assets")
+        else:
+            connection.execute("DELETE FROM idx_assets")
+            connection.execute("DELETE FROM idx_counts")
+    if not missing_table:
+        assert store.query_page(service.Query())[1] == 0
+    assert not indexer.is_running(root)
 
     assert store.recover_derived() is True
     assert store.state()["backfill_done"] == "0"
     indexer.rebuild_now(root)
     frame = query(root)
+    assert frame["total"] == 4
     assert next(r for r in frame["rows"] if r["id"] == row["id"])["name"] == "Kept"
     assert frame["tags"] and frame["tags"][0]["name"] == "kept-by-tag"
     stored = MetadataStore(root).asset(row["id"])
