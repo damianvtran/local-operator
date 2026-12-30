@@ -439,6 +439,19 @@ async def test_bound_hint_rechecked_at_send(
     assert "library" not in activated
 
 
+def snapshot_owner(config_dir: Path, owner_id: str, name: str) -> Path:
+    # Startup maintenance scans every transcript under sessions/, even a copy
+    # with a different name. Keep the A/B backup outside that sweep so it
+    # stays untouched until restore. On the source, a sidecar writer can
+    # rename its staging file between scandir and copy. Only published JSON
+    # belongs in the snapshot. Leave errors copying those files visible.
+    snapshot = config_dir / name
+    shutil.copytree(
+        config_dir / "sessions" / owner_id, snapshot, ignore=shutil.ignore_patterns("*.json.*.tmp")
+    )
+    return snapshot
+
+
 @pytest.mark.asyncio
 async def test_owner_reopen_publication(scratch: Any, native: NativeWire) -> None:
     owner_id, receipt = await seed(scratch, native)
@@ -459,12 +472,11 @@ async def test_owner_reopen_publication(scratch: Any, native: NativeWire) -> Non
 
     # A/B must start from the same closed journal, not from A's continuation.
     # Keep the logical path/owner unchanged; move only this fixture's result.
-    closed_head = receipt.parent.with_name("warm-evidence-closed-head")
-    shutil.copytree(receipt.parent, closed_head)
+    closed_head = snapshot_owner(scratch.config_path, owner_id, "warm-evidence-closed-head")
     await reopen(scratch, owner_id, native, enabled=False)
     baseline = native.bytes[3]
     assert raw_tools(baseline) == raw_tools(previous)
-    receipt.parent.rename(receipt.parent.with_name("warm-evidence-cold-result"))
+    receipt.parent.rename(scratch.config_path / "warm-evidence-cold-result")
     shutil.copytree(closed_head, receipt.parent)
     await reopen(scratch, owner_id, native, enabled=True)
     warm, next_turn = native.bytes[5:7]
@@ -798,8 +810,7 @@ async def test_short_declared_request_bytes_unchanged(scratch: Any, native: Nati
         await owner.prompt("seed structured output")
         owner_id = owner.session_id
     session_dir = scratch.config_path / "sessions" / owner_id
-    snapshot = scratch.config_path / "short-fixture-backup"
-    shutil.copytree(session_dir, snapshot)
+    snapshot = snapshot_owner(scratch.config_path, owner_id, "short-fixture-backup")
 
     async def run(*, stale: bool) -> list[bytes]:
         start = len(native.bytes)
