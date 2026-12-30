@@ -1483,6 +1483,21 @@ def _hold_due(
     return backoff_at
 
 
+async def _coordination_tick(owner: Any, config_dir: Path, auth_store: Any, access: Any) -> bool:
+    from .. import coordination
+    from .conversation import _wire_for
+
+    try:
+        if not coordination.enabled(config_dir, owner):
+            return True
+        client = await _wire_for(owner, config_dir, auth_store)
+        await coordination.poll(owner, config_dir, access, client)
+        return True
+    except Exception:  # noqa: BLE001 - never echo credentials, advice or personal data
+        logger.warning("bridge: coordination unavailable code=legacy_wakes_held")
+        return False
+
+
 async def run_iteration(
     owner: Any,
     *,
@@ -1523,12 +1538,18 @@ async def run_iteration(
             # (review round 1, M1: the hold used to be written only after the
             # flush, i.e. never when the flush was the thing that died).
             try:
-                summary_wakes = await CONNECTOR_COALESCER.flush_due(
-                    deliver=_coalesced_deliver,
-                    owner_filter=owner,
-                    config_dir=config_dir,
-                    promote=_staggered_promoter(auth_store, access),
-                )
+                # Recheck even on a 204. An old coalesced group may predate
+                # a route activation or a pause. Failed checks keep the holds
+                # durable and never authorize a legacy fallback.
+                if await _coordination_tick(owner, config_dir, auth_store, access):
+                    summary_wakes = await CONNECTOR_COALESCER.flush_due(
+                        deliver=_coalesced_deliver,
+                        owner_filter=owner,
+                        config_dir=config_dir,
+                        promote=_staggered_promoter(auth_store, access),
+                    )
+                else:
+                    summary_wakes = []
             finally:
                 # Groups still inside their window survive a crash as holds.
                 CONNECTOR_COALESCER.persist_pending_holds(config_dir=config_dir)

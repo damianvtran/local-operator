@@ -2956,7 +2956,9 @@ BODY_RESERVATION_STATES = ("pending", "claimed", "completed", "retired", "deferr
 #: channel traffic triage chose not to wake for. ``staggered``: an urgent ambient
 #: message whose failover slot may still wake this agent if nobody answers first
 #: (:meth:`Store.promote_staggered_reservation`). NULL = an ordinary woken row.
-WAKE_CLASSES = ("passive", "ambient", "staggered")
+# Coordinated deliveries use the same admission and read fences as other
+# deferred rows. They never enter the autonomous staggered promotion queue.
+WAKE_CLASSES = ("passive", "ambient", "staggered", "coordinated")
 
 #: How long a ``deferred`` row stays readable before the sweep retires it as
 #: ``ambient_not_shown``. Deferred rows are never served as turns in this build
@@ -5083,6 +5085,99 @@ class Store:
                 ),
             )
             return cursor.rowcount == 1
+
+    def coordination_drained(self, owner: OwnerSnapshot) -> bool:
+        """Registration promises the hub no queued or running legacy body turns.
+
+        The single receiver also checks its in-memory coalescer. Unscreened
+        feed refs are deliberately left alone. After registration they still
+        pass through screening followed by a fresh routing check.
+        """
+        with self._connect_readonly() as conn:
+            if conn is None or self._live_generation(conn, owner) != owner.enrollment_generation:
+                return False
+            return (
+                conn.execute(
+                    "SELECT 1 FROM body_reservations WHERE owner_key = ? "
+                    "AND enrollment_generation = ? AND state IN ('pending', 'claimed') LIMIT 1",
+                    (_owner_key(owner), owner.enrollment_generation),
+                ).fetchone()
+                is None
+            )
+
+    def defer_coordinated(self, owner: OwnerSnapshot, rooms: set[str]) -> None:
+        """Fence buffered cards and pre-restart pending turns, including staggered ones.
+
+        Never move a claimed turn under the running reader. The server also
+        refuses unbound actions, including those from an older local process.
+        """
+        if not rooms:
+            return
+        with self._connect() as conn:
+            self._init(conn)
+            self._begin_write(conn)
+            self._require_live(conn, owner)
+            self._ensure_wake_class_column(conn)
+            self._ensure_routed_session_column(conn)
+            conn.executemany(
+                "UPDATE body_reservations SET state='deferred', wake_class='coordinated', "
+                "routed_session=NULL WHERE owner_key=? AND enrollment_generation=? "
+                "AND conversation_id=? AND (state='pending' OR "
+                "(state='deferred' AND wake_class!='coordinated'))",
+                [(_owner_key(owner), owner.enrollment_generation, room) for room in rooms],
+            )
+
+    def coordination_receipt(
+        self,
+        owner: OwnerSnapshot,
+        session_id: str,
+        delivery_id: str,
+        *,
+        record: bool = False,
+        incident: bool = False,
+    ) -> tuple[bool, int]:
+        """Remember only opaque wake IDs. Never persist advice, bodies or authority.
+
+        Consult this ledger *after* live admission. A new epoch, request for
+        advice or returned advice has its own delivery ID. Thirty days matches
+        hub retention. Count distinct incident wakes conservatively for the
+        local hourly limit, including wakes across a connector restart.
+        """
+        self._reservation_field("delivery_id", delivery_id, _HEX64)
+        with self._connect() as conn:
+            self._init(conn)
+            self._begin_write(conn)
+            self._require_live(conn, owner)
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS coordination_receipts ("
+                "owner_key TEXT NOT NULL, generation INTEGER NOT NULL, session TEXT NOT NULL, "
+                "delivery TEXT NOT NULL, incident INTEGER NOT NULL, created REAL NOT NULL, "
+                "PRIMARY KEY(owner_key,generation,session,delivery))"
+            )
+            now = time.time()
+            scope = (_owner_key(owner), owner.enrollment_generation, session_id)
+            if record:
+                conn.execute(
+                    "DELETE FROM coordination_receipts WHERE created<?", (now - 30 * 86400,)
+                )
+                conn.execute(
+                    "INSERT OR IGNORE INTO coordination_receipts VALUES (?,?,?,?,?,?)",
+                    (*scope, delivery_id, int(incident), now),
+                )
+            known = (
+                conn.execute(
+                    "SELECT 1 FROM coordination_receipts WHERE owner_key=? AND generation=? "
+                    "AND session=? AND delivery=?",
+                    (*scope, delivery_id),
+                ).fetchone()
+                is not None
+            )
+            count = conn.execute(
+                "SELECT COUNT(*) FROM coordination_receipts WHERE owner_key=? AND incident=1 "
+                "AND created>? AND delivery!=?",
+                (scope[0], now - 3600, delivery_id),
+            ).fetchone()[0]
+            return known, int(count)
 
     def promote_staggered_reservation(
         self, owner: OwnerSnapshot, *, conversation_id: str, message_id: str, now: float
