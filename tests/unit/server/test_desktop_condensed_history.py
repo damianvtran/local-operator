@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import threading
+import time
 from collections.abc import MutableMapping
 from pathlib import Path
 from typing import Any
@@ -2367,3 +2369,168 @@ async def test_streaming_history_cached_by_witness_and_emits_read_size_split(
     third = await bridge.history(**read_kwargs, open_timing=third_timing)
     assert third_timing.history_worker_s is not None  # append moved the witness
     assert any(row["id"] == "ac-new-tail" for row in third["entries"])
+
+
+def _condensed_flight_waiters() -> int:
+    """How many callers currently await a coalesced condensed read on this loop."""
+    from local_operator.session import open_io
+
+    with open_io._flights_lock:
+        table = open_io._flights.get(asyncio.get_running_loop())
+        return sum(flight.waiters for flight in table.values()) if table else 0
+
+
+async def _wait_until(predicate: Any, what: str) -> None:
+    deadline = time.monotonic() + 10.0
+    while not predicate():
+        assert time.monotonic() < deadline, f"timed out waiting for {what}"
+        await asyncio.sleep(0.002)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_identical_condensed_opens_share_one_worker_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two opens of the same condensed page at once share ONE worker read.
+
+    Incident 2026-12-30: an aborted switch's retry queued a second identical
+    page read behind the first on the bounded lane (30.3 s queue wait). The
+    same session + same request key is one read: every concurrent opener gets
+    the shared result and the worker runs once; a later quiet re-open is still
+    the cache hit with worker-only timing fields None.
+    """
+    from local_operator.server.utils import desktop_sessions as module
+    from local_operator.session import condensed_page_cache, open_io
+
+    condensed_page_cache.reset_condensed_page_cache()
+    sid = "c0de0000c0a1"
+    _make_dense_journal(tmp_path, sid, turns=4, tools_per_turn=2)
+    _index_session(tmp_path, sid)
+    entered = threading.Event()
+    release = threading.Event()
+    calls: list[str] = []
+    real = module.read_condensed_page
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        calls.append("read")
+        entered.set()
+        assert release.wait(10.0), "test barrier did not release"
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(module, "read_condensed_page", spy)
+    bridge = DesktopSessionBridge(tmp_path, sid, str(tmp_path))
+    first_timing = module.OpenFrameTiming(time.monotonic())
+    first = asyncio.create_task(bridge.history(condensed=True, limit=2, open_timing=first_timing))
+    second: asyncio.Task[Any] | None = None
+    try:
+        await _wait_until(entered.is_set, "the shared read to start")
+        second_timing = module.OpenFrameTiming(time.monotonic())
+        second = asyncio.create_task(
+            bridge.history(condensed=True, limit=2, open_timing=second_timing)
+        )
+        await _wait_until(lambda: _condensed_flight_waiters() == 2, "the second open to join")
+        release.set()
+        left, right = await asyncio.gather(first, second)
+        assert left["entries"] == right["entries"]
+        assert left["condensed_state"] == right["condensed_state"] == "indexed"
+        assert calls == ["read"], "concurrent identical opens share one worker read"
+        assert _condensed_flight_waiters() == 0, "a finished flight is dropped"
+        # Both opens report the shared worker read (the joiner against its own
+        # submission: queue wait is clamped at 0 when the worker was already up).
+        for timing in (first_timing, second_timing):
+            assert timing.history_worker_s is not None and timing.history_worker_s >= 0
+            assert timing.history_read_s is not None and timing.history_size_s is not None
+            assert timing.offload_queue_s is not None and timing.offload_queue_s >= 0
+        assert open_io._flights.get(asyncio.get_running_loop()) in (None, {})
+        # A quiet re-open after the flight is a cache hit: no worker, no timings.
+        third_timing = module.OpenFrameTiming(time.monotonic())
+        third = await bridge.history(condensed=True, limit=2, open_timing=third_timing)
+        assert third["entries"] == left["entries"]
+        assert third_timing.history_worker_s is None
+        assert third_timing.offload_queue_s is None
+        assert calls == ["read"]
+    finally:
+        release.set()
+        pending = [task for task in (first, second) if task is not None and not task.done()]
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_condensed_opens_never_run_a_queued_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A retried-then-aborted open must not leave a read waiting on the lane."""
+    from local_operator.server.utils import desktop_sessions as module
+    from local_operator.server.utils.executors import ServerExecutors
+    from local_operator.session import condensed_page_cache, open_io
+
+    condensed_page_cache.reset_condensed_page_cache()
+    sid = "c0de0000c0a2"
+    _make_dense_journal(tmp_path, sid, turns=4, tools_per_turn=2)
+    _index_session(tmp_path, sid)
+    executors = ServerExecutors(snapshot_workers=1)
+    bridge = DesktopSessionBridge(tmp_path, sid, str(tmp_path), executors=executors)
+    real_worker = bridge._open_worker
+    submitted: list[int] = []
+
+    async def counting_worker(fn: Any, /, *args: Any, **kwargs: Any) -> Any:
+        submitted.append(1)
+        return await real_worker(fn, *args, **kwargs)
+
+    setattr(bridge, "_open_worker", counting_worker)
+    reads: list[str] = []
+    real = module.read_condensed_page
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        reads.append("read")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(module, "read_condensed_page", spy)
+    busy = threading.Event()
+    release = threading.Event()
+    first: asyncio.Task[Any] | None = None
+    second: asyncio.Task[Any] | None = None
+    try:
+
+        def blocker() -> str:
+            busy.set()
+            assert release.wait(10.0), "test barrier did not release"
+            return "blocker"
+
+        with open_io.use_worker(bridge._open_worker):
+            gate = asyncio.create_task(open_io.offload(blocker))
+            await _wait_until(busy.is_set, "the single snapshot worker to be occupied")
+            first = asyncio.create_task(bridge.history(condensed=True, limit=2))
+            second = asyncio.create_task(bridge.history(condensed=True, limit=2))
+            await _wait_until(
+                lambda: len(submitted) >= 2 and _condensed_flight_waiters() == 2,
+                "the shared read to be queued behind the busy worker",
+            )
+            first.cancel()
+            second.cancel()
+            for task in (first, second):
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            assert _condensed_flight_waiters() == 0, "no cancelled opener keeps the read alive"
+            # Let the flight's cancellation reach the pool queue, then free the
+            # lane: a read that was still queued would run right now.
+            for _ in range(10):
+                await asyncio.sleep(0)
+            release.set()
+            assert await gate == "blocker"
+        await asyncio.sleep(0.1)
+        assert reads == [], "cancelled opens must not consume the snapshot lane"
+        # The lane still serves a live open afterwards.
+        assert (await bridge.history(condensed=True, limit=2))["condensed"] is True
+        assert reads == ["read"]
+    finally:
+        release.set()
+        pending = [task for task in (first, second) if task is not None and not task.done()]
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        executors.shutdown()

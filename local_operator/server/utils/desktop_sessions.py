@@ -7798,6 +7798,23 @@ class DesktopSessionBridge:
         # open") contract; the stage-level history_s is still measured around
         # this method by the snapshot path.
         if result is None:
+            # ONE WORKER READ PER IDENTICAL PAGE. Two switches asking for the
+            # same page at once (an aborted open's retry, the snapshot and the
+            # SSE open frame) are the same question: share the in-flight read
+            # instead of queueing a duplicate on the bounded lane, and let the
+            # shared read die when its last awaiter leaves (see
+            # ``open_io.offload_coalesced``). The flight key is the cache key
+            # the page would be stored under -- its request arguments plus the
+            # source witness -- so differing witnesses never merge.
+            flight_key: tuple[Any, ...] = (
+                ("condensed-indexed", cache_key)
+                if cache_key is not None
+                else (
+                    ("condensed-streaming", streaming_key)
+                    if streaming_key is not None
+                    else ("condensed-raw", request_key)
+                )
+            )
             candidate: tuple[Any, CondensedPageMeta] | None = None
             if cache_key is None and head.state == "stale":
                 candidate = cache.append_candidate(request_key)
@@ -7807,9 +7824,11 @@ class DesktopSessionBridge:
             timing_marks: list[float] = []
             read_marks: list[float] = []
 
-            def _read_worker() -> tuple[Any, int | None, Any]:
+            def _read_worker() -> tuple[Any, int | None, Any, list[float], list[float], float]:
                 # Worker-side stamp of the page-read start, so the slow-open
-                # line separates the shared-lane queue wait from the read.
+                # line separates the shared-lane queue wait from the read. The
+                # marks ride the shared result: a coalesced joiner reports the
+                # same worker execution against its OWN submission time.
                 timing_marks.append(time.monotonic() - submitted_at)
                 try:
                     base_out: list[Any] = []
@@ -7840,20 +7859,44 @@ class DesktopSessionBridge:
                             else {}
                         ),
                     )
-                    return read_result, read_size, (base_out[0] if base_out else None)
+                    return (
+                        read_result,
+                        read_size,
+                        base_out[0] if base_out else None,
+                        timing_marks,
+                        read_marks,
+                        submitted_at,
+                    )
                 finally:
                     timing_marks.append(time.monotonic())
 
-            result, result_size, result_base = await open_io.offload(_read_worker)
+            (
+                result,
+                result_size,
+                result_base,
+                shared_marks,
+                shared_read_marks,
+                shared_submitted_at,
+            ) = await open_io.offload_coalesced(flight_key, _read_worker)
             resumed_at = time.monotonic()
-            if open_timing is not None and len(timing_marks) >= 2:
-                open_timing.offload_queue_s = timing_marks[0]
-                open_timing.history_worker_s = timing_marks[1] - (submitted_at + timing_marks[0])
-                open_timing.history_resume_s = max(0.0, resumed_at - timing_marks[1])
-                if read_marks:
-                    worker_started = submitted_at + timing_marks[0]
-                    open_timing.history_read_s = max(0.0, read_marks[0] - worker_started)
-                    open_timing.history_size_s = max(0.0, timing_marks[1] - read_marks[0])
+            # A COALESCED JOINER STILL REPORTS A REAL WORKER READ. It shared
+            # the flight's worker execution, so the worker fields are filled
+            # from the SHARED marks against this open's own submission -- queue
+            # wait is 0 when the worker had already started -- while a cache
+            # hit still leaves every worker-only field None (the worker ran
+            # nowhere on that open).
+            if open_timing is not None and len(shared_marks) >= 2:
+                # ``shared_marks[0]`` is an offset from the leader's submission;
+                # ``shared_marks[1]`` and ``shared_read_marks[0]`` are absolute
+                # monotonic stamps (the worker-side ones).
+                worker_started = shared_submitted_at + shared_marks[0]
+                worker_ended = shared_marks[1]
+                open_timing.offload_queue_s = max(0.0, worker_started - submitted_at)
+                open_timing.history_worker_s = max(0.0, worker_ended - worker_started)
+                open_timing.history_resume_s = max(0.0, resumed_at - worker_ended)
+                if shared_read_marks:
+                    open_timing.history_read_s = max(0.0, shared_read_marks[0] - worker_started)
+                    open_timing.history_size_s = max(0.0, worker_ended - shared_read_marks[0])
             if (
                 result is not previous
                 and result_size is not None
