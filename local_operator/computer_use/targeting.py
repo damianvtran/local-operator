@@ -184,6 +184,22 @@ def _logical_span(geometry: FrameGeometry | None) -> tuple[float, float, float, 
     return (base_x, base_y, float(visible.width), float(visible.height))
 
 
+def frame_has_logical_span(geometry: FrameGeometry | None) -> bool:
+    """True when ``geometry`` reports a logical-point span (capture_bounds or crop_rect).
+
+    The legacy ``model_visible`` fallback inside :func:`frame_logical_span` is in
+    screenshot pixels, which can be a downscaled image — window-relative logical
+    crops (zoom) must not be derived from that pixel fallback.
+    """
+    if geometry is None:
+        return False
+    capture = geometry.capture_bounds
+    if capture is not None and capture.width > 0 and capture.height > 0:
+        return True
+    crop = geometry.crop_rect
+    return crop is not None and crop.width > 0 and crop.height > 0
+
+
 def frame_logical_span(
     geometry: FrameGeometry | None,
 ) -> tuple[float, float, float, float] | None:
@@ -701,6 +717,7 @@ __all__ = [
     "desktop_point_to_frame_fraction",
     "format_ax_directory",
     "frame_fraction_to_desktop",
+    "frame_has_logical_span",
     "frame_logical_span",
     "frame_point_to_desktop",
     "is_activation_node",

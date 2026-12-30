@@ -13,10 +13,12 @@ system1 command projection (full float precision), drag suggestions, and the
 from __future__ import annotations
 
 import json
+from io import BytesIO
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
+from PIL import Image
 
 from local_operator.computer_use.backend import (
     NORMALIZED_POINTS_CAPABILITY,
@@ -58,10 +60,12 @@ from local_operator.computer_use.targeting import (
     AxTarget,
     desktop_point_to_frame_fraction,
     frame_fraction_to_desktop,
+    frame_has_logical_span,
     frame_point_to_desktop,
     resolve_click_target,
 )
 from local_operator.computer_use.tool import (
+    _bound_command_frame,
     _command_zoom_crop,
     _remap_action_for_dispatch,
 )
@@ -154,6 +158,7 @@ def test_drag_and_waypoints_carry_normalized_targets() -> None:
         }
     )
     assert action_has_normalized_targets(legacy_drag) is False
+    assert isinstance(legacy_drag, DragAction)
     assert legacy_drag.waypoints == [Point(x=50, y=60)]
     assert "u" not in legacy_drag.model_dump(mode="json", exclude_none=True)["waypoints"][0]
 
@@ -242,11 +247,19 @@ def test_observe_scale_matches_companion_unit_range() -> None:
 
 def test_remap_action_for_host_space_is_identity_when_u_v_present() -> None:
     action = validate_action(
-        {"kind": "click", "observation_id": "obs-1", "frame_id": "f-1", "x": 500, "y": 300,
-         "u": 0.625012345, "v": 0.750098765}
+        {
+            "kind": "click",
+            "observation_id": "obs-1",
+            "frame_id": "f-1",
+            "x": 500,
+            "y": 300,
+            "u": 0.625012345,
+            "v": 0.750098765,
+        }
     )
     remapped = remap_action_for_host_space(action, model_size=(1024, 662), host_size=(1280, 827))
     assert remapped is action
+    assert isinstance(remapped, ClickAction)
     assert remapped.u == 0.625012345 and remapped.x == 500
 
     drag = validate_action(
@@ -264,7 +277,8 @@ def test_remap_action_for_host_space_is_identity_when_u_v_present() -> None:
         }
     )
     assert remap_action_for_host_space(drag, model_size=(1024, 662), host_size=(1280, 827)) is drag
-    # Waypoint-only normalized drag is also remap-identity.
+    # A waypoint-only normalized drag keeps its fractional waypoint and remaps
+    # the integer-only endpoints (mixed components are remapped independently).
     waypoint_only = validate_action(
         {
             "kind": "drag",
@@ -275,12 +289,48 @@ def test_remap_action_for_host_space_is_identity_when_u_v_present() -> None:
             "waypoints": [{"x": 50, "y": 60, "u": 0.25, "v": 0.3}],
         }
     )
-    assert (
-        remap_action_for_host_space(
-            waypoint_only, model_size=(1024, 662), host_size=(1280, 827)
-        )
-        is waypoint_only
+    mixed = remap_action_for_host_space(
+        waypoint_only, model_size=(800, 500), host_size=(1600, 1000)
     )
+    assert isinstance(mixed, DragAction)
+    assert (mixed.start_x, mixed.start_y, mixed.end_x, mixed.end_y) == (20, 40, 200, 240)
+    assert mixed.waypoints == [Point(x=50, y=60, u=0.25, v=0.3)]
+
+    # Fraction endpoints + integer-only waypoint: only the waypoint is remapped.
+    mixed_drag = validate_action(
+        {
+            "kind": "drag",
+            "start_x": 10,
+            "start_y": 20,
+            "end_x": 100,
+            "end_y": 120,
+            "start_u": 0.1,
+            "start_v": 0.2,
+            "end_u": 0.3,
+            "end_v": 0.4,
+            "waypoints": [{"x": 50, "y": 60}, {"x": 70, "y": 80, "u": 0.7, "v": 0.8}],
+        }
+    )
+    remapped_mixed = remap_action_for_host_space(
+        mixed_drag, model_size=(800, 500), host_size=(1600, 1000)
+    )
+    assert isinstance(remapped_mixed, DragAction)
+    assert (
+        remapped_mixed.start_x,
+        remapped_mixed.start_y,
+        remapped_mixed.end_x,
+        remapped_mixed.end_y,
+    ) == (10, 20, 100, 120)
+    assert (
+        remapped_mixed.start_u,
+        remapped_mixed.start_v,
+        remapped_mixed.end_u,
+        remapped_mixed.end_v,
+    ) == (0.1, 0.2, 0.3, 0.4)
+    assert remapped_mixed.waypoints == [
+        Point(x=100, y=120),
+        Point(x=70, y=80, u=0.7, v=0.8),
+    ]
 
 
 def test_legacy_remap_is_still_the_locked_integer_rule() -> None:
@@ -288,6 +338,7 @@ def test_legacy_remap_is_still_the_locked_integer_rule() -> None:
         {"kind": "click", "observation_id": "obs-1", "frame_id": "f-1", "x": 400, "y": 250}
     )
     remapped = remap_action_for_host_space(legacy, model_size=(800, 500), host_size=(1600, 1000))
+    assert isinstance(remapped, ClickAction)
     assert (remapped.x, remapped.y) == (800, 500)
     assert (remapped.x, remapped.y) == (
         map_model_visible_axis(400, 800, 1600),
@@ -312,6 +363,7 @@ def test_clear_and_strip_normalized_targets() -> None:
     )
     cleared = clear_normalized_targets(action)
     assert action_has_normalized_targets(cleared) is False
+    assert isinstance(cleared, DragAction)
     assert cleared.waypoints == [Point(x=50, y=60)]
     assert (cleared.start_x, cleared.start_y, cleared.end_x, cleared.end_y) == (10, 20, 100, 120)
 
@@ -338,9 +390,7 @@ def test_fraction_mapping_scales_negative_origin_and_window_offset(scale: float)
     )
     # u = 0 / v = 0 land on the centre of the first device pixel.
     first = frame_fraction_to_desktop(geometry, 0.0, 0.0)
-    assert first == pytest.approx(
-        (base_x + 0.5 * w / nat_w, base_y + 0.5 * h / nat_h), abs=1e-9
-    )
+    assert first == pytest.approx((base_x + 0.5 * w / nat_w, base_y + 0.5 * h / nat_h), abs=1e-9)
     # u = 1 / v = 1 land on the centre of the last device pixel.
     last = frame_fraction_to_desktop(geometry, 1.0, 1.0)
     assert last == pytest.approx(
@@ -605,9 +655,7 @@ def test_command_zoom_action_projection_and_validation() -> None:
         "reset": True,
     }
     # Region clamped inside the screenshot.
-    clamped = _project(
-        {"kind": "zoom", "x": 0.9, "y": 0.9, "width": 0.5, "height": 0.5}, geometry
-    )
+    clamped = _project({"kind": "zoom", "x": 0.9, "y": 0.9, "width": 0.5, "height": 0.5}, geometry)
     assert clamped["width"] == pytest.approx(0.1)
     assert clamped["height"] == pytest.approx(0.1)
 
@@ -847,8 +895,11 @@ def test_remap_action_for_dispatch_identity_when_host_has_normalized_points() ->
             "v": 0.453125,
         }
     )
-    dispatched = _remap_action_for_dispatch(controller, action, _obs_with_model_visible(1024, 662))
+    dispatched = _remap_action_for_dispatch(
+        cast(Any, controller), action, _obs_with_model_visible(1024, 662)
+    )
     assert dispatched is action
+    assert isinstance(dispatched, ClickAction)
     assert (dispatched.x, dispatched.y, dispatched.u, dispatched.v) == (
         500,
         300,
@@ -870,11 +921,57 @@ def test_remap_action_for_dispatch_degrades_to_remapped_ints_without_capability(
             "v": 0.453125,
         }
     )
-    dispatched = _remap_action_for_dispatch(controller, action, _obs_with_model_visible(1024, 662))
+    dispatched = _remap_action_for_dispatch(
+        cast(Any, controller), action, _obs_with_model_visible(1024, 662)
+    )
     assert action_has_normalized_targets(dispatched) is False
+    assert isinstance(dispatched, ClickAction)
     # Legacy integer remap (model_visible 1024x662 -> host 1280x827).
     assert dispatched.x == map_model_visible_axis(500, 1024, 1280)
     assert dispatched.y == map_model_visible_axis(300, 662, 827)
+
+
+def test_remap_action_for_dispatch_remaps_mixed_drag_legacy_waypoint() -> None:
+    controller = _FakeController([NORMALIZED_POINTS_CAPABILITY], host_size=(1280, 827))
+    drag = validate_action(
+        {
+            "kind": "drag",
+            "observation_id": "obs-1",
+            "frame_id": "f-1",
+            "start_x": 100,
+            "start_y": 100,
+            "end_x": 200,
+            "end_y": 200,
+            "start_u": 0.1,
+            "start_v": 0.2,
+            "end_u": 0.3,
+            "end_v": 0.4,
+            "waypoints": [{"x": 50, "y": 60}],
+        }
+    )
+    dispatched = _remap_action_for_dispatch(
+        cast(Any, controller), drag, _obs_with_model_visible(1024, 662)
+    )
+    assert isinstance(dispatched, DragAction)
+    # Fractions stay un-quantised; the integer-only waypoint is remapped once.
+    assert (dispatched.start_u, dispatched.start_v, dispatched.end_u, dispatched.end_v) == (
+        0.1,
+        0.2,
+        0.3,
+        0.4,
+    )
+    assert (dispatched.start_x, dispatched.start_y, dispatched.end_x, dispatched.end_y) == (
+        100,
+        100,
+        200,
+        200,
+    )
+    assert dispatched.waypoints == [
+        Point(
+            x=map_model_visible_axis(50, 1024, 1280),
+            y=map_model_visible_axis(60, 662, 827),
+        )
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -941,6 +1038,14 @@ def test_command_zoom_crop_math_and_min_size_window_clamp() -> None:
     )
 
 
+WINDOW_CAPTURE_BOUNDS: dict[str, Any] = {
+    "x": 0.0,
+    "y": 0.0,
+    "width": 800.0,
+    "height": 500.0,
+}
+
+
 @pytest.mark.asyncio
 async def test_command_zoom_crops_observe_and_next_click_binds_crop_frame(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -948,9 +1053,7 @@ async def test_command_zoom_crops_observe_and_next_click_binds_crop_frame(
     replies: list[Any] = [
         {
             "done": False,
-            "actions": [
-                {"kind": "zoom", "x": 0.25, "y": 0.5, "width": 0.5, "height": 0.25}
-            ],
+            "actions": [{"kind": "zoom", "x": 0.25, "y": 0.5, "width": 0.5, "height": 0.25}],
             "note": "zoom into the timeline",
         },
         {"done": False, "actions": [{"kind": "click", "x": 0.50004, "y": 0.50004}]},
@@ -964,6 +1067,7 @@ async def test_command_zoom_crops_observe_and_next_click_binds_crop_frame(
         calls,
         _queue,
     ):
+        host.default_capture_bounds = dict(WINDOW_CAPTURE_BOUNDS)
         res = await tool.execute(
             "c-zoom",
             {"op": "command", "command": "Click the exact frame on the timeline", "app_id": APP_A},
@@ -1025,9 +1129,7 @@ async def test_command_zoom_reset_returns_to_full_window_observe(
     replies: list[Any] = [
         {
             "done": False,
-            "actions": [
-                {"kind": "zoom", "x": 0.25, "y": 0.5, "width": 0.5, "height": 0.25}
-            ],
+            "actions": [{"kind": "zoom", "x": 0.25, "y": 0.5, "width": 0.5, "height": 0.25}],
         },
         {"done": False, "actions": [{"kind": "zoom", "reset": True}]},
         {"done": True, "actions": []},
@@ -1040,6 +1142,7 @@ async def test_command_zoom_reset_returns_to_full_window_observe(
         _calls,
         _queue,
     ):
+        host.default_capture_bounds = dict(WINDOW_CAPTURE_BOUNDS)
         res = await tool.execute(
             "c-zoom-reset",
             {"op": "command", "command": "Zoom then reset", "app_id": APP_A},
@@ -1081,6 +1184,7 @@ async def test_command_zoom_budget_and_mixed_plan_are_enforced(
         _calls,
         _queue,
     ):
+        host.default_capture_bounds = dict(WINDOW_CAPTURE_BOUNDS)
         res = await tool.execute(
             "c-zoom-step-budget",
             {"op": "command", "command": "Zoom far", "app_id": APP_A},
@@ -1123,6 +1227,7 @@ async def test_command_zoom_budget_and_mixed_plan_are_enforced(
         _calls,
         _queue,
     ):
+        host.default_capture_bounds = dict(WINDOW_CAPTURE_BOUNDS)
         res2 = await tool.execute(
             "c-zoom-cmd-budget",
             {"op": "command", "command": "Zoom a lot", "app_id": APP_A, "max_steps": 8},
@@ -1152,6 +1257,7 @@ async def test_command_zoom_budget_and_mixed_plan_are_enforced(
         _calls,
         _queue,
     ):
+        host.default_capture_bounds = dict(WINDOW_CAPTURE_BOUNDS)
         res3 = await tool.execute(
             "c-zoom-mixed",
             {"op": "command", "command": "Zoom and click", "app_id": APP_A},
@@ -1167,6 +1273,192 @@ async def test_command_zoom_budget_and_mixed_plan_are_enforced(
 # ---------------------------------------------------------------------------
 # Caption capture_bounds + observe scale pass-through
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_command_zoom_requires_logical_capture_bounds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The mock's default geometry carries only pixel dims (no capture_bounds):
+    # a window-relative logical crop must fail closed rather than emit a crop in
+    # downscaled-image pixels.
+    replies: list[Any] = [
+        {
+            "done": False,
+            "actions": [{"kind": "zoom", "x": 0.1, "y": 0.1, "width": 0.5, "height": 0.5}],
+        },
+    ]
+    async with _command_env(tmp_path, monkeypatch, replies=replies) as (
+        host,
+        _controller,
+        tool,
+        ctx,
+        _calls,
+        _queue,
+    ):
+        res = await tool.execute(
+            "c-zoom-no-bounds",
+            {"op": "command", "command": "Zoom in", "app_id": APP_A},
+            None,
+            None,
+            ctx,
+        )
+    assert res.is_error is True
+    assert res.details is not None
+    assert res.details["details"]["stop_reason"] == "invalid_action"
+    assert "no logical capture bounds" in res.text
+    shot_obs = [
+        req["envelope"]["params"]
+        for req in _wire_paths(host, "/observe")
+        if req["envelope"]["params"].get("mode") == "window_screenshot"
+    ]
+    assert len(shot_obs) == 1  # no cropped re-observe was attempted
+    assert "crop" not in shot_obs[0]
+    assert not _wire_paths(host, "/batch")
+
+    # Unit-level truth table for the guard.
+    pixel_only = FrameGeometry(
+        native=CoordinateSpace(width=1600, height=1000),
+        model_visible=CoordinateSpace(width=800, height=500),
+    )
+    with_bounds = FrameGeometry(
+        native=CoordinateSpace(width=1600, height=1000),
+        model_visible=CoordinateSpace(width=800, height=500),
+        capture_bounds=Rect(x=0.0, y=0.0, width=800.0, height=500.0),
+    )
+    with_crop_rect = FrameGeometry(
+        native=CoordinateSpace(width=1600, height=1000),
+        model_visible=CoordinateSpace(width=800, height=500),
+        crop_rect=Rect(x=0.0, y=0.0, width=400.0, height=250.0),
+    )
+    assert frame_has_logical_span(None) is False
+    assert frame_has_logical_span(pixel_only) is False
+    assert frame_has_logical_span(with_bounds) is True
+    assert frame_has_logical_span(with_crop_rect) is True
+
+
+@pytest.mark.asyncio
+async def test_command_zoom_done_flag_is_honoured(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    replies: list[Any] = [
+        {
+            "done": True,
+            "actions": [{"kind": "zoom", "x": 0.25, "y": 0.5, "width": 0.5, "height": 0.25}],
+        }
+    ]
+    async with _command_env(tmp_path, monkeypatch, replies=replies) as (
+        host,
+        _controller,
+        tool,
+        ctx,
+        _calls,
+        _queue,
+    ):
+        host.default_capture_bounds = dict(WINDOW_CAPTURE_BOUNDS)
+        res = await tool.execute(
+            "c-zoom-done",
+            {"op": "command", "command": "Look closer and finish", "app_id": APP_A},
+            None,
+            None,
+            ctx,
+        )
+    assert res.is_error is False, res.text
+    assert res.details is not None
+    assert res.details["stop_reason"] == "done"
+    step = res.details["steps"][0]
+    assert step["outcome"] == "zoom"
+    assert step["done"] is True
+    assert step["crop"] == {"x": 200.0, "y": 250.0, "width": 400.0, "height": 125.0}
+    shot_obs = [
+        req
+        for req in _wire_paths(host, "/observe")
+        if req["envelope"]["params"].get("mode") == "window_screenshot"
+    ]
+    assert len(shot_obs) == 1  # stopped without paying another screenshot round trip
+    assert not _wire_paths(host, "/batch")
+
+
+@pytest.mark.asyncio
+async def test_command_explicit_scale_is_honoured(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    replies: list[Any] = [{"done": True, "actions": []}]
+    async with _command_env(tmp_path, monkeypatch, replies=replies) as (
+        host,
+        _controller,
+        tool,
+        ctx,
+        _calls,
+        _queue,
+    ):
+        res = await tool.execute(
+            "c-scale",
+            {"op": "command", "command": "Just look", "app_id": APP_A, "scale": 0.5},
+            None,
+            None,
+            ctx,
+        )
+    assert res.is_error is False, res.text
+    assert res.details is not None
+    assert res.details["stop_reason"] == "done"
+    shot = [
+        req["envelope"]["params"]
+        for req in _wire_paths(host, "/observe")
+        if req["envelope"]["params"].get("mode") == "window_screenshot"
+    ]
+    assert shot[0]["scale"] == 0.5
+    # Explicit scale wins: the companion gives max_edge precedence over scale.
+    assert "max_edge" not in shot[0]
+
+
+def _png_bytes(width: int, height: int) -> bytes:
+    buf = BytesIO()
+    Image.new("RGB", (width, height), color=(10, 20, 30)).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def test_bound_command_frame_caps_explicit_scale_and_syncs_model_visible() -> None:
+    raw = _png_bytes(2000, 1250)
+    geometry = FrameGeometry(
+        native=CoordinateSpace(width=4000, height=2500),
+        model_visible=CoordinateSpace(width=2000, height=1250),
+        capture_bounds=Rect(x=50.0, y=60.0, width=4000.0, height=2500.0),
+    )
+    observation = Observation(
+        observation_id="obs-scale",
+        mode="window_screenshot",
+        frame=Frame(frame_id="f-scale", mime_type="image/png", geometry=geometry),
+    )
+    bounded = _bound_command_frame(observation, raw, "image/png")
+    assert bounded is not None
+    out_obs, out_bytes, out_mime = bounded
+    assert out_obs.frame is not None
+    out_geometry = out_obs.frame.geometry
+    assert max(out_geometry.model_visible.width, out_geometry.model_visible.height) <= 1024
+    # capture_bounds (logical span) and native are unchanged: fractions stay
+    # relative to the same span after the client-side downscale.
+    assert out_geometry.capture_bounds == geometry.capture_bounds
+    assert out_geometry.native == geometry.native
+    assert out_bytes != raw
+    assert out_mime in ("image/jpeg", "image/png")
+
+    # A frame already within the cap is returned untouched (no re-encode).
+    small_raw = _png_bytes(64, 40)
+    small_geometry = FrameGeometry(
+        native=CoordinateSpace(width=64, height=40),
+        model_visible=CoordinateSpace(width=64, height=40),
+        capture_bounds=Rect(x=0.0, y=0.0, width=64.0, height=40.0),
+    )
+    small_obs = Observation(
+        observation_id="obs-small",
+        mode="window_screenshot",
+        frame=Frame(frame_id="f-small", mime_type="image/png", geometry=small_geometry),
+    )
+    unchanged = _bound_command_frame(small_obs, small_raw, "image/png")
+    assert unchanged is not None
+    assert unchanged[0] is small_obs
+    assert unchanged[1] is small_raw
 
 
 @pytest.mark.asyncio

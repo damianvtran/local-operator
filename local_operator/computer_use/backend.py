@@ -49,6 +49,7 @@ from local_operator.computer_use.protocol import (
     HEADER_INSTANCE_ID,
     HEADER_SESSION_KEY,
     MAX_LEASE_TTL_S,
+    NORMALIZED_TARGET_KEYS,
     PROTO_VERSION,
     AppsOperation,
     AppsParams,
@@ -87,7 +88,6 @@ from local_operator.computer_use.protocol import (
     encode_strict_json,
     parse_health_bytes,
     parse_response_bytes,
-    NORMALIZED_TARGET_KEYS,
     strip_normalized_targets_payload,
     unsupported_keys_for_platform,
 )
@@ -1077,9 +1077,7 @@ def _has_normalized_target_keys(payload: Mapping[str, Any]) -> bool:
     )
 
 
-def _strip_normalized_request_params(
-    endpoint: str, params: Mapping[str, Any]
-) -> Mapping[str, Any]:
+def _strip_normalized_request_params(endpoint: str, params: Mapping[str, Any]) -> Mapping[str, Any]:
     """Drop normalized target keys from an ``/act`` or ``/batch`` request payload.
 
     Applied at the live capability boundary in :meth:`ComputerHostClient.call` so a

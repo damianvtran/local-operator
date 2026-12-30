@@ -172,8 +172,12 @@ Agents must never run `tccutil reset`, trigger prompts or operate consent UI.
    screenshot is that crop of the window (never upscaled; kept until a new zoom
    or `{"kind":"zoom","reset":true}`), and the next plan's fractions are
    relative to the cropped frame — clicks in the zoomed frame land on the same
-   desktop point (the step row records `outcome:"zoom"` and the crop; bounded to
-   2 zooms/step and 4 per command).
+   desktop point (the step row records `outcome:"zoom"` and the crop, plus
+   `changed:true` as a synthetic marker so the zoom never resets the blind-click
+   digest; `done:true` with a zoom stops as done after applying it; bounded to
+   2 zooms/step and 4 per command). Zoom needs the frame's logical capture
+   bounds (`capture_bounds`/`crop_rect` from companion v0.84.6+); on a companion
+   reporting only pixel geometry the zoom is refused as `invalid_action`.
    Modifiers work on pointer actions (`"modifiers"`: `shift`/`ctrl`/`meta`/`alt`);
    scroll with `ctrl`/`meta` zooms the view, and key chords `meta+=` / `meta+-`
    zoom in/out in zoomable apps.
@@ -249,11 +253,15 @@ Compact 1-line action schemas for `op="act"` (`action={...}`) and `op="batch"` (
   remapped when the shown frame is resampled. On a companion without the
   capability the `u`/`v` keys are omitted on the wire and the legacy integer
   coordinates are dispatched instead. The `command` planner emits these
-  automatically from its fractions; `op="ground"`/drag suggestions include them too.
+  automatically from its fractions, and the exported `suggested_drag_action` /
+  `suggested_marquee_drag_action` helpers include them too; `op="ground"`'s
+  `click_action` still carries integer frame pixels only.
   Optional `op="observe"` parameters: `crop: {x,y,width,height}` (window-relative
   logical points; the returned frame `<screenshot …>` caption includes
   `capture_bounds=…`) and `scale` (0 < scale <= 1, honoured unless `max_edge` is
-  also given; frames are never upscaled past the model edge cap).
+  also given; frames are never upscaled past the model edge cap). `op="command"`
+  honours an explicit `scale` the same way (omitting the default `max_edge`) and
+  still bounds the planner screenshot client-side to the model edge cap.
 - `wait`: `{"kind":"wait","duration_ms":250}`
 - `wait_until`: `{"kind":"wait_until","observation_id":"...","until":"ax_change"|"window_title"|"element_present"|"visual_change"|"motion_stop","match":"...","timeout_ms":5000}`
 - **Inline post-action screenshot (`return_screenshot=True`):** pass on `op="act"` or `op="batch"` to receive the updated screenshot + `observation_id` / `frame_id` inline in one turn without a separate `observe` call.

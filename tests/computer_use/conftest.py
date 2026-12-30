@@ -81,6 +81,9 @@ class MockComputerHostServer:
         # Advertised host capabilities (tests can drop entries to model older
         # companions and call publish_state() to refresh host.json).
         self.advertised_capabilities: list[str] = sorted(state_store.KNOWN_CAPABILITIES)
+        # Optional logical capture_bounds emitted on un-cropped window captures
+        # (mirrors Swift companions that always report their logical span).
+        self.default_capture_bounds: dict[str, Any] | None = None
         self.guide_calls: list[dict[str, Any]] = []
         self.windows_created: int = 0
         self.focus_changes: int = 0
@@ -485,6 +488,8 @@ class MockComputerHostServer:
                             "height": ch,
                         },
                     }
+                elif self.default_capture_bounds is not None:
+                    geometry["capture_bounds"] = dict(self.default_capture_bounds)
                 frame = {
                     "frame_id": f"frame-{self._obs_counter}",
                     "mime_type": "image/png",

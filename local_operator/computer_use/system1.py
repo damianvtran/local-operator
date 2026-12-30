@@ -705,9 +705,7 @@ def _project_command_action(
                 if axis_field in point:
                     frac = _clamp_command_fraction(point[axis_field], axis_field)
                     waypoint_fractions[axis_field] = frac
-                    point[axis_field] = _project_coordinate_fraction(
-                        frac, axis_field, visible_size
-                    )
+                    point[axis_field] = _project_coordinate_fraction(frac, axis_field, visible_size)
             if "x" in waypoint_fractions and "y" in waypoint_fractions:
                 point["u"] = waypoint_fractions["x"]
                 point["v"] = waypoint_fractions["y"]

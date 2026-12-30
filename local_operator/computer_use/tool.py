@@ -153,6 +153,7 @@ from local_operator.computer_use.system1 import (
 from local_operator.computer_use.targeting import (
     TargetingError,
     format_ax_directory,
+    frame_has_logical_span,
     frame_logical_span,
     resolve_click_target,
 )
@@ -681,13 +682,27 @@ def _remap_action_for_dispatch(
         return action
     if action_has_normalized_targets(action):
         client = getattr(controller, "client", None)
-        if host_supports_capability(client, NORMALIZED_POINTS_CAPABILITY):
-            # Unit fractions of the captured span do not move when the shown
-            # frame is resampled: never re-quantise them through host pixels.
-            return action
-        # Legacy host: its strict wire has no u/v, so degrade to the legacy
-        # integer path (remapped below; the backend also strips the keys).
-        action = clear_normalized_targets(action)
+        if not host_supports_capability(client, NORMALIZED_POINTS_CAPABILITY):
+            # Legacy host: its strict wire has no u/v, so degrade to the legacy
+            # integer path (remapped below; the backend also strips the keys).
+            cleared = clear_normalized_targets(action)
+            if not isinstance(
+                cleared,
+                (
+                    ClickAction,
+                    DoubleClickAction,
+                    TripleClickAction,
+                    HoverAction,
+                    MouseDownAction,
+                    MouseUpAction,
+                    DragAction,
+                    ScrollAction,
+                ),
+            ):
+                return action
+            action = cleared
+        # Capable host: fractions stay un-quantised. A mixed drag still has its
+        # integer-only components remapped by ``remap_action_for_host_space``.
     if action.observation_id is None or action.frame_id is None:
         # Frame-less live action: no cached frame to remap from (the host-size
         # lookup treats missing ids as unknown anyway).
@@ -5116,12 +5131,65 @@ COMMAND_PLAN_TIMEOUT_S = 8.0
 COMMAND_SHOT_MAX_EDGE = 1280
 
 
+def _bound_command_frame(
+    observation: Observation,
+    raw_bytes: bytes,
+    mime_type: str,
+) -> tuple[Observation, bytes, str] | None:
+    """Bound an explicitly-scaled command screenshot to the vision edge cap.
+
+    When the caller passed an explicit ``scale`` the companion honoured it (no
+    ``max_edge`` was sent, since max_edge takes precedence over scale), so the
+    returned frame can exceed what the planner should see. Downscale it
+    client-side to ``min(COMMAND_SHOT_MAX_EDGE, model_max_edge)`` (never
+    upscaling) and sync ``model_visible`` so fractional targets stay relative to
+    the same captured span. Returns ``None`` when the frame cannot be decoded.
+    """
+    from local_operator.imaging import bound_image_for_model
+    from local_operator.media import sniff_image
+
+    frame = observation.frame
+    if frame is None:
+        return None
+    cap = min(COMMAND_SHOT_MAX_EDGE, _model_max_edge())
+    info = sniff_image(raw_bytes)
+    if info is None or info.width is None or info.height is None or info.width <= 0:
+        return None
+    if max(info.width, info.height) <= cap:
+        return observation, raw_bytes, mime_type
+    try:
+        payload, wire_mime, _summary = bound_image_for_model(raw_bytes, info, max_edge=cap)
+    except ValueError:
+        return None
+    out_info = sniff_image(payload)
+    if out_info is None or out_info.width is None or out_info.height is None:
+        return None
+    geometry = frame.geometry
+    if (
+        out_info.width != geometry.model_visible.width
+        or out_info.height != geometry.model_visible.height
+    ):
+        geometry = geometry.model_copy(
+            update={"model_visible": CoordinateSpace(width=out_info.width, height=out_info.height)}
+        )
+    frame = frame.model_copy(update={"geometry": geometry, "mime_type": wire_mime})
+    observation = observation.model_copy(update={"frame": frame})
+    return observation, payload, wire_mime
+
+
 async def _command_capture_screenshot(
     oc: _OpContext, target: Target, *, crop: Rect | None = None
 ) -> tuple[Observation, bytes, str] | ToolResult:
     """One cheap ``window_screenshot`` observe for a ``command`` step."""
     params = oc.params
-    shot_max_edge = min(params.max_edge or _model_max_edge(), COMMAND_SHOT_MAX_EDGE)
+    explicit_scale = params.scale is not None and params.max_edge is None
+    shot_max_edge: int | None
+    if explicit_scale:
+        # The companion gives max_edge precedence over scale: omit the default
+        # cap so an explicit scale is honoured, then bound client-side below.
+        shot_max_edge = None
+    else:
+        shot_max_edge = min(params.max_edge or _model_max_edge(), COMMAND_SHOT_MAX_EDGE)
     observe_lease_id = _observe_lease_id_for_target(oc, target)
     observation: Observation = await _observe_with_expired_direct_lease_fallback(
         oc,
@@ -5145,7 +5213,6 @@ async def _command_capture_screenshot(
     post_err = _check_returned_observation_policy(oc, observation, requested_app_id=target.app_id)
     if post_err is not None:
         return post_err
-    _cache_merged_observation(oc.controller, observation)
     frame = observation.frame
     if frame is None:
         return _error_result(
@@ -5157,6 +5224,20 @@ async def _command_capture_screenshot(
             ErrorCode.ACTION_FAILED.value, "command screenshot frame was empty or invalid."
         )
     mime_type = frame.mime_type or "image/jpeg"
+    if explicit_scale:
+        bounded = await asyncio.to_thread(_bound_command_frame, observation, raw_bytes, mime_type)
+        if bounded is None:
+            return _error_result(
+                ErrorCode.ACTION_FAILED.value,
+                "command screenshot frame could not be decoded after an explicit scale.",
+            )
+        observation, raw_bytes, mime_type = bounded
+        frame = observation.frame
+        if frame is None:  # pragma: no cover - _bound_command_frame keeps the frame
+            return _error_result(
+                ErrorCode.ACTION_FAILED.value, "command screenshot lost its frame after scaling."
+            )
+    _cache_merged_observation(oc.controller, observation)
     oc.controller.remember_frame(
         observation_id=observation.observation_id,
         frame_id=frame.frame_id,
@@ -5537,8 +5618,15 @@ async def _op_command(oc: _OpContext) -> ToolResult:
             )
         if active_crop is None:
             # The unzoomed capture defines the window's logical span, which zoom
-            # regions (window-relative) are resolved against.
-            window_span = frame_logical_span(frame.geometry)
+            # regions (window-relative logical points) are resolved against. A
+            # frame carrying only pixel geometry (no capture_bounds/crop_rect)
+            # cannot be cropped in logical points: keep window_span None so a
+            # zoom request fails closed instead of emitting a pixel-unit crop.
+            window_span = (
+                frame_logical_span(frame.geometry)
+                if frame_has_logical_span(frame.geometry)
+                else None
+            )
         shot_digest = _command_frame_digest(frame, image_bytes)
 
         # Close the previous step now that its post-state screenshot exists:
@@ -5687,9 +5775,7 @@ async def _op_command(oc: _OpContext) -> ToolResult:
         # a small region at full available resolution, and fractions on the next
         # plan are relative to that crop.
         zoom_actions = [
-            action
-            for action in plan.actions
-            if str(action.get("kind") or "") == COMMAND_ZOOM_KIND
+            action for action in plan.actions if str(action.get("kind") or "") == COMMAND_ZOOM_KIND
         ]
         if zoom_actions:
             if len(zoom_actions) != len(plan.actions):
@@ -5725,10 +5811,12 @@ async def _op_command(oc: _OpContext) -> ToolResult:
                 or window_span[3] <= 0.0
                 or not all(math.isfinite(value) for value in window_span)
             ):
-                stop_reason = "observe_failed"
+                stop_reason = "invalid_action"
                 stop_error = _error_result(
-                    ErrorCode.ACTION_FAILED.value,
-                    "command cannot zoom: the current frame has no usable logical span.",
+                    ErrorCode.INVALID_REQUEST.value,
+                    "command cannot zoom: the current frame reports no logical capture bounds "
+                    "(capture_bounds/crop_rect), so a window-relative logical crop cannot be "
+                    "computed on this companion.",
                     details={"step_index": step_index, "model_ms": plan.latency_ms},
                 )
                 break
@@ -5748,7 +5836,10 @@ async def _op_command(oc: _OpContext) -> ToolResult:
                 "outcome": "zoom",
                 "actions": [COMMAND_ZOOM_KIND] * len(zoom_actions),
                 "model_ms": plan.latency_ms,
-                # The next screenshot is a different (cropped) frame, not a page change.
+                # Synthetic marker: the next screenshot is a different (cropped)
+                # frame, not a page change, so the loop must not treat the zoom
+                # as a screen change (the AX snapshot stays fresh and the
+                # blind-click digest is kept).
                 "changed": True,
                 "zooms": applied_zooms,
                 "crop": (
@@ -5762,6 +5853,13 @@ async def _op_command(oc: _OpContext) -> ToolResult:
                     else None
                 ),
             }
+            if plan.done:
+                # done=true with actions means "run these, then stop": the zoom
+                # is applied for the final view/receipt and the command stops.
+                zoom_row["done"] = True
+                steps.append(zoom_row)
+                stop_reason = "done"
+                break
             steps.append(zoom_row)
             continue
 

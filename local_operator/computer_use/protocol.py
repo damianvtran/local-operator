@@ -1417,9 +1417,7 @@ def strip_normalized_targets_payload(payload: Mapping[str, Any]) -> dict[str, An
     waypoints = out.get("waypoints")
     if isinstance(waypoints, list):
         out["waypoints"] = [
-            {k: v for k, v in wp.items() if k not in ("u", "v")}
-            if isinstance(wp, Mapping)
-            else wp
+            {k: v for k, v in wp.items() if k not in ("u", "v")} if isinstance(wp, Mapping) else wp
             for wp in waypoints
         ]
     return out
@@ -1441,13 +1439,15 @@ def remap_action_for_host_space(
     sending exact host-space coordinates to the companion.
 
     Non-pointer actions and identity mappings (``model_size == host_size``) are
-    returned unchanged. A pointer action carrying normalized ``(u, v)`` targets
-    is returned unchanged too: fractions of the captured span do not move when
-    the shown frame is resampled, so its point is never re-quantised here.
+    returned unchanged. Normalized ``(u, v)`` targets and the coordinate pairs
+    that carry them stay untouched: a fraction of the captured span does not
+    move when the shown frame is resampled, so it is never re-quantised here.
+    A mixed drag keeps its fractional components and remaps only the
+    integer-only ones (e.g. fraction endpoints with an integer-only waypoint).
     """
     if not isinstance(action, (*_POINTER_XY_ACTIONS, DragAction)):
         return action
-    if action_has_normalized_targets(action):
+    if not isinstance(action, DragAction) and action_has_normalized_targets(action):
         return action
     mv_w, mv_h = model_size
     host_w, host_h = host_size
@@ -1472,21 +1472,39 @@ def remap_action_for_host_space(
     if (mv_w, mv_h) == (host_w, host_h):
         return action
     if isinstance(action, DragAction):
-        updates: dict[str, Any] = {
-            "start_x": map_model_visible_axis(action.start_x, mv_w, host_w, axis="start_x"),
-            "start_y": map_model_visible_axis(action.start_y, mv_h, host_h, axis="start_y"),
-            "end_x": map_model_visible_axis(action.end_x, mv_w, host_w, axis="end_x"),
-            "end_y": map_model_visible_axis(action.end_y, mv_h, host_h, axis="end_y"),
-        }
+        updates: dict[str, Any] = {}
+        if action.start_u is None and action.start_v is None:
+            updates["start_x"] = map_model_visible_axis(
+                action.start_x, mv_w, host_w, axis="start_x"
+            )
+            updates["start_y"] = map_model_visible_axis(
+                action.start_y, mv_h, host_h, axis="start_y"
+            )
+        if action.end_u is None and action.end_v is None:
+            updates["end_x"] = map_model_visible_axis(action.end_x, mv_w, host_w, axis="end_x")
+            updates["end_y"] = map_model_visible_axis(action.end_y, mv_h, host_h, axis="end_y")
         if action.waypoints is not None:
-            updates["waypoints"] = [
-                Point(
-                    x=map_model_visible_axis(wp.x, mv_w, host_w, axis=f"waypoints[{idx}].x"),
-                    y=map_model_visible_axis(wp.y, mv_h, host_h, axis=f"waypoints[{idx}].y"),
+            remapped_waypoints: list[Point] = []
+            waypoints_changed = False
+            for idx, wp in enumerate(action.waypoints):
+                if wp.u is not None or wp.v is not None:
+                    # Fractional waypoint: host-space independent target.
+                    remapped_waypoints.append(wp)
+                    continue
+                waypoints_changed = True
+                remapped_waypoints.append(
+                    Point(
+                        x=map_model_visible_axis(wp.x, mv_w, host_w, axis=f"waypoints[{idx}].x"),
+                        y=map_model_visible_axis(wp.y, mv_h, host_h, axis=f"waypoints[{idx}].y"),
+                    )
                 )
-                for idx, wp in enumerate(action.waypoints)
-            ]
+            if waypoints_changed:
+                updates["waypoints"] = remapped_waypoints
+        if not updates:
+            return action
         return action.model_copy(update=updates)
+    if action_has_normalized_targets(action):
+        return action
     return action.model_copy(
         update={
             "x": map_model_visible_axis(action.x, mv_w, host_w, axis="x"),
