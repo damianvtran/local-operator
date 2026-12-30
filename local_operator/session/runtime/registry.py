@@ -59,7 +59,7 @@ from typing import Any, Callable, Literal, NamedTuple, TypeVar
 
 from local_operator import procstate
 from local_operator.paths import config_dir
-from local_operator.procstate import is_zombie, zombie_states
+from local_operator.procstate import is_zombie, process_samples
 from local_operator.session.runtime import artefact_names
 from local_operator.session.runtime.types import (
     HEARTBEAT_INTERVAL_S,
@@ -627,6 +627,8 @@ class Liveness(NamedTuple):
     """
 
     state: Literal["live", "wedged", "stale"]
+    # The PID may be alive while the publication is stale. Only the PID
+    # fact licenses a physical sweep. Consumers of session state use state.
     pid_alive: bool
     heartbeat_age_s: float
 
@@ -643,7 +645,7 @@ def zombie_probe_due(record: Any, now: float) -> bool:
     ONE HOME for the gate, because two callers need the same answer: the
     classifier below decides whether to ask, and :func:`scan` needs the same
     decision UP FRONT so it can ask for the whole quiet set in one probe (see
-    :func:`local_operator.procstate.zombie_states`). A second copy of the
+    :func:`local_operator.procstate.process_samples`). A second copy of the
     ``HEARTBEAT_INTERVAL_S * 1.5`` rule would be exactly the drift this module's
     single-owner contract exists to prevent.
 
@@ -653,18 +655,50 @@ def zombie_probe_due(record: Any, now: float) -> bool:
     return heartbeat_age_s(record, now=now) > HEARTBEAT_INTERVAL_S * 1.5
 
 
+def _reused_session_pid(
+    record: DiscoveryRecord, root: Path, sample: procstate.ProcessSample
+) -> bool:
+    """A quiet runtime's lease can prove that a live PID now belongs to a stranger.
+
+    Discovery files survive a crash or reboot. Reuse the kernel sample that already
+    answered the zombie question and the same birth-token contract as resume. The
+    heartbeat only tells us WHEN to ask. Comparing wall times here would risk
+    displacing a real writer after clock changes or a coarse timestamp.
+    """
+    if not isinstance(record, SessionRecord) or sample.birth is None:
+        return False
+    sid = record.session_id
+    if not isinstance(sid, str) or sid in ("", ".", "..") or Path(sid).name != sid:
+        return False
+    from local_operator.session_lease import LEASE_NAME, _read_claim
+
+    claim = _read_claim(root / "sessions" / sid / LEASE_NAME, strict_identity=True)
+    if claim.pid != record.pid or not claim.generation:
+        return False
+    return (
+        sample.is_birth(*claim.birth) is False
+        and procstate.valid_birth_token(claim.birth_scheme, claim.birth_token)
+        and procstate.valid_birth_token(claim.birth_scheme, sample.birth)
+    )
+
+
 def classify(
     record: DiscoveryRecord,
     *,
     now: float | None = None,
     check_zombie: bool | None = None,
     zombie: bool | None = None,
+    sample: procstate.ProcessSample | None = None,
+    session_root: Path | None = None,
 ) -> Liveness:
     """The single owner of the ``live`` / ``wedged`` / ``stale`` vocabulary.
 
     Two facts, no more: pid liveness and heartbeat freshness.
 
-    - ``stale`` — the pid is gone. Nothing is left to talk to.
+    - ``stale`` — the original owner is gone. For a quiet session, callers
+      holding a process ``sample`` and its ``session_root`` can prove PID reuse
+      against that session's lease. A missing or incomparable identity never
+      demotes a quiet owner.
     - ``wedged`` — the pid exists and the owner has not written a beat inside
       ``HEARTBEAT_TIMEOUT_S``. **DEGRADED-RESPONSIVENESS EVIDENCE, and that is
       the whole of the claim.** The beat is authored by the runtime's own
@@ -692,7 +726,8 @@ def classify(
     gone quiet, which is either an owner that stopped reporting or a process
     that died without being reaped. Pass a bool to force it.
 
-    ``zombie`` is the ANSWER to that same question, for a caller that has already
+    ``sample`` supplies zombie state and identity. ``zombie`` supplies
+    only the ANSWER to the zombie question, for a caller that has already
     asked it: :func:`scan` asks ONCE for a whole quiet population, and a caller
     holding the answer must not be sent back for it one pid at a time. That is
     not a nicety — QA round 2 (Q5) measured the batch's ``True`` ("this pid is a
@@ -706,12 +741,19 @@ def classify(
     """
     moment = time.time() if now is None else now
     age = heartbeat_age_s(record, now=moment)
+    if sample is not None:
+        zombie = sample.zombie
     if zombie is not None:
         alive = pid_alive(record.pid, check_zombie=False) and not zombie
     else:
         zombie_probe = zombie_probe_due(record, moment) if check_zombie is None else check_zombie
         alive = pid_alive(record.pid, check_zombie=zombie_probe)
-    if not alive:
+    if not alive or (
+        age > HEARTBEAT_TIMEOUT_S
+        and sample is not None
+        and session_root is not None
+        and _reused_session_pid(record, session_root, sample)
+    ):
         state: Literal["live", "wedged", "stale"] = "stale"
     elif age > HEARTBEAT_TIMEOUT_S:
         state = "wedged"
@@ -837,7 +879,9 @@ def scan(
     """Read every record in one namespace, classifying each as ``live`` /
     ``wedged`` / ``stale``.
 
-    - ``stale``: pid is gone — the record is moved aside (:func:`_reap_dead_record`).
+    - ``stale``: the owner is gone. A dead PID permits moving its record
+      aside. A reused live PID may publish a replacement at any time, so
+      its old record stays in place until the PID exits or republishes.
     - ``wedged``: pid alive but the owner has not reported for longer than
       the timeout. The daemon keeps the record and shows it degraded; the
       verdict's exact weight is :func:`classify`'s to state, and it is not a
@@ -867,8 +911,9 @@ def scan(
     :func:`classify` rather than widening this return type.
 
     ``parse`` is what makes the rule above usable by both namespaces without a
-    second copy of it: the classification reads only ``pid`` and
-    ``heartbeat_at``, which every record type has, so the caller supplies the
+    second copy of it: generic classification requires only ``pid`` and
+    ``heartbeat_at``. Only quiet session records additionally consult the
+    lease named by ``session_id`` to detect PID reuse. The caller supplies the
     deserializer for its own type and gets its own type back. It defaults to
     the session record, which is what every existing caller means.
 
@@ -891,7 +936,7 @@ def scan(
       desktop feed's, which shares its rows with ``decorate_rows`` — passes it
       through rather than re-deciding it here. On the DERIVED path the probe is
       spent ONCE FOR THE WHOLE QUIET SET (:func:`local_operator.procstate.
-      zombie_states`): the policy is per record but the answer is per pid, and
+      process_samples`): the policy is per record but the answer is per pid, and
       this function is the one place that has the population in hand, so a
       1 Hz reader over a hundred quiet records costs one fork rather than a
       hundred. The verdicts are the same ones the per-record probe returned,
@@ -924,7 +969,8 @@ def scan(
     """
     # Strict is opt-in for consent: missing/unreadable inventories are unknown,
     # while a successfully read empty directory positively proves no records.
-    directory = run_dir(root, dirname)
+    config_root = root or config_dir()
+    directory = run_dir(config_root, dirname)
     if not directory.is_dir():
         if strict:
             raise FileNotFoundError(directory)
@@ -979,38 +1025,27 @@ def scan(
     # it is this function's contract with its callers rather than a fact about
     # the record.
     #
-    # ``answers`` holds the VERDICT per pid, not a policy flag: a pid the batch
-    # does not name is answered per record below.
-    answers: dict[int, bool] = {}
-    if check_zombie is None:
-        # Signal-0 first: a pid that is not there is `stale` whatever `ps` would
-        # have said, so it is not worth a place in the batch.
-        answers = zombie_states(
-            [
-                record.pid
-                for _path, record in parsed
-                if zombie_probe_due(record, now) and pid_alive(record.pid)
-            ]
-        )
+    # Take the process identity from the SAME probe as the zombie answer.
+    # Missing answers keep the per-record zombie fallback. Explicit cheap reads
+    # and a population of fresh beats do not need any process-table sampling.
+    samples: dict[int, procstate.ProcessSample] = {}
+    if check_zombie is not False:
+        quiet = [
+            record.pid
+            for _path, record in parsed
+            if (check_zombie or zombie_probe_due(record, now)) and pid_alive(record.pid)
+        ]
+        if quiet:
+            samples = process_samples(quiet)
+    session_root = config_root if dirname == RUN_DIRNAME else None
     for path, record in parsed:
-        if check_zombie is not None:
-            verdict = classify(record, now=now, check_zombie=check_zombie)
-        elif record.pid in answers:
-            # The batch's ANSWER. Handing it on as the policy flag would send a
-            # proven zombie back for its own `ps` fork — one per corpse per
-            # probe, which is what QA round 2 measured as Q5 (201 forks and a
-            # 0.5 Hz doorbell at 200 zombie records).
-            verdict = classify(record, now=now, zombie=answers[record.pid])
-        else:
-            # NO ANSWER FROM THE BATCH — it failed, or `ps` did not report this
-            # pid — so the derived policy asks per record. COST OVER WRONGNESS
-            # (QA round 2, Q6): the batch's failure mode is population-wide, and
-            # reading a missing answer as "not a zombie" would paint "process
-            # alive" over a corpse right across the quiet set. The per-record
-            # probe is the pre-batch cost for the records the batch could not
-            # answer, and it is affordable because a failure is rare (the batch
-            # answers 200 pids in ~13 ms against its own 1.0 s timeout).
-            verdict = classify(record, now=now)
+        sample = samples.get(record.pid)
+        verdict = classify(
+            record, now=now, check_zombie=check_zombie, sample=sample, session_root=session_root
+        )
+        # A birth mismatch makes the record stale, but a live holder could
+        # republish between any final read and a rename of its PID path.
+        # The sweep therefore remains strictly a dead-PID operation.
         if not verdict.pid_alive and reap:
             _reap_dead_record(directory, path, record.pid)
         out.append((record, verdict.state))

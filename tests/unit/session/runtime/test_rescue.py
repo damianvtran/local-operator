@@ -43,7 +43,7 @@ def alive(monkeypatch: pytest.MonkeyPatch) -> set[int]:
     """
     live: set[int] = set()
     monkeypatch.setattr(registry, "pid_alive", lambda pid, *, check_zombie=False: pid in live)
-    monkeypatch.setattr(registry, "zombie_states", lambda pids: {})
+    monkeypatch.setattr(registry, "process_samples", lambda pids: {})
     return live
 
 

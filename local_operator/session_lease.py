@@ -142,7 +142,7 @@ def _pid_state(
     return "dead" if sample.is_birth(scheme, token) is False else "live"
 
 
-def _read_claim(path: Path) -> "Claim":
+def _read_claim(path: Path, *, strict_identity: bool = False) -> "Claim":
     """The claim's four fields, all-``None`` when it says nothing usable.
 
     ONE parser for one artifact. A second reader beside it is how two callers
@@ -152,6 +152,18 @@ def _read_claim(path: Path) -> "Claim":
     """
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
+        # Discovery needs positive evidence to demote a quiet session. The
+        # historical coercions below can turn a malformed JSON value into an
+        # apparent token mismatch. Leave lease acquisition/recovery unchanged.
+        if strict_identity and (
+            not isinstance(data, dict)
+            or type(data.get("pid")) is not int
+            or any(
+                not isinstance(data.get(key), str) or not data[key].strip()
+                for key in ("generation", "birth_scheme", "birth_token")
+            )
+        ):
+            return Claim(None, None, None, None)
         token = data.get("generation")
         pid = data.get("pid")
         scheme = data.get("birth_scheme")
@@ -163,6 +175,10 @@ def _read_claim(path: Path) -> "Claim":
             birth_token=str(birth) if birth else None,
         )
     except (OSError, ValueError, TypeError):
+        return Claim(None, None, None, None)
+    except RecursionError:
+        if not strict_identity:
+            raise
         return Claim(None, None, None, None)
 
 
