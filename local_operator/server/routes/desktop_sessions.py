@@ -1941,7 +1941,17 @@ async def arm_boot_listed_facade_prewarm(app: Any) -> int:
         pool = None
         if handoff:
             pool = pool_for(app)
-            pool.seed_prewarm_handoff(handoff)
+            seeded = pool.seed_prewarm_handoff(handoff)
+            # WARNING so the desktop serve root (WARNING) records that the
+            # arriving image DID consume the leaving image's handoff and how
+            # many ids it queued; the per-id build and the pass summary follow
+            # as ``decision=warm reason=handoff`` / ``handoff warmed``.
+            logger.warning(
+                "[facade-prewarm] handoff consumed: %d ids, seeded=%d, first=%s",
+                len(handoff),
+                seeded,
+                handoff[0],
+            )
         ids = await run_background(
             getattr(app.state, "executors", None), listed_facade_head_ids, config_dir
         )
