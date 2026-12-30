@@ -17029,18 +17029,17 @@ class DesktopSessions:
         # proves whether the arriving image really warmed what it was handed.
         handoff_seen = 0
         handoff_warmed = 0
-        handoff_first: str | None = None
         handoff_first_warm = False
 
-        def note_handoff(is_handoff: bool, session_id: str, *, ok: bool) -> None:
-            nonlocal handoff_seen, handoff_warmed, handoff_first, handoff_first_warm
+        def note_handoff(is_handoff: bool, *, ok: bool) -> None:
+            nonlocal handoff_seen, handoff_warmed, handoff_first_warm
             if not is_handoff:
                 return
+            first = handoff_seen == 0
             handoff_seen += 1
             if ok:
                 handoff_warmed += 1
-            if handoff_first is None:
-                handoff_first = session_id
+            if first:
                 handoff_first_warm = ok
 
         try:
@@ -17071,7 +17070,7 @@ class DesktopSessions:
                         self._warm_priorities.setdefault(session_id, 1)
                     ranked[session_id] = prio
                     skipped += 1
-                    note_handoff(is_handoff, session_id, ok=True)
+                    note_handoff(is_handoff, ok=True)
                     continue
                 bridge = self.bridges.get(session_id)
                 if bridge is not None and (
@@ -17082,11 +17081,11 @@ class DesktopSessions:
                     or bridge._closing
                 ):
                     skipped += 1
-                    note_handoff(is_handoff, session_id, ok=False)
+                    note_handoff(is_handoff, ok=False)
                     continue
                 if session_id in self.drafts:
                     skipped += 1
-                    note_handoff(is_handoff, session_id, ok=False)
+                    note_handoff(is_handoff, ok=False)
                     continue
                 victim: str | None = None
                 if len(self._warm_facades) >= WARM_FACADE_LIMIT:
@@ -17097,7 +17096,7 @@ class DesktopSessions:
                             session_id,
                         )
                         skipped += 1
-                        note_handoff(is_handoff, session_id, ok=False)
+                        note_handoff(is_handoff, ok=False)
                         continue
                 victim_was_warm = victim is not None and victim in self._warm_facades
                 built_at = time.monotonic()
@@ -17105,7 +17104,7 @@ class DesktopSessions:
                 # built and registered: a failed build must leave the existing
                 # warm LRU untouched.
                 ok = await self.prewarm_facade(session_id, replace=victim)
-                note_handoff(is_handoff, session_id, ok=ok)
+                note_handoff(is_handoff, ok=ok)
                 if ok:
                     warmed += 1
                     if victim is not None and victim_was_warm and victim not in self._warm_facades:

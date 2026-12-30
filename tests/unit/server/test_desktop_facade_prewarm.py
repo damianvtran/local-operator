@@ -1453,9 +1453,10 @@ async def test_realistic_steady_state_handoff_is_bounded_and_keeps_its_head(
         pool.note_viewed(ids[-1])
         handoff = pool.prewarm_handoff_ids()
         assert len(handoff) == module.WARM_FACADE_LIMIT
-        assert handoff[:2] == (ids[-1], ids[module.WARM_FACADE_LIMIT]), (
-            "the two just-viewed sessions lead even on a full warm LRU"
-        )
+        assert handoff[:2] == (
+            ids[-1],
+            ids[module.WARM_FACADE_LIMIT],
+        ), "the two just-viewed sessions lead even on a full warm LRU"
         newest_warm = ids[module.WARM_FACADE_LIMIT - 1]
         assert handoff[2] == newest_warm, "most-recently-warmed leads the carried warm tail"
         assert len(set(handoff)) == module.WARM_FACADE_LIMIT

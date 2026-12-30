@@ -760,9 +760,7 @@ def capture_move_handoff(app: Any) -> Path | None:
         config_manager = getattr(state, "config_manager", None)
         config_dir = getattr(config_manager, "config_dir", None)
         if not callable(ids_of) or config_dir is None:
-            logger.warning(
-                "[facade-prewarm] handoff not written: no desktop pool with a hot set"
-            )
+            logger.warning("[facade-prewarm] handoff not written: no desktop pool with a hot set")
             return None
         raw_ids = ids_of()
         if not isinstance(raw_ids, (list, tuple)) or not raw_ids:
