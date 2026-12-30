@@ -281,6 +281,8 @@ async def test_parallel_t0_ack_and_short_circuit(isolated_env: Path) -> None:
     sdir.mkdir(parents=True)
 
     scenario = {"mode": "short_circuit_instant"}
+    s2_entered = asyncio.Event()
+    parallel_preemption_armed: list[bool] = []
     s2_started_at: list[float] = []
     reflex_finished_at: list[float] = []
     s2_calls = 0
@@ -291,7 +293,10 @@ async def test_parallel_t0_ack_and_short_circuit(isolated_env: Path) -> None:
         purpose = getattr(request, "purpose", "")
         if purpose == "computer_reflex":
             if scenario["mode"] == "short_circuit_instant":
-                await asyncio.sleep(0.09)
+                # Force actual overlap. A fast reflex can legitimately finish
+                # before the first provider request on a busy host. A serial
+                # headstart would have no preemption handle when S2 enters.
+                await asyncio.wait_for(s2_entered.wait(), timeout=10)
                 body = {
                     "intent_class": "instant_answer",
                     "action_kind": "hud_answer",
@@ -342,6 +347,9 @@ async def test_parallel_t0_ack_and_short_circuit(isolated_env: Path) -> None:
         # System 2 stream
         s2_calls += 1
         s2_started_at.append(time.perf_counter())
+        if scenario["mode"] == "short_circuit_instant":
+            parallel_preemption_armed.append(cs._turn_reflex_abort is not None)
+            s2_entered.set()
         if scenario["mode"] in ("short_circuit_instant", "short_circuit_safe_action"):
             # Slow System 2: waits 0.35s before first token -> reflex aborts it pre-output!
             await asyncio.sleep(0.35)
@@ -448,13 +456,12 @@ async def test_parallel_t0_ack_and_short_circuit(isolated_env: Path) -> None:
         p95_ack_ms = ack_samples_ms[int(0.95 * (len(ack_samples_ms) - 1))]
         assert p95_ack_ms <= 5.0, f"Initial HUD ack p95 took {p95_ack_ms:.2f} ms"
 
-        # System 2 launched immediately in parallel at t=0 (NOT delayed 220 ms!),
-        # and strictly before the 40 ms reflex lane finished.
+        # Both lanes are live concurrently, with the parallel short-circuit
+        # signal armed (the legacy 220 ms serial track never sets it).
+        assert parallel_preemption_armed == [True]
         assert len(s2_started_at) == 1
         assert len(reflex_finished_at) == 1
         assert s2_started_at[0] < reflex_finished_at[0]
-        s2_delay_ms = (s2_started_at[0] - t_start) * 1000.0
-        assert s2_delay_ms < 180.0, f"System 2 started after {s2_delay_ms:.1f} ms (expected <180ms)"
 
         # Clean short-circuit: 1 user + 1 reflex assistant row, 1 AgentStart/End,
         # and ONLY the reflex assistant MessageStart/MessageEnd pair (no phantom S2 stub!).
@@ -2968,7 +2975,7 @@ class _SlowCompanion:
 
 @pytest.mark.asyncio()
 async def test_first_turn_joins_inflight_prewarm_for_grounded_snapshot(isolated_env: Path) -> None:
-    # ~120 ms prewarm: status 90 ms (> the old 80 ms turn cap) + apps 30 ms.
+    # Concurrent prewarm: status 90 ms (> the old 80 ms turn cap), apps 30 ms.
     cs, seen = _grounding_session(isolated_env, "first_turn_join", s2_delay_s=2.0)
     companion = _SlowCompanion(status_s=0.09, apps_s=0.03)
     await _install_cache(
@@ -3023,8 +3030,8 @@ async def test_prewarm_join_is_bounded_and_never_stacks_a_second_probe(isolated_
         await cache.aclose()
 
     # Prewarm status slower than the cap: bounded wait, fast lane stays
-    # available with unknown facts (a slow probe is not an absent companion),
-    # and no second probe is stacked.
+    # available with independently observed app IDs. Even a roster row
+    # claiming frontmost must not promote a timed-out status to known focus.
     stuck = _SlowCompanion(status_s=1.0, apps_s=0.01)
     cache2 = DesktopContextCache(
         config_dir=isolated_env, session_id="join-timeout", client=cast(Any, stuck)
@@ -3037,8 +3044,10 @@ async def test_prewarm_join_is_bounded_and_never_stacks_a_second_probe(isolated_
         elapsed2 = time.perf_counter() - t0
         assert elapsed2 < DESKTOP_PREWARM_STATUS_CAP_S + 0.15
         assert snap2.companion_available is True
-        assert snapshot_grounding(snap2) == {"frontmost": False, "roster": False}
-        assert stuck.status_calls == 1
+        assert snapshot_grounding(snap2) == {"frontmost": False, "roster": True}
+        assert ("com.apple.finder", "Finder") in snap2.running_apps
+        assert snap2.app_id is snap2.window_title is snap2.user_pointer is None
+        assert stuck.status_calls == stuck.apps_calls == 1
         warm.cancel()
         await asyncio.gather(warm, return_exceptions=True)
     finally:
@@ -3262,7 +3271,7 @@ async def test_close_during_first_turn_join_leaves_no_background_work(isolated_e
     leftover = {t for t in asyncio.all_tasks() if not t.done()} - before
     leftover.discard(asyncio.current_task())  # type: ignore[arg-type]
     assert leftover == set()
-    assert companion.apps_calls == apps_calls_at_close == 0
+    assert companion.apps_calls == apps_calls_at_close == 1
     assert cache._apps_task is None and cache._status_task is None
     assert cache.start_prewarm() is None
     assert (await cache.snapshot()).companion_available is False

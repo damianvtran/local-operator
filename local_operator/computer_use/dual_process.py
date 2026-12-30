@@ -213,18 +213,22 @@ REFLEX_SYSTEM_PROMPT = (
     "needs_system2=true when the task needs System 2's non-GUI tools (shell, files, web "
     "search, conversation history, Chief of Staff delegation) or multi-step planning "
     "before acting.\n"
-    "- For trivial direct UI commands or trivial instant answers, emit a crisp "
-    "hud_step/hud_text.\n"
-    "- For anything contextual, multi-step, or delegating to Chief of Staff, emit ONLY a calm "
-    'ack (e.g. hud_step="Checking with Aida…") with needs_system2=true.\n'
-    '- Desktop facts marked "not observed yet"/"not loaded yet" are UNKNOWN, not empty: never '
-    "state what is open or running; set needs_system2=true. If the user explicitly asks to use "
+    "- Treat a direct app switch as safe_immediate_action. Mentioning an app in a "
+    "question or a quote does not request a switch. Use focus_app with the observed "
+    "running app ID, or open_app with a known launch ID. Never guess an ID. "
+    "If the identity is uncertain, hand off to verify it. Use "
+    "needs_system2=false for just the switch, true if the brain must continue the task. "
+    "Keep hud_step/hud_text brief.\n"
+    "- For tasks that need planning before any action, emit only a calm ack and hand off.\n"
+    '- Desktop facts marked "not observed yet"/"not loaded yet" are UNKNOWN, not empty. '
+    "Hand off answers that need those facts, but an explicit app launch with a known ID "
+    "does not need a roster. If the user explicitly asks to use "
     "a tool (e.g. list or inspect via computer), that is never an instant_answer: emit "
     'intent_class="delegate_or_plan", needs_system2=true.\n'
     "- When a 'User pointer:' or 'Pointer trail:' line is present it is the user's physical "
     "mouse (screen points), the element under it, and recent waypoints/clicks/dwells with "
     "ages in ms before now: use it to resolve 'this', 'here', or 'the one I mean'. Never "
-    "state pointer facts that are absent."
+    "state pointer facts that are absent.\n"
     "- A 'Current directive from the background session' line is the authoritative next "
     "on-screen step: carry it out instead of inventing a different action. Setting "
     "needs_system2=true (or delegate_or_plan) hands the utterance to the background session."
@@ -1064,7 +1068,6 @@ class DesktopContextCache:
 
     @staticmethod
     def _parse_apps_result(apps_res: Any) -> _AppsSnapshot:
-        running_pairs: list[tuple[str, str]] = []
         apps_by_id: dict[str, tuple[str, str | None]] = {}
         frontmost_app_id: str | None = None
         frontmost_name: str | None = None
@@ -1086,8 +1089,6 @@ class DesktopContextCache:
                         if isinstance(raw_title, str) and raw_title.strip()
                         else None
                     )
-                    if len(running_pairs) < 12:
-                        running_pairs.append((aid, name or aid))
                     apps_by_id[aid] = (name or aid, win_title)
                     if entry.get("frontmost"):
                         frontmost_app_id = aid
@@ -1096,7 +1097,9 @@ class DesktopContextCache:
                     if entry.get("secure_input"):
                         secure_input = True
         return _AppsSnapshot(
-            running_apps=tuple(running_pairs),
+            # Keep the entire already-indexed roster locally. Truncating at
+            # parse time can hide the one app the user names on their next turn.
+            running_apps=tuple((aid, name) for aid, (name, _) in apps_by_id.items()),
             apps_by_id=apps_by_id,
             frontmost_app_id=frontmost_app_id,
             frontmost_name=frontmost_name,
@@ -1316,7 +1319,7 @@ class DesktopContextCache:
         force: bool = False,
         include_observation: bool = False,
     ) -> None:
-        """Warm ``status()`` (generous cap) and then ``apps(list)``, single-flight.
+        """Warm ``status()`` and ``apps(list)`` concurrently, both single-flight.
 
         Concurrent callers share one in-flight prewarm. ``asyncio.wait`` (not a
         bare ``await``) keeps a cancelled caller from cancelling the shared task
@@ -1334,6 +1337,11 @@ class DesktopContextCache:
         try:
             aida_name = self._read_aida_name()
             cap = max(self._fetch_cap_s, float(status_cap_s))
+            # A slow cold status probe must not consume the roster's entire
+            # first-turn budget. Only the warm observation needs status first
+            # (screen-recording permission, target and Secure Input).
+            force_apps = self._prewarm_force_apps
+            self._maybe_schedule_apps_refresh(time.monotonic(), force=force_apps)
             try:
                 await self._fetch_status_live(
                     focus_epoch=None,
@@ -1350,9 +1358,10 @@ class DesktopContextCache:
             # in-flight upgrade start_prewarm(include_observation=True) never drops
             # the warm observation capture.
             for _ in range(2):
-                force_apps = self._prewarm_force_apps
+                if self._prewarm_force_apps and not force_apps:
+                    force_apps = True
+                    self._maybe_schedule_apps_refresh(time.monotonic(), force=True)
                 want_obs = self._prewarm_want_observation
-                self._maybe_schedule_apps_refresh(time.monotonic(), force=force_apps)
                 if want_obs:
                     self._maybe_schedule_warm_observation(force=force_apps)
                 # Await the roster refresh (and warm screenshot when requested) so a
@@ -1381,7 +1390,7 @@ class DesktopContextCache:
     async def _join_first_prewarm(self) -> bool:
         """Join an in-flight prewarm while the cache has never been grounded.
 
-        On a fresh session the construction-time prewarm (status, then roster) is
+        On a fresh session the construction-time prewarm (status and roster) is
         often still running when the first turn arrives. Probing separately would
         at best return the frontmost id without the roster, i.e. an ungrounded
         snapshot, even though both land moments later. Joining the prewarm instead
@@ -1612,20 +1621,29 @@ class DesktopContextCache:
 
         A slow answer must not read as an absent helper. ``companion_available``
         stays True so Lane 1 can still dispatch explicitly targeted actions
-        (policy checks the named target app), while frontmost/roster stay
-        empty so no desktop fact is claimed. The cached timestamps are
-        invalidated so the next call probes live again.
+        (policy checks the named target app). During the very first prewarm
+        the independent roster may already have landed. Keep those app IDs,
+        never infer focus, title or pointer from them, and never resurrect
+        a previous turn's roster after a stale status timeout.
         """
         self._status_mono = 0.0
-        self._maybe_schedule_apps_refresh(time.monotonic())
+        now = time.monotonic()
+        self._maybe_schedule_apps_refresh(now)
+        apps_age = now - self._apps_mono
+        apps = (
+            self._apps_snapshot
+            if self._status_snapshot is None and apps_age <= self._ttl_s
+            else None
+        )
         snapshot = FrontmostContextSnapshot(
             captured_at_ms=int(time.time() * 1000),
             focus_epoch=focus_epoch,
             app_id=None,
             app_name=None,
             window_title=None,
-            secure_input=False,
-            running_apps=(),
+            secure_input=self._status_secure_input or bool(apps and apps.secure_input),
+            running_apps=apps.running_apps if apps else (),
+            apps_age_ms=int(apps_age * 1000) if apps else None,
             active_worker_id=active_worker_id,
             active_worker_goal=active_worker_goal,
             aida_name=aida_name,
@@ -1946,6 +1964,30 @@ class ReflexRouteBench:
         )
 
 
+def compact_app_roster(
+    snapshot: FrontmostContextSnapshot, utterance: str
+) -> tuple[tuple[str, str], ...]:
+    """Fit the observed apps in the prompt, prioritizing names and IDs in this turn.
+
+    This only ranks context. Mentioning an app is never evidence of intent to
+    switch to it. The model still decides whether to act, answer, or hand off.
+    """
+    apps = snapshot.running_apps
+    if len(apps) <= 8:
+        return apps
+    text = utterance.casefold()
+
+    def priority(app: tuple[str, str]) -> int:
+        app_id, name = app
+        # Prefer the more specific match when names overlap. Python's stable
+        # sort retains the companion order for the remaining slots.
+        if app_id and app_id.casefold() in text:
+            return -len(app_id)
+        return -len(name) if name and name.casefold() in text else 0
+
+    return tuple(sorted(apps, key=priority)[:8])
+
+
 def build_reflex_user_prompt(
     utterance: str,
     snapshot: FrontmostContextSnapshot,
@@ -1961,6 +2003,7 @@ def build_reflex_user_prompt(
     """
     grounding = snapshot_grounding(snapshot)
     parts = [f"Utterance: {utterance.strip()}"]
+    directive_text = ""
     if directive is not None and directive.kind == "directive":
         directive_text = " ".join(directive.text().split())
         if directive_text:
@@ -1977,7 +2020,7 @@ def build_reflex_user_prompt(
     else:
         parts.append(
             "Desktop context: not observed yet. Do not state what is open or running; "
-            "set needs_system2=true."
+            "set needs_system2=true for answers that depend on those facts."
         )
     parts.append(f"SecureInput: {'true' if snapshot.secure_input else 'false'}")
     # Passive user-pointer context (design §4.14): the pointer position + element
@@ -2003,7 +2046,7 @@ def build_reflex_user_prompt(
                     + json.dumps(trail_summary, separators=(",", ":"), ensure_ascii=False)
                 )
     if grounding["roster"]:
-        shown = snapshot.running_apps[:8]
+        shown = compact_app_roster(snapshot, directive_text or utterance)
         running = ", ".join(f"{name}({aid})" for aid, name in shown)
         # A truncated list read as complete: live, System 1 answered "8 apps
         # running" while 12 ran. Mark it partial so it is never counted.
@@ -2363,6 +2406,7 @@ __all__ = [
     "WarmObservationSnapshot",
     "build_reflex_user_prompt",
     "classify_launch_track",
+    "compact_app_roster",
     "decision_from_directive",
     "decision_from_goal_directive",
     "deterministic_ack_step",

@@ -27,7 +27,7 @@ import logging
 import time
 import uuid
 import weakref
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -44,6 +44,7 @@ from local_operator.computer_use.dual_process import (
     TurnActionLedger,
     WarmObservationSnapshot,
     classify_launch_track,
+    compact_app_roster,
     decision_from_directive,
     decision_from_goal_directive,
     deterministic_ack_step,
@@ -253,6 +254,10 @@ def _map_computer_act_to_reflex_kind(
     )
     target_app_id = str(raw_params.get("app_id") or "").strip() or target_app_id
     if op == "apps":
+        # A reflex focuses an app, never a particular window of that app.
+        # A later explicit window choice is not a replay of that focus.
+        if raw_params.get("window_id") is not None:
+            return None, target_app_id, None
         app_op = str(raw_params.get("app_op") or raw_params.get("operation") or "").strip()
         if app_op == "focus":
             return "focus_app", target_app_id, None
@@ -410,6 +415,9 @@ class ComputerSession(Session):
         self._turn_s2_end: AgentEndEvent | None = None
         self._turn_token: object | None = None
         self._pending_hud_steer: str | None = None
+        # Only an eligible on-screen steer can re-arm the reflex lane, and
+        # only at the durable drain of that exact row in the same Stop epoch.
+        self._pending_reflex_steer: tuple[str, int] | None = None
         self._claimed_hud_steer: tuple[object, int] | None = None
         self._hud_tail: asyncio.Task[Any] | None = None
         self._bg_tasks: set[asyncio.Task[Any]] = set()
@@ -1769,6 +1777,69 @@ class ComputerSession(Session):
                 ledger=ledger,
             )
 
+    async def _reflex_context(self) -> tuple[FrontmostContextSnapshot, ResolvedModelTiers]:
+        """Overlap the desktop probe with independent auth and usage lookups."""
+        cache = self._desktop_context_cache
+        controller = getattr(self, "_computer_worker", None)
+        active_worker_id: str | None = None
+        active_worker_goal: str | None = None
+        if controller is not None:
+            for row in controller.list_workers():
+                if str(row.get("state") or "") not in (
+                    "completed",
+                    "failed",
+                    "cancelled",
+                ):
+                    active_worker_id = str(row.get("worker_id") or "") or None
+                    active_worker_goal = str(row.get("goal") or "") or None
+                    break
+        if cache is not None:
+            snapshot, tiers = await asyncio.gather(
+                cache.snapshot(
+                    active_worker_id=active_worker_id,
+                    active_worker_goal=active_worker_goal,
+                ),
+                asyncio.to_thread(self.resolve_model_tiers),
+            )
+        else:
+            tiers = await asyncio.to_thread(self.resolve_model_tiers)
+            snapshot = FrontmostContextSnapshot(
+                captured_at_ms=int(time.time() * 1000),
+                focus_epoch=None,
+                app_id=None,
+                app_name=None,
+                window_title=None,
+                secure_input=False,
+                running_apps=(),
+                active_worker_id=active_worker_id,
+                active_worker_goal=active_worker_goal,
+                aida_name=None,
+                companion_available=False,
+            )
+
+        return snapshot, tiers
+
+    async def _ordered_reflex_candidates(
+        self, tiers: ResolvedModelTiers
+    ) -> AsyncIterator[TierTarget]:
+        """Only pay for the large-model classification fork on failover.
+
+        The metadata-ranked fast prefix is already health-filtered. The async
+        resolver prepends exactly that prefix to the classified and legacy
+        fallbacks. Calling it eagerly (formerly twice) delayed even a healthy
+        first candidate by a full background model request on a cold catalogue.
+        """
+        seen: set[tuple[str, str]] = set()
+        if tiers.fast is not None:
+            for target in (tiers.fast, *tiers.fast_fallbacks):
+                key = (target.provider, target.model_id)
+                if key not in seen:
+                    seen.add(key)
+                    yield target
+        for target in await self._tier_resolver.resolve_reflex_candidates(tiers):
+            if (target.provider, target.model_id) not in seen:
+                yield target
+
     async def _invoke_reflex_candidates(
         self,
         *,
@@ -1783,9 +1854,10 @@ class ComputerSession(Session):
         called = False
         # Fast tier first (metadata-ranked + one-time classified), legacy
         # mini roster deduped behind it as a backstop (design §4.12).
-        candidates = await self._tier_resolver.resolve_reflex_candidates(tiers)
         ledger = getattr(self, "_active_ledger", None)
-        for cand in candidates:
+        async for cand in self._ordered_reflex_candidates(tiers):
+            if abort.aborted or generation != self._computer_turn_generation:
+                return None, called
             if self._reflex_bench.is_benched(cand):
                 continue
             called = True
@@ -1883,7 +1955,9 @@ class ComputerSession(Session):
                 "active_worker_id": snapshot.active_worker_id,
                 "active_worker_goal": snapshot.active_worker_goal,
                 "companion_available": snapshot.companion_available,
-                "running_apps": [f"{name}({aid})" for aid, name in snapshot.running_apps[:8]],
+                "running_apps": [
+                    f"{name}({aid})" for aid, name in compact_app_roster(snapshot, utterance)
+                ],
             },
             generation=generation,
         )
@@ -2055,14 +2129,6 @@ class ComputerSession(Session):
                 decision = decision_from_goal_directive(
                     directive_event, current_generation=bus.generation
                 ) or decision_from_directive(directive_event, current_generation=bus.generation)
-            if decision is None:
-                # Fast tier first (metadata-ranked + one-time classified), legacy
-                # mini roster deduped behind it as a backstop. A GOAL directive
-                # (``decision_from_goal_directive``) is carried by the System-1
-                # command planner itself, so it needs no reflex-tier candidate.
-                candidates = await self._tier_resolver.resolve_reflex_candidates(tiers)
-                if not candidates:
-                    return
             model_called = False
             if decision is None:
                 decision, model_called = await self._invoke_reflex_candidates(
@@ -2356,7 +2422,13 @@ class ComputerSession(Session):
                         status=status,
                         action_kind=decision.action_kind,  # type: ignore[arg-type]
                         target_app_id=verdict.normalized_app_id,
-                        target_label=decision.target_label,
+                        # The apps RPC only carries the ID. An optional model
+                        # label is not an AX element and must not defeat dedup.
+                        target_label=(
+                            None
+                            if decision.action_kind in ("focus_app", "open_app")
+                            else decision.target_label
+                        ),
                         worker_id=worker_id,
                         hud_text=decision.hud_text or None,
                         error=err,
@@ -2678,40 +2750,8 @@ class ComputerSession(Session):
                 generation=generation,
             )
 
-            # 3. Desktop snapshot for Lane 1 (joins an in-flight first-turn prewarm
-            #    rather than racing it) + zero-I/O tier lookup.
-            controller = getattr(self, "_computer_worker", None)
-            active_worker_id: str | None = None
-            active_worker_goal: str | None = None
-            if controller is not None:
-                for row in controller.list_workers():
-                    if str(row.get("state") or "") not in (
-                        "completed",
-                        "failed",
-                        "cancelled",
-                    ):
-                        active_worker_id = str(row.get("worker_id") or "") or None
-                        active_worker_goal = str(row.get("goal") or "") or None
-                        break
-            if cache is not None:
-                snapshot = await cache.snapshot(
-                    active_worker_id=active_worker_id,
-                    active_worker_goal=active_worker_goal,
-                )
-            else:
-                snapshot = FrontmostContextSnapshot(
-                    captured_at_ms=int(time.time() * 1000),
-                    focus_epoch=None,
-                    app_id=None,
-                    app_name=None,
-                    window_title=None,
-                    secure_input=False,
-                    running_apps=(),
-                    active_worker_id=active_worker_id,
-                    active_worker_goal=active_worker_goal,
-                    aida_name=None,
-                    companion_available=False,
-                )
+            # 3. Recheck both Stop and steer fences *after* both lookups.
+            snapshot, tiers = await self._reflex_context()
 
             if epoch != self._abort_epoch:
                 raise RuntimeError("Computer prompt interrupted before admission")
@@ -2721,13 +2761,6 @@ class ComputerSession(Session):
                 if admitted is not None and not admitted.done():
                     admitted.cancel()
                 return
-            # Tier resolution probes the auth store, secret store and usage
-            # cache (blocking sqlite/secret RPCs): run it off the event loop so
-            # a cold resolve can never stall HUD/stream traffic. This await runs
-            # before the Lane-1 and directive-listener tasks are created, so its
-            # yield cannot reorder them; a yield inside _run_reflex_lane would
-            # let the directive listener claim the directive first.
-            tiers = await asyncio.to_thread(self.resolve_model_tiers)
 
             track, _ack_step = classify_launch_track(
                 text,
@@ -2839,7 +2872,7 @@ class ComputerSession(Session):
 
             # Bounded listener while this background turn is live: a directive the
             # brain publishes after Lane 1 finished is still turned into a tool call.
-            if tiers.mini is not None and generation == self._computer_turn_generation:
+            if track != "no_mini_ack" and generation == self._computer_turn_generation:
                 directive_task = asyncio.create_task(
                     self._follow_turn_directives(
                         turn_id=turn_id,
@@ -2923,6 +2956,50 @@ class ComputerSession(Session):
                 finally:
                     await self._finish_hud(turn_token, ledger, abort_epoch, cancelled, failed)
 
+    async def _run_steered_reflex(self, ledger: TurnActionLedger, abort: AbortSignal) -> None:
+        """Run a delivered voice correction alongside the continuing background turn.
+
+        The continuation owns its transcript and final answer. Never preempt it
+        a second time or enqueue a second copy of the steer. The normal action
+        gate, live tool, policy, worker ownership and dedup ledger still apply.
+        """
+        try:
+            snapshot, tiers = await self._reflex_context()
+            if (
+                abort.aborted
+                or self._disposed
+                or self._active_ledger is not ledger
+                or not self._background_turn_active()
+                or snapshot.active_worker_id
+                or not reflex_candidates(tiers)
+            ):
+                return
+            # The previous listener is generation-fenced. Run its replacement
+            # alongside the decision so a slow model cannot block a directive.
+            async with asyncio.TaskGroup() as tasks:
+                tasks.create_task(
+                    self._run_reflex_lane(
+                        utterance=ledger.utterance,
+                        turn_id=ledger.turn_id,
+                        generation=ledger.generation,
+                        snapshot=snapshot,
+                        tiers=tiers,
+                        ledger=ledger,
+                        abort=abort,
+                    )
+                )
+                tasks.create_task(
+                    self._follow_turn_directives(
+                        turn_id=ledger.turn_id,
+                        generation=ledger.generation,
+                        snapshot=snapshot,
+                        tiers=tiers,
+                        ledger=ledger,
+                    )
+                )
+        except Exception:  # noqa: BLE001 — optional fast lane, the steer is already delivered
+            logger.debug("Computer steer reflex failed", exc_info=True)
+
     async def _drain_steering(
         self, *, single: bool = False, admission_epoch: int | None = None
     ) -> list[AgentMessage]:
@@ -2935,6 +3012,20 @@ class ComputerSession(Session):
             and any(m.id == pending for m in messages)
         ):
             self._pending_hud_steer = None
+            reflex, self._pending_reflex_steer = self._pending_reflex_steer, None
+            ledger = self._active_ledger
+            if (
+                reflex == (pending, self._abort_epoch)
+                and self._background_turn_active()
+                and ledger is not None
+                and ledger.generation == self._computer_turn_generation
+                and messages[-1].id == pending
+                and not self._disposed
+            ):
+                self._reflex_abort = AbortSignal()
+                self._reflex_task = asyncio.create_task(
+                    self._run_steered_reflex(ledger, self._reflex_abort)
+                )
             # The native lock may have outlived Stop. Its accepted correction
             # must settle against its own epoch, not the later journal append.
             self._claimed_hud_steer = (
@@ -2978,7 +3069,18 @@ class ComputerSession(Session):
         ledger = self._active_ledger
         if claim is not None and ledger is not None:
             token, abort_epoch = claim
-            await self._finish_hud(token, ledger, abort_epoch, cancelled, failed)
+            try:
+                # A steered goal needs the same ledger lifetime as a first-turn
+                # goal. Otherwise the earlier AgentEnd fence kills it mid-command.
+                if token is self._turn_token and self._goal_tasks:
+                    if self._turn_ended_stopped(
+                        abort_epoch=abort_epoch, cancelled=cancelled, failed=failed
+                    ):
+                        self._cancel_goal_directives("steer_cancelled")
+                    else:
+                        await self._hold_turn_for_goals()
+            finally:
+                await self._finish_hud(token, ledger, abort_epoch, cancelled, failed)
 
     def _turn_ended_stopped(self, *, abort_epoch: int, cancelled: bool, failed: bool) -> bool:
         """Whether a turn finishing on ``abort_epoch`` was stopped or failed."""
@@ -3169,6 +3271,19 @@ class ComputerSession(Session):
                     self._active_ledger.steered_worker_ids = list(steered_ids)
             else:
                 self._steered_workers_context = None
+            # Voice admission uses steer while the session is streaming. Arm
+            # only a plain local on-screen correction, never another worker
+            # for a request that already went to an active desktop worker.
+            self._pending_reflex_steer = None
+            if (
+                on_screen
+                and is_human_user_steer
+                and mesh_origin is None
+                and not (steered_ids or images or audio or documents)
+                and message_id
+                and message_id == self._pending_hud_steer
+            ):
+                self._pending_reflex_steer = (message_id, self._abort_epoch)
             # 4. Only a normal active prompt owns a settlement promise. A
             #    bypassed/idle steer must not make a legacy peer wait for one.
             ack = self._build_hud_display(

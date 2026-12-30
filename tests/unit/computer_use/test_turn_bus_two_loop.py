@@ -14,6 +14,7 @@ import json
 import os
 import time
 from contextlib import suppress
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -22,9 +23,11 @@ import pytest
 from local_operator.computer_use import session as computer_session_mod
 from local_operator.computer_use.dual_process import (
     REFLEX_DESKTOP_ACTIONS,
+    DesktopContextCache,
     FrontmostContextSnapshot,
     ReflexDecision,
     ReflexHandoff,
+    build_reflex_user_prompt,
     classify_launch_track,
     decision_from_directive,
     decision_from_goal_directive,
@@ -560,7 +563,12 @@ async def test_stale_directive_generation_is_ignored(isolated_env: Path) -> None
 
 
 @pytest.mark.asyncio()
-async def test_handoff_publishes_event_and_rides_the_background_turn(isolated_env: Path) -> None:
+@pytest.mark.parametrize(
+    "utterance", ["reply to Bob on Slack", 'What does "go to Slack" mean? Do not switch apps.']
+)
+async def test_handoff_publishes_event_and_rides_the_background_turn(
+    isolated_env: Path, utterance: str
+) -> None:
     cs, seen = _session(
         isolated_env,
         "handoff_real",
@@ -574,14 +582,17 @@ async def test_handoff_publishes_event_and_rides_the_background_turn(isolated_en
         },
         s2_delay_s=0.05,
     )
-    await _install_cache(cs, _ScriptedDesktopCache(_SNAP))
+    # Ranking an app for context cannot turn a mere mention into an action.
+    roster = (*_SNAP.running_apps, ("org.sample.Slack", "Slack"))
+    await _install_cache(cs, _ScriptedDesktopCache(replace(_SNAP, running_apps=roster)))
     bus = get_or_create(cs._session_id)
     try:
-        await asyncio.wait_for(cs.prompt("reply to Bob on Slack"), timeout=5.0)
+        await asyncio.wait_for(cs.prompt(utterance), timeout=5.0)
         handoffs = bus.events("handoff")
         assert len(handoffs) == 1
         event = handoffs[0]
-        assert event.payload["utterance"] == "reply to Bob on Slack"
+        assert event.payload["utterance"] == utterance
+        assert not bus.events("result")
         assert event.payload["plan_hint"] == "Checking Slack"
         assert event.payload["intent_class"] == "delegate_or_plan"
         assert event.generation == 1
@@ -1279,8 +1290,9 @@ async def test_execute_safe_reflex_action_command_goal_dispatches_op_command() -
 
 
 @pytest.mark.asyncio()
+@pytest.mark.parametrize("fast_only", [True, False])
 async def test_after_lane_goal_directive_runs_the_command_planner_not_the_reflex_model(
-    isolated_env: Path, monkeypatch: pytest.MonkeyPatch
+    isolated_env: Path, monkeypatch: pytest.MonkeyPatch, fast_only: bool
 ) -> None:
     """A goal directive after Lane 1 finished becomes the multi-step command decision."""
     gate = asyncio.Event()
@@ -1293,6 +1305,9 @@ async def test_after_lane_goal_directive_runs_the_command_planner_not_the_reflex
     calls: list[Any] = []
     _recording_exec(monkeypatch, calls)
     await _install_cache(cs, _ScriptedDesktopCache(_SNAP))
+    if fast_only:
+        tiers = replace(_REFLEX_TIERS, fast=_REFLEX_TIERS.mini, mini=None)
+        monkeypatch.setattr(cs, "resolve_model_tiers", lambda: tiers)
     bus = get_or_create(cs._session_id)
     goal = "Search OpenTable for 2 at 7pm and select the first slot"
     task = asyncio.create_task(cs.prompt("book a table for two at Hwaro on New Year's Eve"))
@@ -1388,4 +1403,184 @@ async def test_goal_directive_outlives_the_background_turn_it_was_handed_over_in
             task.cancel()
         with suppress(asyncio.CancelledError, Exception):
             await task
+        await cs.dispose()
+
+
+def test_mentioned_app_survives_roster_truncation_without_growing_the_prompt() -> None:
+    apps = [{"app_id": f"org.sample.app{i}", "name": f"App{i}"} for i in range(30)]
+    apps.append({"app_id": "org.sample.DeepBlue", "name": "Deep Blue"})
+    roster = DesktopContextCache._parse_apps_result({"apps": apps}).running_apps
+    snap = replace(_SNAP, running_apps=roster)
+    rendered = build_reflex_user_prompt("Switch to deep blue.", snap)
+    assert "Deep Blue(org.sample.DeepBlue)" in rendered
+    assert rendered.count("(org.sample.") == 8
+    assert "partial" in rendered
+    assert "Deep Blue" not in build_reflex_user_prompt("Which app is open?", snap)
+
+
+@pytest.mark.asyncio()
+async def test_reflex_acts_while_background_busy_without_classifying_fallbacks(
+    isolated_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gate = asyncio.Event()
+    cs, seen = _session(
+        isolated_env,
+        "fast_before_fork",
+        reflex_body={
+            "intent_class": "safe_immediate_action",
+            "action_kind": "focus_app",
+            "target_app_id": "org.sample.DeepBlue",
+            "needs_system2": False,
+        },
+        s2_gate=gate,
+    )
+    calls: list[Any] = []
+    _recording_exec(monkeypatch, calls)
+    tiers = replace(_REFLEX_TIERS, fast=_REFLEX_TIERS.mini, mini=None)
+    loop = asyncio.get_running_loop()
+    tier_started = asyncio.Event()
+    classification_calls: list[Any] = []
+
+    def resolve() -> ResolvedModelTiers:
+        loop.call_soon_threadsafe(tier_started.set)
+        return tiers
+
+    class ColdDesktopCache(_ScriptedDesktopCache):
+        async def snapshot(self, **kw: Any) -> FrontmostContextSnapshot:
+            # A desktop probe waiting for the independent local tier read
+            # cannot finish if we ran the two operations in series.
+            await tier_started.wait()
+            return await super().snapshot(**kw)
+
+    async def classify(resolved: ResolvedModelTiers) -> tuple[TierTarget, ...]:
+        classification_calls.append(resolved)
+        return ()
+
+    monkeypatch.setattr(cs, "resolve_model_tiers", resolve)
+    monkeypatch.setattr(cs._tier_resolver, "resolve_reflex_candidates", classify)
+    roster = (("org.sample.DeepBlue", "Deep Blue"),)
+    await _install_cache(cs, ColdDesktopCache(replace(_SNAP, app_id=None, running_apps=roster)))
+    try:
+        await asyncio.wait_for(
+            cs.prompt("Switch to Deep Blue", input_mode="dictated", on_screen=True), timeout=10
+        )
+        assert not classification_calls
+        assert len(seen["reflex_prompts"]) == 1
+        assert [d.target_app_id for d in calls] == ["org.sample.DeepBlue"]
+        bus = get_or_create(cs._session_id)
+        assert not bus.events("handoff")
+        assert [r.payload["status"] for r in bus.events("result")] == ["succeeded"]
+    finally:
+        gate.set()
+        await cs.dispose()
+
+
+@pytest.mark.asyncio()
+async def test_live_voice_steer_restarts_reflex_only_after_delivery(
+    isolated_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A new local on-screen steer gets one fast effect while the brain continues."""
+    gate = asyncio.Event()
+    cs, seen = _session(
+        isolated_env,
+        "fast_steer",
+        reflex_body=[
+            _delegate_reflex_body(),
+            {
+                "intent_class": "safe_immediate_action",
+                "action_kind": "focus_app",
+                "target_app_id": "org.sample.DeepBlue",
+                "target_label": "Deep Blue",
+                "needs_system2": False,
+            },
+        ],
+        s2_gate=gate,
+    )
+    await _install_cache(cs, _ScriptedDesktopCache(_SNAP))
+    tiers = replace(_REFLEX_TIERS, fast=_REFLEX_TIERS.mini, mini=None)
+    monkeypatch.setattr(cs, "resolve_model_tiers", lambda: tiers)
+    calls: list[Any] = []
+    _recording_exec(monkeypatch, calls)
+    task = asyncio.create_task(cs.prompt("Plan the trip", on_screen=True))
+    try:
+        await asyncio.wait_for(seen["s2_started"].wait(), timeout=10)
+        await _wait_lane_done(cs)
+        seen["s2_started"].clear()
+        cs.steer("Switch to Deep Blue", input_mode="dictated", on_screen=True)
+        assert not calls
+        await asyncio.wait_for(seen["s2_started"].wait(), timeout=10)
+        await _wait_until(lambda: len(calls) == 1)
+        assert [d.target_app_id for d in calls] == ["org.sample.DeepBlue"]
+        assert "Switch to Deep Blue" in seen["reflex_prompts"][-1]
+
+        async def duplicate(*args: Any) -> ToolResult:
+            pytest.fail("the background loop repeated the focus")
+
+        result = await cs._execute_computer_tool_with_dedup(
+            duplicate, "s2", {"op": "apps", "operation": "focus", "app_id": "org.sample.DeepBlue"}
+        )
+        assert not result.is_error
+        assert "already_executed_by_reflex" in str(result.content)
+        assert (
+            computer_session_mod._map_computer_act_to_reflex_kind(
+                {
+                    "op": "apps",
+                    "operation": "focus",
+                    "app_id": "org.sample.DeepBlue",
+                    "window_id": "42",
+                }
+            )[0]
+            is None
+        )
+        gate.set()
+        await asyncio.wait_for(task, timeout=10)
+        assert len(seen["reflex_prompts"]) == 2
+        assert len(calls) == 1
+    finally:
+        gate.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await cs.dispose()
+
+
+@pytest.mark.asyncio()
+@pytest.mark.parametrize("source", ["worker", "remote", "machine", "offscreen", "stop"])
+async def test_steer_never_forks_an_unowned_or_stopped_action(
+    source: str, isolated_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gate = asyncio.Event()
+    cs, seen = _session(
+        isolated_env,
+        "restricted_steer",
+        reflex_body=[_delegate_reflex_body(), _click_reflex_body()],
+        s2_gate=gate,
+    )
+    await _install_cache(cs, _ScriptedDesktopCache(_SNAP))
+    calls: list[Any] = []
+    _recording_exec(monkeypatch, calls)
+    task = asyncio.create_task(cs.prompt("What is next?", on_screen=True))
+    try:
+        await asyncio.wait_for(seen["s2_started"].wait(), timeout=10)
+        await _wait_lane_done(cs)
+        if source == "worker":
+            monkeypatch.setattr(cs, "_schedule_worker_steers", lambda *a, **k: ["active"])
+        cs.steer(
+            "Do not switch to Deep Blue",
+            input_mode="dictated",
+            on_screen=source != "offscreen",
+            machine_input=source == "machine",
+            owner_typed=source != "remote",
+        )
+        if source == "stop":
+            cs.abort()
+        gate.set()
+        await asyncio.wait_for(task, timeout=10)
+        assert len(seen["reflex_prompts"]) == 1
+        assert not calls
+    finally:
+        gate.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
         await cs.dispose()
