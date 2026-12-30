@@ -1297,7 +1297,7 @@ async def test_fork_after_team_tool_detach_preserves_opt_out(tmp_path: Path) -> 
 #: the vendor POST is even sent; the vendor then answers ~0.65-0.92 s later.
 _COLD_PROBE_S = 0.30
 _COLD_REQUEST_S = 0.20
-_COLD_VENDOR_S = 0.10
+_COLD_VENDOR_S = 0.02
 _COLD_TEAM_TIMEOUT_S = 0.30
 
 
@@ -1322,10 +1322,12 @@ class _ColdPreflightClassifier:
     ``vertex_hint_enabled`` is a bool so ``_classification_recommendation``
     treats this as the real routing seam (admission-anchored preflight deadline
     + fresh vendor-phase ``timeout_s`` budget), and ``provider_available`` costs
-    what the live cold credential-store probe costs.
+    what the live cold credential-store probe costs. ``timeout_s`` sits above
+    the live 1500 ms so a loaded host's sleep stretch cannot turn the preflight
+    into a preflight-timeout (it is not the quantity under test).
     """
 
-    timeout_s = 1.5
+    timeout_s = 3.0
     vertex_hint_enabled = False
 
     def __init__(self, resources: tuple[Any, ...]) -> None:
@@ -1360,21 +1362,21 @@ async def test_cold_preflight_outlasting_admission_window_still_attaches_pre_cal
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Preflight (0.50 s) outruns the admission-anchored window (0.30 s); the
-    vendor answers at 0.60 s. Pre-fix the wait expired at 0.30 s and the turn
-    went out unteamed; the window re-anchors at the vendor phase start (0.50 s
-    + 0.30 s), so the answer attaches in-budget and no ``team:`` advisory line
-    is left behind."""
+    vendor answers right after preflight (0.52 s). Pre-fix the wait expired at
+    0.30 s and the turn went out unteamed; the window re-anchors at the vendor
+    phase start (0.50 s + 0.30 s), so the answer attaches in-budget and no
+    ``team:`` advisory line is left behind."""
     team = _row("lopdev", label="Local Operator Development")
     loop = asyncio.get_running_loop()
-    assert _COLD_PROBE_S + _COLD_REQUEST_S > _COLD_TEAM_TIMEOUT_S, (
-        "preflight must outlast the admission window"
-    )
+    assert (
+        _COLD_PROBE_S + _COLD_REQUEST_S > _COLD_TEAM_TIMEOUT_S
+    ), "preflight must outlast the admission window"
     assert _COLD_PROBE_S + _COLD_REQUEST_S + _COLD_VENDOR_S < (
         _COLD_PROBE_S + _COLD_REQUEST_S + _COLD_TEAM_TIMEOUT_S
     )
-    assert _COLD_PROBE_S + _COLD_REQUEST_S + _COLD_VENDOR_S > _COLD_TEAM_TIMEOUT_S, (
-        "answer lands after the old window"
-    )
+    assert (
+        _COLD_PROBE_S + _COLD_REQUEST_S + _COLD_VENDOR_S > _COLD_TEAM_TIMEOUT_S
+    ), "answer lands after the old window"
     _slow_request_build(monkeypatch)
 
     attach_calls: list[str] = []
@@ -1411,15 +1413,14 @@ async def test_cold_preflight_outlasting_admission_window_still_attaches_pre_cal
     assert hooks.classification_team_auto_attach_attempted is True
     assert hooks.classification_team_auto_attach_attempts == 1
     assert "- team:" not in block, "attached → advisory team line suppressed"
-    # Bounded: preflight + one armed window of the vendor phase, plus slack —
+    # Bounded: preflight is capped by `timeoutMs` from admission and the
+    # re-anchored window adds at most teamAutoAttachTimeoutMs, plus slack —
     # never an unbounded wait for a stalled vendor.
-    bound_ms = (
-        _COLD_PROBE_S + _COLD_REQUEST_S + _COLD_TEAM_TIMEOUT_S
-    ) * 1000 + 500
+    bound_ms = (_ColdPreflightClassifier.timeout_s + _COLD_TEAM_TIMEOUT_S) * 1000 + 500
     assert elapsed_ms < bound_ms, f"extended window must stay bounded, got {elapsed_ms:.1f} ms"
-    # The extension never shortens the admission-anchored path: it cannot cost
-    # less than the actual preflight+vendor answer.
-    assert elapsed_ms >= (_COLD_PROBE_S + _COLD_REQUEST_S + _COLD_VENDOR_S) * 1000 * 0.8
+    # The extension never shortens the admission-anchored path: the attach
+    # cannot happen before the preflight it waited for has completed.
+    assert elapsed_ms >= (_COLD_PROBE_S + _COLD_REQUEST_S) * 1000
 
 
 @pytest.mark.asyncio
@@ -1468,11 +1469,29 @@ async def test_explicit_opt_out_stays_unteamed_and_never_extends_the_wait(
 ) -> None:
     """Advisory-mode opt-outs (``teamAutoAttach: false`` / a declined latch)
     keep the stock ``waitMs``: a slow cold preflight neither attaches nor
-    extends the wait, and the late team pick stays advisory only."""
+    extends the wait, and the late team pick stays advisory only.
+
+    Deterministic, load-independent: the cold probe is parked on a gate rather
+    than a wall-clock sleep, so the opt-out turn can only return while the
+    shielded classification call is demonstrably still parked at
+    ``provider_available`` (never at the vendor). Releasing the gate afterwards
+    proves the late team pick stays advisory.
+    """
     agents, teams = _registries(tmp_path)
     team_cand = _row("lopdev", label="Local Operator Development")
+    probe_entered = asyncio.Event()
+    release_probe = asyncio.Event()
+
+    class _GatedPreflightClassifier(_ColdPreflightClassifier):
+        timeout_s = 5.0
+
+        async def provider_available(self) -> bool:
+            probe_entered.set()
+            await release_probe.wait()
+            return True
+
     _slow_request_build(monkeypatch)
-    classifier = _ColdPreflightClassifier((team_cand,))
+    classifier = _GatedPreflightClassifier((team_cand,))
     auto_attach = opt_out != "auto_attach_false"
     session = _make_seam_session(
         tmp_path,
@@ -1492,23 +1511,26 @@ async def test_explicit_opt_out_stays_unteamed_and_never_extends_the_wait(
             session.prompt("You own the Radient Cloud startup-latency workstream"),
             timeout=20,
         )
-        # Causal proof the turn did not wait out the cold preflight: the
-        # shielded classification task is still in flight and the vendor phase
-        # has not even started when prompt returns (preflight alone is 0.50 s;
-        # the stock waitMs is 0.05 s). A wrongly extended wait would have
-        # reached `recommend_resources` before returning.
+        # Causal proof the opt-out turn rode the stock waitMs without waiting
+        # for the cold preflight: the prompt returned while the shielded call
+        # is parked at the gated probe, so the vendor phase was never reached.
+        await asyncio.wait_for(probe_entered.wait(), timeout=5.0)
+        assert not release_probe.is_set()
         outstanding = [call.task for call in hooks.classification_outstanding]
         assert outstanding and not all(task.done() for task in outstanding)
         assert classifier.requests == [], "opt-out turn waited for the vendor phase"
         assert hooks.classification_team_auto_attach_attempted is False
-        # Once the shielded call lands with its team pick it stays advisory.
-        await asyncio.wait_for(
-            asyncio.gather(*outstanding, return_exceptions=True), timeout=5.0
-        )
+        assert session.active_team is None
+        # Release the gate: the shielded call now runs to completion with its
+        # team pick, and it still never attaches.
+        release_probe.set()
+        await asyncio.wait_for(asyncio.gather(*outstanding, return_exceptions=True), timeout=5.0)
+        assert len(classifier.requests) == 1, "released call never reached the vendor"
         assert session.active_team is None
         assert not session.active_team_name
         assert hooks.classification_team_auto_attach_succeeded is False
     finally:
+        release_probe.set()
         await session.dispose()
 
 
@@ -1525,8 +1547,17 @@ async def test_abort_still_wins_during_the_extended_post_preflight_window(
     loop = asyncio.get_running_loop()
     sig = AbortSignal()
     vendor_started = asyncio.Event()
+    abort_window_s = 0.5
+    probe_s = 0.8
+    assert probe_s > abort_window_s, "probe must outlast the admission window"
 
     class _ColdNeverClassifier(_ColdPreflightClassifier):
+        timeout_s = 5.0
+
+        async def provider_available(self) -> bool:
+            await asyncio.sleep(probe_s)
+            return True
+
         async def recommend_resources(
             self, request: Any, *, automatic: bool = False, deadline: float | None = None
         ) -> Recommendation:
@@ -1541,7 +1572,6 @@ async def test_abort_still_wins_during_the_extended_post_preflight_window(
     hooks.index = None
     hooks.classifier = _ColdNeverClassifier((team,))
     hooks.classification_wait_s = 0.02
-    abort_window_s = 0.5
     hooks.classification_team_auto_attach = True
     hooks.classification_team_auto_attach_timeout_s = abort_window_s
     calls: list[str] = []
@@ -1555,9 +1585,11 @@ async def test_abort_still_wins_during_the_extended_post_preflight_window(
     )
     try:
         await asyncio.wait_for(vendor_started.wait(), timeout=5.0)
-        # Move past the admission-anchored window (0.50 s from admission) but
-        # stay inside the extended one (probe 0.30 s + 0.50 s = 0.80 s).
-        await asyncio.sleep(max(0.0, started + abort_window_s + 0.03 - loop.time()))
+        # The probe slept past the admission-anchored window (probe_s >
+        # abort_window_s), so reaching the vendor phase at all means the wait
+        # is now in the re-anchored window (vendor_start + abort_window_s).
+        assert loop.time() - started >= abort_window_s
+        assert hooks.classification_team_auto_attach_attempted is True
         assert not wait_task.done(), "turn ended before the abort raced the extended window"
         t_abort = loop.time()
         sig.abort("user-esc")

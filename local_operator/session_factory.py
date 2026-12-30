@@ -4794,8 +4794,9 @@ async def _classification_recommendation(
         shipped path bounds preflight by ``timeoutMs`` from admission, and the
         waiter drops the admission-anchored sleep the moment the vendor phase
         starts (``vendor_phase_started``) so the re-anchored window replaces
-        it. A seam host with no service deadline keeps the admission-anchored
-        window exactly.
+        it. A seam host with no service deadline re-anchors at the vendor
+        start too (``_note_vendor_phase_start`` runs on both paths), but gets
+        no preflight ceiling while preflight is still running.
         """
         if pre_call_deadline is None:
             return None
