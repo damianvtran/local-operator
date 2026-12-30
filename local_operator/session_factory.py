@@ -2275,8 +2275,13 @@ DEFAULT_CLASSIFICATION_TEAM_AUTO_ATTACH = True
 
 #: ``values.classification.teamAutoAttachTimeoutMs`` — max pre-model-call wait for
 #: an armed pre-call auto-attach inside ``_select_knowledge_block``'s gather
-#: (fast answers return immediately, measured from admission so slow roster
-#: preflight cannot stretch it). A timeout shields (never cancels) the
+#: (fast answers return immediately). Anchored at admission AND re-anchored at
+#: the vendor phase's own start when a cold preflight (credential probe +
+#: roster build) has spent the admission-anchored window: the vendor POST
+#: already gets a fresh ``timeoutMs`` from that boundary, and the wait-side
+#: twin is this window from the same boundary, so a cold process is not
+#: systematically starved by preflight (bounded: preflight <= ``timeoutMs``
+#: from admission + this window). A timeout shields (never cancels) the
 #: classification call so late skill/guide/team advice still harvests normally.
 #: ``0`` (and negative ints, which clamp to ``0``) disables auto-attach → advisory mode.
 DEFAULT_CLASSIFICATION_TEAM_AUTO_ATTACH_TIMEOUT_MS = 1000
@@ -4452,13 +4457,19 @@ def _harvest_classification(hooks: _KnowledgeHooks, *, task_id: str | None = Non
 # declined), no attach has succeeded yet, and this ``task_id`` has not already
 # spent a window (at most ``_MAX_TEAM_AUTO_ATTACH_ATTEMPTS`` windows per
 # session), the pre-call wait is widened up to
-# ``classification_team_auto_attach_timeout_s`` (capped by ``timeoutMs`` and
-# measured from admission) and raced against the run's ``AbortSignal`` so
-# Esc/Stop never waits out the budget. A timeout/cancel/no-pick does NOT
-# permanently burn later early clarification turns. An in-budget team pick is
-# attached synchronously right here — before this coroutine returns to
-# ``_select_knowledge_block``'s gather and before model call #1's
-# ``system_blocks`` freeze. ``teamAutoAttachTimeoutMs: 0`` or
+# ``classification_team_auto_attach_timeout_s`` (capped by ``timeoutMs``) and
+# raced against the run's ``AbortSignal`` so Esc/Stop never waits out the
+# budget. The window is anchored at admission AND re-anchored once the vendor
+# phase actually starts: a cold preflight (credential probe, roster/shortlist
+# build) can spend the admission-anchored window before the vendor is even
+# asked, so the vendor phase gets its own ``arm_window_s`` from its start —
+# the wait-side twin of the fresh ``timeoutMs`` the vendor POST itself is
+# granted at that same boundary (see ``_recommend``). Total is bounded by
+# preflight (<= ``timeoutMs`` from admission) + ``arm_window_s``. A
+# timeout/cancel/no-pick does NOT permanently burn later early clarification
+# turns. An in-budget team pick is attached synchronously right here — before
+# this coroutine returns to ``_select_knowledge_block``'s gather and before
+# model call #1's ``system_blocks`` freeze. ``teamAutoAttachTimeoutMs: 0`` or
 # ``teamAutoAttach: false`` keeps the stock ``wait_s`` wait and pure advisory
 # ``team:`` lines.
 #
@@ -4508,10 +4519,13 @@ async def _classification_recommendation(
     carries at least one ``team`` candidate, the pre-call wait is widened to at
     least ``classification_team_auto_attach_timeout_s`` (capped by the call's own
     ``_classification_deadline_s``) ONCE per session and raced against the run's
-    ``AbortSignal`` so Esc/Stop never waits out the budget. An in-budget team pick
-    is attached synchronously right here — before this coroutine returns to
-    ``_select_knowledge_block``'s gather and before model call #1's
-    ``system_blocks`` freeze. ``teamAutoAttachTimeoutMs: 0`` or
+    ``AbortSignal`` so Esc/Stop never waits out the budget. The window is
+    admission-anchored and re-anchored at the vendor phase's actual start when a
+    cold preflight spent the admission-anchored part (bounded by that preflight,
+    itself capped by ``timeoutMs`` from admission, plus the one window). An
+    in-budget team pick is attached synchronously right here — before this
+    coroutine returns to ``_select_knowledge_block``'s gather and before model
+    call #1's ``system_blocks`` freeze. ``teamAutoAttachTimeoutMs: 0`` or
     ``teamAutoAttach: false`` keeps the stock ``wait_s`` wait and pure advisory
     ``team:`` lines.
     """
@@ -4550,6 +4564,20 @@ async def _classification_recommendation(
         )
 
     opening_request: _RecommendationRequest | None = None
+    #: Loop time at which the FOREGROUND vendor phase actually started (the
+    #: native probe and the roster/shortlist request build are done). Read by
+    #: ``_armed_pre_call_deadline`` to re-anchor the armed auto-attach window
+    #: at that boundary — the wait-side twin of the fresh ``timeoutMs`` the
+    #: vendor POST itself is granted below.
+    vendor_started_at: list[float] = []
+    #: Set the instant ``vendor_started_at`` is first appended: lets the armed
+    #: wait drop an admission-window sleep and re-anchor at the vendor phase the
+    #: moment preflight ends instead of waiting for the old deadline to expire.
+    vendor_phase_started = asyncio.Event()
+
+    def _note_vendor_phase_start() -> None:
+        vendor_started_at.append(loop.time())
+        vendor_phase_started.set()
 
     async def _request_once() -> _RecommendationRequest | None:
         nonlocal opening_request
@@ -4578,6 +4606,8 @@ async def _classification_recommendation(
         if request is None:
             return None
         if not is_shipped_service:
+            if not vertex:
+                _note_vendor_phase_start()
             return await _classification_call(service, request)
         # Synchronous candidate selection can outrun the timeout callback.
         if deadline is None or loop.time() >= deadline:
@@ -4589,6 +4619,13 @@ async def _classification_recommendation(
         # Detached Vertex keeps the original admission deadline (its budget is
         # deliberately bounded by the native discovery window).
         vendor_deadline = deadline if vertex else loop.time() + call_timeout_s
+        if not vertex:
+            # The armed pre-call auto-attach wait re-anchors its window at this
+            # same boundary (see `_armed_pre_call_deadline`): a cold credential
+            # probe + roster build can spend the admission-anchored window
+            # before the vendor is asked, and the vendor phase must still get a
+            # fair budget to answer in-budget rather than only as late advice.
+            _note_vendor_phase_start()
         recommendation = await service.recommend_resources(
             replace(request, admitted_at=admitted), automatic=vertex, deadline=vendor_deadline
         )
@@ -4708,12 +4745,14 @@ async def _classification_recommendation(
             if outstanding.task is not task
         ]
 
-    # One admission-anchored pre-call budget covering preflight AND vendor answer
-    # (never preflight + timeout, never a separate preflight await before `task`,
-    # and racing `abort_sig` during preflight too). `task` calls `_request_once`
-    # once, so the request is still built exactly once. `team` candidates are
-    # guaranteed non-empty-eligible here (`team_suggestions_eligible` + non-empty
-    # roster); a `team` pick can only arrive if `team` rows were shortlisted.
+    # One pre-call budget covering preflight AND vendor answer, anchored at
+    # admission and re-anchored at the vendor phase's actual start when a cold
+    # preflight spent the admission-anchored part (never a separate preflight
+    # await before `task`, and racing `abort_sig` during preflight too). `task`
+    # calls `_request_once` once, so the request is still built exactly once.
+    # `team` candidates are guaranteed non-empty-eligible here
+    # (`team_suggestions_eligible` + non-empty roster); a `team` pick can only
+    # arrive if `team` rows were shortlisted.
     arm_window_s = min(max(wait_s, hooks.classification_team_auto_attach_timeout_s), call_timeout_s)
     pre_call_deadline = admitted + arm_window_s
     auto_attach_attempt = wants_auto_attach
@@ -4736,6 +4775,36 @@ async def _classification_recommendation(
         )
     else:
         effective_wait_s = wait_s
+
+    def _armed_pre_call_deadline() -> float | None:
+        """The latest loop time this armed wait may end.
+
+        Two anchors, whichever is later: ADMISSION (``pre_call_deadline`` —
+        never shortened) and, once the foreground vendor phase has actually
+        started, that start plus ``arm_window_s``. The second is the wait-side
+        twin of the fresh ``timeoutMs`` the vendor POST itself receives from
+        the same boundary (``_recommend``): on a cold process the credential
+        probe and the roster/shortlist build can spend the whole
+        admission-anchored window before the vendor is even asked, so without
+        it a cold agent-started session is systematically starved of its
+        auto-attach.
+
+        While preflight is still running (no vendor phase yet) the wait is
+        bounded by the preflight ceiling ``deadline + arm_window_s`` — the
+        shipped path bounds preflight by ``timeoutMs`` from admission, and the
+        waiter drops the admission-anchored sleep the moment the vendor phase
+        starts (``vendor_phase_started``) so the re-anchored window replaces
+        it. A seam host with no service deadline re-anchors at the vendor
+        start too (``_note_vendor_phase_start`` runs on both paths), but gets
+        no preflight ceiling while preflight is still running.
+        """
+        if pre_call_deadline is None:
+            return None
+        if vendor_started_at:
+            return max(pre_call_deadline, vendor_started_at[0] + arm_window_s)
+        if deadline is not None:
+            return max(pre_call_deadline, deadline + arm_window_s)
+        return pre_call_deadline
 
     def _log_wait_timeout() -> None:
         # NOT a failure and NOT an empty answer: whatever the budgeted task is doing —
@@ -4801,16 +4870,55 @@ async def _classification_recommendation(
         wtask: asyncio.Task[Any] | None = None
         atask: asyncio.Task[Any] | None = None
         aborted_during_wait = False
+
+        async def _await_recommendation() -> Any:
+            # The armed wait: admission-anchored deadline, re-anchored at the
+            # vendor phase's actual start (``_armed_pre_call_deadline``). The
+            # vendor start is watched with an Event so an admission-window sleep
+            # is dropped the moment preflight ends instead of expiring first;
+            # `shield` keeps a wait timeout from cancelling the classification
+            # call.
+            while True:
+                deadline_now = _armed_pre_call_deadline()
+                remaining_wait_s = (
+                    max(0.0, deadline_now - loop.time())
+                    if deadline_now is not None
+                    else effective_wait_s
+                )
+                waiter: asyncio.Task[Any] = asyncio.create_task(
+                    asyncio.wait_for(asyncio.shield(task), timeout=remaining_wait_s)
+                )
+                starter: asyncio.Task[Any] | None = None
+                try:
+                    if not vendor_phase_started.is_set():
+                        starter = asyncio.create_task(vendor_phase_started.wait())
+                        done, _pending = await asyncio.wait(
+                            {waiter, starter}, return_when=asyncio.FIRST_COMPLETED
+                        )
+                        if starter in done and waiter not in done:
+                            # The vendor phase just began: its start re-anchors
+                            # the armed window. Drop this wait (the shield keeps
+                            # the call alive) and wait against the new deadline.
+                            continue
+                    elif deadline_now != _armed_pre_call_deadline():
+                        # The vendor start landed between reading the deadline and
+                        # here: recompute the re-anchored deadline before waiting.
+                        continue
+                    return await waiter
+                except asyncio.TimeoutError:
+                    later = _armed_pre_call_deadline()
+                    if deadline_now is not None and later is not None and later > deadline_now:
+                        continue
+                    raise
+                finally:
+                    helpers = [helper for helper in (waiter, starter) if helper is not None]
+                    for helper in helpers:
+                        if not helper.done():
+                            helper.cancel()
+                    await asyncio.gather(*helpers, return_exceptions=True)
+
         try:
-            # Bound by admission-anchored pre_call_deadline (never preflight + timeout).
-            remaining_wait_s = (
-                max(0.0, pre_call_deadline - loop.time())
-                if pre_call_deadline is not None
-                else effective_wait_s
-            )
-            wtask = asyncio.create_task(
-                asyncio.wait_for(asyncio.shield(task), timeout=remaining_wait_s)
-            )
+            wtask = asyncio.create_task(_await_recommendation())
             abort_awaitable: Any = None
             if callable(abort_wait):
                 try:

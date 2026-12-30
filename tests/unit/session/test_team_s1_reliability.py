@@ -1285,3 +1285,322 @@ async def test_fork_after_team_tool_detach_preserves_opt_out(tmp_path: Path) -> 
         _assert_zero_team_surface_after_resume(s_fork, clf)
     finally:
         await s_fork.dispose()
+
+
+# ---------------------------------------------------------------------------
+# 8. Cold-preflight fairness: the armed window also anchors at the vendor phase
+#    start, so a cold credential probe + roster build cannot starve auto-attach
+# ---------------------------------------------------------------------------
+
+#: Preflight shape replayed from the live cold `lop exec` opener (0.136.0): a
+#: cold credential probe + roster build spends > teamAutoAttachTimeoutMs before
+#: the vendor POST is even sent; the vendor then answers ~0.65-0.92 s later.
+_COLD_PROBE_S = 0.30
+_COLD_REQUEST_S = 0.20
+_COLD_VENDOR_S = 0.02
+_COLD_TEAM_TIMEOUT_S = 0.30
+
+
+def _cold_team_registry() -> SimpleNamespace:
+    return SimpleNamespace(
+        list_teams=lambda: [
+            SimpleNamespace(
+                name="lopdev",
+                label="Local Operator Development",
+                aliases=("local-operator-development",),
+                description=LOP_DESC,
+                manager="manager",
+                members=[SimpleNamespace(role="coder", kind="agent", count=1)],
+            )
+        ]
+    )
+
+
+class _ColdPreflightClassifier:
+    """Shipped-service-shaped seam: slow cold probe, then a slow vendor answer.
+
+    ``vertex_hint_enabled`` is a bool so ``_classification_recommendation``
+    treats this as the real routing seam (admission-anchored preflight deadline
+    + fresh vendor-phase ``timeout_s`` budget), and ``provider_available`` costs
+    what the live cold credential-store probe costs. ``timeout_s`` sits above
+    the live 1500 ms so a loaded host's sleep stretch cannot turn the preflight
+    into a preflight-timeout (it is not the quantity under test).
+    """
+
+    timeout_s = 3.0
+    vertex_hint_enabled = False
+
+    def __init__(self, resources: tuple[Any, ...]) -> None:
+        self.resources = resources
+        self.requests: list[Any] = []
+
+    async def provider_available(self) -> bool:
+        await asyncio.sleep(_COLD_PROBE_S)
+        return True
+
+    async def recommend_resources(
+        self, request: Any, *, automatic: bool = False, deadline: float | None = None
+    ) -> Recommendation:
+        self.requests.append(request)
+        await asyncio.sleep(_COLD_VENDOR_S)
+        return Recommendation(resources=self.resources)
+
+
+def _slow_request_build(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make the off-loop roster build cost what a cold prefetch/discovery costs."""
+    real_async_req = sf._classification_request_async
+
+    async def _slow_request(hooks: Any, query: str, **kw: Any) -> Any:
+        await asyncio.sleep(_COLD_REQUEST_S)
+        return await real_async_req(hooks, query, **kw)
+
+    monkeypatch.setattr(sf, "_classification_request_async", _slow_request)
+
+
+@pytest.mark.asyncio
+async def test_cold_preflight_outlasting_admission_window_still_attaches_pre_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Preflight (0.50 s) outruns the admission-anchored window (0.30 s); the
+    vendor answers right after preflight (0.52 s). Pre-fix the wait expired at
+    0.30 s and the turn went out unteamed; the window re-anchors at the vendor
+    phase start (0.50 s + 0.30 s), so the answer attaches in-budget and no
+    ``team:`` advisory line is left behind."""
+    team = _row("lopdev", label="Local Operator Development")
+    loop = asyncio.get_running_loop()
+    assert (
+        _COLD_PROBE_S + _COLD_REQUEST_S > _COLD_TEAM_TIMEOUT_S
+    ), "preflight must outlast the admission window"
+    assert _COLD_PROBE_S + _COLD_REQUEST_S + _COLD_VENDOR_S < (
+        _COLD_PROBE_S + _COLD_REQUEST_S + _COLD_TEAM_TIMEOUT_S
+    )
+    assert (
+        _COLD_PROBE_S + _COLD_REQUEST_S + _COLD_VENDOR_S > _COLD_TEAM_TIMEOUT_S
+    ), "answer lands after the old window"
+    _slow_request_build(monkeypatch)
+
+    attach_calls: list[str] = []
+    # Mirrors Session._team_suggestions_eligible: the probe reads the live
+    # attachment state, so an attached session stops advertising `team:` lines.
+    hooks = sf._KnowledgeHooks(
+        team_registry=_cold_team_registry(),
+        team_suggestions_eligible=lambda: not attach_calls,
+    )
+    hooks.index = None
+    hooks.classifier = _ColdPreflightClassifier((team,))
+    hooks.classification_wait_s = 0.05
+    hooks.classification_team_auto_attach = True
+    hooks.classification_team_auto_attach_timeout_s = _COLD_TEAM_TIMEOUT_S
+
+    def _attach(name: str, q: str) -> bool:
+        attach_calls.append(name)
+        return True
+
+    hooks.team_auto_attach = _attach
+
+    # Prewarm lazy post-gather imports on throwaway hooks so first-import cost
+    # never pollutes the measured pre-call leg (same as the slow-preflight test).
+    await sf._select_knowledge_block(sf._KnowledgeHooks(), "warmup", task_id="warm")
+
+    started = loop.time()
+    block = await asyncio.wait_for(
+        sf._select_knowledge_block(hooks, "delay in the system", task_id="cold-preflight-1"),
+        timeout=5.0,
+    )
+    elapsed_ms = (loop.time() - started) * 1000
+    assert attach_calls == ["lopdev"]
+    assert hooks.classification_team_auto_attach_succeeded is True
+    assert hooks.classification_team_auto_attach_attempted is True
+    assert hooks.classification_team_auto_attach_attempts == 1
+    assert "- team:" not in block, "attached → advisory team line suppressed"
+    # Bounded: preflight is capped by `timeoutMs` from admission and the
+    # re-anchored window adds at most teamAutoAttachTimeoutMs, plus slack —
+    # never an unbounded wait for a stalled vendor.
+    bound_ms = (_ColdPreflightClassifier.timeout_s + _COLD_TEAM_TIMEOUT_S) * 1000 + 500
+    assert elapsed_ms < bound_ms, f"extended window must stay bounded, got {elapsed_ms:.1f} ms"
+    # The extension never shortens the admission-anchored path: the attach
+    # cannot happen before the preflight it waited for has completed.
+    assert elapsed_ms >= (_COLD_PROBE_S + _COLD_REQUEST_S) * 1000
+
+
+@pytest.mark.asyncio
+async def test_agent_started_cold_session_attaches_before_model_call_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The ``lop exec --workstream`` (agent-workstream) shape end to end through
+    a real ``Session.prompt``: cold slow probe + cold roster build, then a team
+    pick. The opener attaches ``lopdev`` pre-call, so model call #1's frozen
+    ``system_blocks`` already carry ``<team>`` and there is one model request."""
+    agents, teams = _registries(tmp_path)
+    team_cand = _row("lopdev", label="Local Operator Development")
+    _slow_request_build(monkeypatch)
+    classifier = _ColdPreflightClassifier((team_cand,))
+    session = _make_seam_session(
+        tmp_path,
+        (agents, teams),
+        classifier=classifier,
+        auto_attach=True,
+        auto_attach_timeout_s=_COLD_TEAM_TIMEOUT_S,
+        wait_s=0.05,
+        cwd=str(tmp_path / "local-operator-home"),
+    )
+    stream: Any = session._stream_fn
+    try:
+        await asyncio.wait_for(
+            session.prompt("You own the Radient Cloud startup-latency workstream"),
+            timeout=20,
+        )
+        hooks = session._knowledge_hooks
+        assert hooks is not None
+        assert session.active_team_name == "lopdev"
+        assert hooks.classification_team_auto_attach_succeeded is True
+        assert hooks.classification_team_auto_attach_attempts == 1
+        assert len(classifier.requests) == 1, "request built and sent exactly once"
+        assert len(stream.requests) == 1, "one model call — attach landed before it"
+        assert "<team>" in "\n".join(stream.requests[0].system_blocks or ())
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("opt_out", ["auto_attach_false", "declined_latch"])
+async def test_explicit_opt_out_stays_unteamed_and_never_extends_the_wait(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, opt_out: str
+) -> None:
+    """Advisory-mode opt-outs (``teamAutoAttach: false`` / a declined latch)
+    keep the stock ``waitMs``: a slow cold preflight neither attaches nor
+    extends the wait, and the late team pick stays advisory only.
+
+    Deterministic, load-independent: the cold probe is parked on a gate rather
+    than a wall-clock sleep, so the opt-out turn can only return while the
+    shielded classification call is demonstrably still parked at
+    ``provider_available`` (never at the vendor). Releasing the gate afterwards
+    proves the late team pick stays advisory.
+    """
+    agents, teams = _registries(tmp_path)
+    team_cand = _row("lopdev", label="Local Operator Development")
+    probe_entered = asyncio.Event()
+    release_probe = asyncio.Event()
+
+    class _GatedPreflightClassifier(_ColdPreflightClassifier):
+        timeout_s = 5.0
+
+        async def provider_available(self) -> bool:
+            probe_entered.set()
+            await release_probe.wait()
+            return True
+
+    _slow_request_build(monkeypatch)
+    classifier = _GatedPreflightClassifier((team_cand,))
+    auto_attach = opt_out != "auto_attach_false"
+    session = _make_seam_session(
+        tmp_path,
+        (agents, teams),
+        classifier=classifier,
+        auto_attach=auto_attach,
+        auto_attach_timeout_s=_COLD_TEAM_TIMEOUT_S if auto_attach else 0.0,
+        wait_s=0.05,
+        cwd=str(tmp_path / "local-operator-home"),
+    )
+    hooks = session._knowledge_hooks
+    assert hooks is not None
+    if opt_out == "declined_latch":
+        hooks.team_suggestions_eligible = lambda: False
+    try:
+        await asyncio.wait_for(
+            session.prompt("You own the Radient Cloud startup-latency workstream"),
+            timeout=20,
+        )
+        # Causal proof the opt-out turn rode the stock waitMs without waiting
+        # for the cold preflight: the prompt returned while the shielded call
+        # is parked at the gated probe, so the vendor phase was never reached.
+        await asyncio.wait_for(probe_entered.wait(), timeout=5.0)
+        assert not release_probe.is_set()
+        outstanding = [call.task for call in hooks.classification_outstanding]
+        assert outstanding and not all(task.done() for task in outstanding)
+        assert classifier.requests == [], "opt-out turn waited for the vendor phase"
+        assert hooks.classification_team_auto_attach_attempted is False
+        assert session.active_team is None
+        # Release the gate: the shielded call now runs to completion with its
+        # team pick, and it still never attaches.
+        release_probe.set()
+        await asyncio.wait_for(asyncio.gather(*outstanding, return_exceptions=True), timeout=5.0)
+        assert len(classifier.requests) == 1, "released call never reached the vendor"
+        assert session.active_team is None
+        assert not session.active_team_name
+        assert hooks.classification_team_auto_attach_succeeded is False
+    finally:
+        release_probe.set()
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_abort_still_wins_during_the_extended_post_preflight_window(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``session.abort()`` (Esc/Stop) ends the EXTENDED window promptly too: a
+    waiting turn inside ``vendor_start + teamAutoAttachTimeoutMs`` returns
+    without attaching, cancels the inner call, and leaves no outstanding task."""
+    from local_operator.harness.types import AbortSignal
+
+    team = _row("lopdev", label="Local Operator Development")
+    loop = asyncio.get_running_loop()
+    sig = AbortSignal()
+    vendor_started = asyncio.Event()
+    abort_window_s = 0.5
+    probe_s = 0.8
+    assert probe_s > abort_window_s, "probe must outlast the admission window"
+
+    class _ColdNeverClassifier(_ColdPreflightClassifier):
+        timeout_s = 5.0
+
+        async def provider_available(self) -> bool:
+            await asyncio.sleep(probe_s)
+            return True
+
+        async def recommend_resources(
+            self, request: Any, *, automatic: bool = False, deadline: float | None = None
+        ) -> Recommendation:
+            self.requests.append(request)
+            vendor_started.set()
+            await asyncio.sleep(30.0)
+            return Recommendation(resources=(team,))
+
+    hooks = sf._KnowledgeHooks(
+        team_registry=_cold_team_registry(), team_suggestions_eligible=lambda: True
+    )
+    hooks.index = None
+    hooks.classifier = _ColdNeverClassifier((team,))
+    hooks.classification_wait_s = 0.02
+    hooks.classification_team_auto_attach = True
+    hooks.classification_team_auto_attach_timeout_s = abort_window_s
+    calls: list[str] = []
+    hooks.team_auto_attach = lambda name, q: bool(calls.append(name))
+    hooks.team_auto_attach_abort_signal = lambda: sig
+
+    await sf._select_knowledge_block(sf._KnowledgeHooks(), "warmup", task_id="warm")
+    started = loop.time()
+    wait_task = asyncio.create_task(
+        sf._classification_recommendation(hooks, "delay in the system", task_id="cold-abort")
+    )
+    try:
+        await asyncio.wait_for(vendor_started.wait(), timeout=5.0)
+        # The probe slept past the admission-anchored window (probe_s >
+        # abort_window_s), so reaching the vendor phase at all means the wait
+        # is now in the re-anchored window (vendor_start + abort_window_s).
+        assert loop.time() - started >= abort_window_s
+        assert hooks.classification_team_auto_attach_attempted is True
+        assert not wait_task.done(), "turn ended before the abort raced the extended window"
+        t_abort = loop.time()
+        sig.abort("user-esc")
+        result = await asyncio.wait_for(wait_task, timeout=2.0)
+        abort_ms = (loop.time() - t_abort) * 1000
+        assert result is None and abort_ms < 200.0, f"abort took {abort_ms:.1f} ms"
+        assert calls == []
+        assert hooks.classification_outstanding == []
+    finally:
+        if not wait_task.done():
+            wait_task.cancel()
+            await asyncio.gather(wait_task, return_exceptions=True)
+        for call in list(hooks.classification_outstanding):
+            call.task.cancel()
