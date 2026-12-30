@@ -549,7 +549,9 @@ MEASURED_TOKENS: dict[str, int] = {
     # flow lives in guide://team-bridge. Designated arm 8,190 chars, under the cap.
     # 1987 -> 1976 (-11, start-context budget): the wire description drops the
     # clauses that only restated op names (directory, channel_post, shared_*).
-    "bridge": 1976,
+    # 1976 -> 1791: measure the default reference after condensing shared
+    # instructions to leave room for the optional coordination and Vault fields.
+    "bridge": 1791,
     # Re-measured with this test's canonical isolated renderer: the read-only
     # inspect_ownership operation adds 19 opt-in tokens, not wire prompt cost.
     # 1327 -> 1424 (2026-10-16): the browser `type` secret_ref convention adds
@@ -1617,8 +1619,12 @@ def test_the_roster_note_renders_only_when_the_live_enum_supports_it(
     assert "`channel_id`" in allowed and "look up names in `directory`" in allowed
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("vault_open", [False, True])
-def test_the_designated_bridge_reference_fits_the_cap(tmp_path, monkeypatch, vault_open) -> None:
+@pytest.mark.parametrize("endpoint", [None, "bep_other", "bep_docs"], ids=["off", "other", "match"])
+async def test_the_designated_bridge_reference_fits_the_cap(
+    tmp_path, monkeypatch, vault_open, endpoint
+) -> None:
     from local_operator.aida.state import write_state
     from local_operator.team_bridge.client import TeamBridgeClient
     from local_operator.team_bridge.tool import BridgeRuntime
@@ -1647,15 +1653,37 @@ def test_the_designated_bridge_reference_fits_the_cap(tmp_path, monkeypatch, vau
         owner=owner,
         session_id=session_id,
     )
+    # The live schema grows only for a matching pilot enrollment. Its
+    # longest reference also carries the independent Vault fields.
+    bridge_config = {"enabled": True}
+    if endpoint is not None:
+        bridge_config["coordination_endpoint"] = endpoint
+    config = {"values": {"team_bridge": bridge_config}}
+    (tmp_path / "config.yml").write_text(json.dumps(config), encoding="utf-8")
     context = ToolContext(bridge_runtime=runtime, session_id=session_id, ancestor_session_ids=())
     # Simulate a verified host context; the roster tests exercise real session boot.
     context.bind_bridge_roster_root(session_id, ())
-    tools = create_tools(context, ["bridge"])
-    doc = make_tool_doc_resolver(lambda: tools)("tool://bridge")
-    assert doc is not None
+    tools = {tool.name: tool for tool in create_tools(context, ["bridge", "read"])}
+    context.resolve_internal_url = make_tool_doc_resolver(lambda: list(tools.values()))
+    result = await tools["read"].execute("docs", {"path": "tool://bridge"}, None, None, context)
+    assert not result.is_error
+    doc = _text_of(result)
+    assert doc == render_tool_doc(tools["bridge"])
     assert len(doc) <= DOC_SOFT_CAP_CHARS, f"designated tool://bridge: {len(doc)} chars"
     assert ("vault_items" in doc) is vault_open
     for fact in (
+        "coordinate",
+        "inbox | accept | renew | decline | handoff | advise | complete",
+        "Use inbox alone for recent observation and test receipts.",
+        "For assigned work include its work_id and epoch.",
+        "`work_id` (string)",
+        "`epoch` (integer)",
+        "`target_id` (string)",
+    ):
+        assert (fact in doc) is (endpoint == owner.endpoint_id), fact
+    for fact in (
+        "On mismatch, withhold text and never ack or relay.",
+        "One path per intent.",
         "Designated chief of staff only",
         "active members and pending invitations",
         "open, non-built-in groups/channels you belong to",
