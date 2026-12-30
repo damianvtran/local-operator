@@ -26,6 +26,7 @@ import pytest
 
 from local_operator.analytics import recorder
 from local_operator.computer_use.backend import ComputerHostClient
+from local_operator.computer_use.dual_process import TurnActionLedger
 from local_operator.computer_use.policy import ComputerPolicyStore
 from local_operator.computer_use.session import ComputerSession
 from local_operator.computer_use.tool import build_computer_tool
@@ -124,7 +125,12 @@ async def test_computer_audio_reaches_app_before_background_response(
     monkeypatch.setattr(
         TierTarget, "to_model_spec", lambda t: ModelSpec(provider=t.provider, model_id=t.model_id)
     )
-    ack_times: dict[int, float] = {}
+    # The fast loop can finish and retire session.active_ledger before the
+    # HTTP client resumes. Capture this take's ledger at its ACK, while the
+    # session still owns it, so later assertions see even a short-lived turn.
+    take_ack: asyncio.Future[tuple[TurnActionLedger, float]] = (
+        asyncio.get_running_loop().create_future()
+    )
     reflex_requests: list[tuple[float, str]] = []
 
     def on_event(event: Any) -> None:
@@ -132,8 +138,16 @@ async def test_computer_audio_reaches_app_before_background_response(
             isinstance(event, ComputerHudDisplayEvent)
             and event.state == "ack"
             and event.await_settlement
+            and not take_ack.done()
         ):
-            ack_times.setdefault(event.generation, time.perf_counter())
+            active = session.active_ledger
+            if (
+                active is not None
+                and active.utterance == utterance
+                and active.turn_id == event.turn_id
+                and active.generation == event.generation
+            ):
+                take_ack.set_result((active, time.perf_counter()))
 
     release_background = asyncio.Event()
     background_started = asyncio.Event()
@@ -254,13 +268,10 @@ async def test_computer_audio_reaches_app_before_background_response(
         assert admission["detail"] == ("steering queued" if case == "steer" else "prompt admitted")
         assert len(transcript_times) == 1
         async with asyncio.timeout(60):
-            while True:
-                ledger = session.active_ledger
-                if ledger and ledger.utterance == utterance:
-                    if case == "missing_roster" and session._turn_bus().events("handoff"):
-                        break
-                    if ledger.receipts:
-                        break
+            ledger, acked = await take_ack
+            while not ledger.receipts:
+                if case == "missing_roster" and session._turn_bus().events("handoff"):
+                    break
                 if (
                     case != "missing_roster"
                     and reflex_requests
@@ -292,7 +303,7 @@ async def test_computer_audio_reaches_app_before_background_response(
             print(
                 f"{case} fixture session setup {setup_ms:.1f} ms, "
                 f"upload to transcript {(transcript_times[0]-started)*1000:.1f} ms, "
-                f"ACK {(ack_times[ledger.generation]-started)*1000:.1f} ms, "
+                f"ACK {(acked-started)*1000:.1f} ms, "
                 f"admission {(admitted-started)*1000:.1f} ms, "
                 f"fast model {(reflex_requests[-1][0]-started)*1000:.1f} ms, "
                 f"focus {(landed-started)*1000:.1f} ms"
