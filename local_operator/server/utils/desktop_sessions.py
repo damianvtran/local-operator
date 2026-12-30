@@ -554,6 +554,15 @@ WARM_FACADE_CANDIDATE_LIMIT = WARM_FACADE_LIMIT * 2
 #: paint must stay uncontested.
 WARM_FACADE_DELAY_S = 0.25
 
+#: Small ids-only cache under the config dir of the last sidebar head listed,
+#: so a reconnecting/booting daemon can arm the listed facade prewarm BEFORE the
+#: first open arrives (after a daemon reload the in-memory ``_listed_ids`` is
+#: gone and the client's list/feed arrive racing the open). Bounded to
+#: ``WARM_FACADE_CANDIDATE_LIMIT`` and best-effort: an absent, corrupt or stale
+#: file is simply no prewarm hint, never a failure.
+LISTED_FACADE_IDS_FILENAME = "desktop-listed-facade-ids.json"
+LISTED_FACADE_IDS_VERSION = 1
+
 #: How long after an interactive ``/events`` view's stream ENDED a session
 #: still counts as recently viewed for the after-detach warm rebuild. Stamped
 #: at stream end (not only at open: a long-lived stream would otherwise age
@@ -12855,6 +12864,73 @@ def _watched_agents_sig(root: Path, agent_ids: Sequence[str]) -> tuple[Any, ...]
     return tuple((aid, _stat_sig(agents_dir / aid / "agent.yml")) for aid in agent_ids)
 
 
+def listed_facade_ids_path(root: Path) -> Path:
+    """Path of the persisted last-listed sidebar-head ids under ``root``."""
+    return root / LISTED_FACADE_IDS_FILENAME
+
+
+def read_persisted_listed_facade_ids(root: Path) -> tuple[str, ...]:
+    """Read the persisted sidebar-head ids, dropping invalid or missing ones.
+
+    Best-effort by contract: a missing, unreadable, corrupt or wrong-version
+    file yields no candidates. Ids whose session directory no longer exists are
+    skipped here (a deleted session is never resurrected by a stale hint), and
+    the result is bounded by ``WARM_FACADE_CANDIDATE_LIMIT``.
+    """
+    try:
+        raw = listed_facade_ids_path(root).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return ()
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError):
+        return ()
+    if not isinstance(data, dict) or data.get("version") != LISTED_FACADE_IDS_VERSION:
+        return ()
+    raw_ids = data.get("session_ids")
+    if not isinstance(raw_ids, list):
+        return ()
+    sessions_dir = root / "sessions"
+    out: list[str] = []
+    seen: set[str] = set()
+    for candidate in raw_ids:
+        if not isinstance(candidate, str) or candidate in seen:
+            continue
+        if not SESSION_ID.fullmatch(candidate):
+            continue
+        if not (sessions_dir / candidate).is_dir():
+            continue
+        seen.add(candidate)
+        out.append(candidate)
+        if len(out) >= WARM_FACADE_CANDIDATE_LIMIT:
+            break
+    return tuple(out)
+
+
+def _write_persisted_listed_facade_ids(root: Path, session_ids: Sequence[str]) -> None:
+    """Atomically store ``session_ids`` (or delete the file when empty).
+
+    Staged in the same directory (``os.replace`` is only atomic within a
+    filesystem), created 0600, and best-effort: this is a cache hint, so an
+    unwritable or vanished config dir simply leaves the next boot cold.
+    """
+    path = listed_facade_ids_path(root)
+    if not session_ids:
+        with contextlib.suppress(OSError):
+            path.unlink(missing_ok=True)
+        return
+    payload = json.dumps({"version": LISTED_FACADE_IDS_VERSION, "session_ids": list(session_ids)})
+    staged = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
+    try:
+        descriptor = os.open(staged, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+        os.replace(staged, path)
+    except OSError:
+        with contextlib.suppress(OSError):
+            staged.unlink(missing_ok=True)
+
+
 class DesktopSessions:
     """Bounded adapter cache; canonical identity lives in the session directory."""
 
@@ -12994,6 +13070,9 @@ class DesktopSessions:
         #: The sidebar head ids last listed, remembered while no desktop feed
         #: is attached (see :meth:`note_listed_sessions`).
         self._listed_ids: tuple[str, ...] = ()
+        #: Last persisted sidebar-head ids this pool wrote (or read), so repeated
+        #: unchanged list polls do no file I/O.
+        self._persisted_listed_ids: tuple[str, ...] | None = None
         #: The single background prewarm queue task and its settle timer.
         self._prewarm_task: asyncio.Task[None] | None = None
         self._prewarm_timer: asyncio.TimerHandle | None = None
@@ -16296,6 +16375,28 @@ class DesktopSessions:
             if len(clean) >= WARM_FACADE_CANDIDATE_LIMIT:
                 break
         self._listed_ids = tuple(clean)
+        self._remember_listed_facade_ids(clean)
+
+    def seed_listed_facade_prewarm(self, session_ids: Sequence[str]) -> None:
+        """Arm the sidebar-head prewarm at boot from the persisted ids.
+
+        The daemon reload path: :meth:`note_listed_sessions` sanitizes and
+        persists the loaded ids, then :meth:`activate_listed_facade_prewarm`
+        queues them without waiting for a list or event feed to arrive.
+        """
+        if self._closed or self.retiring_probe():
+            return
+        self.note_listed_sessions(session_ids)
+        self.activate_listed_facade_prewarm()
+
+    def _remember_listed_facade_ids(self, session_ids: Sequence[str]) -> None:
+        """Persist the last listed head ids (ids only, existing sessions only)."""
+        sessions_dir = self.root / "sessions"
+        existing = tuple(sid for sid in session_ids if (sessions_dir / sid).is_dir())
+        if existing == self._persisted_listed_ids:
+            return
+        _write_persisted_listed_facade_ids(self.root, existing)
+        self._persisted_listed_ids = existing
 
     def activate_listed_facade_prewarm(self) -> None:
         """Queue the remembered sidebar head now that a desktop feed exists."""
@@ -16342,6 +16443,7 @@ class DesktopSessions:
         if not fresh:
             return
         label = reason or ("focus" if focus else "list")
+        listed = tuple(fresh)
         if focus:
             # A user-action candidate outranks every queued list head: put it
             # first and mark it so list schedules preserve its priority.
@@ -16350,6 +16452,10 @@ class DesktopSessions:
                 self._prewarm_reasons[sid] = label
             merged = fresh + [sid for sid in self._prewarm_candidates if sid not in seen]
         else:
+            # The sidebar head is the likeliest next open across a daemon
+            # reload too, so remember the bounded ids (ids only) under the
+            # config dir for the next boot's prewarm.
+            self._remember_listed_facade_ids(listed)
             # Keep already-queued focus candidates ahead of the fresh list head
             # so sidebar poll churn cannot displace a just-clicked/just-left
             # session before its rebuild runs.

@@ -740,6 +740,20 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     # `/health` said against the record it dialled from. Process-scoped and
     # random, never persisted — it identifies THIS process, not the install.
     app.state.instance_id = secrets.token_urlsafe(32)
+    # AHEAD-OF-TIME FACADE PREWARM AT BOOT: the last listed sidebar head is
+    # persisted as ids-only under the config dir, so a reconnecting/booting
+    # daemon starts warming those cold facades before the client's first open
+    # arrives (after a reload the in-memory list is gone and the prewarm used
+    # to start only when the event feed re-attached, racing the open). Runs
+    # before the record is published and the rest of boot yields, so the warm
+    # builds overlap boot/reconnect; the /v1/desktop/events activation stays as
+    # the fallback. Best-effort: a prewarm hint must never fail startup.
+    try:
+        armed_listed = desktop_sessions.arm_boot_listed_facade_prewarm(app)
+        if armed_listed:
+            logger.info("desktop listed facade prewarm armed at boot: %d session(s)", armed_listed)
+    except Exception:  # noqa: BLE001 — a warm-up must never be the failure
+        logger.debug("boot listed facade prewarm unavailable", exc_info=True)
     # THE MESH PAIRING ATTESTATION LISTENER (`network.pairing_attest`): ONE per serve,
     # at `<config>/run/attest/mesh-pairing.sock`, macOS only. Without it every pairing
     # card answer is refused (`pairing_needs_app`) — fail closed, never a boot gate.

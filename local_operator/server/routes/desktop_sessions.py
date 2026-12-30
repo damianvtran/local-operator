@@ -145,6 +145,7 @@ from local_operator.server.utils.desktop_sessions import (
     TemporaryRefusal,
     facade_of,
     move_session,
+    read_persisted_listed_facade_ids,
     resolve_working_directory,
     temporary_deleted_refusal,
 )
@@ -1886,23 +1887,49 @@ def _schedule_bridge_refresh_watch(bridge: Any) -> Awaitable[None] | None:
     return cast(Awaitable[None], bridge.refresh_watch())
 
 
-def host(request: Request) -> DesktopSessions:
-    pool = getattr(request.app.state, "desktop_sessions", None)
+def pool_for(app: Any) -> DesktopSessions:
+    """Return the app's desktop session pool, creating it on first need."""
+    pool = getattr(app.state, "desktop_sessions", None)
     if pool is None:
         from local_operator.server.desktop_idle_update import stopping
 
         pool = DesktopSessions(
-            request.app.state.config_manager.config_dir,
+            app.state.config_manager.config_dir,
             # The DAEMON's retirement, asked of app state rather than of the pool:
             # the pool is built lazily by the first request that needs it, and a
             # pool built after the announcement must refuse for the same reason
             # (and with the same 503) as one built before it.
-            retiring=lambda: bool(getattr(request.app.state, RETIRING_STATE_ATTR, False))
-            or stopping(request.app),
-            executors=getattr(request.app.state, "executors", None),
+            retiring=lambda: bool(getattr(app.state, RETIRING_STATE_ATTR, False)) or stopping(app),
+            executors=getattr(app.state, "executors", None),
         )
-        request.app.state.desktop_sessions = pool
+        app.state.desktop_sessions = pool
     return pool
+
+
+def host(request: Request) -> DesktopSessions:
+    return pool_for(request.app)
+
+
+def arm_boot_listed_facade_prewarm(app: Any) -> int:
+    """Seed and arm the sidebar-head facade prewarm from the persisted list.
+
+    Called once from the app lifespan before the first request is served: a
+    reconnecting desktop's first open then finds the listed facades already
+    warming instead of paying the cold build itself. A missing/corrupt/empty
+    persisted list (or a stale one whose sessions were deleted) creates no pool
+    and queues nothing; the ``/v1/desktop/events`` activation remains the
+    fallback. Returns how many ids were armed.
+    """
+    try:
+        config_dir = app.state.config_manager.config_dir
+    except AttributeError:
+        return 0
+    ids = read_persisted_listed_facade_ids(config_dir)
+    if not ids:
+        return 0
+    pool = pool_for(app)
+    pool.seed_listed_facade_prewarm(list(ids))
+    return len(ids)
 
 
 #: ``request.state`` attribute carrying ONE request's owner-ACK budget for
@@ -4003,9 +4030,13 @@ async def list_sessions(
             schedule_prewarm = getattr(pool, "schedule_facade_prewarm", None)
             if callable(schedule_prewarm) and candidates:
                 schedule_prewarm(candidates)
+            else:
+                remember_listed = getattr(pool, "note_listed_sessions", None)
+                if callable(remember_listed) and not candidates:
+                    remember_listed(candidates)
         else:
             remember_listed = getattr(pool, "note_listed_sessions", None)
-            if callable(remember_listed) and candidates:
+            if callable(remember_listed):
                 remember_listed(candidates)
     return Response(content=encoded, media_type="application/json")
 
