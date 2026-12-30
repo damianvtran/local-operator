@@ -1742,6 +1742,7 @@ class TurnActionLedger:
         self.generation = generation
         self.utterance = utterance
         self.receipts: list[ReflexActionReceipt] = []
+        self._focus_start = 0
         self.steered_worker_ids: list[str] = []
         self.reflex_outcome: str = ""
         self.reflex_completed_alone: bool = False
@@ -1752,8 +1753,14 @@ class TurnActionLedger:
     def record(self, receipt: ReflexActionReceipt) -> ReflexActionReceipt:
         if receipt.served_by is None and self.reflex_route:
             receipt = replace(receipt, served_by=self.reflex_route)
+        if receipt.status == "succeeded" and receipt.action_kind != "hud_answer":
+            self.invalidate_focus()
         self.receipts.append(receipt)
         return receipt
+
+    def invalidate_focus(self) -> None:
+        """Keep audit history but retire focus claims before the latest mutation."""
+        self._focus_start = len(self.receipts)
 
     def mark_planned_superseded(self) -> None:
         """Transition any pending ``planned`` receipts to ``superseded`` on user steer."""
@@ -1833,7 +1840,9 @@ class TurnActionLedger:
         now = int(time.time() * 1000) if now_ms is None else now_ms
         norm_app = normalize_app_id(target_app_id) if target_app_id else None
         norm_label = (target_label or "").strip().lower() or None
-        for item in reversed(self.receipts):
+        start = self._focus_start if action_kind in ("focus_app", "open_app") else 0
+        for index in reversed(range(start, len(self.receipts))):
+            item = self.receipts[index]
             if item.status != "succeeded":
                 continue
             if item.generation != self.generation:

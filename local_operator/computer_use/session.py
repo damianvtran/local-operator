@@ -31,6 +31,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequenc
 from dataclasses import dataclass
 from typing import Any, Literal
 
+from local_operator.computer_use.backend import DEFAULT_CALL_TIMEOUT_S
 from local_operator.computer_use.dual_process import (
     DESKTOP_CONTEXT_TTL_S,
     HEAD_START_CAP_S,
@@ -419,6 +420,9 @@ class ComputerSession(Session):
         # only at the durable drain of that exact row in the same Stop epoch.
         self._pending_reflex_steer: tuple[str, int] | None = None
         self._claimed_hud_steer: tuple[object, int] | None = None
+        # One dispatched action at a time under _action_gate. The surrounding
+        # task also owns the directive listener and can outlive the action.
+        self._steer_effect: asyncio.Future[bool] | None = None
         self._hud_tail: asyncio.Task[Any] | None = None
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._desktop_context_cache: DesktopContextCache | None = DesktopContextCache(
@@ -785,8 +789,19 @@ class ComputerSession(Session):
                             is_error=False,
                         )
 
-            self._mark_system2_turn_action(params_map)
-            return await orig_execute(tool_call_id, raw_params, signal, on_update, call_context)
+            result = await orig_execute(tool_call_id, raw_params, signal, on_update, call_context)
+            if not result.is_error:
+                # Only mutations reach this branch, except read-only app
+                # discovery. A foreground action can invalidate focus even
+                # inside the replay window, or recover a failed correction.
+                app_op = params_map.get("app_op") or params_map.get("operation") or "list"
+                if op != "apps" or app_op != "list":
+                    self._mark_system2_turn_action(params_map)
+                    if ledger is not None:
+                        ledger.invalidate_focus()
+                        if ledger is self._active_ledger:
+                            self._steer_effect = None
+            return result
 
     def _merge_capability_tools(self, names: Sequence[str] = SESSION_CAPABILITY_TOOLS) -> None:
         super()._merge_capability_tools(names)
@@ -1494,6 +1509,9 @@ class ComputerSession(Session):
 
     def _cancel_reflex_lane(self, reason: str = "steer_superseded") -> None:
         """Abort and cancel any active Lane 1 reflex task immediately."""
+        effect, self._steer_effect = self._steer_effect, None
+        if effect is not None and not effect.done():
+            effect.set_result(False)
         abort = self._reflex_abort
         self._reflex_abort = None
         if abort is not None:
@@ -2001,10 +2019,11 @@ class ComputerSession(Session):
     def _mark_system2_turn_action(self, params_map: Mapping[str, Any]) -> None:
         """Record a System-2 computer action in the shared turn-bus ``ActionLedger``."""
         kind, app_id, label = _map_computer_act_to_reflex_kind(params_map)
-        if kind is None:
-            return
         bus: TurnBus | None = getattr(self, "_turn_bus_ref", None)
         if bus is None or bus.closed:
+            return
+        if kind is None:
+            bus.actions.invalidate_focus()
             return
         action = params_map.get("action")
         bus.actions.mark_system2(
@@ -2089,6 +2108,8 @@ class ComputerSession(Session):
         bounded listener); ``None`` lets the lane read and claim the current one
         itself. Re-entry for a directive passes ``publish_observation=False``.
         """
+        effect: asyncio.Future[bool] | None = None
+        ok = False
         try:
             controller = getattr(self, "_computer_worker", None)
 
@@ -2384,9 +2405,15 @@ class ComputerSession(Session):
                 # Announce acting state before executing the policy-vetted OS call.
                 if generation == self._computer_turn_generation:
                     self.emit_hud_display(
-                        text=decision.hud_text,
+                        # The model's answer can claim success before the
+                        # companion has even accepted the request.
+                        text="",
                         state="acting",
-                        step=decision.hud_step or "Acting…",
+                        step=(
+                            render_resolved(_app_copy.opening())
+                            if decision.action_kind in ("open_app", "focus_app")
+                            else decision.hud_step or "Acting…"
+                        ),
                         speak=False,
                         mode="replace",
                         source="system1",
@@ -2397,6 +2424,16 @@ class ComputerSession(Session):
                 if abort.aborted or self._disposed or generation != self._computer_turn_generation:
                     return
                 active_controller = self._ensure_computer_worker()
+                claim = self._claimed_hud_steer
+                if (
+                    claim is not None
+                    and claim[0] is self._turn_token
+                    and ledger is self._active_ledger
+                    and decision.action_kind != "command_goal"
+                ):
+                    # Register only after policy, ownership and dedup pass.
+                    # Speculative model calls never hold up a finished turn.
+                    effect = self._steer_effect = asyncio.get_running_loop().create_future()
                 try:
                     ok, worker_id, err = await execute_safe_reflex_action(
                         decision=decision,
@@ -2488,6 +2525,10 @@ class ComputerSession(Session):
                 exc_info=True,
             )
         finally:
+            if effect is not None and not effect.done():
+                # Keep a completed failure until settlement, unless the
+                # background loop recovers with another desktop action.
+                effect.set_result(ok)
             if headstart_done is not None:
                 headstart_done.set()
 
@@ -3070,15 +3111,30 @@ class ComputerSession(Session):
         if claim is not None and ledger is not None:
             token, abort_epoch = claim
             try:
-                # A steered goal needs the same ledger lifetime as a first-turn
-                # goal. Otherwise the earlier AgentEnd fence kills it mid-command.
-                if token is self._turn_token and self._goal_tasks:
+                if token is self._turn_token:
                     if self._turn_ended_stopped(
                         abort_epoch=abort_epoch, cancelled=cancelled, failed=failed
                     ):
                         self._cancel_goal_directives("steer_cancelled")
                     else:
-                        await self._hold_turn_for_goals()
+                        # AgentEnd can beat a dispatched correction to the HUD.
+                        # Keep its ledger and fence until the receipt arrives,
+                        # bounded by one host call. Never join the listener.
+                        effect = self._steer_effect
+                        if effect is not None:
+                            if not effect.done():
+                                await asyncio.wait({effect}, timeout=DEFAULT_CALL_TIMEOUT_S)
+                            # A newer steer owns its own ACK. Cancellation of
+                            # the old effect must not withdraw that promise.
+                            if token is self._turn_token:
+                                failed = not effect.done() or not effect.result()
+                                if not effect.done():
+                                    self._cancel_goal_directives("steer_timeout")
+                        if token is self._turn_token and self._goal_tasks:
+                            await self._hold_turn_for_goals()
+            except asyncio.CancelledError:
+                cancelled = True
+                raise
             finally:
                 await self._finish_hud(token, ledger, abort_epoch, cancelled, failed)
 

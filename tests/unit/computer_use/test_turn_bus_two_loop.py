@@ -56,6 +56,9 @@ from local_operator.computer_use.turn_bus import (
     render_steering_context,
 )
 from local_operator.harness.types import (
+    AgentEndEvent,
+    ComputerHudDisplayEvent,
+    ComputerTurnSettledEvent,
     Message,
     StreamEndEvent,
     StreamStartEvent,
@@ -1532,12 +1535,221 @@ async def test_live_voice_steer_restarts_reflex_only_after_delivery(
             )[0]
             is None
         )
+        # An error or a discovery call leaves the last successful focus
+        # intact. An actual intervening switch invalidates that receipt even
+        # inside the 5s dedup window: A → B → A must really return to A.
+        focused: list[str] = []
+
+        async def switch(call_id: str, params: dict[str, Any], *_args: Any) -> ToolResult:
+            if call_id != "failed" and params["operation"] == "focus":
+                focused.append(params["app_id"])
+            return ToolResult(
+                tool_call_id=call_id,
+                tool_name="computer",
+                content=[],
+                is_error=call_id == "failed",
+            )
+
+        a = {"op": "apps", "operation": "focus", "app_id": "org.sample.DeepBlue"}
+        b = {**a, "app_id": "com.apple.Notes"}
+        await cs._execute_computer_tool_with_dedup(switch, "failed", b)
+        for operation in ("status", "observe", "apps"):
+            await cs._execute_computer_tool_with_dedup(
+                switch, "read", {"op": operation, "operation": "list"}
+            )
+        await cs._execute_computer_tool_with_dedup(duplicate, "still-focused", a)
+        await cs._execute_computer_tool_with_dedup(switch, "away", b)
+        await cs._execute_computer_tool_with_dedup(switch, "return", a)
+        assert focused == ["com.apple.Notes", "org.sample.DeepBlue"]
         gate.set()
         await asyncio.wait_for(task, timeout=10)
         assert len(seen["reflex_prompts"]) == 2
         assert len(calls) == 1
     finally:
         gate.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await cs.dispose()
+
+
+@pytest.mark.asyncio()
+@pytest.mark.parametrize("away", ["none", "focus", "window"])
+async def test_background_focus_replay_respects_intervening_actions(
+    isolated_env: Path, monkeypatch: pytest.MonkeyPatch, away: str
+) -> None:
+    """The reverse path uses the conversation bus, not the turn receipt list."""
+    cs, _ = _session(
+        isolated_env,
+        "focus_reverse",
+        reflex_body={
+            "intent_class": "safe_immediate_action",
+            "action_kind": "focus_app",
+            "target_app_id": "org.sample.DeepBlue",
+            "needs_system2": False,
+        },
+        s2_delay_s=0.5,
+    )
+    await _install_cache(cs, _ScriptedDesktopCache(_SNAP))
+    calls: list[Any] = []
+    _recording_exec(monkeypatch, calls)
+
+    async def successful(call_id: str, *_args: Any) -> ToolResult:
+        return ToolResult(tool_call_id=call_id, tool_name="computer", content=[], is_error=False)
+
+    try:
+        bus = cs._turn_bus()
+        a = {"op": "apps", "operation": "focus", "app_id": "org.sample.DeepBlue"}
+        await cs._execute_computer_tool_with_dedup(successful, "initial", a)
+        if away != "none":
+            b = {**a, "app_id": "com.apple.Notes"}
+            if away == "window":
+                b["window_id"] = "42"
+            await cs._execute_computer_tool_with_dedup(successful, "away", b)
+        await cs._execute_computer_tool_with_dedup(successful, "read", {"op": "apps"})
+        assert bus.actions.seen("focus_app", a["app_id"], owner=ACTION_OWNER_SYSTEM2)
+        await asyncio.wait_for(cs.prompt("Switch to Deep Blue", on_screen=True), timeout=5)
+        assert [d.target_app_id for d in calls] == ([] if away == "none" else [a["app_id"]])
+    finally:
+        await cs.dispose()
+
+
+@pytest.mark.asyncio()
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        "success",
+        "failure",
+        "early_failure",
+        "recovered",
+        "stop",
+        "superseded",
+        "timeout",
+        "model_pending",
+    ],
+)
+async def test_steered_action_settles_after_dispatch_not_background_end(
+    isolated_env: Path, monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    """The background answer arrives while the correction is still at the host."""
+    gate, started, release, cancelled = (asyncio.Event() for _ in range(4))
+    cs, seen = _session(
+        isolated_env,
+        "steer_race",
+        reflex_body=[
+            _delegate_reflex_body(),
+            {
+                "intent_class": "safe_immediate_action",
+                "action_kind": "focus_app",
+                "target_app_id": "org.sample.DeepBlue",
+                "needs_system2": False,
+                "hud_step": "Deep Blue focused",
+                "hud_text": "Deep Blue focused.",
+            },
+        ],
+        s2_gate=gate,
+    )
+    await _install_cache(cs, _ScriptedDesktopCache(_SNAP))
+    events: list[Any] = []
+    cs.subscribe(events.append)
+
+    async def hold() -> None:
+        started.set()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    async def execute(**kwargs: Any) -> tuple[bool, None, str | None]:
+        assert outcome != "model_pending", "unclaimed action ran after settlement"
+        await hold()
+        return (
+            (False, None, "frontmost_unverified")
+            if outcome in {"failure", "early_failure", "recovered"}
+            else (True, None, None)
+        )
+
+    monkeypatch.setattr(computer_session_mod, "execute_safe_reflex_action", execute)
+    task = asyncio.create_task(cs.prompt("Plan the trip", on_screen=True))
+    try:
+        await asyncio.wait_for(seen["s2_started"].wait(), timeout=10)
+        await _wait_lane_done(cs)
+        if outcome == "model_pending":
+            invoke = cs._invoke_reflex_candidates
+
+            async def pending(**kwargs: Any) -> Any:
+                await hold()
+                return await invoke(**kwargs)
+
+            monkeypatch.setattr(cs, "_invoke_reflex_candidates", pending)
+        if outcome == "timeout":
+            monkeypatch.setattr(computer_session_mod, "DEFAULT_CALL_TIMEOUT_S", 0.05)
+        cs.steer("Switch to Deep Blue", input_mode="dictated", on_screen=True)
+        await asyncio.wait_for(started.wait(), timeout=10)
+        ledger = cs._active_ledger
+        assert ledger is not None
+        if outcome in {"early_failure", "recovered"}:
+            release.set()
+            await _wait_until(lambda: bool(ledger.receipts))
+        if outcome == "recovered":
+
+            async def recover(call_id: str, *_args: Any) -> ToolResult:
+                return ToolResult(
+                    tool_call_id=call_id, tool_name="computer", content=[], is_error=False
+                )
+
+            await cs._execute_computer_tool_with_dedup(
+                recover,
+                "retry",
+                {"op": "apps", "operation": "focus", "app_id": "org.sample.DeepBlue"},
+            )
+        after = len(events)
+        gate.set()
+        await _wait_until(lambda: any(isinstance(e, AgentEndEvent) for e in events[after:]))
+        if outcome in {"success", "failure", "stop", "superseded"}:
+            assert not any(isinstance(e, ComputerTurnSettledEvent) for e in events)
+            assert not cancelled.is_set()
+            if outcome == "stop":
+                cs.abort()
+            elif outcome == "superseded":
+                cs.steer("Only tell me about it", on_screen=False)
+            else:
+                release.set()
+        if outcome != "model_pending":
+            acting = [
+                e for e in events if isinstance(e, ComputerHudDisplayEvent) and e.state == "acting"
+            ]
+            assert acting
+            assert all("focused" not in (e.text + (e.step or "")) for e in acting)
+        await asyncio.wait_for(task, timeout=5)
+        if outcome in {"success", "failure", "early_failure", "recovered"}:
+            assert not cancelled.is_set()
+            assert [r.status for r in ledger.receipts] == [
+                "succeeded" if outcome == "success" else "failed"
+            ]
+        else:
+            await asyncio.wait_for(cancelled.wait(), timeout=2)
+            assert not any(r.status == "succeeded" for r in ledger.receipts)
+        settled = [
+            e.outcome
+            for e in events
+            if isinstance(e, ComputerTurnSettledEvent) and e.generation == ledger.generation
+        ]
+        if outcome == "superseded":
+            assert not settled
+            assert not any(
+                isinstance(e, ComputerTurnSettledEvent) and e.outcome == "stopped" for e in events
+            )
+        else:
+            assert settled == ["stopped" if outcome == "stop" else "complete"]
+        errors = [
+            e for e in events if isinstance(e, ComputerHudDisplayEvent) and e.state == "error"
+        ]
+        assert bool(errors) == (outcome in {"failure", "early_failure", "timeout"})
+    finally:
+        gate.set()
+        release.set()
         if not task.done():
             task.cancel()
         await asyncio.gather(task, return_exceptions=True)
