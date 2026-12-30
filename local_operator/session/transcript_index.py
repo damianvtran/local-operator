@@ -142,7 +142,7 @@ from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator
 from uuid import uuid4
 
 from local_operator.harness.intent import INTENT_FIELD, sanitize_intent
-from local_operator.session import batched_json, open_trace
+from local_operator.session import batched_json, open_io, open_trace
 from local_operator.session.condensed_projection import (
     MAX_CONDENSED_SINGLE_RUN_ROWS,
     CondensedRunSummary,
@@ -174,7 +174,7 @@ from local_operator.session.row_table import (
 from local_operator.session.runtime.engagement import TRANSCRIPT_FILENAME
 
 if TYPE_CHECKING:
-    from local_operator.session.index_read_model import FrameSelection
+    from local_operator.session.index_read_model import FrameSelection, Result
     from local_operator.session.transcript import TranscriptPage
 
 try:  # PEP 784 — Python 3.14+ stdlib zstd; <3.14 keeps zlib-1 for writing.
@@ -6319,10 +6319,16 @@ def probe_index(config_dir: str | Path, session_id: str) -> IndexProbe:
     except OSError:
         return IndexProbe(state="missing", index=None, built_at=None)
     _raw, index = _read_indexed(config_dir, session_id)
-    cache_path = index_path(config_dir, session_id)
-    try:
-        built_at = cache_path.stat().st_mtime
-    except OSError:
+    cache_st = _stat_or_none(index_path(config_dir, session_id))
+    built_at = _mtime_or_none(cache_st)
+    if (
+        index is not None
+        and cache_st is not None
+        and index.publication_identity != (cache_st.st_ino, cache_st.st_size, cache_st.st_mtime_ns)
+    ):
+        # A naming write can replace the head while we decode the snapshot.
+        # Never put the NEW head's stamp on old bytes: a late probe would then
+        # mask the new names in the resident cache until another write.
         built_at = None
     if index is not None and _sig_matches(index.sig, st):
         return IndexProbe(state="ready", index=index, built_at=built_at, journal_bytes=st.st_size)
@@ -7639,6 +7645,34 @@ async def _manifest_state_off_loop(
     )
 
 
+def _project_checkpoints(
+    config_dir: str | Path, session_id: str
+) -> tuple[Result, tuple[int, ...] | None]:
+    """Get the compact answer or identify a shareable disk read in the same worker hop.
+
+    An append changes only the journal, a naming write only the head. Replacing
+    either file may preserve size and mtime. A poll after either change must be
+    independent of an older probe still decoding the previous publication.
+    Missing files have no reliable identity and no snapshot worth sharing.
+    """
+    projected = _read_model().checkpoint_manifest(config_dir, session_id, prefix_ok=True)
+    if projected.state in ("ready", "building"):
+        return projected, None
+    journal, head = _freshness_pair(config_dir, session_id)
+    if journal is None or head is None:
+        return projected, None
+    return projected, (
+        journal.st_dev,
+        journal.st_ino,
+        journal.st_size,
+        journal.st_mtime_ns,
+        head.st_dev,
+        head.st_ino,
+        head.st_size,
+        head.st_mtime_ns,
+    )
+
+
 async def checkpoints_view(
     config_dir: str | Path,
     session_id: str,
@@ -7689,13 +7723,8 @@ async def checkpoints_view(
             )
     from local_operator.session import index_read_model
 
-    projected = await _run_off_loop(
-        executors,
-        ("meta", "interactive"),
-        index_read_model.checkpoint_manifest,
-        config_dir,
-        session_id,
-        prefix_ok=True,
+    projected, probe_identity = await _run_off_loop(
+        executors, ("meta", "interactive"), _project_checkpoints, config_dir, session_id
     )
     if projected.state == "ready":
         return projected.value
@@ -7797,17 +7826,25 @@ async def checkpoints_view(
                 session_id, "building", resident_index, None, executors=executors
             )
 
-    # Legacy, stale, corrupt and archive cases retain the correct prior payload
-    # and its cost. A compact optimization is never authority to drop rail facts.
-    probe = await _run_off_loop(
-        executors, ("interactive", "meta"), probe_index, config_dir, session_id
-    )
+    # Legacy, stale, corrupt and archive cases still need the full probe.
+    # Refresh coalescing comes too late for cold reads: each poll can already
+    # have decoded the whole snapshot, tying up every interactive worker. Share
+    # just that read until its last waiter leaves, on the original lane. Each
+    # caller retains its own refresh budget, cancellation and mutable wire payload.
+    worker = functools.partial(_run_off_loop, executors, ("interactive", "meta"))
+    if probe_identity is None:
+        probe = await worker(probe_index, config_dir, session_id)
+    else:
+        with open_io.use_worker(worker):
+            probe = await open_io.offload_coalesced(
+                ("checkpoint-probe", key, probe_identity), probe_index, config_dir, session_id
+            )
     if probe.state == "missing":
         # No journal: a draft or a session with nothing written yet. An empty
         # manifest is the honest answer, matching history's empty page.
         return await _manifest_state_off_loop(session_id, "ready", None, None, executors=executors)
     if probe.state == "ready":
-        if probe.index is not None:
+        if probe.index is not None and probe.built_at is not None:
             _remember(key, probe.index, probe.built_at)
             index_read_model.schedule_materialize(config_dir, session_id, probe.index)
         return await _manifest_state_off_loop(
