@@ -14,6 +14,7 @@ from httpx import ASGITransport, AsyncClient
 from local_operator.config import ConfigManager
 from local_operator.server.routes import desktop_sessions
 from local_operator.session.errors import ApprovalDetailReviewRequired
+from tests.unit.server.answer_outcomes import settled_answer
 
 pytestmark = pytest.mark.asyncio
 
@@ -70,13 +71,17 @@ async def test_batch_answers_resolves_n_gates_with_partial_unknown(tmp_path, mon
     )
     _app, client = await _make_client(tmp_path, monkeypatch, remote)
     try:
-        resp = await client.post(
-            "/v1/desktop/sessions/s1/answers/batch",
-            json={
-                "epoch": "epoch-1",
-                "request_ids": [f"gate-{i}" for i in range(5)] + ["unknown-gate"],
-                "approved": True,
-            },
+        resp = await settled_answer(
+            _app,
+            "s1",
+            await client.post(
+                "/v1/desktop/sessions/s1/answers/batch",
+                json={
+                    "epoch": "epoch-1",
+                    "request_ids": [f"gate-{i}" for i in range(5)] + ["unknown-gate"],
+                    "approved": True,
+                },
+            ),
         )
         assert resp.status_code == 200, resp.text
         data = resp.json()["result"]
@@ -111,9 +116,13 @@ async def test_batch_answers_deny_and_review_refusal_still_pending(tmp_path, mon
     remote = SimpleNamespace(frontend_state=SimpleNamespace(epoch="ep-9"), answer_gate=answer_gate)
     _app, client = await _make_client(tmp_path, monkeypatch, remote)
     try:
-        resp = await client.post(
-            "/v1/desktop/sessions/s1/answers/batch",
-            json={"epoch": "ep-9", "request_ids": ["a", "review", "b"], "approved": False},
+        resp = await settled_answer(
+            _app,
+            "s1",
+            await client.post(
+                "/v1/desktop/sessions/s1/answers/batch",
+                json={"epoch": "ep-9", "request_ids": ["a", "review", "b"], "approved": False},
+            ),
         )
         assert resp.status_code == 200, resp.text
         data = resp.json()["result"]
@@ -139,9 +148,13 @@ async def test_batch_answers_epoch_mismatch_409_and_validation(tmp_path, monkeyp
     )
     _app, client = await _make_client(tmp_path, monkeypatch, remote)
     try:
-        resp = await client.post(
-            "/v1/desktop/sessions/s1/answers/batch",
-            json={"epoch": "stale", "request_ids": ["a", "b"], "approved": True},
+        resp = await settled_answer(
+            _app,
+            "s1",
+            await client.post(
+                "/v1/desktop/sessions/s1/answers/batch",
+                json={"epoch": "stale", "request_ids": ["a", "b"], "approved": True},
+            ),
         )
         assert resp.status_code == 409, resp.text
         assert calls == []
@@ -176,9 +189,13 @@ async def test_batch_answers_unauthorized_and_unknown_session(tmp_path, monkeypa
             )
         assert resp.status_code == 401, resp.text
 
-        missing = await client.post(
-            "/v1/desktop/sessions/unknown/answers/batch",
-            json={"epoch": "ep", "request_ids": ["a"], "approved": True},
+        missing = await settled_answer(
+            _app,
+            "unknown",
+            await client.post(
+                "/v1/desktop/sessions/unknown/answers/batch",
+                json={"epoch": "ep", "request_ids": ["a"], "approved": True},
+            ),
         )
         assert missing.status_code == 404
     finally:

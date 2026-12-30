@@ -29,6 +29,7 @@ from local_operator.config import ConfigManager
 from local_operator.i18n.keys import wire_errors_desktop as _wd
 from local_operator.server.routes import desktop_answer_intents, desktop_sessions
 from local_operator.server.utils.answer_intents import AnswerApplier, BridgeAnswerDriver
+from tests.unit.server.answer_outcomes import settled_answer
 
 pytestmark = pytest.mark.asyncio
 
@@ -197,6 +198,12 @@ async def test_a_busy_owner_loop_answers_the_acceptance_promptly_and_applies_onc
         assert applier.store.path(SID).is_file()
         persisted = applier.store.get(SID, intent_id)
         assert persisted is not None and persisted["state"] in {"pending", "applying"}
+        # The acceptance is not a promise the background attempt has STARTED:
+        # wait for the parked call instead of racing the applier's first step.
+        for _ in range(200):
+            if remote.calls:
+                break
+            await asyncio.sleep(0.01)
         assert len(remote.calls) == 1 and remote.calls[0][0] == "gate-1"
 
         remote.blocked = False
@@ -262,12 +269,20 @@ async def test_a_budget_spent_on_a_busy_owner_records_a_terminal_failure(
 
 
 async def test_a_duplicate_post_after_the_receipt_applies_once(tmp_path, monkeypatch) -> None:
-    async with answer_env(tmp_path, monkeypatch) as (client, _app, applier, remote, pool):
-        first = await client.post(f"/v1/desktop/sessions/{SID}/answers", json=_gate_body())
+    async with answer_env(tmp_path, monkeypatch) as (client, app, applier, remote, pool):
+        first = await settled_answer(
+            app,
+            SID,
+            await client.post(f"/v1/desktop/sessions/{SID}/answers", json=_gate_body()),
+        )
         assert first.status_code == 200, first.text
         assert first.json()["result"] == {"detail": "approved", "consent_bearing": None}
 
-        again = await client.post(f"/v1/desktop/sessions/{SID}/answers", json=_gate_body())
+        again = await settled_answer(
+            app,
+            SID,
+            await client.post(f"/v1/desktop/sessions/{SID}/answers", json=_gate_body()),
+        )
         assert again.status_code == 200, again.text
         assert again.json()["result"] == {"detail": "approved", "consent_bearing": None}
         assert len(remote.calls) == 1, "the retry of the same answer never applies twice"
@@ -301,9 +316,13 @@ async def test_a_duplicate_post_while_pending_replays_the_same_intent(
 async def test_a_gate_gone_refusal_is_recorded_durably_and_stays_retryable(
     tmp_path, monkeypatch
 ) -> None:
-    async with answer_env(tmp_path, monkeypatch) as (client, _app, applier, remote, _pool):
+    async with answer_env(tmp_path, monkeypatch) as (client, app, applier, remote, _pool):
         remote.refusal = "that prompt is no longer waiting"
-        result = await client.post(f"/v1/desktop/sessions/{SID}/answers", json=_gate_body())
+        result = await settled_answer(
+            app,
+            SID,
+            await client.post(f"/v1/desktop/sessions/{SID}/answers", json=_gate_body()),
+        )
         assert result.status_code == 409, result.text
         assert result.json()["detail"]["code"] == _wd.question_no_longer_pending().code
 
@@ -317,7 +336,11 @@ async def test_a_gate_gone_refusal_is_recorded_durably_and_stays_retryable(
         # A FAILED intent does not swallow the next press: the same body again
         # is a new attempt (an accepted card stays answerable after a refusal
         # that left it open) and is recorded as its own failed intent.
-        again = await client.post(f"/v1/desktop/sessions/{SID}/answers", json=_gate_body())
+        again = await settled_answer(
+            app,
+            SID,
+            await client.post(f"/v1/desktop/sessions/{SID}/answers", json=_gate_body()),
+        )
         assert again.status_code == 409, again.text
         assert len(remote.calls) == 2
         assert [i["state"] for i in applier.store.list(SID)] == ["failed", "failed"]
@@ -393,6 +416,9 @@ async def test_a_batch_is_one_durable_intent_applied_in_order(tmp_path, monkeypa
 
 async def test_the_happy_path_still_returns_the_synchronous_receipt(tmp_path, monkeypatch) -> None:
     async with answer_env(tmp_path, monkeypatch) as (client, _app, applier, remote, pool):
+        # A grace no in-process ack can outlast: pins the SYNCHRONOUS receipt
+        # deterministically instead of racing the 75 ms default on a loaded runner.
+        monkeypatch.setattr(desktop_sessions, "ANSWER_GRACE_S", 10.0)
         result = await client.post(f"/v1/desktop/sessions/{SID}/answers", json=_gate_body())
         assert result.status_code == 200, result.text
         assert result.json() == {
@@ -406,11 +432,15 @@ async def test_the_happy_path_still_returns_the_synchronous_receipt(tmp_path, mo
 
 
 async def test_a_sealed_session_is_refused_and_recorded_terminal(tmp_path, monkeypatch) -> None:
-    async with answer_env(tmp_path, monkeypatch) as (client, _app, applier, remote, _pool):
+    async with answer_env(tmp_path, monkeypatch) as (client, app, applier, remote, _pool):
         monkeypatch.setattr(
             "local_operator.guard.session_scope.is_session_sealed", lambda *_a, **_k: True
         )
-        result = await client.post(f"/v1/desktop/sessions/{SID}/answers", json=_gate_body())
+        result = await settled_answer(
+            app,
+            SID,
+            await client.post(f"/v1/desktop/sessions/{SID}/answers", json=_gate_body()),
+        )
         assert result.status_code == 409, result.text
         assert result.json()["detail"]["code"] == "session_guard_sealed"
         assert remote.calls == [], "a sealed session never reaches the owner"
