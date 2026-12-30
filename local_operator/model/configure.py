@@ -10820,18 +10820,15 @@ def cost_for_usage(
     return cost
 
 
-def _usage_cost(usage: Any) -> float | None:
-    """The provider-reported dollar cost on a ``Usage``, or ``None`` when absent.
+def _accepted_cost(value: Any) -> float | None:
+    """Validate one reported/estimated dollar figure for pricing or folding.
 
-    Duck-typed for the same reason as :func:`_usage_field`: ``usage`` can be a
-    ``Usage`` model or a rehydrated mapping. ``None`` is "not reported" — a
-    caller must not collapse it into ``0.0`` ("billed as free"). Coerced and
-    floored so a malformed report (negative, non-numeric) degrades to the
-    estimate instead of aborting the pricing path.
+    Coerced and floored so a malformed report (negative, non-numeric) degrades
+    to the estimate instead of aborting the pricing path. Shared with
+    ``local_operator.session.frontend_state._folded_components`` so the
+    receipt fold applies the exact same acceptance rule without allocating a
+    mapping per receipt.
     """
-    value = (
-        usage.get("usd_cost") if isinstance(usage, Mapping) else getattr(usage, "usd_cost", None)
-    )
     # bool is a Python number but not a provider dollar receipt. Reject it
     # before float coercion, including on the catalogue fallback's second
     # cost_for_usage call, or True/False can re-enter as a $1/$0 bill.
@@ -10849,6 +10846,30 @@ def _usage_cost(usage: Any) -> float | None:
     return cost if (math.isfinite(cost) and cost >= 0) else None
 
 
+def _usage_cost(usage: Any) -> float | None:
+    """The provider-reported dollar cost on a ``Usage``, or ``None`` when absent.
+
+    Duck-typed for the same reason as :func:`_usage_field`: ``usage`` can be a
+    ``Usage`` model or a rehydrated mapping. ``None`` is "not reported" — a
+    caller must not collapse it into ``0.0`` ("billed as free"). Coerced and
+    floored so a malformed report (negative, non-numeric) degrades to the
+    estimate instead of aborting the pricing path.
+    """
+    usage_type = type(usage)
+    if usage_type is dict:
+        value = usage.get("usd_cost")
+    elif isinstance(usage, BaseModel):
+        # Pydantic models (the hot path for folded receipts) are attributes,
+        # not a Mapping; checking the ABC's virtual subclass walk first cost a
+        # measured ~0.3 us on every receipt field read.
+        value = getattr(usage, "usd_cost", None)
+    elif isinstance(usage, Mapping):
+        value = usage.get("usd_cost")
+    else:
+        value = getattr(usage, "usd_cost", None)
+    return _accepted_cost(value)
+
+
 def _usage_field(usage: Any, name: str) -> int:
     """One token count off a ``Usage`` or an equivalent mapping, as a count ≥ 0.
 
@@ -10862,7 +10883,15 @@ def _usage_field(usage: Any, name: str) -> int:
     invariant the parent's running total depends on — a child whose latest figure
     came back smaller than its last would make the band's number go DOWN.
     """
-    value = usage.get(name) if isinstance(usage, Mapping) else getattr(usage, name, 0)
+    usage_type = type(usage)
+    if usage_type is dict:
+        value = usage.get(name)
+    elif isinstance(usage, BaseModel):
+        value = getattr(usage, name, 0)
+    elif isinstance(usage, Mapping):
+        value = usage.get(name)
+    else:
+        value = getattr(usage, name, 0)
     try:
         return max(0, int(value or 0))
     except (TypeError, ValueError):
