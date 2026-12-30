@@ -423,6 +423,7 @@ class ComputerSession(Session):
         # One dispatched action at a time under _action_gate. The surrounding
         # task also owns the directive listener and can outlive the action.
         self._steer_effect: asyncio.Future[bool] | None = None
+        self._held_steer_card: ComputerHudDisplayEvent | None = None
         self._hud_tail: asyncio.Task[Any] | None = None
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._desktop_context_cache: DesktopContextCache | None = DesktopContextCache(
@@ -879,6 +880,18 @@ class ComputerSession(Session):
         Chain only this generation's HUD work, not the session's unrelated
         background jobs. A steer starts a fresh chain immediately.
         """
+        # An early background success must never be painted or spoken
+        # before the host confirms the correction. Keep only the latest
+        # candidate, without blocking newer progress or an actual error.
+        effect = self._steer_effect
+        if effect is not None and event.generation == self._computer_turn_generation:
+            self._held_steer_card = None
+            if event.source == "system2" and event.state in ("done", "delegated"):
+                if not effect.done():
+                    self._held_steer_card = event
+                    return
+                if not effect.result():
+                    return
         token = self._turn_token
         if token is None:
             self._emit_nowait(event)
@@ -937,8 +950,6 @@ class ComputerSession(Session):
             hud_seq=self.next_hud_seq(),
             source=source,
         )
-        if state in _TERMINAL_HUD_STATES:
-            self._turn_terminal_hud_generation = event.generation
         if source == "system2":
             event = self._record_s2_card(event)
         return event
@@ -971,6 +982,10 @@ class ComputerSession(Session):
         return event
 
     async def _emit(self, event: AgentEvent) -> None:
+        # A built card can be withheld or superseded. Only a delivered
+        # terminal can suppress the finalizer's localized failure card.
+        if isinstance(event, ComputerHudDisplayEvent) and event.state in _TERMINAL_HUD_STATES:
+            self._turn_terminal_hud_generation = event.generation
         # Remember how System 2's run ended so the turn finalizer can tell a
         # failed turn (provider error, cut-off) from a clean or stopped one.
         # Read BEFORE the base choke point re-labels it: ``error``/``aborted``/
@@ -1509,6 +1524,7 @@ class ComputerSession(Session):
 
     def _cancel_reflex_lane(self, reason: str = "steer_superseded") -> None:
         """Abort and cancel any active Lane 1 reflex task immediately."""
+        self._held_steer_card = None
         effect, self._steer_effect = self._steer_effect, None
         if effect is not None and not effect.done():
             effect.set_result(False)
@@ -2529,6 +2545,9 @@ class ComputerSession(Session):
                 # Keep a completed failure until settlement, unless the
                 # background loop recovers with another desktop action.
                 effect.set_result(ok)
+                card, self._held_steer_card = self._held_steer_card, None
+                if ok and card is not None and card.generation == self._computer_turn_generation:
+                    self._queue_hud(card)
             if headstart_done is not None:
                 headstart_done.set()
 

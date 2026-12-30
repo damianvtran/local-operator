@@ -16,7 +16,7 @@ import time
 from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -1616,20 +1616,29 @@ async def test_background_focus_replay_respects_intervening_actions(
 
 @pytest.mark.asyncio()
 @pytest.mark.parametrize(
-    "outcome",
+    ("outcome", "terminal"),
     [
-        "success",
-        "failure",
-        "early_failure",
-        "recovered",
-        "stop",
-        "superseded",
-        "timeout",
-        "model_pending",
+        ("success", None),
+        ("failure", None),
+        ("early_failure", None),
+        ("recovered", None),
+        ("stop", None),
+        ("superseded", None),
+        ("timeout", None),
+        ("model_pending", None),
+        ("success", "done"),
+        ("failure", "done"),
+        ("early_failure", "done"),
+        ("failure", "delegated"),
+        ("success", "delegated"),
+        ("timeout", "done"),
+        ("stop", "done"),
+        ("superseded", "done"),
+        ("failure", "error"),
     ],
 )
 async def test_steered_action_settles_after_dispatch_not_background_end(
-    isolated_env: Path, monkeypatch: pytest.MonkeyPatch, outcome: str
+    isolated_env: Path, monkeypatch: pytest.MonkeyPatch, outcome: str, terminal: str | None
 ) -> None:
     """The background answer arrives while the correction is still at the host."""
     gate, started, release, cancelled = (asyncio.Event() for _ in range(4))
@@ -1704,9 +1713,32 @@ async def test_steered_action_settles_after_dispatch_not_background_end(
                 "retry",
                 {"op": "apps", "operation": "focus", "app_id": "org.sample.DeepBlue"},
             )
+        # Use the live tool with speech enabled. A genuine error can
+        # supersede an optimistic card while the host is still pending.
+        if terminal is not None:
+            tool = cs._computer_hud_tool
+            assert tool is not None
+            for state in (("done", "error") if terminal == "error" else (terminal,)):
+                result = await tool.execute(
+                    f"early-{state}",
+                    {
+                        "state": state,
+                        "text": "Host declined." if state == "error" else "Deep Blue focused.",
+                        "speak": True,
+                    },
+                    None,
+                    None,
+                    cast(Any, None),
+                )
+                assert not result.is_error
         after = len(events)
         gate.set()
         await _wait_until(lambda: any(isinstance(e, AgentEndEvent) for e in events[after:]))
+        if terminal is not None:
+            assert not any(
+                isinstance(e, ComputerHudDisplayEvent) and e.state in ("done", "delegated")
+                for e in events
+            )
         if outcome in {"success", "failure", "stop", "superseded"}:
             assert not any(isinstance(e, ComputerTurnSettledEvent) for e in events)
             assert not cancelled.is_set()
@@ -1747,6 +1779,24 @@ async def test_steered_action_settles_after_dispatch_not_background_end(
             e for e in events if isinstance(e, ComputerHudDisplayEvent) and e.state == "error"
         ]
         assert bool(errors) == (outcome in {"failure", "early_failure", "timeout"})
+        if terminal == "error":
+            assert [e.text for e in errors] == ["Host declined."]
+        if terminal is not None:
+            done = [
+                e
+                for e in events
+                if isinstance(e, ComputerHudDisplayEvent)
+                and e.state in ("done", "delegated")
+                and e.generation == ledger.generation
+            ]
+            assert [(e.state, e.text, e.speak) for e in done] == (
+                [(terminal, "Deep Blue focused.", True)] if outcome == "success" else []
+            )
+            if done or errors:
+                card = (done or errors)[0]
+                assert events.index(card) < next(
+                    i for i, e in enumerate(events) if isinstance(e, ComputerTurnSettledEvent)
+                )
     finally:
         gate.set()
         release.set()
