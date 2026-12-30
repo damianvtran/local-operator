@@ -1257,6 +1257,7 @@ def test_an_unusable_override_refuses_and_sends_nothing(
     ],
     ids=["port-too-long", "alabel-xn--a", "alabel-xn--0"],
 )
+@pytest.mark.parametrize("inject_gc_warning", [False, True], ids=["plain", "slow-gc-warning"])
 def test_a_base_refused_at_parse_time_reaches_the_operator_as_the_typed_sentence(
     enabled: None,
     network: NetworkRecord,
@@ -1265,6 +1266,7 @@ def test_a_base_refused_at_parse_time_reaches_the_operator_as_the_typed_sentence
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     override: str,
+    inject_gc_warning: bool,
 ) -> None:
     """E5-1 through the CLI: one keyed sentence, and nothing was sent.
 
@@ -1273,13 +1275,18 @@ def test_a_base_refused_at_parse_time_reaches_the_operator_as_the_typed_sentence
     punycode encoding reaching ``httpx.URL``). A raised exception is not the
     typed refusal, so the CLI printed the generic "remote compute failed" with
     nothing to act on. The refusal must be the override's own sentence and the
-    origin must see no request at all.
+    origin must see no request at all — also when an ambient log record lands
+    on stderr during language resolution.
     """
+    if inject_gc_warning:
+        _emit_slow_gc_warning_on_language_lookup(monkeypatch)
     monkeypatch.setenv("LOP_REMOTE_COMPUTE_API_URL", override)
     assert _run(BASE + MODEL + ["--detach", "do it"], monkeypatch) == 1
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert captured.err == _t(_wr.api_override_invalid()) + "\n"
+    if inject_gc_warning:
+        assert "slow GC pause" in captured.err  # the injected ambient record really landed
+    assert _copy(captured.err) == [_t(_wr.api_override_invalid())]
     assert origin.requests == []
 
 
@@ -1313,7 +1320,7 @@ def test_a_real_lop_process_refuses_an_undecodable_alabel_and_says_only_why(
     )
     assert result.returncode == 1, result.stderr
     assert result.stdout == ""
-    assert result.stderr.splitlines() == [_t(_wr.api_override_invalid())]
+    assert _copy(result.stderr) == [_t(_wr.api_override_invalid())]
     assert "remote compute failed" not in result.stderr
     assert "Traceback" not in result.stderr
 
