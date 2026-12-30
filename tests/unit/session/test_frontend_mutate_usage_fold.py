@@ -92,6 +92,7 @@ def test_mutate_delta_row_matches_reference_fold_byte_for_byte() -> None:
     descendants = components[:30]
     store = _store(_job(components, descendants))
     canonical = store._state.jobs[0]
+    assert canonical.usage is not None
     assert len(canonical.usage.cost_components) == len(components)
     assert len(canonical.descendant_usage) == len(descendants)
 
@@ -113,7 +114,9 @@ def test_mutate_delta_row_matches_reference_fold_byte_for_byte() -> None:
     assert 0 < len(row["descendant_usage"]) < len(descendants)
     assert row["usage"]["input_tokens"] == 12345
     # Canonical state still holds every receipt; only the wire row is folded.
-    assert len(store._state.jobs[0].usage.cost_components) == len(components)
+    stored = store._state.jobs[0]
+    assert stored.usage is not None
+    assert len(stored.usage.cost_components) == len(components)
     assert len(store._state.jobs[0].descendant_usage) == len(descendants)
 
 
@@ -137,7 +140,9 @@ def test_mutate_usage_fold_preserves_state_frames_and_versions() -> None:
     assert update.job_trajectory_appends == {}
     assert update.job_trajectory_replacements == []
     assert store._state.jobs[0].result_text == "after"
-    assert len(store._state.jobs[0].usage.cost_components) == len(components)
+    stored = store._state.jobs[0]
+    assert stored.usage is not None
+    assert len(stored.usage.cost_components) == len(components)
 
     # Same candidate again is a proven no-op: no sequence move, no frame.
     assert store.mutate(jobs=[store._state.jobs[0]]) is None
@@ -224,9 +229,7 @@ def test_folded_components_caches_provider_wire_shape_per_fold(
     monkeypatch.setattr(configure_module, "_cache_tokens_are_inside_input", spy)
     components = _components()
     _folded_components(components)
-    providers = {
-        component.provider for component in components if component.provider or component.model_id
-    }
+    providers: set[str] = {component.provider for component in components if component.provider}
     assert sorted(calls) == sorted(providers), "one pure lookup per provider per fold"
 
 
@@ -250,11 +253,13 @@ def test_usage_cost_acceptance_rules_are_unchanged() -> None:
 def test_fold_usage_summary_strips_frontend_usage_extras_like_reference() -> None:
     """Follower-usage receipts carry extra metadata; the wire fold drops it."""
     components = [
-        module.FrontendUsage(
-            provider="anthropic",
-            model_id="m",
-            input_tokens=10 + i,
-            extra_meta={"index": i},
+        module.FrontendUsage.model_validate(
+            {
+                "provider": "anthropic",
+                "model_id": "m",
+                "input_tokens": 10 + i,
+                "extra_meta": {"index": i},
+            }
         )
         for i in range(5)
     ]
@@ -297,7 +302,14 @@ def test_single_receipt_list_is_left_unfolded() -> None:
             cost_components=[Usage(provider="anthropic", model_id="m", input_tokens=4)],
         ),
         descendant_usage=[
-            module.FrontendUsage(provider="anthropic", model_id="m", input_tokens=1, extra_meta=1)
+            module.FrontendUsage.model_validate(
+                {
+                    "provider": "anthropic",
+                    "model_id": "m",
+                    "input_tokens": 1,
+                    "extra_meta": 1,
+                }
+            )
         ],
     )
     store = FrontendStateStore(FrontendSessionState(session_id="s", epoch="e1", jobs=[job]))

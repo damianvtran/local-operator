@@ -269,7 +269,7 @@ def roster_inputs(store: FrontendStateStore, session: FakeSession) -> dict[str, 
     )
     child_costs = dict(store._state.child_costs)
     for job in jobs:
-        fs._carry_child_cost(child_costs, job, default_model_label=None)
+        fs._carry_child_cost(child_costs, job, default_model_label="deepseek/deepseek-flash")
     ledger = fs._ledger_cost(session)
     return {"jobs": jobs, "child_costs": child_costs, **ledger}
 
