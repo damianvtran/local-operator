@@ -2587,27 +2587,6 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "os.replace",
         "the .desktop.json.<uuid>.tmp staging FILE -> desktop.json FILE",
     ),
-    # The ids-only sidebar-head cache writer beside the marker writer above:
-    # both paths are the fixed ``LISTED_FACADE_IDS_FILENAME`` basename joined
-    # onto the config ROOT (never a session directory), one unlink removes that
-    # root FILE when the listed head is empty and the other removes the unique
-    # same-directory ``.desktop-listed-facade-ids.json.<uuid>.tmp`` staging FILE
-    # this call created only on the failure path; ``os.replace`` is that
-    # staging FILE onto the root cache FILE. Neither path can name a directory
-    # under sessions/.
-    (
-        "local_operator/server/utils/desktop_sessions.py::_write_persisted_listed_facade_ids",
-        "<path>.unlink",
-        "the config-root desktop-listed-facade-ids.json FILE when empty, and its "
-        ".desktop-listed-facade-ids.json.<uuid>.tmp staging FILE on failure",
-        2,
-    ),
-    (
-        "local_operator/server/utils/desktop_sessions.py::_write_persisted_listed_facade_ids",
-        "os.replace",
-        "the .desktop-listed-facade-ids.json.<uuid>.tmp staging FILE -> config-root "
-        "desktop-listed-facade-ids.json FILE",
-    ),
     # The local publication's in-memory store swap. `<path>.replace` is this
     # guard's heuristic reading of `store.replace(state)` — the receiver is a
     # FrontendStateStore, not a path, and this function's only directory-ish

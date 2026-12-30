@@ -145,8 +145,8 @@ from local_operator.server.utils.desktop_sessions import (
     SubagentChildUnavailable,
     TemporaryRefusal,
     facade_of,
+    listed_facade_head_ids,
     move_session,
-    read_persisted_listed_facade_ids,
     resolve_working_directory,
     temporary_deleted_refusal,
 )
@@ -1911,26 +1911,34 @@ def host(request: Request) -> DesktopSessions:
     return pool_for(request.app)
 
 
-def arm_boot_listed_facade_prewarm(app: Any) -> int:
-    """Seed and arm the sidebar-head facade prewarm from the persisted list.
+async def arm_boot_listed_facade_prewarm(app: Any) -> int:
+    """Seed and arm the sidebar-head facade prewarm from the session store.
 
-    Called once from the app lifespan before the first request is served: a
-    reconnecting desktop's first open then finds the listed facades already
-    warming instead of paying the cold build itself. A missing/corrupt/empty
-    persisted list (or a stale one whose sessions were deleted) creates no pool
-    and queues nothing; the ``/v1/desktop/events`` activation remains the
-    fallback. Returns how many ids were armed.
+    Called once from the app lifespan before the first request is served: the
+    candidates are derived read-only from the same catalogue listing the
+    sidebar list route reads (pinned local rows first, then the rest of the
+    local non-archived, non-temporary rows, bounded to
+    ``WARM_FACADE_CANDIDATE_LIMIT``), so nothing is written and a fresh
+    install (no sessions) creates no pool. The read runs off the loop on the
+    background lane; returns how many ids were armed. The
+    ``/v1/desktop/events`` activation remains the fallback.
     """
     try:
         config_dir = app.state.config_manager.config_dir
     except AttributeError:
         return 0
-    ids = read_persisted_listed_facade_ids(config_dir)
-    if not ids:
+    try:
+        ids = await run_background(
+            getattr(app.state, "executors", None), listed_facade_head_ids, config_dir
+        )
+        if not ids:
+            return 0
+        pool = pool_for(app)
+        pool.seed_listed_facade_prewarm(list(ids))
+        return len(ids)
+    except Exception:  # noqa: BLE001 — a warm-up hint must never fail boot
+        logger.debug("boot listed facade prewarm unavailable", exc_info=True)
         return 0
-    pool = pool_for(app)
-    pool.seed_listed_facade_prewarm(list(ids))
-    return len(ids)
 
 
 #: ``request.state`` attribute carrying ONE request's owner-ACK budget for
@@ -4028,13 +4036,13 @@ async def list_sessions(
         # records): the remembered ids activate when the feed connects
         # (``GET /v1/desktop/events``). Whichever arrives first works.
         # A page shorter than the bounded head (``?limit=1`` attach probe) is
-        # only a prefix: it warms its own row but never shrinks the durable
-        # listed head the next boot prewarms from.
+        # only a prefix: it warms its own row but never shrinks a larger
+        # remembered head before the desktop feed activates it.
         complete_head = limit >= WARM_FACADE_CANDIDATE_LIMIT
         if engine is not None and bool(engine.subscribers):
             schedule_prewarm = getattr(pool, "schedule_facade_prewarm", None)
             if callable(schedule_prewarm) and candidates:
-                schedule_prewarm(candidates, complete=complete_head)
+                schedule_prewarm(candidates)
             else:
                 remember_listed = getattr(pool, "note_listed_sessions", None)
                 if callable(remember_listed) and not candidates:

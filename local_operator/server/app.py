@@ -571,6 +571,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     # can read it even when startup raised before that point.
     org_hub_thread: threading.Thread | None = None
     boot_warmup_task: asyncio.Task[None] | None = None
+    boot_listed_prewarm_task: asyncio.Task[int] | None = None
 
     # Honour LOCAL_OPERATOR_HOME and create it at the point of use, matching the
     # CLI session path. The literal ``~/local-operator-home`` here ignored the
@@ -740,18 +741,21 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     # `/health` said against the record it dialled from. Process-scoped and
     # random, never persisted — it identifies THIS process, not the install.
     app.state.instance_id = secrets.token_urlsafe(32)
-    # AHEAD-OF-TIME FACADE PREWARM AT BOOT: the last listed sidebar head is
-    # persisted as ids-only under the config dir, so a reconnecting/booting
-    # daemon starts warming those cold facades before the client's first open
-    # arrives (after a reload the in-memory list is gone and the prewarm used
-    # to start only when the event feed re-attached, racing the open). Runs
-    # before the record is published and the rest of boot yields, so the warm
-    # builds overlap boot/reconnect; the /v1/desktop/events activation stays as
-    # the fallback. Best-effort: a prewarm hint must never fail startup.
+    # AHEAD-OF-TIME FACADE PREWARM AT BOOT: derive the sidebar head read-only
+    # from the session store (the same catalogue listing the list route reads)
+    # and warm those cold facades before the client's first open arrives. After
+    # a reload the in-memory list is gone and the prewarm used to start only
+    # when the event feed re-attached, racing the open. Runs as a background
+    # task so the store scan overlaps the rest of boot and the reconnect; no
+    # file is written and a fresh install (no sessions) creates no pool. The
+    # /v1/desktop/events activation stays as the fallback. Best-effort: a
+    # prewarm hint must never fail startup.
     try:
-        armed_listed = desktop_sessions.arm_boot_listed_facade_prewarm(app)
-        if armed_listed:
-            logger.info("desktop listed facade prewarm armed at boot: %d session(s)", armed_listed)
+        boot_listed_prewarm_task = asyncio.create_task(
+            desktop_sessions.arm_boot_listed_facade_prewarm(app),
+            name="boot-listed-facade-prewarm",
+        )
+        app.state.boot_listed_prewarm_task = boot_listed_prewarm_task
     except Exception:  # noqa: BLE001 — a warm-up must never be the failure
         logger.debug("boot listed facade prewarm unavailable", exc_info=True)
     # THE MESH PAIRING ATTESTATION LISTENER (`network.pairing_attest`): ONE per serve,
@@ -1202,6 +1206,11 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             boot_peer_warm_task.cancel()
             await asyncio.gather(boot_peer_warm_task, return_exceptions=True)
             app.state.boot_peer_warm_task = None
+        if boot_listed_prewarm_task is not None:
+            if not boot_listed_prewarm_task.done():
+                boot_listed_prewarm_task.cancel()
+            await asyncio.gather(boot_listed_prewarm_task, return_exceptions=True)
+            app.state.boot_listed_prewarm_task = None
         # Stop the settings-intent workers before the session pool closes under
         # them; an in-flight move is shielded and finishes on its own.
         if settings_intents_resume is not None:
@@ -1308,6 +1317,10 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             boot_warmup_task.cancel()
             await asyncio.gather(boot_warmup_task, return_exceptions=True)
         app.state.boot_warmup_task = None
+        if boot_listed_prewarm_task is not None and not boot_listed_prewarm_task.done():
+            boot_listed_prewarm_task.cancel()
+            await asyncio.gather(boot_listed_prewarm_task, return_exceptions=True)
+        app.state.boot_listed_prewarm_task = None
         # Always close desktop feed and session pool (including its shared
         # AttentionCoordinator) before shutting down server executors.
         desktop_feed_host = getattr(app.state, "desktop_feed", None)

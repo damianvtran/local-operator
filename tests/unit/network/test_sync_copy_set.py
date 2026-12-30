@@ -1840,15 +1840,11 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "timings under ``paths.log_dir()``, never inside a session directory",
     ),
     "local_operator/server/utils/desktop_sessions.py": (
-        2,
+        1,
         "``RESYNC_MARKER`` ('resync') is a desktop-stream WIRE frame type: the bridge "
         "queues it in place of a history frame too large for a subscriber's queue, and "
         "the subscriber loop answers it with a resync snapshot. It names a message on "
-        "the socket, never a file, so it is no entry of a session directory. "
-        "``LISTED_FACADE_IDS_FILENAME`` ('desktop-listed-facade-ids.json') is the "
-        "ids-only sidebar-head cache at the config root "
-        "(``<config_dir>/desktop-listed-facade-ids.json``), never an entry of a "
-        "session directory",
+        "the socket, never a file, so it is no entry of a session directory",
     ),
     "local_operator/server/routes/transcription.py": (
         1,

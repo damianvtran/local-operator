@@ -20,7 +20,6 @@ built to take that work off the click:
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import shutil
 from pathlib import Path
@@ -485,10 +484,10 @@ async def test_list_route_remembers_head_until_an_attached_feed_then_schedules(
         await pool.close()
 
 
-async def test_a_partial_limit_request_does_not_shrink_the_persisted_listed_head(
+async def test_a_partial_limit_request_does_not_shrink_the_remembered_listed_head(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The ?limit=1 attach probe must never clobber the durable listed head."""
+    """The ?limit=1 attach probe must never replace a larger remembered head."""
     monkeypatch.setattr(module, "WARM_FACADE_DELAY_S", 60.0)
     pool = module.DesktopSessions(tmp_path)
     ids = [await pool.create(str(tmp_path)) for _ in range(5)]
@@ -515,73 +514,37 @@ async def test_a_partial_limit_request_does_not_shrink_the_persisted_listed_head
 
     try:
         await list_with(100)
-        full = module.read_persisted_listed_facade_ids(tmp_path)
-        assert len(full) == 5 and set(full) == set(ids), "the full head was persisted"
         remembered_head = pool._listed_ids
-        assert remembered_head == full
+        assert len(remembered_head) == 5 and set(remembered_head) == set(ids)
+        assert pool._listed_ids_complete is True
 
         await list_with(1)
-        assert (
-            module.read_persisted_listed_facade_ids(tmp_path) == full
-        ), "a partial page must not shrink the persisted head"
         assert pool._listed_ids == remembered_head, "nor the remembered head"
-
-        # The attached-feed branch schedules from the same partial page; it
-        # must not shrink the durable head either.
-        state.desktop_feed = SimpleNamespace(
-            subscribers={"sub-1": object()}, status_stamps=lambda: None
-        )
-        await list_with(100)
-        assert module.read_persisted_listed_facade_ids(tmp_path) == full
-        await list_with(1)
-        assert module.read_persisted_listed_facade_ids(tmp_path) == full
+        assert pool._listed_ids_complete is True
     finally:
         await pool.close()
 
 
-async def test_a_partial_page_activated_by_the_feed_does_not_shrink_the_persisted_head(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+async def test_a_partial_remembered_head_never_replaces_a_complete_one(
+    tmp_path: Path,
 ) -> None:
-    """A ?limit=1 page remembered before the feed must not persist on activate."""
-    monkeypatch.setattr(module, "WARM_FACADE_DELAY_S", 60.0)
-    seeder = module.DesktopSessions(tmp_path)
-    ids = [await seeder.create(str(tmp_path)) for _ in range(5)]
-    seeder.note_listed_sessions(ids)
-    await seeder.close()
-    full = module.read_persisted_listed_facade_ids(tmp_path)
-    assert len(full) == 5
-
-    app = SimpleNamespace(
-        state=SimpleNamespace(config_manager=SimpleNamespace(config_dir=tmp_path), executors=None)
-    )
-    assert routes.arm_boot_listed_facade_prewarm(app) == 5
-    pool = app.state.desktop_sessions
-    assert isinstance(pool, module.DesktopSessions)
+    """A partial page fills only an empty/short partial remembered head."""
+    pool = module.DesktopSessions(tmp_path)
+    ids = [await pool.create(str(tmp_path)) for _ in range(5)]
     try:
-        state = SimpleNamespace(
-            config_manager=SimpleNamespace(config_dir=tmp_path), desktop_sessions=pool
-        )
-        request = SimpleNamespace(app=SimpleNamespace(state=state))
-        await routes.list_sessions(
-            cast(Any, request),
-            limit=1,
-            include_archived=False,
-            include_temporary=False,
-            include_peers=False,
-            scope_kind="",
-            scope_name="",
-            cursor="",
-            sort="",
-            with_counts=False,
-            workspace_rest_id=[],
-        )
-        assert len(pool._listed_ids) == 1, "the partial page was remembered"
-        assert pool._listed_ids_complete is False
+        pool.note_listed_sessions(ids, complete=True)
+        full = pool._listed_ids
+        assert len(full) == 5
+        pool.note_listed_sessions([ids[0]], complete=False)
+        assert pool._listed_ids == full, "a partial page cannot replace a complete head"
+        assert pool._listed_ids_complete is True
 
-        # The desktop feed attaching is the documented activation point; the
-        # partial remembered head must not overwrite the five persisted ids.
-        pool.activate_listed_facade_prewarm()
-        assert module.read_persisted_listed_facade_ids(tmp_path) == full
+        # On an empty remembered head a partial page is remembered, flagged partial.
+        pool._listed_ids = ()
+        pool._listed_ids_complete = True
+        pool.note_listed_sessions([ids[0]], complete=False)
+        assert pool._listed_ids == (ids[0],)
+        assert pool._listed_ids_complete is False
     finally:
         await pool.close()
 
@@ -1024,22 +987,16 @@ async def test_the_last_viewed_window_covers_the_passive_live_dwell() -> None:
     )
 
 
-async def test_boot_arms_prewarm_from_the_persisted_list_without_a_list_request(
+async def test_boot_arms_prewarm_from_the_store_without_a_list_request(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Persisted sidebar head -> boot arms the warm queue, no list/feed needed."""
+    """The session store's sidebar head arms the warm queue at boot, no list needed."""
     monkeypatch.setattr(module, "WARM_FACADE_DELAY_S", 0.0)
     seeder = module.DesktopSessions(tmp_path)
-    top = await seeder.create(str(tmp_path))
-    second = await seeder.create(str(tmp_path))
-    seeder.note_listed_sessions([top, second])
+    ids = [await seeder.create(str(tmp_path)) for _ in range(2)]
     await seeder.close()
-
-    persisted = json.loads(module.listed_facade_ids_path(tmp_path).read_text(encoding="utf-8"))
-    assert persisted == {
-        "version": module.LISTED_FACADE_IDS_VERSION,
-        "session_ids": [top, second],
-    }
+    expected = module.listed_facade_head_ids(tmp_path)
+    assert len(expected) == 2 and set(expected) == set(ids)
 
     builds: list[str] = []
 
@@ -1053,13 +1010,9 @@ async def test_boot_arms_prewarm_from_the_persisted_list_without_a_list_request(
     app = SimpleNamespace(
         state=SimpleNamespace(config_manager=SimpleNamespace(config_dir=tmp_path), executors=None)
     )
-    store_before = module.listed_facade_ids_path(tmp_path).stat()
     try:
-        armed = routes.arm_boot_listed_facade_prewarm(app)
+        armed = await routes.arm_boot_listed_facade_prewarm(app)
         assert armed == 2
-        assert (
-            module.listed_facade_ids_path(tmp_path).stat().st_ino == store_before.st_ino
-        ), "boot saw an identical persisted head and skipped rewriting it"
         pool = app.state.desktop_sessions
         assert isinstance(pool, module.DesktopSessions)
         for _ in range(300):
@@ -1071,25 +1024,26 @@ async def test_boot_arms_prewarm_from_the_persisted_list_without_a_list_request(
             ):
                 break
             await asyncio.sleep(0.01)
-        assert set(pool._warm_facades) == {top, second}, "boot built the listed facades"
-        assert builds == [top, second], "no list request was needed to arm the queue"
+        assert set(pool._warm_facades) == set(expected), "boot built the listed facades"
+        assert builds == list(expected), "no list request was needed to arm the queue"
 
         timing = module.OpenFrameTiming(0.0)
-        async with pool.session(top, control_only=True, timing=timing) as opened:
+        async with pool.session(expected[0], control_only=True, timing=timing) as opened:
             assert opened.remote is not None
         assert timing.facade_s is not None and timing.facade_s * 1000.0 < 50.0
-        assert builds == [top, second], "the open reused the warm facade (no second build)"
+        assert builds == list(expected), "the open reused the warm facade (no second build)"
         assert timing.facade_cold_open is False
+        assert not (tmp_path / "desktop-listed-facade-ids.json").exists(), "no store written"
     finally:
         pool = getattr(app.state, "desktop_sessions", None)
         if isinstance(pool, module.DesktopSessions):
             await pool.close()
 
 
-async def test_a_cold_open_without_persisted_ids_pays_the_facade_build(
+async def test_a_cold_open_without_boot_prewarm_pays_the_facade_build(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Before/after baseline: with no persisted hint the first open is cold."""
+    """Before/after baseline: with no sessions the first open is cold."""
     builds: list[str] = []
 
     async def cold(session_id: str, *args: Any, **kwargs: Any) -> Any:
@@ -1102,7 +1056,7 @@ async def test_a_cold_open_without_persisted_ids_pays_the_facade_build(
     app = SimpleNamespace(
         state=SimpleNamespace(config_manager=SimpleNamespace(config_dir=tmp_path), executors=None)
     )
-    assert routes.arm_boot_listed_facade_prewarm(app) == 0
+    assert await routes.arm_boot_listed_facade_prewarm(app) == 0
     assert getattr(app.state, "desktop_sessions", None) is None
 
     pool = module.DesktopSessions(tmp_path)
@@ -1118,46 +1072,29 @@ async def test_a_cold_open_without_persisted_ids_pays_the_facade_build(
         await pool.close()
 
 
-async def test_corrupt_or_missing_persisted_ids_are_tolerated(tmp_path: Path) -> None:
-    path = module.listed_facade_ids_path(tmp_path)
-    assert module.read_persisted_listed_facade_ids(tmp_path) == ()
+async def test_missing_or_unreadable_store_is_tolerated_at_boot(tmp_path: Path) -> None:
+    assert module.listed_facade_head_ids(tmp_path) == ()
     app = SimpleNamespace(
         state=SimpleNamespace(config_manager=SimpleNamespace(config_dir=tmp_path), executors=None)
     )
-    assert routes.arm_boot_listed_facade_prewarm(app) == 0
-    assert getattr(app.state, "desktop_sessions", None) is None, "no work for a missing file"
+    assert await routes.arm_boot_listed_facade_prewarm(app) == 0
+    assert getattr(app.state, "desktop_sessions", None) is None, "no work for an empty store"
 
-    for payload in (
-        "{not json",
-        json.dumps([]),
-        json.dumps({"version": 999, "session_ids": ["feedfacecafe"]}),
-        json.dumps({"version": module.LISTED_FACADE_IDS_VERSION, "session_ids": "nope"}),
-        json.dumps(
-            {
-                "version": module.LISTED_FACADE_IDS_VERSION,
-                "session_ids": ["feedfacecafe", "not-a-session-id", 7],
-            }
-        ),
-    ):
-        path.write_text(payload, encoding="utf-8")
-        assert module.read_persisted_listed_facade_ids(tmp_path) == ()
-        assert routes.arm_boot_listed_facade_prewarm(app) == 0
-        assert getattr(app.state, "desktop_sessions", None) is None
+    (tmp_path / "sessions").write_text("not a directory", encoding="utf-8")
+    assert module.listed_facade_head_ids(tmp_path) == ()
+    assert await routes.arm_boot_listed_facade_prewarm(app) == 0
+    assert getattr(app.state, "desktop_sessions", None) is None
 
 
-async def test_an_empty_list_deletes_the_persisted_ids_and_starts_nothing(
-    tmp_path: Path,
-) -> None:
+async def test_an_empty_list_remembers_nothing_and_starts_nothing(tmp_path: Path) -> None:
     pool = module.DesktopSessions(tmp_path)
     try:
         session_id = await pool.create(str(tmp_path))
         pool.note_listed_sessions([session_id])
-        path = module.listed_facade_ids_path(tmp_path)
-        assert path.exists()
+        assert pool._listed_ids == (session_id,)
 
         pool.note_listed_sessions([])
         assert pool._listed_ids == ()
-        assert not path.exists(), "no ids means the cache file is removed"
         assert pool._prewarm_candidates == []
         assert pool._prewarm_timer is None
         assert pool._prewarm_task is None
@@ -1165,37 +1102,29 @@ async def test_an_empty_list_deletes_the_persisted_ids_and_starts_nothing(
         await pool.close()
 
 
-async def test_persisted_ids_skip_deleted_missing_and_invalid_sessions(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+async def test_store_derived_candidates_skip_deleted_archived_temporary_and_lead_with_pins(
+    tmp_path: Path,
 ) -> None:
+    from local_operator.session.archived import set_archived
+    from local_operator.session.temporary import write_mark
+
     pool = module.DesktopSessions(tmp_path)
     kept = await pool.create(str(tmp_path))
+    pinned = await pool.create(str(tmp_path))
+    archived = await pool.create(str(tmp_path))
+    temporary = await pool.create(str(tmp_path))
     removed = await pool.create(str(tmp_path))
-    pool.note_listed_sessions([kept, removed])
     await pool.close()
-
-    path = module.listed_facade_ids_path(tmp_path)
-    data = json.loads(path.read_text(encoding="utf-8"))
-    never_existed = "abcdef012345"
-    data["session_ids"] = [removed, never_existed, "not-an-id", kept, kept]
-    path.write_text(json.dumps(data), encoding="utf-8")
+    set_archived(tmp_path, archived, True)
+    assert write_mark(tmp_path, temporary, True, by="cli").ok
     shutil.rmtree(tmp_path / "sessions" / removed)
+    assert set_pin(tmp_path, pinned, True) is True
 
-    assert module.read_persisted_listed_facade_ids(tmp_path) == (kept,)
-
-    monkeypatch.setattr(module, "WARM_FACADE_DELAY_S", 0.0)
-    app = SimpleNamespace(
-        state=SimpleNamespace(config_manager=SimpleNamespace(config_dir=tmp_path), executors=None)
-    )
-    assert routes.arm_boot_listed_facade_prewarm(app) == 1
-    fresh = app.state.desktop_sessions
-    assert isinstance(fresh, module.DesktopSessions)
-    try:
-        assert fresh._prewarm_candidates == [kept]
-        assert removed not in fresh._prewarm_candidates
-        assert module.read_persisted_listed_facade_ids(tmp_path) == (kept,)
-    finally:
-        await fresh.close()
+    listed = module.listed_facade_head_ids(tmp_path)
+    assert listed == (
+        pinned,
+        kept,
+    ), "pinned first, then the rest; deleted/archived/temporary skipped"
 
 
 async def test_an_open_during_boot_prewarm_joins_the_single_flight_build(
@@ -1203,10 +1132,12 @@ async def test_an_open_during_boot_prewarm_joins_the_single_flight_build(
 ) -> None:
     monkeypatch.setattr(module, "WARM_FACADE_DELAY_S", 0.0)
     seeder = module.DesktopSessions(tmp_path)
-    top = await seeder.create(str(tmp_path))
-    other = await seeder.create(str(tmp_path))
-    seeder.note_listed_sessions([top, other])
+    await seeder.create(str(tmp_path))
+    await seeder.create(str(tmp_path))
     await seeder.close()
+    expected = module.listed_facade_head_ids(tmp_path)
+    assert len(expected) == 2
+    top = expected[0]
 
     builds: list[str] = []
     entered = asyncio.Event()
@@ -1224,7 +1155,7 @@ async def test_an_open_during_boot_prewarm_joins_the_single_flight_build(
     app = SimpleNamespace(
         state=SimpleNamespace(config_manager=SimpleNamespace(config_dir=tmp_path), executors=None)
     )
-    routes.arm_boot_listed_facade_prewarm(app)
+    assert await routes.arm_boot_listed_facade_prewarm(app) == 2
     pool = app.state.desktop_sessions
     assert isinstance(pool, module.DesktopSessions)
     try:
@@ -1256,10 +1187,13 @@ async def test_an_open_does_not_wait_behind_the_bounded_prewarm_list(
 ) -> None:
     monkeypatch.setattr(module, "WARM_FACADE_DELAY_S", 0.0)
     seeder = module.DesktopSessions(tmp_path)
-    top = await seeder.create(str(tmp_path))
-    looked_at = await seeder.create(str(tmp_path))
-    seeder.note_listed_sessions([top, looked_at])
+    await seeder.create(str(tmp_path))
+    await seeder.create(str(tmp_path))
     await seeder.close()
+    expected = module.listed_facade_head_ids(tmp_path)
+    assert len(expected) == 2
+    top = expected[0]
+    looked_at = expected[1]
 
     builds: list[str] = []
     entered = asyncio.Event()
@@ -1277,7 +1211,7 @@ async def test_an_open_does_not_wait_behind_the_bounded_prewarm_list(
     app = SimpleNamespace(
         state=SimpleNamespace(config_manager=SimpleNamespace(config_dir=tmp_path), executors=None)
     )
-    routes.arm_boot_listed_facade_prewarm(app)
+    assert await routes.arm_boot_listed_facade_prewarm(app) == 2
     pool = app.state.desktop_sessions
     assert isinstance(pool, module.DesktopSessions)
     try:
