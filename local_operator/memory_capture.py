@@ -23,7 +23,10 @@ from bisect import bisect_right
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, NamedTuple
 
-from local_operator.location_intent import looks_location_relevant
+from local_operator.location_intent import (
+    looks_like_location_memory,
+    looks_location_relevant,
+)
 from local_operator.memory import (
     CAPTURE_AUTHOR,
     MAX_REVISIONS,
@@ -2239,6 +2242,14 @@ async def _session_tail(session: Any, *, tool_context: Any | None = None) -> str
                         suggest=True,
                     )
                     for item in found:
+                        # One rare word ("home …") can admit an unrelated global
+                        # memory ("Home network: 192.168.1.1 gateway", "Home
+                        # office insurance policy"); keep only candidates whose
+                        # own title/preview reads as a saved place/area fact.
+                        if not looks_like_location_memory(
+                            f"{item.get('title', '')} {item.get('preview', '')}"
+                        ):
+                            continue
                         item_id = str(item.get("id") or "")
                         if item_id and item_id not in located_ids:
                             located_ids.add(item_id)

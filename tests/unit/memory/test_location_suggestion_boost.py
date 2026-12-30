@@ -53,7 +53,7 @@ def _stream(request, signal):
     return events()
 
 
-def _fixture(tmp_path, monkeypatch) -> tuple[Session, MemoryStore]:
+def _fixture(tmp_path) -> tuple[Session, MemoryStore]:
     root = tmp_path / "config"
     root.mkdir()
     (root / "config.yml").write_text(
@@ -92,9 +92,9 @@ def _seed_noise(store: MemoryStore) -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("query", [BMW_LONG_QUERY, BMW_COST_QUERY, BMW_FOLLOWUP])
 async def test_bmw_location_queries_surface_the_saved_location_memory_within_budget(
-    tmp_path, monkeypatch, query: str
+    tmp_path, query: str
 ) -> None:
-    session, store = _fixture(tmp_path, monkeypatch)
+    session, store = _fixture(tmp_path)
     home_id = _seed_home(store)
     _seed_noise(store)
     try:
@@ -124,8 +124,8 @@ async def test_bmw_location_queries_surface_the_saved_location_memory_within_bud
 
 
 @pytest.mark.asyncio
-async def test_non_location_query_keeps_prior_behavior(tmp_path, monkeypatch) -> None:
-    session, store = _fixture(tmp_path, monkeypatch)
+async def test_non_location_query_keeps_prior_behavior(tmp_path) -> None:
+    session, store = _fixture(tmp_path)
     home_id = _seed_home(store)
     store.put(
         "global",
@@ -156,9 +156,9 @@ async def test_non_location_query_keeps_prior_behavior(tmp_path, monkeypatch) ->
 
 @pytest.mark.asyncio
 async def test_location_query_without_saved_location_memory_is_unchanged(
-    tmp_path, monkeypatch
+    tmp_path,
 ) -> None:
-    session, store = _fixture(tmp_path, monkeypatch)
+    session, store = _fixture(tmp_path)
     _seed_noise(store)
     try:
         await session.prompt(BMW_COST_QUERY)
@@ -166,5 +166,74 @@ async def test_location_query_without_saved_location_memory_is_unchanged(
         plain = store.search(BMW_COST_QUERY, tokens=SUGGESTION_TOKENS, limit=3, suggest=True)
         expected = suggestion_block("".join(suggest_line(item) for item in plain)) if plain else ""
         assert tail == expected
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_location_probe_keeps_unrelated_home_memories_out_of_the_block(
+    tmp_path,
+) -> None:
+    """Single-rare-word admission ("home …") must not lead a network digest or
+    an insurance policy into a location-dependent suggestion block (round-1
+    m2 / security S-1); the saved location fact still leads it."""
+    session, store = _fixture(tmp_path)
+    home_id = _seed_home(store)
+    network = store.put(
+        "global",
+        {
+            "title": "Home network: 192.168.1.1 gateway",
+            "body": "Router gateway 192.168.1.1; DNS at 192.168.1.53.",
+        },
+    )["id"]
+    insurance = store.put(
+        "global",
+        {
+            "title": "Home office insurance policy — contents and liability",
+            "body": "Policy number #ZZZ-9981 renews in March.",
+        },
+    )["id"]
+    try:
+        await session.prompt(BMW_COST_QUERY)
+        tail = await capture.session_tail(session)
+        assert f"memory://global/{home_id}" in tail, tail
+        assert str(network) not in tail
+        assert str(insurance) not in tail
+        lines = [line for line in tail.splitlines() if line.startswith("- memory://")]
+        assert lines and lines[0].startswith(f"- memory://global/{home_id}")
+        assert count_text_tokens(tail) <= SUGGESTION_TOKENS
+    finally:
+        await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_probe_noise_alone_never_produces_a_location_block(tmp_path) -> None:
+    """Without the content filter these two match the "home location" probe on
+    the single rare word "home" — and with no saved location fact the block
+    must stay empty."""
+    session, store = _fixture(tmp_path)
+    store.put(
+        "global",
+        {
+            "title": "Home network: 192.168.1.1 gateway",
+            "body": "Router gateway 192.168.1.1; DNS at 192.168.1.53.",
+        },
+    )
+    store.put(
+        "global",
+        {
+            "title": "Home office insurance policy — contents and liability",
+            "body": "Policy number #ZZZ-9981 renews in March.",
+        },
+    )
+    try:
+        # Precondition: the raw probe really admits this noise.
+        raw = store.search(
+            "home location", scope="global", tokens=SUGGESTION_TOKENS, limit=3, suggest=True
+        )
+        assert len(raw) >= 2, [item["title"] for item in raw]
+        await session.prompt(BMW_COST_QUERY)
+        tail = await capture.session_tail(session)
+        assert tail == ""
     finally:
         await session.dispose()

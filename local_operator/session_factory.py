@@ -5098,7 +5098,8 @@ def _places_recommendation(query: str, hooks: _KnowledgeHooks) -> _Classificatio
     """
     if hooks.tool_names is None or "places" not in hooks.tool_names:
         return None
-    if not looks_location_relevant(query[:2048]):
+    # ``looks_location_relevant`` slices to its own 2048-char canonical window.
+    if not looks_location_relevant(query):
         return None
     return _ClassificationCandidate("guide", "places", _PLACES_RULE, "guide://places")
 

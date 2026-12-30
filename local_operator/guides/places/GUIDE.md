@@ -240,4 +240,3 @@ via Radient Maps"` — zero commas by invariant.
   raw GPS coordinates or a street address unless the user explicitly asked to save an address;
   update/replace an existing location memory rather than duplicating it.
 - This guide is read on demand only: none of it is an always-on prompt block.
-

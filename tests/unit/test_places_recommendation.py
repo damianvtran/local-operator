@@ -39,6 +39,25 @@ def _hooks(tool_names: frozenset[str] | None) -> _KnowledgeHooks:
     "query",
     [
         *BMW_COST_QUERIES,
+        # route / from-here-to-there / this-location / current-location phrasing
+        # (round-1 M1: measured False on the first head).
+        "Best path from here to here",
+        "What's the best path to go from here to here?",
+        "What's around this location?",
+        "near this location",
+        "what's near this location",
+        "best way to get from here to there",
+        "path from here to there",
+        "how to get from A to B",
+        "where am I",
+        "what is my current location",
+        "current location",
+        "How far is X from me",
+        "What's around me right now",
+        "What's around me",
+        "How do I get from here to there?",
+        "What's the best route from here to there?",
+        "directions from here to there",
         "coffee near me",
         "restaurants nearby",
         "what's good around here",
@@ -77,6 +96,13 @@ def test_looks_location_relevant_fires(query: str) -> None:
         "how far along is PR 123",
         "fix this unit test",
         "what's the weather",
+        # Developer prose that used to fire the spatial arms (round-1 m1).
+        "our users route to the api gateway",
+        "configure the local area network",
+        "compute the eta function for this series",
+        "the eta squared effect size",
+        "nearest neighbour search in the index",
+        "fix the local price parser",
         "run the local tests",
         "local development setup",
         "add a route handler to the API",
@@ -88,6 +114,20 @@ def test_looks_location_relevant_fires(query: str) -> None:
 )
 def test_looks_location_relevant_stays_quiet(query: str) -> None:
     assert looks_location_relevant(query) is False, f"false positive: {query!r}"
+
+
+def test_looks_like_location_memory_accepts_places_and_rejects_bare_home() -> None:
+    from local_operator.location_intent import looks_like_location_memory
+
+    assert looks_like_location_memory(
+        "Damian lives at 30 Nelson St, Toronto, ON and prefers flying out of "
+        "Billy Bishop Toronto City Airport"
+    )
+    assert looks_like_location_memory("Home city: Toronto, Ontario, Canada")
+    assert looks_like_location_memory("Home town is Kingston, Ontario")
+    assert not looks_like_location_memory("Home network: 192.168.1.1 gateway")
+    assert not looks_like_location_memory("Home office insurance policy — policy #ZZZ-9981")
+    assert not looks_like_location_memory("Damian prefers concise answers")
 
 
 @pytest.mark.parametrize("query", BMW_COST_QUERIES)
