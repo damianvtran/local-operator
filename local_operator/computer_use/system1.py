@@ -125,6 +125,17 @@ CommandPlanMode = Literal["vision", "unavailable"]
 #: key, click, click) instead of paying another vision round trip for it.
 COMMAND_MAX_ACTIONS_PER_STEP = 6
 
+#: Planner-only control action: zoom into a region of the current screenshot.
+#: The next screenshot is that cropped region (never upscaled); fractions on the
+#: next plan are relative to the zoomed crop.
+COMMAND_ZOOM_KIND = "zoom"
+#: Zoom actions one plan step may chain (e.g. two progressive zooms).
+COMMAND_MAX_ZOOMS_PER_STEP = 2
+#: Zoom actions one ``command`` call may spend in total.
+COMMAND_MAX_ZOOMS_PER_COMMAND = 4
+#: Minimum zoomed crop side in logical points (window-relative).
+COMMAND_ZOOM_MIN_CROP_PT = 32.0
+
 #: Ceiling on vision-authored action durations (wait/drag ``duration_ms``,
 #: wait_until ``timeout_ms``): a fast-model plan can never hold the single
 #: ``command`` call (and the session action gate) for minutes. The loop also
@@ -570,21 +581,67 @@ def _frame_visible_size(
     return None
 
 
+#: Legacy integer field -> normalized ``(u, v)`` wire fields on the same action.
+_FRACTION_UNIT_FIELDS: tuple[tuple[str, str, str, str], ...] = (
+    ("x", "y", "u", "v"),
+    ("start_x", "start_y", "start_u", "start_v"),
+    ("end_x", "end_y", "end_u", "end_v"),
+)
+
+
+def _clamp_command_fraction(value: Any, field_name: str) -> float:
+    """Validate ONE planner 0..1 fraction, returned at full float precision."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{field_name} must be a normalized 0..1 fraction")
+    frac = float(value)
+    if not math.isfinite(frac) or frac < 0.0 or frac > 1.0:
+        raise ValueError(f"{field_name}={value!r} is not a normalized 0..1 fraction")
+    return frac
+
+
 def _project_coordinate_fraction(
     value: Any,
     field_name: str,
     visible_size: tuple[int, int] | None,
 ) -> int:
     """Project ONE normalized 0..1 fraction onto ``model_visible`` pixels."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"{field_name} must be a normalized 0..1 fraction")
-    frac = float(value)
-    if not math.isfinite(frac) or frac < 0.0 or frac > 1.0:
-        raise ValueError(f"{field_name}={value!r} is not a normalized 0..1 fraction")
+    frac = _clamp_command_fraction(value, field_name)
     if visible_size is None:
         raise ValueError("frame geometry is required to project command coordinates")
     span = visible_size[0] if field_name.endswith("x") else visible_size[1]
     return max(0, min(span - 1, int(round(frac * (span - 1)))))
+
+
+_ZOOM_ACTION_KEYS: frozenset[str] = frozenset({"kind", "x", "y", "width", "height", "reset"})
+
+
+def _project_zoom_action(raw_action: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate one planner ``zoom`` control action (fractions of the current screenshot)."""
+    unknown = sorted(str(key) for key in raw_action if key not in _ZOOM_ACTION_KEYS)
+    if unknown:
+        raise ValueError(f"unknown zoom field(s): {', '.join(unknown)}")
+    reset = raw_action.get("reset")
+    if reset is not None and not isinstance(reset, bool):
+        raise ValueError("zoom 'reset' must be a boolean")
+    has_region = any(key in raw_action for key in ("x", "y", "width", "height"))
+    if reset is True:
+        if has_region:
+            raise ValueError("zoom 'reset' cannot be combined with x/y/width/height")
+        return {"kind": COMMAND_ZOOM_KIND, "reset": True}
+    missing = [key for key in ("x", "y", "width", "height") if key not in raw_action]
+    if missing:
+        raise ValueError(f"zoom requires x, y, width, height (missing {', '.join(missing)})")
+    x = _clamp_command_fraction(raw_action["x"], "x")
+    y = _clamp_command_fraction(raw_action["y"], "y")
+    width = _clamp_command_fraction(raw_action["width"], "width")
+    height = _clamp_command_fraction(raw_action["height"], "height")
+    if width <= 0.0 or height <= 0.0:
+        raise ValueError("zoom width and height must be > 0 fractions")
+    width = min(width, 1.0 - x)
+    height = min(height, 1.0 - y)
+    if width <= 0.0 or height <= 0.0:
+        raise ValueError("zoom region lies outside the screenshot")
+    return {"kind": COMMAND_ZOOM_KIND, "x": x, "y": y, "width": width, "height": height}
 
 
 def _clamp_command_duration(value: Any, field_name: str, max_ms: int) -> Any:
@@ -608,28 +665,50 @@ def _project_command_action(
     """Project one vision-authored action onto the tool's bounded action space.
 
     - Coordinate fields (top-level and drag ``waypoints``) arrive as normalized
-      0..1 fractions and are projected onto ``model_visible`` pixels.
+      0..1 fractions of the shown screenshot and are projected onto
+      ``model_visible`` pixels (legacy integers) AND carried at full float
+      precision as unit ``(u, v)`` targets on the same action.
     - Duration fields are clamped to ``max_duration_ms``.
+    - A ``zoom`` control action is validated as fractions of the current
+      screenshot (not projected to pixels).
     - Model-supplied ``observation_id``/``frame_id`` are always replaced by the
       observation the model actually saw: a plan can never bind an action to a
       different frame than the one it was planned against.
     """
+    kind = str(raw_action.get("kind") or "").strip()
+    if kind == COMMAND_ZOOM_KIND:
+        return _project_zoom_action(raw_action)
     data = dict(raw_action)
+    fractions: dict[str, float] = {}
     for field_name in _NORMALIZED_COORD_FIELDS:
         if field_name not in declared_fields or field_name not in data:
             continue
-        data[field_name] = _project_coordinate_fraction(data[field_name], field_name, visible_size)
+        frac = _clamp_command_fraction(data[field_name], field_name)
+        fractions[field_name] = frac
+        data[field_name] = _project_coordinate_fraction(frac, field_name, visible_size)
+    for x_field, y_field, u_field, v_field in _FRACTION_UNIT_FIELDS:
+        if u_field not in declared_fields or v_field not in declared_fields:
+            continue
+        if x_field not in fractions or y_field not in fractions:
+            continue
+        # The precision path: unquantised unit fractions for the companion.
+        data[u_field] = fractions[x_field]
+        data[v_field] = fractions[y_field]
     if "waypoints" in declared_fields and isinstance(data.get("waypoints"), list):
         projected: list[dict[str, Any]] = []
         for waypoint in data["waypoints"]:
             if not isinstance(waypoint, Mapping):
                 raise ValueError("waypoints must be objects with x/y fractions")
             point = dict(waypoint)
+            waypoint_fractions: dict[str, float] = {}
             for axis_field in ("x", "y"):
                 if axis_field in point:
-                    point[axis_field] = _project_coordinate_fraction(
-                        point[axis_field], axis_field, visible_size
-                    )
+                    frac = _clamp_command_fraction(point[axis_field], axis_field)
+                    waypoint_fractions[axis_field] = frac
+                    point[axis_field] = _project_coordinate_fraction(frac, axis_field, visible_size)
+            if "x" in waypoint_fractions and "y" in waypoint_fractions:
+                point["u"] = waypoint_fractions["x"]
+                point["v"] = waypoint_fractions["y"]
             projected.append(point)
         data["waypoints"] = projected
     for field_name in _COMMAND_DURATION_FIELDS:
@@ -650,15 +729,30 @@ _COMMAND_SYSTEM_PROMPT = (
     "small batch of actions. Return ONLY a compact JSON object with no markdown or prose:\n"
     '{"done": <bool>, "actions": [<action>, ...], "note": "<short reason>"}\n'
     "Coordinates are normalized fractions of the screenshot: x 0.0 (left) .. 1.0 (right), "
-    "y 0.0 (top) .. 1.0 (bottom). Give 1 to "
+    "y 0.0 (top) .. 1.0 (bottom). Give at least 4 decimal places (e.g. 0.5123): "
+    "fractions are carried at full precision to the companion, so a fraction addresses "
+    "an exact pixel (use it for a precise spot on a timeline, slider, canvas, map or "
+    "timeline clip edge). Give 1 to "
     f"{COMMAND_MAX_ACTIONS_PER_STEP} actions per reply. Action kinds:\n"
-    '- click | double_click | triple_click | hover: {"kind":"click","x":0.5,"y":0.5} '
+    '- click | double_click | triple_click | hover: {"kind":"click","x":0.5123,"y":0.5} '
     'or {"kind":"click","ref":"e75"}\n'
-    '- drag: {"kind":"drag","start_x":0.1,"start_y":0.1,"end_x":0.5,"end_y":0.5}\n'
+    '- drag: {"kind":"drag","start_x":0.1,"start_y":0.1,"end_x":0.5,"end_y":0.5} '
+    '(optional "waypoints":[{"x":0.3,"y":0.3}])\n'
     '- scroll: {"kind":"scroll","x":0.5,"y":0.5,"delta_x":0,"delta_y":-3}\n'
+    '- zoom: {"kind":"zoom","x":0.2,"y":0.4,"width":0.3,"height":0.1} zooms into that '
+    "region of the current screenshot: the next screenshot IS that crop (not upscaled), "
+    "and fractions from then on are relative to the zoomed crop. Emit a zoom as the "
+    f"ONLY action of a step; repeat to zoom further (max {COMMAND_MAX_ZOOMS_PER_STEP} "
+    f"zooms/step, {COMMAND_MAX_ZOOMS_PER_COMMAND} per command); "
+    '{"kind":"zoom","reset":true} returns to the full window. Zoom in before clicking a '
+    "very small target (e.g. a specific point on a video editor timeline).\n"
     '- type: {"kind":"type","text":"..."}\n'
     '- key: {"kind":"key","keys":["meta","s"]}\n'
     '- wait: {"kind":"wait","duration_ms":300}\n'
+    'Modifiers: click/drag/scroll accept "modifiers":["shift"|"ctrl"|"meta"|"alt"]; '
+    "scroll with ctrl or meta zooms the view; key chords zoom in/out with "
+    '{"kind":"key","keys":["meta","="]} and {"kind":"key","keys":["meta","-"]} '
+    "(or ctrl on non-mac zoomed apps).\n"
     "When an Elements list is given it is the target window's accessibility tree "
     "(ref, role, label, bounds in screen points). A click on a ref lands on that "
     "element's exact centre, so use a ref for activation targets: buttons, tabs, menu "
@@ -688,6 +782,17 @@ _VET_SYSTEM_PROMPT = (
 )
 
 
+def _grounding_center_fraction(result: VisualGroundingResult) -> tuple[float, float] | None:
+    """Normalized ``(u, v)`` centre of a grounded box (None when no box)."""
+    box = result.normalized_box
+    if box is None:
+        return None
+    return (
+        min(max((box.left + box.right) / 2.0, 0.0), 1.0),
+        min(max((box.top + box.bottom) / 2.0, 0.0), 1.0),
+    )
+
+
 def suggested_drag_action(
     start: VisualGroundingResult,
     end: VisualGroundingResult,
@@ -696,7 +801,7 @@ def suggested_drag_action(
     frame_id: str,
     duration_ms: int = 350,
     modifiers: Sequence[str] = (),
-    waypoints: Sequence[Mapping[str, int]] | None = None,
+    waypoints: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any] | None:
     """Build a ``DragAction`` payload connecting two grounded points (None if either ungrounded)."""
     if not start.found or not end.found:
@@ -713,10 +818,28 @@ def suggested_drag_action(
         "end_y": int(end.frame_point[1]),
         "duration_ms": int(duration_ms),
     }
+    start_uv = _grounding_center_fraction(start)
+    end_uv = _grounding_center_fraction(end)
+    if start_uv is not None and end_uv is not None:
+        action["start_u"], action["start_v"] = start_uv
+        action["end_u"], action["end_v"] = end_uv
     if modifiers:
         action["modifiers"] = list(modifiers)
     if waypoints:
-        action["waypoints"] = [{"x": int(wp["x"]), "y": int(wp["y"])} for wp in waypoints]
+        waypoint_payload: list[dict[str, Any]] = []
+        for wp in waypoints:
+            item: dict[str, Any] = {"x": int(wp["x"]), "y": int(wp["y"])}
+            raw_u, raw_v = wp.get("u"), wp.get("v")
+            if (
+                isinstance(raw_u, (int, float))
+                and not isinstance(raw_u, bool)
+                and isinstance(raw_v, (int, float))
+                and not isinstance(raw_v, bool)
+            ):
+                item["u"] = min(max(float(raw_u), 0.0), 1.0)
+                item["v"] = min(max(float(raw_v), 0.0), 1.0)
+            waypoint_payload.append(item)
+        action["waypoints"] = waypoint_payload
     return action
 
 
@@ -757,6 +880,10 @@ def suggested_marquee_drag_action(
         "start_y": start_y,
         "end_x": end_x,
         "end_y": end_y,
+        "start_u": min(max(box.left, 0.0), 1.0),
+        "start_v": min(max(box.top, 0.0), 1.0),
+        "end_u": min(max(box.right, 0.0), 1.0),
+        "end_v": min(max(box.bottom, 0.0), 1.0),
         "duration_ms": int(duration_ms),
     }
     if modifiers:
@@ -1463,6 +1590,10 @@ __all__ = [
     "ACTION_KINDS",
     "COMMAND_MAX_ACTION_DURATION_MS",
     "COMMAND_MAX_ACTIONS_PER_STEP",
+    "COMMAND_MAX_ZOOMS_PER_COMMAND",
+    "COMMAND_MAX_ZOOMS_PER_STEP",
+    "COMMAND_ZOOM_KIND",
+    "COMMAND_ZOOM_MIN_CROP_PT",
     "NormalizedBox",
     "System1VisualAdapter",
     "VisualGroundingResult",

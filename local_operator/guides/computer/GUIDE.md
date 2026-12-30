@@ -163,6 +163,24 @@ Agents must never run `tccutil reset`, trigger prompts or operate consent UI.
    (press/open/confirm/pick) within a few screen points snaps to that
    element's centre. A point contained in an element — a text field (even one
    exposing AXPress/AXConfirm), a slider, a text area — is never relocated.
+   Coordinate fractions are carried at full float precision as normalized
+   `(u, v)` targets (see below), so a click aims at an exact pixel — useful for
+   a very specific point on a video-editor timeline, a slider or a canvas.
+   When the target is too small to aim reliably, the planner can emit one
+   planner-only control action `{"kind":"zoom","x":…,"y":…,"width":…,"height":…}`
+   (fractions of the current screenshot, emitted alone in its step): the next
+   screenshot is that crop of the window (never upscaled; kept until a new zoom
+   or `{"kind":"zoom","reset":true}`), and the next plan's fractions are
+   relative to the cropped frame — clicks in the zoomed frame land on the same
+   desktop point (the step row records `outcome:"zoom"` and the crop, plus
+   `changed:true` as a synthetic marker so the zoom never resets the blind-click
+   digest; `done:true` with a zoom stops as done after applying it; bounded to
+   2 zooms/step and 4 per command). Zoom needs the frame's logical capture
+   bounds (`capture_bounds`/`crop_rect` from companion v0.84.6+); on a companion
+   reporting only pixel geometry the zoom is refused as `invalid_action`.
+   Modifiers work on pointer actions (`"modifiers"`: `shift`/`ctrl`/`meta`/`alt`);
+   scroll with `ctrl`/`meta` zooms the view, and key chords `meta+=` / `meta+-`
+   zoom in/out in zoomable apps.
    Each step row records its click receipt (`clicks`: planned/final
    frame point, screen point, button/modifiers, AX element) and `changed`,
    which is pixel-exact screenshot identity: an animating UI (caret, clock,
@@ -220,8 +238,30 @@ Compact 1-line action schemas for `op="act"` (`action={...}`) and `op="batch"` (
 - `mouse_down` / `mouse_up`: `{"kind":"mouse_down"|"mouse_up","x":400,"y":150,"button":"left"}` (defaults to `settle="none"` when omitted)
 - `type`: `{"kind":"type","text":"Hello"}`
 - `key`: `{"kind":"key","keys":["meta","k"]}` (shorthands `"key":"enter"` / `"keys":"meta+k"`, `"return"`→`"enter"`, `"escape"`→`"esc"` are normalized; never send `cmd`/`command`)
-- `scroll`: `{"kind":"scroll","x":400,"y":250,"delta_x":0,"delta_y":-3}`
+- `scroll`: `{"kind":"scroll","x":400,"y":250,"delta_x":0,"delta_y":-3}` (with `"modifiers":["ctrl"]` or `["meta"]` to zoom)
 - `drag`: `{"kind":"drag","start_x":100,"start_y":100,"end_x":300,"end_y":220,"duration_ms":500}` (any `duration_ms >= 0`, optional `waypoints`)
+- **Pixel-precise normalized targets (`normalized_points` capability):** every
+  pointer action may carry optional unit fractions of its captured span
+  alongside the untouched integer coordinates — `"u"`/`"v"` on `click`,
+  `double_click`, `triple_click`, `hover`, `mouse_down`, `mouse_up`, `scroll`;
+  `"start_u"/"start_v"/"end_u"/"end_v"` plus per-waypoint `{"u":…,"v":…}` on
+  `drag`. Both fractions are required together, finite in `[0, 1]`. The
+  companion maps `capture_bounds.origin + (u*width, v*height)` in double
+  precision (clamped to `[0.5/native, 1-0.5/native]`, so `u=0`/`u=1` hit the
+  first/last device-pixel centre) — no model-pixel quantisation, and a
+  1-device-pixel drag is expressible at any display scale. Fractions are not
+  remapped when the shown frame is resampled. On a companion without the
+  capability the `u`/`v` keys are omitted on the wire and the legacy integer
+  coordinates are dispatched instead. The `command` planner emits these
+  automatically from its fractions, and the exported `suggested_drag_action` /
+  `suggested_marquee_drag_action` helpers include them too; `op="ground"`'s
+  `click_action` still carries integer frame pixels only.
+  Optional `op="observe"` parameters: `crop: {x,y,width,height}` (window-relative
+  logical points; the returned frame `<screenshot …>` caption includes
+  `capture_bounds=…`) and `scale` (0 < scale <= 1, honoured unless `max_edge` is
+  also given; frames are never upscaled past the model edge cap). `op="command"`
+  honours an explicit `scale` the same way (omitting the default `max_edge`) and
+  still bounds the planner screenshot client-side to the model edge cap.
 - `wait`: `{"kind":"wait","duration_ms":250}`
 - `wait_until`: `{"kind":"wait_until","observation_id":"...","until":"ax_change"|"window_title"|"element_present"|"visual_change"|"motion_stop","match":"...","timeout_ms":5000}`
 - **Inline post-action screenshot (`return_screenshot=True`):** pass on `op="act"` or `op="batch"` to receive the updated screenshot + `observation_id` / `frame_id` inline in one turn without a separate `observe` call.

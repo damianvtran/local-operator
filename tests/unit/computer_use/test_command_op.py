@@ -883,8 +883,15 @@ async def test_command_clamps_durations_and_projects_drag_waypoints(
         400,
         250,
     )
-    # Nested waypoints are projected with the same normalized-fraction contract.
-    assert drag["waypoints"] == [{"x": 240, "y": 150}]
+    # Nested waypoints are projected with the same normalized-fraction contract
+    # and carry the planner's unquantised fractions as u/v alongside the pixels.
+    assert drag["waypoints"] == [{"x": 240, "y": 150, "u": 0.3, "v": 0.3}]
+    assert (drag["start_u"], drag["start_v"], drag["end_u"], drag["end_v"]) == (
+        0.1,
+        0.1,
+        0.5,
+        0.5,
+    )
 
 
 # ---------------------------------------------------------------------------

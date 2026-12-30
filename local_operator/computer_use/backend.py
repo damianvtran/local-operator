@@ -49,6 +49,7 @@ from local_operator.computer_use.protocol import (
     HEADER_INSTANCE_ID,
     HEADER_SESSION_KEY,
     MAX_LEASE_TTL_S,
+    NORMALIZED_TARGET_KEYS,
     PROTO_VERSION,
     AppsOperation,
     AppsParams,
@@ -87,6 +88,7 @@ from local_operator.computer_use.protocol import (
     encode_strict_json,
     parse_health_bytes,
     parse_response_bytes,
+    strip_normalized_targets_payload,
     unsupported_keys_for_platform,
 )
 from local_operator.computer_use.recording import (
@@ -118,6 +120,12 @@ LAUNCH_READY_TIMEOUT_S = 8.0
 #: do not advertise it validate observation_id/frame_id as required and reject
 #: such payloads with ``invalid_params``, so they are refused client-side.
 DIRECT_ACTIONS_CAPABILITY = "direct_actions"
+#: Host capability for resolution-independent normalized pointer targets: pointer
+#: actions may carry ``u``/``v`` fractions (and drag ``start_u`` …, waypoint ``u``/``v``).
+#: Companions without it use strict ``checkAllowedKeys`` allowlists and reject
+#: unknown fields, so normalized keys are omitted from the wire for them (their
+#: integer coordinates are remapped to host space as before).
+NORMALIZED_POINTS_CAPABILITY = "normalized_points"
 #: Host capability for the passive user-pointer context (design §4.14):
 #: ``status``/``observe`` results carry ``user_pointer`` and ``observe`` accepts
 #: ``pointer_history_s`` to return the bounded passive ``pointer_trail``. Older
@@ -1059,14 +1067,59 @@ def _unbound_direct_action_kinds(endpoint: str, params: Mapping[str, Any]) -> li
     return unbound
 
 
-def _serialize_action_for_host(action: ComputerAction) -> dict[str, Any]:
+def _has_normalized_target_keys(payload: Mapping[str, Any]) -> bool:
+    """True when one serialized action payload carries any normalized ``(u, v)`` key."""
+    if any(key in payload for key in NORMALIZED_TARGET_KEYS):
+        return True
+    waypoints = payload.get("waypoints")
+    return isinstance(waypoints, list) and any(
+        isinstance(wp, Mapping) and ("u" in wp or "v" in wp) for wp in waypoints
+    )
+
+
+def _strip_normalized_request_params(endpoint: str, params: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Drop normalized target keys from an ``/act`` or ``/batch`` request payload.
+
+    Applied at the live capability boundary in :meth:`ComputerHostClient.call` so a
+    companion that does not advertise ``normalized_points`` never receives unknown
+    action keys (its strict ``checkAllowedKeys`` would reject the whole request).
+    """
+    if endpoint == "/act":
+        action = params.get("action")
+        if not isinstance(action, Mapping) or not _has_normalized_target_keys(action):
+            return params
+        return {**params, "action": strip_normalized_targets_payload(action)}
+    if endpoint == "/batch":
+        actions = params.get("actions")
+        if not isinstance(actions, (list, tuple)):
+            return params
+        changed = False
+        cleaned_actions: list[Any] = []
+        for item in actions:
+            if isinstance(item, Mapping) and _has_normalized_target_keys(item):
+                cleaned_actions.append(strip_normalized_targets_payload(item))
+                changed = True
+            else:
+                cleaned_actions.append(item)
+        if not changed:
+            return params
+        return {**params, "actions": cleaned_actions}
+    return params
+
+
+def _serialize_action_for_host(
+    action: ComputerAction, *, capabilities: Any | None = None
+) -> dict[str, Any]:
     """Serialize a ``ComputerAction`` for ``/act`` and ``/batch`` wire delivery.
 
     The Swift macOS companion validates every incoming action with strict
     ``checkAllowedKeys`` allowlists and rejects unknown fields with
     ``400 invalid_params``. Omitting default ``KeyAction.simultaneous=True``
     and ``DragAction.cancel=False`` preserves wire compatibility with strict
-    hosts while keeping explicit non-default overrides intact.
+    hosts while keeping explicit non-default overrides intact. When the host's
+    advertised ``capabilities`` are given and omit ``normalized_points``, the
+    additive ``u``/``v`` target keys are dropped so legacy companions never see
+    them (the untouched integer coordinates stay authoritative).
     """
     payload = action.model_dump(mode="json", exclude_none=True)
     if isinstance(action, KeyAction) and payload.get("simultaneous") is True:
@@ -1077,6 +1130,8 @@ def _serialize_action_for_host(action: ComputerAction) -> dict[str, Any]:
         "modifiers"
     ):
         payload.pop("modifiers", None)
+    if capabilities is not None and NORMALIZED_POINTS_CAPABILITY not in capabilities:
+        payload = strip_normalized_targets_payload(payload)
     return payload
 
 
@@ -1492,6 +1547,14 @@ class ComputerHostClient:
             )
         return current
 
+    def _live_capabilities(self) -> frozenset[str] | None:
+        """Advertised capabilities of the live/cached host (``None`` when unknown)."""
+        host = self._cached_live_state or self._read_state()
+        caps = getattr(host, "capabilities", None)
+        if isinstance(caps, (list, tuple, set, frozenset)):
+            return frozenset(caps)
+        return None
+
     def _validate_actions_for_host(
         self,
         actions: Sequence[ComputerAction],
@@ -1572,6 +1635,10 @@ class ComputerHostClient:
                     ErrorCode.CAPABILITY_UNSUPPORTED.value,
                     "Computer host changed during preflight.",
                 )
+            if NORMALIZED_POINTS_CAPABILITY not in (current.capabilities or ()):
+                # The companion validates every action key with strict allowlists;
+                # send it only what it understands (legacy integer coordinates).
+                params = _strip_normalized_request_params(endpoint, params)
             unbound_direct = _unbound_direct_action_kinds(endpoint, params)
             if unbound_direct and DIRECT_ACTIONS_CAPABILITY not in (current.capabilities or ()):
                 # Older companions (e.g. 0.80.14) require observation_id on every
@@ -1940,7 +2007,7 @@ class ComputerHostClient:
             else timeout_s
         )
         params: dict[str, Any] = {
-            "action": _serialize_action_for_host(action),
+            "action": _serialize_action_for_host(action, capabilities=self._live_capabilities()),
             "settle": settle,
         }
         if target is not None:
@@ -1987,7 +2054,10 @@ class ComputerHostClient:
             else timeout_s
         )
         params: dict[str, Any] = {
-            "actions": [_serialize_action_for_host(a) for a in actions],
+            "actions": [
+                _serialize_action_for_host(a, capabilities=self._live_capabilities())
+                for a in actions
+            ],
             "settle": settle,
         }
         if target is not None:
@@ -2549,6 +2619,7 @@ __all__ = [
     "LAUNCH_READY_TIMEOUT_S",
     "PROBE_CLI_FLAG",
     "PROBE_MARKER",
+    "NORMALIZED_POINTS_CAPABILITY",
     "USER_POINTER_CAPABILITY",
     "COMPANION_BIN_ENV",
     "CompanionPathCandidate",

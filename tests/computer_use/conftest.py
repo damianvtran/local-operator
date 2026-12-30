@@ -78,6 +78,12 @@ class MockComputerHostServer:
         }
         self.support_cursor_state: bool = True
         self.cursor_states: list[dict[str, Any]] = []
+        # Advertised host capabilities (tests can drop entries to model older
+        # companions and call publish_state() to refresh host.json).
+        self.advertised_capabilities: list[str] = sorted(state_store.KNOWN_CAPABILITIES)
+        # Optional logical capture_bounds emitted on un-cropped window captures
+        # (mirrors Swift companions that always report their logical span).
+        self.default_capture_bounds: dict[str, Any] | None = None
         self.guide_calls: list[dict[str, Any]] = []
         self.windows_created: int = 0
         self.focus_changes: int = 0
@@ -279,7 +285,7 @@ class MockComputerHostServer:
             platform="darwin",
             arch="arm64",
             app_version="0.1.0-test",
-            capabilities=sorted(state_store.KNOWN_CAPABILITIES),
+            capabilities=sorted(self.advertised_capabilities),
         )
         state_store.publish(rec, self.config_root)
         return rec
@@ -327,7 +333,7 @@ class MockComputerHostServer:
                     "platform": "darwin",
                     "arch": "arm64",
                     "app_version": "0.1.0-test",
-                    "capabilities": sorted(state_store.KNOWN_CAPABILITIES),
+                    "capabilities": sorted(self.advertised_capabilities),
                     "permissions": dict(self.permissions),
                     "frontmost_app_id": "com.example.Notes",
                     "displays": [
@@ -439,24 +445,56 @@ class MockComputerHostServer:
             )
             frame: dict[str, Any] | None = None
             if mode in {"window_screenshot", "screenshot"}:
-                frame = {
-                    "frame_id": f"frame-{self._obs_counter}",
-                    "mime_type": "image/png",
-                    "data_b64": self._tiny_png_b64,
-                    "geometry": {
+                geometry: dict[str, Any] = {
+                    "native": {
+                        "width": 1600,
+                        "height": 1000,
+                        "origin": "top_left",
+                        "unit": "pixel",
+                    },
+                    "model_visible": {
+                        "width": 800,
+                        "height": 500,
+                        "origin": "top_left",
+                        "unit": "pixel",
+                    },
+                }
+                crop = params.get("crop")
+                if isinstance(crop, dict) and "width" in crop and "height" in crop:
+                    # Mirror the Swift companion's capture geometry for a crop:
+                    # capture_bounds = window origin + crop rect (logical points),
+                    # native = crop * backing scale (2x), model_visible = crop points.
+                    cx = float(crop.get("x", 0.0))
+                    cy = float(crop.get("y", 0.0))
+                    cw = max(1.0, float(crop["width"]))
+                    ch = max(1.0, float(crop["height"]))
+                    geometry = {
                         "native": {
-                            "width": 1600,
-                            "height": 1000,
+                            "width": int(round(cw * 2.0)),
+                            "height": int(round(ch * 2.0)),
                             "origin": "top_left",
                             "unit": "pixel",
                         },
                         "model_visible": {
-                            "width": 800,
-                            "height": 500,
+                            "width": max(1, int(round(cw))),
+                            "height": max(1, int(round(ch))),
                             "origin": "top_left",
                             "unit": "pixel",
                         },
-                    },
+                        "capture_bounds": {
+                            "x": cx,
+                            "y": cy,
+                            "width": cw,
+                            "height": ch,
+                        },
+                    }
+                elif self.default_capture_bounds is not None:
+                    geometry["capture_bounds"] = dict(self.default_capture_bounds)
+                frame = {
+                    "frame_id": f"frame-{self._obs_counter}",
+                    "mime_type": "image/png",
+                    "data_b64": self._tiny_png_b64,
+                    "geometry": geometry,
                 }
             obs_payload: dict[str, Any] = {
                 "observation_id": obs_id,
