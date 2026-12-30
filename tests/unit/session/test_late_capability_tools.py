@@ -376,6 +376,24 @@ def _sign_in_to_radient(monkeypatch: pytest.MonkeyPatch, rows: int = 1) -> None:
     monkeypatch.setattr(auth_store, "shared_auth_store", lambda *a, **k: _Store())
 
 
+def _sign_in_to_places(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stub the ``places`` sign-in probe the builder reads.
+
+    ``build_places_tool`` checks ``places_radient_available`` (a persisted
+    Radient login on disk or ``RADIENT_API_KEY``) — NOT the ``shared_auth_store``
+    fake ``_sign_in_to_radient`` installs — and then its B1 guard: a context that
+    names a session_id with no broker/provider is refused. Stubbing only the
+    presence probe lets both contexts reach that guard, which is the half that
+    differs: the warm factory context has no provider (tool absent) while the
+    live session's per-turn context carries ``places_broker_provider`` (tool
+    present, deferred).
+    """
+    from local_operator.places import tool as places_tool
+
+    monkeypatch.delenv("RADIENT_API_KEY", raising=False)
+    monkeypatch.setattr(places_tool, "places_radient_available", lambda *a, **k: True)
+
+
 def _inventory_names(session: Session) -> list[str]:
     return [tool.name for tool in session._tools]
 
@@ -641,6 +659,13 @@ async def test_every_session_gated_tool_is_in_the_merge_set(
     monkeypatch.setattr(music_tool, "radient_available", lambda *a, **k: True)
     # ``integrations`` carries a second gate too (a stored Radient OAuth row).
     _sign_in_to_radient(monkeypatch)
+    # ``places`` carries a second gate too (the persisted Radient login read by
+    # ``places_radient_available``, which the OAuth-row fake above does not
+    # satisfy). Stub only that presence probe: the warm factory still drops
+    # ``places`` (its context names a session_id with no broker — B1) while the
+    # live session's context carries ``places_broker_provider``, so the diff is
+    # exactly the merge-set entry the derived assertion below pins.
+    _sign_in_to_places(monkeypatch)
 
     stream = RecordingStream()
     # A generic session can't exercise the owner-only plugins createIf. Use a
@@ -720,6 +745,10 @@ async def test_a_late_installed_ask_is_described_in_the_prompt_not_just_advertis
     monkeypatch.setattr(music_tool, "radient_available", lambda *a, **k: True)
     # ``integrations`` needs a stored Radient OAuth row as well as the hook.
     _sign_in_to_radient(monkeypatch)
+    # ``places`` needs the persisted Radient login probe: with it the tool joins
+    # the deferred set the assertions below partition, instead of leaving
+    # ``eager`` naming a tool this signed-in session really does hold.
+    _sign_in_to_places(monkeypatch)
 
     stream = RecordingStream()
     async with local_owner_session(
@@ -1125,3 +1154,133 @@ async def test_the_advisor_sends_the_turns_prefix_not_a_reconciled_one(tmp_path)
     assert tail and any(line == "- ask" for line in (tail[-1].text or "").splitlines())
     assert "ask" in {tool.name for tool in advisor.tools}
     await session.dispose()
+
+
+@pytest.mark.asyncio
+async def test_places_reaches_a_signed_in_session_as_a_deferred_tool(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P0 regression: ``places`` was silently absent from every normal session.
+
+    The warm factory's ``ToolContext`` names a ``session_id`` with no
+    ``places_broker_provider``, so ``build_places_tool``'s B1 guard refused it
+    there and ``Session._tools`` was seeded from that inventory. The per-turn
+    context DOES carry the provider, but the constructor merge only re-runs
+    builders named in ``SESSION_CAPABILITY_TOOLS`` — which did not name
+    ``places``. The model never saw the tool or ``guide://places``.
+    """
+    from local_operator.tools.deferral import DEFERRED_TOOLS
+
+    _sign_in_to_places(monkeypatch)
+    stream = RecordingStream()
+    async with local_owner_session(
+        tmp_path, monkeypatch, stream, request_approval=allow_all
+    ) as session:
+        held = set(_inventory_names(session))
+        assert "places" in held
+        assert "places" in DEFERRED_TOOLS
+        assert "places" in session.deferred_tool_names()
+        # Genuinely available, not merely listed: the held tool is executable,
+        # its guide recommendation fires on the live hooks, the warm context (the
+        # P0 root cause) still refuses places — B1 guard intact — and the live
+        # session's own context builds it.
+        places_tool = next(tool for tool in session._tools if tool.name == "places")
+        assert callable(places_tool.execute)
+        from local_operator.session_factory import _places_recommendation
+
+        assert session._knowledge_hooks is not None
+        candidate = _places_recommendation(
+            "how much is a plumber near me?", session._knowledge_hooks
+        )
+        assert candidate is not None and candidate.resource_url == "guide://places"
+        warm_context = ToolContext(
+            cwd=str(tmp_path),
+            session_id=session.session_id,
+            session_dir=str(session.transcript.directory),
+            has_ui=True,
+            memory_config_dir=str(tmp_path / "config"),
+        )
+        assert "places" not in {tool.name for tool in create_tools(warm_context)}
+        assert "places" in {tool.name for tool in create_tools(session._build_tool_context())}
+        # Rendered surface, not just the list: the model is told about it on the
+        # schema-on-demand inventory line and never offered an eager schema.
+        await session.prompt("go")
+        assert "places" in stream.described()
+        assert "places" not in stream.advertised()
+        inventory = "\n".join(
+            [(block or "") for block in (stream.requests[-1].system_blocks or [])]
+            + [
+                message.text or ""
+                for message in stream.requests[-1].messages
+                if (message.text or "").startswith("[session-state]")
+            ]
+        )
+        assert DEFERRED_LINE_PREFIX in inventory
+        assert "places (nearby places routes and ETAs via Radient Maps)" in inventory
+        # Callable path: the deferred schema activates (the same door a tool://
+        # read or the model's tool call uses) and joins the next provider array.
+        assert session.activate_deferred_tool("places") is not None
+        await session.prompt("again")
+        assert "places" in stream.advertised()
+        # The session's own resolver serves both the tool doc and the guide.
+        tool_doc = session._skill_resolver("tool://places")
+        assert tool_doc and "places" in tool_doc.lower()
+        guide_doc = session._skill_resolver("guide://places")
+        assert guide_doc and "places" in guide_doc.lower()
+
+
+@pytest.mark.asyncio
+async def test_places_stays_out_of_a_signed_out_session_and_its_recommendations(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No Radient sign-in -> no ``places`` and no ``guide://places`` candidate."""
+    from local_operator.places.availability import places_radient_available
+    from local_operator.session_factory import (
+        _places_recommendation,
+        _select_knowledge_block,
+    )
+
+    monkeypatch.delenv("RADIENT_API_KEY", raising=False)
+    stream = RecordingStream()
+    async with local_owner_session(
+        tmp_path, monkeypatch, stream, request_approval=allow_all
+    ) as session:
+        assert places_radient_available(tmp_path / "config") is False
+        assert "places" not in set(_inventory_names(session))
+        assert "places" not in session.deferred_tool_names()
+        await session.prompt("how much is a plumber?")
+        assert "places" not in stream.described()
+        assert "places" not in stream.advertised()
+        hooks = _KnowledgeHooks(tool_names=frozenset(_inventory_names(session)))
+        assert _places_recommendation("how much is a plumber?", hooks) is None
+        block = await _select_knowledge_block(
+            hooks, "how much is a plumber near me?", task_id="t-places-signed-out"
+        )
+        assert "guide://places" not in block
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"parent_session_id": "parent-session"},
+        {"job_id": "job-1"},
+        {"confinement_root": "/tmp"},
+        {"shell_write_root": "/tmp"},
+    ],
+    ids=["child", "delegated", "confined", "shell-write-confined"],
+)
+async def test_places_stays_out_of_child_confined_and_delegated_sessions(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, kwargs: dict[str, Any]
+) -> None:
+    """The merge entry widens nothing: only a top-level session binds the
+    broker provider, so a child, delegated job or confined session's builder
+    still refuses ``places`` (B1 guard untouched)."""
+    _sign_in_to_places(monkeypatch)
+    session = make_session(tmp_path, RecordingStream(), **kwargs)
+    try:
+        assert "places" not in _inventory_names(session)
+        assert "places" not in session.deferred_tool_names()
+        assert "places" not in {tool.name for tool in create_tools(session._build_tool_context())}
+    finally:
+        await session.dispose()

@@ -23,6 +23,7 @@ from bisect import bisect_right
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, NamedTuple
 
+from local_operator.location_intent import looks_location_relevant
 from local_operator.memory import (
     CAPTURE_AUTHOR,
     MAX_REVISIONS,
@@ -2146,6 +2147,15 @@ async def session_tail(session: Any, *, tool_context: Any | None = None) -> str:
         return ""
 
 
+#: Short probes for a saved global location fact, run beside the message's own
+#: query when it is location-dependent. The suggestion admission rule needs term
+#: coverage >= 0.4, which a 14+ word question can never give a short saved
+#: location fact; each pair instead accepts a memory matching both words, or one
+#: rare word (``MemoryStore.search`` suggest branch), so the common phrasings
+#: ("lives in …/… City", "home …", "location …", "based/located in …") surface.
+_LOCATION_MEMORY_PROBES: tuple[str, ...] = ("lives city", "home location", "based located")
+
+
 async def _session_tail(session: Any, *, tool_context: Any | None = None) -> str:
     if not getattr(session, "_config_dir", None):
         return ""
@@ -2210,6 +2220,33 @@ async def _session_tail(session: Any, *, tool_context: Any | None = None) -> str
             items = await asyncio.to_thread(
                 store.search, query, tokens=SUGGESTION_TOKENS, limit=3, suggest=True
             )
+            if query and looks_location_relevant(query):
+                # Location-dependent question: the question's own terms can never
+                # admit a short saved-location fact (the suggest branch needs term
+                # coverage >= 0.4, measured: 14-18 word BMW cost questions admit
+                # nothing even with location terms appended), so probe the saved
+                # area with its own short vocabulary and lead with it. Global
+                # scope only — that is where the guide saves the coarse area.
+                located: list[dict[str, Any]] = []
+                located_ids: set[str] = set()
+                for probe in _LOCATION_MEMORY_PROBES:
+                    found = await asyncio.to_thread(
+                        store.search,
+                        probe,
+                        scope="global",
+                        tokens=SUGGESTION_TOKENS,
+                        limit=3,
+                        suggest=True,
+                    )
+                    for item in found:
+                        item_id = str(item.get("id") or "")
+                        if item_id and item_id not in located_ids:
+                            located_ids.add(item_id)
+                            located.append(item)
+                if located:
+                    items = located + [
+                        item for item in items if str(item.get("id") or "") not in located_ids
+                    ]
         except MemoryError:
             items = []
         if items:

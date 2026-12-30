@@ -1,6 +1,6 @@
 ---
 name: places
-description: Find nearby places, routes, ETAs and address lookups via Radient Maps — when to use device location consent vs explicit places.
+description: Find nearby places, routes, ETAs, address lookups and location-dependent local prices/availability/services via Radient Maps — saved location memory, consent vs explicit places.
 requires: radient-maps
 ---
 
@@ -223,3 +223,21 @@ token or `RADIENT_API_KEY` present) and held in session tools. `deferred_tool_na
 held/available tools so unauthenticated sessions neither advertise `places` nor list it in the
 deferred line. Deferred purpose string (`tools/deferral.py`): `"nearby places routes and ETAs
 via Radient Maps"` — zero commas by invariant.
+
+## 8. Location-dependent questions and saved location memory
+
+- Local service prices, tax, labour rates and availability vary by location, so a price, quote or
+  availability question is location-dependent even without "near me" ("how expensive is the
+  repair", "cost to fix an exhaust leak").
+- First check global memory for a saved location fact (`memory` recall/suggestions). If a saved
+  city/region exists, use it as an explicit `near`/address — no GPS prompt and no question to the
+  user.
+- If nothing is saved and the user named no place, use `places` with `near: "me"` (or `route`
+  origin `"me"`): the existing one-time per-device consent asks. Never re-prompt after a decline;
+  if declined, ask for a city or use a named area.
+- Once you learn the area (user-stated city/country, or the locality from a location fix / reverse
+  `locate`), save a **coarse area** fact to global memory — city, region, country only. Never save
+  raw GPS coordinates or a street address unless the user explicitly asked to save an address;
+  update/replace an existing location memory rather than duplicating it.
+- This guide is read on demand only: none of it is an always-on prompt block.
+
