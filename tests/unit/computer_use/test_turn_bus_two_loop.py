@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import threading
 import time
 from contextlib import suppress
 from dataclasses import replace
@@ -57,6 +58,7 @@ from local_operator.computer_use.turn_bus import (
 )
 from local_operator.harness.types import (
     AgentEndEvent,
+    AgentTool,
     ComputerHudDisplayEvent,
     ComputerTurnSettledEvent,
     Message,
@@ -1475,6 +1477,103 @@ async def test_reflex_acts_while_background_busy_without_classifying_fallbacks(
         assert [r.payload["status"] for r in bus.events("result")] == ["succeeded"]
     finally:
         gate.set()
+        await cs.dispose()
+
+
+@pytest.mark.asyncio()
+@pytest.mark.parametrize("race", ["none", "stop", "duplicate"])
+async def test_app_opening_copy_is_off_loop_and_shared_with_tool_plan(
+    isolated_env: Path, monkeypatch: pytest.MonkeyPatch, race: str
+) -> None:
+    from local_operator.i18n import text
+
+    gate = asyncio.Event()
+    cs, _ = _session(
+        isolated_env,
+        "opening_copy",
+        reflex_body={
+            "intent_class": "safe_immediate_action",
+            "action_kind": "focus_app",
+            "target_app_id": "org.sample.DeepBlue",
+            "hud_step": "Model-supplied success",
+            "needs_system2": False,
+        },
+        s2_gate=gate,
+    )
+    await _install_cache(cs, _ScriptedDesktopCache(_SNAP))
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+    started, finished = asyncio.Event(), asyncio.Event()
+    release = threading.Event()
+    render = computer_session_mod._app_text
+    labels: list[str] = []
+    plans: list[str] = []
+    events: list[Any] = []
+    cs.subscribe(events.append)
+
+    def cold_render(message: Any) -> str:
+        assert threading.get_ident() != loop_thread
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(timeout=5)
+        labels.append(render(message))
+        loop.call_soon_threadsafe(finished.set)
+        return labels[-1]
+
+    async def never_execute(*args: Any, **kwargs: Any) -> ToolResult:
+        pytest.fail("the host must stay synthetic")
+
+    async def runner(plan: Any, *_args: Any, **_kwargs: Any) -> ToolResult:
+        plans.append(plan.intent)
+        return ToolResult(
+            tool_call_id=plan.call.id,
+            content=[],
+            details={"apps": [{"app_id": "org.sample.DeepBlue", "frontmost": True}]},
+        )
+
+    # Keep the scoped dispatch and real plan, replacing only the host runner.
+    cs._tools.append(
+        AgentTool(
+            name="computer",
+            label="Computer",
+            description="Test",
+            parameters={"type": "object", "properties": {}},
+            execute=never_execute,
+        )
+    )
+    cs._wrap_computer_tool_for_dedup()
+    monkeypatch.setattr(cs._loop, "_runner_result", runner)
+    monkeypatch.setattr(computer_session_mod, "_app_text", cold_render)
+    monkeypatch.setattr(text, "_active_locale", "en")
+    task = asyncio.create_task(cs.prompt("Switch to Deep Blue", on_screen=True))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        assert not cs._action_gate.locked()
+        assert not plans
+        if race == "stop":
+            cs.abort()
+        elif race == "duplicate":
+            cs._turn_bus().actions.mark_system2("focus_app", "org.sample.DeepBlue")
+        release.set()
+        await asyncio.wait_for(finished.wait(), timeout=5)
+        await _wait_lane_done(cs)
+        gate.set()
+        await asyncio.wait_for(task, timeout=5)
+        if race == "none":
+            # The same live session must follow a language change on its next action.
+            gate.clear()
+            monkeypatch.setattr(text, "_active_locale", "fr")
+            await asyncio.wait_for(cs.prompt("Switch to Deep Blue", on_screen=True), timeout=10)
+            assert len(labels) == 2 and labels[0] != labels[1]
+        acting = [
+            e.step for e in events if isinstance(e, ComputerHudDisplayEvent) and e.state == "acting"
+        ]
+        assert plans == acting == (labels if race == "none" else [])
+    finally:
+        release.set()
+        gate.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
         await cs.dispose()
 
 

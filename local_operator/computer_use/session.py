@@ -95,7 +95,7 @@ from local_operator.harness.types import (
     TurnStartEvent,
 )
 from local_operator.i18n.keys import wire_computer as _app_copy
-from local_operator.i18n.messages import render_resolved
+from local_operator.i18n.text import tr
 from local_operator.providers.model_tiers import (
     ProviderModelTierResolver,
     ResolvedModelTiers,
@@ -117,6 +117,10 @@ from local_operator.session.session import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Runtime boot and attach_language_config_watch keep this process locale
+# current. tr() follows those changes without re-reading OS preferences.
+_app_text = tr("wire.computer")
 
 _WORKER_HUD_STEP_MAX_CHARS: int = 40
 _HEAVY_EFFORT_CAP_LEVELS: frozenset[str] = frozenset({"high", "xhigh", "max"})
@@ -1056,7 +1060,6 @@ class ComputerSession(Session):
         if self._turn_terminal_hud_generation == generation:
             return
         from local_operator.i18n.keys import wire_computer_hud as _hud_copy
-        from local_operator.i18n.text import tr
 
         _t = tr("wire.computer_hud")
         await self._emit(
@@ -1545,6 +1548,7 @@ class ComputerSession(Session):
         *,
         ledger: TurnActionLedger,
         abort: AbortSignal,
+        opening_label: str | None,
     ) -> ToolResult:
         """Run one vetted effect through the session's actual scoped Computer tool.
 
@@ -1586,7 +1590,7 @@ class ComputerSession(Session):
         if args["op"] == "apps":
             # Public label only: never put a transcript, a title, or a model's
             # proposed HUD string on the wire as a cursor intent.
-            plan.intent = render_resolved(_app_copy.opening())
+            plan.intent = opening_label
 
         def current(bound_controller: Any) -> bool:
             require_session_writable(self._config_dir, self._session_id)
@@ -2337,6 +2341,22 @@ class ComputerSession(Session):
                         )
                 return
 
+            # Resolve the public label once for both the HUD and cursor.
+            # Cold catalogue reads stay off the loop and outside the gate.
+            # No desktop action has been claimed yet: Stop and a newer
+            # correction must still win while the worker resolves the copy.
+            opening_label = None
+            if decision.action_kind in ("open_app", "focus_app"):
+                epoch = self._abort_epoch
+                opening_label = await asyncio.to_thread(_app_text, _app_copy.opening())
+                if (
+                    abort.aborted
+                    or self._disposed
+                    or epoch != self._abort_epoch
+                    or generation != self._computer_turn_generation
+                ):
+                    return
+
             # Safe immediate action: MUST pass the non-overridable code safety gate.
             policy_store = (
                 controller.policy_store
@@ -2426,8 +2446,8 @@ class ComputerSession(Session):
                         text="",
                         state="acting",
                         step=(
-                            render_resolved(_app_copy.opening())
-                            if decision.action_kind in ("open_app", "focus_app")
+                            opening_label
+                            if opening_label is not None
                             else decision.hud_step or "Acting…"
                         ),
                         speak=False,
@@ -2456,7 +2476,7 @@ class ComputerSession(Session):
                         normalized_app_id=verdict.normalized_app_id,
                         controller=active_controller,
                         dispatch=lambda args: self._dispatch_reflex_tool(
-                            args, ledger=ledger, abort=abort
+                            args, ledger=ledger, abort=abort, opening_label=opening_label
                         ),
                         mid_tier=tiers.mid,
                     )
