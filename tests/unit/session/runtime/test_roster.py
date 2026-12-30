@@ -371,7 +371,9 @@ def test_reused_pid_is_never_dialled(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, publication_only: bool
 ) -> None:
     identity = dict(
-        pid=MINE, birth_scheme=procstate.BIRTH_SCHEME_PROC_STARTTIME, birth_token="100",
+        pid=MINE,
+        birth_scheme=procstate.BIRTH_SCHEME_PROC_STARTTIME,
+        birth_token="100",
     )
     extra = {}
     if publication_only:

@@ -18,8 +18,14 @@ from local_operator.session.runtime.types import HEARTBEAT_TIMEOUT_S, SessionRec
 
 def _record() -> SessionRecord:
     return SessionRecord(
-        pid=os.getpid(), kind="exec", session_id="fixture", conversation_name="test",
-        cwd="/tmp", model_label="test", control_port=0, control_key="test",
+        pid=os.getpid(),
+        kind="exec",
+        session_id="fixture",
+        conversation_name="test",
+        cwd="/tmp",
+        model_label="test",
+        control_port=0,
+        control_key="test",
     )
 
 
@@ -83,9 +89,15 @@ def test_publisher_identity_survives_successor_lease_release(
 @pytest.mark.parametrize(
     "changes",
     [
-        {"pid": True}, {"pid": 999_999}, {"birth_scheme": "unknown"},
-        {"birth_token": []}, {"birth_token": {}}, {"birth_token": True},
-        {"birth_token": 100}, {"birth_token": "00100"}, {"birth_token": None},
+        {"pid": True},
+        {"pid": 999_999},
+        {"birth_scheme": "unknown"},
+        {"birth_token": []},
+        {"birth_token": {}},
+        {"birth_token": True},
+        {"birth_token": 100},
+        {"birth_token": "00100"},
+        {"birth_token": None},
         {"birth_token": "200"},  # a genuine quiet owner
     ],
 )
@@ -101,12 +113,16 @@ def test_ambiguous_or_matching_publication_is_still_wedged(
     )
     parsed = SessionRecord.from_json(data)
     monkeypatch.setattr(
-        session_lease, "_read_claim",
+        session_lease,
+        "_read_claim",
         lambda *a, **kw: pytest.fail("no lease I/O without a proven publisher mismatch"),
     )
     verdict = registry.classify(
-        parsed, session_root=tmp_path, sample=procstate.ProcessSample(False, "200"),
-        now=record.heartbeat_at + 90, for_display=True,
+        parsed,
+        session_root=tmp_path,
+        sample=procstate.ProcessSample(False, "200"),
+        now=record.heartbeat_at + 90,
+        for_display=True,
     )
     assert verdict.state == "wedged" and verdict.pid_alive
 
@@ -127,13 +143,22 @@ def test_existing_lease_must_corroborate_a_publication(
     elif case == "torn":
         path.write_text("{")
     else:
-        path.write_text(json.dumps(dict(
-            generation="fixture", pid=record.pid + int(case == "other-pid"),
-            birth_scheme=scheme, birth_token="300" if case == "conflict" else "100",
-        )))
+        path.write_text(
+            json.dumps(
+                dict(
+                    generation="fixture",
+                    pid=record.pid + int(case == "other-pid"),
+                    birth_scheme=scheme,
+                    birth_token="300" if case == "conflict" else "100",
+                )
+            )
+        )
     verdict = registry.classify(
-        parsed, session_root=tmp_path, sample=procstate.ProcessSample(False, "200"),
-        now=record.heartbeat_at + 90, for_display=True,
+        parsed,
+        session_root=tmp_path,
+        sample=procstate.ProcessSample(False, "200"),
+        now=record.heartbeat_at + 90,
+        for_display=True,
     )
     assert verdict.state == ("stale" if case == "same" else "wedged")
     assert verdict.pid_alive

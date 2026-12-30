@@ -677,9 +677,7 @@ def zombie_probe_due(record: Any, now: float) -> bool:
     return heartbeat_age_s(record, now=now) > HEARTBEAT_INTERVAL_S * 1.5
 
 
-def _birth_mismatch(
-    sample: procstate.ProcessSample, scheme: str | None, token: str | None
-) -> bool:
+def _birth_mismatch(sample: procstate.ProcessSample, scheme: str | None, token: str | None) -> bool:
     """Only a pair of canonical tokens measured the same way can prove reuse."""
     return (
         sample.is_birth(scheme, token) is False
