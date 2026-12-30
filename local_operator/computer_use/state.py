@@ -49,6 +49,9 @@ KNOWN_CAPABILITIES: frozenset[str] = frozenset(
         "voice",
         "key_phases",
         "drag_waypoints",
+        # Pointer actions may carry resolution-independent normalized (u, v)
+        # targets alongside their integer coordinates (Swift companion v0.84.6+).
+        "normalized_points",
         "stream_frames",
         "visual_wait",
         "jpeg_observe",

@@ -184,6 +184,13 @@ def _logical_span(geometry: FrameGeometry | None) -> tuple[float, float, float, 
     return (base_x, base_y, float(visible.width), float(visible.height))
 
 
+def frame_logical_span(
+    geometry: FrameGeometry | None,
+) -> tuple[float, float, float, float] | None:
+    """Public ``(base_x, base_y, span_w, span_h)`` of a frame's captured span in logical points."""
+    return _logical_span(geometry)
+
+
 def frame_point_to_desktop(
     geometry: FrameGeometry | None, x: float, y: float
 ) -> tuple[float, float] | None:
@@ -242,6 +249,72 @@ def desktop_point_to_frame_point(
         max(0, min(visible.width - 1, int(round(pixel_x)))),
         max(0, min(visible.height - 1, int(round(pixel_y)))),
     )
+
+
+#: First/last device-pixel centre fraction on one axis, matching the companion's
+#: ``FrameGeometry.clampNormalizedFraction`` (``[0.5/native, 1 - 0.5/native]``).
+def _clamp_normalized_fraction(fraction: float, native_length: int) -> float:
+    n = float(max(int(native_length), 1))
+    lo = 0.5 / n
+    return min(max(float(fraction), lo), 1.0 - lo)
+
+
+def frame_fraction_to_desktop(
+    geometry: FrameGeometry | None, u: float, v: float
+) -> tuple[float, float] | None:
+    """Map a companion-normalized ``(u, v)`` target to its logical desktop point.
+
+    Mirrors the Swift companion's ``FrameGeometry.modelToDesktopFraction``:
+    ``capture_bounds.origin + (u * width, v * height)`` in double precision, with
+    each fraction clamped to ``[0.5 / native, 1 - 0.5 / native]`` so ``u = 0``
+    lands on the centre of the first device pixel, ``u = 1`` on the centre of the
+    last, and every accepted value stays inside the captured span. No integer
+    rounding, no ``model_visible`` pixel round trip. Returns ``None`` when the
+    geometry has no usable span or the fraction is not a finite unit value.
+    """
+    span = _logical_span(geometry)
+    if span is None or geometry is None:
+        return None
+    base_x, base_y, span_w, span_h = span
+    if not all(math.isfinite(value) for value in (base_x, base_y, span_w, span_h)):
+        return None
+    if span_w <= 0 or span_h <= 0:
+        return None
+    for value in (u, v):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        if not math.isfinite(float(value)) or float(value) < 0.0 or float(value) > 1.0:
+            return None
+    cu = _clamp_normalized_fraction(float(u), geometry.native.width)
+    cv = _clamp_normalized_fraction(float(v), geometry.native.height)
+    return base_x + cu * span_w, base_y + cv * span_h
+
+
+def desktop_point_to_frame_fraction(
+    geometry: FrameGeometry | None, desktop_x: float, desktop_y: float
+) -> tuple[float, float] | None:
+    """Map a logical desktop point to its ``(u, v)`` fraction of the captured span.
+
+    Exact inverse of :func:`frame_fraction_to_desktop` for interior points and
+    the fractional counterpart of :func:`desktop_point_to_frame_point`: the
+    accepted region is the same captured span, and a point outside it returns
+    ``None`` (a clamped edge fraction would not be where the element is).
+    """
+    span = _logical_span(geometry)
+    if span is None or geometry is None:
+        return None
+    base_x, base_y, span_w, span_h = span
+    if not all(math.isfinite(value) for value in (base_x, base_y, span_w, span_h)):
+        return None
+    if span_w <= 0 or span_h <= 0:
+        return None
+    if not (math.isfinite(desktop_x) and math.isfinite(desktop_y)):
+        return None
+    u = (float(desktop_x) - base_x) / span_w
+    v = (float(desktop_y) - base_y) / span_h
+    if u < -1e-9 or v < -1e-9 or u > 1.0 + 1e-9 or v > 1.0 + 1e-9:
+        return None
+    return min(max(u, 0.0), 1.0), min(max(v, 0.0), 1.0)
 
 
 def _rect_distance(bounds: Rect, x: float, y: float) -> float:
@@ -515,12 +588,21 @@ def resolve_click_target(
             raise TargetingError(
                 f"element ref {ref!r} lies outside the captured frame and cannot be clicked"
             )
+        fraction = desktop_point_to_frame_fraction(geometry, *target.center)
+        if fraction is None:
+            raise TargetingError(
+                f"element ref {ref!r} lies outside the captured frame and cannot be clicked"
+            )
         refined["x"], refined["y"] = frame_point
+        # The fractional target is the precise dispatch: the element centre as a
+        # unit fraction of the captured span, never a quantised model pixel.
+        refined["u"], refined["v"] = fraction
         landing = frame_point_to_desktop(geometry, float(frame_point[0]), float(frame_point[1]))
         record.update(
             {
                 "source": "element_ref",
                 "frame_point": [frame_point[0], frame_point[1]],
+                "frame_fraction": [fraction[0], fraction[1]],
                 "screen_point": (
                     [round(landing[0], 2), round(landing[1], 2)] if landing is not None else None
                 ),
@@ -534,6 +616,7 @@ def resolve_click_target(
         planned = (int(refined["x"]), int(refined["y"]))
         final = planned
         target = None
+        snapped_fraction: tuple[float, float] | None = None
         if tree is not None and geometry is not None:
             desktop_point = frame_point_to_desktop(geometry, float(planned[0]), float(planned[1]))
             if desktop_point is not None:
@@ -542,18 +625,43 @@ def resolve_click_target(
                     snapped = desktop_point_to_frame_point(geometry, *target.center)
                     if snapped is not None:
                         final = snapped
+                        snapped_fraction = desktop_point_to_frame_fraction(geometry, *target.center)
         if final != planned:
             refined["x"], refined["y"] = final
+        if snapped_fraction is not None:
+            # A snapped point dispatches the element centre as a unit fraction.
+            refined["u"], refined["v"] = snapped_fraction
+        elif final != planned:
+            refined.pop("u", None)
+            refined.pop("v", None)
         desktop_final = (
             frame_point_to_desktop(geometry, float(final[0]), float(final[1]))
             if geometry is not None
             else None
         )
+        frame_fraction: list[float] | None = (
+            [snapped_fraction[0], snapped_fraction[1]] if snapped_fraction is not None else None
+        )
+        if frame_fraction is None:
+            raw_u = refined.get("u")
+            raw_v = refined.get("v")
+            if (
+                isinstance(raw_u, (int, float))
+                and not isinstance(raw_u, bool)
+                and isinstance(raw_v, (int, float))
+                and not isinstance(raw_v, bool)
+                and math.isfinite(float(raw_u))
+                and math.isfinite(float(raw_v))
+                and 0.0 <= float(raw_u) <= 1.0
+                and 0.0 <= float(raw_v) <= 1.0
+            ):
+                frame_fraction = [float(raw_u), float(raw_v)]
         record.update(
             {
                 "source": "ax_snap" if final != planned else "point",
                 "planned_frame_point": [planned[0], planned[1]],
                 "frame_point": [final[0], final[1]],
+                "frame_fraction": frame_fraction,
                 "screen_point": (
                     [round(desktop_final[0], 2), round(desktop_final[1], 2)]
                     if desktop_final is not None
@@ -569,6 +677,7 @@ def resolve_click_target(
         {
             "source": "point",
             "frame_point": None,
+            "frame_fraction": None,
             "screen_point": None,
             "element": None,
             "press_op": None,
@@ -589,7 +698,10 @@ __all__ = [
     "ax_target_at_point",
     "ax_target_for_ref",
     "desktop_point_to_frame_point",
+    "desktop_point_to_frame_fraction",
     "format_ax_directory",
+    "frame_fraction_to_desktop",
+    "frame_logical_span",
     "frame_point_to_desktop",
     "is_activation_node",
     "is_interactive_node",

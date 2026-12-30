@@ -54,6 +54,7 @@ from local_operator.atomic_files import is_link
 from local_operator.computer_use.backend import (
     DEFAULT_BATCH_TIMEOUT_S,
     DEFAULT_CALL_TIMEOUT_S,
+    NORMALIZED_POINTS_CAPABILITY,
     USER_POINTER_CAPABILITY,
     ComputerHostClient,
     ComputerHostError,
@@ -113,7 +114,9 @@ from local_operator.computer_use.protocol import (
     Tree,
     TripleClickAction,
     WaitAction,
+    action_has_normalized_targets,
     apply_tree_diff,
+    clear_normalized_targets,
     format_permissions,
     has_forbidden_app_id_chars,
     remap_action_for_host_space,
@@ -140,10 +143,17 @@ from local_operator.computer_use.recording import (
     validate_record_start_args,
     validate_record_start_options,
 )
-from local_operator.computer_use.system1 import VisualGroundingResult
+from local_operator.computer_use.system1 import (
+    COMMAND_MAX_ZOOMS_PER_COMMAND,
+    COMMAND_MAX_ZOOMS_PER_STEP,
+    COMMAND_ZOOM_KIND,
+    COMMAND_ZOOM_MIN_CROP_PT,
+    VisualGroundingResult,
+)
 from local_operator.computer_use.targeting import (
     TargetingError,
     format_ax_directory,
+    frame_logical_span,
     resolve_click_target,
 )
 from local_operator.computer_use.worker import (
@@ -257,7 +267,7 @@ class ComputerParams(BaseModel):
     )
     max_depth: int | None = Field(default=None, ge=1, le=64, description="AX traversal depth.")
     line_budget: int | None = Field(default=None, ge=1, le=16_000, description="AX line budget.")
-    scale: float | None = Field(default=None, gt=0.0, le=4.0, description="Screenshot scale.")
+    scale: float | None = Field(default=None, gt=0.0, le=1.0, description="Screenshot scale.")
     display_id: str | None = Field(
         default=None, min_length=1, max_length=128, description="Target display id (observe)."
     )
@@ -669,6 +679,15 @@ def _remap_action_for_dispatch(
         ),
     ):
         return action
+    if action_has_normalized_targets(action):
+        client = getattr(controller, "client", None)
+        if host_supports_capability(client, NORMALIZED_POINTS_CAPABILITY):
+            # Unit fractions of the captured span do not move when the shown
+            # frame is resampled: never re-quantise them through host pixels.
+            return action
+        # Legacy host: its strict wire has no u/v, so degrade to the legacy
+        # integer path (remapped below; the backend also strips the keys).
+        action = clear_normalized_targets(action)
     if action.observation_id is None or action.frame_id is None:
         # Frame-less live action: no cached frame to remap from (the host-size
         # lookup treats missing ids as unknown anyway).
@@ -791,6 +810,14 @@ def _decode_frame_to_image_content(
                 "model_visible": CoordinateSpace(width=out_w, height=out_h),
             }
         )
+    caption_bounds = ""
+    bounds = synced_geometry.capture_bounds
+    if bounds is not None:
+        # Logical desktop capture span: normalized (u, v) fractions and AX bounds
+        # are both expressed against it, so the model can reason about them.
+        caption_bounds = (
+            f" capture_bounds={bounds.x:g},{bounds.y:g} {bounds.width:g}x{bounds.height:g}"
+        )
 
     source_sha256 = hashlib.sha256(raw).hexdigest()
     artifact_ref: str | None = None
@@ -823,7 +850,8 @@ def _decode_frame_to_image_content(
             f"[screenshot frame_id={frame.frame_id} "
             f"model_visible={synced_geometry.model_visible.width}"
             f"x{synced_geometry.model_visible.height} "
-            f"native={synced_geometry.native.width}x{synced_geometry.native.height} ({summary})]"
+            f"native={synced_geometry.native.width}x{synced_geometry.native.height}"
+            f"{caption_bounds} ({summary})]"
         ),
         synced_geometry,
         artifact_ref,
@@ -3061,11 +3089,15 @@ async def _op_observe(oc: _OpContext) -> ToolResult:
     effective_format = params.format
     if obs_mode in ("window_screenshot", "screenshot"):
         model_max_edge = _model_max_edge()
-        effective_max_edge = (
-            min(effective_max_edge, model_max_edge)
-            if effective_max_edge is not None
-            else model_max_edge
-        )
+        if effective_max_edge is not None:
+            effective_max_edge = min(effective_max_edge, model_max_edge)
+        elif params.scale is None:
+            # The companion gives max_edge precedence over scale, so forcing the
+            # default edge cap here would silently ignore an explicit scale.
+            # Without scale the model edge cap still bounds the frame; the
+            # client-side bound in _decode_frame_to_image_content enforces
+            # model_max_edge for the explicit-scale path too (never upscaling).
+            effective_max_edge = model_max_edge
         if effective_format is None:
             effective_format = "jpeg"
 
@@ -3727,11 +3759,15 @@ async def _resolve_post_screenshot(
 
     if shot_obs is None:
         model_max_edge = _model_max_edge()
-        effective_max_edge = (
-            min(oc.params.max_edge, model_max_edge)
-            if oc.params.max_edge is not None
-            else model_max_edge
-        )
+        effective_max_edge: int | None
+        if oc.params.max_edge is not None:
+            effective_max_edge = min(oc.params.max_edge, model_max_edge)
+        elif oc.params.scale is not None:
+            # Explicit scale wins over the default edge cap (the companion gives
+            # max_edge precedence); the decoded frame is still bounded client-side.
+            effective_max_edge = None
+        else:
+            effective_max_edge = model_max_edge
         effective_format: ObserveFormat = oc.params.format or "jpeg"
         try:
             shot_obs = await oc.client.observe(
@@ -5081,7 +5117,7 @@ COMMAND_SHOT_MAX_EDGE = 1280
 
 
 async def _command_capture_screenshot(
-    oc: _OpContext, target: Target
+    oc: _OpContext, target: Target, *, crop: Rect | None = None
 ) -> tuple[Observation, bytes, str] | ToolResult:
     """One cheap ``window_screenshot`` observe for a ``command`` step."""
     params = oc.params
@@ -5098,6 +5134,7 @@ async def _command_capture_screenshot(
             format="jpeg",
             jpeg_quality=params.jpeg_quality,
             scale=params.scale,
+            crop=crop,
             max_edge=shot_max_edge,
             turn_id=oc.turn_id,
             worker_id=oc.worker_id,
@@ -5136,6 +5173,60 @@ async def _command_capture_screenshot(
 
 #: Line budget for the one-shot AX structure snapshot a ``command`` keeps fresh.
 COMMAND_AX_LINE_BUDGET = 400
+
+
+def _command_zoom_crop(
+    *,
+    current_crop: Rect | None,
+    window_span: tuple[float, float, float, float],
+    zoom: Mapping[str, Any],
+) -> Rect | None:
+    """Resolve one planner ``zoom`` action to a window-relative logical crop.
+
+    ``zoom`` carries fractions of the *current* screenshot; ``current_crop`` is
+    the window-relative logical rect that screenshot covers (``None`` = whole
+    window). Returns the new window-relative crop (``None`` = back to the full
+    window: an explicit ``reset`` or a region that covers the whole view).
+    Enforces the minimum crop side and keeps the crop strictly inside the window.
+    """
+    _, _, win_w, win_h = window_span
+    if zoom.get("reset") is True:
+        return None
+    current = (
+        current_crop
+        if current_crop is not None
+        else Rect(x=0.0, y=0.0, width=float(win_w), height=float(win_h))
+    )
+    x = float(zoom["x"])
+    y = float(zoom["y"])
+    width = float(zoom["width"])
+    height = float(zoom["height"])
+    new_x = current.x + x * current.width
+    new_y = current.y + y * current.height
+    new_w = width * current.width
+    new_h = height * current.height
+    min_w = min(COMMAND_ZOOM_MIN_CROP_PT, float(win_w))
+    min_h = min(COMMAND_ZOOM_MIN_CROP_PT, float(win_h))
+    if new_w < min_w:
+        new_x -= (min_w - new_w) / 2.0
+        new_w = min_w
+    if new_h < min_h:
+        new_y -= (min_h - new_h) / 2.0
+        new_h = min_h
+    new_w = min(new_w, float(win_w))
+    new_h = min(new_h, float(win_h))
+    new_x = min(max(new_x, 0.0), float(win_w) - new_w)
+    new_y = min(max(new_y, 0.0), float(win_h) - new_h)
+    if (
+        new_w >= float(win_w) - 1e-9
+        and new_h >= float(win_h) - 1e-9
+        and new_x <= 1e-9
+        and new_y <= 1e-9
+    ):
+        return None
+    return Rect(x=new_x, y=new_y, width=new_w, height=new_h)
+
+
 #: Consecutive failed AX snapshots before ``command`` stops trying for good.
 COMMAND_AX_MAX_FETCH_FAILURES = 2
 
@@ -5410,6 +5501,12 @@ async def _op_command(oc: _OpContext) -> ToolResult:
     last_click_signature: tuple[tuple[str, tuple[int, int] | None, str, tuple[str, ...]], ...] = ()
     last_click_digest: str | None = None
     last_click_index: int | None = None
+    # Zoom state: the window-relative logical crop currently shown to the
+    # planner, the full window's logical span (from the unzoomed capture), and
+    # the number of zooms spent this command.
+    active_crop: Rect | None = None
+    window_span: tuple[float, float, float, float] | None = None
+    zooms_used = 0
 
     for step_index in range(max_steps):
         interrupt = _command_interrupt_refusal(oc)
@@ -5423,7 +5520,7 @@ async def _op_command(oc: _OpContext) -> ToolResult:
         if deadline - time.monotonic() < COMMAND_MIN_PLAN_BUDGET_S:
             stop_reason = "time_budget"
             break
-        captured = await _command_capture_screenshot(oc, target)
+        captured = await _command_capture_screenshot(oc, target, crop=active_crop)
         if isinstance(captured, ToolResult):
             stop_error = captured
             capture_payload = captured.details if isinstance(captured.details, Mapping) else {}
@@ -5438,6 +5535,10 @@ async def _op_command(oc: _OpContext) -> ToolResult:
             return _error_result(
                 ErrorCode.ACTION_FAILED.value, "command screenshot lost its frame."
             )
+        if active_crop is None:
+            # The unzoomed capture defines the window's logical span, which zoom
+            # regions (window-relative) are resolved against.
+            window_span = frame_logical_span(frame.geometry)
         shot_digest = _command_frame_digest(frame, image_bytes)
 
         # Close the previous step now that its post-state screenshot exists:
@@ -5580,6 +5681,89 @@ async def _op_command(oc: _OpContext) -> ToolResult:
                 }
             )
             break
+
+        # A zoom is a planning-time control action: it never dispatches to the
+        # host. It crops the next screenshot so the planner can see (and aim at)
+        # a small region at full available resolution, and fractions on the next
+        # plan are relative to that crop.
+        zoom_actions = [
+            action
+            for action in plan.actions
+            if str(action.get("kind") or "") == COMMAND_ZOOM_KIND
+        ]
+        if zoom_actions:
+            if len(zoom_actions) != len(plan.actions):
+                stop_reason = "invalid_action"
+                stop_error = _error_result(
+                    ErrorCode.INVALID_REQUEST.value,
+                    "command plan mixes a zoom action with other actions: emit a zoom as "
+                    "the only action of its step, then act on the zoomed screenshot.",
+                    details={"step_index": step_index, "model_ms": plan.latency_ms},
+                )
+                break
+            if len(zoom_actions) > COMMAND_MAX_ZOOMS_PER_STEP:
+                stop_reason = "invalid_action"
+                stop_error = _error_result(
+                    ErrorCode.INVALID_REQUEST.value,
+                    f"command plan has {len(zoom_actions)} zoom actions "
+                    f"(max {COMMAND_MAX_ZOOMS_PER_STEP} per step).",
+                    details={"step_index": step_index, "model_ms": plan.latency_ms},
+                )
+                break
+            if zooms_used + len(zoom_actions) > COMMAND_MAX_ZOOMS_PER_COMMAND:
+                stop_reason = "invalid_action"
+                stop_error = _error_result(
+                    ErrorCode.INVALID_REQUEST.value,
+                    f"command zoom budget exceeded (max {COMMAND_MAX_ZOOMS_PER_COMMAND} "
+                    "zooms per command).",
+                    details={"step_index": step_index, "model_ms": plan.latency_ms},
+                )
+                break
+            if (
+                window_span is None
+                or window_span[2] <= 0.0
+                or window_span[3] <= 0.0
+                or not all(math.isfinite(value) for value in window_span)
+            ):
+                stop_reason = "observe_failed"
+                stop_error = _error_result(
+                    ErrorCode.ACTION_FAILED.value,
+                    "command cannot zoom: the current frame has no usable logical span.",
+                    details={"step_index": step_index, "model_ms": plan.latency_ms},
+                )
+                break
+            zooms_used += len(zoom_actions)
+            applied_zooms: list[dict[str, Any]] = []
+            candidate_crop = active_crop
+            for zoom in zoom_actions:
+                candidate_crop = _command_zoom_crop(
+                    current_crop=candidate_crop,
+                    window_span=window_span,
+                    zoom=zoom,
+                )
+                applied_zooms.append(dict(zoom))
+            active_crop = candidate_crop
+            zoom_row: dict[str, Any] = {
+                "index": step_index,
+                "outcome": "zoom",
+                "actions": [COMMAND_ZOOM_KIND] * len(zoom_actions),
+                "model_ms": plan.latency_ms,
+                # The next screenshot is a different (cropped) frame, not a page change.
+                "changed": True,
+                "zooms": applied_zooms,
+                "crop": (
+                    {
+                        "x": active_crop.x,
+                        "y": active_crop.y,
+                        "width": active_crop.width,
+                        "height": active_crop.height,
+                    }
+                    if active_crop is not None
+                    else None
+                ),
+            }
+            steps.append(zoom_row)
+            continue
 
         # The vision model chose WHAT; the observed AX structure refines WHERE
         # (element ref -> exact centre, a point -> the element it landed on).
@@ -5776,7 +5960,7 @@ async def _op_command(oc: _OpContext) -> ToolResult:
     extra_blocks: list[Content] = []
     post_error: str | None = None
     if params.return_screenshot:
-        post = await _command_capture_screenshot(oc, target)
+        post = await _command_capture_screenshot(oc, target, crop=active_crop)
         if isinstance(post, ToolResult):
             err_payload = post.details if isinstance(post.details, Mapping) else {}
             post_error = str(err_payload.get("code") or ErrorCode.ACTION_FAILED.value)

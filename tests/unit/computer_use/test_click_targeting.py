@@ -532,7 +532,12 @@ def test_command_helpers_resolve_refs_and_report_diagnostics() -> None:
         geometry=CHROME_GEOMETRY,
     )
     assert error is None
-    assert actions[0] == {"kind": "click", "x": 273, "y": 31}
+    # The dispatch target carries the element centre as unit fractions of the
+    # captured span (462, 53.5) in logical desktop / 1728x1117 capture bounds.
+    resolved = actions[0]
+    assert {k: resolved[k] for k in ("kind", "x", "y")} == {"kind": "click", "x": 273, "y": 31}
+    assert resolved["u"] == pytest.approx(462.0 / 1728.0, abs=1e-12)
+    assert resolved["v"] == pytest.approx(53.5 / 1117.0, abs=1e-12)
     assert [c["index"] for c in clicks] == [0]
     assert clicks[0]["element"]["name"] == "Minerva | Account"
 

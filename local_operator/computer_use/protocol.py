@@ -526,11 +526,52 @@ class FrameGeometry(_WireModel):
         )
 
 
+#: Normalized unit fraction of the captured span: finite float in ``[0, 1]``.
+UnitFraction = Annotated[float, Field(ge=0.0, le=1.0, allow_inf_nan=False)]
+
+
+def _coerce_unit_fraction(value: Any, field: str) -> Any:
+    """Validate one optional normalized fraction like the Swift companion's ``unitFraction``.
+
+    JSON integers 0/1 are accepted as fractions (pydantic converts them); booleans,
+    strings, non-finite numbers and values outside ``[0, 1]`` are rejected. ``None``
+    passes through (field absent or JSON null).
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{field} must be a number in [0, 1], got {type(value).__name__}")
+    frac = float(value)
+    if not math.isfinite(frac) or frac < 0.0 or frac > 1.0:
+        raise ValueError(f"{field} must be a finite number in [0, 1], got {value!r}")
+    return frac
+
+
+def _check_fraction_pair(model: Any, u_field: str, v_field: str) -> Any:
+    """Both or neither: a lone ``u``/``v`` fraction is ambiguous and rejected."""
+    if (getattr(model, u_field) is None) != (getattr(model, v_field) is None):
+        raise ValueError(f"action requires both {u_field!r} and {v_field!r}")
+    return model
+
+
 class Point(_WireModel):
     """2D coordinate in ``model_visible`` pixel space (used by drag waypoints/receipts)."""
 
     x: Coordinate
     y: Coordinate
+    # Optional resolution-independent fraction of the captured span (``normalized_points``
+    # capability). Both or neither; absent keeps the legacy integer path unchanged.
+    u: UnitFraction | None = None
+    v: UnitFraction | None = None
+
+    @field_validator("u", "v", mode="before")
+    @classmethod
+    def _coerce_normalized_fraction(cls, value: Any) -> Any:
+        return _coerce_unit_fraction(value, "waypoint fraction")
+
+    @model_validator(mode="after")
+    def _require_normalized_pair(self) -> Self:
+        return _check_fraction_pair(self, "u", "v")
 
 
 class DragPathReceipt(_WireModel):
@@ -608,7 +649,7 @@ class ObserveParams(_WireModel):
     base_observation_id: str | None = None
     max_depth: int | None = Field(default=None, ge=1, le=64)
     line_budget: int | None = Field(default=None, ge=1, le=16_000)
-    scale: float | None = Field(default=None, gt=0.0, le=4.0)
+    scale: float | None = Field(default=None, gt=0.0, le=1.0)
     display_id: str | None = Field(default=None, min_length=1, max_length=128)
     crop: Rect | None = None
     format: ObserveFormat | None = None
@@ -865,6 +906,18 @@ class ClickAction(eval_protocol.ClickAction):
 
     observation_id: Identifier | None = None  # pyright: ignore[reportIncompatibleVariableOverride]
     frame_id: Identifier | None = None  # pyright: ignore[reportIncompatibleVariableOverride]
+    # Optional normalized target carried alongside x/y (``normalized_points`` capability).
+    u: UnitFraction | None = None
+    v: UnitFraction | None = None
+
+    @field_validator("u", "v", mode="before")
+    @classmethod
+    def _coerce_normalized_fraction(cls, value: Any) -> Any:
+        return _coerce_unit_fraction(value, "normalized fraction")
+
+    @model_validator(mode="after")
+    def _require_normalized_pair(self) -> Self:
+        return _check_fraction_pair(self, "u", "v")
 
     @model_validator(mode="before")
     @classmethod
@@ -890,6 +943,17 @@ class DoubleClickAction(eval_protocol.DoubleClickAction):
 
     observation_id: Identifier | None = None  # pyright: ignore[reportIncompatibleVariableOverride]
     frame_id: Identifier | None = None  # pyright: ignore[reportIncompatibleVariableOverride]
+    u: UnitFraction | None = None
+    v: UnitFraction | None = None
+
+    @field_validator("u", "v", mode="before")
+    @classmethod
+    def _coerce_normalized_fraction(cls, value: Any) -> Any:
+        return _coerce_unit_fraction(value, "normalized fraction")
+
+    @model_validator(mode="after")
+    def _require_normalized_pair(self) -> Self:
+        return _check_fraction_pair(self, "u", "v")
 
     @model_validator(mode="before")
     @classmethod
@@ -923,6 +987,22 @@ class DragAction(eval_protocol.DragAction):
     waypoints: list[Point] | None = Field(default=None, max_length=MAX_DRAG_WAYPOINTS)
     cancel: bool = False
     duration_ms: int = Field(default=500, ge=0)
+    # Optional normalized endpoints (``normalized_points`` capability): both or neither
+    # per endpoint; waypoint fractions live on each ``Point``.
+    start_u: UnitFraction | None = None
+    start_v: UnitFraction | None = None
+    end_u: UnitFraction | None = None
+    end_v: UnitFraction | None = None
+
+    @field_validator("start_u", "start_v", "end_u", "end_v", mode="before")
+    @classmethod
+    def _coerce_normalized_fraction(cls, value: Any) -> Any:
+        return _coerce_unit_fraction(value, "normalized fraction")
+
+    @model_validator(mode="after")
+    def _require_normalized_pairs(self) -> Self:
+        _check_fraction_pair(self, "start_u", "start_v")
+        return _check_fraction_pair(self, "end_u", "end_v")
 
     @field_validator("waypoints", mode="before")
     @classmethod
@@ -957,6 +1037,17 @@ class ScrollAction(eval_protocol.ScrollAction):
 
     observation_id: Identifier | None = None  # pyright: ignore[reportIncompatibleVariableOverride]
     frame_id: Identifier | None = None  # pyright: ignore[reportIncompatibleVariableOverride]
+    u: UnitFraction | None = None
+    v: UnitFraction | None = None
+
+    @field_validator("u", "v", mode="before")
+    @classmethod
+    def _coerce_normalized_fraction(cls, value: Any) -> Any:
+        return _coerce_unit_fraction(value, "normalized fraction")
+
+    @model_validator(mode="after")
+    def _require_normalized_pair(self) -> Self:
+        return _check_fraction_pair(self, "u", "v")
 
     @model_validator(mode="before")
     @classmethod
@@ -1086,11 +1177,22 @@ class HoverAction(_WireModel):
     frame_id: Identifier | None = None
     x: Coordinate
     y: Coordinate
+    u: UnitFraction | None = None
+    v: UnitFraction | None = None
 
     @field_validator("x", "y", mode="before")
     @classmethod
     def _strict_int_coords(cls, value: Any) -> Any:
         return _validate_strict_coord(value)
+
+    @field_validator("u", "v", mode="before")
+    @classmethod
+    def _coerce_normalized_fraction(cls, value: Any) -> Any:
+        return _coerce_unit_fraction(value, "normalized fraction")
+
+    @model_validator(mode="after")
+    def _require_normalized_pair(self) -> Self:
+        return _check_fraction_pair(self, "u", "v")
 
 
 class TripleClickAction(_WireModel):
@@ -1103,11 +1205,22 @@ class TripleClickAction(_WireModel):
     y: Coordinate
     button: MouseButton = "left"
     modifiers: list[ModifierKey] = Field(default_factory=list, max_length=4)
+    u: UnitFraction | None = None
+    v: UnitFraction | None = None
 
     @field_validator("x", "y", mode="before")
     @classmethod
     def _strict_int_coords(cls, value: Any) -> Any:
         return _validate_strict_coord(value)
+
+    @field_validator("u", "v", mode="before")
+    @classmethod
+    def _coerce_normalized_fraction(cls, value: Any) -> Any:
+        return _coerce_unit_fraction(value, "normalized fraction")
+
+    @model_validator(mode="after")
+    def _require_normalized_pair(self) -> Self:
+        return _check_fraction_pair(self, "u", "v")
 
     @field_validator("modifiers", mode="before")
     @classmethod
@@ -1125,11 +1238,22 @@ class MouseDownAction(_WireModel):
     y: Coordinate
     button: MouseButton = "left"
     modifiers: list[ModifierKey] = Field(default_factory=list, max_length=4)
+    u: UnitFraction | None = None
+    v: UnitFraction | None = None
 
     @field_validator("x", "y", mode="before")
     @classmethod
     def _strict_int_coords(cls, value: Any) -> Any:
         return _validate_strict_coord(value)
+
+    @field_validator("u", "v", mode="before")
+    @classmethod
+    def _coerce_normalized_fraction(cls, value: Any) -> Any:
+        return _coerce_unit_fraction(value, "normalized fraction")
+
+    @model_validator(mode="after")
+    def _require_normalized_pair(self) -> Self:
+        return _check_fraction_pair(self, "u", "v")
 
     @field_validator("modifiers", mode="before")
     @classmethod
@@ -1147,11 +1271,22 @@ class MouseUpAction(_WireModel):
     y: Coordinate
     button: MouseButton = "left"
     modifiers: list[ModifierKey] = Field(default_factory=list, max_length=4)
+    u: UnitFraction | None = None
+    v: UnitFraction | None = None
 
     @field_validator("x", "y", mode="before")
     @classmethod
     def _strict_int_coords(cls, value: Any) -> Any:
         return _validate_strict_coord(value)
+
+    @field_validator("u", "v", mode="before")
+    @classmethod
+    def _coerce_normalized_fraction(cls, value: Any) -> Any:
+        return _coerce_unit_fraction(value, "normalized fraction")
+
+    @model_validator(mode="after")
+    def _require_normalized_pair(self) -> Self:
+        return _check_fraction_pair(self, "u", "v")
 
     @field_validator("modifiers", mode="before")
     @classmethod
@@ -1217,6 +1352,78 @@ _POINTER_XY_ACTIONS = (
     ScrollAction,
 )
 
+#: Payload keys carrying normalized ``(u, v)`` targets on a wire action.
+NORMALIZED_TARGET_KEYS: tuple[str, ...] = ("u", "v", "start_u", "start_v", "end_u", "end_v")
+
+
+def _validated_fraction(value: Any, field: str) -> float | None:
+    """Range/pair validation for a possibly ``model_construct``-built fraction."""
+    return _coerce_unit_fraction(value, field)
+
+
+def action_has_normalized_targets(action: ComputerAction) -> bool:
+    """True when a pointer action carries any normalized ``(u, v)`` target."""
+    if isinstance(action, DragAction):
+        if (
+            action.start_u is not None
+            or action.start_v is not None
+            or action.end_u is not None
+            or action.end_v is not None
+        ):
+            return True
+        return any(wp.u is not None or wp.v is not None for wp in (action.waypoints or ()))
+    if isinstance(action, _POINTER_XY_ACTIONS):
+        return getattr(action, "u", None) is not None or getattr(action, "v", None) is not None
+    return False
+
+
+def validate_normalized_targets(action: ComputerAction) -> None:
+    """Reject incomplete or out-of-range normalized targets (``model_copy`` bypass path)."""
+    pairs: list[tuple[str, Any, Any]] = []
+    if isinstance(action, DragAction):
+        pairs.append(("drag", action.start_u, action.start_v))
+        pairs.append(("drag", action.end_u, action.end_v))
+        for idx, wp in enumerate(action.waypoints or ()):
+            pairs.append((f"waypoints[{idx}]", wp.u, wp.v))
+    elif isinstance(action, _POINTER_XY_ACTIONS):
+        pairs.append((str(getattr(action, "kind", "pointer")), action.u, action.v))
+    for scope, u, v in pairs:
+        u_ok = _validated_fraction(u, f"{scope}.u")
+        v_ok = _validated_fraction(v, f"{scope}.v")
+        if (u_ok is None) != (v_ok is None):
+            raise ValueError(f"{scope} requires both 'u' and 'v' normalized fractions")
+
+
+def clear_normalized_targets(action: ComputerAction) -> ComputerAction:
+    """Return ``action`` with every normalized target removed (legacy integer fallback)."""
+    if isinstance(action, DragAction):
+        updates: dict[str, Any] = {
+            "start_u": None,
+            "start_v": None,
+            "end_u": None,
+            "end_v": None,
+        }
+        if action.waypoints is not None:
+            updates["waypoints"] = [Point(x=wp.x, y=wp.y) for wp in action.waypoints]
+        return action.model_copy(update=updates)
+    if isinstance(action, _POINTER_XY_ACTIONS):
+        return action.model_copy(update={"u": None, "v": None})
+    return action
+
+
+def strip_normalized_targets_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Drop normalized ``(u, v)`` keys from one serialized action (legacy host wire)."""
+    out = {key: value for key, value in payload.items() if key not in NORMALIZED_TARGET_KEYS}
+    waypoints = out.get("waypoints")
+    if isinstance(waypoints, list):
+        out["waypoints"] = [
+            {k: v for k, v in wp.items() if k not in ("u", "v")}
+            if isinstance(wp, Mapping)
+            else wp
+            for wp in waypoints
+        ]
+    return out
+
 
 def remap_action_for_host_space(
     action: ComputerAction,
@@ -1234,9 +1441,13 @@ def remap_action_for_host_space(
     sending exact host-space coordinates to the companion.
 
     Non-pointer actions and identity mappings (``model_size == host_size``) are
-    returned unchanged.
+    returned unchanged. A pointer action carrying normalized ``(u, v)`` targets
+    is returned unchanged too: fractions of the captured span do not move when
+    the shown frame is resampled, so its point is never re-quantised here.
     """
     if not isinstance(action, (*_POINTER_XY_ACTIONS, DragAction)):
+        return action
+    if action_has_normalized_targets(action):
         return action
     mv_w, mv_h = model_size
     host_w, host_h = host_size
@@ -1314,6 +1525,7 @@ def validate_action_for_observation(
             ScrollAction,
         ),
     ):
+        validate_normalized_targets(action)
         if action.frame_id is None:
             return
         candidate_frames = ([observation.frame] if observation.frame is not None else []) + [
@@ -1568,6 +1780,7 @@ __all__ = [
     "MAX_SCROLL_DELTA",
     "MAX_TEXT_LENGTH",
     "MAX_WAIT_MS",
+    "NORMALIZED_TARGET_KEYS",
     "PERMISSION_NAMES",
     "PROTO_VERSION",
     "REF_PATTERN",
@@ -1651,6 +1864,7 @@ __all__ = [
     "Tree",
     "TripleClickAction",
     "TypeAction",
+    "UnitFraction",
     "UserPointer",
     "UserPointerElement",
     "VoiceLatencyMetrics",
@@ -1660,6 +1874,7 @@ __all__ = [
     "Window",
     "apply_tree_diff",
     "canonical_computer_key",
+    "clear_normalized_targets",
     "decode_strict_json",
     "encode_strict_json",
     "format_permissions",
@@ -1668,7 +1883,10 @@ __all__ = [
     "parse_health_bytes",
     "parse_request_bytes",
     "parse_response_bytes",
+    "action_has_normalized_targets",
     "remap_action_for_host_space",
+    "strip_normalized_targets_payload",
     "validate_action",
     "validate_action_for_observation",
+    "validate_normalized_targets",
 ]
