@@ -53,6 +53,8 @@ STAGES: tuple[str, ...] = (
 APP_NOTES = "com.example.Notes"
 APP_MAIL = "com.example.Mail"
 APP_SHEET = "com.example.Sheet"
+#: Chrome-like tab bar fixture for structure-aware small-target clicks.
+APP_TABS = "com.example.Tabs"
 
 #: Capability names a driver advertises through ``env.capabilities``.
 CAP_FAKE_COMPANION = "fake_companion"
@@ -576,6 +578,198 @@ async def _command_sequence(env: ScenarioEnv) -> ScenarioOutcome:
         notes=(
             f"one command call ran {len(executed)} actions in {len(batches)} batches "
             f"across {len(shots)} screenshots"
+        )
+    )
+
+
+async def _command_small_target_click(env: ScenarioEnv) -> ScenarioOutcome:
+    """A 115x41 tab is hit by structure (element ref + AX snap), not by a pixel guess.
+
+    The fake companion only switches its active tab when a click lands inside
+    that tab's AX frame, so the landing point decides the verdict: the first
+    command aims by element ref from the AX element directory, the second by a
+    vision point near the tab's edge (snapped to the tab centre).  Both step
+    receipts must record where the click went and which element it hit.
+    """
+
+    def _tabs_from(obs: ToolCallOutcome) -> dict[str, Mapping[str, Any]]:
+        tree = obs.details.get("tree") or {}
+        nodes = tree.get("nodes") if isinstance(tree, Mapping) else None
+        return {
+            str(node.get("name")): node
+            for node in (nodes or [])
+            if isinstance(node, Mapping) and node.get("role") == "AXRadioButton"
+        }
+
+    def _active_tab(obs: ToolCallOutcome) -> str | None:
+        active = [name for name, node in _tabs_from(obs).items() if node.get("value") == "true"]
+        return active[0] if len(active) == 1 else None
+
+    def _new_batch_clicks(before: int) -> list[Mapping[str, Any]]:
+        batches = env.wire("/batch")[before:]
+        return [
+            action
+            for batch in batches
+            for action in (batch.get("actions") or [])
+            if isinstance(action, Mapping) and action.get("kind") in ("click", "double_click")
+        ]
+
+    obs = await env.call({"op": "observe", "mode": "ax", "app_id": APP_TABS})
+    expect(not obs.is_error, f"tabs observe failed: {obs.summary()}")
+    tabs = _tabs_from(obs)
+
+    def _landed_point(action: Mapping[str, Any]) -> tuple[float, float]:
+        """Logical point a fixture click lands on (no capture_bounds: pixel p -> p + 0.5)."""
+        raw_x, raw_y = action.get("x"), action.get("y")
+        if isinstance(raw_x, bool) or not isinstance(raw_x, (int, float)):
+            raise ScenarioFailed(f"click action has no numeric x: {action!r}")
+        if isinstance(raw_y, bool) or not isinstance(raw_y, (int, float)):
+            raise ScenarioFailed(f"click action has no numeric y: {action!r}")
+        return float(raw_x) + 0.5, float(raw_y) + 0.5
+
+    minerva = tabs.get("Minerva | Account")
+    costs = tabs.get("Costs · Helix")
+    if minerva is None or costs is None:
+        raise ScenarioFailed(f"tab fixture missing: {sorted(tabs)}")
+    minerva_bounds = minerva.get("bounds")
+    if not isinstance(minerva_bounds, Mapping):
+        raise ScenarioFailed(f"Minerva tab exposes no AX bounds: {minerva!r}")
+    costs_bounds = costs.get("bounds")
+    if not isinstance(costs_bounds, Mapping):
+        raise ScenarioFailed(f"Costs tab exposes no AX bounds: {costs!r}")
+    tab_w = float(minerva_bounds["width"])
+    tab_h = float(minerva_bounds["height"])
+    if (tab_w, tab_h) != (115.0, 41.0):
+        raise ScenarioFailed(f"fixture tab is not the 115x41 small target: {minerva_bounds!r}")
+
+    # 1) Element ref: the planner chooses the tab from the AX element directory.
+    before = len(env.wire("/batch"))
+    env.script_command(
+        [
+            {
+                "done": False,
+                "actions": [{"kind": "click", "ref": str(minerva.get("ref"))}],
+                "note": "select the tab",
+            },
+            {"done": True, "actions": [], "note": "tab selected"},
+        ]
+    )
+    ref_call = await env.call(
+        {
+            "op": "command",
+            "command": "Click the Minerva | Account tab in the tab bar",
+            "app_id": APP_TABS,
+            "max_steps": 4,
+        }
+    )
+    expect(not ref_call.is_error, f"ref command failed: {ref_call.summary()}")
+    expect(
+        ref_call.details.get("stop_reason") == "done",
+        f"ref command stopped with {ref_call.details.get('stop_reason')!r}",
+    )
+    ref_steps = ref_call.details.get("steps") or []
+    expect(
+        [row.get("outcome") for row in ref_steps if isinstance(row, Mapping)] == ["ok", "done"],
+        f"unexpected ref command steps: {ref_steps!r}",
+    )
+    ref_row = ref_steps[0]
+    expect(ref_row.get("changed") is True, f"tab switch never changed the screen: {ref_row!r}")
+    ref_clicks = _new_batch_clicks(before)
+    expect(len(ref_clicks) == 1, f"expected exactly one host click, saw {ref_clicks!r}")
+    landed_x, landed_y = _landed_point(ref_clicks[0])
+    expect(
+        float(minerva_bounds["x"]) <= landed_x <= float(minerva_bounds["x"]) + tab_w
+        and float(minerva_bounds["y"]) <= landed_y <= float(minerva_bounds["y"]) + tab_h,
+        f"ref click landed at ({landed_x}, {landed_y}) outside tab bounds {dict(minerva_bounds)}",
+    )
+    ref_record = (ref_row.get("clicks") or [{}])[0]
+    ref_element = ref_record.get("element") or {}
+    expect(ref_record.get("source") == "element_ref", f"ref click receipt: {ref_record!r}")
+    expect(
+        ref_element.get("ref") == minerva.get("ref")
+        and ref_element.get("name") == "Minerva | Account",
+        f"receipt lost the AX element under the click: {ref_record!r}",
+    )
+    after_ref = await env.call({"op": "observe", "mode": "ax", "app_id": APP_TABS})
+    expect(
+        _active_tab(after_ref) == "Minerva | Account",
+        f"Minerva tab is not active: {_active_tab(after_ref)!r}",
+    )
+
+    # 2) Vision point: 2 pt above the Costs tab's top edge — outside every
+    #    control, inside the 4 pt near slop — snaps to the tab centre, so the
+    #    click still lands on the tab.  (A point *inside* an element is never
+    #    relocated; it already hits the element.)
+    shot = await env.call({"op": "observe", "mode": "window_screenshot", "app_id": APP_TABS})
+    expect(not shot.is_error, f"tab screenshot failed: {shot.summary()}")
+    frame = shot.details.get("frame") or {}
+    geometry = frame.get("geometry") if isinstance(frame, Mapping) else None
+    visible = (geometry or {}).get("model_visible") or {} if isinstance(geometry, Mapping) else {}
+    mv_w = int(visible.get("width") or 800)
+    mv_h = int(visible.get("height") or 500)
+    aim_x = float(costs_bounds["x"]) + float(costs_bounds["width"]) / 2.0
+    aim_y = float(costs_bounds["y"]) - 2.0
+    aim_px = int(round(aim_x - 0.5))
+    aim_py = int(round(aim_y - 0.5))
+    before = len(env.wire("/batch"))
+    env.script_command(
+        [
+            {
+                "done": False,
+                "actions": [{"kind": "click", "x": aim_px / (mv_w - 1), "y": aim_py / (mv_h - 1)}],
+                "note": "click the tab",
+            },
+            {"done": True, "actions": [], "note": "tab selected"},
+        ]
+    )
+    snap_call = await env.call(
+        {
+            "op": "command",
+            "command": "Click the Costs · Helix tab in the tab bar",
+            "app_id": APP_TABS,
+            "max_steps": 4,
+        }
+    )
+    expect(not snap_call.is_error, f"snap command failed: {snap_call.summary()}")
+    expect(
+        snap_call.details.get("stop_reason") == "done",
+        f"snap command stopped with {snap_call.details.get('stop_reason')!r}",
+    )
+    snap_steps = snap_call.details.get("steps") or []
+    expect(
+        [row.get("outcome") for row in snap_steps if isinstance(row, Mapping)] == ["ok", "done"],
+        f"unexpected snap command steps: {snap_steps!r}",
+    )
+    snap_row = snap_steps[0]
+    snap_clicks = _new_batch_clicks(before)
+    expect(len(snap_clicks) == 1, f"expected exactly one host click, saw {snap_clicks!r}")
+    snapped_x, snapped_y = _landed_point(snap_clicks[0])
+    centre_x = float(costs_bounds["x"]) + float(costs_bounds["width"]) / 2.0
+    centre_y = float(costs_bounds["y"]) + float(costs_bounds["height"]) / 2.0
+    expect(
+        abs(snapped_x - centre_x) <= 1.0 and abs(snapped_y - centre_y) <= 1.0,
+        f"snapped click landed at ({snapped_x}, {snapped_y}), not ({centre_x}, {centre_y})",
+    )
+    snap_record = (snap_row.get("clicks") or [{}])[0]
+    expect(snap_record.get("source") == "ax_snap", f"vision point was not snapped: {snap_record!r}")
+    expect(
+        snap_record.get("planned_frame_point") == [aim_px, aim_py],
+        f"receipt lost the planned point: {snap_record!r}",
+    )
+    expect(
+        (snap_record.get("element") or {}).get("name") == "Costs · Helix",
+        f"receipt lost the snapped element: {snap_record!r}",
+    )
+    after_snap = await env.call({"op": "observe", "mode": "ax", "app_id": APP_TABS})
+    expect(
+        _active_tab(after_snap) == "Costs · Helix",
+        f"Costs tab is not active: {_active_tab(after_snap)!r}",
+    )
+    return ScenarioOutcome(
+        notes=(
+            f"115x41 tab hit twice: ref click landed ({landed_x:g},{landed_y:g}) "
+            f"in the Minerva tab; near-edge point ({aim_px},{aim_py}) snapped to the Costs "
+            f"centre ({snapped_x:g},{snapped_y:g})"
         )
     )
 
@@ -1421,6 +1615,11 @@ SCENARIOS: tuple[Scenario, ...] = (
         name="command_sequence",
         summary="one NL command call plans and runs >=2 sequential actions",
         run=_command_sequence,
+    ),
+    Scenario(
+        name="command_small_target_click",
+        summary="115x41 tab clicked by AX element ref and by edge point snapped to the tab centre",
+        run=_command_small_target_click,
     ),
     Scenario(
         name="multi_step_goal_round_trips",

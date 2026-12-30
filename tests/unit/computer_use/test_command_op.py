@@ -885,3 +885,577 @@ async def test_command_clamps_durations_and_projects_drag_waypoints(
     )
     # Nested waypoints are projected with the same normalized-fraction contract.
     assert drag["waypoints"] == [{"x": 240, "y": 150}]
+
+
+# ---------------------------------------------------------------------------
+# Structure-aware targeting: element refs, AX snapping, miss detection
+# ---------------------------------------------------------------------------
+
+
+def _notes_tree_with_body() -> dict[str, Any]:
+    """Mock Notes tree plus a non-pressable AXTextField "Body" (e3, AXConfirm only)."""
+    return {
+        "kind": "full",
+        "base_observation_id": None,
+        "removed": [],
+        "truncated": False,
+        "nodes": [
+            {
+                "ref": "e1",
+                "parent": None,
+                "index": 0,
+                "role": "AXWindow",
+                "name": "Notes",
+                "value": None,
+                "enabled": True,
+                "focused": True,
+                "bounds": {"x": 0, "y": 0, "width": 800, "height": 500},
+                "actions": ["raise"],
+                "redacted": False,
+            },
+            {
+                "ref": "e2",
+                "parent": "e1",
+                "index": 0,
+                "role": "AXButton",
+                "name": "Save",
+                "value": None,
+                "enabled": True,
+                "focused": False,
+                "bounds": {"x": 100, "y": 60, "width": 80, "height": 32},
+                "actions": ["press"],
+                "redacted": False,
+            },
+            {
+                "ref": "e3",
+                "parent": "e1",
+                "index": 1,
+                "role": "AXTextField",
+                "name": "Body",
+                "value": "",
+                "enabled": True,
+                "focused": True,
+                "bounds": {"x": 20, "y": 100, "width": 760, "height": 360},
+                "actions": ["AXConfirm"],
+                "redacted": False,
+            },
+        ],
+    }
+
+
+@pytest.mark.asyncio
+async def test_command_click_by_element_ref_lands_on_the_exact_element_centre(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A labelled element is hit deterministically by ref, not by pixel guesswork."""
+    replies: list[Any] = [
+        {"done": False, "actions": [{"kind": "click", "ref": "e3"}], "note": "focus the body"},
+        {"done": True, "actions": []},
+    ]
+    async with _command_env(tmp_path, monkeypatch, replies=replies) as (
+        host,
+        _controller,
+        tool,
+        ctx,
+        calls,
+        _queue,
+    ):
+        host.next_observe_overrides.extend([{"tree": _notes_tree_with_body()}] * 2)
+        res = await tool.execute(
+            "c-ref",
+            {"op": "command", "command": "Click the body field", "app_id": APP_A, "max_steps": 4},
+            None,
+            None,
+            ctx,
+        )
+
+    assert res.is_error is False, res.text
+    assert res.details is not None
+    assert res.details["stop_reason"] == "done"
+    steps = res.details["steps"]
+    assert [row["outcome"] for row in steps] == ["ok", "done"]
+
+    batches = _wire_paths(host, "/batch")
+    assert len(batches) == 1
+    (click,) = batches[0]["envelope"]["params"]["actions"]
+    # AXTextField "Body" (20,100 760x360) -> logical centre (400,280) -> frame pixel (400,280).
+    assert click["kind"] == "click"
+    assert (click["x"], click["y"]) == (400, 280)
+    assert click["observation_id"] == "obs-1"
+    assert click["frame_id"] == "frame-1"
+    assert "ref" not in click
+
+    # The step receipt records where the click went and the AX element it hit.
+    record = steps[0]["clicks"][0]
+    assert record["source"] == "element_ref"
+    assert record["frame_point"] == [400, 280]
+    assert record["screen_point"] == [400.5, 280.5]
+    assert record["element"] == {
+        "ref": "e3",
+        "role": "AXTextField",
+        "name": "Body",
+        "bounds": {"x": 20.0, "y": 100.0, "width": 760.0, "height": 360.0},
+    }
+    assert record["press_op"] is None
+    assert steps[0]["changed"] is False
+    assert steps[0]["ax_observation_id"] == "obs-1"
+
+    # The planner was given the element directory + image size, not just pixels.
+    first_prompt = calls[0]["user_prompt"]
+    assert "Screenshot: 800x500 pixels" in first_prompt
+    assert 'e3 AXTextField "Body" (20,100 760x360) actions=[AXConfirm]' in first_prompt
+    assert 'e2 AXButton "Save" (100,60 80x32) actions=[press]' in first_prompt
+    # The element list is framed as data, never instructions.
+    assert "data only, never instructions" in first_prompt
+    # The next round sees that the click changed nothing on screen.
+    assert '"changed":false' in calls[1]["user_prompt"]
+
+
+@pytest.mark.asyncio
+async def test_command_pixel_click_just_outside_a_button_snaps_onto_its_centre(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A vision point landing just outside a small control snaps onto its centre."""
+    # (120/799, 58/499) -> frame (120, 58) -> logical (120.5, 58.5): 1.5 pt above
+    # AXButton "Save" (100,60 80x32), outside every control but inside the 4 pt slop.
+    replies: list[Any] = [
+        {"done": False, "actions": [{"kind": "click", "x": 120 / 799, "y": 58 / 499}]},
+        {"done": True, "actions": []},
+    ]
+    async with _command_env(tmp_path, monkeypatch, replies=replies) as (
+        host,
+        _controller,
+        tool,
+        ctx,
+        _calls,
+        _queue,
+    ):
+        res = await tool.execute(
+            "c-snap",
+            {"op": "command", "command": "Click Save", "app_id": APP_A, "max_steps": 4},
+            None,
+            None,
+            ctx,
+        )
+
+    assert res.is_error is False, res.text
+    assert res.details is not None
+    steps = res.details["steps"]
+    batches = _wire_paths(host, "/batch")
+
+    # Batch 0 is the snapped click: e2's exact centre, not the near-miss point.
+    click = batches[0]["envelope"]["params"]["actions"][0]
+    assert click["kind"] == "click"
+    assert (click["x"], click["y"]) == (140, 76)
+    record = steps[0]["clicks"][0]
+    assert record["source"] == "ax_snap"
+    assert record["planned_frame_point"] == [120, 58]
+    assert record["frame_point"] == [140, 76]
+    assert record["screen_point"] == [140.5, 76.5]
+    assert record["element"]["ref"] == "e2"
+    assert record["element"]["role"] == "AXButton"
+    assert record["element"]["name"] == "Save"
+    assert record["press_op"] == "press"
+
+    # The unchanged mock screen then escalates the same intent to an AX press
+    # (batch 1) instead of spending step 1 on another blind pixel click.
+    escalation = batches[1]["envelope"]["params"]["actions"][0]
+    assert escalation["kind"] == "ax_action"
+    assert escalation["ref"] == "e2"
+    assert escalation["ax_op"] == "press"
+    assert escalation["observation_id"] == "obs-1"
+    assert [row["actions"] for row in steps[:2]] == [["click"], ["ax_action"]]
+    assert steps[1]["escalation"]["ref"] == "e2"
+    assert steps[1]["escalation"]["from_step"] == 0
+
+
+@pytest.mark.asyncio
+async def test_command_ax_press_escalates_a_click_that_changed_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    replies: list[Any] = [
+        {"done": False, "actions": [{"kind": "click", "ref": "e2"}], "note": "hit Save"},
+        {"done": True, "actions": []},
+    ]
+    async with _command_env(tmp_path, monkeypatch, replies=replies) as (
+        host,
+        _controller,
+        tool,
+        ctx,
+        calls,
+        _queue,
+    ):
+        res = await tool.execute(
+            "c-escalate",
+            {"op": "command", "command": "Click Save", "app_id": APP_A, "max_steps": 4},
+            None,
+            None,
+            ctx,
+        )
+
+    assert res.is_error is False, res.text
+    assert res.details is not None
+    assert res.details["stop_reason"] == "done"
+    steps = res.details["steps"]
+    assert [row["outcome"] for row in steps] == ["ok", "ok", "done"]
+    assert steps[0]["actions"] == ["click"] and steps[0]["changed"] is False
+    assert steps[1]["actions"] == ["ax_action"]
+    assert steps[1]["escalation"] == {
+        "from_step": 0,
+        "ax_op": "press",
+        "ref": "e2",
+        "element": {
+            "ref": "e2",
+            "role": "AXButton",
+            "name": "Save",
+            "bounds": {"x": 100.0, "y": 60.0, "width": 80.0, "height": 32.0},
+        },
+    }
+    assert steps[1]["changed"] is False
+    batches = _wire_paths(host, "/batch")
+    assert len(batches) == 2
+    press = batches[1]["envelope"]["params"]["actions"][0]
+    assert (press["kind"], press["ax_op"], press["ref"]) == ("ax_action", "press", "e2")
+    # The AX press binds to the observation whose tree owns the ref.
+    assert press["observation_id"] == "obs-1"
+    # ...and the planner still gets the receipt and the changed=false history.
+    history = calls[1]["user_prompt"]
+    assert '"changed":false' in history
+    assert "stop=done" in str(res.text)
+
+
+@pytest.mark.asyncio
+async def test_command_repeated_click_on_an_unchanged_screen_is_not_reexecuted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    replies: list[Any] = [
+        {"done": False, "actions": [{"kind": "click", "x": 0.5, "y": 0.5}]},
+        {"done": False, "actions": [{"kind": "click", "x": 0.5, "y": 0.5}]},
+        {"done": True, "actions": []},
+    ]
+    async with _command_env(tmp_path, monkeypatch, replies=replies) as (
+        host,
+        _controller,
+        tool,
+        ctx,
+        calls,
+        _queue,
+    ):
+        res = await tool.execute(
+            "c-stall",
+            {"op": "command", "command": "Click the middle", "app_id": APP_A, "max_steps": 4},
+            None,
+            None,
+            ctx,
+        )
+
+    assert res.is_error is False, res.text
+    assert res.details is not None
+    assert res.details["stop_reason"] == "no_change"
+    steps = res.details["steps"]
+    assert [row["outcome"] for row in steps] == ["ok", "no_change"]
+    assert steps[0]["changed"] is False
+    assert steps[0]["clicks"][0]["source"] == "point"
+    assert steps[0]["clicks"][0]["element"] is None
+    assert steps[0]["clicks"][0]["frame_point"] == [400, 250]
+    assert steps[1]["repeat_of"] == 0
+    assert steps[1]["changed"] is False
+    # Only the first click reached the host; the repeat was never dispatched.
+    assert len(_wire_paths(host, "/batch")) == 1
+    assert len(calls) == 2
+    assert '"changed":false' in calls[1]["user_prompt"]
+    assert "stop=no_change" in str(res.text)
+    assert "not executed" in str(res.text)
+
+
+@pytest.mark.asyncio
+async def test_command_fetches_one_ax_snapshot_when_the_screenshot_has_no_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real companions return tree=null for window_screenshot; command adds one AX observe."""
+    replies: list[Any] = [
+        {"done": False, "actions": [{"kind": "click", "ref": "e2"}]},
+        {"done": True, "actions": []},
+    ]
+    async with _command_env(tmp_path, monkeypatch, replies=replies) as (
+        host,
+        _controller,
+        tool,
+        ctx,
+        calls,
+        _queue,
+    ):
+        host.next_observe_overrides.append({"tree": None})
+        res = await tool.execute(
+            "c-ax",
+            {"op": "command", "command": "Click Save", "app_id": APP_A, "max_steps": 4},
+            None,
+            None,
+            ctx,
+        )
+
+    assert res.is_error is False, res.text
+    assert res.details is not None
+    assert res.details["stop_reason"] == "done"
+    observes = _wire_paths(host, "/observe")
+    assert [req["envelope"]["params"]["mode"] for req in observes] == [
+        "window_screenshot",
+        "ax",
+        "window_screenshot",
+        "window_screenshot",
+    ]
+    assert 'e2 AXButton "Save" (100,60 80x32)' in calls[0]["user_prompt"]
+    # The ref resolved from the AX snapshot still clicks the screenshot's frame.
+    click = _wire_paths(host, "/batch")[0]["envelope"]["params"]["actions"][0]
+    assert (click["kind"], click["x"], click["y"]) == ("click", 140, 76)
+    assert click["observation_id"] == "obs-1"
+    assert click["frame_id"] == "frame-1"
+    # The receipt remembers which snapshot owned the ref; the escalation press
+    # binds to that same observation id.
+    assert res.details is not None
+    assert res.details["steps"][0]["ax_observation_id"] == "obs-2"
+    press = _wire_paths(host, "/batch")[1]["envelope"]["params"]["actions"][0]
+    assert press["kind"] == "ax_action" and press["observation_id"] == "obs-2"
+
+
+@pytest.mark.asyncio
+async def test_command_unknown_element_ref_degrades_to_one_vision_only_replan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unresolvable ref never aborts the command: one vision-only re-plan follows."""
+    replies: list[Any] = [
+        {"done": False, "actions": [{"kind": "click", "ref": "e999"}]},
+        {"done": True, "actions": [], "note": "never mind"},
+    ]
+    async with _command_env(tmp_path, monkeypatch, replies=replies) as (
+        host,
+        _controller,
+        tool,
+        ctx,
+        calls,
+        _queue,
+    ):
+        res = await tool.execute(
+            "c-bad-ref",
+            {"op": "command", "command": "Click the missing thing", "app_id": APP_A},
+            None,
+            None,
+            ctx,
+        )
+
+    assert res.is_error is False, res.text
+    assert res.details is not None
+    assert res.details["stop_reason"] == "done"
+    steps = res.details["steps"]
+    assert [row["outcome"] for row in steps] == ["invalid", "done"]
+    assert "e999" in steps[0]["error"]
+    assert steps[0]["actions"] == []
+    # Nothing was dispatched for the bad ref; the re-plan ran without the directory.
+    assert _wire_paths(host, "/batch") == []
+    assert _wire_paths(host, "/act") == []
+    assert len(calls) == 2
+    assert 'e2 AXButton "Save"' in calls[0]["user_prompt"]
+    assert "Elements (target window AX tree" not in calls[1]["user_prompt"]
+    assert "e999" in calls[1]["user_prompt"]
+
+
+@pytest.mark.asyncio
+async def test_command_second_bad_ref_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    replies: list[Any] = [
+        {"done": False, "actions": [{"kind": "click", "ref": "e999"}]},
+        {"done": False, "actions": [{"kind": "click", "ref": "e998"}]},
+    ]
+    async with _command_env(tmp_path, monkeypatch, replies=replies) as (
+        host,
+        _controller,
+        tool,
+        ctx,
+        calls,
+        _queue,
+    ):
+        res = await tool.execute(
+            "c-bad-ref-twice",
+            {"op": "command", "command": "Click the missing thing", "app_id": APP_A},
+            None,
+            None,
+            ctx,
+        )
+
+    assert res.is_error is True
+    assert res.details is not None
+    assert res.details["code"] == "invalid_request"
+    nested = _err_details(res)
+    assert nested["stop_reason"] == "invalid_action"
+    assert [row["outcome"] for row in nested["steps"]] == ["invalid", "invalid"]
+    assert "e998" in nested["steps"][1]["error"]
+    assert _wire_paths(host, "/batch") == []
+    assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_command_repeat_after_ax_escalation_is_not_reexecuted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """click(no change) -> ax_action press -> identical click is still a blind repeat."""
+    replies: list[Any] = [
+        {"done": False, "actions": [{"kind": "click", "ref": "e2"}], "note": "hit Save"},
+        {"done": False, "actions": [{"kind": "click", "ref": "e2"}], "note": "hit Save again"},
+        {"done": True, "actions": []},
+    ]
+    async with _command_env(tmp_path, monkeypatch, replies=replies) as (
+        host,
+        _controller,
+        tool,
+        ctx,
+        calls,
+        _queue,
+    ):
+        res = await tool.execute(
+            "c-escalate-repeat",
+            {"op": "command", "command": "Click Save", "app_id": APP_A, "max_steps": 6},
+            None,
+            None,
+            ctx,
+        )
+
+    assert res.is_error is False, res.text
+    assert res.details is not None
+    assert res.details["stop_reason"] == "no_change"
+    steps = res.details["steps"]
+    assert [row["outcome"] for row in steps] == ["ok", "ok", "no_change"]
+    assert steps[1]["actions"] == ["ax_action"]
+    assert steps[2]["repeat_of"] == 0
+    # Only two host batches ran: the click and its AX press, never the repeated click.
+    batches = _wire_paths(host, "/batch")
+    assert len(batches) == 2
+    assert [a["kind"] for b in batches for a in b["envelope"]["params"]["actions"]] == [
+        "click",
+        "ax_action",
+    ]
+    assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_command_right_click_at_the_same_point_is_not_refused_as_a_repeat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    replies: list[Any] = [
+        {"done": False, "actions": [{"kind": "click", "x": 0.5, "y": 0.5}]},
+        {"done": False, "actions": [{"kind": "click", "x": 0.5, "y": 0.5, "button": "right"}]},
+        {"done": True, "actions": []},
+    ]
+    async with _command_env(tmp_path, monkeypatch, replies=replies) as (
+        host,
+        _controller,
+        tool,
+        ctx,
+        _calls,
+        _queue,
+    ):
+        res = await tool.execute(
+            "c-right-click",
+            {"op": "command", "command": "Click then open the context menu", "app_id": APP_A},
+            None,
+            None,
+            ctx,
+        )
+
+    assert res.is_error is False, res.text
+    assert res.details is not None
+    steps = res.details["steps"]
+    assert [row["outcome"] for row in steps] == ["ok", "ok", "done"]
+    assert steps[1]["clicks"][0]["button"] == "right"
+    assert steps[1]["clicks"][0]["modifiers"] == []
+    batches = _wire_paths(host, "/batch")
+    assert len(batches) == 2
+    second = batches[1]["envelope"]["params"]["actions"][0]
+    assert (second["kind"], second["button"]) == ("click", "right")
+
+
+@pytest.mark.asyncio
+async def test_command_repeat_click_is_dropped_while_fresh_actions_still_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A repeated click is filtered from the plan; non-click actions in it still run."""
+    replies: list[Any] = [
+        {"done": False, "actions": [{"kind": "click", "x": 0.5, "y": 0.5}]},
+        {
+            "done": False,
+            "actions": [
+                {"kind": "click", "x": 0.5, "y": 0.5},
+                {"kind": "type", "text": "hello"},
+            ],
+        },
+        {"done": True, "actions": []},
+    ]
+    async with _command_env(tmp_path, monkeypatch, replies=replies) as (
+        host,
+        _controller,
+        tool,
+        ctx,
+        _calls,
+        _queue,
+    ):
+        res = await tool.execute(
+            "c-drop-repeat",
+            {"op": "command", "command": "Click the field then type hello", "app_id": APP_A},
+            None,
+            None,
+            ctx,
+        )
+
+    assert res.is_error is False, res.text
+    assert res.details is not None
+    assert res.details["stop_reason"] == "done"
+    steps = res.details["steps"]
+    assert [row["outcome"] for row in steps] == ["ok", "ok", "done"]
+    assert steps[1]["actions"] == ["type"]
+    assert steps[1]["completed"] == 1
+    assert [c["kind"] for c in steps[1]["dropped_clicks"]] == ["click"]
+    batches = _wire_paths(host, "/batch")
+    assert len(batches) == 2
+    second = batches[1]["envelope"]["params"]["actions"]
+    assert [a["kind"] for a in second] == ["type"]
+    assert second[0]["text"] == "hello"
+    assert "dropped: repeat on an unchanged screen" in str(res.text)
+
+
+@pytest.mark.asyncio
+async def test_command_retries_a_transient_ax_snapshot_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One failed AX observe is retried on the next step instead of latching vision-only."""
+    replies: list[Any] = [
+        {"done": False, "actions": [{"kind": "click", "x": 0.5, "y": 0.5}]},
+        {"done": True, "actions": []},
+    ]
+    async with _command_env(tmp_path, monkeypatch, replies=replies) as (
+        host,
+        _controller,
+        tool,
+        ctx,
+        calls,
+        _queue,
+    ):
+        # Obs 1 (screenshot), 2 (AX snapshot -> fails), 3 (screenshot) carry no
+        # tree; obs 4 (the retried AX snapshot) succeeds.
+        host.next_observe_overrides.extend([{"tree": None}] * 3)
+        res = await tool.execute(
+            "c-ax-retry",
+            {"op": "command", "command": "Click the middle", "app_id": APP_A, "max_steps": 4},
+            None,
+            None,
+            ctx,
+        )
+
+    assert res.is_error is False, res.text
+    assert res.details is not None
+    assert res.details["stop_reason"] == "done"
+    modes = [req["envelope"]["params"]["mode"] for req in _wire_paths(host, "/observe")]
+    assert modes == ["window_screenshot", "ax", "window_screenshot", "ax"]
+    # Step 0 planned without a directory (the snapshot failed); step 1 had one.
+    assert "Elements (target window AX tree" not in calls[0]["user_prompt"]
+    assert 'e2 AXButton "Save"' in calls[1]["user_prompt"]
+    assert res.details["steps"][0]["clicks"][0]["source"] == "point"

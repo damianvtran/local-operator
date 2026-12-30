@@ -154,6 +154,28 @@ Agents must never run `tccutil reset`, trigger prompts or operate consent UI.
    land per model round trip. Read the returned receipt (`stop_reason`,
    `steps`); `stop_reason="max_steps"` or `"time_budget"` means send a
    follow-up `command` for what is left. One-step asks stay `apps`/`act`.
+   Each round also carries a compact AX element directory of the target window
+   (`ref`, role, label, bounds), so the planner can aim a click at a small
+   labelled activation control by `ref` (the runtime clicks the element's exact
+   centre) instead of guessing pixels. A coordinate click is kept exactly
+   where the planner put it (the receipt still names the AX element it landed
+   on); only a point that lands just *outside* an activating AX element
+   (press/open/confirm/pick) within a few screen points snaps to that
+   element's centre. A point contained in an element — a text field (even one
+   exposing AXPress/AXConfirm), a slider, a text area — is never relocated.
+   Each step row records its click receipt (`clicks`: planned/final
+   frame point, screen point, button/modifiers, AX element) and `changed`,
+   which is pixel-exact screenshot identity: an animating UI (caret, clock,
+   spinner, composited pointer) reports `changed: true` every step and the
+   no-op handling below simply never triggers. A click that changed nothing is
+   never repeated blind: the loop first retries the same element as an AX
+   press when it supports one; if the planner re-issues an identical click
+   (same kind, point, button and modifiers) on an unchanged screen, that click
+   is dropped — fresh non-click actions in the same plan still run — and when
+   nothing else remains the loop stops with `stop_reason="no_change"` instead
+   of burning `max_steps`. After a `no_change` stop, re-observe and act
+   explicitly (`act` with an `ax_action` press or grounded coordinates) rather
+   than resending the same command.
 3. **Batch safe sequential steps (`op="batch"`):** Combine deterministic step
    sequences targeting the same app and observation into one `batch` call to
    save turns and tokens. Every action in `batch` is individually validated

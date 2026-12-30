@@ -55,6 +55,7 @@ from local_operator.computer_use.bench_scenarios import (  # noqa: E402
     APP_MAIL,
     APP_NOTES,
     APP_SHEET,
+    APP_TABS,
     CAP_COVERED_WINDOW,
     CAP_FAKE_COMPANION,
     CAP_HUMAN_INTERFERENCE,
@@ -85,12 +86,37 @@ APP_HUNG = "com.example.Hung"
 _CURSOR_SCOPE_HEADER = "X-Lop-Cursor-Scope"
 
 
-def _tiny_png_b64(width: int = 800, height: int = 500) -> str:
+def _tiny_png_b64(
+    width: int = 800,
+    height: int = 500,
+    color: tuple[int, int, int] = (24, 120, 210),
+) -> str:
     from PIL import Image
 
     buf = io.BytesIO()
-    Image.new("RGB", (width, height), color=(24, 120, 210)).save(buf, format="PNG")
+    Image.new("RGB", (width, height), color=color).save(buf, format="PNG")
     return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+#: Chrome-like tab bar served for ``APP_TABS``: four 115x41 AXRadioButton tabs
+#: along the top of an 800x500 window, spaced 97 pt apart so neighbours share
+#: the same 18 pt overlap strip real Chrome tabs expose (a later tab paints on
+#: top of its left neighbour's right edge).
+_TAB_FIXTURE: tuple[tuple[str, str, int], ...] = (
+    ("e3", "YouTube", 114),
+    ("e4", "Minerva | Account", 211),
+    ("e5", "Portfolio overview \u00b7 Helix", 308),
+    ("e6", "Costs \u00b7 Helix", 405),
+)
+_TAB_TOP = 33
+_TAB_WIDTH = 115
+_TAB_HEIGHT = 41
+_TAB_COLORS: dict[str, tuple[int, int, int]] = {
+    "e3": (24, 120, 210),
+    "e4": (210, 120, 24),
+    "e5": (24, 170, 90),
+    "e6": (150, 60, 190),
+}
 
 
 def _estimate_tokens(text: str) -> int:
@@ -146,6 +172,12 @@ class FakeCompanion:
         self.leases: dict[str, dict[str, Any]] = {}
         self._obs_seq = 0
         self.png_b64 = _tiny_png_b64()
+        # The APP_TABS fixture: one screenshot per active tab so a real tab
+        # switch changes the frame digest the ``command`` loop compares.
+        self.active_tab = "e5"
+        self.png_b64_by_tab = {
+            ref: _tiny_png_b64(color=color) for ref, color in _TAB_COLORS.items()
+        }
         self.permissions: dict[str, str] = {
             "accessibility": "granted",
             "screen_recording": "granted",
@@ -364,6 +396,31 @@ class FakeCompanion:
 
     # -- dispatch -----------------------------------------------------------
 
+    def _apply_tabs_action(self, app_id: str, action: Mapping[str, Any]) -> None:
+        """Switch the APP_TABS active tab only when an action lands on that tab."""
+        if app_id != APP_TABS:
+            return
+        kind = action.get("kind")
+        if kind == "ax_action" and action.get("ax_op") == "press":
+            ref = str(action.get("ref") or "")
+            if any(ref == tab_ref for tab_ref, _, _ in _TAB_FIXTURE):
+                self.active_tab = ref
+            return
+        if kind in ("click", "double_click"):
+            raw_x, raw_y = action.get("x"), action.get("y")
+            if not isinstance(raw_x, (int, float)) or not isinstance(raw_y, (int, float)):
+                return
+            # Fixture frames carry no capture_bounds: model_visible pixel (x, y)
+            # is logical point (x + 0.5, y + 0.5).
+            lx = float(raw_x) + 0.5
+            ly = float(raw_y) + 0.5
+            if not (_TAB_TOP <= ly <= _TAB_TOP + _TAB_HEIGHT):
+                return
+            hits = [(x0, ref) for ref, _, x0 in _TAB_FIXTURE if x0 <= lx <= x0 + _TAB_WIDTH]
+            if hits:
+                # The later tab paints on top of the overlap strip.
+                self.active_tab = max(hits)[1]
+
     def _observe(self, req_id: str, params: Mapping[str, Any]) -> tuple[int, dict[str, Any]]:
         if self.permissions.get("accessibility") != "granted":
             return self._err(
@@ -422,6 +479,57 @@ class FakeCompanion:
                     "redacted": False,
                 },
             ]
+        elif app_id == APP_TABS:
+            nodes = [
+                {
+                    "ref": "e1",
+                    "parent": None,
+                    "index": 0,
+                    "role": "AXWindow",
+                    "name": "Tabs - Google Chrome",
+                    "value": None,
+                    "enabled": True,
+                    "focused": True,
+                    "bounds": {"x": 0, "y": 0, "width": 800, "height": 500},
+                    "actions": ["raise"],
+                    "redacted": False,
+                },
+                {
+                    "ref": "e2",
+                    "parent": "e1",
+                    "index": 0,
+                    "role": "AXTabGroup",
+                    "name": None,
+                    "value": None,
+                    "enabled": True,
+                    "focused": False,
+                    "bounds": {"x": 114, "y": _TAB_TOP, "width": 406, "height": _TAB_HEIGHT},
+                    "actions": [],
+                    "redacted": False,
+                },
+            ]
+            for tab_index, (ref, title, x) in enumerate(_TAB_FIXTURE):
+                active = ref == self.active_tab
+                nodes.append(
+                    {
+                        "ref": ref,
+                        "parent": "e2",
+                        "index": tab_index,
+                        "role": "AXRadioButton",
+                        "name": title,
+                        "value": "true" if active else "false",
+                        "enabled": True,
+                        "focused": active,
+                        "bounds": {
+                            "x": x,
+                            "y": _TAB_TOP,
+                            "width": _TAB_WIDTH,
+                            "height": _TAB_HEIGHT,
+                        },
+                        "actions": ["AXPress", "AXShowMenu"],
+                        "redacted": False,
+                    }
+                )
         else:
             app_name = "Mail" if app_id == APP_MAIL else "Notes"
             nodes = [
@@ -471,10 +579,13 @@ class FakeCompanion:
         }
         frame = None
         if mode in ("window_screenshot", "screenshot"):
+            frame_b64 = self.png_b64
+            if app_id == APP_TABS:
+                frame_b64 = self.png_b64_by_tab[self.active_tab]
             frame = {
                 "frame_id": f"frame-{self._obs_seq}",
                 "mime_type": "image/png",
-                "data_b64": self.png_b64,
+                "data_b64": frame_b64,
                 "geometry": geometry,
             }
         payload: dict[str, Any] = {
@@ -572,6 +683,7 @@ class FakeCompanion:
             )
         if app_id == APP_HUNG:
             return self._err(504, req_id, "timeout", "app did not respond within the deadline")
+        self._apply_tabs_action(app_id, action)
         return self._ok(
             req_id,
             {
@@ -679,6 +791,13 @@ class FakeCompanion:
             return self._act(req_id, params, lease_id)
         if path == "/batch":
             actions = params.get("actions") or []
+            batch_target = params.get("target") or {}
+            batch_app = (
+                str(batch_target.get("app_id") or "") if isinstance(batch_target, Mapping) else ""
+            )
+            for batch_action in actions:
+                if isinstance(batch_action, Mapping):
+                    self._apply_tabs_action(batch_app, batch_action)
             receipts = [
                 {
                     "action_kind": str(a.get("kind", "unknown")),
