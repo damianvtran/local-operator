@@ -364,7 +364,7 @@ async def test_compatibility_middleware_function_exports_work_with_http_decorato
 
 @pytest.mark.asyncio
 async def test_server_executors_lane_isolation_contextvars_and_fallback() -> None:
-    """Negative control: saturating ALL 2 background workers never stalls interactive lane."""
+    """Negative control: saturating ALL 4 background workers never stalls interactive lane."""
     executors = ServerExecutors()
     try:
         # Lookup helpers across direct, state, app, Request, and absent targets.
@@ -400,7 +400,7 @@ async def test_server_executors_lane_isolation_contextvars_and_fallback() -> Non
 
         # Saturate ALL background workers and verify interactive completes immediately.
         bg_workers = executors.background._max_workers
-        assert bg_workers == 2
+        assert bg_workers == 4
         assert executors.snapshot._max_workers == 3
         assert executors.meta._max_workers == 3
         all_blocked = threading.Barrier(bg_workers + 1)

@@ -65,12 +65,17 @@ class ServerExecutors:
         self,
         *,
         interactive_workers: int | None = None,
-        # Right-sized to 2 workers to limit background GIL contention against
-        # interactive/meta/snapshot lanes; never demoted to UTILITY QoS because
-        # demoting any GIL-sharing thread worsens XNU priority inversion.
-        background_workers: int = 2,
+        # Concurrent cold session opens fan out bounded optional reads
+        # (``AttentionStore.state``, ``index_read_model.summary``) and
+        # ``_OpeningHistoryCut.invalidated`` onto ``background``; 4 workers
+        # ensure two stalled/abandoned reads cannot starve concurrent first
+        # frames. Never demoted to UTILITY QoS because demoting any
+        # GIL-sharing thread worsens XNU priority inversion.
+        background_workers: int = 4,
         # One snapshot() open fans out short off-loop reads plus frame encoding;
-        # 3 workers prevent self-queueing while keeping total GIL waiters lean.
+        # 3 workers prevent self-queueing while keeping total GIL waiters lean
+        # (abandoned bounded reads run on ``background``, leaving ``snapshot``
+        # free for history load and fallback SSE serialization).
         snapshot_workers: int = 3,
         # Cold-open metadata (session locate, birth selection, fork instant,
         # tail-live flag) is milliseconds of marker/stat work on the first-frame
