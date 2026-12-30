@@ -125,6 +125,7 @@ from local_operator.session.attention import (
     acknowledge_session_receipt,
 )
 from local_operator.session.catalog import (
+    CATALOGUE_SORT_ACTIVITY,
     DECORATION_ATTENTION,
     CatalogueScope,
     ScopeCensus,
@@ -12855,6 +12856,46 @@ def _watched_agents_sig(root: Path, agent_ids: Sequence[str]) -> tuple[Any, ...]
     return tuple((aid, _stat_sig(agents_dir / aid / "agent.yml")) for aid in agent_ids)
 
 
+def listed_facade_head_ids(root: Path) -> tuple[str, ...]:
+    """Derive the sidebar-head ids to prewarm at boot from the session store.
+
+    Read-only, using the same catalogue listing the sidebar list route reads
+    in the sidebar's own ACTIVITY head order (``sort=activity``): pinned local
+    rows first, then the rest of the local non-archived, non-temporary rows,
+    newest activity first, capped at ``WARM_FACADE_CANDIDATE_LIMIT``. Nothing
+    is written (no file, no cache), so a fresh install and the desktop read
+    plane stay untouched; an unreadable or missing store yields no candidates,
+    never a failure.
+    """
+    try:
+        pins = set(read_pins(root))
+        page = catalogue_page(
+            root,
+            scope=None,
+            cursor=None,
+            limit=WARM_FACADE_CANDIDATE_LIMIT,
+            include_archived=False,
+            include_temporary=False,
+            pinned_off_page=tuple(pins),
+            sort=CATALOGUE_SORT_ACTIVITY,
+        )
+    except Exception:  # noqa: BLE001 — a prewarm hint must never fail boot
+        logger.debug("desktop listed facade head unavailable", exc_info=True)
+        return ()
+    ids: list[str] = []
+    seen: set[str] = set()
+    for entry in page.entries:
+        sid = entry.id
+        if sid in seen or not SESSION_ID.fullmatch(sid):
+            continue
+        if entry.row.archived or entry.row.temporary:
+            continue
+        seen.add(sid)
+        ids.append(sid)
+    ordered = [sid for sid in ids if sid in pins] + [sid for sid in ids if sid not in pins]
+    return tuple(ordered[:WARM_FACADE_CANDIDATE_LIMIT])
+
+
 class DesktopSessions:
     """Bounded adapter cache; canonical identity lives in the session directory."""
 
@@ -12994,6 +13035,10 @@ class DesktopSessions:
         #: The sidebar head ids last listed, remembered while no desktop feed
         #: is attached (see :meth:`note_listed_sessions`).
         self._listed_ids: tuple[str, ...] = ()
+        #: Whether ``_listed_ids`` came from a COMPLETE head request. A partial
+        #: page remembered before the feed attaches must never replace a larger
+        #: remembered head.
+        self._listed_ids_complete: bool = True
         #: The single background prewarm queue task and its settle timer.
         self._prewarm_task: asyncio.Task[None] | None = None
         self._prewarm_timer: asyncio.TimerHandle | None = None
@@ -16274,7 +16319,7 @@ class DesktopSessions:
         self._prewarm_focus_ids.discard(session_id)
         self._prewarm_candidates = [sid for sid in self._prewarm_candidates if sid != session_id]
 
-    def note_listed_sessions(self, session_ids: Sequence[str]) -> None:
+    def note_listed_sessions(self, session_ids: Sequence[str], *, complete: bool = True) -> None:
         """Remember the sidebar head's local ids for a later prewarm.
 
         Called by the list route when no desktop feed is attached yet (a bare
@@ -16283,6 +16328,11 @@ class DesktopSessions:
         nobody has opened. :meth:`activate_listed_facade_prewarm` consumes the
         remembered ids the moment a desktop feed subscribes — whichever of the
         list or the feed arrives first, the head is warmed once both exist.
+
+        ``complete`` is False for a PARTIAL page (``limit`` below the bounded
+        head size, e.g. the ``?limit=1`` daemon attach probe): a partial page
+        is only a prefix, so it may fill an empty/smaller partial remembered
+        head but never replaces a larger or complete one.
         """
         if self._closed:
             return
@@ -16295,12 +16345,34 @@ class DesktopSessions:
             clean.append(raw)
             if len(clean) >= WARM_FACADE_CANDIDATE_LIMIT:
                 break
-        self._listed_ids = tuple(clean)
+        if complete:
+            self._listed_ids = tuple(clean)
+            self._listed_ids_complete = True
+        elif len(clean) > len(self._listed_ids) and (
+            not self._listed_ids or not self._listed_ids_complete
+        ):
+            # A partial page only fills an empty/short partial remembered head
+            # and never replaces a complete one; it stays marked partial.
+            self._listed_ids = tuple(clean)
+            self._listed_ids_complete = False
+
+    def seed_listed_facade_prewarm(self, session_ids: Sequence[str]) -> None:
+        """Arm the sidebar-head prewarm at boot from the store-derived ids.
+
+        :meth:`note_listed_sessions` sanitizes the ids, then
+        :meth:`activate_listed_facade_prewarm` queues them without waiting for
+        a list or event feed to arrive.
+        """
+        if self._closed or self.retiring_probe():
+            return
+        self.note_listed_sessions(session_ids)
+        self.activate_listed_facade_prewarm()
 
     def activate_listed_facade_prewarm(self) -> None:
         """Queue the remembered sidebar head now that a desktop feed exists."""
         listed = self._listed_ids
         self._listed_ids = ()
+        self._listed_ids_complete = True
         if listed:
             self.schedule_facade_prewarm(listed)
 
@@ -17648,6 +17720,7 @@ class DesktopSessions:
         self._prewarm_reasons.clear()
         self._cold_open_focus.clear()
         self._listed_ids = ()
+        self._listed_ids_complete = True
         self._warm_facades.clear()
         self._warm_priorities.clear()
         self._warm_focus_at.clear()

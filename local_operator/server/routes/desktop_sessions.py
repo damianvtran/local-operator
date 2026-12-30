@@ -127,6 +127,7 @@ from local_operator.server.utils.desktop_sessions import (
     CHILD_PAGE_LIMIT,
     FAILED_ADMISSION_STATUS,
     SUBSCRIBER_COUNT,
+    WARM_FACADE_CANDIDATE_LIMIT,
     DesktopSessionBridge,
     DesktopSessions,
     DraftAlreadyMaterialised,
@@ -144,6 +145,7 @@ from local_operator.server.utils.desktop_sessions import (
     SubagentChildUnavailable,
     TemporaryRefusal,
     facade_of,
+    listed_facade_head_ids,
     move_session,
     resolve_working_directory,
     temporary_deleted_refusal,
@@ -1886,23 +1888,57 @@ def _schedule_bridge_refresh_watch(bridge: Any) -> Awaitable[None] | None:
     return cast(Awaitable[None], bridge.refresh_watch())
 
 
-def host(request: Request) -> DesktopSessions:
-    pool = getattr(request.app.state, "desktop_sessions", None)
+def pool_for(app: Any) -> DesktopSessions:
+    """Return the app's desktop session pool, creating it on first need."""
+    pool = getattr(app.state, "desktop_sessions", None)
     if pool is None:
         from local_operator.server.desktop_idle_update import stopping
 
         pool = DesktopSessions(
-            request.app.state.config_manager.config_dir,
+            app.state.config_manager.config_dir,
             # The DAEMON's retirement, asked of app state rather than of the pool:
             # the pool is built lazily by the first request that needs it, and a
             # pool built after the announcement must refuse for the same reason
             # (and with the same 503) as one built before it.
-            retiring=lambda: bool(getattr(request.app.state, RETIRING_STATE_ATTR, False))
-            or stopping(request.app),
-            executors=getattr(request.app.state, "executors", None),
+            retiring=lambda: bool(getattr(app.state, RETIRING_STATE_ATTR, False)) or stopping(app),
+            executors=getattr(app.state, "executors", None),
         )
-        request.app.state.desktop_sessions = pool
+        app.state.desktop_sessions = pool
     return pool
+
+
+def host(request: Request) -> DesktopSessions:
+    return pool_for(request.app)
+
+
+async def arm_boot_listed_facade_prewarm(app: Any) -> int:
+    """Seed and arm the sidebar-head facade prewarm from the session store.
+
+    Called once from the app lifespan before the first request is served: the
+    candidates are derived read-only from the same catalogue listing the
+    sidebar list route reads (pinned local rows first, then the rest of the
+    local non-archived, non-temporary rows, bounded to
+    ``WARM_FACADE_CANDIDATE_LIMIT``), so nothing is written and a fresh
+    install (no sessions) creates no pool. The read runs off the loop on the
+    background lane; returns how many ids were armed. The
+    ``/v1/desktop/events`` activation remains the fallback.
+    """
+    try:
+        config_dir = app.state.config_manager.config_dir
+    except AttributeError:
+        return 0
+    try:
+        ids = await run_background(
+            getattr(app.state, "executors", None), listed_facade_head_ids, config_dir
+        )
+        if not ids:
+            return 0
+        pool = pool_for(app)
+        pool.seed_listed_facade_prewarm(list(ids))
+        return len(ids)
+    except Exception:  # noqa: BLE001 — a warm-up hint must never fail boot
+        logger.debug("boot listed facade prewarm unavailable", exc_info=True)
+        return 0
 
 
 #: ``request.state`` attribute carrying ONE request's owner-ACK budget for
@@ -3999,14 +4035,22 @@ async def list_sessions(
         # `is not None` would let a later bare API read warm and write cache
         # records): the remembered ids activate when the feed connects
         # (``GET /v1/desktop/events``). Whichever arrives first works.
+        # A page shorter than the bounded head (``?limit=1`` attach probe) is
+        # only a prefix: it warms its own row but never shrinks a larger
+        # remembered head before the desktop feed activates it.
+        complete_head = limit >= WARM_FACADE_CANDIDATE_LIMIT
         if engine is not None and bool(engine.subscribers):
             schedule_prewarm = getattr(pool, "schedule_facade_prewarm", None)
             if callable(schedule_prewarm) and candidates:
                 schedule_prewarm(candidates)
+            else:
+                remember_listed = getattr(pool, "note_listed_sessions", None)
+                if callable(remember_listed) and not candidates:
+                    remember_listed(candidates, complete=complete_head)
         else:
             remember_listed = getattr(pool, "note_listed_sessions", None)
-            if callable(remember_listed) and candidates:
-                remember_listed(candidates)
+            if callable(remember_listed):
+                remember_listed(candidates, complete=complete_head)
     return Response(content=encoded, media_type="application/json")
 
 
