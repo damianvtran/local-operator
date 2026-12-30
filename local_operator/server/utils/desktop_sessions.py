@@ -81,6 +81,7 @@ from local_operator.resume import (
 )
 from local_operator.server.models.desktop_sessions import AdmissionStatus, MoveReceipt
 from local_operator.server.retire import RETIRING_MESSAGE, DaemonRetiring
+from local_operator.server.serve_qos import prioritize_worker_thread
 from local_operator.server.utils.attention_coordinator import (
     AUTHORITATIVE_INTERVAL_S,
     AttentionCoordinator,
@@ -665,7 +666,9 @@ def _snapshot_pool() -> concurrent.futures.ThreadPoolExecutor:
     global _snapshot_executor
     if _snapshot_executor is None:
         _snapshot_executor = concurrent.futures.ThreadPoolExecutor(
-            max_workers=SNAPSHOT_BUILD_WORKERS, thread_name_prefix="lop-desktop-snapshot"
+            max_workers=SNAPSHOT_BUILD_WORKERS,
+            thread_name_prefix="lop-desktop-snapshot",
+            initializer=prioritize_worker_thread,
         )
     return _snapshot_executor
 
@@ -5843,15 +5846,14 @@ class DesktopSessionBridge:
 
         An UNSYNCHRONIZED facade has no roster rather than an empty one, and both
         the containment proof and the seed reply read through here so the two
-        cannot disagree about a bridge that is merely cold. Read once per call
-        rather than per row: ``frontend_state`` clones the roster, which costs
-        ~30 ms of a cold sidebar frame on a 22-job session.
+        cannot disagree about a bridge that is merely cold. Reads the canonical
+        frozen reference via :meth:`_canonical_state` rather than deep-copying
+        the roster through ``frontend_state``; all callers treat rows read-only.
         """
-        remote = self.remote
-        if remote is None:
+        if self.remote is None:
             return ()
         try:
-            return tuple(remote.frontend_state.jobs)
+            return tuple(getattr(self._canonical_state(), "jobs", ()) or ())
         except RuntimeError:
             # "frontend state has not synchronized" — a cold facade, not a fault.
             return ()
@@ -6159,24 +6161,45 @@ class DesktopSessionBridge:
         self._drop_counts_from_a_replaced_connection()
         watched_jobs = frozenset(self._trajectory_watches)
         raw_jobs = update.changes.get("jobs") if "jobs" in update.changes else None
-        is_large_rollover = (
+        raw_upserted = (
+            update.job_deltas.get("upserted") if isinstance(update.job_deltas, dict) else None
+        )
+        raw_usage = update.changes.get("usage_components")
+        is_large_jobs_rollover = (
             "jobs" in update.changes
             and not update.job_deltas
             and isinstance(raw_jobs, (list, tuple))
             and len(raw_jobs) > self._FRONTEND_OFFLOAD_JOB_THRESHOLD
         )
+        is_large_delta = (
+            (
+                isinstance(raw_upserted, (list, tuple))
+                and len(raw_upserted) > self._FRONTEND_OFFLOAD_JOB_THRESHOLD
+            )
+            or (
+                isinstance(raw_jobs, (list, tuple))
+                and len(raw_jobs) > self._FRONTEND_OFFLOAD_JOB_THRESHOLD
+            )
+            or (isinstance(raw_usage, (list, tuple)) and len(raw_usage) > 64)
+        )
+        off_loop = is_large_jobs_rollover or is_large_delta
         pending: (
             deque[tuple[FrontendUpdate, dict[str, Any], frozenset[str], Any, bool, str]] | None
         ) = getattr(self, "_frontend_pending", None)
         drain_task: asyncio.Task[None] | None = getattr(self, "_frontend_drain_task", None)
         has_queued = bool(pending) or (drain_task is not None and not drain_task.done())
-        if is_large_rollover or has_queued:
+        if off_loop or has_queued:
             try:
                 loop = asyncio.get_running_loop()
             except RuntimeError:
                 loop = None
             if loop is not None:
-                wire_capture = self._capture_wire_state() if is_large_rollover else None
+                # Capture full wire state ONLY for rollover updates that need
+                # the bounded snapshot, never for ``job_deltas`` offloads.
+                needs_wire_capture = is_large_jobs_rollover or (
+                    off_loop and "jobs" in update.changes and not update.job_deltas
+                )
+                wire_capture = self._capture_wire_state() if needs_wire_capture else None
                 if pending is None:
                     pending = deque()
                     self._frontend_pending = pending
@@ -6186,7 +6209,7 @@ class DesktopSessionBridge:
                         cold_fields,
                         watched_jobs,
                         wire_capture,
-                        is_large_rollover,
+                        off_loop,
                         self.epoch,
                     )
                 )
@@ -6241,12 +6264,29 @@ class DesktopSessionBridge:
             if watched(job_id)
         ]
         job_deltas = payload.get("job_deltas")
+        bounded_changed_jobs: list[Any] | None = None
+        same_job_rows = False
         if "jobs" in update.changes:
             if isinstance(job_deltas, dict) and job_deltas:
                 # Non-rollover update with ``job_deltas`` already present:
                 # never rebuild ``self.state()["snapshot"]`` on MainThread.
                 changed_jobs = payload["changes"].get("jobs")
+                upserted_rows = job_deltas.get("upserted")
                 if isinstance(changed_jobs, list) and changed_jobs:
+                    if isinstance(upserted_rows, list) and upserted_rows:
+                        raw_upserted_in = (
+                            update.job_deltas.get("upserted")
+                            if isinstance(update.job_deltas, dict)
+                            else None
+                        )
+                        same_job_rows = (
+                            changed_jobs is upserted_rows
+                            or update.changes.get("jobs") is raw_upserted_in
+                            or (
+                                len(changed_jobs) == len(upserted_rows)
+                                and changed_jobs == upserted_rows
+                            )
+                        )
                     roster_size = job_deltas.get("roster_size")
                     if not isinstance(roster_size, int) or roster_size < 1:
                         if self.remote is not None:
@@ -6255,6 +6295,11 @@ class DesktopSessionBridge:
                             roster_size = len(self.state()["snapshot"].get("jobs") or ())
                         roster_size = roster_size or len(changed_jobs)
                     bound_delta_rows_in_place(changed_jobs, roster_size=roster_size)
+                    bounded_changed_jobs = changed_jobs
+                    if same_job_rows and upserted_rows is not changed_jobs:
+                        job_deltas["upserted"] = [
+                            dict(row) if isinstance(row, dict) else row for row in changed_jobs
+                        ]
                 if "usage_components" in payload["changes"] and isinstance(
                     payload["changes"].get("usage_components"), list
                 ):
@@ -6285,9 +6330,9 @@ class DesktopSessionBridge:
         # A PER-ROW DELTA IS NOT RE-INFLATED. Bound the CHANGED ROWS instead,
         # with the same roster share the snapshot and the runtime use, so an
         # older runtime's unbounded rows still leave here bounded.
-        if isinstance(job_deltas, dict):
+        if isinstance(job_deltas, dict) and not same_job_rows:
             upserted = job_deltas.get("upserted")
-            if isinstance(upserted, list) and upserted:
+            if isinstance(upserted, list) and upserted and upserted is not bounded_changed_jobs:
                 # The producer sends the divisor as a scalar. When absent on an
                 # older runtime, read ``len(jobs)`` by reference instead of
                 # cloning and serializing ``self.state()["snapshot"]``.
@@ -7665,7 +7710,9 @@ class DesktopSessionBridge:
         try:
             from local_operator.mobile.attach_client import find_runtime_record
 
-            found, _pid = find_runtime_record(self.root, self.session_id, check_zombie=False)
+            found, _pid = find_runtime_record(
+                self.root, self.session_id, check_zombie=False, full_scan=False
+            )
             return bool(found is not None and getattr(found, "busy", False))
         except Exception:  # noqa: BLE001 — fallback hint must never fail history reads
             return False
@@ -7740,14 +7787,95 @@ class DesktopSessionBridge:
         receive ``journal_order_ready`` once the index lands.
         """
         remote = self.remote
-        if remote is not None and getattr(remote, "is_cold", False):
-            tail_live = await run_open_meta(self._executors, self._is_tail_live)
-        else:
-            tail_live = self._is_tail_live()
-        fork_at = time.monotonic() if open_timing is not None else 0.0
-        origin = await self._fork_metadata()
+        is_cold = remote is not None and getattr(remote, "is_cold", False)
+        tail_live_local = False if is_cold else self._is_tail_live()
+        fork_overridden = (
+            type(self)._fork_metadata is not DesktopSessionBridge._fork_metadata
+            or "_fork_metadata" in self.__dict__
+        )
+        session_dir = self.root / "sessions" / self.session_id
+        want_timing = open_timing is not None
+
+        def _probe_open_meta() -> tuple[
+            bool,
+            dict[str, float],
+            Any,
+            os.stat_result | None,
+            Any,
+            Any,
+            float,
+            float,
+        ]:
+            # Collapse all cold-open metadata probes (cold runtime busy check,
+            # fork instant, index header, companion stat, and transcript source
+            # stat) into ONE ``run_open_meta`` worker call so MainThread pays
+            # zero disk I/O and at most one thread-pool hop per open.
+            probed_tail_live = self._is_tail_live() if is_cold else tail_live_local
+            fork_t0 = time.monotonic() if want_timing else 0.0
+            probed_origin: dict[str, float] = {}
+            if not fork_overridden and self.remote_row is None:
+                instant = fork_instant(session_dir)
+                if instant is not None:
+                    probed_origin = {"forked_at": instant}
+            fork_elapsed = (time.monotonic() - fork_t0) if want_timing else 0.0
+
+            header_t0 = time.monotonic() if want_timing else 0.0
+            probed_head = index_read_model.header(self.root, self.session_id)
+            probed_companion: os.stat_result | None = None
+            if probed_head.state == "ready":
+                try:
+                    probed_companion = os.stat(probed_head.value.path)
+                except OSError:
+                    probed_companion = None
+            probed_observed_source: Any = None
+            probed_raw_source: Any = None
+            if probed_companion is None:
+                try:
+                    probed_observed_source = compression.observe_transcript_source(
+                        session_dir, plain_only=True
+                    )
+                except OSError:
+                    probed_observed_source = None
+                if not (
+                    probed_observed_source is not None
+                    and isinstance(probed_observed_source[1], os.stat_result)
+                ):
+                    try:
+                        probed_raw_source = compression.observe_transcript_source(
+                            session_dir, plain_only=False
+                        )
+                    except OSError:
+                        probed_raw_source = None
+            header_elapsed = (time.monotonic() - header_t0) if want_timing else 0.0
+            return (
+                probed_tail_live,
+                probed_origin,
+                probed_head,
+                probed_companion,
+                probed_observed_source,
+                probed_raw_source,
+                fork_elapsed,
+                header_elapsed,
+            )
+
+        (
+            tail_live,
+            origin,
+            head,
+            companion,
+            observed_source,
+            raw_source,
+            fork_elapsed,
+            header_elapsed,
+        ) = await run_open_meta(self._executors, _probe_open_meta)
+        if fork_overridden:
+            fork_at = time.monotonic() if open_timing is not None else 0.0
+            origin = await self._fork_metadata()
+            if open_timing is not None:
+                fork_elapsed = time.monotonic() - fork_at
         if open_timing is not None:
-            open_timing.fork_s = time.monotonic() - fork_at
+            open_timing.fork_s = fork_elapsed
+            open_timing.header_s = header_elapsed
         # Condensed reads bound the *whole* page. Reserve the added field and
         # its comma, not the two braces of a standalone object.
         budget = None
@@ -7789,15 +7917,9 @@ class DesktopSessionBridge:
         )
         cache_key: tuple[Any, ...] | None = None
         publication_signature: tuple[int, int, float] | None = None
-        header_at = time.monotonic() if open_timing is not None else 0.0
-        head = index_read_model.header(self.root, self.session_id)
         if head.state == "ready":
             pub = head.value
             publication_signature = pub.signature
-            try:
-                companion = os.stat(pub.path)
-            except OSError:
-                companion = None
             if companion is not None:
                 cache_key = request_key + (
                     pub.signature,
@@ -7810,8 +7932,6 @@ class DesktopSessionBridge:
                         companion.st_mtime_ns,
                     ),
                 )
-        if open_timing is not None:
-            open_timing.header_s = time.monotonic() - header_at
         # A STREAMING PAGE HAS A WITNESS TOO: the streamed fallback (and the
         # append-prefix bailout that lands there) used to be recomputed on
         # every open while the journal was unchanged and no companion was
@@ -7824,12 +7944,6 @@ class DesktopSessionBridge:
         streaming_key: tuple[Any, ...] | None = None
         stream_observed_stat: os.stat_result | None = None
         if cache_key is None:
-            try:
-                observed_source = compression.observe_transcript_source(
-                    self.root / "sessions" / self.session_id, plain_only=True
-                )
-            except OSError:
-                observed_source = None
             if observed_source is not None and isinstance(observed_source[1], os.stat_result):
                 source_name, observed_stat = observed_source
                 stream_observed_stat = observed_stat
@@ -7867,33 +7981,26 @@ class DesktopSessionBridge:
             # the page would be stored under -- its request arguments plus the
             # source witness -- so differing witnesses never merge.
             raw_witness: tuple[Any, ...] | None = None
-            if cache_key is None and streaming_key is None:
+            if cache_key is None and streaming_key is None and raw_source is not None:
                 # An archive-only session (no plain transcript.jsonl) has no
                 # streaming witness, but its archive can still be replaced:
                 # observe the resolved source (plain or archive) so two
                 # identical opens cannot coalesce ACROSS a replacement.
-                try:
-                    raw_source = compression.observe_transcript_source(
-                        self.root / "sessions" / self.session_id, plain_only=False
+                raw_name, raw_stat = raw_source
+                raw_witness = (
+                    raw_name,
+                    raw_stat.st_ino,
+                    raw_stat.st_size,
+                    raw_stat.st_mtime_ns,
+                    head.state,
+                )
+                if head.state == "stale":
+                    raw_stale_pub = head.value
+                    raw_witness = raw_witness + (
+                        raw_stale_pub.signature,
+                        raw_stale_pub.token_id,
+                        raw_stale_pub.identity,
                     )
-                except OSError:
-                    raw_source = None
-                if raw_source is not None:
-                    raw_name, raw_stat = raw_source
-                    raw_witness = (
-                        raw_name,
-                        raw_stat.st_ino,
-                        raw_stat.st_size,
-                        raw_stat.st_mtime_ns,
-                        head.state,
-                    )
-                    if head.state == "stale":
-                        raw_stale_pub = head.value
-                        raw_witness = raw_witness + (
-                            raw_stale_pub.signature,
-                            raw_stale_pub.token_id,
-                            raw_stale_pub.identity,
-                        )
             flight_key: tuple[Any, ...] = (
                 ("condensed-indexed", cache_key)
                 if cache_key is not None
@@ -18570,6 +18677,53 @@ class DesktopSessions:
         return await transcript_index.checkpoints_view(
             self.root, session_id, executors=self._executors
         )
+
+    async def order_only_admission(self, session_id: str) -> tuple[
+        SessionRow | None,
+        str,
+        int,
+        bool,
+        Literal["no-runtime", "owner-silent", "owner-leaving"] | None,
+    ]:
+        """Admit a lightweight ``order_only=1`` read without building a bridge.
+
+        Mirrors :meth:`checkpoints`'s door-equivalent admission (malformed/unknown
+        404, lapsed-draft 404, retiring 503, peer placement) while reading a
+        resident bridge's lightweight envelope metadata inside the pool module so
+        route handlers never reach ``pool.bridges`` directly.
+        """
+        if not SESSION_ID.fullmatch(session_id):
+            raise KeyError("Unknown session")
+        resolve_row = False
+        remote_row: SessionRow | None = None
+        epoch = "order-only"
+        seq = 0
+        cold = True
+        cold_reason: Literal["no-runtime", "owner-silent", "owner-leaving"] | None = "no-runtime"
+        async with self.lock:
+            draft = self._draft_for(session_id)
+            bridge = self.bridges.get(session_id)
+            if bridge is not None and draft is None and bridge.draft is not None:
+                if (
+                    session_id not in self._materialising
+                    and not (self.root / "sessions" / session_id / DESKTOP_MARKER_NAME).is_file()
+                ):
+                    raise KeyError("Unknown session")
+            if bridge is not None:
+                self.assert_admitting()
+                remote_row = bridge.remote_row
+                epoch = bridge.epoch
+                seq = bridge.sequence
+                cold = bridge.remote is None or bridge.remote.is_cold
+                cold_reason = "no-runtime" if cold else None
+            elif draft is not None:
+                self.assert_admitting()
+            else:
+                resolve_row = True
+        if resolve_row:
+            remote_row = await run_open_meta(self._executors, self._checkpoint_row, session_id)
+            self.assert_admitting()
+        return remote_row, epoch, seq, cold, cold_reason
 
     #: Short upper bound on resident watch RPCs so a wedged runtime cannot hold
     #: ``bridge.watch_lock`` or stall ``_resident_heartbeat`` across beats.

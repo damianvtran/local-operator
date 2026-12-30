@@ -3071,6 +3071,27 @@ def _reset_library_indexer_after_test() -> Iterator[None]:
 
 
 @pytest.fixture(autouse=True)
+def _reset_cloud_listing_cache_after_test() -> Iterator[None]:
+    """Close the process-wide CloudListingCache sync-bridge loop after each test.
+
+    ``CloudListingCache.list_sync()`` lazily starts a single daemon-thread
+    event loop (``cloud-listing-loop`` + its selector/self-pipe FDs). Tests
+    that reach ``cloud_listing_cache()`` indirectly (e.g. via ``remote_open``)
+    without explicitly resetting it would otherwise leave that thread and its
+    descriptors alive across the rest of the pytest worker.
+
+    Checks ``sys.modules`` lazily and suspends ``ci_test_cache`` recording so
+    tests that never imported ``cloud_facade`` pay nothing and record no
+    spurious dependency.
+    """
+    yield
+    mod: Any = sys.modules.get("local_operator.server.utils.cloud_facade")
+    if mod is not None and getattr(mod, "_CLOUD_CACHE", None) is not None:
+        with _suspend_test_cache_recording("local_operator.server.utils.cloud_facade"):
+            mod.reset_cloud_listing_cache_for_tests()
+
+
+@pytest.fixture(autouse=True)
 def _isolated_operator_caps() -> Iterator[None]:
     """The operator capability table is process-global (issue #1310).
 

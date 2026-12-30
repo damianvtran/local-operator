@@ -173,12 +173,12 @@ _TAIL_COST_BATCH_ITEMS: Final = 64
 #: whole-window strip does.
 _RAW_TAIL_LOOKBACK_ROWS: Final = 32
 #: Wall-clock budget for the append-prefix row-bound bailout's streaming read:
-#: unbounded on purpose. A wall-clock stop makes identical reads return
-#: different pages (entries / has_more / next_before_id vary with host speed);
-#: this route is instead bounded deterministically by the requested
-#: ``limit_turns`` run heads, BOF, or the snapshot scan bytes
-#: (``CONDENSED_SNAPSHOT_BUDGET_BYTES``).
-_APPEND_BOUND_STREAM_MAX_SECONDS: Final = math.inf
+#: finite cap (3x ``CONDENSED_SNAPSHOT_BUDGET_S`` = 250 ms) so unloaded runs
+#: and deterministic tests never trip it (staying bounded by ``limit_turns``,
+#: BOF, or ``CONDENSED_SNAPSHOT_BUDGET_BYTES``), while under extreme host
+#: contention it prevents multi-second stalls by returning a valid
+#: ``wall_budget_hit=True`` condensed page within ``<= 250 ms``.
+_APPEND_BOUND_STREAM_MAX_SECONDS: Final = 0.250
 #: Custom ``type:"message"`` cards whose adjacent ts-only re-append may be
 #: witnessed and skipped by :func:`_witness_adjacent_replay_hole`. Only the
 #: shape observed in the field (an inbound peer card persisted twice) is
@@ -1814,20 +1814,40 @@ def _suffix_appends_new_run(
     suffix_entries: Sequence[tuple[int, TranscriptEntry, int, int]],
     last_run: CondensedRunSummary,
     display_mode: str,
+    *,
+    allow_unsettled: bool = False,
 ) -> bool:
     """Whether ``suffix_entries`` append cleanly as new run(s) after ``last_run``.
 
     Guards keep the append-incremental path byte-identical to the full
-    re-projection: the suffix must open with a real user run boundary after a
-    closed, settled tail whose non-tail projection is unchanged; carry no
-    structural rewrite markers (compaction/prune); resolve its own tool calls
-    and attention markers so cross-boundary partition state cannot differ. Any
-    doubt answers False and the caller runs the ordinary rebuild.
+    re-projection: any leading silent custom/metadata rows (excluding
+    ``completion_attention``, ``supplement_v1``, ``tool_call_diff_binding_v1``,
+    and ``attention_started(opener="job_result")`` which could reach back into
+    ``last_run``) must be followed by a real user run boundary after a closed,
+    settled tail whose non-tail projection is unchanged; the suffix must carry
+    no structural rewrite markers (compaction/prune) and must resolve its own
+    tool calls and attention markers so cross-boundary partition state cannot
+    differ. Any doubt answers False and the caller runs the ordinary rebuild.
     """
     if not suffix_entries:
         return False
     entries = [entry for _seq, entry, _bstart, _bend in suffix_entries]
-    first = entries[0]
+    first_idx: int | None = None
+    for idx, entry in enumerate(entries):
+        if entry.type == "custom" and isinstance(entry.payload, Mapping):
+            ctype = entry.payload.get("custom_type")
+            if ctype in ("completion_attention", "supplement_v1", "tool_call_diff_binding_v1"):
+                return False
+            if ctype == "attention_started":
+                details = entry.payload.get("details")
+                if isinstance(details, Mapping) and details.get("opener") == "job_result":
+                    return False
+            continue
+        first_idx = idx
+        break
+    if first_idx is None:
+        return False
+    first = entries[first_idx]
     if first.type != "message" or not isinstance(first.payload, Mapping):
         return False
     if str(first.payload.get("role") or "") != "user":
@@ -1871,7 +1891,7 @@ def _suffix_appends_new_run(
                     started_tokens.add(token)
                 else:
                     completion_tokens.append(token)
-    if not started_tokens or not completion_tokens:
+    if not started_tokens or (not allow_unsettled and not completion_tokens):
         return False
     return all(token in started_tokens for token in completion_tokens)
 
@@ -2780,14 +2800,42 @@ def _assemble_indexed_page(
                         has_more = True
                         combined = combined[-limit_turns:]
                     runs = combined
+                elif (
+                    before_id is None
+                    and around_id is None
+                    and runs
+                    and runs[-1].settled
+                    and suffix_entries
+                    and all(
+                        e.type == "custom"
+                        and (
+                            not isinstance(e.payload, Mapping)
+                            or e.payload.get("custom_type") != "attention_started"
+                        )
+                        and durable_record_from_entry(
+                            _wire_entry_dict(e),
+                            supplements=supplements,
+                            diff_bindings=diff_bindings,
+                        )
+                        is None
+                        for _, e, _, _ in suffix_entries
+                    )
+                ):
+                    # Pure non-structural custom/metadata suffix (e.g. unanchored
+                    # completion_attention, disabled supplement/diff_binding) after
+                    # a settled tail leaves ``runs[-1]`` completely unchanged.
+                    pass
                 else:
                     # Bounded re-projection: merging the appended suffix into the
                     # last companion run decodes and re-condenses every row of
                     # that run (O(rows); seconds on a multi-thousand-row active
                     # run) even though a compact first-paint page (wire budget <=
                     # ``CONDENSED_SNAPSHOT_MAX_WIRE_BYTES``) only serves the
-                    # newest few hundred rows. Above the row bound on a snapshot
-                    # budget, bail out to the deterministic cold tail streaming
+                    # newest few hundred rows. When ``runs[-1]`` is already
+                    # settled and ``suffix_entries`` appends clean new run(s),
+                    # partition ONLY ``suffix_entries`` in O(suffix) instead of
+                    # bailing out to Path 3. Otherwise above the row bound on a
+                    # snapshot budget, bail out to the cold tail streaming
                     # fallback (Path 3) and let the flagged index refresh
                     # republish a fresh companion for the next open. Explicit
                     # history-budget reads (4 MiB wire) keep the inline
@@ -2797,79 +2845,108 @@ def _assemble_indexed_page(
                         and runs
                         and runs[-1].last_seq - runs[-1].first_seq + 1 > _APPEND_REPROJECT_MAX_ROWS
                     ):
-                        raise _AppendReprojectBoundFallback(
-                            "append re-projection run exceeds row bound"
-                        )
-                    # Re-project the last companion run together with the appended suffix.
-                    seed_entries: list[tuple[int, TranscriptEntry]] = []
-                    prefix_runs = runs[:-1] if runs else []
-                    older_exists = has_more or bool(prefix_runs)
-                    if runs:
-                        last_run = runs[-1]
-                        last_ranges = _fetch_seq_range_from_store(
-                            root,
-                            sid,
-                            resident_index,
-                            journal,
-                            last_run.first_seq,
-                            last_run.last_seq,
-                            covered_end=selection.covered_end,
-                            live_inode=live_inode,
-                            existing_ranges=node_ranges,
-                        )
-                        if len(last_ranges) < (last_run.last_seq - last_run.first_seq + 1):
-                            raise _CompanionMismatch("incomplete last-run ranges")
-                        node_ranges.update(last_ranges)
-                        last_loaded = _pread_entries_by_seq(
-                            journal, last_ranges, expected_inode=live_inode, file_size=live_size
-                        )
-                        seed_entries.extend(sorted(last_loaded.items(), key=lambda kv: kv[0]))
-                    seed_entries.extend((s, e) for s, e, _, _ in suffix_entries)
-                    merged_tail_runs = _partition_entries_into_runs(
-                        seed_entries,
-                        supplements=supplements,
-                        diff_bindings=diff_bindings,
-                        older_rows_exist=older_exists,
-                        live_tail=live,
-                        tail_at_eof=True,
-                    )
-                    combined = prefix_runs + merged_tail_runs
-                    if around_id is not None and target_seq is not None and combined:
-                        center_pos = 0
-                        for pos, run_c in enumerate(combined):
-                            if run_c.first_seq <= target_seq:
-                                center_pos = pos
-                            else:
-                                break
-                        half = max(0, (limit_turns - 1) // 2)
-                        start_pos = max(0, center_pos - half)
-                        end_pos = min(len(combined) - 1, start_pos + limit_turns - 1)
-                        start_pos = max(0, end_pos - limit_turns + 1)
-                        if start_pos > 0:
-                            has_more = True
-                        has_newer = end_pos < len(combined) - 1
-                        runs = combined[start_pos : end_pos + 1]
-                        for run_c in runs:
-                            segs_c = (
-                                run_c.segments_by_response
-                                if (
-                                    display_mode == "by-response"
-                                    and run_c.segments_by_response is not None
-                                )
-                                else run_c.segments_by_turn
+                        if (
+                            before_id is None
+                            and around_id is None
+                            and suffix_entries
+                            and _suffix_appends_new_run(
+                                suffix_entries,
+                                runs[-1],
+                                display_mode,
+                                allow_unsettled=not live,
                             )
-                            for seg_c in segs_c:
-                                if (
-                                    seg_c.first_seq is not None
-                                    and seg_c.last_seq is not None
-                                    and seg_c.first_seq <= target_seq <= seg_c.last_seq
-                                ):
-                                    pre_expand_ids.add(seg_c.id)
+                        ):
+                            new_runs = _partition_entries_into_runs(
+                                [(s_i, e_i) for s_i, e_i, _bstart, _bend in suffix_entries],
+                                supplements=supplements,
+                                diff_bindings=diff_bindings,
+                                older_rows_exist=True,
+                                live_tail=live,
+                                tail_at_eof=True,
+                            )
+                            combined = list(runs) + new_runs
+                            if len(combined) > limit_turns:
+                                has_more = True
+                                combined = combined[-limit_turns:]
+                            runs = combined
+                        else:
+                            raise _AppendReprojectBoundFallback(
+                                "append re-projection run exceeds row bound"
+                            )
                     else:
-                        if len(combined) > limit_turns:
-                            has_more = True
-                            combined = combined[-limit_turns:]
-                        runs = combined
+                        # Re-project the last companion run together with the appended suffix.
+                        seed_entries: list[tuple[int, TranscriptEntry]] = []
+                        prefix_runs = runs[:-1] if runs else []
+                        older_exists = has_more or bool(prefix_runs)
+                        if runs:
+                            last_run = runs[-1]
+                            last_ranges = _fetch_seq_range_from_store(
+                                root,
+                                sid,
+                                resident_index,
+                                journal,
+                                last_run.first_seq,
+                                last_run.last_seq,
+                                covered_end=selection.covered_end,
+                                live_inode=live_inode,
+                                existing_ranges=node_ranges,
+                            )
+                            if len(last_ranges) < (last_run.last_seq - last_run.first_seq + 1):
+                                raise _CompanionMismatch("incomplete last-run ranges")
+                            node_ranges.update(last_ranges)
+                            last_loaded = _pread_entries_by_seq(
+                                journal,
+                                last_ranges,
+                                expected_inode=live_inode,
+                                file_size=live_size,
+                            )
+                            seed_entries.extend(sorted(last_loaded.items(), key=lambda kv: kv[0]))
+                        seed_entries.extend((s, e) for s, e, _, _ in suffix_entries)
+                        merged_tail_runs = _partition_entries_into_runs(
+                            seed_entries,
+                            supplements=supplements,
+                            diff_bindings=diff_bindings,
+                            older_rows_exist=older_exists,
+                            live_tail=live,
+                            tail_at_eof=True,
+                        )
+                        combined = prefix_runs + merged_tail_runs
+                        if around_id is not None and target_seq is not None and combined:
+                            center_pos = 0
+                            for pos, run_c in enumerate(combined):
+                                if run_c.first_seq <= target_seq:
+                                    center_pos = pos
+                                else:
+                                    break
+                            half = max(0, (limit_turns - 1) // 2)
+                            start_pos = max(0, center_pos - half)
+                            end_pos = min(len(combined) - 1, start_pos + limit_turns - 1)
+                            start_pos = max(0, end_pos - limit_turns + 1)
+                            if start_pos > 0:
+                                has_more = True
+                            has_newer = end_pos < len(combined) - 1
+                            runs = combined[start_pos : end_pos + 1]
+                            for run_c in runs:
+                                segs_c = (
+                                    run_c.segments_by_response
+                                    if (
+                                        display_mode == "by-response"
+                                        and run_c.segments_by_response is not None
+                                    )
+                                    else run_c.segments_by_turn
+                                )
+                                for seg_c in segs_c:
+                                    if (
+                                        seg_c.first_seq is not None
+                                        and seg_c.last_seq is not None
+                                        and seg_c.first_seq <= target_seq <= seg_c.last_seq
+                                    ):
+                                        pre_expand_ids.add(seg_c.id)
+                        else:
+                            if len(combined) > limit_turns:
+                                has_more = True
+                                combined = combined[-limit_turns:]
+                            runs = combined
 
     # Empty journal / zero paintable runs before cursor.
     if not runs:
@@ -3705,6 +3782,7 @@ def _bounded_raw_tail_snapshot(
     floor_offset: int = 0,
     require_structural: bool = False,
     deadline: float | None = None,
+    live: bool = True,
 ) -> CondensedPageResult | None:
     """First-paint page for a live raw (unsettled) tail, bounded by the WIRE budget.
 
@@ -3764,6 +3842,7 @@ def _bounded_raw_tail_snapshot(
     rows_rev: list[TranscriptEntry] = []
     visible_est = 0
     saw_structural = False
+    saw_attention_started = False
     # First definitive attempt once the visible rows seen could plausibly fill
     # the wire budget; if that attempt still fits, the next needs another
     # quarter-budget of visible rows.
@@ -3857,6 +3936,16 @@ def _bounded_raw_tail_snapshot(
                         done = True
                         break
                 continue
+            if entry.type == "custom" and isinstance(entry.payload, Mapping):
+                ctype = entry.payload.get("custom_type")
+                if ctype == "completion_attention":
+                    if not live:
+                        # A completion marker in the newest run may settle it when
+                        # ``live=False``; decline immediately so the generic walker
+                        # projects collapsed segments with exact settled parity.
+                        return None
+                elif ctype == "attention_started":
+                    saw_attention_started = True
             if entry.type == "compaction" or (
                 entry.type == "message"
                 and isinstance(entry.payload, Mapping)
@@ -3907,6 +3996,13 @@ def _bounded_raw_tail_snapshot(
         # Let the generic walker shape the canonical wall-truncated page (it
         # sets ``wall_budget_hit`` and ``has_more`` the same way it always has).
         return None
+    if not live and not saw_attention_started:
+        # When ``live=False``, an ``attention_started`` with zero newer
+        # ``completion_attention`` markers proves ``last_start_seq >= 0`` and
+        # ``last_marker_seq < last_start_seq`` in ``_partition_entries_into_runs``
+        # (guaranteed ``tail_settled=False`` regardless of older unscanned rows).
+        # Without that witness, decline to the generic walker for exact parity.
+        return None
     if require_structural and not saw_structural:
         return None
     if saturated:
@@ -3935,6 +4031,353 @@ def _bounded_raw_tail_snapshot(
     ):
         return _result(fit, has_more=False)
     return None
+
+
+def _project_streaming_runs(
+    runs: Sequence[CondensedRunSummary],
+    raw_by_seq: Mapping[int, TranscriptEntry],
+    *,
+    display_mode: str,
+    hide_cross_session: bool,
+    tail_at_eof: bool,
+    has_more: bool,
+    supplements: bool,
+    diff_bindings: bool,
+    local_target_seq: int | None,
+) -> tuple[list[tuple[int | None, TranscriptEntry]], list[tuple[int, int, dict[str, Any]]]]:
+    """Project streaming ``runs`` into chronological visible entries and collapsed segments."""
+    visible_raw_pairs: list[tuple[int | None, TranscriptEntry]] = []
+    collapsed_with_seqs: list[tuple[int, int, dict[str, Any]]] = []
+    seen_seqs: set[int] = set()
+
+    for r_idx, run in enumerate(runs):
+        active_run = run
+        if (
+            hide_cross_session
+            and run.settled
+            and _run_needs_hide_cross_reprojection(run, display_mode)
+        ):
+            run_entries = [
+                (s, raw_by_seq[s])
+                for s in range(run.first_seq, run.last_seq + 1)
+                if s in raw_by_seq
+            ]
+            reproj = _reproject_run_hide_cross(
+                run_entries,
+                settled=True,
+                is_tail_run=(r_idx == len(runs) - 1 and tail_at_eof),
+                older_rows_exist=has_more or r_idx > 0,
+                supplements=supplements,
+                diff_bindings=diff_bindings,
+            )
+            if reproj is None:
+                continue
+            active_run = reproj
+
+        if not active_run.settled:
+            for s in range(active_run.first_seq, active_run.last_seq + 1):
+                entry = raw_by_seq.get(s)
+                if entry is None or s in seen_seqs:
+                    continue
+                if hide_cross_session:
+                    rec = durable_record_from_entry(
+                        _wire_entry_dict(entry),
+                        seq=s,
+                        supplements=supplements,
+                        diff_bindings=diff_bindings,
+                    )
+                    if rec is not None and is_cross_session_record(rec):
+                        continue
+                seen_seqs.add(s)
+                visible_raw_pairs.append((s, entry))
+            continue
+
+        cross_vis = set(active_run.cross_session_visible_seqs) if hide_cross_session else set()
+        vis_seqs = set(active_run.visible_seqs_by_turn)
+        if display_mode == "by-response":
+            vis_seqs.update(active_run.narration_seqs)
+        vis_seqs -= cross_vis
+
+        segs = (
+            active_run.segments_by_response
+            if (display_mode == "by-response" and active_run.segments_by_response is not None)
+            else active_run.segments_by_turn
+        )
+        already_reprojected = active_run is not run
+        for seg in segs:
+            if (
+                local_target_seq is not None
+                and seg.first_seq is not None
+                and seg.last_seq is not None
+                and seg.first_seq <= local_target_seq <= seg.last_seq
+            ):
+                for s in range(seg.first_seq, seg.last_seq + 1):
+                    entry_s = raw_by_seq.get(s)
+                    if entry_s is None:
+                        continue
+                    if hide_cross_session:
+                        rec_s = durable_record_from_entry(
+                            _wire_entry_dict(entry_s),
+                            seq=s,
+                            supplements=supplements,
+                            diff_bindings=diff_bindings,
+                        )
+                        if rec_s is not None and is_cross_session_record(rec_s):
+                            continue
+                    vis_seqs.add(s)
+                continue
+            wire_seg = _segment_to_wire(
+                seg,
+                raw_by_seq,
+                hide_cross_session=hide_cross_session and not already_reprojected,
+                include_seqs=False,
+            )
+            if wire_seg is not None:
+                seg_first = seg.first_seq if seg.first_seq is not None else active_run.first_seq
+                seg_last = seg.last_seq if seg.last_seq is not None else seg_first
+                collapsed_with_seqs.append((seg_first, seg_last, wire_seg))
+
+        for s in sorted(vis_seqs):
+            entry = raw_by_seq.get(s)
+            if entry is None or s in seen_seqs:
+                continue
+            seen_seqs.add(s)
+            visible_raw_pairs.append((s, entry))
+
+    visible_raw_pairs.sort(key=lambda pair: pair[0] if pair[0] is not None else -1)
+    return visible_raw_pairs, collapsed_with_seqs
+
+
+def _preceding_line_closes_older_run(
+    lines: Sequence[bytes],
+    after_idx: int,
+    *,
+    hide_cross_session: bool,
+) -> bool:
+    """Whether the next non-silent older line in ``lines`` proves the prior run closed."""
+    if hide_cross_session:
+        return False
+    idx = after_idx + 1
+    while idx < len(lines):
+        raw = lines[idx]
+        idx += 1
+        if not raw.strip() or _can_head_skip_cold_line(raw):
+            continue
+        prev = TranscriptEntry.from_json(raw.decode("utf-8", errors="replace"))
+        if prev is None:
+            return False
+        payload = prev.payload
+        if prev.type == "custom" and isinstance(payload, Mapping):
+            ctype = payload.get("custom_type")
+            if ctype == "completion_attention":
+                details = payload.get("details")
+                return (
+                    isinstance(details, Mapping)
+                    and isinstance(details.get("anchor"), str)
+                    and details.get("kind") in ("closed", "retired", "error", "interrupted")
+                )
+            return False
+        if prev.type == "message" and isinstance(payload, Mapping):
+            role = payload.get("role")
+            if (
+                role == "assistant"
+                and not payload.get("tool_calls")
+                and not payload.get("streaming")
+            ):
+                rec = durable_record_from_entry(_wire_entry_dict(prev))
+                return (
+                    rec is not None
+                    and rec.kind == "assistant"
+                    and paints_something(rec)
+                    and not rec.streaming
+                    and not rec.calls_tools
+                    and not is_statement_row(rec)
+                )
+            if role == "tool" and payload.get("tool_name") == "no_reply":
+                rec = durable_record_from_entry(_wire_entry_dict(prev))
+                return rec is not None and is_quiet_turn_close(rec)
+        return False
+    return False
+
+
+def _try_streaming_early_wire_stop(
+    candidate_entries: Sequence[TranscriptEntry],
+    *,
+    older_run_closed_before_head: bool,
+    tail_at_eof: bool,
+    live: bool,
+    display_mode: str,
+    hide_cross_session: bool,
+    session_id: str | None,
+    journal_order: bool,
+    supplements: bool,
+    diff_bindings: bool,
+    inline_ui: bool,
+    inline_ui_provider_login: bool,
+    inline_ui_image_grid: bool,
+    wire_budget: int,
+    limit_clamped: int,
+) -> _BoundedCondensedPage | None:
+    """Return a byte-identical bounded page if ``candidate_entries`` already fills ``wire_budget``.
+
+    Prevents the generic backward walker from parsing up to 12 full runs (8 MiB)
+    only for :func:`_bound_condensed_page` to discard older turns. Every guard
+    below verifies exact byte-identity with walking all remaining older runs:
+    - All ``tool_call_id``s and ``attention`` settlement tokens are self-contained
+      within ``candidate_entries`` (no older prefix can flip ``tail_settled`` or
+      tool metadata).
+    - No leading ``attention_started(opener="job_result")`` reaches back into
+      unscanned rows.
+    - The cut leaves at least 128 B of headroom in ``wire_budget`` so a longer
+      unscanned ``item_id`` (up to 128 chars) cannot shift ``next_before_id``'s
+      base-wire reservation and drop an extra item.
+    - Kept items + blocking dropped item cannot be perturbed even if
+      ``candidate_entries``'s opening user row were a mid-run steer of an
+      unclosed older run (proven via prior-run closure, unsettled tail-only cut,
+      or cut strictly inside ``runs[1:]``).
+    """
+    if not candidate_entries:
+        return None
+    for leading in candidate_entries:
+        if leading.type != "custom":
+            break
+        if (
+            isinstance(leading.payload, Mapping)
+            and leading.payload.get("custom_type") == "attention_started"
+        ):
+            details = leading.payload.get("details")
+            if isinstance(details, Mapping) and details.get("opener") == "job_result":
+                return None
+
+    declared_call_ids: set[str] = set()
+    started_tokens: set[str] = set()
+    completion_tokens: list[str] = []
+    for entry in candidate_entries:
+        payload = entry.payload
+        if not isinstance(payload, Mapping):
+            continue
+        if entry.type == "message":
+            role = str(payload.get("role") or "")
+            if role == "assistant":
+                tcs = payload.get("tool_calls")
+                if isinstance(tcs, list):
+                    for tc in tcs:
+                        if isinstance(tc, Mapping) and isinstance(tc.get("id"), str):
+                            declared_call_ids.add(tc["id"])
+            elif role == "tool":
+                call_id = payload.get("tool_call_id")
+                if not isinstance(call_id, str) or call_id not in declared_call_ids:
+                    return None
+        elif entry.type == "custom":
+            ctype = payload.get("custom_type")
+            if ctype in ("attention_started", "completion_attention"):
+                details = payload.get("details")
+                token = str(details.get("token", "")) if isinstance(details, Mapping) else ""
+                if ctype == "attention_started":
+                    started_tokens.add(token)
+                else:
+                    completion_tokens.append(token)
+    if tail_at_eof and not live:
+        if not started_tokens or not all(tok in started_tokens for tok in completion_tokens):
+            return None
+
+    entries_with_seq = [(idx, e) for idx, e in enumerate(candidate_entries)]
+    raw_by_seq = {idx: e for idx, e in entries_with_seq}
+    cand_runs = _partition_entries_into_runs(
+        entries_with_seq,
+        supplements=supplements,
+        diff_bindings=diff_bindings,
+        older_rows_exist=True,
+        live_tail=live,
+        tail_at_eof=tail_at_eof,
+    )
+    if not cand_runs or len(cand_runs) > limit_clamped:
+        return None
+
+    visible_raw_pairs, collapsed_with_seqs = _project_streaming_runs(
+        cand_runs,
+        raw_by_seq,
+        display_mode=display_mode,
+        hide_cross_session=hide_cross_session,
+        tail_at_eof=tail_at_eof,
+        has_more=True,
+        supplements=supplements,
+        diff_bindings=diff_bindings,
+        local_target_seq=None,
+    )
+    binding_view = session_id if diff_bindings and session_id else None
+    strip_memo = StripMemo(supplements=supplements, diff_bindings=binding_view)
+    entries, surviving_raw, entry_seqs = _strip_and_clip_entries(
+        visible_raw_pairs,
+        session_id=session_id,
+        memo=strip_memo,
+        journal_order=False,
+        clip_reason="open_frame_cap",
+    )
+    bounded = _bound_condensed_page(
+        memo=strip_memo,
+        entries=entries,
+        raw_entries=surviving_raw,
+        entry_seqs=entry_seqs,
+        collapsed_with_seqs=collapsed_with_seqs,
+        max_wire_bytes=wire_budget,
+        around_id=None,
+        target_seq=None,
+        condensed_state="streaming",
+        journal_order=journal_order,
+        include_ordinals=False,
+        journal_generation=None,
+        requested_ordinals=None,
+        missing_ids=None,
+        inline_ui=inline_ui,
+        inline_ui_provider_login=inline_ui_provider_login,
+        inline_ui_image_grid=inline_ui_image_grid,
+    )
+    if not bounded.capped_older or bounded.earliest_item_id is None:
+        return None
+
+    # Verify cut stability against a 128-byte longer ``max_id_wire_len`` in
+    # unscanned older runs so ``base_bytes`` cannot drop an additional item.
+    bounded_tight = _bound_condensed_page(
+        memo=strip_memo,
+        entries=entries,
+        raw_entries=surviving_raw,
+        entry_seqs=entry_seqs,
+        collapsed_with_seqs=collapsed_with_seqs,
+        max_wire_bytes=max(1, wire_budget - 128),
+        around_id=None,
+        target_seq=None,
+        condensed_state="streaming",
+        journal_order=journal_order,
+        include_ordinals=False,
+        journal_generation=None,
+        requested_ordinals=None,
+        missing_ids=None,
+        inline_ui=inline_ui,
+        inline_ui_provider_login=inline_ui_provider_login,
+        inline_ui_image_grid=inline_ui_image_grid,
+    )
+    if not bounded_tight.capped_older or bounded_tight.earliest_item_id != bounded.earliest_item_id:
+        return None
+
+    item_seq_by_id: dict[str, int] = {}
+    for s_vis, e_vis in visible_raw_pairs:
+        if s_vis is not None:
+            item_seq_by_id[e_vis.id] = s_vis
+    for sf, _sl, wseg in collapsed_with_seqs:
+        item_seq_by_id[str(wseg["span_start_id"])] = sf
+    kept_min_seq = item_seq_by_id.get(bounded.earliest_item_id)
+    if kept_min_seq is None:
+        return None
+
+    safe_boundary = (
+        older_run_closed_before_head
+        or ((not cand_runs[-1].settled) and kept_min_seq > cand_runs[-1].first_seq)
+        or (len(cand_runs) >= 2 and kept_min_seq > cand_runs[1].first_seq)
+    )
+    if not safe_boundary:
+        return None
+    return bounded
 
 
 def read_condensed_tail_streaming(
@@ -4078,17 +4521,18 @@ def read_condensed_tail_streaming(
             scan_end = located[0]
             tail_at_eof = False
 
-        # BOUNDED RAW LIVE-TAIL FAST PATH: a live, unsettled tail page whose
-        # newest run alone saturates the compact snapshot budget is served in
-        # one backward pass bounded by the WIRE budget instead of collecting
-        # and projecting whole runs the final page throws away. ``None`` means
-        # the generic walker below owns this read (multi-run page, short tail,
-        # settled tail, anchored/before_id page, archive, or wider budget).
+        # BOUNDED RAW TAIL FAST PATH: a tail page whose newest run is proven
+        # unsettled (``live=True`` OR ``live=False`` with an ``attention_started``
+        # and zero newer ``completion_attention`` markers) and alone saturates
+        # the compact snapshot budget is served in one backward pass bounded by
+        # the WIRE budget instead of collecting and projecting whole runs the
+        # final page throws away. ``None`` means the generic walker below owns
+        # this read (settled tail, multi-run page, short tail, anchored/before_id
+        # page, archive, or wider budget).
         if (
             before_id is None
             and around_id is None
             and tail_at_eof
-            and live
             and not hide_cross_session
             and source_is_plain
             and wire_budget <= CONDENSED_SNAPSHOT_MAX_WIRE_BYTES
@@ -4107,6 +4551,7 @@ def read_condensed_tail_streaming(
                 inline_ui_provider_login=inline_ui_provider_login,
                 inline_ui_image_grid=inline_ui_image_grid,
                 deadline=deadline,
+                live=live,
             )
             if fast is not None:
                 end_stat = os.fstat(handle.fileno())
@@ -4135,6 +4580,11 @@ def read_condensed_tail_streaming(
         wall_budget_hit = False
         bytes_scanned = 0
         stop_walk = False
+        early_stop_bounded: _BoundedCondensedPage | None = None
+        settled_wire_est = 0
+        raw_wire_est = 0
+        next_settled_check = wire_budget
+        next_raw_check = wire_budget
 
         if scan_end > 0:
             for chunk_start, lines in _iter_complete_lines_backward(
@@ -4165,9 +4615,27 @@ def read_condensed_tail_streaming(
                             break
                         continue
                     backward_rev.append(entry)
+                    if around_id is None:
+                        est_row = min(raw_len, OPEN_FRAME_MAX_BYTES)
+                        raw_wire_est += est_row
+                        if entry.type == "message" and isinstance(entry.payload, Mapping):
+                            role = entry.payload.get("role")
+                            if (
+                                role == "user"
+                                or (role == "assistant" and not entry.payload.get("tool_calls"))
+                                or (
+                                    role == "assistant"
+                                    and display_mode == "by-response"
+                                    and entry.payload.get("content")
+                                )
+                            ):
+                                settled_wire_est += est_row
+                        elif entry.type not in ("custom", "prune"):
+                            settled_wire_est += est_row
                     starts_run, _, _ = _is_run_boundary_entry(entry)
                     if starts_run:
                         run_heads_seen += 1
+                        settled_wire_est += 1024
                         if run_heads_seen >= target_back_runs:
                             stop_walk = True
                             stop_line_idx = line_idx
@@ -4193,6 +4661,73 @@ def read_condensed_tail_streaming(
                                         backward_rev.append(peek_entry)
                                         stop_line_idx = peek_idx
                             break
+                        if around_id is None and (
+                            settled_wire_est >= next_settled_check
+                            or (run_heads_seen == 1 and raw_wire_est >= next_raw_check)
+                        ):
+                            # Peek an optional immediately preceding ``attention_started``
+                            # without mutating ``backward_rev`` so declining keeps the
+                            # walk state untouched.
+                            cand_tail_idx = line_idx
+                            peek_entry_opt: TranscriptEntry | None = None
+                            peek_idx = line_idx + 1
+                            while peek_idx < len(lines) and not lines[peek_idx].strip():
+                                peek_idx += 1
+                            if peek_idx < len(lines):
+                                peek_raw = lines[peek_idx]
+                                if b'"attention_started"' in peek_raw[: ti._ROW_HEAD_BYTES]:
+                                    maybe_att = TranscriptEntry.from_json(
+                                        peek_raw.decode("utf-8", errors="replace")
+                                    )
+                                    if (
+                                        maybe_att is not None
+                                        and maybe_att.type == "custom"
+                                        and isinstance(maybe_att.payload, Mapping)
+                                        and maybe_att.payload.get("custom_type")
+                                        == "attention_started"
+                                    ):
+                                        peek_entry_opt = maybe_att
+                                        cand_tail_idx = peek_idx
+                            cand_entries = list(reversed(backward_rev))
+                            if peek_entry_opt is not None:
+                                cand_entries.insert(0, peek_entry_opt)
+                            has_older_lines = chunk_start > 0 or any(
+                                ln.strip() for ln in lines[cand_tail_idx + 1 :]
+                            )
+                            early_bounded = (
+                                _try_streaming_early_wire_stop(
+                                    cand_entries,
+                                    older_run_closed_before_head=_preceding_line_closes_older_run(
+                                        lines,
+                                        cand_tail_idx,
+                                        hide_cross_session=hide_cross_session,
+                                    ),
+                                    tail_at_eof=tail_at_eof,
+                                    live=live,
+                                    display_mode=display_mode,
+                                    hide_cross_session=hide_cross_session,
+                                    session_id=session_id,
+                                    journal_order=journal_order,
+                                    supplements=supplements,
+                                    diff_bindings=diff_bindings,
+                                    inline_ui=inline_ui,
+                                    inline_ui_provider_login=inline_ui_provider_login,
+                                    inline_ui_image_grid=inline_ui_image_grid,
+                                    wire_budget=wire_budget,
+                                    limit_clamped=limit_clamped,
+                                )
+                                if has_older_lines
+                                else None
+                            )
+                            if early_bounded is not None:
+                                early_stop_bounded = early_bounded
+                                stop_walk = True
+                                stop_line_idx = cand_tail_idx
+                                break
+                            if settled_wire_est >= next_settled_check:
+                                next_settled_check = settled_wire_est + max(4096, wire_budget // 4)
+                            if run_heads_seen == 1 and raw_wire_est >= next_raw_check:
+                                next_raw_check = raw_wire_est + max(4096, wire_budget // 4)
                     if raw_len > 65536 and time.monotonic() >= deadline:
                         hit_budget = True
                         wall_budget_hit = True
@@ -4224,6 +4759,25 @@ def read_condensed_tail_streaming(
         if compression.journal_file_stamp(st) != compression.journal_file_stamp(end_stat):
             source_sig = None
         archive_generation = proof[0].for_descriptor(end_stat) if source_sig and proof else None
+
+    if early_stop_bounded is not None:
+        return CondensedPageResult(
+            entries=early_stop_bounded.entries,
+            collapsed_segments=early_stop_bounded.collapsed_segments,
+            has_more=True,
+            cursor_missing=False,
+            has_newer=None,
+            next_before_id=early_stop_bounded.earliest_item_id,
+            condensed_state="streaming",
+            journal_generation=None,
+            journal_order_state="building" if journal_order else None,
+            inline_ui=early_stop_bounded.inline_ui,
+            needs_index_refresh=True,
+            source_signature=source_sig,
+            source_is_plain=source_is_plain,
+            archive_generation=archive_generation,
+            wall_budget_hit=False,
+        )
 
     backward_rev.reverse()
     all_entries = backward_rev + forward_entries
@@ -4283,105 +4837,17 @@ def read_condensed_tail_streaming(
     if around_id is not None:
         local_target_seq = next((s for s, e in entries_with_seq if e.id == around_id), None)
 
-    visible_raw_pairs: list[tuple[int | None, TranscriptEntry]] = []
-    collapsed_with_seqs: list[tuple[int, int, dict[str, Any]]] = []
-    seen_seqs: set[int] = set()
-
-    for r_idx, run in enumerate(runs):
-        active_run = run
-        if (
-            hide_cross_session
-            and run.settled
-            and _run_needs_hide_cross_reprojection(run, display_mode)
-        ):
-            run_entries = [
-                (s, raw_by_seq[s])
-                for s in range(run.first_seq, run.last_seq + 1)
-                if s in raw_by_seq
-            ]
-            reproj = _reproject_run_hide_cross(
-                run_entries,
-                settled=True,
-                is_tail_run=(r_idx == len(runs) - 1 and tail_at_eof),
-                older_rows_exist=has_more or r_idx > 0,
-                supplements=supplements,
-                diff_bindings=diff_bindings,
-            )
-            if reproj is None:
-                continue
-            active_run = reproj
-
-        if not active_run.settled:
-            for s in range(active_run.first_seq, active_run.last_seq + 1):
-                entry = raw_by_seq.get(s)
-                if entry is None or s in seen_seqs:
-                    continue
-                if hide_cross_session:
-                    rec = durable_record_from_entry(
-                        _wire_entry_dict(entry),
-                        seq=s,
-                        supplements=supplements,
-                        diff_bindings=diff_bindings,
-                    )
-                    if rec is not None and is_cross_session_record(rec):
-                        continue
-                seen_seqs.add(s)
-                visible_raw_pairs.append((s, entry))
-            continue
-
-        cross_vis = set(active_run.cross_session_visible_seqs) if hide_cross_session else set()
-        vis_seqs = set(active_run.visible_seqs_by_turn)
-        if display_mode == "by-response":
-            vis_seqs.update(active_run.narration_seqs)
-        vis_seqs -= cross_vis
-
-        segs = (
-            active_run.segments_by_response
-            if (display_mode == "by-response" and active_run.segments_by_response is not None)
-            else active_run.segments_by_turn
-        )
-        already_reprojected = active_run is not run
-        for seg in segs:
-            if (
-                local_target_seq is not None
-                and seg.first_seq is not None
-                and seg.last_seq is not None
-                and seg.first_seq <= local_target_seq <= seg.last_seq
-            ):
-                for s in range(seg.first_seq, seg.last_seq + 1):
-                    entry_s = raw_by_seq.get(s)
-                    if entry_s is None:
-                        continue
-                    if hide_cross_session:
-                        rec_s = durable_record_from_entry(
-                            _wire_entry_dict(entry_s),
-                            seq=s,
-                            supplements=supplements,
-                            diff_bindings=diff_bindings,
-                        )
-                        if rec_s is not None and is_cross_session_record(rec_s):
-                            continue
-                    vis_seqs.add(s)
-                continue
-            wire_seg = _segment_to_wire(
-                seg,
-                raw_by_seq,
-                hide_cross_session=hide_cross_session and not already_reprojected,
-                include_seqs=False,
-            )
-            if wire_seg is not None:
-                seg_first = seg.first_seq if seg.first_seq is not None else active_run.first_seq
-                seg_last = seg.last_seq if seg.last_seq is not None else seg_first
-                collapsed_with_seqs.append((seg_first, seg_last, wire_seg))
-
-        for s in sorted(vis_seqs):
-            entry = raw_by_seq.get(s)
-            if entry is None or s in seen_seqs:
-                continue
-            seen_seqs.add(s)
-            visible_raw_pairs.append((s, entry))
-
-    visible_raw_pairs.sort(key=lambda pair: pair[0] if pair[0] is not None else -1)
+    visible_raw_pairs, collapsed_with_seqs = _project_streaming_runs(
+        runs,
+        raw_by_seq,
+        display_mode=display_mode,
+        hide_cross_session=hide_cross_session,
+        tail_at_eof=tail_at_eof,
+        has_more=has_more,
+        supplements=supplements,
+        diff_bindings=diff_bindings,
+        local_target_seq=local_target_seq,
+    )
     full_visible_raw_pairs = visible_raw_pairs
     full_collapsed_with_seqs = collapsed_with_seqs
     active_visible = full_visible_raw_pairs
@@ -4693,10 +5159,11 @@ def read_condensed_page(
             page = _indexed_attempt(defer_older_runs=False)
     except _AppendReprojectBoundFallback as exc:
         # The append-prefix last run exceeds the inline re-projection row bound:
-        # serve the deterministic cold tail streaming page below (no wall-clock
-        # stop, so identical reads return byte-identical pages). When the
-        # bounded raw-tail fast page was already assembled from the suffix, it
-        # IS that deterministic page for this witness.
+        # serve the cold tail streaming page below under the generous finite
+        # wall cap (``_APPEND_BOUND_STREAM_MAX_SECONDS`` = 250 ms) so normal
+        # opens stay byte-deterministic while contended hosts never stall. When
+        # the bounded raw-tail fast page was already assembled from the suffix,
+        # it IS that page for this witness.
         if exc.fast_page is not None:
             return exc.fast_page
         page = None

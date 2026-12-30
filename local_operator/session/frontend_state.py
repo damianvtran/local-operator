@@ -6879,6 +6879,137 @@ def _fold_job_usage_in_place(job: dict[str, Any]) -> None:
             _fold_serialized_usage_rows_in_place(job, "descendant_usage")
 
 
+def _launch_prompts_are_clean(value: dict[Any, Any]) -> bool:
+    """True when ``value`` is already a clean wire ``launch_prompts`` dict.
+
+    Matches :func:`_wire_launch_prompts` exactly: at most
+    ``JOB_LAUNCH_PROMPTS_MAX`` entries, every key and value is a non-empty
+    already-stripped ``str``, and every value fits ``JOB_LAUNCH_PROMPT_WIRE_CHARS``
+    (or was already ellipsis-truncated to ``JOB_LAUNCH_PROMPT_WIRE_CHARS + 1``).
+    Zero allocations on clean input.
+    """
+    if len(value) > JOB_LAUNCH_PROMPTS_MAX:
+        return False
+    for key, prompt in value.items():
+        if type(key) is not str or type(prompt) is not str:
+            return False
+        if not key or not prompt or key != key.strip() or prompt != prompt.strip():
+            return False
+        if len(prompt) > JOB_LAUNCH_PROMPT_WIRE_CHARS and not (
+            len(prompt) == JOB_LAUNCH_PROMPT_WIRE_CHARS + 1 and prompt.endswith("\u2026")
+        ):
+            return False
+    return True
+
+
+def _delta_rows_already_bounded(rows: Sequence[Any], *, roster_size: int | None = None) -> bool:
+    """True when :func:`bound_delta_rows_in_place` would leave every row unchanged.
+
+    Pure O(rows) zero-allocation check so the desktop bridge's hot delta path
+    skips redundant bounding passes on rows the runtime already bounded, while
+    still running the full bounding pipeline byte-identically on legacy
+    runtimes and synthetic oversized fixtures (even when ``roster_size`` is set).
+    """
+    if not rows:
+        return True
+    effective_roster = max(1, roster_size if roster_size is not None else len(rows))
+    text_share = max(JOB_TEXT_FLOOR_CHARS, JOB_TEXT_FRAME_BUDGET_CHARS // effective_roster)
+    result_limit = min(JOB_RESULT_WIRE_CHARS, text_share)
+    prompt_limit = min(JOB_PROMPT_WIRE_CHARS, text_share)
+    error_limit = min(JOB_ERROR_WIRE_CHARS, text_share)
+    prefix_len = len(LAUNCH_MESSAGE_ID_PREFIX)
+
+    spent_prompts = 0
+    spent_launch_ids = 0
+
+    for job in rows:
+        if not isinstance(job, dict):
+            return False
+
+        # (e) Elidable fact keys (always popped or popped when falsy).
+        if "roster_released" in job:
+            return False
+        if "cut_off_cause" in job and not job["cut_off_cause"]:
+            return False
+        if "requested_model_label" in job and not job["requested_model_label"]:
+            return False
+
+        # (a) launch_prompts: absent or clean dict within per-prompt and frame budgets.
+        if "launch_prompts" in job:
+            prompts = job["launch_prompts"]
+            if not prompts:
+                return False
+            if isinstance(prompts, dict):
+                if type(prompts) is not dict or not _launch_prompts_are_clean(prompts):
+                    return False
+                for key, prompt in prompts.items():
+                    spent_prompts += len(key) + len(prompt)
+                if spent_prompts > JOB_LAUNCH_PROMPTS_FRAME_BUDGET_CHARS:
+                    return False
+
+        # (b) usage.cost_components / descendant_usage: absent or <= 1 entry (already folded).
+        usage = job.get("usage")
+        if isinstance(usage, BaseModel):
+            components = getattr(usage, "cost_components", None)
+            if components is not None and len(components) > 1:
+                return False
+        elif isinstance(usage, dict):
+            components = usage.get("cost_components")
+            if isinstance(components, list) and len(components) > 1:
+                return False
+
+        descendants = job.get("descendant_usage")
+        if isinstance(descendants, (list, _FrozenSequence)) and len(descendants) > 1:
+            return False
+
+        # (c) Free text fields within text_share (allowing producer ellipsis-truncation
+        # of length ``limit + 1`` ending in ``\u2026``, where re-clipping is a no-op).
+        result_text = job.get("result_text")
+        if (
+            isinstance(result_text, str)
+            and len(result_text) > result_limit
+            and not (len(result_text) == result_limit + 1 and result_text.endswith("\u2026"))
+        ):
+            return False
+        prompt_text = job.get("prompt")
+        if (
+            isinstance(prompt_text, str)
+            and len(prompt_text) > prompt_limit
+            and not (len(prompt_text) == prompt_limit + 1 and prompt_text.endswith("\u2026"))
+        ):
+            return False
+        error_text = job.get("error_text")
+        if (
+            isinstance(error_text, str)
+            and len(error_text) > error_limit
+            and not (len(error_text) == error_limit + 1 and error_text.endswith("\u2026"))
+        ):
+            return False
+
+        # (d) launch_message_id: absent or non-empty non-derivable str within frame budget.
+        if "launch_message_id" in job:
+            launch_id = job["launch_message_id"]
+            if not launch_id:
+                return False
+            if isinstance(launch_id, str):
+                job_id = job.get("id")
+                if type(job_id) is str and job_id:
+                    if (
+                        len(launch_id) == prefix_len + len(job_id)
+                        and launch_id.startswith(LAUNCH_MESSAGE_ID_PREFIX)
+                        and launch_id.endswith(job_id)
+                    ):
+                        return False
+                elif job_id:
+                    if launch_id == _derived_launch_message_id(str(job_id)):
+                        return False
+                spent_launch_ids += len(launch_id)
+                if spent_launch_ids > JOB_LAUNCH_IDS_FRAME_BUDGET_CHARS:
+                    return False
+
+    return True
+
+
 def bound_delta_rows_in_place(rows: list[Any], *, roster_size: int) -> None:
     """Apply the roster bounds to the rows of a PER-ROW job delta.
 
@@ -6906,6 +7037,8 @@ def bound_delta_rows_in_place(rows: list[Any], *, roster_size: int) -> None:
     then free text, launch ids, and derivable facts.
     """
     if not rows:
+        return
+    if _delta_rows_already_bounded(rows, roster_size=roster_size):
         return
     _bound_launch_prompts_across_jobs(rows)
     for summary in rows:
@@ -8814,6 +8947,44 @@ class FrontendStateStore:
         # freshly parsed objects, so no body recorded against the old ones may
         # vouch for them.
         self._follower_job_bodies = {}
+
+    #: Strict scalar whitelist for :meth:`patch_scalars`. Only immutable scalar
+    #: fields belong here — container/roster fields must go through ``mutate``,
+    #: ``apply_update``, or ``replace`` so freezing and derived caches stay valid.
+    _PATCHABLE_SCALAR_FIELDS: Final[frozenset[str]] = frozenset({"streaming", "cwd"})
+
+    def patch_scalars(self, *, notify: bool = False, **updates: Any) -> bool:
+        """Update whitelisted scalar fields in O(1) without cloning or re-freezing.
+
+        WHY: ``replace(store.state.model_copy(update=...))`` deep-copies the
+        entire roster/usage state TWICE (``_public_state`` + ``_freeze_for_install``)
+        and resets every derived cache (``_rebuild_derived``). On a large session
+        that stalled ``MainThread`` for tens of seconds just to clear ``streaming``
+        or update ``cwd``. Because canonical containers on ``self._state`` are
+        already frozen and untouched by scalar changes, an O(1) shallow
+        ``model_copy`` preserves the exact sequence-preserving silent-vs-notify
+        contract with zero container copies and zero cache resets.
+        """
+        if not updates:
+            return False
+        invalid = sorted(key for key in updates if key not in self._PATCHABLE_SCALAR_FIELDS)
+        if invalid:
+            raise ValueError(
+                f"patch_scalars only permits scalar fields "
+                f"{sorted(self._PATCHABLE_SCALAR_FIELDS)}, got {invalid}"
+            )
+        started = time.perf_counter() if notify else 0.0
+        cpu_started = _process_cpu_s() if notify else 0.0
+        with self._publish_lock:
+            current = self._state
+            if all(getattr(current, key) == value for key, value in updates.items()):
+                return False
+            updated = current.model_copy(update=updates)
+            self._state = updated
+            subscribers = list(self._subscribers) if notify else []
+        if notify and subscribers:
+            self._fan_out_snapshot(updated, subscribers, started, cpu_started)
+        return True
 
     def replace(self, state: FrontendSessionState) -> None:
         self._install(self._freeze_for_install(state))
@@ -11771,6 +11942,8 @@ def _wire_launch_prompts(value: Any) -> dict[str, str]:
     """
     if not isinstance(value, Mapping):
         return {}
+    if type(value) is dict and _launch_prompts_are_clean(value):
+        return value
     bounded: dict[str, str] = {}
     # Insertion order is launch order (``prior_launch_prompts`` merges oldest
     # first, then the current attempt), so the tail is the newest attempts.

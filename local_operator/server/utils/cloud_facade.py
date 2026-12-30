@@ -21,6 +21,7 @@ session reads its transcript mirror from ``agent-server`` Mongo (``GET
 from __future__ import annotations
 
 import asyncio
+import atexit
 import dataclasses
 import datetime as dt
 import hashlib
@@ -73,6 +74,8 @@ RUNNING_CLOUD_STATUSES: frozenset[str] = frozenset(
 
 #: Max pages fetched on a sidebar refresh (100/page = 500 account sessions).
 _CLOUD_LIST_MAX_PAGES = 5
+#: Default join timeout (seconds) when stopping the reusable sync-bridge loop.
+_SYNC_LOOP_STOP_JOIN_S = 5.0
 
 
 def is_cloud_row_id(value: object) -> bool:
@@ -279,6 +282,10 @@ class CloudListingCache:
         self._summaries: list[CloudSessionSummary] = []
         self._fetched_at: float = 0.0
         self._last_error: bool = False
+        self._sync_loop: asyncio.AbstractEventLoop | None = None
+        self._sync_loop_thread: threading.Thread | None = None
+        self._sync_loop_lock = threading.Lock()
+        self._sync_loop_shelved: bool = False
 
     def snapshot(self) -> tuple[list[CloudSessionSummary], bool]:
         with self._lock:
@@ -356,19 +363,131 @@ class CloudListingCache:
         except RuntimeError:
             pass
         else:
-            # Inside a running event loop: never `asyncio.run` (would raise).
+            # Inside a running event loop: never block the loop on a sync bridge.
             return cached, degraded or self._last_error
+        coro = self.alist(
+            force=force,
+            client_factory=client_factory,
+            query=query,
+            limit=limit,
+        )
         try:
-            return asyncio.run(
-                self.alist(
-                    force=force,
-                    client_factory=client_factory,
-                    query=query,
-                    limit=limit,
-                )
-            )
+            return self._run_on_sync_loop(coro)
         except Exception:  # noqa: BLE001 — sync boundary guard
             return cached, True
+
+    def _run_on_sync_loop(self, coro: Any) -> Any:
+        """Submit ``coro`` onto this cache's single reusable daemon-thread loop.
+
+        Takes ``_sync_loop_lock`` around both loop selection and
+        ``run_coroutine_threadsafe`` so :meth:`close` cannot stop and shelve the
+        loop between lookup and submission (mirrors ``RelayServer._stored_page_read``).
+        """
+        scheduled = False
+        try:
+            with self._sync_loop_lock:
+                loop = self._sync_loop_locked()
+                future = asyncio.run_coroutine_threadsafe(coro, loop)
+                scheduled = True
+        finally:
+            if not scheduled:
+                coro.close()
+        return future.result()
+
+    def _sync_loop_locked(self) -> asyncio.AbstractEventLoop:
+        """Return the cache's single background event loop, starting it lazily.
+
+        CALLER MUST HOLD ``self._sync_loop_lock``. Reusing ONE long-lived
+        daemon-thread event loop instead of calling ``asyncio.run(...)`` per
+        sync refresh avoids allocating and discarding a fresh
+        ``SelectorEventLoop`` cycle (with ``__del__`` finalizers) on every call.
+        """
+        if (
+            self._sync_loop is None
+            or self._sync_loop_shelved
+            or self._sync_loop.is_closed()
+            or self._sync_loop_thread is None
+            or not self._sync_loop_thread.is_alive()
+        ):
+            loop = asyncio.new_event_loop()
+            thread = threading.Thread(
+                target=self._sync_loop_main,
+                args=(loop,),
+                name="cloud-listing-loop",
+                daemon=True,
+            )
+            try:
+                thread.start()
+            except BaseException:
+                loop.close()
+                raise
+            self._sync_loop = loop
+            self._sync_loop_thread = thread
+            self._sync_loop_shelved = False
+        return self._sync_loop
+
+    @staticmethod
+    def _sync_loop_main(loop: asyncio.AbstractEventLoop) -> None:
+        """Run the reusable sync-bridge loop and close it on its own thread.
+
+        Mirrors ``RelayServer._page_loop_main``: ``loop.stop()`` only ends
+        ``run_forever()``, leaving the selector, self-pipe, and default executor
+        open until ``loop.close()``. Cancelling pending tasks and draining one
+        ready-queue turn before closing avoids pending-task warnings and
+        releases waiters immediately on teardown.
+        """
+        asyncio.set_event_loop(loop)
+        try:
+            loop.run_forever()
+        finally:
+            try:
+                pending = [task for task in asyncio.all_tasks(loop) if not task.done()]
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+                loop.run_until_complete(asyncio.sleep(0))
+                try:
+                    loop.run_until_complete(
+                        asyncio.wait_for(loop.shutdown_asyncgens(), timeout=1.0)
+                    )
+                except Exception:  # noqa: BLE001 — teardown must stay bounded and never raise
+                    pass
+                try:
+                    loop.run_until_complete(
+                        asyncio.wait_for(loop.shutdown_default_executor(), timeout=2.0)
+                    )
+                except Exception:  # noqa: BLE001 — teardown must stay bounded and never raise
+                    pass
+            finally:
+                asyncio.set_event_loop(None)
+                loop.close()
+
+    def close(self, *, timeout: float = _SYNC_LOOP_STOP_JOIN_S) -> None:
+        """Stop and join the reusable sync-bridge loop thread, releasing its FDs.
+
+        Idempotent: safe to call when the loop was never started or already
+        stopped. A subsequent :meth:`list_sync` call starts a fresh loop lazily.
+        """
+        with self._sync_loop_lock:
+            loop = self._sync_loop
+            thread = self._sync_loop_thread
+            if loop is not None:
+                if not loop.is_closed():
+                    try:
+                        loop.call_soon_threadsafe(loop.stop)
+                    except RuntimeError:
+                        # Loop closed concurrently between is_closed() and stop.
+                        pass
+                self._sync_loop = None
+                self._sync_loop_shelved = True
+        if thread is not None:
+            if thread is not threading.current_thread():
+                thread.join(timeout=timeout)
+            if not thread.is_alive():
+                with self._sync_loop_lock:
+                    if self._sync_loop_thread is thread:
+                        self._sync_loop_thread = None
 
     def _is_fresh(self) -> bool:
         with self._lock:
@@ -461,7 +580,16 @@ def cloud_listing_cache() -> CloudListingCache:
 
 def reset_cloud_listing_cache_for_tests() -> None:
     global _CLOUD_CACHE
+    old = _CLOUD_CACHE
     _CLOUD_CACHE = CloudListingCache()
+    old.close()
+
+
+def _close_cloud_listing_cache_at_exit() -> None:
+    _CLOUD_CACHE.close(timeout=2.0)
+
+
+atexit.register(_close_cloud_listing_cache_at_exit)
 
 
 # -- Mirror history conversion -----------------------------------------------

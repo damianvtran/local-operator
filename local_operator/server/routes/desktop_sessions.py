@@ -166,7 +166,13 @@ from local_operator.server.utils.store_failures import (
     sqlite_store_failure,
     store_failure,
 )
-from local_operator.session import checklist, compression, open_trace, transcript_index
+from local_operator.session import (
+    checklist,
+    compression,
+    index_read_model,
+    open_trace,
+    transcript_index,
+)
 from local_operator.session.attached import RuntimeUnresponsiveError
 from local_operator.session.attention import (
     BULK_RECEIPT_SESSION_ID_PATTERN,
@@ -196,6 +202,7 @@ from local_operator.session.errors import (
     SessionStoreUnavailable,
 )
 from local_operator.session.frontend_state import (
+    FRONTEND_STATE_VERSION,
     FrontendSync,
     SlashResult,
     sync_wire_payload,
@@ -5099,6 +5106,135 @@ async def draft_mint(body: DraftMint, request: Request):
         )
 
 
+def _resolve_order_only_history(
+    root: pathlib.Path,
+    session_id: str,
+    order_ids: list[str],
+) -> tuple[dict[str, Any], bool]:
+    """Resolve ONLY ``order_ids`` coordinates off-loop without reading transcript rows.
+
+    Consults the resident index first (two ``stat``s) and the persisted SQLite
+    read-model companion second (bounded ``IN`` lookup via
+    :func:`index_read_model.order_facts`). Returns ``(history_dict, needs_refresh)``
+    so the async route can arm a non-blocking single-flight background refresh
+    only when neither source can attest the live journal yet.
+    """
+    ids = list(dict.fromkeys(order_ids))
+    answer: dict[str, Any] = {
+        "entries": [],
+        "has_more": False,
+        "cursor_missing": False,
+    }
+    observed = compression.observe_transcript_source(
+        root / "sessions" / session_id, plain_only=True
+    )
+    if observed is None:
+        answer["journal_order_state"] = "unavailable"
+        answer["reconcile"] = False
+        return answer, False
+    st = observed[1]
+    source = (st.st_ino, st.st_size, st.st_mtime)
+    if transcript_index.apply_journal_order(root, session_id, answer, source, ids):
+        answer["reconcile"] = False
+        return answer, False
+    projected = index_read_model.order_facts(
+        root,
+        session_id,
+        collected_ids=[],
+        order_ids=ids,
+        source=source,
+        prefix_ok=True,
+    )
+    if projected.state == "ready" and index_read_model.apply_order(answer, projected.value):
+        answer["reconcile"] = False
+        return answer, False
+    answer["journal_order_state"] = "building"
+    answer["reconcile"] = False
+    return answer, True
+
+
+async def _order_only_snapshot(
+    pool: DesktopSessions,
+    request: Request,
+    session_id: str,
+    *,
+    order_ids: list[str] | None,
+    peer_journal_source: bool,
+) -> Response | None:
+    """Fast-path ``order_only=1&journal_order=1`` coordinate lookup on ``GET /sessions/{id}``.
+
+    Skips bridge/facade construction, ``FrontendSync`` wire serialization,
+    ``RowProjector``, attention refresh, and raw transcript decoding while
+    preserving the door's admission checks (404 / 409 / 503 / draft) and the
+    standard ``CRUDResponse[SessionSnapshot]`` envelope. Returns ``None`` only
+    when a peer session explicitly negotiated ``peer_journal_source=1`` so the
+    caller falls through to the full peer-source bridge path.
+    """
+    async with errors(request):
+        remote_row, epoch, seq, cold, cold_reason = await pool.order_only_admission(session_id)
+
+        if remote_row is not None:
+            if peer_journal_source:
+                return None
+            history: dict[str, Any] = {
+                "entries": [],
+                "has_more": False,
+                "cursor_missing": False,
+                "journal_order_state": "unsupported",
+                "reconcile": False,
+            }
+            needs_refresh = False
+        else:
+            history, needs_refresh = await run_open_meta(
+                request,
+                _resolve_order_only_history,
+                pool.root,
+                session_id,
+                list(order_ids or ()),
+            )
+
+        if needs_refresh:
+            try:
+                task, _started = transcript_index.start_refresh(pool.root, session_id)
+                task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+            except Exception:  # noqa: BLE001 — degrade honestly when refresh cannot arm
+                logger.debug("order_only: background refresh could not start", exc_info=True)
+                history["journal_order_state"] = "unavailable"
+                history["reconcile"] = True
+
+        frame: dict[str, Any] = {
+            "session_id": session_id,
+            "epoch": epoch,
+            "seq": seq,
+            "type": "snapshot",
+            "payload": {
+                "frontend": {
+                    "state_version": FRONTEND_STATE_VERSION,
+                    "epoch": epoch,
+                    "sequence": seq,
+                    "snapshot": {
+                        "state_version": FRONTEND_STATE_VERSION,
+                        "session_id": session_id,
+                        "epoch": epoch,
+                        "sequence": seq,
+                    },
+                },
+                "history": history,
+                "cold": cold,
+                "cold_reason": cold_reason,
+                "attaching": False,
+                "temporary": None,
+            },
+        }
+        encoded = await run_open_meta(
+            request,
+            _encode_crud_json,
+            _snapshot_crud_adapter(),
+            frame,
+        )
+        return Response(content=encoded, media_type="application/json")
+
+
 @router.get("/v1/desktop/sessions/{session_id}", response_model=CRUDResponse[SessionSnapshot])
 async def snapshot(
     session_id: str,
@@ -5113,6 +5249,10 @@ async def snapshot(
         list[Annotated[str, Field(min_length=1, max_length=128)]] | None,
         Query(max_length=512),
     ] = None,
+    # Opt-in coordinate-only fast path (Phase 7): when combined with
+    # ``journal_order=1``, resolves only ``order_ids`` off-loop and returns a
+    # lightweight ``SessionSnapshot`` envelope with ``history.entries=[]``.
+    order_only: Annotated[int, Query(ge=0, le=1)] = 0,
     peer_journal_source: Annotated[int, Query(ge=0, le=1)] = 0,
     supplements: int = Query(default=0, ge=0),
     inline_ui: Annotated[int, Query(ge=0, le=1)] = 0,
@@ -5172,6 +5312,16 @@ async def snapshot(
 
         return await proxy_cloud_snapshot(session_id)
     pool = host(request)
+    if order_only == 1 and journal_order == 1:
+        fast_response = await _order_only_snapshot(
+            pool,
+            request,
+            session_id,
+            order_ids=order_ids,
+            peer_journal_source=bool(peer_journal_source),
+        )
+        if fast_response is not None:
+            return fast_response
     release_paint_hold = (
         transcript_index.hold_paint(pool.root, session_id)
         if (open_frame == 1 or condensed == 1)

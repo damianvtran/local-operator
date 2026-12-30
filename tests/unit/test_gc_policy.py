@@ -154,15 +154,15 @@ def test_tune_serve_gc_raises_thresholds_installs_callback_and_resets_cleanly(
 ) -> None:
     import gc
 
-    assert gc_policy.SERVE_GC_THRESHOLDS == (50_000, 50, 50)
+    assert gc_policy.SERVE_GC_THRESHOLDS == (4_000, 15, 25)
     before = gc.get_threshold()
     try:
         # Verify both CPython 3.12/3.13 (700, 10, 10) and 3.14+ (2000, 10, 10)
-        # defaults are raised to (50_000, 50, 50).
+        # defaults are raised to (4_000, 15, 25).
         for default_thresholds in ((700, 10, 10), (2000, 10, 10)):
             gc.set_threshold(*default_thresholds)
             assert gc_policy.tune_serve_gc() is True
-            assert gc.get_threshold() == (50_000, 50, 50)
+            assert gc.get_threshold() == (4_000, 15, 25)
             assert gc_policy._slow_gc_callback in gc.callbacks
             # Idempotent within the same PID.
             assert gc_policy.tune_serve_gc() is False
@@ -186,15 +186,20 @@ def test_tune_serve_gc_respects_disabled_gc_and_higher_thresholds() -> None:
         gc_policy.reset_for_tests()
 
         # Partial higher thresholds raise only generations below SERVE_GC_THRESHOLDS.
-        gc.set_threshold(5000, 30, 100)
+        gc.set_threshold(3_000, 10, 100)
         assert gc_policy.tune_serve_gc() is True
-        assert gc.get_threshold() == (50_000, 50, 100)
+        assert gc.get_threshold() == (4_000, 15, 100)
+        gc_policy.reset_for_tests()
+
+        gc.set_threshold(5_000, 20, 10)
+        assert gc_policy.tune_serve_gc() is True
+        assert gc.get_threshold() == (5_000, 20, 25)
         gc_policy.reset_for_tests()
 
         # All-higher thresholds are preserved untouched.
-        gc.set_threshold(60_000, 60, 100)
+        gc.set_threshold(10_000, 30, 100)
         assert gc_policy.tune_serve_gc() is True
-        assert gc.get_threshold() == (60_000, 60, 100)
+        assert gc.get_threshold() == (10_000, 30, 100)
     finally:
         gc_policy.reset_for_tests()
         gc.set_threshold(*before)
