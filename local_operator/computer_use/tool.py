@@ -141,6 +141,11 @@ from local_operator.computer_use.recording import (
     validate_record_start_options,
 )
 from local_operator.computer_use.system1 import VisualGroundingResult
+from local_operator.computer_use.targeting import (
+    TargetingError,
+    format_ax_directory,
+    resolve_click_target,
+)
 from local_operator.computer_use.worker import (
     DEFAULT_WORKER_MAX_STEPS,
     MAX_WORKER_MAX_STEPS,
@@ -5129,6 +5134,129 @@ async def _command_capture_screenshot(
     return observation, raw_bytes, mime_type
 
 
+#: Line budget for the one-shot AX structure snapshot a ``command`` keeps fresh.
+COMMAND_AX_LINE_BUDGET = 400
+
+
+def _command_frame_digest(frame: Frame | None, image_bytes: bytes) -> str:
+    """Stable identity of the screenshot a command step was planned against."""
+    if frame is not None and frame.sha256:
+        return str(frame.sha256)
+    return hashlib.sha256(image_bytes).hexdigest()
+
+
+async def _command_capture_ax(oc: _OpContext, target: Target) -> tuple[Tree | None, str | None]:
+    """Best-effort AX structure snapshot of the target window for ``command``.
+
+    Structure only refines targeting (the element directory and point snapping),
+    so any failure degrades to the vision-only loop instead of failing the
+    command. Returns ``(tree, observation_id)`` of the cached snapshot.
+    """
+    observe_lease_id = _observe_lease_id_for_target(oc, target)
+    try:
+        observation: Observation = await _observe_with_expired_direct_lease_fallback(
+            oc,
+            initial_lease_id=observe_lease_id,
+            rpc_fn=lambda lid: oc.client.observe(
+                target=target,
+                cursor_intent=_cursor_intent(oc, target),
+                mode="ax",
+                session_id=oc.session_id,
+                line_budget=COMMAND_AX_LINE_BUDGET,
+                turn_id=oc.turn_id,
+                worker_id=oc.worker_id,
+                lease_id=lid,
+                cursor_scope=oc.cursor_scope,
+            ),
+        )
+    except Exception as exc:  # noqa: BLE001 - optional structural refinement
+        logger.debug("command AX snapshot skipped: %s", exc)
+        return None, None
+    if (
+        _check_returned_observation_policy(oc, observation, requested_app_id=target.app_id)
+        is not None
+    ):
+        return None, None
+    _cache_merged_observation(oc.controller, observation)
+    if observation.tree is None:
+        return None, None
+    return observation.tree, observation.observation_id
+
+
+def _command_resolve_planned_actions(
+    actions: Sequence[Mapping[str, Any]],
+    *,
+    tree: Tree | None,
+    geometry: FrameGeometry | None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str | None]:
+    """Project planned clicks onto the observed AX structure.
+
+    Returns ``(actions, clicks, error)``: actions ready for the shared batch
+    pipeline, their click receipt records, and a fail-closed error string when
+    an explicit element ``ref`` cannot be resolved.
+    """
+    resolved: list[dict[str, Any]] = []
+    clicks: list[dict[str, Any]] = []
+    for index, raw in enumerate(actions):
+        try:
+            action, record = resolve_click_target(raw, tree=tree, geometry=geometry)
+        except TargetingError as exc:
+            return [], [], f"action[{index}] {raw.get('kind')!r}: {exc}"
+        resolved.append(action)
+        if record is not None:
+            record["index"] = index
+            clicks.append(record)
+    return resolved, clicks, None
+
+
+def _command_click_signature(
+    clicks: Sequence[Mapping[str, Any]] | None,
+) -> tuple[tuple[str, tuple[int, int] | None], ...]:
+    """Click-family targets of a step, for detecting a blind repeat."""
+    signature: list[tuple[str, tuple[int, int] | None]] = []
+    for click in clicks or ():
+        if not isinstance(click, Mapping):
+            continue
+        point_raw = click.get("frame_point")
+        point: tuple[int, int] | None = None
+        if isinstance(point_raw, (list, tuple)) and len(point_raw) == 2:
+            point = (int(point_raw[0]), int(point_raw[1]))
+        signature.append((str(click.get("kind") or ""), point))
+    return tuple(signature)
+
+
+def _command_ax_escalation(row: Mapping[str, Any]) -> dict[str, Any] | None:
+    """AX press retrying a click that produced no visible change.
+
+    Only a click already resolved onto a real AX element that supports
+    ``AXPress`` can be escalated: the planner chose *that* element, so pressing
+    it is the same intent through the structure instead of another blind pixel
+    guess.
+    """
+    tree_obs_id = row.get("ax_observation_id")
+    if not isinstance(tree_obs_id, str) or not tree_obs_id:
+        return None
+    clicks = row.get("clicks")
+    if not isinstance(clicks, Sequence):
+        return None
+    for click in clicks:
+        if not isinstance(click, Mapping) or click.get("press_op") != "press":
+            continue
+        element = click.get("element")
+        if not isinstance(element, Mapping):
+            continue
+        ref = element.get("ref")
+        if not isinstance(ref, str) or not ref:
+            continue
+        return {
+            "observation_id": tree_obs_id,
+            "ref": ref,
+            "element": dict(element),
+            "from_step": row.get("index"),
+        }
+    return None
+
+
 async def _command_execute_step(oc: _OpContext, actions: Sequence[Mapping[str, Any]]) -> ToolResult:
     """Run one planned action list through the SAME pipeline ``op='batch'`` uses."""
     step_params = oc.params.model_copy(
@@ -5233,6 +5361,15 @@ async def _op_command(oc: _OpContext) -> ToolResult:
     stop_reason = "max_steps"
     stop_error: ToolResult | None = None
     last_observation: Observation | None = None
+    # Structure (AX tree) state: refreshed whenever the screen changed, used to
+    # aim clicks by element ref and to snap a vision point onto the element it
+    # landed on. Optional refinement: no usable tree degrades to vision-only.
+    ax_tree: Tree | None = None
+    ax_tree_observation_id: str | None = None
+    ax_stale = True
+    ax_unavailable = False
+    last_step_digest: str | None = None
+    pending_escalation: dict[str, Any] | None = None
 
     for step_index in range(max_steps):
         interrupt = _command_interrupt_refusal(oc)
@@ -5261,6 +5398,83 @@ async def _op_command(oc: _OpContext) -> ToolResult:
             return _error_result(
                 ErrorCode.ACTION_FAILED.value, "command screenshot lost its frame."
             )
+        shot_digest = _command_frame_digest(frame, image_bytes)
+
+        # Close the previous step now that its post-state screenshot exists:
+        # ``changed`` is what the next planning round sees. A click that changed
+        # nothing on screen is never re-run blind: it queues the same intent as
+        # an AX press on the element it resolved to, and a changed screen marks
+        # the structure snapshot stale for the next plan.
+        if steps and steps[-1].get("actions") and "changed" not in steps[-1]:
+            changed = shot_digest != last_step_digest
+            steps[-1]["changed"] = changed
+            if changed:
+                ax_stale = True
+            else:
+                pending_escalation = _command_ax_escalation(steps[-1])
+
+        # Keep the AX structure current for the observation just captured.
+        if observation.tree is not None:
+            ax_tree = observation.tree
+            ax_tree_observation_id = observation.observation_id
+            ax_stale = False
+        elif (ax_stale or ax_tree is None) and not ax_unavailable:
+            fetched_tree, fetched_obs_id = await _command_capture_ax(oc, target)
+            if fetched_tree is not None:
+                ax_tree, ax_tree_observation_id = fetched_tree, fetched_obs_id
+                ax_stale = False
+            else:
+                ax_unavailable = True
+                ax_tree, ax_tree_observation_id = None, None
+
+        # A click that changed nothing: retry the same intent as an AX press on
+        # the element it resolved to BEFORE paying for another vision call.
+        if pending_escalation is not None:
+            escalation = pending_escalation
+            pending_escalation = None
+            esc_result = await _command_execute_step(
+                oc,
+                [
+                    {
+                        "kind": "ax_action",
+                        "observation_id": escalation["observation_id"],
+                        "ref": escalation["ref"],
+                        "ax_op": "press",
+                    }
+                ],
+            )
+            if oc.worker_record is None and params.lease_id is None:
+                oc.lease = oc.controller.direct_lease
+            esc_details = esc_result.details if isinstance(esc_result.details, Mapping) else {}
+            esc_row: dict[str, Any] = {
+                "index": step_index,
+                "outcome": "ok" if not esc_result.is_error else "failed",
+                "actions": ["ax_action"],
+                "model_ms": 0,
+                "escalation": {
+                    "from_step": escalation.get("from_step"),
+                    "ax_op": "press",
+                    "ref": escalation["ref"],
+                    "element": escalation.get("element"),
+                },
+            }
+            if not esc_result.is_error:
+                esc_row["completed"] = int(esc_details.get("completed", 1) or 0)
+            steps.append(esc_row)
+            last_step_digest = shot_digest
+            if esc_result.is_error:
+                code = str(esc_details.get("code") or "")
+                escalation_stop = _command_stop_reason_for_code(code, default="action_failed")
+                if escalation_stop in ("policy_denied", "interrupted"):
+                    stop_error = esc_result
+                    stop_reason = escalation_stop
+                    break
+                # Any other failed recovery press is surfaced in the step
+                # history; the next round still gets a fresh screenshot and a
+                # fresh plan instead of aborting the whole command.
+                esc_row["error"] = code or "action_failed"
+            continue
+
         # Re-sample AFTER the observe: a round only buys a vision call when one
         # can still finish inside the wall budget.
         remaining = deadline - time.monotonic()
@@ -5278,6 +5492,7 @@ async def _op_command(oc: _OpContext) -> ToolResult:
             max_steps=max_steps,
             timeout_s=min(COMMAND_PLAN_TIMEOUT_S, remaining),
             max_action_duration_ms=int(remaining * 1000),
+            element_directory=format_ax_directory(ax_tree),
         )
         if plan.mode == "unavailable":
             stop_reason = "system1_unavailable"
@@ -5312,24 +5527,76 @@ async def _op_command(oc: _OpContext) -> ToolResult:
                 }
             )
             break
+
+        # The vision model chose WHAT; the observed AX structure refines WHERE
+        # (element ref -> exact centre, a point -> the element it landed on).
+        resolved_actions, clicks, resolve_error = _command_resolve_planned_actions(
+            plan.actions, tree=ax_tree, geometry=frame.geometry
+        )
+        if resolve_error is not None:
+            stop_reason = "invalid_action"
+            steps.append(
+                {
+                    "index": step_index,
+                    "outcome": "invalid",
+                    "actions": [str(action.get("kind")) for action in plan.actions],
+                    "model_ms": plan.latency_ms,
+                    "error": resolve_error,
+                }
+            )
+            stop_error = _error_result(
+                ErrorCode.INVALID_REQUEST.value,
+                f"command plan action invalid: {resolve_error}",
+                details={"step_index": step_index, "model_ms": plan.latency_ms},
+            )
+            break
+
+        # Never spend another step re-running the same click on an unchanged
+        # screen: a repeat is a stall, reported truthfully instead of looping.
+        prev_row = steps[-1] if steps else None
+        if (
+            prev_row is not None
+            and prev_row.get("changed") is False
+            and clicks
+            and _command_click_signature(clicks) == _command_click_signature(prev_row.get("clicks"))
+        ):
+            steps.append(
+                {
+                    "index": step_index,
+                    "outcome": "no_change",
+                    "actions": [str(action.get("kind")) for action in resolved_actions],
+                    "model_ms": plan.latency_ms,
+                    "changed": False,
+                    "repeat_of": prev_row.get("index"),
+                    "clicks": clicks,
+                }
+            )
+            stop_reason = "no_change"
+            break
+
         # ``done=True`` with actions means "run these final actions, then stop":
         # the actions are executed (never silently dropped) and the stop reason
         # becomes ``done`` only if they all succeeded.
-        step_result = await _command_execute_step(oc, plan.actions)
+        step_result = await _command_execute_step(oc, resolved_actions)
         step_details = step_result.details if isinstance(step_result.details, Mapping) else {}
         # The shared batch pipeline auto-acquires or switches the foreground
         # input lease; adopt it here so the next step reuses THAT lease instead
         # of asking the host for a second, conflicting one.
         if oc.worker_record is None and params.lease_id is None:
             oc.lease = oc.controller.direct_lease
+        last_step_digest = shot_digest
         row: dict[str, Any] = {
             "index": step_index,
             "outcome": "ok" if not step_result.is_error else "failed",
-            "actions": [str(action.get("kind")) for action in plan.actions],
+            "actions": [str(action.get("kind")) for action in resolved_actions],
             "model_ms": plan.latency_ms,
         }
+        if clicks:
+            row["clicks"] = clicks
+            if ax_tree_observation_id is not None:
+                row["ax_observation_id"] = ax_tree_observation_id
         if not step_result.is_error:
-            row["completed"] = int(step_details.get("completed", len(plan.actions)) or 0)
+            row["completed"] = int(step_details.get("completed", len(resolved_actions)) or 0)
         if plan.done:
             row["done"] = True
         steps.append(row)
@@ -5384,10 +5651,40 @@ async def _op_command(oc: _OpContext) -> ToolResult:
     lines = [f"command stop={stop_reason} steps={len(steps)}/{max_steps} elapsed_ms={elapsed_ms}"]
     for row in steps:
         kinds = "+".join(row["actions"]) if row["actions"] else row["outcome"]
-        lines.append(
-            f"[{row['index']}] {row['outcome']} {kinds}"
-            + (f" completed={row['completed']}" if "completed" in row else "")
+        line = f"[{row['index']}] {row['outcome']} {kinds}" + (
+            f" completed={row['completed']}" if "completed" in row else ""
         )
+        if "changed" in row:
+            line += " changed=" + ("yes" if row["changed"] else "no")
+        if row["outcome"] == "no_change":
+            line += f" (repeat of step {row.get('repeat_of')}; not executed)"
+        lines.append(line)
+        escalation = row.get("escalation")
+        if isinstance(escalation, Mapping):
+            lines.append(
+                f"  ax_press {escalation.get('ref')} after step {escalation.get('from_step')} "
+                "changed nothing"
+            )
+        for click in row.get("clicks") or ():
+            if not isinstance(click, Mapping):
+                continue
+            parts: list[str] = []
+            planned = click.get("planned_frame_point")
+            if planned is not None and planned != click.get("frame_point"):
+                parts.append(f"planned={tuple(planned)}")
+            if click.get("frame_point") is not None:
+                parts.append(f"frame={tuple(click['frame_point'])}")
+            if click.get("screen_point") is not None:
+                parts.append(f"screen={tuple(click['screen_point'])}")
+            element = click.get("element")
+            if isinstance(element, Mapping):
+                parts.append(
+                    "element="
+                    f"{element.get('ref')} {element.get('role')} "
+                    f"{json.dumps(element.get('name'), ensure_ascii=False)}"
+                )
+            parts.append(f"via={click.get('source')}")
+            lines.append(f"  click[{click.get('index')}] " + " ".join(parts))
     extra_blocks: list[Content] = []
     post_error: str | None = None
     if params.return_screenshot:

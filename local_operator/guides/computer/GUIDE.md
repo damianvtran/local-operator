@@ -154,6 +154,15 @@ Agents must never run `tccutil reset`, trigger prompts or operate consent UI.
    land per model round trip. Read the returned receipt (`stop_reason`,
    `steps`); `stop_reason="max_steps"` or `"time_budget"` means send a
    follow-up `command` for what is left. One-step asks stay `apps`/`act`.
+   Each round also carries a compact AX element directory of the target window
+   (`ref`, role, label, bounds), so the planner can aim a click at a small
+   labelled control by `ref` (the runtime clicks the element's exact centre)
+   instead of guessing pixels; a coordinate click is snapped to the actionable
+   AX element at that point when one exists. Each step row records its click
+   receipt (`clicks`: planned/final frame point, screen point, AX element) and
+   `changed`. A click that changed nothing is never repeated blind: the loop
+   first retries the same element as an AX press when it supports one, else
+   stops with `stop_reason="no_change"` instead of burning `max_steps`.
 3. **Batch safe sequential steps (`op="batch"`):** Combine deterministic step
    sequences targeting the same app and observation into one `batch` call to
    save turns and tokens. Every action in `batch` is individually validated
