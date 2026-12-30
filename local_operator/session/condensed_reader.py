@@ -3704,6 +3704,7 @@ def _bounded_raw_tail_snapshot(
     inline_ui_image_grid: bool,
     floor_offset: int = 0,
     require_structural: bool = False,
+    deadline: float | None = None,
 ) -> CondensedPageResult | None:
     """First-paint page for a live raw (unsettled) tail, bounded by the WIRE budget.
 
@@ -3748,6 +3749,14 @@ def _bounded_raw_tail_snapshot(
       demands at least one certainly-structural row (``message`` assistant/tool
       or ``compaction``) in the scanned suffix so the caller can prove the
       append-prefix merge would have bailed out.
+    - ``deadline`` is the SAME wall-clock budget the generic walk enforces (the
+      caller computes it once before any per-row check). It is tested inside
+      this loop at the generic walker's own points (every 32nd row, after any
+      >64 KiB row, and at chunk boundaries); a wall stop before the page
+      saturates returns ``None`` so the generic walker builds the canonical
+      wall-truncated page with ``wall_budget_hit=True``, and a wall stop after
+      saturation stamps ``wall_budget_hit`` on the returned page so the witness
+      cache never latches a host-speed-dependent result.
     """
     scan_limit = min(max_bytes, end_of_file - floor_offset) if floor_offset > 0 else max_bytes
     if scan_limit <= 0:
@@ -3763,6 +3772,7 @@ def _bounded_raw_tail_snapshot(
     saturated = False
     reached_bof = False
     boundary_older = False
+    wall_budget_hit = False
 
     def _attempt(require_capped: bool = True) -> _BoundedCondensedPage | None:
         if not rows_rev:
@@ -3814,6 +3824,7 @@ def _bounded_raw_tail_snapshot(
             journal_order_state="building" if journal_order else None,
             inline_ui=bounded.inline_ui,
             needs_index_refresh=True,
+            wall_budget_hit=wall_budget_hit,
         )
 
     for chunk_start, lines in _iter_complete_lines_backward(
@@ -3824,10 +3835,27 @@ def _bounded_raw_tail_snapshot(
     ):
         done = False
         for line_idx, raw in enumerate(lines):
+            # Same per-row wall-budget checks as the generic walk below.
+            if deadline is not None and line_idx > 0 and (line_idx & 31) == 0:
+                if time.monotonic() >= deadline:
+                    wall_budget_hit = True
+                    done = True
+                    break
+            raw_len = len(raw)
             if not raw.strip() or _can_head_skip_cold_line(raw):
+                if deadline is not None and raw_len > 65536:
+                    if time.monotonic() >= deadline:
+                        wall_budget_hit = True
+                        done = True
+                        break
                 continue
             entry = TranscriptEntry.from_json(raw.decode("utf-8", errors="replace"))
             if entry is None:
+                if deadline is not None and raw_len > 65536:
+                    if time.monotonic() >= deadline:
+                        wall_budget_hit = True
+                        done = True
+                        break
                 continue
             if entry.type == "compaction" or (
                 entry.type == "message"
@@ -3849,6 +3877,11 @@ def _bounded_raw_tail_snapshot(
                     reached_bof = True
                 done = True
                 break
+            if deadline is not None and raw_len > 65536:
+                if time.monotonic() >= deadline:
+                    wall_budget_hit = True
+                    done = True
+                    break
             if not saturated and visible_est >= next_check:
                 if _attempt() is not None:
                     saturated = True
@@ -3867,6 +3900,13 @@ def _bounded_raw_tail_snapshot(
             break
         if end_of_file - chunk_start >= scan_limit:
             break
+        if deadline is not None and time.monotonic() >= deadline:
+            wall_budget_hit = True
+            break
+    if wall_budget_hit and not saturated:
+        # Let the generic walker shape the canonical wall-truncated page (it
+        # sets ``wall_budget_hit`` and ``has_more`` the same way it always has).
+        return None
     if require_structural and not saw_structural:
         return None
     if saturated:
@@ -3961,8 +4001,10 @@ def read_condensed_tail_streaming(
         has_newer: bool | None = None
         tail_at_eof = before_id is None and around_id is None
 
-        # Wall budget for the anchored/forward walk (the backward generic walk
-        # resets it below, after the bounded fast attempt).
+        # ONE wall budget for the whole read (anchored forward walk, bounded
+        # raw-tail fast attempt, and generic backward walk). It is computed
+        # BEFORE the first per-row check -- including the fast path's -- so
+        # every path observes the same deadline sample and guarantee.
         started = time.monotonic()
         budget_s = max(0.01, max_seconds)
         deadline = started + (budget_s * 0.55 if budget_s <= 0.25 else budget_s)
@@ -4064,6 +4106,7 @@ def read_condensed_tail_streaming(
                 inline_ui=inline_ui,
                 inline_ui_provider_login=inline_ui_provider_login,
                 inline_ui_image_grid=inline_ui_image_grid,
+                deadline=deadline,
             )
             if fast is not None:
                 end_stat = os.fstat(handle.fileno())
@@ -4078,15 +4121,6 @@ def read_condensed_tail_streaming(
                     source_is_plain=source_is_plain,
                     archive_generation=archive_generation,
                 )
-
-        # The generic wall-clock budget starts HERE, after the bounded fast
-        # attempt: a fast attempt that did not answer must not consume the
-        # deadline the generic walk's page shape depends on.
-        started = time.monotonic()
-        # Reserve part of a tight wall budget for post-walk run partitioning and
-        # wire-budget bounding so total latency stays within ``max_seconds``.
-        budget_s = max(0.01, max_seconds)
-        deadline = started + (budget_s * 0.55 if budget_s <= 0.25 else budget_s)
 
         # Backward streaming walk in 256 KiB chunks.
         target_back_runs = (

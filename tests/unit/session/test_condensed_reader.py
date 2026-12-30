@@ -7578,3 +7578,59 @@ def test_append_prefix_live_tail_bailout_skips_full_suffix_parse(
     index_read_model.reset_for_tests()
     generic = condensed_reader.read_condensed_page(sdir, **kwargs)
     assert fast == generic
+
+
+def test_bounded_raw_tail_honors_wall_deadline_in_inner_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The bounded fast path shares the generic walk's fake-clock deadline stop."""
+    sid = "a1da00000013"
+    sdir = tmp_path / sid
+    sdir.mkdir()
+    big = "B" * 70_000
+    lines = [
+        json.dumps(
+            {
+                "id": f"e{i}",
+                "ts": float(1000 + i),
+                "type": "message",
+                "payload": {
+                    "role": "tool_result",
+                    "tool_call_id": f"t{i}",
+                    "tool_name": "sh",
+                    "content": [{"type": "text", "text": big}],
+                    "is_error": False,
+                },
+            }
+        )
+        + "\n"
+        for i in range(6)
+    ]
+    (sdir / TRANSCRIPT_FILENAME).write_text("".join(lines), encoding="utf-8")
+
+    calls = 0
+
+    def _fake_monotonic() -> float:
+        nonlocal calls
+        calls += 1
+        return 100.0 if calls <= 1 else 200.0
+
+    entered: list[Any] = []
+    real_fast = condensed_reader._bounded_raw_tail_snapshot
+
+    def spy_fast(*args: Any, **kwargs: Any) -> Any:
+        out = real_fast(*args, **kwargs)
+        entered.append(out)
+        return out
+
+    monkeypatch.setattr(condensed_reader.time, "monotonic", _fake_monotonic)
+    monkeypatch.setattr(condensed_reader, "_bounded_raw_tail_snapshot", spy_fast)
+    res = condensed_reader.read_condensed_tail_streaming(
+        sdir, limit_turns=40, max_seconds=0.05, live=True
+    )
+    # The fast path was entered for this live snapshot-shaped tail read and
+    # declined via the wall deadline; the generic walker then stopped at the
+    # same deadline sample with the wall_budget_hit flag set.
+    assert entered == [None]
+    assert res.wall_budget_hit is True
+    assert len(res.entries) <= 1
