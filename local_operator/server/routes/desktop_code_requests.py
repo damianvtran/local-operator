@@ -39,6 +39,7 @@ answer is live.
 from __future__ import annotations
 
 import asyncio
+import heapq
 import logging
 import time
 import weakref
@@ -253,22 +254,25 @@ def _safe_ts(value: Any) -> float:
     return parsed
 
 
-def _summarize_merged_rows(
-    merged: list[dict[str, Any]],
+def _summarize_rows(
+    config_dir: Path,
+    rows: list[Mapping[str, Any]],
 ) -> tuple[int, int, dict[str, int], str | None, list[CodeRequestRow]]:
     """Compute opened/mentioned counts, breakdown, ``attention_cause``, and compact rows.
 
-    Reads the real ``service.view_row()`` contract:
+    Read each entry once but defer ``service.view_row()`` (including markdown
+    cleanup and wire metadata) to the few rows the badge can actually return.
+    Count only what a full listing exposes:
     - ``opened_count`` / ``mentioned_count`` mirror desktop ``groupRows()``
       (``relation != "mentioned"`` vs ``relation == "mentioned"``).
-    - CI failure reads ``summary["ci"]["status"]`` (all three forge adapters
-      emit ``status``, not ``state``) or positive ``summary["ci"]["failed"]``.
-    - Review findings read ``row["lanes"]`` for ``rounds.STATE_FINDINGS_OPEN``.
+    - CI failure reads ``entry["ci"]["status"]`` (all three forge adapters
+      emit ``status``, not ``state``) or positive ``entry["ci"]["failed"]``.
+    - Review findings read ``entry["lanes"]`` for ``rounds.STATE_FINDINGS_OPEN``.
     """
     opened_count = 0
     mentioned_count = 0
     counts = {
-        "total": len(merged),
+        "total": len(rows),
         "opened": 0,
         "mentioned": 0,
         "open": 0,
@@ -280,16 +284,20 @@ def _summarize_merged_rows(
         "findings_open": 0,
         "needs_attention": 0,
     }
-    scored: list[tuple[int, float, Mapping[str, Any]]] = []
-    for item in merged:
+    scored: list[tuple[int, float, int, Mapping[str, Any], Mapping[str, Any]]] = []
+    for position, item in enumerate(rows):
         relation = str(item.get("relation") or "mentioned")
         if relation == "mentioned":
             mentioned_count += 1
         else:
             opened_count += 1
-        if bool(item.get("link_only", True)):
+        entry = service.row_entry(config_dir, item)
+        # A failed first fetch can contain status fields but no pieces. As
+        # in view_row, its link is visible and its status is not.
+        if not entry or not entry.get("pieces"):
             counts["link_only"] += 1
-        summary = item.get("summary")
+            continue
+        summary = entry.get("summary")
         if not isinstance(summary, Mapping):
             continue
         state = str(summary.get("state") or "").lower()
@@ -303,13 +311,13 @@ def _summarize_merged_rows(
             counts["draft"] += 1
         if state != "open":
             continue
-        ci_raw = summary.get("ci")
+        ci_raw = entry.get("ci")
         ci_map = ci_raw if isinstance(ci_raw, Mapping) else None
         ci_status = str(ci_map.get("status") or "").lower() if ci_map is not None else ""
         ci_failed_count = _safe_nonneg_int(ci_map.get("failed")) if ci_map is not None else 0
         has_ci_fail = ci_status in {"failure", "failed", "error"} or ci_failed_count > 0
 
-        lanes_raw = item.get("lanes")
+        lanes_raw = entry.get("lanes")
         has_findings = isinstance(lanes_raw, list) and any(
             isinstance(lane, Mapping) and lane.get("state") == rounds.STATE_FINDINGS_OPEN
             for lane in lanes_raw
@@ -324,7 +332,14 @@ def _summarize_merged_rows(
             priority += 1
         if priority > 0:
             counts["needs_attention"] += 1
-            scored.append((priority, _safe_ts(item.get("last_at")), item))
+            # Keep just the best five snapshots, even when every PR fails CI.
+            # Earlier index order breaks ties exactly as the stable sort did,
+            # and the unique position keeps comparisons away from the mappings.
+            candidate = (priority, _safe_ts(item.get("last_at")), -position, item, entry)
+            if len(scored) < _SUMMARY_ATTENTION_LIMIT:
+                heapq.heappush(scored, candidate)
+            else:
+                heapq.heappushpop(scored, candidate)
 
     counts["opened"] = opened_count
     counts["mentioned"] = mentioned_count
@@ -338,9 +353,9 @@ def _summarize_merged_rows(
     else:
         cause = None
 
-    scored.sort(key=lambda tup: (-tup[0], -tup[1]))
     compact_rows: list[CodeRequestRow] = []
-    for _, _, raw in scored[:_SUMMARY_ATTENTION_LIMIT]:
+    for _, _, _, item, entry in sorted(scored, reverse=True):
+        raw = service.view_row(item, entry)
         payload = _row_payload(raw)
         payload.pop("evidence", None)
         raw_lanes = payload.get("lanes")
@@ -369,7 +384,6 @@ def _listing_with_raw(
         for item in (rows_raw if isinstance(rows_raw, list) else [])
         if isinstance(item, Mapping)
     ]
-    merged = service.view_rows(config_dir, raw_items)
     collapsed = 0
     try:
         collapsed = int(entry.get("tool_output_only") or 0)
@@ -379,7 +393,10 @@ def _listing_with_raw(
     raw_hints = entry.get("hints")
     hints = [dict(item) for item in raw_hints] if isinstance(raw_hints, list) else []
     if summary_only:
-        opened_count, mentioned_count, counts, cause, compact_rows = _summarize_merged_rows(merged)
+        with code_requests_cache.batch_dir_mtimes():
+            opened_count, mentioned_count, counts, cause, compact_rows = _summarize_rows(
+                config_dir, raw_items
+            )
         listing = CodeRequestListing(
             session_id=session_id,
             revision=_revision(entry or None),
@@ -391,13 +408,14 @@ def _listing_with_raw(
             scan_state=scan_state,
             updated_at=float(entry.get("updated_at") or 0) if entry else None,
             summary_only=True,
-            total_count=len(merged),
+            total_count=len(raw_items),
             opened_count=opened_count,
             mentioned_count=mentioned_count,
             counts=counts,
             attention_cause=cause,
         )
         return listing, raw_items
+    merged = service.view_rows(config_dir, raw_items)
     rows = [CodeRequestRow(**(_row_payload(item))) for item in merged]
     if include_tool_mentions:
         cached = ledger.read_cache(config_dir, session_id)
@@ -523,15 +541,19 @@ def _start_scan(config_dir: Path, session_dir: Path, session_id: str, *, force: 
     _ensure_scan_task(config_dir, session_dir, session_id, force=force)
 
 
-def _poll_reads(app: Any) -> SharedReads:
-    """Keep listings and their fetch plans within half the usual background pool.
+def _poll_reads(app: Any, *, background: bool) -> SharedReads:
+    """Share the two listing slots between background work and explicit reads.
 
-    One app, one event loop. Unrelated polls must leave workers for session
-    opens even when every tab is looking at a different conversation.
+    A burst of closed badges and their fetch plans walks thousands of entries.
+    Running two such walks concurrently increases GIL contention even across
+    different sessions. Admit one at a time and keep the second slot available
+    for a user opening the drawer. Both still run off-loop on the existing pool.
     """
-    reads = getattr(app.state, "code_request_reads", None)
+    name = "code_request_background_reads" if background else "code_request_drawer_reads"
+    reads = getattr(app.state, name, None)
     if reads is None:
-        reads = app.state.code_request_reads = SharedReads(concurrency=2)
+        reads = SharedReads(concurrency=1)
+        setattr(app.state, name, reads)
     return reads
 
 
@@ -613,7 +635,9 @@ async def code_requests(
         _schedule_fetch_kick(app, config_dir, session_id, raw_rows)
         return payload
 
-    payload = await _poll_reads(app).run((config_dir, session_id, expand, summary_only), read)
+    payload = await _poll_reads(app, background=summary_only).run(
+        (config_dir, session_id, expand), read
+    )
     if payload is None:
         raise HTTPException(
             404,
@@ -635,9 +659,8 @@ def _schedule_fetch_kick(
 
     async def _run() -> None:
         try:
-            # Planning itself walks the per-ref cache. Use the same admission
-            # limit as the listing so detached plans cannot flood another pool.
-            planned = await _poll_reads(app).run(
+            # Detached plans walk the same cache and share the badge slot.
+            planned = await _poll_reads(app, background=True).run(
                 ("plan", config_dir, session_id),
                 lambda: run_background(app, service.plan, config_dir, session_id, rows),
             )
