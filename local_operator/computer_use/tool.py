@@ -5136,10 +5136,20 @@ async def _command_capture_screenshot(
 
 #: Line budget for the one-shot AX structure snapshot a ``command`` keeps fresh.
 COMMAND_AX_LINE_BUDGET = 400
+#: Consecutive failed AX snapshots before ``command`` stops trying for good.
+COMMAND_AX_MAX_FETCH_FAILURES = 2
 
 
 def _command_frame_digest(frame: Frame | None, image_bytes: bytes) -> str:
-    """Stable identity of the screenshot a command step was planned against."""
+    """Exact identity (sha256) of the screenshot a command step was planned against.
+
+    ``changed`` is pixel-exact screenshot identity, not semantic change: a
+    frame that differs by a single byte (blinking caret, clock, spinner, an
+    animating UI or a composited pointer) counts as changed.  Animating
+    screens therefore report ``changed: true`` on every step and the no-op
+    escalation simply never triggers — the loop degrades to the plain
+    vision-only behaviour rather than guessing at "real" change.
+    """
     if frame is not None and frame.sha256:
         return str(frame.sha256)
     return hashlib.sha256(image_bytes).hexdigest()
@@ -5209,19 +5219,39 @@ def _command_resolve_planned_actions(
     return resolved, clicks, None
 
 
+def _command_click_key(
+    click: Mapping[str, Any],
+) -> tuple[str, tuple[int, int] | None, str, tuple[str, ...]]:
+    """Identity of one click receipt record: kind, point, button, modifiers.
+
+    A right-click (or a modified click) at the same point is a different
+    action from the left-click that changed nothing, so it is never treated
+    as a blind repeat.
+    """
+    point_raw = click.get("frame_point")
+    point: tuple[int, int] | None = None
+    if isinstance(point_raw, (list, tuple)) and len(point_raw) == 2:
+        point = (int(point_raw[0]), int(point_raw[1]))
+    modifiers_raw = click.get("modifiers")
+    modifiers: tuple[str, ...] = ()
+    if isinstance(modifiers_raw, (list, tuple)):
+        modifiers = tuple(str(item) for item in modifiers_raw)
+    return (
+        str(click.get("kind") or ""),
+        point,
+        str(click.get("button") or "left"),
+        modifiers,
+    )
+
+
 def _command_click_signature(
     clicks: Sequence[Mapping[str, Any]] | None,
-) -> tuple[tuple[str, tuple[int, int] | None], ...]:
+) -> tuple[tuple[str, tuple[int, int] | None, str, tuple[str, ...]], ...]:
     """Click-family targets of a step, for detecting a blind repeat."""
-    signature: list[tuple[str, tuple[int, int] | None]] = []
+    signature: list[tuple[str, tuple[int, int] | None, str, tuple[str, ...]]] = []
     for click in clicks or ():
-        if not isinstance(click, Mapping):
-            continue
-        point_raw = click.get("frame_point")
-        point: tuple[int, int] | None = None
-        if isinstance(point_raw, (list, tuple)) and len(point_raw) == 2:
-            point = (int(point_raw[0]), int(point_raw[1]))
-        signature.append((str(click.get("kind") or ""), point))
+        if isinstance(click, Mapping):
+            signature.append(_command_click_key(click))
     return tuple(signature)
 
 
@@ -5368,8 +5398,18 @@ async def _op_command(oc: _OpContext) -> ToolResult:
     ax_tree_observation_id: str | None = None
     ax_stale = True
     ax_unavailable = False
+    ax_fetch_failures = 0
+    ref_replan_used = False
+    vision_only_replan = False
     last_step_digest: str | None = None
     pending_escalation: dict[str, Any] | None = None
+    # Last planned click step: its signature, the screenshot it was planned
+    # against (cleared as soon as the screen changes), and its step index.
+    # Kept across escalation rows so a click -> AX press -> identical click
+    # sequence is still recognised as a blind repeat.
+    last_click_signature: tuple[tuple[str, tuple[int, int] | None, str, tuple[str, ...]], ...] = ()
+    last_click_digest: str | None = None
+    last_click_index: int | None = None
 
     for step_index in range(max_steps):
         interrupt = _command_interrupt_refusal(oc)
@@ -5410,6 +5450,9 @@ async def _op_command(oc: _OpContext) -> ToolResult:
             steps[-1]["changed"] = changed
             if changed:
                 ax_stale = True
+                # The screen moved (possibly because of the last click): a
+                # later identical click is no longer a blind repeat.
+                last_click_digest = None
             else:
                 pending_escalation = _command_ax_escalation(steps[-1])
 
@@ -5423,8 +5466,13 @@ async def _op_command(oc: _OpContext) -> ToolResult:
             if fetched_tree is not None:
                 ax_tree, ax_tree_observation_id = fetched_tree, fetched_obs_id
                 ax_stale = False
+                ax_fetch_failures = 0
             else:
-                ax_unavailable = True
+                # One transient failure is retried on the next stale step; only
+                # repeated failures latch the command into vision-only mode.
+                ax_fetch_failures += 1
+                if ax_fetch_failures >= COMMAND_AX_MAX_FETCH_FAILURES:
+                    ax_unavailable = True
                 ax_tree, ax_tree_observation_id = None, None
 
         # A click that changed nothing: retry the same intent as an AX press on
@@ -5492,8 +5540,13 @@ async def _op_command(oc: _OpContext) -> ToolResult:
             max_steps=max_steps,
             timeout_s=min(COMMAND_PLAN_TIMEOUT_S, remaining),
             max_action_duration_ms=int(remaining * 1000),
-            element_directory=format_ax_directory(ax_tree),
+            element_directory=(
+                None
+                if vision_only_replan
+                else format_ax_directory(ax_tree, geometry=frame.geometry)
+            ),
         )
+        vision_only_replan = False
         if plan.mode == "unavailable":
             stop_reason = "system1_unavailable"
             stop_error = _error_result(
@@ -5534,16 +5587,23 @@ async def _op_command(oc: _OpContext) -> ToolResult:
             plan.actions, tree=ax_tree, geometry=frame.geometry
         )
         if resolve_error is not None:
-            stop_reason = "invalid_action"
+            # An unresolvable ref degrades to ONE vision-only re-plan (no
+            # directory next round) instead of aborting the command; a second
+            # bad plan fails closed.
             steps.append(
                 {
                     "index": step_index,
                     "outcome": "invalid",
-                    "actions": [str(action.get("kind")) for action in plan.actions],
+                    "actions": [],
                     "model_ms": plan.latency_ms,
                     "error": resolve_error,
                 }
             )
+            if not ref_replan_used:
+                ref_replan_used = True
+                vision_only_replan = True
+                continue
+            stop_reason = "invalid_action"
             stop_error = _error_result(
                 ErrorCode.INVALID_REQUEST.value,
                 f"command plan action invalid: {resolve_error}",
@@ -5551,28 +5611,44 @@ async def _op_command(oc: _OpContext) -> ToolResult:
             )
             break
 
-        # Never spend another step re-running the same click on an unchanged
-        # screen: a repeat is a stall, reported truthfully instead of looping.
-        prev_row = steps[-1] if steps else None
-        if (
-            prev_row is not None
-            and prev_row.get("changed") is False
-            and clicks
-            and _command_click_signature(clicks) == _command_click_signature(prev_row.get("clicks"))
-        ):
-            steps.append(
-                {
-                    "index": step_index,
-                    "outcome": "no_change",
-                    "actions": [str(action.get("kind")) for action in resolved_actions],
-                    "model_ms": plan.latency_ms,
-                    "changed": False,
-                    "repeat_of": prev_row.get("index"),
-                    "clicks": clicks,
-                }
-            )
-            stop_reason = "no_change"
-            break
+        # Never re-run a click that changed nothing on an unchanged screen: the
+        # repeated clicks are dropped from the plan (fresh non-click actions in
+        # the same plan still run); an all-click repeat is a stall and stops.
+        planned_action_kinds = [str(action.get("kind")) for action in resolved_actions]
+        dropped_clicks: list[dict[str, Any]] = []
+        if clicks and last_click_digest is not None and last_click_digest == shot_digest:
+            repeat_counts: dict[Any, int] = {}
+            for entry in last_click_signature:
+                repeat_counts[entry] = repeat_counts.get(entry, 0) + 1
+            for record in clicks:
+                key = _command_click_key(record)
+                if repeat_counts.get(key, 0) > 0:
+                    repeat_counts[key] -= 1
+                    dropped_clicks.append(record)
+        if dropped_clicks:
+            dropped_indices = {int(record.get("index") or 0) for record in dropped_clicks}
+            resolved_actions = [
+                action
+                for index, action in enumerate(resolved_actions)
+                if index not in dropped_indices
+            ]
+            clicks = [
+                record for record in clicks if int(record.get("index") or 0) not in dropped_indices
+            ]
+            if not resolved_actions:
+                steps.append(
+                    {
+                        "index": step_index,
+                        "outcome": "no_change",
+                        "actions": planned_action_kinds,
+                        "model_ms": plan.latency_ms,
+                        "changed": False,
+                        "repeat_of": last_click_index,
+                        "clicks": dropped_clicks,
+                    }
+                )
+                stop_reason = "no_change"
+                break
 
         # ``done=True`` with actions means "run these final actions, then stop":
         # the actions are executed (never silently dropped) and the stop reason
@@ -5585,6 +5661,10 @@ async def _op_command(oc: _OpContext) -> ToolResult:
         if oc.worker_record is None and params.lease_id is None:
             oc.lease = oc.controller.direct_lease
         last_step_digest = shot_digest
+        if clicks:
+            last_click_signature = _command_click_signature(clicks)
+            last_click_digest = shot_digest
+            last_click_index = step_index
         row: dict[str, Any] = {
             "index": step_index,
             "outcome": "ok" if not step_result.is_error else "failed",
@@ -5595,6 +5675,8 @@ async def _op_command(oc: _OpContext) -> ToolResult:
             row["clicks"] = clicks
             if ax_tree_observation_id is not None:
                 row["ax_observation_id"] = ax_tree_observation_id
+        if dropped_clicks:
+            row["dropped_clicks"] = dropped_clicks
         if not step_result.is_error:
             row["completed"] = int(step_details.get("completed", len(resolved_actions)) or 0)
         if plan.done:
@@ -5685,6 +5767,12 @@ async def _op_command(oc: _OpContext) -> ToolResult:
                 )
             parts.append(f"via={click.get('source')}")
             lines.append(f"  click[{click.get('index')}] " + " ".join(parts))
+        if row["outcome"] != "no_change":
+            for dropped in row.get("dropped_clicks") or ():
+                if isinstance(dropped, Mapping):
+                    lines.append(
+                        f"  click[{dropped.get('index')}] dropped: repeat on an unchanged screen"
+                    )
     extra_blocks: list[Content] = []
     post_error: str | None = None
     if params.return_screenshot:

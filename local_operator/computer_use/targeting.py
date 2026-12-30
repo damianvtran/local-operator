@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from dataclasses import dataclass
 from typing import Any, Literal, Mapping
 
@@ -35,14 +36,23 @@ from local_operator.computer_use.policy import is_hard_denied_node
 from local_operator.computer_use.protocol import FrameGeometry, Node, Rect, Tree
 
 #: AX action names (after normalization) that *activate* a control — the
-#: actions a pointer click on the element stands for.
+#: actions a pointer click on the element stands for, where the element centre
+#: is the click's meaning.
 ACTIVATION_AX_ACTIONS: frozenset[str] = frozenset({"press", "open", "confirm", "pick", "default"})
 
-#: Additional AX action names that still make an element a meaningful click
-#: target (text fields, steppers) even though they are not a plain activation.
+#: Additional AX action names that make an element a meaningful click target
+#: without being an activation: value / position controls (text areas, sliders,
+#: steppers, focusable fields). A click inside one of these keeps the model's
+#: exact point — snapping to the centre would move a caret or change a value.
 INTERACTIVE_AX_ACTIONS: frozenset[str] = ACTIVATION_AX_ACTIONS | frozenset(
     {"setvalue", "focus", "increment", "decrement"}
 )
+
+#: Characters kept in an AX role/action token quoted into the directory. AX
+#: labels and action names are companion-reported data: anything else (quotes,
+#: brackets, newlines) is dropped so the planner's element list cannot be
+#: broken out of.
+_SAFE_TOKEN_RE = re.compile(r"[^A-Za-z0-9_]+")
 
 #: Click-family action kinds whose single point expresses "click this element".
 POINT_CLICK_KINDS: frozenset[str] = frozenset({"click", "double_click", "triple_click", "hover"})
@@ -79,6 +89,16 @@ def is_interactive_node(node: Node) -> bool:
     return bool(_normalized_actions(node) & INTERACTIVE_AX_ACTIONS)
 
 
+def is_activation_node(node: Node) -> bool:
+    """True when a click *activates* the node (press/open/confirm/pick/default).
+
+    Only activation elements are safe to relocate a click to their centre: for
+    value/position controls (sliders, text areas, steppers) where inside the
+    element the click lands *is* the click's meaning.
+    """
+    return bool(_normalized_actions(node) & ACTIVATION_AX_ACTIONS)
+
+
 def press_ax_op(node: Node) -> str | None:
     """The protocol ``ax_op`` that activates ``node`` directly (``"press"``), if any."""
     return "press" if "press" in _normalized_actions(node) else None
@@ -113,6 +133,7 @@ class AxTarget:
     name: str | None
     bounds: Rect
     press_op: str | None
+    activates: bool
     matched: Literal["ref", "contained", "near"]
 
     @property
@@ -242,6 +263,7 @@ def _target_for_node(
         name=node.name,
         bounds=bounds,
         press_op=press_ax_op(node),
+        activates=is_activation_node(node),
         matched=matched,
     )
 
@@ -272,7 +294,9 @@ def ax_target_at_point(
     the later tree-order node, which is the one painted on top.  A hit on a
     non-interactive descendant (a label or icon inside a button) climbs to the
     nearest enabled, interactive ancestor that still contains the point.
-    Fallback: the nearest interactive element within ``tolerance_px``.
+    Fallback: the nearest *activation* element within ``tolerance_px`` — a
+    click just outside a button may snap onto it, never onto a slider or a
+    text area (which would move a caret or change a value).
     """
     if tree is None or not (tree.nodes or ()):
         return None
@@ -298,7 +322,7 @@ def ax_target_at_point(
                 hit_key = key
                 hit_node = node
                 hit_bounds = bounds
-        elif tolerance_px > 0.0 and is_interactive_node(node):
+        elif tolerance_px > 0.0 and is_activation_node(node):
             distance = _rect_distance(bounds, px, py)
             if distance <= tolerance_px:
                 candidate = (distance, bounds.width * bounds.height, -order, node, bounds)
@@ -331,38 +355,68 @@ def ax_target_at_point(
     return None
 
 
+def _safe_token(value: Any, *, limit: int = 32) -> str:
+    """Quote-free token for AX roles/actions interpolated into the directory."""
+    return _SAFE_TOKEN_RE.sub("", str(value))[:limit]
+
+
+def _rect_visibility(bounds: Rect, span: tuple[float, float, float, float]) -> int | None:
+    """``2`` fully inside the captured span, ``1`` intersecting it, ``None`` outside."""
+    base_x, base_y, span_w, span_h = span
+    right = bounds.x + bounds.width
+    bottom = bounds.y + bounds.height
+    if right <= base_x or bounds.x >= base_x + span_w:
+        return None
+    if bottom <= base_y or bounds.y >= base_y + span_h:
+        return None
+    inside = (
+        bounds.x >= base_x
+        and bounds.y >= base_y
+        and right <= base_x + span_w
+        and bottom <= base_y + span_h
+    )
+    return 2 if inside else 1
+
+
 def format_ax_directory(
     tree: Tree | None,
     *,
+    geometry: FrameGeometry | None = None,
     max_entries: int = DIRECTORY_MAX_ENTRIES,
     max_chars: int = DIRECTORY_MAX_CHARS,
 ) -> str | None:
     """Compact element directory for the command planner (``None`` when empty).
 
-    Lists enabled, interactive, non-secure elements in tree order with their
-    ref, role, label, bounds and AX actions so the planner can aim at
-    ``{"kind": "click", "ref": "e75"}`` instead of guessing pixels.  Names are
-    truncated and quoted as data; hard-denied (secure) nodes never appear.
+    Lists enabled, interactive, non-secure elements with their ref, role,
+    label, bounds and AX actions so the planner can aim at
+    ``{"kind": "click", "ref": "e75"}`` instead of guessing pixels.  When
+    ``geometry`` is given, elements are filtered to those intersecting the
+    captured span and fully-visible elements come first (the planner only sees
+    that screenshot, and an off-frame ref would fail closed).  Names are
+    truncated and JSON-quoted as data; roles/actions are token-sanitized;
+    hard-denied (secure) nodes never appear.
     """
     if tree is None or not (tree.nodes or ()):
         return None
-    lines: list[str] = []
-    emitted = 0
-    used = 0
+    span = _logical_span(geometry) if geometry is not None else None
+    entries: list[tuple[int, int, str]] = []
     skipped = 0
-    for node in tree.nodes:
-        if emitted >= max_entries:
-            skipped += 1
-            continue
+    for order, node in enumerate(tree.nodes):
         if _is_secure(node) or not node.enabled or not is_interactive_node(node):
             continue
         bounds = _usable_bounds(node)
         if bounds is None:
             continue
+        visibility = 2
+        if span is not None:
+            visibility_or_none = _rect_visibility(bounds, span)
+            if visibility_or_none is None:
+                continue
+            visibility = visibility_or_none
         name = node.name
         if isinstance(name, str) and len(name) > 80:
             name = name[:77] + "..."
-        parts = [node.ref, node.role]
+        parts = [node.ref, _safe_token(node.role, limit=64) or "AXNode"]
         if name:
             parts.append(json.dumps(name, ensure_ascii=False))
         if node.value not in (None, ""):
@@ -371,20 +425,36 @@ def format_ax_directory(
                 value = value[:37] + "..."
             parts.append(f"value={json.dumps(value, ensure_ascii=False)}")
         parts.append(f"({bounds.x:g},{bounds.y:g} {bounds.width:g}x{bounds.height:g})")
-        if node.actions:
-            parts.append(f"actions=[{','.join(node.actions)}]")
-        line = " ".join(parts)
-        if used + len(line) + 1 > max_chars:
+        actions = [token for token in (_safe_token(a) for a in node.actions) if token]
+        if actions:
+            parts.append(f"actions=[{','.join(actions)}]")
+        entries.append((visibility, order, " ".join(parts)))
+    # On-screen elements first (stable within each bucket), then the budget.
+    entries.sort(key=lambda entry: (-entry[0], entry[1]))
+    lines: list[str] = []
+    used = 0
+    for _visibility, _order, line in entries:
+        if len(lines) >= max_entries or used + len(line) + 1 > max_chars:
             skipped += 1
             continue
         lines.append(line)
         used += len(line) + 1
-        emitted += 1
     if not lines:
         return None
     if skipped:
         lines.append(f"... ({skipped} more elements not listed)")
     return "\n".join(lines)
+
+
+def _click_button_and_modifiers(action: Mapping[str, Any]) -> tuple[str, tuple[str, ...]]:
+    """Normalized ``(button, modifiers)`` of a planned click action (defaults left/none)."""
+    raw_button = action.get("button")
+    button = raw_button if isinstance(raw_button, str) and raw_button else "left"
+    raw_modifiers = action.get("modifiers")
+    modifiers: tuple[str, ...] = ()
+    if isinstance(raw_modifiers, (list, tuple)):
+        modifiers = tuple(str(item) for item in raw_modifiers if isinstance(item, str))
+    return button, modifiers
 
 
 def resolve_click_target(
@@ -398,15 +468,20 @@ def resolve_click_target(
     ``action`` is a raw planned action whose ``x``/``y`` (when present) are
     already projected onto the frame's ``model_visible`` pixels.
 
-    * ``{"kind": "click", "ref": "e75"}`` resolves to the element's centre.
-    * A point landing on/next to an interactive AX element snaps to that
-      element's centre.
+    * ``{"kind": "click", "ref": "e75"}`` resolves to the element's centre: the
+      planner named the element, so its centre is the click's meaning.
+    * A point landing on/just outside an *activating* AX element (press / open /
+      confirm / pick / default) snaps to that element's centre.
+    * A point inside a value/position control (slider, text area, stepper) is
+      kept exactly as the model placed it — the receipt still names the
+      element, but snapping would move a caret or change a value.
     * Any other action (or a point with no AX element) passes through untouched.
 
     Returns ``(action, record)`` where ``record`` is the step-receipt entry for
     click-family actions (planned/final frame point, resolved logical point,
-    and the AX element under it), or ``None`` for non-pointer actions.  Raises
-    :class:`TargetingError` when an explicit ``ref`` cannot be resolved.
+    button/modifiers, and the AX element under it), or ``None`` for non-pointer
+    actions.  Raises :class:`TargetingError` when an explicit ``ref`` cannot be
+    resolved.
     """
     kind = str(action.get("kind") or "")
     if kind not in POINT_CLICK_KINDS:
@@ -414,8 +489,12 @@ def resolve_click_target(
 
     refined = dict(action)
     ref = refined.pop("ref", None)
-    planned: tuple[int, int] | None = None
-    record: dict[str, Any] = {"kind": kind}
+    button, modifiers = _click_button_and_modifiers(refined)
+    record: dict[str, Any] = {
+        "kind": kind,
+        "button": button,
+        "modifiers": list(modifiers),
+    }
 
     if ref is not None:
         target = ax_target_for_ref(tree, ref)
@@ -451,7 +530,7 @@ def resolve_click_target(
             desktop_point = frame_point_to_desktop(geometry, float(planned[0]), float(planned[1]))
             if desktop_point is not None:
                 target = ax_target_at_point(tree, desktop_point)
-                if target is not None:
+                if target is not None and target.activates:
                     snapped = desktop_point_to_frame_point(geometry, *target.center)
                     if snapped is not None:
                         final = snapped
@@ -504,6 +583,7 @@ __all__ = [
     "desktop_point_to_frame_point",
     "format_ax_directory",
     "frame_point_to_desktop",
+    "is_activation_node",
     "is_interactive_node",
     "normalize_ax_action",
     "press_ax_op",

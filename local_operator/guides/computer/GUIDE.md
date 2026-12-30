@@ -156,13 +156,24 @@ Agents must never run `tccutil reset`, trigger prompts or operate consent UI.
    follow-up `command` for what is left. One-step asks stay `apps`/`act`.
    Each round also carries a compact AX element directory of the target window
    (`ref`, role, label, bounds), so the planner can aim a click at a small
-   labelled control by `ref` (the runtime clicks the element's exact centre)
-   instead of guessing pixels; a coordinate click is snapped to the actionable
-   AX element at that point when one exists. Each step row records its click
-   receipt (`clicks`: planned/final frame point, screen point, AX element) and
-   `changed`. A click that changed nothing is never repeated blind: the loop
-   first retries the same element as an AX press when it supports one, else
-   stops with `stop_reason="no_change"` instead of burning `max_steps`.
+   labelled activation control by `ref` (the runtime clicks the element's exact
+   centre) instead of guessing pixels. A coordinate click inside or just
+   outside an *activating* AX element (press/open/confirm/pick) is snapped to
+   that element's centre; a click inside a slider, text area or other
+   value/position control keeps the exact point (the receipt still names the
+   element). Each step row records its click receipt (`clicks`: planned/final
+   frame point, screen point, button/modifiers, AX element) and `changed`,
+   which is pixel-exact screenshot identity: an animating UI (caret, clock,
+   spinner, composited pointer) reports `changed: true` every step and the
+   no-op handling below simply never triggers. A click that changed nothing is
+   never repeated blind: the loop first retries the same element as an AX
+   press when it supports one; if the planner re-issues an identical click
+   (same kind, point, button and modifiers) on an unchanged screen, that click
+   is dropped — fresh non-click actions in the same plan still run — and when
+   nothing else remains the loop stops with `stop_reason="no_change"` instead
+   of burning `max_steps`. After a `no_change` stop, re-observe and act
+   explicitly (`act` with an `ax_action` press or grounded coordinates) rather
+   than resending the same command.
 3. **Batch safe sequential steps (`op="batch"`):** Combine deterministic step
    sequences targeting the same app and observation into one `batch` call to
    save turns and tokens. Every action in `batch` is individually validated
