@@ -519,7 +519,7 @@ def _install_fixture(monkeypatch: Any, rows: Any = None) -> None:
     from local_operator.mobile import resources
     from local_operator.session.runtime import registry
 
-    monkeypatch.setattr(registry, "scan", lambda root=None: FIXTURE if rows is None else rows)
+    monkeypatch.setattr(registry, "scan", lambda root=None, **kw: FIXTURE if rows is None else rows)
     monkeypatch.setattr(
         resources,
         "session_resource_usage",
@@ -629,7 +629,7 @@ def test_the_sessions_table_leads_with_words_while_json_keeps_the_token(
         heartbeat_at=NOW - 300.0,
         busy=True,
     )
-    monkeypatch.setattr(registry, "scan", lambda root=None: [(quiet, "wedged")])
+    monkeypatch.setattr(registry, "scan", lambda root=None, **kw: [(quiet, "wedged")])
     # Usage sampling is for LIVE pids only, so this one has no measurement at
     # all — which is itself part of what the /info row now declines to print.
     monkeypatch.setattr(resources, "session_resource_usage", lambda pids, **kwargs: {})
@@ -1069,7 +1069,7 @@ def test_sessions_empty_copy_names_the_search_that_was_asked_for(
     monkeypatch.setattr(cli, "config_dir", lambda: tmp_path)
     from local_operator.session.runtime import registry
 
-    monkeypatch.setattr(registry, "scan", lambda root=None: [])
+    monkeypatch.setattr(registry, "scan", lambda root=None, **kw: [])
 
     code = cli.sessions_command(
         argparse.Namespace(json=False, sessions_command=None, all=True, limit=None)
@@ -1336,7 +1336,7 @@ def test_a_killed_runtime_is_still_explained_though_its_record_says_busy(
         heartbeat_at=NOW - 600.0,
         busy=True,
     )
-    monkeypatch.setattr(registry, "scan", lambda root=None: [(killed, "stale")])
+    monkeypatch.setattr(registry, "scan", lambda root=None, **kw: [(killed, "stale")])
     _seed_outcome(
         tmp_path,
         "0badc0de0bad",
@@ -1888,7 +1888,7 @@ def test_a_wide_title_model_and_needs_are_clamped_by_cells(
         )
         for record, state in FIXTURE
     ]
-    monkeypatch.setattr(registry, "scan", lambda root=None: wide)
+    monkeypatch.setattr(registry, "scan", lambda root=None, **kw: wide)
 
     code = cli.sessions_command(
         argparse.Namespace(json=False, sessions_command=None, all=False, limit=None)
@@ -2057,7 +2057,7 @@ def test_sequence_glyph_rows_keep_the_table_header_width(
 
     _install_fixture(monkeypatch)
     monkeypatch.setattr(cli, "config_dir", lambda: tmp_path)
-    monkeypatch.setattr(registry, "scan", lambda root=None: GLYPH_FIXTURE)
+    monkeypatch.setattr(registry, "scan", lambda root=None, **kw: GLYPH_FIXTURE)
     # Seeded on the idle rows: the two gated rows above suppress a stale outcome
     # by design, and this case is about the column's cell arithmetic. One per
     # glyph class, so BOTH clamps are measured on the rendered table.
