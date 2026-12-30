@@ -1010,6 +1010,42 @@ def birth_token(pid: int) -> str | None:
     return None if sample is None else sample.birth
 
 
+def _lstart_epoch(token: str) -> int:
+    """Decode the C-locale UTC form without depending on the reader's locale."""
+    import calendar
+
+    _day, month, mday, clock, year = token.split()
+    hour, minute, second = (int(part) for part in clock.split(":"))
+    return calendar.timegm(
+        (int(year), _LSTART_MONTHS.index(month) + 1, int(mday), hour, minute, second, 0, 0, 0)
+    )
+
+
+def valid_birth_token(scheme: str | None, token: str | None) -> bool:
+    """Whether a token is a canonical measurement for this scheme.
+
+    Discovery uses this only to corroborate a mismatch. Compare the original
+    strings for identity, never a timezone conversion or rounded timestamp.
+    """
+    if not token:
+        return False
+    if scheme == BIRTH_SCHEME_PROC_STARTTIME:
+        # /proc field 22 is an unsigned decimal count of ticks.
+        return (
+            token.isascii()
+            and token.isdecimal()
+            and len(token) <= 20
+            and (token == "0" or not token.startswith("0"))
+            and int(token) < 2**64
+        )
+    if scheme == BIRTH_SCHEME_PS_LSTART:
+        try:
+            return _lstart_token(_lstart_epoch(token)) == token
+        except (ValueError, IndexError, OverflowError, OSError):
+            return False
+    return False
+
+
 def start_epochs(pids: Iterable[int]) -> dict[int, float | None]:
     """Wall-clock start time (epoch seconds) of each live pid, from ONE probe.
 
@@ -1029,8 +1065,6 @@ def start_epochs(pids: Iterable[int]) -> dict[int, float | None]:
     absence and ``None`` as doubt, never as death.
     Resolution is one second on macOS (``lstart``) and one clock tick on Linux.
     """
-    import calendar
-
     samples = process_samples(pids)
     if not samples:
         return {}
@@ -1054,27 +1088,7 @@ def start_epochs(pids: Iterable[int]) -> dict[int, float | None]:
             if token and scheme == BIRTH_SCHEME_PROC_STARTTIME and boot is not None and ticks:
                 epoch = boot + int(token) / ticks
             elif token and scheme == BIRTH_SCHEME_PS_LSTART:
-                # The collapsed C-locale, UTC form `_ps_samples`/`_lstart_token`
-                # store ("Thu Nov 20 09:14:03 2026"). Parsed with this module's own
-                # name tables, never `time.strptime`, whose %a/%b follow the
-                # PROCESS locale — the drift `_PS_PINNED_ENV` exists to rule out.
-                _day, month, mday, clock, year = token.split()
-                hour, minute, second = (int(part) for part in clock.split(":"))
-                epoch = float(
-                    calendar.timegm(
-                        (
-                            int(year),
-                            _LSTART_MONTHS.index(month) + 1,
-                            int(mday),
-                            hour,
-                            minute,
-                            second,
-                            0,
-                            0,
-                            0,
-                        )
-                    )
-                )
+                epoch = float(_lstart_epoch(token))
         except (ValueError, IndexError):
             epoch = None
         out[pid] = epoch

@@ -370,13 +370,20 @@ def test_reused_pid_is_never_dialled(tmp_path: Path, monkeypatch: pytest.MonkeyP
     session = tmp_path / "sessions" / "s1"
     session.mkdir(parents=True)
     (session / ".execution-lease").write_text(
-        json.dumps(dict(pid=MINE, generation="test", birth_scheme="test", birth_token="old"))
+        json.dumps(
+            dict(
+                pid=MINE,
+                generation="test",
+                birth_scheme=procstate.BIRTH_SCHEME_PROC_STARTTIME,
+                birth_token="100",
+            )
+        )
     )
-    monkeypatch.setattr(procstate, "birth_scheme", lambda: "test")
+    monkeypatch.setattr(procstate, "birth_scheme", lambda: procstate.BIRTH_SCHEME_PROC_STARTTIME)
     monkeypatch.setattr(
         roster,
         "process_samples",
-        lambda pids: {MINE: procstate.ProcessSample(zombie=False, birth="new")},
+        lambda pids: {MINE: procstate.ProcessSample(zombie=False, birth="200")},
     )
     dialled: list[int] = []
     rows = build(
@@ -388,6 +395,70 @@ def test_reused_pid_is_never_dialled(tmp_path: Path, monkeypatch: pytest.MonkeyP
     assert rows[0].state == "stale"
     assert rows[0].reachability == REACHABLE_GONE
     assert not dialled
+
+
+@pytest.mark.parametrize(
+    "hint,stores,expected_root,state",
+    [
+        ("", ["a"], "a", "stale"),
+        ("different", ["a"], "a", "stale"),
+        ("", ["b"], "b", "wedged"),
+        ("a", ["a", "b"], "a", "stale"),
+        ("b", ["a", "b"], "b", "wedged"),
+        ("", ["a", "b"], "", None),
+    ],
+)
+def test_roster_uses_the_selected_records_own_store(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    hint: str,
+    stores: list[str],
+    expected_root: str,
+    state: str | None,
+) -> None:
+    """Two stores can publish the same PID. Neither CWD nor scan order is identity."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(procstate, "birth_scheme", lambda: procstate.BIRTH_SCHEME_PROC_STARTTIME)
+    monkeypatch.setattr(
+        roster,
+        "process_samples",
+        lambda pids: {MINE: procstate.ProcessSample(zombie=False, birth="200")},
+    )
+    for name in ["", *stores]:
+        session = tmp_path / name / "sessions" / "s1"
+        session.mkdir(parents=True)
+        (session / ".execution-lease").write_text(
+            json.dumps(
+                dict(
+                    pid=MINE,
+                    generation="g",
+                    birth_scheme=procstate.BIRTH_SCHEME_PROC_STARTTIME,
+                    birth_token="200" if name == "b" else "100",
+                )
+            )
+        )
+        if name:
+            mobile = tmp_path / name / "run" / "mobile"
+            mobile.mkdir(parents=True)
+            current = record(MINE, heartbeat_at=time.time() - 1800, version=name)
+            (mobile / f"{MINE}.json").write_text(json.dumps(current.to_json()))
+    owners = {MINE: hint, **{GONE_PID + i: name for i, name in enumerate(stores)}}
+    dialled = []
+    local = tmp_path / "local"
+    rows = build_roster(
+        local,
+        processes=[proc(pid) for pid in owners],
+        fleet=view(local, sockets=SocketEvidence(available=True, ports={MINE: 5000})),
+        env_of=lambda pid: (
+            f"LOCAL_OPERATOR_CONFIG_DIR={tmp_path / owners[pid]}" if owners[pid] else ""
+        ),
+        connect=lambda port, timeout: dialled.append(port) or True,
+    )
+    row = next(r for r in rows if r.pid == MINE)
+    assert row.record_root == (str(tmp_path / expected_root) if expected_root else "")
+    assert row.state == state
+    assert row.build_version == expected_root
+    assert dialled == ([5000] if state == "wedged" else [])
 
 
 def test_a_zombie_is_never_dialled_and_never_reported_live(

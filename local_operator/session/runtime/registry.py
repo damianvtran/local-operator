@@ -627,6 +627,8 @@ class Liveness(NamedTuple):
     """
 
     state: Literal["live", "wedged", "stale"]
+    # The PID may be alive while the publication is stale. Only the PID
+    # fact licenses a physical sweep. Consumers of session state use state.
     pid_alive: bool
     heartbeat_age_s: float
 
@@ -670,14 +672,14 @@ def _reused_session_pid(
         return False
     from local_operator.session_lease import LEASE_NAME, _read_claim
 
-    try:
-        claim = _read_claim(root / "sessions" / sid / LEASE_NAME)
-    except (AttributeError, RecursionError):
-        # A JSON scalar/list or a tree too deep to parse is still an unreadable claim.
-        return False
+    claim = _read_claim(root / "sessions" / sid / LEASE_NAME, strict_identity=True)
     if claim.pid != record.pid or not claim.generation:
         return False
-    return sample.is_birth(*claim.birth) is False
+    return (
+        sample.is_birth(*claim.birth) is False
+        and procstate.valid_birth_token(claim.birth_scheme, claim.birth_token)
+        and procstate.valid_birth_token(claim.birth_scheme, sample.birth)
+    )
 
 
 def classify(
@@ -746,15 +748,12 @@ def classify(
     else:
         zombie_probe = zombie_probe_due(record, moment) if check_zombie is None else check_zombie
         alive = pid_alive(record.pid, check_zombie=zombie_probe)
-    if (
-        alive
-        and age > HEARTBEAT_TIMEOUT_S
+    if not alive or (
+        age > HEARTBEAT_TIMEOUT_S
         and sample is not None
         and session_root is not None
         and _reused_session_pid(record, session_root, sample)
     ):
-        alive = False
-    if not alive:
         state: Literal["live", "wedged", "stale"] = "stale"
     elif age > HEARTBEAT_TIMEOUT_S:
         state = "wedged"
@@ -880,7 +879,9 @@ def scan(
     """Read every record in one namespace, classifying each as ``live`` /
     ``wedged`` / ``stale``.
 
-    - ``stale``: pid is gone — the record is moved aside (:func:`_reap_dead_record`).
+    - ``stale``: the owner is gone. A dead PID permits moving its record
+      aside. A reused live PID may publish a replacement at any time, so
+      its old record stays in place until the PID exits or republishes.
     - ``wedged``: pid alive but the owner has not reported for longer than
       the timeout. The daemon keeps the record and shows it degraded; the
       verdict's exact weight is :func:`classify`'s to state, and it is not a
@@ -987,16 +988,11 @@ def scan(
     # a reaping scan still removes what it proves dead — because the two loops
     # walk the same sorted list.
     parsed: list[tuple[Path, T]] = []
-    # Re-serializing the discovery record would invent newer fields and drop
-    # unknown fields during a rolling upgrade. Keep the text we actually read
-    # only for quiet sessions that might need a guarded sweep.
-    publications: dict[Path, str] = {}
     # Consent checks need a complete inventory; glob can hide unreadable roots.
     paths = directory.iterdir() if strict else directory.glob("*.json")
     for path in sorted(p for p in paths if p.suffix == ".json"):
         try:
-            raw = path.read_text()
-            record = parse(json.loads(raw))
+            record = parse(json.loads(path.read_text()))
         except Exception as exc:  # noqa: BLE001 — one entry costs itself, never its neighbours
             if strict:
                 raise
@@ -1018,12 +1014,6 @@ def scan(
                 except OSError:
                     pass
             continue
-        if (
-            reap
-            and isinstance(record, SessionRecord)
-            and heartbeat_age_s(record, now=now) > HEARTBEAT_TIMEOUT_S
-        ):
-            publications[path] = raw
         parsed.append((path, record))
     # The zombie probe is the CLASSIFIER's policy, not this function's: it costs
     # a `ps` fork on macOS, so it is spent only on records whose heartbeat has
@@ -1053,8 +1043,11 @@ def scan(
         verdict = classify(
             record, now=now, check_zombie=check_zombie, sample=sample, session_root=session_root
         )
+        # A birth mismatch makes the record stale, but a live holder could
+        # republish between any final read and a rename of its PID path.
+        # The sweep therefore remains strictly a dead-PID operation.
         if not verdict.pid_alive and reap:
-            _reap_dead_record(directory, path, record.pid, expected=publications.get(path))
+            _reap_dead_record(directory, path, record.pid)
         out.append((record, verdict.state))
     return out
 
@@ -1102,9 +1095,7 @@ def _unreadable_expired(path: Path, now: float, ttl_s: float) -> bool:
     return age > ttl_s or age < 0
 
 
-def _reap_dead_record(
-    directory: Path, path: Path, pid: int, *, expected: str | None = None
-) -> None:
+def _reap_dead_record(directory: Path, path: Path, pid: int) -> None:
     """Move one proven-dead record into the sidecar instead of deleting it.
 
     Best-effort in the same direction :func:`scan` always was: a sidecar that
@@ -1121,16 +1112,9 @@ def _reap_dead_record(
         # uniquified: two deaths of the same pid are two different processes,
         # and the newer one (a recycled pid) is the one the classifier is
         # being asked about.
-        # A new holder can publish to the same PID path during the batch
-        # probe. Check again immediately before moving a quiet publication.
-        # If it changed or the move fails, leave it for the next scan. In
-        # particular a failed rename must not unlink a replacement.
-        if expected is not None and path.read_text() != expected:
-            return
         os.replace(path, sidecar / f"{pid}.json")
-    except (OSError, UnicodeError):
-        if expected is None:
-            _unlink_quietly(path)
+    except OSError:
+        _unlink_quietly(path)
         return
     _prune_reaped(sidecar)
 

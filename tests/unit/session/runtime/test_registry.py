@@ -82,12 +82,17 @@ def _lease(root: Path, record: SessionRecord, **changes: object) -> Path:
     session = root / "sessions" / record.session_id
     session.mkdir(parents=True, exist_ok=True)
     path = session / ".execution-lease"
-    claim = dict(pid=record.pid, generation="test", birth_scheme="test", birth_token="old")
+    claim = dict(
+        pid=record.pid,
+        generation="test",
+        birth_scheme=procstate.BIRTH_SCHEME_PROC_STARTTIME,
+        birth_token="100",
+    )
     path.write_text(json.dumps({**claim, **changes}))
     return path
 
 
-def test_quiet_reused_pid_is_stale_and_only_a_writer_sweeps(
+def test_quiet_reused_pid_is_stale_but_no_scan_moves_the_live_pid_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A system process inherited an exec runtime's PID at reboot. It cannot answer."""
@@ -102,20 +107,21 @@ def test_quiet_reused_pid_is_stale_and_only_a_writer_sweeps(
     payload["newer"] = True
     path.write_text(json.dumps(payload))
     original = path.read_bytes()
-    monkeypatch.setattr(procstate, "birth_scheme", lambda: "test")
+    monkeypatch.setattr(procstate, "birth_scheme", lambda: procstate.BIRTH_SCHEME_PROC_STARTTIME)
     calls: list[list[int]] = []
 
     def sample(pids: list[int]) -> dict[int, procstate.ProcessSample]:
         calls.append(list(pids))
-        return {pid: procstate.ProcessSample(zombie=False, birth="new") for pid in pids}
+        return {pid: procstate.ProcessSample(zombie=False, birth="200") for pid in pids}
 
     monkeypatch.setattr(registry, "process_samples", sample)
     assert registry.scan(tmp_path, reap=False)[0][1] == "stale"
     assert calls == [[record.pid]]
     assert path.read_bytes() == original
     assert registry.scan(tmp_path)[0][1] == "stale"
-    assert not path.exists()
-    assert (path.parent / registry.REAPED_DIRNAME / path.name).read_bytes() == original
+    assert registry.scan(tmp_path)[0][1] == "stale"
+    assert path.read_bytes() == original
+    assert not (path.parent / registry.REAPED_DIRNAME).exists()
     assert claim.exists(), "discovery never reaps the independently owned lease"
 
 
@@ -138,9 +144,9 @@ def test_quiet_owner_stays_wedged_without_proof_of_reuse(
 ) -> None:
     record = _quiet_session(tmp_path)
     claim = _lease(tmp_path, record)
-    birth = "new"
+    birth = "200"
     if case == "same":
-        birth = "old"
+        birth = "100"
     elif case == "missing":
         claim.unlink()
     elif case == "torn":
@@ -155,7 +161,7 @@ def test_quiet_owner_stays_wedged_without_proof_of_reuse(
         _lease(tmp_path, record, pid=record.pid + 1)
     elif case == "other-scheme":
         _lease(tmp_path, record, birth_scheme="not-comparable")
-    monkeypatch.setattr(procstate, "birth_scheme", lambda: "test")
+    monkeypatch.setattr(procstate, "birth_scheme", lambda: procstate.BIRTH_SCHEME_PROC_STARTTIME)
     monkeypatch.setattr(
         registry,
         "process_samples",
@@ -166,6 +172,59 @@ def test_quiet_owner_stays_wedged_without_proof_of_reuse(
     )
     assert registry.scan(tmp_path)[0][1] == "wedged"
     assert registry.record_path(record.pid, tmp_path).exists()
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"birth_token": ["200"]},
+        {"birth_token": {"start": "200"}},
+        {"birth_token": True},
+        {"birth_token": 100},
+        {"birth_token": "00200"},
+        {"birth_token": "invalid"},
+        {"birth_scheme": 1},
+        {"generation": {"gen": "g"}},
+        {"generation": " "},
+    ],
+)
+def test_malformed_claim_cannot_demote_a_quiet_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changes: dict[str, object]
+) -> None:
+    record = _quiet_session(tmp_path)
+    _lease(tmp_path, record, **changes)
+    monkeypatch.setattr(procstate, "birth_scheme", lambda: procstate.BIRTH_SCHEME_PROC_STARTTIME)
+    monkeypatch.setattr(
+        registry,
+        "process_samples",
+        lambda pids: {record.pid: procstate.ProcessSample(zombie=False, birth="200")},
+    )
+    assert registry.scan(tmp_path)[0][1] == "wedged"
+    assert registry.record_path(record.pid, tmp_path).exists()
+
+
+@pytest.mark.parametrize(
+    "claimed, sampled, expected",
+    [
+        ("Wed Dec 30 15:06:11 2026", "Wed Dec 30 15:06:12 2026", "stale"),
+        ("Wed Dec 30 15:06:11 2026", "Wed Dec 30 15:06:11 2026", "wedged"),
+        ("Wed Dec 30 15:06:11 2026", "invalid", "wedged"),
+        ("Thu Dec 30 15:06:11 2026", "Wed Dec 30 15:06:11 2026", "wedged"),
+        ("Wed Dec 30 15:06:99 2026", "Wed Dec 30 15:06:11 2026", "wedged"),
+    ],
+)
+def test_birth_comparison_requires_two_valid_utc_tokens(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, claimed: str, sampled: str, expected: str
+) -> None:
+    record = _quiet_session(tmp_path)
+    _lease(tmp_path, record, birth_scheme=procstate.BIRTH_SCHEME_PS_LSTART, birth_token=claimed)
+    monkeypatch.setattr(procstate, "birth_scheme", lambda: procstate.BIRTH_SCHEME_PS_LSTART)
+    monkeypatch.setattr(
+        registry,
+        "process_samples",
+        lambda pids: {record.pid: procstate.ProcessSample(zombie=False, birth=sampled)},
+    )
+    assert registry.scan(tmp_path)[0][1] == expected
 
 
 def test_fresh_or_cheap_scan_skips_identity_work(
@@ -192,37 +251,45 @@ def test_reused_pid_scan_preserves_a_republished_record(
     _lease(tmp_path, stale)
     replacement = make_record()
     replacement.session_id = "successor"
-    monkeypatch.setattr(procstate, "birth_scheme", lambda: "test")
+    monkeypatch.setattr(procstate, "birth_scheme", lambda: procstate.BIRTH_SCHEME_PROC_STARTTIME)
 
     def sample(pids: list[int]) -> dict[int, procstate.ProcessSample]:
         registry.publish(replacement, root=tmp_path)
-        return {pid: procstate.ProcessSample(zombie=False, birth="new") for pid in pids}
+        return {pid: procstate.ProcessSample(zombie=False, birth="200") for pid in pids}
 
     monkeypatch.setattr(registry, "process_samples", sample)
     assert registry.scan(tmp_path)[0][1] == "stale"
     assert [(r.session_id, s) for r, s in registry.scan(tmp_path)] == [("successor", "live")]
 
 
-def test_failed_reuse_sweep_cannot_unlink_a_successor(
+def test_reused_pid_scan_never_attempts_a_racy_rename(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """A successor can publish after the last possible read, just before rename."""
     stale = _quiet_session(tmp_path)
     _lease(tmp_path, stale)
     path = registry.record_path(stale.pid, tmp_path)
-    monkeypatch.setattr(procstate, "birth_scheme", lambda: "test")
+    monkeypatch.setattr(procstate, "birth_scheme", lambda: procstate.BIRTH_SCHEME_PROC_STARTTIME)
     monkeypatch.setattr(
         registry,
         "process_samples",
-        lambda pids: {stale.pid: procstate.ProcessSample(zombie=False, birth="new")},
+        lambda pids: {stale.pid: procstate.ProcessSample(zombie=False, birth="200")},
     )
+    replace = os.replace
+    attempts = []
 
-    def fail_move(source: Path, destination: Path) -> None:
-        source.write_text("successor")
-        raise OSError("competing sweep")
+    def race(source: Path, destination: Path) -> None:
+        if source == path:
+            attempts.append(source)
+            successor = make_record()
+            successor.session_id = "successor"
+            registry.publish(successor, root=tmp_path)
+        replace(source, destination)
 
-    monkeypatch.setattr(os, "replace", fail_move)
+    monkeypatch.setattr(os, "replace", race)
     assert registry.scan(tmp_path)[0][1] == "stale"
-    assert path.read_text() == "successor"
+    assert not attempts
+    assert path.exists()
 
 
 def test_scan_reaps_dead_pid_records(tmp_path: Path) -> None:

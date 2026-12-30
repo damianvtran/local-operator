@@ -395,7 +395,7 @@ def build_roster(
 
     # FOREIGN ROOTS: one bounded scan each, for the runtimes this store cannot
     # describe. See FOREIGN_ROOT_LIMIT for the cap and why it exists.
-    foreign: dict[int, Any] = {}
+    foreign: dict[int, dict[str, SessionRecord]] = {}
     needed = sorted(
         {
             roots[pid]
@@ -422,7 +422,26 @@ def build_roster(
         except (OSError, ValueError):
             continue
         for record, _state in scanned:
-            foreign.setdefault(record.pid, record)
+            if record.pid in roots and record.pid not in view.records:
+                foreign.setdefault(record.pid, {})[root_text] = record
+
+    # Bind each publication to the store we actually read. The process's
+    # environment can be absent or name a different root after PID reuse.
+    # Prefer a matching store over scan order. Where multiple siblings claim
+    # the same PID without a match, neither a lease nor a dial is justified.
+    sources = dict(view.records)
+    record_roots = {pid: view.root for pid in view.records}
+    ambiguous: set[int] = set()
+    for pid, candidates in foreign.items():
+        if roots[pid] in candidates:
+            selected = roots[pid]
+        elif len(candidates) == 1:
+            selected = next(iter(candidates))
+        else:
+            ambiguous.add(pid)
+            continue
+        sources[pid] = candidates[selected]
+        record_roots[pid] = Path(selected)
 
     # ONE LIVENESS ANSWER PER ROW, AND ONE ZOMBIE PROBE FOR THE WHOLE ROSTER.
     #
@@ -462,8 +481,7 @@ def build_roster(
     for pid in pids:
         # ``classify`` wants the RECORD, and either store's will do: the swept
         # store's first (its row is this roster's own), else the sibling's.
-        here = view.records.get(pid)
-        source = here if here is not None else foreign.get(pid)
+        source = sources.get(pid)
         sample = samples.get(pid)
         if source is not None:
             states[pid] = registry.classify(
@@ -471,7 +489,7 @@ def build_roster(
                 now=moment,
                 sample=sample,
                 check_zombie=False,
-                session_root=view.root if here is not None else Path(roots[pid]),
+                session_root=record_roots[pid],
             ).state
             alive[pid] = states[pid] != "stale"
         else:
@@ -479,7 +497,9 @@ def build_roster(
 
     if probe:
         alive_ports: dict[int, int] = {
-            pid: port for pid, port in ports.items() if alive.get(pid, False)
+            pid: port
+            for pid, port in ports.items()
+            if alive.get(pid, False) and pid not in ambiguous
         }
         # Resolved through the module attribute rather than as a default bound at
         # definition time, so a caller (or a test) that replaces the connect sees its
@@ -498,7 +518,7 @@ def build_roster(
         # The facts of a SIBLING store's runtime come from ITS record: this store
         # cannot describe it, and a row that lists the pid and says nothing else is
         # the state the roster exists to end.
-        elsewhere = foreign.get(pid)
+        elsewhere = sources.get(pid) if record is None else None
         if record is None and elsewhere is not None:
             if port is None:
                 sibling_port = int(getattr(elsewhere, "control_port", 0) or 0)
@@ -568,11 +588,7 @@ def build_roster(
                 reachability=reachability,
                 state=state,
                 has_record=has_record,
-                record_root=(
-                    str(view.root)
-                    if record is not None
-                    else roots.get(pid, "") if elsewhere is not None else ""
-                ),
+                record_root=str(record_roots[pid]) if pid in record_roots else "",
                 has_boot_record=isinstance(boot, dict),
                 busy=busy,
                 leaving=leaving,
