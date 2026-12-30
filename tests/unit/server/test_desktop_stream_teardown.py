@@ -138,7 +138,13 @@ async def test_cold_lookup_uses_meta_lane_and_snapshot_encode_uses_snapshot_work
     monkeypatch.setattr(routes, "_sse_data", serialize)
     try:
         sid = await pool.create(str(tmp_path))
-        response = await _open_stream(app, sid)
+        # The marker-present fast path answers synchronously; the off-loop
+        # meta-lane contract this test guards is the markerless lookup, whose
+        # journal walk must never queue behind snapshot work.
+        sid_markerless = await pool.create(str(tmp_path))
+        (tmp_path / "sessions" / sid_markerless / "desktop.json").unlink()
+        (tmp_path / "sessions" / sid_markerless / "transcript.jsonl").write_text("")
+        response = await _open_stream(app, sid_markerless)
         try:
             frames = await _first_frames(response, 2)
             assert [f["type"] for f in frames] == ["open", "snapshot"]
@@ -197,6 +203,10 @@ async def test_cold_locate_does_not_queue_behind_a_saturated_snapshot_pool(tmp_p
     try:
         assert await asyncio.to_thread(entered.wait, 5.0)
         sid = await pool.create(str(tmp_path))
+        # Markerless: the locate flight rides the meta lane (the marker fast
+        # path is synchronous and never touches any pool).
+        (tmp_path / "sessions" / sid / "desktop.json").unlink()
+        (tmp_path / "sessions" / sid / "transcript.jsonl").write_text("")
         async with asyncio.timeout(2.0):
             async with pool.session(sid, read=True) as bridge:
                 assert bridge.remote is not None
