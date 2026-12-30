@@ -1,26 +1,26 @@
 {
   "referrers": [
     {
-      "count": 23,
+      "count": 28,
       "referrer": "Google",
-      "uniques": 21,
-      "views": 23
+      "uniques": 26,
+      "views": 28
     },
     {
-      "count": 15,
+      "count": 14,
       "referrer": "github.com",
       "uniques": 12,
-      "views": 15
-    },
-    {
-      "count": 2,
-      "referrer": "aitinkerers.org",
-      "uniques": 1,
-      "views": 2
+      "views": 14
     },
     {
       "count": 1,
       "referrer": "Bing",
+      "uniques": 1,
+      "views": 1
+    },
+    {
+      "count": 1,
+      "referrer": "DuckDuckGo",
       "uniques": 1,
       "views": 1
     },
@@ -135,6 +135,16 @@
       "count": 5298,
       "date": "2026-12-27",
       "uniques": 483
+    },
+    {
+      "count": 4392,
+      "date": "2026-12-28",
+      "uniques": 492
+    },
+    {
+      "count": 7380,
+      "date": "2026-12-29",
+      "uniques": 406
     }
   ],
   "traffic_views": [
@@ -222,7 +232,17 @@
       "count": 46,
       "date": "2026-12-27",
       "uniques": 11
+    },
+    {
+      "count": 49,
+      "date": "2026-12-28",
+      "uniques": 36
+    },
+    {
+      "count": 27,
+      "date": "2026-12-29",
+      "uniques": 21
     }
   ],
-  "updated_at": "2026-12-30T20:27:04Z"
+  "updated_at": "2026-12-30T20:36:59Z"
 }
