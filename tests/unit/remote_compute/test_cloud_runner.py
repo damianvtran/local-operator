@@ -921,6 +921,93 @@ def test_run_isolation_probes_real_timeout_on_ecs_aborts_gate(
         )
 
 
+def _patch_proc_self_environ(monkeypatch: pytest.MonkeyPatch, outcome: bytes | OSError) -> None:
+    """Make only the `/proc/self/environ` read raise `outcome` or serve its bytes."""
+    import builtins
+
+    real_open = builtins.open
+
+    def fake_open(file: Any, *args: Any, **kwargs: Any) -> Any:
+        if str(file) == "/proc/self/environ":
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return io.BytesIO(outcome)
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", fake_open)
+
+
+@pytest.mark.parametrize(
+    "err",
+    [
+        PermissionError(13, "Permission denied"),
+        FileNotFoundError(2, "No such file or directory"),
+    ],
+)
+def test_run_isolation_probes_unreadable_proc_self_environ_does_not_abort(
+    monkeypatch: pytest.MonkeyPatch, err: OSError, _no_probe_network
+):
+    """EACCES after PR_SET_DUMPABLE=0 is the hardening working, not a boot abort.
+
+    Linux chowns /proc/self/environ to root 0400 once the runner is non-dumpable
+    (verified above by PR_GET_DUMPABLE == 0), so its own read legitimately gets
+    EACCES. The probe must treat that like the macOS ENOENT case — unmeasured —
+    instead of letting the PermissionError escape and exit 1 right after the
+    bootstrap 200. Window B cycler E2E hit exactly this abort.
+    """
+    _stub_isolation_sibling_probes(monkeypatch)
+    monkeypatch.setattr(sys, "platform", "linux")
+    _patch_proc_self_environ(monkeypatch, err)
+    report = run_isolation_probes(
+        run_token="run-token-1234567890",
+        connection=_connection(),
+        shared_client=_mock_shared(),
+        probe_aws=False,
+    )
+    assert report["prctl_verified"] is True
+    assert report["proc_self_environ_clean"] is False
+
+
+def test_run_isolation_probes_readable_proc_self_environ_is_verified(
+    monkeypatch: pytest.MonkeyPatch, _no_probe_network
+):
+    _stub_isolation_sibling_probes(monkeypatch)
+    monkeypatch.setattr(sys, "platform", "linux")
+    _patch_proc_self_environ(monkeypatch, b"PATH=/usr/bin\0HOME=/tmp\0")
+    report = run_isolation_probes(
+        run_token="run-token-1234567890",
+        connection=_connection(),
+        shared_client=_mock_shared(),
+        probe_aws=False,
+    )
+    assert report["proc_self_environ_clean"] is True
+
+
+@pytest.mark.parametrize(
+    "leaky",
+    [
+        b"PATH=/usr/bin\0LOP_RUN_TOKEN=run-token-1234567890\0",
+        b"PATH=/usr/bin\0RADIENT_API_KEY=sk-test\0",
+        b"PATH=/usr/bin\0SOME=run-token-1234567890\0",
+    ],
+)
+def test_run_isolation_probes_readable_proc_self_environ_leak_still_fails_closed(
+    monkeypatch: pytest.MonkeyPatch, leaky: bytes, _no_probe_network
+):
+    """A readable environ is still checked fail-closed: the EACCES arm must not
+    turn into a blanket skip when the kernel lets the read through."""
+    _stub_isolation_sibling_probes(monkeypatch)
+    monkeypatch.setattr(sys, "platform", "linux")
+    _patch_proc_self_environ(monkeypatch, leaky)
+    with pytest.raises(IsolationProbeError, match="/proc/self/environ contains run token material"):
+        run_isolation_probes(
+            run_token="run-token-1234567890",
+            connection=_connection(),
+            shared_client=_mock_shared(),
+            probe_aws=False,
+        )
+
+
 def test_supervisor_boot_exits_nonzero_before_daemon_when_task_role_unchecked(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

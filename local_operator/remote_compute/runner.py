@@ -1205,8 +1205,13 @@ def run_isolation_probes(
         ):
             raise IsolationProbeError("/proc/self/environ contains run token material.")
         report["proc_self_environ_clean"] = True
-    except FileNotFoundError:
-        report["proc_self_environ_clean"] = False  # macOS dev host (non-procfs)
+    except (FileNotFoundError, PermissionError):
+        # Unreadable here is not a leak: macOS has no procfs (ENOENT), and on
+        # Linux the PR_SET_DUMPABLE=0 verified above makes /proc/self/environ
+        # root-owned 0400 so the runner's own read gets EACCES. The kernel has
+        # already closed that path; whenever the bytes ARE readable the leak
+        # check above stays fail-closed (any token material raises).
+        report["proc_self_environ_clean"] = False
 
     from local_operator.tools.shell_env import BASE_ALLOWLIST, child_environment
 
