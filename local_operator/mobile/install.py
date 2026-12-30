@@ -1800,8 +1800,8 @@ def _supervised_pid() -> int | None:
 
     launchd prints ``pid = <n>`` only while a process is alive behind the label;
     systemd answers ``MainPID`` (``0`` when the unit is not running). Task
-    Scheduler publishes no pid through ``schtasks`` at all, which is why the
-    Windows answer below is "the task reports Running" rather than a pid.
+    Scheduler publishes no pid through ``schtasks``; on native Windows we match
+    the daemon's own command line (module + port) through CIM instead.
 
     ASKS NOTHING ABOUT A JOB THIS RUN DOES NOT OWN. The label is a fixed module
     constant while the plist path moves with ``$HOME``, so
@@ -1825,17 +1825,42 @@ def _supervised_pid() -> int | None:
         shown = supervisors.systemctl_user("show", "-p", "MainPID", "--value", SYSTEMD_UNIT)
         value = shown.stdout.strip() if shown.returncode == 0 else ""
         return int(value) if value.isdigit() and value != "0" else None
+    if kind == supervisors.SCHTASKS and supervisors._on_windows():
+        # schtasks publishes no pid, but CIM CommandLine + our port identifies
+        # the daemon interpreter without lsof or localized task status words.
+        pids = supervisors.daemon_pids(_task_identity())
+        return pids[0] if len(pids) == 1 else None
     return None
+
+
+def _task_identity(port: int | None = None) -> supervisors.TaskDaemonIdentity:
+    """Windows process identity for this daemon's schtasks stop/restart."""
+    from local_operator.mobile import fdlimit
+
+    resolved_port = (
+        port
+        if port is not None
+        else supervisors.task_port_from_record(task_record_path(), DEFAULT_PORT)
+    )
+    return supervisors.TaskDaemonIdentity(
+        module="local_operator.mobile.service",
+        port=resolved_port,
+        kill_tree=True,
+        pid_file=fdlimit.limits_path(),
+    )
 
 
 def _listening_pids(port: int) -> set[str] | None:
     """The pids listening on ``port``, or ``None`` when this box cannot be asked.
 
     ``lsof`` is the mechanism this repo already uses for exactly this question
-    (``session/runtime/control.py``); a machine without it — a slim container —
-    answers ``None``, and the caller says what it could not check instead of
-    pretending it did.
+    (``session/runtime/control.py``); on Windows ``Get-NetTCPConnection -State
+    Listen`` supplies the same answer without ``lsof`` or localized ``netstat``
+    state labels. A machine where neither works answers ``None``,
+    and the caller says what it could not check instead of pretending it did.
     """
+    if supervisors._on_windows():
+        return supervisors.windows_listening_pids(port)
     binary = shutil.which("lsof")
     if binary is None:
         return None
@@ -2290,11 +2315,11 @@ def _install_task(port: int, *, dry_run: bool, steps: list[str]) -> tuple[bool, 
     if not ok:
         return False, f"schtasks could not register the task: {detail}"
     steps.append(f"registered the scheduled task ({TASK_NAME})")
-    started = supervisors.schtasks(*supervisors.task_run_args(TASK_NAME))
-    if started.returncode:
-        return False, (started.stderr or started.stdout or "").strip()[:300] or (
-            "schtasks could not start the task"
-        )
+    started = supervisors.start_task(
+        TASK_NAME, identity=_task_identity(port), log_hint=str(log_path())
+    )
+    if not started.ok:
+        return False, started.detail
     steps.append("started the task")
     return True, ""
 
@@ -2325,15 +2350,18 @@ def uninstall(*, purge: bool = False, dry_run: bool = False) -> dict[str, object
             systemd_path().unlink(missing_ok=True)
             steps.append(f"removed {systemd_path()}")
         elif kind == supervisors.SCHTASKS:
-            # ``/Delete`` deregisters the task WITHOUT interrupting a running
-            # program — Microsoft's own wording for the verb is "This command
-            # doesn't delete the program that the task runs or interrupt a
-            # running program" — so an uninstall that only deletes leaves the
-            # portal daemon serving on its port with the password still loaded.
-            # ``/End`` first is the Windows spelling of the ``bootout`` the
-            # launchd arm issues and of Linux's ``disable --now``; it is the
-            # shape ``service_action`` already uses for ``stop``.
-            supervisors.schtasks(*supervisors.task_end_args(TASK_NAME))
+            # `/Delete` deregisters without interrupting the program, and `/End`
+            # alone kills only the cmd.exe wrapper (#6084): stop_task also kills
+            # and waits for the daemon child before the task is removed.
+            stopped = supervisors.stop_task(
+                TASK_NAME,
+                identity=_task_identity(),
+                log_hint=str(log_path()),
+                ignore_end_failure=True,
+            )
+            if not stopped.ok:
+                steps.append(stopped.detail)
+                return {"ok": False, "steps": steps, "error": stopped.detail}
             deleted, detail = supervisors.delete_task(TASK_NAME)
             if not deleted:
                 # REFUSED rather than quietly successful: the daemon is still
@@ -2390,23 +2418,18 @@ def service_action(action: str) -> dict[str, object]:
             "error": "" if ok else supervisors.translate_systemctl_error(result.stderr)[:300],
         }
     if kind == supervisors.SCHTASKS:
-        if action in ("stop", "restart"):
-            # `/End` on a task that is not running exits non-zero, which for a
-            # stop is the state the caller asked for; only a task that is not
-            # REGISTERED is a real failure, and its stderr says so.
-            ended = supervisors.schtasks(*supervisors.task_end_args(TASK_NAME))
-            if ended.returncode:
-                detail = (ended.stderr or ended.stdout or "").strip()
-                if "running" not in detail.lower():
-                    return {"ok": False, "error": detail[:300] or "schtasks could not stop it"}
-        if action in ("start", "restart"):
-            started = supervisors.schtasks(*supervisors.task_run_args(TASK_NAME))
-            ok = started.returncode == 0
-            return {
-                "ok": ok,
-                "error": "" if ok else ((started.stderr or started.stdout or "").strip()[:300]),
-            }
-        return {"ok": True, "error": ""}
+        identity = _task_identity()
+        hint = str(log_path())
+        if action == "restart":
+            # restart_task stops and verifies old daemon exit BEFORE /Run and
+            # verifies a NEW daemon pid afterwards — /Run rc=0 alone reports
+            # success even when the locked log made cmd.exe exit 1 (#6084).
+            outcome = supervisors.restart_task(TASK_NAME, identity=identity, log_hint=hint)
+        elif action == "stop":
+            outcome = supervisors.stop_task(TASK_NAME, identity=identity, log_hint=hint)
+        else:
+            outcome = supervisors.start_task(TASK_NAME, identity=identity, log_hint=hint)
+        return {"ok": outcome.ok, "error": "" if outcome.ok else outcome.detail}
     # THE LAUNCHD ARM BEGINS HERE (every arm above returned). `bootstrap
     # <domain> <plist>` is resolved by launchd to the Label INSIDE the file, so a
     # redirected home's `lop mobile restart` EVICTS and replaces the operator's
