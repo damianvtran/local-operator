@@ -3812,8 +3812,9 @@ _DIRECTORY_CACHE: dict[tuple[str, str, str], tuple[float, dict[str, Any]]] = {}
 class RosterReadBinding:
     """The enrollment and live local authority for a roster-certified human GET.
 
-    Only roster detail, its CoS discovery and that discovery's admission retry
-    use this binding. Ordinary calls keep their account and refresh semantics.
+    Roster reads and coordinated work both require the exact enrollment and a
+    fresh authority check even on an OAuth refresh. Ordinary calls keep their
+    account and refresh semantics.
     """
 
     owner: OwnerSnapshot
@@ -8307,6 +8308,54 @@ class TeamBridgeClient:
             f"/responders/{_path_id(endpoint_id)}",
             body={"tenant_id": tenant_id},
             empty_result=True,
+        )
+
+    async def coordinate(
+        self,
+        owner: OwnerSnapshot,
+        action: str,
+        *,
+        guard: Callable[[], None],
+        rooms_only: bool = False,
+        generation: str = "",
+        work_id: str = "",
+        epoch: int | None = None,
+        target_id: str = "",
+        body: str = "",
+    ) -> dict[str, Any]:
+        """Use the enrolled first-party OAuth session, including on a 401 retry.
+
+        The caller supplies only work references. Neither a prompt nor an
+        inbox item can choose the account, origin, tenant or acting endpoint.
+        Register is connector-only and its guard must recheck the drain.
+        """
+        payload: dict[str, Any] = {
+            "action": action,
+            "tenant_id": owner.tenant_id,
+            "endpoint_id": owner.endpoint_id,
+        }
+        if action == "register":
+            payload.update(protocol="coordination_v1", drained=True)
+        if rooms_only:
+            payload["rooms_only"] = True
+        if action != "register" and not rooms_only:
+            if not re.fullmatch("[0-9a-f]{32}", generation):
+                raise ValueError("receiver registration required")
+            payload["generation"] = generation
+        if work_id:
+            payload["work_id"] = work_id
+        if epoch is not None:
+            payload["epoch"] = epoch
+        if target_id:
+            payload["target_id"] = target_id
+        if body:
+            payload["body"] = body
+        return await self._send(
+            "POST",
+            "/messaging/coordination",
+            body=payload,
+            roster_binding=RosterReadBinding(owner, guard),
+            strict_response=True,
         )
 
     async def alert_claim(

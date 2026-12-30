@@ -1,10 +1,11 @@
 """The events long-poll loop + cursor/resync walk (H4b).
 
-TRANSPORT SHAPE, pinned by §6.7/§13.3. The connector's ONLY recurring bridge
+TRANSPORT SHAPE, pinned by §6.7/§13.3. By default the connector's only recurring bridge
 traffic is ONE outstanding ``GET /v1/messaging/events?after=<cursor>&wait=25``:
 ``200`` → refs are recorded and drained, ``204`` → the read returns ``None``
 and any already-committed refs are drained before the loop reissues. There is
-no periodic status/inbox call, no plain-poll fallback, and no scheduled model wake — a missed event
+no periodic status/inbox call outside the opted-in coordination heartbeat,
+no plain-poll fallback and no scheduled model wake. A missed event
 costs LATENCY, never state, because the inbox list is the source of truth and
 the resync walk repairs gaps (empty ``events`` + fresh cursor, or a cursor the
 server no longer honours).
@@ -60,6 +61,7 @@ from local_operator.team_bridge.types import (
 )
 
 if TYPE_CHECKING:
+    from local_operator.team_bridge.coordination_channel import Receiver
     from local_operator.vault_agent.transfer_receiver import TransferHost
 
 #: Bounded exponential backoff between loop iterations after a FAILURE (a
@@ -1483,6 +1485,25 @@ def _hold_due(
     return backoff_at
 
 
+async def _coordination_tick(
+    owner: Any, config_dir: Path, auth_store: Any, access: Any, receiver: Receiver | None
+) -> bool:
+    from .. import coordination
+    from .conversation import _wire_for
+
+    try:
+        if not coordination.enabled(config_dir, owner):
+            if receiver is not None:
+                receiver.close()
+            return True
+        client = await _wire_for(owner, config_dir, auth_store)
+        await coordination.poll(owner, config_dir, access, client, receiver=receiver)
+        return True
+    except Exception:  # noqa: BLE001 - never echo credentials, advice or personal data
+        logger.warning("bridge: coordination unavailable code=legacy_wakes_held")
+        return False
+
+
 async def run_iteration(
     owner: Any,
     *,
@@ -1491,6 +1512,7 @@ async def run_iteration(
     auth_store: Any,
     settings: Any = None,
     transfer_host: TransferHost | None = None,
+    receiver: Receiver | None = None,
 ) -> dict[str, Any]:
     """ONE loop turn: due-hold retries, one read, the drained refs, the walk.
 
@@ -1523,12 +1545,18 @@ async def run_iteration(
             # (review round 1, M1: the hold used to be written only after the
             # flush, i.e. never when the flush was the thing that died).
             try:
-                summary_wakes = await CONNECTOR_COALESCER.flush_due(
-                    deliver=_coalesced_deliver,
-                    owner_filter=owner,
-                    config_dir=config_dir,
-                    promote=_staggered_promoter(auth_store, access),
-                )
+                # Recheck even on a 204. An old coalesced group may predate
+                # a route activation or a pause. Failed checks keep the holds
+                # durable and never authorize a legacy fallback.
+                if await _coordination_tick(owner, config_dir, auth_store, access, receiver):
+                    summary_wakes = await CONNECTOR_COALESCER.flush_due(
+                        deliver=_coalesced_deliver,
+                        owner_filter=owner,
+                        config_dir=config_dir,
+                        promote=_staggered_promoter(auth_store, access),
+                    )
+                else:
+                    summary_wakes = []
             finally:
                 # Groups still inside their window survive a crash as holds.
                 CONNECTOR_COALESCER.persist_pending_holds(config_dir=config_dir)
@@ -1970,10 +1998,12 @@ async def run_forever(
     # Consecutive identical persistence refusals (the 2026-11-17 jam): see
     # ``connector.jam``. Per loop, so a re-arm starts from a clean count.
     from local_operator.team_bridge.connector.jam import JamTracker
+    from local_operator.team_bridge.coordination_channel import Receiver
     from local_operator.team_bridge.types import OwnerSnapshot
     from local_operator.vault_agent.transfer_runtime import ManagedTransferHost
 
     jam = JamTracker(config_dir)
+    receiver = Receiver()
     managed_host = (
         ManagedTransferHost(config_dir, owner)
         if transfer_host is None and isinstance(owner, OwnerSnapshot)
@@ -1986,6 +2016,7 @@ async def run_forever(
                 logger.info("bridge connector rearm: stage=rearm code=owner_changed")
                 return current
             if current is None:
+                receiver.close()
                 # Unenrolled under us (or the store is unreadable, which
                 # ``active_owner`` reads as no authority): never touch the hub.
                 if managed_host is not None:
@@ -2039,6 +2070,7 @@ async def run_forever(
                     auth_store=auth_store,
                     settings=settings,
                     transfer_host=active_transfer_host,
+                    receiver=receiver,
                 )
                 backoff = BACKOFF_BASE_S
                 idle_code = None
@@ -2067,6 +2099,7 @@ async def run_forever(
                 # Every identity code is in the closed diagnostic set, so the
                 # logged code is the classification: one source of truth.
                 if code in _IDENTITY_REFUSAL_CODES:
+                    receiver.close()
                     # Drop any active TransferHost registration before idling on
                     # logout/sign-in refusal so broker sockets and threads close cleanly.
                     if managed_host is not None:
@@ -2101,6 +2134,7 @@ async def run_forever(
                 backoff = min(backoff * 2.0, BACKOFF_MAX_S)
         return None
     finally:
+        receiver.close()
         if managed_host is not None:
             managed_host.close()
 

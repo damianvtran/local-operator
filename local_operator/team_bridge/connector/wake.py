@@ -82,8 +82,8 @@ class CardHandoff:
 
     ``outcome`` is filled with the typed ``DeliveryOutcome`` when the durable-
     history branch actually dialled with ``message_id``; it stays ``None`` on the
-    cold no-history branch (``PeerMessageErrand`` there carries no id: a
-    documented at-least-once residual, never claimed closed).
+    cold no-history branch. The same id rides the errand there, so a retry
+    after a cold launch deduplicates against the new session history.
     """
 
     message_id: str
@@ -1033,6 +1033,9 @@ async def deliver_wake(
             wake=True,
             sender=sender,
             custom_type=TEAM_BRIDGE_MESSAGE_TYPE,
+            # A lost cold acknowledgment is retried through the live branch.
+            # The receiver must see the same mailbox identity on both paths.
+            command_id=handoff.message_id if handoff is not None else "",
             bridge_meta=dict(bridge_meta) if bridge_meta else {},
         ),
         config_dir=config_dir,

@@ -1813,6 +1813,15 @@ async def decide_wake(
     """
 
     moment = time.time() if now is None else now
+    # Both the initial admission and signed recovery enter here. The original
+    # screen and hub admit must finish, but managed rooms (paused included)
+    # only wake through the coordination inbox. Do not fall back on error.
+    from .. import coordination
+
+    if metadata.conversation_kind != "dm" and coordination.enabled(config_dir, owner):
+        rooms = await coordination.poll(owner, config_dir, access, client, routes_only=True)
+        if ref.conversation_id in rooms:
+            return WakeDecision("coordinated", wake_class="coordinated")
     sender = _sender_key(ref, metadata, sender_account_id)
     _note_thread_activity(owner, ref, sender)
     settings = _triage_settings(config_dir)
@@ -2125,7 +2134,7 @@ async def _hand_off_card(
         # pending lookup can later drain it as a full turn — a CARD_PASSIVE hand-
         # off used to leave a ``pending`` row the session's follow-up re-arm served.
         return CARD_PASSIVE
-    if wake is not None and wake.wake_class in ("passive", "ambient"):
+    if wake is not None and wake.wake_class in ("passive", "ambient", "coordinated"):
         # TRIAGE DEFERRED IT (``classify_wake`` rules 1/5): the row is
         # ``deferred``, readable in channel history, and wakes nobody. Same exits
         # as the passive branch.
@@ -2473,9 +2482,9 @@ def _card_handoff_settled(
       owed and held. The retry re-sends the SAME id (deduplicated), never a
       fresh one, so this is not a resend-a-new-card loop.
 
-    No typed outcome (a cold target with no durable history, whose errand
-    carries no id, or a test double): nothing more is known than before, so
-    today's at-least-once behaviour stands — a documented residual.
+    A cold target without history returns no typed outcome. Its errand
+    carries the same mailbox identity as a later history-bearing attempt,
+    so the receiving session can deduplicate a lost acknowledgment.
     """
 
     from local_operator.mobile.peer_send import (
@@ -5164,6 +5173,11 @@ async def handle_conversation_available(
         )
         failure_phase = "reservation"
         guard()
+        if wake and wake.wake_class == "coordinated":
+            # Never route the CoS's reply authority to a prior task session.
+            from .routing import RoutePlan
+
+            plan = RoutePlan(None, "coordinated")
         recorded = _record_body_reservation(
             store,
             owner,

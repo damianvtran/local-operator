@@ -7668,7 +7668,10 @@ def build_bridge_tool(context: ToolContext | LoopContext) -> AgentTool | None:
     runtime = getattr(context, "bridge_runtime", None)
     if runtime is None:
         return None
+    from . import coordination
+
     roster_audience = _roster_tool_context(context, runtime)
+    coordinated = roster_audience and coordination.enabled(runtime.config_dir, runtime.owner)
     crossing_owner = _crossing_owner_context(context, runtime)
     owner_witness = getattr(context, "owner_turn_witness", None)
     crossing_enabled = crossing_enabled_for_runtime(runtime)
@@ -7681,7 +7684,14 @@ def build_bridge_tool(context: ToolContext | LoopContext) -> AgentTool | None:
         context: ToolContext,
     ) -> ToolResult:
         op = str(args.get("op") or "")
-        if op == _CHANNEL_MEMBERS_OP and (
+        if op == "coordinate":
+            # Like the roster, a child must not inherit the root's capability
+            # through a retained tool handle or model-supplied session ID.
+            if coordinated and _roster_tool_context(context, runtime):
+                outcome = await coordination.execute(runtime, args)
+            else:
+                outcome = _error("coordination unavailable", code="not_chief_of_staff")
+        elif op == _CHANNEL_MEMBERS_OP and (
             not roster_audience or not _roster_tool_context(context, runtime)
         ):
             outcome = _error(
@@ -7900,6 +7910,9 @@ def build_bridge_tool(context: ToolContext | LoopContext) -> AgentTool | None:
         props = parameters.get("properties")
         if isinstance(props, dict):
             props.pop("vault_items", None)
+
+    if coordinated:
+        coordination.extend_schema(parameters)
 
     tool = _BridgeTool(
         name="bridge",

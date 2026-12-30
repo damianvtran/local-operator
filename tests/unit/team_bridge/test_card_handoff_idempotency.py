@@ -764,22 +764,42 @@ def test_unreserved_card_keeps_the_minted_id(tmp_path, monkeypatch):
     assert len(set(receiver.dispatched)) == 2 and receiver.accepted == receiver.dispatched
 
 
-def test_cold_target_without_history_is_unchanged_at_least_once(tmp_path, monkeypatch):
-    """Documented residual: the no-history errand carries no id; nothing is claimed."""
+def test_cold_errand_retries_after_lost_ack_with_one_wake(tmp_path, monkeypatch):
+    """A cold first send and a durable-history retry reach the same duplicate gate."""
+    owner, config_dir, server, receiver = _rig(tmp_path, monkeypatch)
+    session = receiver.session
+    wakes = []
+    monkeypatch.setattr(peer_send, "session_has_durable_history", lambda *_a, **_k: bool(wakes))
 
-    owner, config_dir, server, _receiver = _rig(tmp_path, monkeypatch)
-    monkeypatch.setattr(peer_send, "session_has_durable_history", lambda *_a, **_k: False)
-    errands = []
+    async def prompt(messages, **kwargs):
+        # Stop at the paid-turn boundary. Commit the real mailbox row.
+        wakes.append(messages[0].id)
+        await session._transcript.append_message(messages[0])
 
     async def engage(session_id, cwd, work, *, config_dir):
-        errands.append(work)
-        return SimpleNamespace(state="started")
+        assert work.wake
+        receiver.dispatched.append(work.command_id)
+        detail = await session.receive_peer_message(
+            work.text,
+            mode=work.mode,
+            wake=work.wake,
+            sender=dict(work.sender),
+            message_id=work.command_id,
+            custom_type=work.custom_type,
+        )
+        if len(receiver.dispatched) == 1:
+            await asyncio.gather(*session._background_tasks.copy())
+            raise TimeoutError
+        return SimpleNamespace(detail=PeerAck(str(detail), detail.delivery), state="delivered")
 
+    monkeypatch.setattr(session, "_prompt_messages", prompt)
     monkeypatch.setattr(launch, "engage_runtime", engage)
-    _fail_marker_once(monkeypatch)
-    _handle(owner, config_dir, server)
-    _handle(owner, config_dir, server)
-    assert len(errands) == 2 and all(not e.command_id for e in errands)
+    assert _handle(owner, config_dir, server)["action"] == "hold"
+    assert _handle(owner, config_dir, server)["action"] == "delivered"
+    bound = _handoff_ids(config_dir)[rig.MESSAGE_ID]
+    assert peer_send.valid_peer_message_id(bound)
+    assert receiver.dispatched == [bound, bound]
+    assert wakes == [bound] and session._transcript.has_entry(bound)
 
 
 def test_a_rebuilt_card_takes_its_routing_from_the_live_metadata():

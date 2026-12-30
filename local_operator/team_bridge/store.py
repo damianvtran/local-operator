@@ -2956,7 +2956,9 @@ BODY_RESERVATION_STATES = ("pending", "claimed", "completed", "retired", "deferr
 #: channel traffic triage chose not to wake for. ``staggered``: an urgent ambient
 #: message whose failover slot may still wake this agent if nobody answers first
 #: (:meth:`Store.promote_staggered_reservation`). NULL = an ordinary woken row.
-WAKE_CLASSES = ("passive", "ambient", "staggered")
+# Coordinated deliveries use the same admission and read fences as other
+# deferred rows. They never enter the autonomous staggered promotion queue.
+WAKE_CLASSES = ("passive", "ambient", "staggered", "coordinated")
 
 #: How long a ``deferred`` row stays readable before the sweep retires it as
 #: ``ambient_not_shown``. Deferred rows are never served as turns in this build
@@ -5083,6 +5085,276 @@ class Store:
                 ),
             )
             return cursor.rowcount == 1
+
+    def coordination_drained(self, owner: OwnerSnapshot) -> bool:
+        """Registration promises the hub no queued or running legacy body turns.
+
+        The single receiver also checks its in-memory coalescer. Unscreened
+        feed refs are deliberately left alone. After registration they still
+        pass through screening followed by a fresh routing check.
+        """
+        with self._connect_readonly() as conn:
+            if conn is None or self._live_generation(conn, owner) != owner.enrollment_generation:
+                return False
+            return (
+                conn.execute(
+                    "SELECT 1 FROM body_reservations WHERE owner_key = ? "
+                    "AND enrollment_generation = ? AND state IN ('pending', 'claimed') LIMIT 1",
+                    (_owner_key(owner), owner.enrollment_generation),
+                ).fetchone()
+                is None
+            )
+
+    def defer_coordinated(self, owner: OwnerSnapshot, rooms: set[str]) -> None:
+        """Fence buffered cards and pre-restart pending turns, including staggered ones.
+
+        Never move a claimed turn under the running reader. The server also
+        refuses unbound actions, including those from an older local process.
+        """
+        if not rooms:
+            return
+        with self._connect() as conn:
+            self._init(conn)
+            self._begin_write(conn)
+            self._require_live(conn, owner)
+            self._ensure_wake_class_column(conn)
+            self._ensure_routed_session_column(conn)
+            conn.executemany(
+                "UPDATE body_reservations SET state='deferred', wake_class='coordinated', "
+                "routed_session=NULL WHERE owner_key=? AND enrollment_generation=? "
+                "AND conversation_id=? AND (state='pending' OR "
+                "(state='deferred' AND wake_class!='coordinated'))",
+                [(_owner_key(owner), owner.enrollment_generation, room) for room in rooms],
+            )
+
+    @staticmethod
+    def _coordination_scope(owner: OwnerSnapshot, generation: str) -> tuple[str, int, str]:
+        # Only a non-replayable equality check goes to disk. The server's
+        # random nonce stays in memory and must come from the live receiver.
+        if not re.fullmatch("[0-9a-f]{32}", generation):
+            raise StoreRefused("invalid_registration")
+        digest = hashlib.sha256(generation.encode("ascii")).hexdigest()
+        return (_owner_key(owner), owner.enrollment_generation, digest)
+
+    def start_coordination_claims(self, owner: OwnerSnapshot, generation: str) -> None:
+        """Install the new registration before the receiver lends it to a session.
+
+        A successful register transaction withdraws all prior native offers and
+        claims. No other event, including an empty page, resets this ledger.
+        """
+        scope = self._coordination_scope(owner, generation)
+        with self._connect() as conn:
+            self._init(conn)
+            self._begin_write(conn)
+            self._require_live(conn, owner)
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS coordination_receiver ("
+                "owner TEXT PRIMARY KEY, enrollment INTEGER NOT NULL, digest TEXT NOT NULL)"
+            )
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS coordination_claims ("
+                "owner TEXT NOT NULL, enrollment INTEGER NOT NULL, digest TEXT NOT NULL, "
+                "room TEXT NOT NULL, work TEXT NOT NULL, epoch INTEGER NOT NULL, "
+                "PRIMARY KEY(owner,enrollment,digest,room,work,epoch))"
+            )
+            conn.execute(
+                "DELETE FROM coordination_claims WHERE owner=? AND (enrollment!=? OR digest!=?)",
+                scope,
+            )
+            conn.execute("INSERT OR REPLACE INTO coordination_receiver VALUES (?,?,?)", scope)
+
+    def coordination_claims(
+        self,
+        owner: OwnerSnapshot,
+        generation: str,
+        room: str,
+        *,
+        acquire: tuple[str, int] | None = None,
+        limit: int = 0,
+        observed: bool = False,
+        release: tuple[str, int] | None = None,
+    ) -> set[tuple[str, int]]:
+        """Atomically reserve before HTTP. Count both confirmed and uncertain holds.
+
+        Never hold SQLite over the wire. Concurrent tool calls re-check capacity
+        after taking the write lock. A late reply from a replaced receiver or an
+        old work epoch cannot delete a successor's reservation. Only an observed
+        live hold can reassert an existing reservation without a second accept.
+        """
+        from .responders.policy import _MAX_CONCURRENT_CLAIMS
+        from .types import CONVERSATION_ID_PATTERN
+
+        scope = self._coordination_scope(owner, generation)
+        self._reservation_field("room", room, re.compile(CONVERSATION_ID_PATTERN))
+        if acquire is not None and release is not None:
+            raise StoreRefused("invalid_claim")
+        key = acquire or release
+        if key is not None:
+            self._reservation_field("work", key[0], _HEX64)
+            if type(key[1]) is not int or not 0 < key[1] < 2**63:
+                raise StoreRefused("invalid_claim")
+        with self._connect() as conn:
+            self._init(conn)
+            self._begin_write(conn)
+            self._require_live(conn, owner)
+            if not conn.execute(
+                "SELECT 1 FROM coordination_receiver WHERE owner=? AND enrollment=? AND digest=?",
+                scope,
+            ).fetchone():
+                raise StoreRefused("stale_registration")
+            where = " WHERE owner=? AND enrollment=? AND digest=? AND room=?"
+            params = (*scope, room)
+            if release is not None:
+                conn.execute(
+                    "DELETE FROM coordination_claims" + where + " AND work=? AND epoch=?",
+                    (*params, *release),
+                )
+            slots = {
+                (row[0], row[1])
+                for row in conn.execute(
+                    "SELECT work,epoch FROM coordination_claims" + where + " LIMIT ?",
+                    (*params, _MAX_CONCURRENT_CLAIMS + 1),
+                )
+            }
+            if len(slots) > _MAX_CONCURRENT_CLAIMS:
+                raise StoreRefused("claim_capacity")
+            if acquire is not None and not (observed and acquire in slots):
+                ceiling = _MAX_CONCURRENT_CLAIMS if observed else limit
+                if not len(slots) < ceiling <= _MAX_CONCURRENT_CLAIMS or acquire in slots:
+                    raise StoreRefused("claim_capacity")
+                conn.execute(
+                    "INSERT INTO coordination_claims VALUES (?,?,?,?,?,?)", (*params, *acquire)
+                )
+                slots.add(acquire)
+            return slots
+
+    def coordination_receipt(
+        self,
+        owner: OwnerSnapshot,
+        session_id: str,
+        delivery_id: str,
+        *,
+        record: bool = False,
+        incident: tuple[str, str] | None = None,
+    ) -> bool:
+        """Deduplicate mailbox deliveries separately from the per-room alert budget.
+
+        Advice and promotion have fresh delivery IDs on the same work. Recording
+        them can never restart the clock or consume another incident slot.
+        The local session and enrollment scope deliveries, while the incident
+        budget belongs to the owner and room even across a receiver restart.
+        """
+        from .types import CONVERSATION_ID_PATTERN
+
+        self._reservation_field("delivery_id", delivery_id, _HEX64)
+        self._reservation_field("session", session_id, _SESSION_TOKEN)
+        with self._connect() as conn:
+            self._init(conn)
+            self._begin_write(conn)
+            self._require_live(conn, owner)
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS coordination_receipts ("
+                "owner_key TEXT NOT NULL, generation INTEGER NOT NULL, session TEXT NOT NULL, "
+                "delivery TEXT NOT NULL, incident INTEGER NOT NULL, created REAL NOT NULL, "
+                "PRIMARY KEY(owner_key,generation,session,delivery))"
+            )
+            now = time.time()
+            scope = (_owner_key(owner), owner.enrollment_generation, session_id)
+            if record:
+                conn.execute(
+                    "DELETE FROM coordination_receipts WHERE created<?", (now - 30 * 86400,)
+                )
+                conn.execute(
+                    "INSERT OR IGNORE INTO coordination_receipts VALUES (?,?,?,?,?,?)",
+                    (*scope, delivery_id, int(incident is not None), now),
+                )
+                if incident:
+                    room, work = incident
+                    self._reservation_field("room", room, re.compile(CONVERSATION_ID_PATTERN))
+                    self._reservation_field("work", work, _HEX64)
+                    self._incident_table(conn)
+                    conn.execute(
+                        "DELETE FROM coordination_incidents WHERE created<?", (now - 30 * 86400,)
+                    )
+                    conn.execute(
+                        "INSERT OR IGNORE INTO coordination_incidents VALUES (?,?,?,?)",
+                        (scope[0], room, work, now),
+                    )
+            return (
+                conn.execute(
+                    "SELECT 1 FROM coordination_receipts WHERE owner_key=? AND generation=? "
+                    "AND session=? AND delivery=?",
+                    (*scope, delivery_id),
+                ).fetchone()
+                is not None
+            )
+
+    @staticmethod
+    def _incident_table(conn: sqlite3.Connection) -> None:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS coordination_incidents ("
+            "owner_key TEXT NOT NULL, room TEXT NOT NULL, work TEXT NOT NULL, "
+            "created REAL NOT NULL, PRIMARY KEY(owner_key,room,work))"
+        )
+
+    def coordination_incident_count(self, owner: OwnerSnapshot, room: str, work: str) -> int:
+        """Already counted alerts need no new budget. Live policy still applies."""
+        with self._connect() as conn:
+            self._init(conn)
+            self._require_live(conn, owner)
+            self._incident_table(conn)
+            row = conn.execute(
+                "SELECT MAX(work=?), SUM(created>?) FROM coordination_incidents "
+                "WHERE owner_key=? AND room=?",
+                (work, time.time() - 3600, _owner_key(owner), room),
+            ).fetchone()
+            return 0 if row[0] else int(row[1] or 0)
+
+    def coordination_passive(
+        self, owner: OwnerSnapshot, session: str, *, notice: tuple[str, str] | None = None
+    ) -> list[tuple[str, str]]:
+        """The designated session's last ten passive delivery references.
+
+        A test has no source and a monitor may have no session history. Keep
+        references here instead of engaging the session. The tool must re-fetch
+        the exact delivery under live authority before showing even its room.
+        """
+        self._reservation_field("session", session, _SESSION_TOKEN)
+        with self._connect() as conn:
+            self._init(conn)
+            self._begin_write(conn)
+            self._require_live(conn, owner)
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS coordination_passive ("
+                "owner_key TEXT NOT NULL, generation INTEGER NOT NULL, session TEXT NOT NULL, "
+                "work TEXT NOT NULL, delivery TEXT NOT NULL, created REAL NOT NULL, "
+                "PRIMARY KEY(owner_key,generation,session,delivery))"
+            )
+            scope = (_owner_key(owner), owner.enrollment_generation, session)
+            now = time.time()
+            conn.execute("DELETE FROM coordination_passive WHERE created<?", (now - 30 * 86400,))
+            if notice:
+                work, delivery = notice
+                self._reservation_field("work", work, _HEX64)
+                self._reservation_field("delivery", delivery, _HEX64)
+                conn.execute(
+                    "INSERT OR IGNORE INTO coordination_passive VALUES (?,?,?,?,?,?)",
+                    (*scope, work, delivery, now),
+                )
+                conn.execute(
+                    "DELETE FROM coordination_passive WHERE rowid IN ("
+                    "SELECT rowid FROM coordination_passive WHERE owner_key=? AND generation=? "
+                    "AND session=? ORDER BY created DESC, rowid DESC LIMIT -1 OFFSET 10)",
+                    scope,
+                )
+            return [
+                (row[0], row[1])
+                for row in conn.execute(
+                    "SELECT work,delivery FROM coordination_passive WHERE owner_key=? "
+                    "AND generation=? AND session=? ORDER BY created DESC, rowid DESC LIMIT 10",
+                    scope,
+                )
+            ]
 
     def promote_staggered_reservation(
         self, owner: OwnerSnapshot, *, conversation_id: str, message_id: str, now: float
