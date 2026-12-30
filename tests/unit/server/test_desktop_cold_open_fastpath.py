@@ -206,7 +206,10 @@ async def test_warm_open_history_fills_the_page_cache_for_a_prewarmed_session(
             frame = await bridge.snapshot(open_timing=timing, **_SHAPE)
             assert frame["payload"]["history"]["entries"]
             assert len(reads) == 1, "the prewarmed page was reused"
-            assert timing.history_read_s == 0.0
+            assert timing.history_s is not None and timing.history_s >= 0
+            assert timing.history_worker_s is None, "the worker did not run on the cache hit"
+            assert timing.history_read_s is None
+            assert timing.history_size_s is None
             assert condensed_page_cache().hits >= 1
     finally:
         await pool.close()

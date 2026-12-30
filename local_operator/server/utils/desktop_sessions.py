@@ -7792,15 +7792,10 @@ class DesktopSessionBridge:
         if result is None and streaming_key is not None:
             result = cache.get(streaming_key)
         result_size: int | None = None
-        if result is not None and open_timing is not None:
-            # Served from the assembled-page cache (a warmed first paint): the
-            # read work ran earlier or not at all, so report zero rather than
-            # the "did not run" sentinel.
-            open_timing.offload_queue_s = 0.0
-            open_timing.history_worker_s = 0.0
-            open_timing.history_resume_s = 0.0
-            open_timing.history_read_s = 0.0
-            open_timing.history_size_s = 0.0
+        # A cache hit runs no worker this open, so every worker-only timing
+        # field keeps its documented None ("the stage ran nowhere on this
+        # open") contract; the stage-level history_s is still measured around
+        # this method by the snapshot path.
         if result is None:
             candidate: tuple[Any, CondensedPageMeta] | None = None
             if cache_key is None and head.state == "stale":
