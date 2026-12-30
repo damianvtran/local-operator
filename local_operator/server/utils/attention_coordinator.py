@@ -109,6 +109,11 @@ class AttentionCoordinator:
         self._revision: tuple[int, int, int] | None = None
         self._last_authoritative_at: float = 0.0
         self._last_failed: bool = False
+        #: Monotonic time of the last tick that CONFIRMED the store's state at
+        #: ``_revision`` (quiet, unchanged, changed or initial: all four are
+        #: successful checks). Read by ``confirmed_at`` for a bridge whose
+        #: attention was applied at that revision.
+        self._confirmed_at: float = 0.0
         self._task: asyncio.Task[None] | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._wake: asyncio.Event | None = None
@@ -122,6 +127,23 @@ class AttentionCoordinator:
     def running(self) -> bool:
         """Whether the shared background poller task is currently live."""
         return self._task is not None and not self._task.done()
+
+    def confirmed_at(self, revision: Any) -> float:
+        """Monotonic time the store was last confirmed at ``revision``, else 0.0.
+
+        A bridge holds an attention state read at some store ``revision`` (the
+        key half of its ``attention_poll_key``). The shared poll confirms that
+        revision still stands without writing anything back to the bridge: a
+        quiet tick (the DB fingerprint did not move) and an unchanged revision
+        read both mean nothing was written since. A snapshot on that bridge can
+        then answer from the value it already holds instead of paying for
+        another SQLite read inside its bounded wait (``_attention_fresh``).
+        ``0.0`` (never confirmed, or a different revision) leaves the caller on
+        its own read path.
+        """
+        if self._revision is None or self._revision != revision:
+            return 0.0
+        return self._confirmed_at
 
     def register(self, session_id: str, *, auto_start: bool = True) -> AttentionSubscription:
         """Subscribe ``session_id`` and lazily start the shared poller."""
@@ -147,6 +169,7 @@ class AttentionCoordinator:
             self._revision = None
             self._last_authoritative_at = 0.0
             self._last_failed = False
+            self._confirmed_at = 0.0
             self._last_states.clear()
             if task is not None and not task.done():
                 task.cancel()
@@ -280,6 +303,8 @@ class AttentionCoordinator:
                 return False
             self._last_failed = True
             self._fingerprint = None
+            # A failed tick confirmed nothing: the bridge's own round must run.
+            self._confirmed_at = 0.0
             for sub in list(self._subscribers.values()):
                 sub.error = error
                 sub.has_update = True
@@ -288,6 +313,12 @@ class AttentionCoordinator:
 
         if not self._subscribers:
             return False
+
+        # This tick checked the store (its fingerprint, its revision, or both
+        # and the states) and found it consistent with ``_revision``: that is
+        # the confirmation ``confirmed_at`` hands to a bridge holding a value
+        # read at that revision.
+        self._confirmed_at = time.monotonic()
 
         if outcome == "quiet":
             # A subscriber that registered for a session already present in
@@ -359,6 +390,7 @@ class AttentionCoordinator:
         self._revision = None
         self._last_authoritative_at = 0.0
         self._last_failed = False
+        self._confirmed_at = 0.0
         if task is not None:
             task.cancel()
             with contextlib.suppress(BaseException):

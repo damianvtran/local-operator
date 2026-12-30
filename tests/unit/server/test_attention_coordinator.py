@@ -388,3 +388,57 @@ def test_attention_store_inode_memoization_skips_redundant_pragma_and_rechecks_o
     _publish(store, _sid(1), seq=1)
     assert counts["adopt_wal"] == 1
     assert counts["uninitialized"] >= 1
+
+
+@pytest.mark.asyncio
+async def test_confirmed_at_names_only_the_revision_the_last_tick_confirmed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``confirmed_at`` is the shared poll's confirmation for one revision.
+
+    A bridge chains its snapshot reuse off this answer, so it must be 0.0 for
+    any revision this coordinator did not just confirm, and must be cleared by
+    a failed tick and by the last unsubscribe (nothing is polled any more).
+    """
+    store = AttentionStore(tmp_path / "attention.db")
+    _publish(store, _sid(0), seq=1)
+    coordinator = AttentionCoordinator(store, poll_interval_s=60.0, authoritative_interval_s=300.0)
+    try:
+        assert coordinator.confirmed_at((1, 0, 0)) == 0.0  # nothing confirmed yet
+
+        sub = coordinator.register(_sid(0), auto_start=False)
+        assert await coordinator.tick() is True
+        revision = sub.revision
+        assert revision is not None
+        stamp = coordinator.confirmed_at(revision)
+        assert stamp > 0.0
+        # A revision this coordinator did not confirm is never answered for.
+        assert coordinator.confirmed_at((revision[0] + 1, revision[1], revision[2])) == 0.0
+
+        # A quiet tick (the fingerprint did not move) confirms the same again.
+        assert await coordinator.tick() is False
+        assert coordinator.confirmed_at(revision) >= stamp
+
+        # A failed tick confirmed nothing: the poll's answer is withdrawn.
+        _publish(store, _sid(0), seq=2)
+        real_revision = store.revision
+
+        def broken_revision() -> tuple[int, int, int]:
+            raise sqlite3.OperationalError("database is locked")
+
+        monkeypatch.setattr(store, "revision", broken_revision)
+        assert await coordinator.tick() is False
+        assert coordinator.confirmed_at(revision) == 0.0
+
+        # Recovery confirms the new revision the next tick read.
+        monkeypatch.setattr(store, "revision", real_revision)
+        assert await coordinator.tick() is True
+        assert sub.revision != revision
+        assert coordinator.confirmed_at(sub.revision) > 0.0
+        assert coordinator.confirmed_at(revision) == 0.0
+
+        # With no subscriber nothing is polled, so nothing is confirmed.
+        coordinator.unregister(sub)
+        assert coordinator.confirmed_at(sub.revision) == 0.0
+    finally:
+        await coordinator.close()
