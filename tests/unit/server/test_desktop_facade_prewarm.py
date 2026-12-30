@@ -66,6 +66,18 @@ async def _idle_attention(self: Any) -> None:
     await asyncio.Event().wait()
 
 
+async def _drain_prewarm(pool: Any) -> None:
+    """Wait until the pool's prewarm queue has drained (bounded wait)."""
+    for _ in range(500):
+        if (
+            not pool._prewarm_candidates
+            and pool._prewarm_timer is None
+            and pool._prewarm_task is None
+        ):
+            break
+        await asyncio.sleep(0.01)
+
+
 @pytest.fixture
 def make_bridge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     def factory(*, transcript: bool = False, sleep_on_cold: float = 0.0) -> Any:
@@ -459,7 +471,7 @@ async def test_list_route_remembers_head_until_an_attached_feed_then_schedules(
             scope_kind="",
             scope_name="",
             cursor="",
-            sort="",
+            sort="activity",
             with_counts=False,
             workspace_rest_id=[],
         )
@@ -508,7 +520,7 @@ async def test_a_partial_limit_request_does_not_shrink_the_remembered_listed_hea
             scope_kind="",
             scope_name="",
             cursor="",
-            sort="",
+            sort="activity",
             with_counts=False,
             workspace_rest_id=[],
         )
@@ -632,7 +644,7 @@ async def test_the_list_route_prioritises_pinned_sessions_for_prewarm(
             scope_kind="",
             scope_name="",
             cursor="",
-            sort="",
+            sort="activity",
             with_counts=False,
             workspace_rest_id=[],
         )
@@ -1716,5 +1728,222 @@ async def test_a_list_pass_after_the_handoff_keeps_the_carried_head(
         assert set(head) <= set(pool._warm_facades), "the carried head survived the list poll"
         assert handoff[0] in pool._warm_facades
         assert len(pool._warm_facades) == module.WARM_FACADE_LIMIT
+    finally:
+        await pool.close()
+
+
+async def test_a_warm_batch_larger_than_the_cap_warms_what_fits_and_never_re_warms_evicted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Acceptance (a): bounded warm set, and no ping-pong on the same ids.
+
+    Live symptom: after the cap filled, a second list order kept warming rows
+    by evicting the other order's warm rows (``decision=evict reason=cap`` every
+    10-30 s on the same ids, each warm 2-12 s of shared-pool CPU under load).
+    A batch larger than the cache capacity warms only what fits, and a facade
+    evicted at the cap is not re-warmed straight away by another list pass.
+    """
+    pool = module.DesktopSessions(tmp_path)
+    old_ids = [await pool.create(str(tmp_path)) for _ in range(module.WARM_FACADE_LIMIT)]
+    new_ids = [await pool.create(str(tmp_path)) for _ in range(module.WARM_FACADE_LIMIT + 4)]
+
+    async def cold(*args: Any, **kwargs: Any) -> Any:
+        return _remote()
+
+    monkeypatch.setattr(module.AttachedSession, "cold", cold)
+    monkeypatch.setattr(module.DesktopSessionBridge, "_poll_attention", _idle_attention)
+    monkeypatch.setattr(module, "WARM_FACADE_DELAY_S", 0.0)
+    builds: list[str] = []
+    original = pool.prewarm_facade
+
+    async def counting(session_id: str, **kwargs: Any) -> bool:
+        builds.append(session_id)
+        return await original(session_id, **kwargs)
+
+    monkeypatch.setattr(pool, "prewarm_facade", counting)
+    try:
+        pool.schedule_facade_prewarm(old_ids, delay_s=0.0)
+        await _drain_prewarm(pool)
+        assert list(pool._warm_facades) == old_ids
+        assert builds == old_ids
+
+        builds.clear()
+        # A warm set LARGER than the cache cap warms at most what fits.
+        pool.schedule_facade_prewarm(new_ids, delay_s=0.0)
+        await _drain_prewarm(pool)
+        assert builds == new_ids[: module.WARM_FACADE_LIMIT]
+        assert list(pool._warm_facades) == new_ids[: module.WARM_FACADE_LIMIT]
+        assert set(old_ids).isdisjoint(pool._warm_facades)
+        assert len(builds) == len(set(builds)), "no facade was warmed twice"
+        assert set(pool._warm_evicted_at) == set(old_ids), "the cap-evicted ids are remembered"
+
+        # Another order naming the just-evicted rows must NOT re-warm them by
+        # evicting the facades that just replaced them.
+        builds.clear()
+        pool.schedule_facade_prewarm(old_ids, delay_s=0.0)
+        await _drain_prewarm(pool)
+        assert builds == [], "a just-evicted facade is not re-warmed by a list pass"
+        assert list(pool._warm_facades) == new_ids[: module.WARM_FACADE_LIMIT]
+    finally:
+        await pool.close()
+
+
+async def test_the_viewed_session_is_warmed_first_and_never_evicted_by_list_warms(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Acceptance (b): the open conversation is sticky and warms ahead of the list."""
+    pool = module.DesktopSessions(tmp_path)
+    viewed = await pool.create(str(tmp_path))
+    heads = [await pool.create(str(tmp_path)) for _ in range(module.WARM_FACADE_LIMIT + 4)]
+
+    async def cold(*args: Any, **kwargs: Any) -> Any:
+        return _remote()
+
+    monkeypatch.setattr(module.AttachedSession, "cold", cold)
+    monkeypatch.setattr(module.DesktopSessionBridge, "_poll_attention", _idle_attention)
+    monkeypatch.setattr(module, "WARM_FACADE_DELAY_S", 0.0)
+    builds: list[str] = []
+    original = pool.prewarm_facade
+
+    async def counting(session_id: str, **kwargs: Any) -> bool:
+        builds.append(session_id)
+        return await original(session_id, **kwargs)
+
+    monkeypatch.setattr(pool, "prewarm_facade", counting)
+    try:
+        # The UI opened `viewed` (its /events open recorded it) and the list
+        # batch names it LAST: it still warms first, ahead of list order.
+        pool.note_view_open(viewed)
+        pool.schedule_facade_prewarm(heads + [viewed], delay_s=0.0)
+        await _drain_prewarm(pool)
+        assert builds[0] == viewed, "the viewed session warms ahead of list order"
+        assert viewed in pool._warm_facades
+        assert pool._effective_warm_priority(viewed) == 0
+
+        # Later list passes name fresh rows only: the viewed session is never
+        # evicted by a list-driven cap eviction.
+        for _ in range(3):
+            fresh = [await pool.create(str(tmp_path)) for _ in range(module.WARM_FACADE_LIMIT)]
+            pool.schedule_facade_prewarm(fresh, delay_s=0.0)
+            await _drain_prewarm(pool)
+            assert viewed in pool._warm_facades, "a list pass never evicts the viewed session"
+            assert len(pool._warm_facades) == module.WARM_FACADE_LIMIT
+        assert pool._effective_warm_priority(viewed) == 0
+    finally:
+        await pool.close()
+
+
+async def test_only_the_viewed_session_is_the_last_viewed_focus_after_a_stream_ends(
+    tmp_path: Path,
+) -> None:
+    """A left session's stream-end stamp must not out-rank the one still open."""
+    pool = module.DesktopSessions(tmp_path)
+    try:
+        viewed = await pool.create(str(tmp_path))
+        left = await pool.create(str(tmp_path))
+        for sid in (viewed, left):
+            pool.bridges[sid] = module.DesktopSessionBridge(tmp_path, sid, str(tmp_path))
+        # The UI opened `viewed`; later `left`'s stream ENDED (which stamps
+        # recent views) but it is not what the UI has open.
+        pool.note_view_open(viewed)
+        pool.note_viewed(viewed)
+        pool.note_viewed(left)
+        pool._note_facade_detached(left)
+        assert left not in pool._prewarm_candidates
+        pool._note_facade_detached(viewed)
+        assert pool._prewarm_candidates == [viewed]
+        assert pool._prewarm_reasons.get(viewed) == "last-viewed"
+    finally:
+        await pool.close()
+
+
+async def test_events_route_records_the_open_session_for_sticky_prewarm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The /events OPEN records the session in view; stream end does not."""
+    app = FastAPI()
+    app.state.config_manager = SimpleNamespace(config_dir=tmp_path)
+    pool = module.DesktopSessions(tmp_path)
+    app.state.desktop_sessions = pool
+    session_id = await pool.create(str(tmp_path))
+    opened: list[str] = []
+    monkeypatch.setattr(pool, "note_view_open", lambda sid: opened.append(sid))
+    try:
+        response = await routes.events(
+            session_id,
+            cast(Any, SimpleNamespace(app=app)),
+            epoch=None,
+            after_seq=0,
+            frontend_replace=0,
+        )
+        assert opened == [session_id], "the open records the session the UI has in view"
+        iterator = cast(Any, response.body_iterator)
+        await anext(iterator)
+        await iterator.aclose()
+        await asyncio.sleep(0)
+        assert opened == [session_id], "stream end re-stamps recent views, not the open-view id"
+    finally:
+        await pool.close()
+
+
+async def test_a_rank_ordered_listing_does_not_reschedule_the_warm_head(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only the sidebar's activity order drives the warm head.
+
+    Measured live: the phone's rank-ordered ``limit=200&include_peers`` poll and
+    the desktop sidebar's ``sort=activity`` poll alternated candidate orders,
+    each warming one of its rows by evicting the other's (``decision=evict
+    reason=cap`` every 10-30 s on the same two ids). A listing in another order
+    is a different list, not the sidebar head.
+    """
+    pool = module.DesktopSessions(tmp_path)
+    session_id = await pool.create(str(tmp_path))
+    scheduled: list[list[str]] = []
+    remembered: list[list[str]] = []
+
+    def record_schedule(ids: Any, **kw: Any) -> None:
+        scheduled.append(list(ids))
+
+    def record_remember(ids: Any, **kw: Any) -> None:
+        remembered.append(list(ids))
+
+    monkeypatch.setattr(pool, "schedule_facade_prewarm", record_schedule)
+    monkeypatch.setattr(pool, "note_listed_sessions", record_remember)
+    state = SimpleNamespace(
+        config_manager=SimpleNamespace(config_dir=tmp_path),
+        desktop_sessions=pool,
+        desktop_feed=SimpleNamespace(subscribers={"sub-1": object()}, status_stamps=lambda: None),
+    )
+    request = SimpleNamespace(app=SimpleNamespace(state=state))
+    try:
+        await routes.list_sessions(
+            cast(Any, request),
+            limit=200,
+            include_archived=True,
+            include_temporary=True,
+            include_peers=True,
+            scope_kind="",
+            scope_name="",
+            cursor="",
+            sort="",
+            with_counts=False,
+            workspace_rest_id=[],
+        )
+        assert scheduled == [] and remembered == [], "a rank-ordered read is not the sidebar head"
+        await routes.list_sessions(
+            cast(Any, request),
+            limit=50,
+            include_archived=True,
+            include_temporary=True,
+            include_peers=False,
+            scope_kind="",
+            scope_name="",
+            cursor="",
+            sort="activity",
+            with_counts=False,
+            workspace_rest_id=[],
+        )
+        assert scheduled and session_id in scheduled[-1]
     finally:
         await pool.close()

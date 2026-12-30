@@ -174,6 +174,7 @@ from local_operator.session.attention import (
     SupersededCompletionToken,
 )
 from local_operator.session.catalog import (
+    CATALOGUE_SORT_ACTIVITY,
     CATALOGUE_SORTS,
     SCOPE_KINDS,
     SCOPE_NAME_MAX_LENGTH,
@@ -4171,7 +4172,18 @@ async def list_sessions(
     encoded = await run_interactive(
         request, _encode_crud_json, _session_list_crud_adapter(), list_result
     )
-    if scope is None and not cursor:
+    # THE WARM HEAD IS THE SIDEBAR'S OWN HEAD ORDER, NOT WHOEVER ASKED.
+    # ``sort=activity`` is the sidebar's head order and the same order the boot
+    # head is derived in (``listed_facade_head_ids``). A listing read in
+    # another order is a DIFFERENT list: the phone's rank-ordered
+    # ``limit=200&include_peers`` catalogue poll used to schedule its own head
+    # here, and two orders fighting over one bounded warm LRU ping-ponged the
+    # same ids for minutes (measured live from the serve log: ``decision=evict
+    # reason=cap`` every 10-30 s, the phone's poll warming one of its rows by
+    # evicting the desktop's, the desktop's poll evicting it right back, each
+    # warm 2-12 s of shared-pool CPU under load). Only the sidebar order
+    # schedules.
+    if scope is None and not cursor and requested_sort == CATALOGUE_SORT_ACTIVITY:
         # AHEAD-OF-TIME FACADE PREWARM (F3): the sidebar head is the likeliest
         # next click, so the pool builds the top rows' cold facades in the
         # background after this response is on its way (bounded LRU, settled
@@ -10120,6 +10132,13 @@ async def events(
     note_viewed = getattr(pool, "note_viewed", None)
     if callable(note_viewed):
         note_viewed(session_id)
+    # THE SESSION THE UI HAS OPEN (distinct from note_viewed, which is also
+    # stamped when a stream ENDS and so can name a session the user already
+    # left): the warm queue keeps this id sticky and warms it ahead of the
+    # sidebar list. Must never fail an open.
+    note_view_open = getattr(pool, "note_view_open", None)
+    if callable(note_view_open):
+        note_view_open(session_id)
     # COLD-CLICK FOLLOW-UP (F3): a click that paid the cold facade build proves
     # this is a session the user actually opens. Remember it (bounded focus
     # marker) so once this viewer's bridge goes idle its detach re-warms THIS
