@@ -13289,6 +13289,16 @@ def listed_facade_head_ids(root: Path) -> tuple[str, ...]:
 #: reason; the scanners filter on the suffix, not on the directory.
 PREWARM_HANDOFF_FILENAME = "prewarm-handoff"
 
+#: Observe-only outcome record beside the one-shot marker (same run dir, same
+#: non-``.json`` basename shape for the serve-record scanner reason above):
+#: rewritten by the leaving image when it stages the marker or skips it, and by
+#: the arriving image when it consumes the marker. Nothing reads it to decide
+#: behaviour. The marker itself is one-shot (removed on consume) and the
+#: handoff's only other trace is WARNING lines on the serve's stderr, which the
+#: desktop app owns as a pipe — so after a move this file is the durable answer
+#: to "was the handoff written, consumed, or seeded, and with which ids?".
+PREWARM_HANDOFF_RECORD_FILENAME = "prewarm-handoff-record"
+
 #: How long a move handoff stays valid. The exec plus the next image's import
 #: and lifespan is ~20-30 s on a loaded host; five minutes covers that with
 #: margin and keeps a long-abandoned file from warming unrelated sessions.
@@ -13303,6 +13313,130 @@ PREWARM_HANDOFF_LIMIT = WARM_FACADE_LIMIT
 def prewarm_handoff_path(config_dir: Path) -> Path:
     """Path of the one-shot pre-move warm-set handoff (creates nothing)."""
     return registry.run_dir(config_dir, SERVE_RUN_DIRNAME) / PREWARM_HANDOFF_FILENAME
+
+
+def prewarm_handoff_record_path(config_dir: Path) -> Path:
+    """Path of the handoff outcome record beside the marker (creates nothing)."""
+    return registry.run_dir(config_dir, SERVE_RUN_DIRNAME) / PREWARM_HANDOFF_RECORD_FILENAME
+
+
+def _read_prewarm_handoff_record(config_dir: Path) -> dict[str, Any]:
+    """The previous outcome record as a dict, or ``{}`` — never raises."""
+    try:
+        payload = json.loads(prewarm_handoff_record_path(config_dir).read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _write_prewarm_handoff_record(config_dir: Path, payload: dict[str, Any]) -> None:
+    """Atomically rewrite the outcome record; best-effort, never raises.
+
+    Staged like the marker itself (same-directory temp file, 0600,
+    ``os.replace``) so a reader sees a whole record or the previous one. Every
+    failure is swallowed: the record exists to observe the handoff and must
+    never break the handoff, a reload, or a boot.
+    """
+    try:
+        registry.ensure_run_dir(config_dir, SERVE_RUN_DIRNAME)
+        target = prewarm_handoff_record_path(config_dir)
+        fd, tmp = tempfile.mkstemp(
+            dir=target.parent, prefix=".prewarm-handoff-record.", suffix=".tmp"
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, target)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+    except Exception:  # noqa: BLE001 — observe-only: never break the handoff
+        logger.warning("[facade-prewarm] handoff record not written", exc_info=True)
+
+
+def record_prewarm_handoff_skipped(config_dir: Path, reason: str) -> None:
+    """Record that this move attempted a handoff and had nothing to write.
+
+    Observe-only and best-effort (never raises): the durable "not written"
+    half of the outcome record, so a post-move reader can tell a leaving image
+    with an empty hot set from one that never ran the capture at all.
+    """
+    try:
+        _write_prewarm_handoff_record(
+            config_dir,
+            {
+                "written": None,
+                "consumed": None,
+                "skipped": {"at": time.time(), "pid": os.getpid(), "reason": reason},
+            },
+        )
+    except Exception:  # noqa: BLE001 — observe-only: never break a move
+        logger.warning("[facade-prewarm] handoff skipped record not written", exc_info=True)
+
+
+def _written_from_marker(marker: dict[str, Any]) -> dict[str, Any]:
+    """The record's ``written`` half rebuilt from a consumed marker payload."""
+    written_at = marker.get("written_at")
+    pid = marker.get("pid")
+    values = marker.get("ids")
+    ids = _clean_handoff_ids(values) if isinstance(values, list) else ()
+    return {
+        "at": (
+            float(written_at)
+            if isinstance(written_at, (int, float)) and not isinstance(written_at, bool)
+            else None
+        ),
+        "pid": pid if isinstance(pid, int) and not isinstance(pid, bool) else None,
+        "ids": list(ids),
+        "count": len(ids),
+    }
+
+
+def _written_matches_marker(written: Any, marker: dict[str, Any]) -> bool:
+    """True when the record's ``written`` snapshot IS this marker's write."""
+    if not isinstance(written, dict):
+        return False
+    written_at = marker.get("written_at")
+    return (
+        isinstance(written_at, (int, float))
+        and not isinstance(written_at, bool)
+        and written.get("at") == float(written_at)
+        and written.get("pid") == marker.get("pid")
+    )
+
+
+def _record_prewarm_handoff_consumed(
+    config_dir: Path,
+    ids: Sequence[str],
+    *,
+    marker: dict[str, Any] | None,
+    rejection: str | None,
+) -> None:
+    """Rewrite the outcome record after a marker was read and removed."""
+    try:
+        clean = list(ids)
+        consumed: dict[str, Any] = {
+            "at": time.time(),
+            "pid": os.getpid(),
+            "seeded": len(clean),
+            "first": clean[0] if clean else None,
+        }
+        if rejection is not None:
+            consumed["reason"] = rejection
+        written = _read_prewarm_handoff_record(config_dir).get("written")
+        if marker is None:
+            written = written if isinstance(written, dict) else None
+        elif not _written_matches_marker(written, marker):
+            written = _written_from_marker(marker)
+        _write_prewarm_handoff_record(
+            config_dir, {"written": written, "consumed": consumed, "skipped": None}
+        )
+    except Exception:  # noqa: BLE001 — observe-only: never break a consume
+        logger.warning("[facade-prewarm] handoff record not updated", exc_info=True)
 
 
 def _clean_handoff_ids(session_ids: Sequence[str]) -> tuple[str, ...]:
@@ -13329,6 +13463,7 @@ def write_prewarm_handoff(config_dir: Path, session_ids: Sequence[str]) -> int:
     """
     clean = _clean_handoff_ids(session_ids)
     if not clean:
+        record_prewarm_handoff_skipped(config_dir, "no valid session ids")
         return 0
     directory = registry.ensure_run_dir(config_dir, SERVE_RUN_DIRNAME)
     target = directory / PREWARM_HANDOFF_FILENAME
@@ -13349,6 +13484,21 @@ def write_prewarm_handoff(config_dir: Path, session_ids: Sequence[str]) -> int:
         except OSError:
             pass
         raise
+    # Observe-only and best-effort: a new marker is a new handoff cycle, so any
+    # ``consumed`` from an earlier cycle is cleared.
+    _write_prewarm_handoff_record(
+        config_dir,
+        {
+            "written": {
+                "at": payload["written_at"],
+                "pid": payload["pid"],
+                "ids": list(clean),
+                "count": len(clean),
+            },
+            "consumed": None,
+            "skipped": None,
+        },
+    )
     # WARNING, not INFO: the desktop serve root runs at WARNING, and the move
     # is exactly the moment an operator needs to see the handoff existed (the
     # file itself is gone by the time anyone looks at run/serve).
@@ -13368,7 +13518,12 @@ def consume_prewarm_handoff(
     Valid only for the SAME pid within ``max_age_s`` — the property that makes
     a file written before an in-place exec safe to trust in the successor and
     useless after an ordinary stop/start. Every path removes the file: a stale
-    or malformed handoff must not survive to be read by another boot.
+    or malformed handoff must not survive to be read by another boot. A marker
+    that WAS present always rewrites the outcome record (best-effort) with
+    ``consumed`` — ``seeded`` is the number of validated ids returned for
+    seeding (0 plus a ``reason`` when the marker was rejected: ``other-pid``,
+    ``stale``, ``empty`` or ``unreadable``) — so the outcome stays readable
+    after the one-shot file is gone.
     """
     path = prewarm_handoff_path(config_dir)
     try:
@@ -13376,28 +13531,39 @@ def consume_prewarm_handoff(
     except OSError:
         return ()
     ids: tuple[str, ...] = ()
+    marker: dict[str, Any] | None = None
+    rejection: str | None = None
     try:
         payload = json.loads(raw)
         if isinstance(payload, dict):
+            marker = payload
             written_at = payload.get("written_at")
             age = time.time() - float(written_at) if isinstance(written_at, (int, float)) else None
             values = payload.get("ids")
-            if (
-                payload.get("pid") == os.getpid()
-                and age is not None
-                and isinstance(written_at, (int, float))
-                and not isinstance(written_at, bool)
-                and -60.0 <= age <= max_age_s
-                and isinstance(values, list)
-            ):
+            if payload.get("pid") != os.getpid():
+                rejection = "other-pid"
+            elif age is None or isinstance(written_at, bool):
+                rejection = "unreadable"
+            elif not (-60.0 <= age <= max_age_s):
+                rejection = "stale"
+            elif not isinstance(values, list):
+                rejection = "unreadable"
+            else:
                 ids = _clean_handoff_ids(values)
+                if not ids:
+                    rejection = "empty"
+        else:
+            rejection = "unreadable"
     except (ValueError, TypeError):
         ids = ()
+        marker = None
+        rejection = "unreadable"
     finally:
         try:
             path.unlink()
         except OSError:
             pass
+    _record_prewarm_handoff_consumed(config_dir, ids, marker=marker, rejection=rejection)
     return ids
 
 

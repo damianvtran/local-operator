@@ -1840,14 +1840,17 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "timings under ``paths.log_dir()``, never inside a session directory",
     ),
     "local_operator/server/utils/desktop_sessions.py": (
-        2,
+        3,
         "``RESYNC_MARKER`` ('resync') is a desktop-stream WIRE frame type: the bridge "
         "queues it in place of a history frame too large for a subscriber's queue, and "
         "the subscriber loop answers it with a resync snapshot. It names a message on "
         "the socket, never a file, so it is no entry of a session directory. "
         "``PREWARM_HANDOFF_FILENAME`` ('prewarm-handoff') names the one-shot serve-move "
         "warm-set handoff under ``<config>/run/serve/``, beside the serve records and "
-        "never inside a session directory, so no session copy carries or excludes it",
+        "never inside a session directory, so no session copy carries or excludes it. "
+        "``PREWARM_HANDOFF_RECORD_FILENAME`` ('prewarm-handoff-record') names the "
+        "observe-only handoff outcome record beside that marker in the same run "
+        "directory, never inside a session directory either",
     ),
     "local_operator/server/routes/transcription.py": (
         1,

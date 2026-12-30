@@ -857,3 +857,26 @@ def test_emergency_restart_also_writes_the_hot_set(
     assert reason == "re-exec returned without replacing the process"  # stubbed exec
     assert seen["exists_at_exec"] is True, "the watchdog restart carries the hot set too"
     assert not prewarm_handoff_path(tmp_path).exists()
+
+
+def test_a_move_with_an_empty_hot_set_records_the_skip(tmp_path: Path) -> None:
+    """A move that had nothing to hand off still leaves a durable skipped record."""
+    import json
+
+    from local_operator.server.utils.desktop_sessions import prewarm_handoff_record_path
+
+    class EmptyPool:
+        def prewarm_handoff_ids(self) -> tuple[str, ...]:
+            return ()
+
+    app = SimpleNamespace(
+        state=SimpleNamespace(
+            desktop_sessions=EmptyPool(),
+            config_manager=SimpleNamespace(config_dir=tmp_path),
+        )
+    )
+    assert serve_reload.capture_move_handoff(app) is None
+    record = json.loads(prewarm_handoff_record_path(tmp_path).read_text(encoding="utf-8"))
+    assert record["written"] is None and record["consumed"] is None
+    assert record["skipped"]["pid"] == os.getpid()
+    assert record["skipped"]["reason"] == "pool hot set is empty"
