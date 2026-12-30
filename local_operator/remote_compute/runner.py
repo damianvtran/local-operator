@@ -49,6 +49,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import IO, Any
@@ -58,6 +59,19 @@ import httpx
 from local_operator.tunnels.errors import RequestFailed
 
 logger = logging.getLogger("local_operator.remote_compute.runner")
+
+
+def _log_phase(name: str, started: float) -> float:
+    """Log one runner startup phase duration and return the next start mark.
+
+    Startup latency is only diagnosable from logs (step-3 probes alone measured
+    p50 22s across real window-B tasks), so each phase emits an INFO line with
+    its label and elapsed seconds; never tokens, config or probe payloads.
+    """
+    now = time.monotonic()
+    logger.info("runner phase %s %.2fs", name, now - started)
+    return now
+
 
 # -- Constants ----------------------------------------------------------------
 
@@ -2416,15 +2430,23 @@ class CloudRunnerSupervisor:
         connection = bootstrap["connection"]
         probe = self._probe_fn
         if probe is None:
-            report = run_isolation_probes(
-                run_token=self._run_token,
-                connection=dict(connection),
-                shared_client=self._shared_client,
-            )
-            report["image_probes"] = run_image_probes_strict(
-                self._run_token,
-                scratch_dir=self.workspace_root / "tmp" / "probes",
-            )
+            # Isolation probes and the image-probe subprocess are independent;
+            # run them concurrently to cut step-3 wall time. Exceptions from
+            # either future still propagate so run() fails closed (exit 1).
+            with ThreadPoolExecutor(max_workers=2, thread_name_prefix="rc-probe") as pool:
+                iso_fut = pool.submit(
+                    run_isolation_probes,
+                    run_token=self._run_token,
+                    connection=dict(connection),
+                    shared_client=self._shared_client,
+                )
+                img_fut = pool.submit(
+                    run_image_probes_strict,
+                    self._run_token,
+                    scratch_dir=self.workspace_root / "tmp" / "probes",
+                )
+                report = iso_fut.result()
+                report["image_probes"] = img_fut.result()
             return report
         try:
             return probe(
@@ -3202,6 +3224,7 @@ class CloudRunnerSupervisor:
         install_signals: bool = True,
     ) -> int:
         """Execute §3.2 steps 1–8 in strict order, then serve until drain."""
+        t_total = time.monotonic()
         self._run_token_revoked_401 = False
         # Steps 1: harden prctl BEFORE token load, then load token via fd + re-exec.
         apply_prctl_hardening()
@@ -3229,6 +3252,7 @@ class CloudRunnerSupervisor:
 
         try:
             # Step 2: fetch runner bootstrap & verify generation / port equality.
+            t_phase = time.monotonic()
             if hasattr(self.control, "fetch_bootstrap"):
                 bootstrap = await self.control.fetch_bootstrap()
             else:
@@ -3269,29 +3293,37 @@ class CloudRunnerSupervisor:
             )
             if self.segment_deadline_unix <= 0:
                 self.segment_deadline_unix = time.time() + DEFAULT_SEGMENT_DURATION_S
+            t_phase = _log_phase("step2_bootstrap", t_phase)
 
             # Step 3: strict isolation probes BEFORE model env assignment and daemon.
             await asyncio.to_thread(self._run_probes_sync, bootstrap)
             logger.info("runner step 3 isolation probes passed")
+            t_phase = _log_phase("step3_probes", t_phase)
 
             # Step 4: restore workspace and session transcript snapshots.
             await self._step4_restore_snapshots(bootstrap)
+            t_phase = _log_phase("step4_restore", t_phase)
 
             # Step 4b: clone requested repo after restore, before daemon start / queued prompts.
             await self._prepare_repo_workspace(bootstrap)
+            t_phase = _log_phase("step4b_repo", t_phase)
 
             # Step 5: in-process loopback mobile/daemon uvicorn + config + model env.
             await self._step5_start_mobile_daemon()
+            t_phase = _log_phase("step5_daemon", t_phase)
 
             # Step 6: Gateway on gateway_port with max_stream_seconds=1800.
             await self._step6_start_gateway(bootstrap)
+            t_phase = _log_phase("step6_gateway", t_phase)
 
             # Step 7: RelayConnector with run-token refresh callback.
             await self._step7_start_relay(bootstrap)
+            t_phase = _log_phase("step7_relay", t_phase)
 
             # Step 8: create/resume local session, report ready, drain queued commands.
             dsid = await self._step8_start_session_and_drain(bootstrap)
             self.state.daemon_session_id = dsid
+            t_phase = _log_phase("step8_ready", t_phase)
 
             if install_signals:
                 self._install_signal_handlers()
@@ -3307,6 +3339,7 @@ class CloudRunnerSupervisor:
                     asyncio.create_task(self._roll_watchdog_loop(), name="rc-roll-watchdog"),
                 ]
             )
+            logger.info("runner ready in %.2fs", time.monotonic() - t_total)
             await self.state.drain_event.wait()
             code = await self._perform_drain()
             self.state.exit_code = code
