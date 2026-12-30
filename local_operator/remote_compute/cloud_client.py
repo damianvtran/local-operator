@@ -950,6 +950,85 @@ class CloudComputeClient:
         )
         return payload if isinstance(payload, dict) else {}
 
+    # -- credential leases (design §4.4, owner routes) -----------------------
+
+    @staticmethod
+    def _lease_disabled(exc: RemoteComputeError) -> RemoteComputeError:
+        """Name the feature-off 404; leave ordinary not-found answers alone.
+
+        Only a 404 carrying ``credential_lease_unavailable`` is the flag-off
+        answer (the routes are gated on `RADIENT_CLOUD_CREDENTIAL_LEASE_ENABLED`).
+        A 404 for an unknown or cross-account lease id keeps its not-found
+        error, so a revoke never claims the whole feature is disabled.
+        """
+        if (
+            getattr(exc, "status", None) == 404
+            and getattr(exc, "code", None) == "credential_lease_unavailable"
+        ):
+            return RemoteComputeError(
+                "credential leases are not enabled",
+                code="credential_lease_unavailable",
+                status=404,
+            )
+        return exc
+
+    async def put_credential_lease(
+        self,
+        *,
+        key: str,
+        kind: str,
+        material: dict[str, Any],
+        ttl_seconds: int | None = None,
+        label: str | None = None,
+        generation: int | None = None,
+        session_id: str | None = None,
+        source: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Create or replace one lease by `key`; returns metadata (never material)."""
+        body: dict[str, Any] = {"key": key, "kind": kind, "material": material}
+        if label is not None:
+            body["label"] = label
+        if ttl_seconds is not None:
+            body["ttl_seconds"] = ttl_seconds
+        if generation is not None:
+            body["generation"] = generation
+        if session_id is not None:
+            body["session_id"] = session_id
+        if source is not None:
+            body["source"] = source
+        try:
+            payload = await self._request("PUT", "/credential-leases", body=body, timeout=30.0)
+        except RemoteComputeError as exc:
+            raise self._lease_disabled(exc) from None
+        return payload if isinstance(payload, dict) else {}
+
+    async def list_credential_leases(self) -> dict[str, Any]:
+        """List this account's lease metadata and status."""
+        try:
+            payload = await self._request("GET", "/credential-leases")
+        except RemoteComputeError as exc:
+            raise self._lease_disabled(exc) from None
+        return payload if isinstance(payload, dict) else {}
+
+    async def revoke_credential_lease(self, lease_id: str) -> dict[str, Any]:
+        """Kill switch for one lease."""
+        if not isinstance(lease_id, str) or not lease_id.strip():
+            raise InvalidRequest("A lease id is required.", code="invalid_request", status=400)
+        path = f"/credential-leases/{urllib.parse.quote(lease_id, safe='')}/revoke"
+        try:
+            payload = await self._request("POST", path, body={}, timeout=30.0)
+        except RemoteComputeError as exc:
+            raise self._lease_disabled(exc) from None
+        return payload if isinstance(payload, dict) else {}
+
+    async def revoke_all_credential_leases(self) -> dict[str, Any]:
+        """Account kill switch: revoke every lease of this account."""
+        try:
+            payload = await self._request("POST", "/credential-leases/revoke-all", body={})
+        except RemoteComputeError as exc:
+            raise self._lease_disabled(exc) from None
+        return payload if isinstance(payload, dict) else {}
+
     # -- SSE stream ---------------------------------------------------------
 
     async def stream(

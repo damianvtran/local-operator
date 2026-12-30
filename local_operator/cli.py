@@ -1843,6 +1843,61 @@ def build_cli_parser() -> LocalizedArgumentParser:
     cloud_resume_p = cloud_sub.add_parser("resume", parents=[parent_parser])
     cloud_resume_p.add_argument("session_id")
     cloud_resume_p.add_argument("prompt", nargs="?", default=None)
+    cloud_credentials_p = cloud_sub.add_parser(
+        "credentials",
+        parents=[parent_parser],
+        help="Publish credential leases for Radient Cloud",  # i18n: ignore CLI help summary
+    )
+    cloud_credentials_sub = cloud_credentials_p.add_subparsers(dest="cloud_credentials_command")
+    cloud_credentials_sub.add_parser(
+        "list",
+        parents=[parent_parser],
+        help="List published credential leases",  # i18n: ignore CLI help summary
+    )
+    cloud_credentials_sync_p = cloud_credentials_sub.add_parser(
+        "sync",
+        parents=[parent_parser],
+        help="Publish selected credential leases from this device",  # i18n: ignore CLI help summary
+    )
+    cloud_credentials_sync_p.add_argument(
+        "--key",
+        dest="keys",
+        action="append",
+        default=None,
+        help="Credential key to publish (repeatable)",  # i18n: ignore CLI flag help
+    )
+    cloud_credentials_sync_p.add_argument(
+        "--all",
+        dest="all_candidates",
+        action="store_true",
+        default=False,
+        help="Publish every credential this device can offer",  # i18n: ignore CLI flag help
+    )
+    cloud_credentials_sync_p.add_argument(
+        "--custody",
+        dest="custody_keys",
+        action="append",
+        default=None,
+        help="Opt KEY into refresh_custody (repeatable)",  # i18n: ignore CLI flag help
+    )
+    cloud_credentials_sync_p.add_argument(
+        "--ttl-seconds",
+        dest="ttl_seconds",
+        type=int,
+        default=None,
+        help="Requested lease lifetime in seconds",  # i18n: ignore CLI flag help
+    )
+    cloud_credentials_revoke_p = cloud_credentials_sub.add_parser(
+        "revoke",
+        parents=[parent_parser],
+        help="Revoke one credential lease",  # i18n: ignore CLI help summary
+    )
+    cloud_credentials_revoke_p.add_argument("lease_id")
+    cloud_credentials_sub.add_parser(
+        "revoke-all",
+        parents=[parent_parser],
+        help="Revoke every credential lease of this account",  # i18n: ignore CLI help summary
+    )
 
     sessions_subparsers = sessions_parser.add_subparsers(
         dest="sessions_command",
@@ -9548,6 +9603,12 @@ def cloud_command(args: argparse.Namespace) -> int:
     from local_operator.tunnels.errors import LoginRequired
 
     action = getattr(args, "cloud_command", None)
+    if action == "credentials":
+        from local_operator.remote_compute.credential_lease_publish import (
+            cloud_credentials_command,
+        )
+
+        return cloud_credentials_command(args)
     if action != "resume" or not getattr(args, "session_id", None):
         print(
             "Usage: lop cloud resume <session_id> [prompt]", file=sys.stderr

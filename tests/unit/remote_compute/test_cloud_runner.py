@@ -2068,3 +2068,568 @@ def test_strip_set_cookie_middleware_removes_cookies():
     asyncio.run(run())
     assert b"set-cookie" not in {k.lower() for k in seen}
     assert seen.get(b"content-type") == b"application/json"
+
+
+# -- Credential leases (design §4.7, slice S2) -------------------------------
+
+
+class _LeaseControl:
+    """`_FakeControl` plus the `credentials` endpoint (status/payload configurable)."""
+
+    def __init__(
+        self,
+        bootstrap: dict[str, Any],
+        *,
+        credentials_status: int = 200,
+        credentials_payload: dict[str, Any] | None = None,
+    ):
+        self._inner = _FakeControl(bootstrap)
+        self.bootstrap = bootstrap
+        self.credentials_status = credentials_status
+        self.credentials_payload = credentials_payload
+        self.posts = self._inner.posts
+
+    async def fetch_bootstrap(self):
+        return self.bootstrap
+
+    async def post(self, endpoint: str, body: dict[str, Any] | None = None, timeout: float = 30.0):
+        if endpoint == "credentials":
+            self.posts.append((endpoint, dict(body or {})))
+            if self.credentials_status != 200:
+                return self.credentials_status, None, None
+            return 200, self.credentials_payload or {"leases": [], "revoked": []}, None
+        return await self._inner.post(endpoint, body, timeout=timeout)
+
+
+class _PostOnlyControl:
+    """Minimal control double for the credential-lease loop."""
+
+    def __init__(self, status: int, payload: dict[str, Any] | None = None):
+        self.status = status
+        self.payload = payload
+        self.posts: list[tuple[str, dict[str, Any]]] = []
+
+    async def post(self, endpoint: str, body: dict[str, Any] | None = None, timeout: float = 30.0):
+        self.posts.append((endpoint, dict(body or {})))
+        if endpoint == "credentials":
+            return self.status, self.payload, None
+        return 200, {"ok": True}, None
+
+
+def _lease_supervisor(tmp_path: Path, control: Any = None) -> CloudRunnerSupervisor:
+    return CloudRunnerSupervisor(
+        env={},
+        workspace_root=tmp_path / "ws",
+        config_dir=tmp_path / "cfg",
+        control=control,
+        start_servers=False,
+        skip_bootstrap_env=True,
+    )
+
+
+def test_credential_lease_404_does_not_fail_boot(tmp_path: Path):
+    captured: dict[str, Any] = {"start_bodies": [], "resume_bodies": [], "commands": []}
+    daemon_app = _make_daemon_asgi(captured)
+    loopback = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=daemon_app), base_url="http://127.0.0.1:4098"
+    )
+    b = _bootstrap_fixture(4188)
+    control = _LeaseControl(b, credentials_status=404)
+    env = {
+        "LOP_CLOUD_SERVER_BASE_URL": "https://api.radienthq.com",
+        "LOP_CLOUD_SESSION_ID": "cloud-sess-1",
+        "LOP_CLOUD_GENERATION": "4",
+    }
+    sup = CloudRunnerSupervisor(
+        shared_client=_mock_shared(),
+        env=env,
+        workspace_root=tmp_path / "workspace",
+        config_dir=tmp_path / "cfg",
+        control=cast(RunnerControlClient, control),
+        loopback_client=loopback,
+        daemon_factory=lambda pw: (_FakeDaemon(pw), daemon_app),
+        probe_fn=lambda **kwargs: {"ok": True},
+        start_servers=False,
+    )
+    sup.turn_drain_wait_s = 0.2
+
+    async def scenario():
+        task = asyncio.create_task(
+            sup.run(token="run-token-abcdefghijklmnop", install_signals=False)
+        )
+        for _ in range(250):
+            if any(ep == "sync" and body.get("status") == "ready" for ep, body in control.posts):
+                break
+            await asyncio.sleep(0.02)
+        sup.state.begin_drain("sigterm")
+        code = await asyncio.wait_for(task, timeout=25.0)
+        await loopback.aclose()
+        if sup._shared_client is not None:
+            await sup._shared_client.aclose()
+        return code
+
+    code = asyncio.run(scenario())
+    assert code == 0
+    assert sup._credential_leases_disabled is True
+    cred_posts = [body for ep, body in control.posts if ep == "credentials"]
+    assert cred_posts and cred_posts[0] == {
+        "active_generation": 4,
+        "cloud_session_id": "cloud-sess-1",
+    }
+    assert not any(t.get_name() == "rc-credential-leases" for t in sup._tasks)
+
+
+def test_credential_secret_lease_stores_value_logs_nothing_and_revokes(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+):
+    from local_operator.secrets import access
+    from local_operator.secrets.errors import SecretNotFound
+
+    cfg = tmp_path / "cfg"
+    sup = _lease_supervisor(tmp_path)
+    secret = "lease-secret-value-0123456789"
+    lease = {
+        "lease_id": "cl_sec_1",
+        "key": "secret:MY_LEASE_SECRET",
+        "kind": "static",
+        "access_token": secret,
+        "expires_at": "2027-01-01T00:00:00Z",
+        "material_version": 1,
+        "scope": "",
+        "label": "Secret MY_LEASE_SECRET",
+    }
+    with caplog.at_level(logging.DEBUG):
+        sup._apply_credential_leases({"leases": [lease], "revoked": []})
+        assert access.open_store(cfg).get("MY_LEASE_SECRET") == secret.encode("utf-8")
+        # Same material_version re-delivery is a no-op (no store rewrite churn).
+        sup._apply_credential_leases({"leases": [lease], "revoked": []})
+        assert sup._credential_leases["cl_sec_1"]["delivered"] is True
+        sup._apply_credential_leases({"leases": [], "revoked": ["cl_sec_1"]})
+    assert "cl_sec_1" not in sup._credential_leases
+    with pytest.raises(SecretNotFound):
+        access.open_store(cfg).get("MY_LEASE_SECRET")
+    assert secret not in caplog.text
+
+
+def test_credential_mcp_lease_writes_mcp_oauth_row_and_drops_on_revoke(tmp_path: Path):
+    from local_operator.providers.auth_store import AuthStore
+
+    cfg = tmp_path / "cfg"
+    sup = _lease_supervisor(tmp_path)
+    url = "https://mcp.example.com/mcp"
+    token = "mcp-lease-token-0123456789"
+    sup._apply_credential_leases(
+        {
+            "leases": [
+                {
+                    "lease_id": "cl_mcp_1",
+                    "key": f"mcp:{url}",
+                    "kind": "bearer",
+                    "access_token": token,
+                    "expires_at": "2099-01-01T00:00:00Z",
+                    "material_version": 1,
+                    "scope": "read",
+                }
+            ],
+            "revoked": [],
+        }
+    )
+    store = AuthStore(db_path=cfg / "auth.db", config_dir=cfg)
+    try:
+        rows = store.list_credentials("mcp-oauth")
+        assert [r.identity_key for r in rows] == [url]
+        tokens = rows[0].data["tokens"]
+        assert tokens["access_token"] == token
+        assert tokens["token_type"] == "Bearer"
+        assert tokens["scope"] == "read"
+        assert tokens["expires_in"] > 0
+    finally:
+        store.close()
+    sup._apply_credential_leases({"leases": [], "revoked": ["cl_mcp_1"]})
+    store = AuthStore(db_path=cfg / "auth.db", config_dir=cfg)
+    try:
+        assert store.list_credentials("mcp-oauth") == []
+    finally:
+        store.close()
+
+
+def test_credential_github_lease_sets_memory_token_and_clears_on_revoke(tmp_path: Path):
+    from local_operator.network.credentials import github
+
+    sup = _lease_supervisor(tmp_path)
+    try:
+        sup._apply_credential_leases(
+            {
+                "leases": [
+                    {
+                        "lease_id": "cl_gh_1",
+                        "key": "github",
+                        "kind": "static",
+                        "access_token": "ghs_cloud_lease_token",
+                        "material_version": 1,
+                    }
+                ],
+                "revoked": [],
+            }
+        )
+        assert github.leased_github_token() == "ghs_cloud_lease_token"
+        env, token = github.borrowed_git_env()
+        assert token == "ghs_cloud_lease_token"
+        assert env["GH_TOKEN"] == "ghs_cloud_lease_token"
+        assert env["GITHUB_TOKEN"] == "ghs_cloud_lease_token"
+        sup._apply_credential_leases({"leases": [], "revoked": ["cl_gh_1"]})
+        assert github.leased_github_token() == ""
+    finally:
+        github.set_leased_github_token("")
+
+
+def test_credential_unknown_key_is_status_only_and_never_raises(tmp_path: Path):
+    sup = _lease_supervisor(tmp_path)
+    sup._apply_credential_leases(
+        {
+            "leases": [
+                {
+                    "lease_id": "cl_unknown",
+                    "key": "openai",
+                    "kind": "static",
+                    "access_token": "sk-whatever",
+                    "material_version": 1,
+                }
+            ],
+            "revoked": [],
+        }
+    )
+    record = sup._credential_leases["cl_unknown"]
+    assert record["key"] == "openai" and record["delivered"] is False
+
+
+def test_credential_lease_loop_200_applies_and_401_drops_all_and_stops(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from local_operator.secrets import access
+    from local_operator.secrets.errors import SecretNotFound
+
+    monkeypatch.setattr(runner_mod, "CREDENTIAL_LEASE_REFRESH_INTERVAL_S", 0.05)
+
+    # 200: applies a secret lease and posts the exact body.
+    payload = {
+        "leases": [
+            {
+                "lease_id": "cl_loop_1",
+                "key": "secret:LOOP_TOKEN",
+                "kind": "static",
+                "access_token": "loop-secret-value",
+                "material_version": 1,
+            }
+        ],
+        "revoked": [],
+    }
+    control = _PostOnlyControl(200, payload)
+    sup = _lease_supervisor(tmp_path / "a", control=cast(RunnerControlClient, control))
+    sup.state.active_generation = 7
+    sup.state.cloud_session_id = "cloud-sess-7"
+
+    async def one_tick():
+        task = asyncio.create_task(sup._credential_lease_loop())
+        for _ in range(200):
+            if control.posts:
+                break
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.02)
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+    asyncio.run(one_tick())
+    assert control.posts[0] == (
+        "credentials",
+        {"active_generation": 7, "cloud_session_id": "cloud-sess-7"},
+    )
+    assert access.open_store(tmp_path / "a" / "cfg").get("LOOP_TOKEN") == b"loop-secret-value"
+
+    # 401: drops every held lease, latches terminal/revoke, and the loop returns.
+    control401 = _PostOnlyControl(401)
+    sup2 = _lease_supervisor(tmp_path / "b", control=cast(RunnerControlClient, control401))
+    sup2.state.active_generation = 7
+    sup2.state.cloud_session_id = "cloud-sess-7"
+    sup2._apply_credential_leases(payload)
+    assert access.open_store(tmp_path / "b" / "cfg").get("LOOP_TOKEN") == b"loop-secret-value"
+
+    async def run_to_stop():
+        await asyncio.wait_for(sup2._credential_lease_loop(), timeout=5.0)
+
+    asyncio.run(run_to_stop())
+    assert sup2._credential_leases == {}
+    assert sup2.state.terminal is True
+    with pytest.raises(SecretNotFound):
+        access.open_store(tmp_path / "b" / "cfg").get("LOOP_TOKEN")
+
+
+def test_cleanup_clears_held_credential_leases(tmp_path: Path):
+    from local_operator.network.credentials import github
+    from local_operator.secrets import access
+    from local_operator.secrets.errors import SecretNotFound
+
+    cfg = tmp_path / "cfg"
+    sup = _lease_supervisor(tmp_path)
+    sup._apply_credential_leases(
+        {
+            "leases": [
+                {
+                    "lease_id": "cl_clean_1",
+                    "key": "secret:CLEAN_TOKEN",
+                    "kind": "static",
+                    "access_token": "cleanup-secret-value",
+                    "material_version": 1,
+                },
+                {
+                    "lease_id": "cl_clean_gh",
+                    "key": "github",
+                    "kind": "static",
+                    "access_token": "ghs_cleanup_token",
+                    "material_version": 1,
+                },
+            ],
+            "revoked": [],
+        }
+    )
+    assert access.open_store(cfg).get("CLEAN_TOKEN") == b"cleanup-secret-value"
+    try:
+        asyncio.run(sup._cleanup())
+        assert sup._credential_leases == {}
+        assert github.leased_github_token() == ""
+        with pytest.raises(SecretNotFound):
+            access.open_store(cfg).get("CLEAN_TOKEN")
+    finally:
+        github.set_leased_github_token("")
+
+
+def test_credential_mcp_revoke_purges_token_bytes_and_hardens_modes(tmp_path: Path):
+    cfg = tmp_path / "cfg"
+    sup = _lease_supervisor(tmp_path)
+    url = "https://mcp.example.com/mcp"
+    token = "mcp-lease-purge-token-0123456789"
+    sup._apply_credential_leases(
+        {
+            "leases": [
+                {
+                    "lease_id": "cl_mcp_purge",
+                    "key": f"mcp:{url}",
+                    "kind": "bearer",
+                    "access_token": token,
+                    "expires_at": "2099-01-01T00:00:00Z",
+                    "material_version": 1,
+                }
+            ],
+            "revoked": [],
+        }
+    )
+    db = cfg / "auth.db"
+    assert db.exists()
+    assert stat.S_IMODE(cfg.stat().st_mode) == 0o700
+    sidecars = [db, Path(str(db) + "-wal"), Path(str(db) + "-shm")]
+
+    def all_db_bytes() -> bytes:
+        return b"".join(p.read_bytes() for p in sidecars if p.exists())
+
+    for path in sidecars:
+        if path.exists():
+            assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert token.encode() in all_db_bytes()
+
+    sup._apply_credential_leases({"leases": [], "revoked": ["cl_mcp_purge"]})
+    assert token.encode() not in all_db_bytes()
+
+
+def test_credential_lease_loop_drops_locally_expired_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from local_operator.secrets import access
+    from local_operator.secrets.errors import SecretNotFound
+
+    monkeypatch.setattr(runner_mod, "CREDENTIAL_LEASE_REFRESH_INTERVAL_S", 0.05)
+    control = _PostOnlyControl(200, {"leases": [], "revoked": []})
+    sup = _lease_supervisor(tmp_path, control=cast(RunnerControlClient, control))
+    sup._apply_credential_leases(
+        {
+            "leases": [
+                {
+                    "lease_id": "cl_expired",
+                    "key": "secret:EXPIRED_TOKEN",
+                    "kind": "static",
+                    "access_token": "expired-secret-value",
+                    "expires_at": "2000-01-01T00:00:00Z",
+                    "material_version": 1,
+                }
+            ],
+            "revoked": [],
+        }
+    )
+    cfg = tmp_path / "cfg"
+    assert access.open_store(cfg).get("EXPIRED_TOKEN") == b"expired-secret-value"
+
+    async def one_tick():
+        task = asyncio.create_task(sup._credential_lease_loop())
+        for _ in range(200):
+            if control.posts:
+                break
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.01)
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+    asyncio.run(one_tick())
+    assert "cl_expired" not in sup._credential_leases
+    with pytest.raises(SecretNotFound):
+        access.open_store(cfg).get("EXPIRED_TOKEN")
+
+
+def test_credential_lease_loop_404_after_delivery_drops_all(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from local_operator.secrets import access
+    from local_operator.secrets.errors import SecretNotFound
+
+    monkeypatch.setattr(runner_mod, "CREDENTIAL_LEASE_REFRESH_INTERVAL_S", 0.01)
+    control = _PostOnlyControl(404)
+    sup = _lease_supervisor(tmp_path, control=cast(RunnerControlClient, control))
+    sup._apply_credential_leases(
+        {
+            "leases": [
+                {
+                    "lease_id": "cl_404",
+                    "key": "secret:GONE_TOKEN",
+                    "kind": "static",
+                    "access_token": "gone-secret-value",
+                    "expires_at": "2099-01-01T00:00:00Z",
+                    "material_version": 1,
+                }
+            ],
+            "revoked": [],
+        }
+    )
+    asyncio.run(asyncio.wait_for(sup._credential_lease_loop(), timeout=5.0))
+    assert sup._credential_leases == {}
+    assert sup._credential_leases_disabled is True
+    with pytest.raises(SecretNotFound):
+        access.open_store(tmp_path / "cfg").get("GONE_TOKEN")
+
+
+def test_credential_lease_loop_403_drops_all_and_stops(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from local_operator.network.credentials import github
+    from local_operator.secrets import access
+    from local_operator.secrets.errors import SecretNotFound
+
+    monkeypatch.setattr(runner_mod, "CREDENTIAL_LEASE_REFRESH_INTERVAL_S", 0.01)
+    control = _PostOnlyControl(403)
+    sup = _lease_supervisor(tmp_path, control=cast(RunnerControlClient, control))
+    try:
+        sup._apply_credential_leases(
+            {
+                "leases": [
+                    {
+                        "lease_id": "cl_403_sec",
+                        "key": "secret:FORBIDDEN_TOKEN",
+                        "kind": "static",
+                        "access_token": "forbidden-secret-value",
+                        "expires_at": "2099-01-01T00:00:00Z",
+                        "material_version": 1,
+                    },
+                    {
+                        "lease_id": "cl_403_gh",
+                        "key": "github",
+                        "kind": "static",
+                        "access_token": "ghs_forbidden",
+                        "material_version": 1,
+                    },
+                ],
+                "revoked": [],
+            }
+        )
+        assert github.leased_github_token() == "ghs_forbidden"
+        asyncio.run(asyncio.wait_for(sup._credential_lease_loop(), timeout=5.0))
+        assert sup._credential_leases == {}
+        assert sup.state.terminal is True
+        assert github.leased_github_token() == ""
+        with pytest.raises(SecretNotFound):
+            access.open_store(tmp_path / "cfg").get("FORBIDDEN_TOKEN")
+    finally:
+        github.set_leased_github_token("")
+
+
+def test_superseding_lease_delivers_first_and_drops_old_only_on_success(tmp_path: Path):
+    from local_operator.secrets import access
+
+    sup = _lease_supervisor(tmp_path)
+    cfg = tmp_path / "cfg"
+    sup._apply_credential_leases(
+        {
+            "leases": [
+                {
+                    "lease_id": "cl_old",
+                    "key": "secret:SUPERSEDE",
+                    "kind": "static",
+                    "access_token": "old-secret-value",
+                    "expires_at": "2099-01-01T00:00:00Z",
+                    "material_version": 1,
+                }
+            ],
+            "revoked": [],
+        }
+    )
+    assert access.open_store(cfg).get("SUPERSEDE") == b"old-secret-value"
+
+    # A failed new delivery leaves the old record and its material intact.
+    real_write = sup._write_lease_secret
+
+    def boom(name: str, value: str) -> None:
+        raise RuntimeError("store unavailable")
+
+    setattr(sup, "_write_lease_secret", boom)
+    sup._apply_credential_leases(
+        {
+            "leases": [
+                {
+                    "lease_id": "cl_new_fail",
+                    "key": "secret:SUPERSEDE",
+                    "kind": "static",
+                    "access_token": "new-secret-value",
+                    "expires_at": "2099-01-01T00:00:00Z",
+                    "material_version": 2,
+                }
+            ],
+            "revoked": [],
+        }
+    )
+    assert "cl_old" in sup._credential_leases
+    assert "cl_new_fail" not in sup._credential_leases
+    assert access.open_store(cfg).get("SUPERSEDE") == b"old-secret-value"
+
+    # A successful new delivery replaces the material and forgets the old id.
+    setattr(sup, "_write_lease_secret", real_write)
+    sup._apply_credential_leases(
+        {
+            "leases": [
+                {
+                    "lease_id": "cl_new_ok",
+                    "key": "secret:SUPERSEDE",
+                    "kind": "static",
+                    "access_token": "new-secret-value",
+                    "expires_at": "2099-01-01T00:00:00Z",
+                    "material_version": 3,
+                }
+            ],
+            "revoked": [],
+        }
+    )
+    assert "cl_new_ok" in sup._credential_leases
+    assert "cl_old" not in sup._credential_leases
+    assert sup._credential_leases["cl_new_ok"]["delivered"] is True
+    assert access.open_store(cfg).get("SUPERSEDE") == b"new-secret-value"
