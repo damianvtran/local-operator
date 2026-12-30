@@ -760,9 +760,11 @@ def capture_move_handoff(app: Any) -> Path | None:
         config_manager = getattr(state, "config_manager", None)
         config_dir = getattr(config_manager, "config_dir", None)
         if not callable(ids_of) or config_dir is None:
+            logger.warning("[facade-prewarm] handoff not written: no desktop pool with a hot set")
             return None
         raw_ids = ids_of()
         if not isinstance(raw_ids, (list, tuple)) or not raw_ids:
+            logger.warning("[facade-prewarm] handoff not written: pool hot set is empty")
             return None
         ids = tuple(raw_ids)
         from local_operator.server.utils.desktop_sessions import (
@@ -771,10 +773,11 @@ def capture_move_handoff(app: Any) -> Path | None:
         )
 
         if not write_prewarm_handoff(Path(config_dir), ids):
+            logger.warning("[facade-prewarm] handoff not written: no valid session ids")
             return None
         return prewarm_handoff_path(Path(config_dir))
     except Exception:  # noqa: BLE001 — a warm hint never blocks a move
-        logger.debug("serve move: prewarm handoff not written", exc_info=True)
+        logger.warning("[facade-prewarm] handoff not written", exc_info=True)
         return None
 
 

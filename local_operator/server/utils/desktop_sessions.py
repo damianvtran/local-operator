@@ -13147,6 +13147,14 @@ def write_prewarm_handoff(config_dir: Path, session_ids: Sequence[str]) -> int:
         except OSError:
             pass
         raise
+    # WARNING, not INFO: the desktop serve root runs at WARNING, and the move
+    # is exactly the moment an operator needs to see the handoff existed (the
+    # file itself is gone by the time anyone looks at run/serve).
+    logger.warning(
+        "[facade-prewarm] handoff written: %d ids, first=%s",
+        len(clean),
+        clean[0],
+    )
     return len(clean)
 
 
@@ -16662,12 +16670,30 @@ class DesktopSessions:
         nothing else in memory, so the arriving image's boot prewarm only has
         the store-derived sidebar head (pinned rows first), which cannot know
         which conversations this image kept warm or the user was just on. This
-        carries that order across: warm facades most-recently-touched first
-        (focus-protected ahead of list-warmed), then queued focus candidates,
-        the rest of the queue, recently viewed sessions, cold-click focus, and
-        the remembered sidebar head — bounded to the warm LRU's capacity
+        carries that order across, bounded to the warm LRU's capacity
         (``PREWARM_HANDOFF_LIMIT``): a handoff bigger than the pool can keep
         warm would evict its own head.
+
+        ORDER IS BY WHAT THE ARRIVING IMAGE'S FIRST OPEN WILL BE, not by where
+        the pool happened to keep the id. Measured after every serve move: the
+        desktop re-attaches within ~1 s of the new record and immediately
+        reopens the conversation that was on screen (~2 s after the record
+        published), and that open paid the full cold facade because the
+        handoff had filled all eight slots with idle warm entries and dropped
+        the on-screen session entirely. A viewer holds its bridge for the
+        whole stream (``users > 0``), so the on-screen session is NEVER in the
+        idle warm LRU (whose entries must have ``users == 0``); it only
+        reached the handoff through the recent-views tail, which the 8-id
+        budget cut off whenever the LRU was full.
+
+        1. On-screen conversations — bridges with a live viewer (``users >
+           0``), most recently viewed first.
+        2. Recently viewed sessions (``note_viewed``), most recent first — the
+           navigation history the user actually just walked.
+        3. Cold-click focus (a session that just paid a cold build).
+        4. Idle warm facades, focus-protected first then most-recently-touched.
+        5. Queued focus candidates, the rest of the queue, and the remembered
+           sidebar head.
         """
         ordered: list[str] = []
         seen: set[str] = set()
@@ -16694,6 +16720,32 @@ class DesktopSessions:
             # is better than a failed move (the caller's fallback still warms).
             return ()
 
+        # 1. ON-SCREEN: a bridge a viewer holds right now. The arriving image
+        #    is asked to reopen exactly these the moment the desktop re-attaches
+        #    (the exec cut the stream), and they are excluded from the warm LRU
+        #    (``users == 0`` is required there), so they must lead the handoff.
+        held = [
+            sid
+            for sid, bridge in bridges.items()
+            if isinstance(sid, str)
+            and SESSION_ID.fullmatch(sid)
+            and bridge.users > 0
+            and not bridge._closing
+        ]
+        held_set = set(held)
+        for sid in reversed(recent_views):
+            if sid in held_set:
+                add(sid)
+        for sid in held:
+            add(sid)
+        # 2. Recently viewed (the user's actual navigation history).
+        for sid in reversed(recent_views):
+            add(sid)
+        # 3. The last cold-clicked session.
+        for sid in reversed(cold_open_focus):
+            add(sid)
+        # 4. Idle warm facades: focus-protected first, then the most recently
+        #    touched (the LRU's ordering is oldest-first).
         warm = [
             sid
             for sid, bridge in warm_facades.items()
@@ -16710,14 +16762,11 @@ class DesktopSessions:
                 add(sid)
         for sid in recent_warm:
             add(sid)
+        # 5. The queued prewarm candidates (focus first) and the sidebar head.
         for sid in candidates:
             if sid in focus_ids:
                 add(sid)
         for sid in candidates:
-            add(sid)
-        for sid in reversed(recent_views):
-            add(sid)
-        for sid in reversed(cold_open_focus):
             add(sid)
         for sid in listed_ids:
             add(sid)
@@ -16973,6 +17022,26 @@ class DesktopSessions:
         evicted = 0
         skipped = 0
         started = time.monotonic()
+        # Handoff outcome, reported once the pass drains it: how many carried
+        # ids this pass saw/kept warm, and whether the FIRST one (the hottest —
+        # the on-screen conversation after a move) ended up warm. WARNING for
+        # the same reason as the write/consume lines: the next move's log then
+        # proves whether the arriving image really warmed what it was handed.
+        handoff_seen = 0
+        handoff_warmed = 0
+        handoff_first_warm = False
+
+        def note_handoff(is_handoff: bool, *, ok: bool) -> None:
+            nonlocal handoff_seen, handoff_warmed, handoff_first_warm
+            if not is_handoff:
+                return
+            first = handoff_seen == 0
+            handoff_seen += 1
+            if ok:
+                handoff_warmed += 1
+            if first:
+                handoff_first_warm = ok
+
         try:
             #: ``session_id -> priority`` for warm entries already settled in
             #: THIS pass (already warm or built here). A candidate may only
@@ -16985,6 +17054,7 @@ class DesktopSessions:
                     return
                 session_id = self._prewarm_candidates.pop(0)
                 reason = self._prewarm_reasons.pop(session_id, "list")
+                is_handoff = reason in ("handoff", "handoff-tail")
                 is_focus = session_id in self._prewarm_focus_ids
                 self._prewarm_focus_ids.discard(session_id)
                 prio = 0 if is_focus else 1
@@ -17000,6 +17070,7 @@ class DesktopSessions:
                         self._warm_priorities.setdefault(session_id, 1)
                     ranked[session_id] = prio
                     skipped += 1
+                    note_handoff(is_handoff, ok=True)
                     continue
                 bridge = self.bridges.get(session_id)
                 if bridge is not None and (
@@ -17010,9 +17081,11 @@ class DesktopSessions:
                     or bridge._closing
                 ):
                     skipped += 1
+                    note_handoff(is_handoff, ok=False)
                     continue
                 if session_id in self.drafts:
                     skipped += 1
+                    note_handoff(is_handoff, ok=False)
                     continue
                 victim: str | None = None
                 if len(self._warm_facades) >= WARM_FACADE_LIMIT:
@@ -17023,6 +17096,7 @@ class DesktopSessions:
                             session_id,
                         )
                         skipped += 1
+                        note_handoff(is_handoff, ok=False)
                         continue
                 victim_was_warm = victim is not None and victim in self._warm_facades
                 built_at = time.monotonic()
@@ -17030,6 +17104,7 @@ class DesktopSessions:
                 # built and registered: a failed build must leave the existing
                 # warm LRU untouched.
                 ok = await self.prewarm_facade(session_id, replace=victim)
+                note_handoff(is_handoff, ok=ok)
                 if ok:
                     warmed += 1
                     if victim is not None and victim_was_warm and victim not in self._warm_facades:
@@ -17057,6 +17132,13 @@ class DesktopSessions:
                 # journal parse and state synthesis that must never run
                 # back-to-back against a click or a stream frame.
                 await asyncio.sleep(0)
+            if handoff_seen:
+                logger.warning(
+                    "[facade-prewarm] handoff warmed: %d/%d ids, first=%s",
+                    handoff_warmed,
+                    handoff_seen,
+                    "warm" if handoff_first_warm else "cold",
+                )
             if warmed or evicted:
                 # Only a pass that actually built or evicted logs: an idle list
                 # poll that finds nothing to do stays silent at default WARNING.

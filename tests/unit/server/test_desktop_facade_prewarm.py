@@ -1330,7 +1330,7 @@ async def test_the_moved_images_boot_prewarm_warms_the_handoff_first(
         await pool.close()
 
 
-async def test_prewarm_handoff_ids_orders_focus_then_warm_then_recent_views(
+async def test_prewarm_handoff_ids_orders_viewed_then_focus_warm_then_warm(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     async def cold(session_id: str, *args: Any, **kwargs: Any) -> Any:
@@ -1346,9 +1346,9 @@ async def test_prewarm_handoff_ids_orders_focus_then_warm_then_recent_views(
         pool._mark_warm_focus(ids[0])
         pool.note_viewed(ids[3])
         handoff = pool.prewarm_handoff_ids()
-        assert handoff[0] == ids[0], "the focus-protected warm entry leads"
-        assert set(handoff[:3]) == set(ids[:3]), "the warm set is carried first"
-        assert ids[3] in handoff[3:], "the recently viewed session is carried behind it"
+        assert handoff[0] == ids[3], "the just-viewed session leads the handoff"
+        assert handoff[1] == ids[0], "the focus-protected warm entry follows"
+        assert set(handoff) == set(ids), "all warm entries are still carried behind it"
         assert handoff.count(ids[0]) == 1
     finally:
         await pool.close()
@@ -1432,7 +1432,12 @@ async def test_a_handoff_larger_than_the_warm_lru_keeps_its_hot_head(
 async def test_realistic_steady_state_handoff_is_bounded_and_keeps_its_head(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """8 warm + 2 viewed -> the handoff is <=8 and a fresh image keeps all of it."""
+    """8 warm + 2 viewed -> the handoff is <=8 and a fresh image keeps all of it.
+
+    On a FULL warm LRU the just-viewed sessions still lead the handoff (the
+    arriving image's first open is the conversation that was on screen, see
+    ``prewarm_handoff_ids``); the warm tail fills the remaining slots.
+    """
     pool = module.DesktopSessions(tmp_path)
     ids = [await pool.create(str(tmp_path)) for _ in range(module.WARM_FACADE_LIMIT + 2)]
 
@@ -1448,8 +1453,13 @@ async def test_realistic_steady_state_handoff_is_bounded_and_keeps_its_head(
         pool.note_viewed(ids[-1])
         handoff = pool.prewarm_handoff_ids()
         assert len(handoff) == module.WARM_FACADE_LIMIT
-        newest = ids[module.WARM_FACADE_LIMIT - 1]
-        assert handoff[0] == newest, "most-recently-warmed leads"
+        assert handoff[:2] == (
+            ids[-1],
+            ids[module.WARM_FACADE_LIMIT],
+        ), "the two just-viewed sessions lead even on a full warm LRU"
+        newest_warm = ids[module.WARM_FACADE_LIMIT - 1]
+        assert handoff[2] == newest_warm, "most-recently-warmed leads the carried warm tail"
+        assert len(set(handoff)) == module.WARM_FACADE_LIMIT
     finally:
         await pool.close()
 
@@ -1469,6 +1479,104 @@ async def test_realistic_steady_state_handoff_is_bounded_and_keeps_its_head(
         assert list(fresh._warm_facades) == list(handoff)
     finally:
         await fresh.close()
+
+
+async def test_a_viewed_session_on_a_full_warm_lru_leads_the_handoff_and_arrives_warm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression: a full idle warm LRU must never drop the on-screen session.
+
+    The desktop re-attaches within ~1 s of the moved image's record and
+    reopens the conversation that was on screen (~2 s after the record). A
+    viewer holds that bridge (``users > 0``), so it is NOT in the idle warm
+    LRU; before this fix the LRU filled all 8 handoff slots and the session
+    was not carried at all, so the first open built cold.
+    """
+    builds: list[str] = []
+
+    async def cold(session_id: str, *args: Any, **kwargs: Any) -> Any:
+        builds.append(session_id)
+        return _remote()
+
+    monkeypatch.setattr(module.AttachedSession, "cold", cold)
+    monkeypatch.setattr(module.DesktopSessionBridge, "_poll_attention", _idle_attention)
+    seeder = module.DesktopSessions(tmp_path)
+    ids = [await seeder.create(str(tmp_path)) for _ in range(module.WARM_FACADE_LIMIT + 1)]
+    viewed = ids[-1]
+    try:
+        for sid in ids[: module.WARM_FACADE_LIMIT]:
+            assert await seeder.prewarm_facade(sid) is True
+        assert len(seeder._warm_facades) == module.WARM_FACADE_LIMIT
+        # The /events stream holds the bridge for the whole view: users > 0.
+        async with seeder.session(viewed, control_only=True):
+            seeder.note_viewed(viewed)
+            handoff = seeder.prewarm_handoff_ids()
+            assert handoff[0] == viewed, "the on-screen session must lead the handoff"
+            assert module.write_prewarm_handoff(tmp_path, handoff) == len(handoff)
+    finally:
+        await seeder.close()
+
+    builds.clear()
+    app = SimpleNamespace(
+        state=SimpleNamespace(config_manager=SimpleNamespace(config_dir=tmp_path), executors=None)
+    )
+    assert await routes.arm_boot_listed_facade_prewarm(app) >= 1
+    pool = app.state.desktop_sessions
+    assert isinstance(pool, module.DesktopSessions)
+    try:
+        for _ in range(300):
+            if builds:
+                break
+            await asyncio.sleep(0.01)
+        assert builds[0] == viewed, "the on-screen session is the FIRST facade rebuilt"
+        timing = module.OpenFrameTiming(0.0)
+        async with pool.session(viewed, control_only=True, timing=timing) as opened:
+            assert opened.remote is not None
+        assert timing.facade_s is not None and timing.facade_s * 1000.0 < 50.0
+        assert timing.facade_cold_open is False
+    finally:
+        await pool.close()
+
+
+async def test_handoff_logs_written_consumed_and_first_warmed_at_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The next serve move's WARNING log proves which handoff branch ran."""
+
+    async def cold(session_id: str, *args: Any, **kwargs: Any) -> Any:
+        return _remote()
+
+    monkeypatch.setattr(module.AttachedSession, "cold", cold)
+    monkeypatch.setattr(module.DesktopSessionBridge, "_poll_attention", _idle_attention)
+    seeder = module.DesktopSessions(tmp_path)
+    sid = await seeder.create(str(tmp_path))
+    await seeder.close()
+
+    with caplog.at_level(logging.WARNING):
+        assert module.write_prewarm_handoff(tmp_path, [sid]) == 1
+    assert f"[facade-prewarm] handoff written: 1 ids, first={sid}" in caplog.text
+
+    caplog.clear()
+    app = SimpleNamespace(
+        state=SimpleNamespace(config_manager=SimpleNamespace(config_dir=tmp_path), executors=None)
+    )
+    with caplog.at_level(logging.WARNING):
+        await routes.arm_boot_listed_facade_prewarm(app)
+        pool = app.state.desktop_sessions
+        assert isinstance(pool, module.DesktopSessions)
+        try:
+            for _ in range(300):
+                if (
+                    pool._prewarm_task is None
+                    and pool._prewarm_timer is None
+                    and not pool._prewarm_candidates
+                ):
+                    break
+                await asyncio.sleep(0.01)
+        finally:
+            await pool.close()
+    assert f"[facade-prewarm] handoff consumed: 1 ids, seeded=1, first={sid}" in caplog.text
+    assert "[facade-prewarm] handoff warmed: 1/1 ids, first=warm" in caplog.text
 
 
 async def test_a_store_head_overlapping_the_handoff_does_not_requeue_it(
