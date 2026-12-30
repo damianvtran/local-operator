@@ -851,3 +851,73 @@ def test_make_deny_uses_at_most_one_realpath_per_unique_path_and_blocks_symlinks
         calls.clear()
         assert deny(str(link_to_master)) is True
         assert len(calls) == 1
+
+
+def test_make_deny_blocks_scratchpad_symlink_dotdot_escape(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BLOCKER-1: lexical ``normpath`` must not collapse ``<symlink>/..`` before ``realpath``."""
+    config = tmp_path / ".local-operator"
+    pad = config / "sessions" / "a1b2c3d4e5f6" / "scratchpad"
+    pad.mkdir(parents=True)
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(config))
+    monkeypatch.delenv("LOCAL_OPERATOR_SCRATCHPAD", raising=False)
+
+    # Target 1: ~/.ssh/config reached via <scratchpad>/<symlink_to_ssh_subdir>/../config
+    ssh_dir = tmp_path / ".ssh"
+    ssh_sub = ssh_dir / "nested"
+    ssh_sub.mkdir(parents=True)
+    (ssh_dir / "config").write_text("Host prod\n", encoding="utf-8")
+    link_to_ssh_sub = pad / "ssh_sub"
+    link_to_ssh_sub.symlink_to(ssh_sub)
+
+    # Target 2: <config_dir>/config.yml reached via <scratchpad>/<symlink>/../config.yml
+    cfg_sub = config / "nested"
+    cfg_sub.mkdir(parents=True)
+    (config / "config.yml").write_text("api_key: secret\n", encoding="utf-8")
+    link_to_cfg_sub = pad / "cfg_sub"
+    link_to_cfg_sub.symlink_to(cfg_sub)
+
+    # Benign control: ordinary ``..`` staying inside the session's own scratchpad.
+    benign_sub = pad / "sub"
+    benign_sub.mkdir()
+    (pad / "chart.png").write_bytes(b"png")
+
+    deny = service.make_deny(config, memo={})
+    assert deny(f"{link_to_ssh_sub}/../config") is True
+    assert deny(f"{link_to_cfg_sub}/../config.yml") is True
+    assert deny(f"{benign_sub}/../chart.png") is False
+
+
+def test_make_deny_invalidates_memo_when_live_roots_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MINOR-1: env/root changes invalidate ``memo`` before returning cached verdicts."""
+    config1 = tmp_path / "cfg1"
+    config2 = tmp_path / "cfg2"
+    alt_scratch = tmp_path / "alt_scratch"
+    for directory in (config1, config2, alt_scratch):
+        directory.mkdir(parents=True)
+
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(config1))
+    monkeypatch.delenv("LOCAL_OPERATOR_SCRATCHPAD", raising=False)
+
+    scratch_note = alt_scratch / "notes.md"
+    scratch_note.write_text("hi", encoding="utf-8")
+    cfg2_note = config2 / "settings.yml"
+    cfg2_note.write_text("k: v\n", encoding="utf-8")
+
+    memo: dict[str, bool] = {}
+    deny = service.make_deny(config1, memo=memo)
+    assert deny(str(scratch_note)) is False
+    assert str(scratch_note) in memo
+
+    # Pointing LOCAL_OPERATOR_SCRATCHPAD at ``alt_scratch`` must invalidate memo immediately.
+    monkeypatch.setenv("LOCAL_OPERATOR_SCRATCHPAD", str(alt_scratch))
+    assert deny(str(scratch_note)) is True
+
+    # Prime ``cfg2_note`` while config1 is active, then switch config root to config2.
+    assert deny(str(cfg2_note)) is False
+    assert str(cfg2_note) in memo
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(config2))
+    assert deny(str(cfg2_note)) is True

@@ -276,11 +276,14 @@ def make_deny(
         return True
 
     def deny(path: str) -> bool:
+        # Check live roots BEFORE consulting ``memo`` so an env/root change
+        # (``LOCAL_OPERATOR_SCRATCHPAD`` or ``LOCAL_OPERATOR_CONFIG_DIR``)
+        # invalidates stale memoized verdicts immediately.
+        roots = _current_roots()
         if memo is not None:
             hit = memo.get(path)
             if hit is not None:
                 return hit
-        roots = _current_roots()
         expanded = os.path.expanduser(path)
         if not os.path.isabs(expanded):
             expanded = os.path.join(os.getcwd(), expanded)
@@ -293,8 +296,11 @@ def make_deny(
             # Exempt the scratchpad independently in BOTH spellings. Exempting only
             # the written name would launder a harmless report.txt link to
             # config/master.key — compute ``realpath`` at most ONCE per uncached path.
+            # Pass un-normpathed ``expanded`` (NOT ``written``) so lexical ``normpath``
+            # cannot collapse ``<symlink>/..`` before symlink resolution and launder
+            # ``<scratchpad>/<link>/../config`` past the scratchpad carve-out.
             try:
-                resolved = os.path.realpath(written)
+                resolved = os.path.realpath(expanded)
             except (OSError, ValueError):
                 resolved = written
             result = resolved != written and _spelling_denied(resolved, roots)

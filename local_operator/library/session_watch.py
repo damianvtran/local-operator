@@ -524,7 +524,9 @@ class _HotSession:
     """Open ``O_EVTONLY`` vnode descriptors for one hot macOS session."""
 
     dir_fd: int
+    dir_token: int
     transcript_fd: int | None = None
+    transcript_token: int | None = None
 
 
 _StatTuple = tuple[int, int, int]
@@ -590,7 +592,14 @@ class MacSessionWatch:
         self._kill_w: int | None = None
         self._known_dirs: set[str] = set()
         self._hot: OrderedDict[str, _HotSession] = OrderedDict()
-        self._fd_map: dict[int, tuple[str, str]] = {}
+        # Maps open vnode fd -> (monotonic_token, session_id, kind). Every
+        # kevent carries its registration token in ``udata`` so a stale event
+        # from a closed FD whose integer was recycled in the same ``kevent``
+        # batch (e.g. ``os.rename(s1, s2)``) is ignored instead of mis-dispatched.
+        self._fd_map: dict[int, tuple[int, str, str]] = {}
+        self._next_token: int = 1
+        self._kill_token: int = 0
+        self._root_token: int = 0
         self._hot_stamps: dict[str, _SessionStamp] = {}
         self._cold_stamps: dict[str, _SessionStamp] = {}
         self._last_event_at = time.monotonic()
@@ -615,6 +624,12 @@ class MacSessionWatch:
 
     # -- lifecycle ----------------------------------------------------------
 
+    def _alloc_token(self) -> int:
+        with self._lock:
+            token = self._next_token
+            self._next_token += 1
+            return token
+
     def start(self) -> None:
         """Open kqueue, seed root + top-N hot sessions, and start the reader thread."""
         if not callable(self._kqueue_ctor) or not callable(self._kevent_ctor):
@@ -627,8 +642,16 @@ class MacSessionWatch:
             os.set_blocking(kill_w, False)
             self._kill_r = kill_r
             self._kill_w = kill_w
+            self._kill_token = self._alloc_token()
             kq.control(
-                [self._kevent_ctor(kill_r, filter=self._filter_read, flags=self._ev_add_clear)],
+                [
+                    self._kevent_ctor(
+                        kill_r,
+                        filter=self._filter_read,
+                        flags=self._ev_add_clear,
+                        udata=self._kill_token,
+                    )
+                ],
                 0,
                 0,
             )
@@ -637,6 +660,7 @@ class MacSessionWatch:
             if root_fd is None:
                 raise OSError(errno.ENOENT, os.strerror(errno.ENOENT), str(self.root))
             self._root_fd = root_fd
+            self._root_token = self._alloc_token()
             root_fflags = (
                 self._note_write | self._note_rename | self._note_delete | self._note_extend
             )
@@ -647,6 +671,7 @@ class MacSessionWatch:
                         filter=self._filter_vnode,
                         flags=self._ev_add_clear,
                         fflags=root_fflags,
+                        udata=self._root_token,
                     )
                 ],
                 0,
@@ -675,12 +700,17 @@ class MacSessionWatch:
 
     def stop(self, timeout: float = 2.0) -> None:
         self._stop.set()
-        kill_w = self._kill_w
-        if kill_w is not None:
-            try:
-                os.write(kill_w, b"!")
-            except OSError:
-                pass
+        # Hold ``self._lock`` across reading and writing ``_kill_w`` (opened
+        # non-blocking via ``os.set_blocking(..., False)``) and pair with
+        # closing ``_kill_w`` under the same lock in ``_close_all`` so a
+        # concurrent shutdown can never write ``b"!"`` into a closed/reused FD.
+        with self._lock:
+            kill_w = self._kill_w
+            if kill_w is not None:
+                try:
+                    os.write(kill_w, b"!")
+                except OSError:
+                    pass
         thread = self._thread
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout)
@@ -724,9 +754,11 @@ class MacSessionWatch:
                 raise
             return None
 
-    def _register_vnode(self, fd: int, fflags: int) -> bool:
-        kq = self._kq
-        if kq is None:
+    def _register_vnode(self, fd: int, fflags: int, token: int) -> bool:
+        with self._lock:
+            kq = self._kq
+            stopped = self._stop.is_set()
+        if kq is None or stopped:
             return False
         try:
             kq.control(
@@ -736,12 +768,16 @@ class MacSessionWatch:
                         filter=self._filter_vnode,
                         flags=self._ev_add_clear,
                         fflags=fflags,
+                        udata=token,
                     )
                 ],
                 0,
                 0,
             )
             return True
+        except ValueError:
+            # ``kq`` was closed concurrently during shutdown.
+            return False
         except OSError as exc:
             if exc.errno in BUDGET_ERRNOS:
                 raise
@@ -765,11 +801,18 @@ class MacSessionWatch:
         return tuple(_stat_file_tuple(session_dir / name) for name in _MAC_INDEXED_FILENAMES)
 
     def _attach_transcript_fd(self, session_id: str, entry: _HotSession) -> None:
-        if entry.transcript_fd is not None:
-            return
+        with self._lock:
+            if (
+                self._stop.is_set()
+                or self._kq is None
+                or self._hot.get(session_id) is not entry
+                or entry.transcript_fd is not None
+            ):
+                return
         tx_fd = self._open_evtonly(self.root / session_id / "transcript.jsonl")
         if tx_fd is None:
             return
+        tx_token = self._alloc_token()
         tx_fflags = (
             self._note_write
             | self._note_extend
@@ -777,21 +820,41 @@ class MacSessionWatch:
             | self._note_delete
             | self._note_attrib
         )
-        if not self._register_vnode(tx_fd, tx_fflags):
+        if not self._register_vnode(tx_fd, tx_fflags, tx_token):
             try:
                 os.close(tx_fd)
             except OSError:
                 pass
             return
+        # Re-check lifecycle and eviction state under lock before storing so a
+        # concurrent ``stop()``/``_close_all()`` or LRU eviction never leaks ``tx_fd``.
+        discard_fd: int | None = None
         with self._lock:
-            entry.transcript_fd = tx_fd
-            self._fd_map[tx_fd] = (session_id, "transcript")
+            if (
+                self._stop.is_set()
+                or self._kq is None
+                or self._hot.get(session_id) is not entry
+                or entry.transcript_fd is not None
+            ):
+                discard_fd = tx_fd
+            else:
+                entry.transcript_fd = tx_fd
+                entry.transcript_token = tx_token
+                self._fd_map[tx_fd] = (tx_token, session_id, "transcript")
+        if discard_fd is not None:
+            try:
+                os.close(discard_fd)
+            except OSError:
+                pass
 
     def _detach_transcript_fd(self, entry: _HotSession) -> None:
         with self._lock:
             tx_fd, entry.transcript_fd = entry.transcript_fd, None
+            tx_token, entry.transcript_token = entry.transcript_token, None
             if tx_fd is not None:
-                self._fd_map.pop(tx_fd, None)
+                mapped = self._fd_map.get(tx_fd)
+                if mapped is not None and mapped[0] == tx_token:
+                    self._fd_map.pop(tx_fd, None)
         if tx_fd is not None:
             try:
                 os.close(tx_fd)
@@ -800,6 +863,8 @@ class MacSessionWatch:
 
     def _add_hot_session(self, session_id: str) -> bool:
         with self._lock:
+            if self._stop.is_set() or self._kq is None:
+                return False
             existing = self._hot.get(session_id)
             if existing is not None:
                 self._hot.move_to_end(session_id)
@@ -809,6 +874,8 @@ class MacSessionWatch:
 
         while True:
             with self._lock:
+                if self._stop.is_set() or self._kq is None:
+                    return False
                 if len(self._hot) < self._max_hot_sessions:
                     evicted_id: str | None = None
                 else:
@@ -820,30 +887,56 @@ class MacSessionWatch:
         dir_fd = self._open_evtonly(self.root / session_id)
         if dir_fd is None:
             return False
+        dir_token = self._alloc_token()
         dir_fflags = self._note_write | self._note_rename | self._note_delete
-        if not self._register_vnode(dir_fd, dir_fflags):
+        if not self._register_vnode(dir_fd, dir_fflags, dir_token):
             try:
                 os.close(dir_fd)
             except OSError:
                 pass
             return False
 
-        entry = _HotSession(dir_fd=dir_fd)
+        entry = _HotSession(dir_fd=dir_fd, dir_token=dir_token)
+        # Re-check lifecycle state under lock before storing so a concurrent
+        # ``stop()``/``_close_all()`` after a ``join()`` timeout never leaks ``dir_fd``.
+        discard_fd: int | None = None
         with self._lock:
-            self._hot[session_id] = entry
-            self._fd_map[dir_fd] = (session_id, "dir")
-            self._cold_stamps.pop(session_id, None)
+            if self._stop.is_set() or self._kq is None or session_id in self._hot:
+                discard_fd = dir_fd
+            else:
+                self._hot[session_id] = entry
+                self._fd_map[dir_fd] = (dir_token, session_id, "dir")
+                self._cold_stamps.pop(session_id, None)
+        if discard_fd is not None:
+            try:
+                os.close(discard_fd)
+            except OSError:
+                pass
+            return False
+
         self._attach_transcript_fd(session_id, entry)
-        self._hot_stamps[session_id] = self._shallow_stat(session_id)
+        stamp = self._shallow_stat(session_id)
+        with self._lock:
+            if not self._stop.is_set() and self._hot.get(session_id) is entry:
+                self._hot_stamps[session_id] = stamp
         return True
 
     def _unwatch_session(self, session_id: str, *, keep_cold_stamp: bool = False) -> None:
+        dir_fd: int | None = None
+        tx_fd: int | None = None
         with self._lock:
             entry = self._hot.pop(session_id, None)
             if entry is not None:
-                self._fd_map.pop(entry.dir_fd, None)
-                if entry.transcript_fd is not None:
-                    self._fd_map.pop(entry.transcript_fd, None)
+                dir_fd = entry.dir_fd
+                tx_fd, entry.transcript_fd = entry.transcript_fd, None
+                tx_token, entry.transcript_token = entry.transcript_token, None
+                mapped_dir = self._fd_map.get(dir_fd)
+                if mapped_dir is not None and mapped_dir[0] == entry.dir_token:
+                    self._fd_map.pop(dir_fd, None)
+                if tx_fd is not None:
+                    mapped_tx = self._fd_map.get(tx_fd)
+                    if mapped_tx is not None and mapped_tx[0] == tx_token:
+                        self._fd_map.pop(tx_fd, None)
             stamp = self._hot_stamps.pop(session_id, None)
         if keep_cold_stamp:
             self._cold_stamps[session_id] = (
@@ -851,9 +944,7 @@ class MacSessionWatch:
             )
         else:
             self._cold_stamps.pop(session_id, None)
-        if entry is None:
-            return
-        for fd in (entry.transcript_fd, entry.dir_fd):
+        for fd in (tx_fd, dir_fd):
             if fd is not None:
                 try:
                     os.close(fd)
@@ -868,18 +959,27 @@ class MacSessionWatch:
                 fds_to_close.append(self._root_fd)
                 self._root_fd = None
             for entry in self._hot.values():
-                if entry.transcript_fd is not None:
-                    fds_to_close.append(entry.transcript_fd)
+                tx_fd, entry.transcript_fd = entry.transcript_fd, None
+                entry.transcript_token = None
+                if tx_fd is not None:
+                    fds_to_close.append(tx_fd)
                 fds_to_close.append(entry.dir_fd)
             self._hot.clear()
             self._fd_map.clear()
             self._hot_stamps.clear()
             self._cold_stamps.clear()
-            for attr in ("_kill_r", "_kill_w"):
-                pipe_fd = getattr(self, attr)
-                if pipe_fd is not None:
-                    fds_to_close.append(pipe_fd)
-                    setattr(self, attr, None)
+            if self._kill_r is not None:
+                fds_to_close.append(self._kill_r)
+                self._kill_r = None
+            # Close ``_kill_w`` INSIDE ``self._lock`` so ``stop()`` (which
+            # holds ``self._lock`` across ``os.write(_kill_w, b"!")``) can
+            # never race against closing and recycling ``_kill_w``.
+            kill_w, self._kill_w = self._kill_w, None
+            if kill_w is not None:
+                try:
+                    os.close(kill_w)
+                except OSError:
+                    pass
         for fd in fds_to_close:
             try:
                 os.close(fd)
@@ -953,35 +1053,46 @@ class MacSessionWatch:
                 self._on_session(sid)
 
     def _run(self) -> None:
+        kill_r_fd = self._kill_r
+        kill_token = self._kill_token
+        root_fd = self._root_fd
+        root_token = self._root_token
+        next_sweep_at = time.monotonic() + self._sweep_timeout()
         try:
             while not self._stop.is_set():
-                kq = self._kq
+                with self._lock:
+                    kq = self._kq
                 if kq is None:
                     break
+                # Bound ``kq.control`` wait by a monotonic sweep deadline so
+                # continuous hot-session traffic can never starve cold sessions.
+                now = time.monotonic()
+                sweep_interval = self._sweep_timeout()
+                if next_sweep_at > now + sweep_interval:
+                    next_sweep_at = now + sweep_interval
+                remaining = max(0.0, next_sweep_at - now)
                 try:
-                    events = kq.control(None, 64, self._sweep_timeout())
+                    events = kq.control(None, 64, remaining)
                 except InterruptedError:
                     continue
+                except ValueError:
+                    # ``kq`` was closed concurrently during shutdown.
+                    break
                 except OSError as error:
                     if not self._stop.is_set():
                         self._fail(error)
                     break
                 if self._stop.is_set():
                     break
-                if not events:
-                    try:
-                        self._shallow_sweep()
-                    except Exception:  # noqa: BLE001 - keep watcher alive
-                        logger.warning("library: macOS cold sweep failed", exc_info=True)
-                    continue
                 for ev in events:
                     if self._stop.is_set():
                         break
                     ident = int(ev.ident)
                     fflags = int(ev.fflags)
-                    if ident == self._kill_r:
+                    ev_token = int(ev.udata)
+                    if ident == kill_r_fd and ev_token == kill_token:
                         return
-                    if ident == self._root_fd:
+                    if ident == root_fd and ev_token == root_token:
                         self._last_event_at = time.monotonic()
                         if fflags & (self._note_delete | self._note_rename):
                             self._fail(
@@ -998,7 +1109,11 @@ class MacSessionWatch:
                         target = self._fd_map.get(ident)
                     if target is None:
                         continue
-                    sid, kind = target
+                    token, sid, kind = target
+                    if ev_token != token:
+                        # Stale event from a closed FD whose integer was
+                        # recycled within the same ``kevent`` batch.
+                        continue
                     self._last_event_at = time.monotonic()
                     try:
                         self._dispatch_session_event(sid, kind, fflags)
@@ -1009,6 +1124,12 @@ class MacSessionWatch:
                         logger.warning(
                             "library: macOS journal watch event handling failed", exc_info=True
                         )
+                if not self._stop.is_set() and time.monotonic() >= next_sweep_at:
+                    try:
+                        self._shallow_sweep()
+                    except Exception:  # noqa: BLE001 - keep watcher alive
+                        logger.warning("library: macOS cold sweep failed", exc_info=True)
+                    next_sweep_at = time.monotonic() + self._sweep_timeout()
         finally:
             self._close_all()
 
