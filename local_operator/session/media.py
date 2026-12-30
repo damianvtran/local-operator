@@ -625,9 +625,10 @@ def resolve_inline_image(
     `image_grid` store file (``<config_dir>/inline-images/<digest>.<ext>``,
     published at transcript-write time by
     :func:`local_operator.session.inline_image_store.pin_inline_image`) is
-    accepted when the literal path is not a symlink, sits directly in the store,
-    names its own sha256 prefix, and passes the same regular-file, suffix and
-    size checks. See :func:`_resolve_pinned_inline_image`.
+    accepted when the written leaf is not a symlink, its ``realpath`` sits
+    directly in the store (a symlinked parent alias resolving into the store is
+    fine), it names its own sha256 prefix, and it passes the same regular-file,
+    suffix and size checks. See :func:`_resolve_pinned_inline_image`.
     """
     from local_operator import paths
     from local_operator.scratchpad import scratchpad_root
@@ -695,7 +696,8 @@ def resolve_inline_image(
         return INLINE_IMAGE_MISSING
 
     # The pinned `image_grid` store is the ONE accepted path inside the config
-    # dir: digest-verified, literal, regular files published by
+    # dir: digest-verified regular files whose written leaf is not a symlink and
+    # whose realpath sits directly in the store, published by
     # `inline_image_store.pin_inline_image`. Everything else under the config
     # dir falls through to the denylist below and stays refused.
     pinned = _resolve_pinned_inline_image(store_dir, expanded, resolved)
@@ -747,7 +749,7 @@ def _resolve_pinned_inline_image(
     Resolver-local carve-out for :func:`resolve_inline_image`: ``None`` means
     "not the pinned-store case" and the caller continues with the existing
     policy (allowed roots, suffix, denylist), which refuses every other file
-    under the config dir. A file that IS the store's literal path but fails a
+    under the config dir. A file whose realpath sits in the store but fails a
     check also returns ``None`` so the denylist answers it like any other
     config-dir path.
 

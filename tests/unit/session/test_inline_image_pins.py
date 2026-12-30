@@ -241,3 +241,92 @@ async def test_recorded_session_cwd_gates_pinning(env: dict[str, Path]) -> None:
     pinned = _pinned_path(env["cfg"], PNG)
     assert pinned.read_bytes() == PNG
     assert _stored_payload(row)["images"] == [{"src": str(pinned), "label": "shot.png"}]
+
+
+@pytest.mark.asyncio
+async def test_fence_split_across_text_blocks_is_left_unchanged(env: dict[str, Path]) -> None:
+    before = env["pad"] / "before.png"
+    before.write_bytes(PNG)
+    payload = {
+        "type": "image_grid",
+        "title": "Split",
+        "columns": 2,
+        "images": [{"src": str(before)}],
+    }
+    body = json.dumps(payload)
+    midpoint = len(body) // 2
+    part1 = "Lead.\n\n```lop-ui\n" + body[:midpoint]
+    part2 = body[midpoint:] + "\n```\n\nTail."
+    message = Message(
+        role="assistant", content=[TextContent(text=part1), TextContent(text=part2)]
+    )
+    message._inline_ui_source_version = 1
+    journal = Transcript(env["dir"])
+    try:
+        await journal.append_messages([message])
+        row = next(entry for entry in journal.entries() if entry.id == message.id)
+    finally:
+        journal.close()
+
+    # Readers project the joined text (a valid grid), but per-block rewrites
+    # cannot reproduce that projection: the ORIGINAL blocks are kept (no
+    # partial/incorrect stored rewrite) and the fallback links the original.
+    assert row.inline_ui_source_version == 1
+    assert row.inline_ui_source_blocks == ((0, part1), (1, part2))
+    fallback = _fallback_text(row)
+    assert "**Split**" in fallback
+    assert f"![before.png]({before})" in fallback
+    stored_text = "".join(text for _, text in row.inline_ui_source_blocks)
+    assert str(env["cfg"] / INLINE_IMAGES_DIRNAME) not in stored_text
+
+
+@pytest.mark.asyncio
+async def test_block_boundary_that_breaks_the_joined_fence_is_not_rewritten(
+    env: dict[str, Path],
+) -> None:
+    before = env["pad"] / "before.png"
+    before.write_bytes(PNG)
+    part1 = "Lead with no newline"
+    part2 = _grid_fence([{"src": str(before)}])
+    message = Message(
+        role="assistant", content=[TextContent(text=part1), TextContent(text=part2)]
+    )
+    message._inline_ui_source_version = 1
+    journal = Transcript(env["dir"])
+    try:
+        await journal.append_messages([message])
+        row = next(entry for entry in journal.entries() if entry.id == message.id)
+    finally:
+        journal.close()
+
+    # Joined text is NOT a fence ("...newline```lop-ui"), so block 2 must not
+    # be rewritten and the row must not be stamped with an inline-UI sidecar.
+    assert row.inline_ui_source_version is None
+    assert row.inline_ui_source_blocks == ()
+    assert not (env["cfg"] / INLINE_IMAGES_DIRNAME).exists()
+
+
+@pytest.mark.asyncio
+async def test_fence_inside_one_of_two_blocks_still_pins(env: dict[str, Path]) -> None:
+    before = env["pad"] / "before.png"
+    before.write_bytes(PNG)
+    part1 = "Intro prose.\n\n"
+    part2 = _grid_fence([{"src": str(before)}])
+    message = Message(
+        role="assistant", content=[TextContent(text=part1), TextContent(text=part2)]
+    )
+    message._inline_ui_source_version = 1
+    journal = Transcript(env["dir"])
+    try:
+        await journal.append_messages([message])
+        row = next(entry for entry in journal.entries() if entry.id == message.id)
+    finally:
+        journal.close()
+
+    pinned = _pinned_path(env["cfg"], PNG)
+    blocks = row.inline_ui_source_blocks
+    assert len(blocks) == 2 and blocks[0] == (0, part1)
+    assert blocks[1][0] == 1
+    assert json.loads(
+        blocks[1][1].split("```lop-ui\n", 1)[1].split("\n```", 1)[0]
+    )["images"] == [{"src": str(pinned), "label": "before.png"}]

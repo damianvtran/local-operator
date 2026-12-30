@@ -678,7 +678,9 @@ def test_rewrite_image_grid_srcs_pins_only_grid_srcs_and_keeps_labels() -> None:
         source_version=1,
         capabilities=frozenset({INLINE_UI_V1, INLINE_UI_IMAGE_GRID_V1}),
     )
-    widget = proj["inline_ui"]["widgets"][0]
+    inline_ui = proj.get("inline_ui")
+    assert inline_ui is not None
+    widget = inline_ui["widgets"][0]
     assert widget["payload"] == payload
     assert f"![a.png]({pinned['/tmp/a.png']})" in proj["text"]
     assert f"![After]({pinned['/tmp/dir/b.png']})" in proj["text"]
@@ -702,6 +704,31 @@ def test_rewrite_image_grid_srcs_partial_returns_and_unlabeled_caption() -> None
         {"src": "~/pics/c.webp", "label": "Custom"},
         # Unchanged src, but an unlabeled tile still keeps its basename caption.
         {"src": "/tmp/keep.gif", "label": "keep.gif"},
+    ]
+
+
+def test_rewrite_image_grid_srcs_trims_label_and_skips_only_invalid_basename() -> None:
+    long_name = "x" * 130 + ".png"
+    grid = _src(
+        images=[
+            {"src": "/tmp/ lead.png"},
+            {"src": f"/tmp/{long_name}"},
+            {"src": "/tmp/after.png"},
+        ]
+    )
+    pinned = {
+        "/tmp/ lead.png": "/cfg/lead.png",
+        "/tmp/after.png": "/cfg/after.png",
+    }
+    rewired = rewrite_image_grid_srcs(_fence(grid), pinned.get)
+    payload = _fence_payload(rewired)
+    assert payload["images"] == [
+        # Trimmed label from _grid_label_text, pinned.
+        {"src": "/cfg/lead.png", "label": "lead.png"},
+        # Over-long basename cannot be a valid label: this item alone stays
+        # unpinned and unlabeled; the rest of the fence still pins.
+        {"src": f"/tmp/{long_name}"},
+        {"src": "/cfg/after.png", "label": "after.png"},
     ]
 
 

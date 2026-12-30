@@ -1758,24 +1758,36 @@ def _pin_image_grid_blocks(
 
     Best-effort: :func:`~local_operator.session.inline_image_store.pin_inline_image`
     never raises and returns ``None`` for a source the relay route would refuse,
-    in which case that item keeps its original path. Only text blocks that
-    contain a ``lop-ui`` fence can change; every other block stays identical.
+    in which case that item keeps its original path. Readers project the JOINED
+    text, so the joined rewrite is the authority: a fence split across blocks is
+    pinned only when the per-block rewrites recombine to exactly the joined
+    result, and otherwise every block stays original (no partial/incorrect
+    rewrite). ``cwd`` is read from the session's durable record only on the
+    first actual pin, so rows with no grid never touch disk for it.
     """
     from local_operator.session.inline_image_store import pin_inline_image
     from local_operator.session.inline_ui_text import rewrite_image_grid_srcs
 
-    pin_cwd = cwd
-    if not pin_cwd:
-        pin_cwd = read_session_cwd(directory)
-    return tuple(
-        (
-            index,
-            rewrite_image_grid_srcs(
-                text, lambda src: pin_inline_image(directory, src, cwd=pin_cwd)
-            ),
-        )
-        for index, text in blocks
+    resolved_cwd: list[str] = [cwd] if cwd else []
+
+    def pin(src: str) -> str | None:
+        if not resolved_cwd:
+            resolved_cwd.append(read_session_cwd(directory))
+        return pin_inline_image(directory, src, cwd=resolved_cwd[0])
+
+    joined = "".join(text for _, text in blocks)
+    rewritten_joined = rewrite_image_grid_srcs(joined, pin)
+    if rewritten_joined == joined:
+        return blocks
+    per_block = tuple(
+        (index, rewrite_image_grid_srcs(text, pin)) for index, text in blocks
     )
+    if "".join(text for _, text in per_block) != rewritten_joined:
+        # A fence spans a block boundary (or a boundary breaks the joined
+        # fence): per-block rewrites cannot reproduce what readers project, so
+        # leave every block untouched rather than store a partial rewrite.
+        return blocks
+    return per_block
 
 
 def _message_entry(
@@ -5320,7 +5332,7 @@ class Transcript:
                         payload,
                         message,
                         directory=self.directory,
-                        cwd=read_session_cwd(self.directory),
+                        cwd="",
                     )
                 )
             if _file_captures is not None:
@@ -5417,7 +5429,7 @@ class Transcript:
                             payload,
                             item,
                             directory=self.directory,
-                            cwd=read_session_cwd(self.directory),
+                            cwd="",
                         )
                     )
                 else:
@@ -5521,7 +5533,7 @@ class Transcript:
                         payload,
                         message,
                         directory=self.directory,
-                        cwd=read_session_cwd(self.directory),
+                        cwd="",
                     )
                 )
             return rows

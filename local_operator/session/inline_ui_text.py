@@ -774,10 +774,13 @@ def _rewrite_image_grid_payload(
     """Re-serialize a validated ``image_grid`` payload with pinned ``src`` values.
 
     ``fn`` maps one validated ``src`` to its pinned path (or ``None`` to keep
-    the original). Items without a ``label`` gain one equal to the ORIGINAL
-    basename so a pinned digest filename never silently replaces the caption
-    the viewer already showed; items that had a label keep it. Returns ``None``
-    when nothing changed or the rewritten payload no longer validates.
+    the original). Items without a ``label`` gain one equal to the trimmed
+    ORIGINAL basename so a pinned digest filename never silently replaces the
+    caption the viewer already showed; items that had a label keep it. An
+    unlabeled item whose basename cannot be a valid label is left unpinned
+    (original src, no label) rather than aborting the rest of the fence.
+    Returns ``None`` when nothing changed or the rewritten payload no longer
+    validates.
     """
     rewritten_images: list[dict[str, Any]] = []
     changed = False
@@ -788,12 +791,13 @@ def _rewrite_image_grid_payload(
             entry["label"] = item["label"]
         else:
             basename = src.rstrip("/").rsplit("/", 1)[-1]
-            # A basename that cannot be a valid label (blank, over 128 UTF-16
-            # units, control/bidi chars) would fail re-validation; leave the
-            # fence untouched rather than change the tile caption silently.
-            if _grid_label_text(basename) is None:
-                return None
-            entry["label"] = basename
+            label = _grid_label_text(basename)
+            if label is None:
+                # No valid caption can be preserved for this tile; skip just
+                # this item so the rest of the grid still pins.
+                rewritten_images.append(entry)
+                continue
+            entry["label"] = label
         pinned = fn(src)
         if isinstance(pinned, str) and pinned != src:
             entry["src"] = pinned
@@ -820,7 +824,7 @@ def rewrite_image_grid_srcs(source: str, fn: Callable[[str], str | None]) -> str
     validates as ``image_grid`` (via :func:`_decode`). For each such fence,
     ``fn(original_src)`` is offered every item's validated ``src``; when it
     returns a path the payload is re-serialized (unlabeled items gain their
-    original basename as ``label``) and re-validated with
+    trimmed original basename as ``label``) and re-validated with
     :func:`_validate_image_grid`. Invalid fences, non-grid widgets, nested or
     unclosed fences, and all other text stay byte-identical. Returns ``source``
     itself when no fence changed.

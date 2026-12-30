@@ -801,14 +801,17 @@ assistant message marked with `source_version == 1`.
   written raster suffix from the grid allowlist). The stored fence
   (`inline_ui_source_blocks`) and the fallback Markdown `F` in the row's `text`
   are rewritten so `src`/`dest` point at the pinned path from then on; an item
-  that had no `label` gains its **original basename** as `label` so the caption
-  does not silently become the digest filename, while items that had a label
-  keep it. Pinned tiles are immutable and content-addressed: overwriting or
+  that had no `label` gains its trimmed **original basename** as `label` so the
+  caption does not silently become the digest filename, while items that had a
+  label keep it. Each tile is pinned independently: a tile whose source is
+  refused or missing keeps its original `src` (a mixed grid may be partially
+  pinned), and a fence whose per-block rewrite cannot reproduce the joined-text
+  projection keeps every block unchanged. Pinned tiles are immutable and content-addressed: overwriting or
   deleting the original (including reclaiming the whole scratchpad) leaves the
   transcript's bytes intact, and re-pinning identical bytes is idempotent.
-  Pinning is best-effort: if the store cannot be written, or the source is
-  missing/refused, the message write still succeeds and the row keeps the
-  original `src` values. Rows without an `image_grid` fence are byte-identical.
+  Pinning is best-effort: if the store cannot be written, or a source is
+  missing/refused, the message write still succeeds and each refused tile keeps
+  its original `src`. Rows without an `image_grid` fence are byte-identical.
 - **Placement `span` and `F` fallback.** The basis `text` (and the transcript row's
   `text`) is **byte-identical for every viewer** and always contains the Markdown
   fallback `F` (`**<title>**` followed by `![alt](dest)` lines, where `dest` is
@@ -865,9 +868,11 @@ assistant message marked with `source_version == 1`.
     must allow the path (credential/config rules apply; only this session's own
     scratchpad root carve-out applies, never another session's). The one
     exception inside the config dir is the **pinned-store carve-out**, checked
-    before the denylist: the resolver accepts a file only when it is the
-    literal (non-symlink) path of a file directly in
-    `<config_dir>/inline-images` (no subdirectory), its filename matches
+    before the denylist: the resolver accepts a file only when the written
+    leaf is not itself a symlink and its `realpath` sits directly in
+    `<config_dir>/inline-images` (no subdirectory; a symlinked parent alias that
+    resolves into the store is accepted because only the resolved path is
+    judged), its filename matches
     `^[0-9a-f]{32}\.[a-z0-9]+$` with the suffix in `INLINE_IMAGE_TYPES`, it is a
     regular non-empty file within the 20 MiB cap, and
     `sha256(bytes).hexdigest()[:32]` equals the digest in the filename; such a
