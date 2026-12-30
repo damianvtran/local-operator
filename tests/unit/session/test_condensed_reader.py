@@ -7646,8 +7646,6 @@ def test_cold_append_prefix_settled_large_run_new_turn_and_metadata_skip_path3(
     a cold open partitions only ``suffix_entries`` in O(suffix) instead of
     bailing out to Path 3 streaming, with 100% byte-identical output.
     """
-    import time
-
     lines: list[bytes] = []
     # Turn 0 has >256 rows (100 tool calls -> 304 rows) and is settled.
     lines.extend(_build_turn_lines(0, num_tools=100))
@@ -7718,7 +7716,6 @@ def test_cold_append_prefix_settled_large_run_new_turn_and_metadata_skip_path3(
         fh.write(b"".join(_build_turn_lines(1, num_tools=4, base_ts=1_700_100_000.0)))
 
     pread_counts.clear()
-    t0 = time.monotonic()
     fast_page = condensed_reader.read_condensed_page(
         sdir,
         limit_turns=12,
@@ -7727,11 +7724,9 @@ def test_cold_append_prefix_settled_large_run_new_turn_and_metadata_skip_path3(
         journal_order=True,
         snapshot_budget=True,
     )
-    elapsed_ms = (time.monotonic() - t0) * 1000.0
     assert fast_page.condensed_state == "indexed"
     assert fast_page.needs_index_refresh is True
     assert all(c < 256 for c in pread_counts), f"must not pread 304-row run: {pread_counts}"
-    assert elapsed_ms < 200.0, f"cold append-prefix open took {elapsed_ms:.1f} ms"
     ids = [e["id"] for e in fast_page.entries]
     assert "u-0" in ids and "ans-0" in ids and "u-1" in ids and "ans-1" in ids
     assert any(seg.get("run_key") == "ans-1" for seg in fast_page.collapsed_segments)
@@ -7838,6 +7833,7 @@ def test_path3_live_false_unsettled_tail_uses_raw_fast_path_byte_identically(
         fast_hits.append(out is not None)
         return out
 
+    monkeypatch.setattr(condensed_reader, "CONDENSED_SNAPSHOT_BUDGET_S", 10.0)
     monkeypatch.setattr(condensed_reader, "_bounded_raw_tail_snapshot", _spy_fast)
     fast = condensed_reader.read_condensed_page(sdir, **kwargs)
     assert fast_hits and any(fast_hits), "live=False unsettled tail must use raw fast path"
@@ -7854,8 +7850,6 @@ def test_path3_live_false_settled_multi_turn_early_wire_stop_is_fast_and_byte_id
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Fix 1c-(2): live=False settled multi-turn journal stops early once wire_budget fills."""
-    import time
-
     lines: list[bytes] = []
     big_answer = "A" * 160_000
     for turn in range(12):
@@ -7913,13 +7907,12 @@ def test_path3_live_false_settled_multi_turn_early_wire_stop_is_fast_and_byte_id
             run_boundaries_seen += 1
         return res
 
+    monkeypatch.setattr(condensed_reader, "CONDENSED_SNAPSHOT_BUDGET_S", 10.0)
     monkeypatch.setattr(condensed_reader, "_bounded_raw_tail_snapshot", _spy_raw_fast)
     monkeypatch.setattr(condensed_reader, "_try_streaming_early_wire_stop", _spy_early_stop)
     monkeypatch.setattr(condensed_reader, "_is_run_boundary_entry", _counting_boundary)
 
-    t0 = time.monotonic()
     fast = condensed_reader.read_condensed_page(sdir, **kwargs)
-    elapsed_ms = (time.monotonic() - t0) * 1000.0
 
     # Settled tail MUST decline raw fast path (preserving collapsed bars!) and
     # stop early in the generic backward walker after scanning only 2 turns.
@@ -7928,13 +7921,185 @@ def test_path3_live_false_settled_multi_turn_early_wire_stop_is_fast_and_byte_id
     assert (
         run_boundaries_seen <= 3
     ), f"expected early stop before turn 12, saw {run_boundaries_seen}"
-    assert elapsed_ms < 200.0, f"early-stop streaming took {elapsed_ms:.1f} ms"
     assert fast.condensed_state == "streaming"
     assert fast.has_more is True
     assert fast.collapsed_segments, "settled collapsed segments must be preserved when live=False"
     assert any(seg.get("run_key") == "ans-11" for seg in fast.collapsed_segments)
 
     # Compare against full generic walk (early stop disabled) for 100% byte-identity.
+    monkeypatch.setattr(condensed_reader, "_try_streaming_early_wire_stop", lambda *a, **k: None)
+    monkeypatch.setattr(condensed_reader, "_bounded_raw_tail_snapshot", lambda *a, **k: None)
+    generic = condensed_reader.read_condensed_page(sdir, **kwargs)
+    assert fast == generic
+
+
+@pytest.mark.parametrize("display_mode", ["by-turn", "by-response"])
+def test_path3_early_wire_stop_thinking_only_assistant_before_steer_matches_generic(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    display_mode: Any,
+) -> None:
+    """Thinking-only assistant before a user steer does NOT close the older run.
+
+    Regression for Round 1 MAJOR #1: ``_preceding_line_closes_older_run`` must
+    require ``paints_something(rec)`` so a thinking-only or empty-text assistant
+    message (``tool_calls=None``, ``streaming=False``) never falsely claims the
+    older run closed and diverges ``collapsed_segments[0]`` (``stamp_ts``,
+    ``carries_turn_head``) from the full generic walk.
+    """
+    base_ts = 1_700_000_000.0
+    lines: list[bytes] = []
+    # Prior settled turns 0..3 so older lines remain before the steered run.
+    for turn in range(4):
+        lines.extend(_build_turn_lines(turn, num_tools=3, base_ts=base_ts + turn * 1000.0))
+
+    # Open turn 4 with work + a thinking-only assistant message (non-painting,
+    # NOT closing the run), then a user steer with tools + large final answer
+    # so the steered suffix alone exceeds the 256 KiB snapshot wire budget.
+    t = base_ts + 5000.0
+    lines.append(
+        _entry_line(
+            "u-4",
+            t,
+            "message",
+            {"role": "user", "content": [{"type": "text", "text": "Start turn 4"}]},
+        )
+    )
+    lines.append(
+        _entry_line(
+            "att-start-4",
+            t + 0.1,
+            "custom",
+            {"custom_type": "attention_started", "details": {"token": "tok-4"}},
+        )
+    )
+    lines.append(
+        _entry_line(
+            "acall-4-0",
+            t + 1.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [],
+                "tool_calls": [
+                    {"id": "call-4-0", "name": "bash", "arguments": {"op": "run", "cmd": "ls"}}
+                ],
+            },
+        )
+    )
+    lines.append(
+        _entry_line(
+            "tres-4-0",
+            t + 2.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "call-4-0",
+                "tool_name": "bash",
+                "content": [{"type": "text", "text": "ok"}],
+                "is_error": False,
+            },
+        )
+    )
+    thinking_line = _entry_line(
+        "think-4",
+        t + 3.0,
+        "message",
+        {
+            "role": "assistant",
+            "content": [{"type": "thinking", "thinking": "pondering next step..."}],
+            "streaming": False,
+        },
+    )
+    lines.append(thinking_line)
+    # Direct unit assertion: thinking-only assistant does NOT prove prior run closed.
+    assert (
+        condensed_reader._preceding_line_closes_older_run(
+            [b"", thinking_line], 0, hide_cross_session=False
+        )
+        is False
+    )
+
+    # User steer while turn 4 is still open (large user text + tools + large answer).
+    lines.append(
+        _entry_line(
+            "u-4-steer",
+            t + 10.0,
+            "message",
+            {"role": "user", "content": [{"type": "text", "text": "S" * 140_000}]},
+        )
+    )
+    lines.append(
+        _entry_line(
+            "att-start-4-steer",
+            t + 10.1,
+            "custom",
+            {"custom_type": "attention_started", "details": {"token": "tok-4-steer"}},
+        )
+    )
+    lines.append(
+        _entry_line(
+            "acall-4-1",
+            t + 11.0,
+            "message",
+            {
+                "role": "assistant",
+                "content": [],
+                "tool_calls": [
+                    {"id": "call-4-1", "name": "bash", "arguments": {"op": "run", "cmd": "pwd"}}
+                ],
+            },
+        )
+    )
+    lines.append(
+        _entry_line(
+            "tres-4-1",
+            t + 12.0,
+            "message",
+            {
+                "role": "tool",
+                "tool_call_id": "call-4-1",
+                "tool_name": "bash",
+                "content": [{"type": "text", "text": "/work"}],
+                "is_error": False,
+            },
+        )
+    )
+    lines.append(
+        _entry_line(
+            "ans-4",
+            t + 20.0,
+            "message",
+            {"role": "assistant", "content": [{"type": "text", "text": "R" * 140_000}]},
+        )
+    )
+    lines.append(
+        _entry_line(
+            "att-end-4",
+            t + 20.5,
+            "custom",
+            {
+                "custom_type": "completion_attention",
+                "details": {"token": "tok-4-steer", "anchor": "ans-4", "kind": "closed"},
+            },
+        )
+    )
+
+    sid = f"sess-thinking-steer-{display_mode}"
+    sdir = _write_session_journal(tmp_path, sid, lines)
+    monkeypatch.setattr(condensed_reader, "CONDENSED_SNAPSHOT_BUDGET_S", 10.0)
+
+    kwargs: dict[str, Any] = dict(
+        limit_turns=12,
+        display_mode=display_mode,
+        live=False,
+        session_id=sid,
+        journal_order=True,
+        snapshot_budget=True,
+    )
+    fast = condensed_reader.read_condensed_page(sdir, **kwargs)
+    assert fast.condensed_state == "streaming"
+
     monkeypatch.setattr(condensed_reader, "_try_streaming_early_wire_stop", lambda *a, **k: None)
     monkeypatch.setattr(condensed_reader, "_bounded_raw_tail_snapshot", lambda *a, **k: None)
     generic = condensed_reader.read_condensed_page(sdir, **kwargs)

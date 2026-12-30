@@ -447,6 +447,18 @@ class CloudListingCache:
                 if pending:
                     loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
                 loop.run_until_complete(asyncio.sleep(0))
+                try:
+                    loop.run_until_complete(
+                        asyncio.wait_for(loop.shutdown_asyncgens(), timeout=1.0)
+                    )
+                except Exception:  # noqa: BLE001 — teardown must stay bounded and never raise
+                    pass
+                try:
+                    loop.run_until_complete(
+                        asyncio.wait_for(loop.shutdown_default_executor(), timeout=2.0)
+                    )
+                except Exception:  # noqa: BLE001 — teardown must stay bounded and never raise
+                    pass
             finally:
                 asyncio.set_event_loop(None)
                 loop.close()

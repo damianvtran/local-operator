@@ -4188,6 +4188,7 @@ def _preceding_line_closes_older_run(
                 return (
                     rec is not None
                     and rec.kind == "assistant"
+                    and paints_something(rec)
                     and not rec.streaming
                     and not rec.calls_tools
                     and not is_statement_row(rec)
@@ -4237,10 +4238,14 @@ def _try_streaming_early_wire_stop(
     """
     if not candidate_entries:
         return None
-    first = candidate_entries[0]
-    if first.type == "custom" and isinstance(first.payload, Mapping):
-        if first.payload.get("custom_type") == "attention_started":
-            details = first.payload.get("details")
+    for leading in candidate_entries:
+        if leading.type != "custom":
+            break
+        if (
+            isinstance(leading.payload, Mapping)
+            and leading.payload.get("custom_type") == "attention_started"
+        ):
+            details = leading.payload.get("details")
             if isinstance(details, Mapping) and details.get("opener") == "job_result":
                 return None
 
