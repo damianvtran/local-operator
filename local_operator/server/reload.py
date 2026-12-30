@@ -493,6 +493,13 @@ class ReloadWatch:
             reason = self.blocker()
             if reason is not None:
                 raise ReloadRefusal(reason)
+            # Carry the pool's hot set (warm/focus order) to the image about to
+            # replace this one BEFORE exec: an in-place execve keeps the pid and
+            # the socket but nothing in memory, and the arriving boot prewarm
+            # only has the store-derived sidebar head (pinned rows first). The
+            # write is a tiny staged marker file; on a successful execve this
+            # frame never resumes, and on a failed exec the marker is removed.
+            handoff = capture_move_handoff(self.app)
             logger.info(
                 "serve reload: pid %d is leaving %s for %s (interpreter %s, listener fd %d)",
                 os.getpid(),
@@ -501,7 +508,10 @@ class ReloadWatch:
                 plan.interpreter,
                 plan.listener_fd,
             )
-            _exec(plan)
+            try:
+                _exec(plan)
+            finally:
+                _discard_handoff(handoff)
         finally:
             # Successful exec never returns. Every refusal restores the SAME old
             # daemon, without cancelling runs or rolling back installed B.
@@ -711,11 +721,61 @@ def emergency_restart(app: Any) -> str | None:
         resolved.interpreter,
         resolved.listener_fd,
     )
+    handoff = capture_move_handoff(app)
     try:
         _exec(resolved)
     except OSError as error:
         return f"re-exec failed: {error!r}"
+    finally:
+        _discard_handoff(handoff)
     return "re-exec returned without replacing the process"  # pragma: no cover
+
+
+def _discard_handoff(path: Path | None) -> None:
+    """Remove a move handoff after a failed or returning exec (best-effort)."""
+    if path is None:
+        return
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
+def capture_move_handoff(app: Any) -> Path | None:
+    """Write this pool's hot set for the image about to replace this one.
+
+    Called immediately before the reload ``execve`` (the operator move and the
+    loop watchdog's emergency restart). The successor shares this pid but
+    nothing else in memory: its boot prewarm would otherwise derive candidates
+    only from the session store (pinned rows first), losing the conversations
+    this image had warm and the user was just on. The file is one-shot and
+    pid-checked by the reader (``consume_prewarm_handoff``). Best-effort by
+    contract — a move must never fail because a hint could not be written.
+    Returns the file path (for cleanup if the exec fails) or ``None``.
+    """
+    try:
+        state = getattr(app, "state", None)
+        pool = getattr(state, "desktop_sessions", None)
+        ids_of = getattr(pool, "prewarm_handoff_ids", None)
+        config_manager = getattr(state, "config_manager", None)
+        config_dir = getattr(config_manager, "config_dir", None)
+        if not callable(ids_of) or config_dir is None:
+            return None
+        raw_ids = ids_of()
+        if not isinstance(raw_ids, (list, tuple)) or not raw_ids:
+            return None
+        ids = tuple(raw_ids)
+        from local_operator.server.utils.desktop_sessions import (
+            prewarm_handoff_path,
+            write_prewarm_handoff,
+        )
+
+        if not write_prewarm_handoff(Path(config_dir), ids):
+            return None
+        return prewarm_handoff_path(Path(config_dir))
+    except Exception:  # noqa: BLE001 — a warm hint never blocks a move
+        logger.debug("serve move: prewarm handoff not written", exc_info=True)
+        return None
 
 
 def _ignore_reload_signal() -> Any:

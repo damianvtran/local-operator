@@ -144,6 +144,7 @@ from local_operator.server.utils.desktop_sessions import (
     SessionDeletionRefused,
     SubagentChildUnavailable,
     TemporaryRefusal,
+    consume_prewarm_handoff,
     facade_of,
     listed_facade_head_ids,
     move_session,
@@ -1914,28 +1915,49 @@ def host(request: Request) -> DesktopSessions:
 async def arm_boot_listed_facade_prewarm(app: Any) -> int:
     """Seed and arm the sidebar-head facade prewarm from the session store.
 
-    Called once from the app lifespan before the first request is served: the
-    candidates are derived read-only from the same catalogue listing the
+    Called once from the app lifespan before the first request is served. A
+    serve move (an in-place ``execve`` onto a new build, same pid) leaves
+    nothing of the old image in memory, so BEFORE deriving the head from the
+    store this consumes the one-shot handoff the leaving image wrote (its
+    pool's warm/focus order, valid only for this pid) and queues those ids
+    first as immediate focus candidates: the conversations that were warm and
+    just in use stay first in line instead of falling behind the store-derived
+    sidebar head (which pinned rows can fill on their own). The store-derived
+    candidates are still derived read-only from the same catalogue listing the
     sidebar list route reads (pinned local rows first, then the rest of the
     local non-archived, non-temporary rows, bounded to
     ``WARM_FACADE_CANDIDATE_LIMIT``), so nothing is written and a fresh
-    install (no sessions) creates no pool. The read runs off the loop on the
-    background lane; returns how many ids were armed. The
-    ``/v1/desktop/events`` activation remains the fallback.
+    install (no sessions, no handoff) creates no pool. The handoff read is one
+    bounded marker file on a boot background task, before the store scan so
+    the queue is armed with no await in between. The ``/v1/desktop/events``
+    activation remains the fallback.
     """
     try:
         config_dir = app.state.config_manager.config_dir
     except AttributeError:
         return 0
     try:
+        handoff = consume_prewarm_handoff(config_dir)
+        pool = None
+        if handoff:
+            pool = pool_for(app)
+            pool.seed_prewarm_handoff(handoff)
         ids = await run_background(
             getattr(app.state, "executors", None), listed_facade_head_ids, config_dir
         )
-        if not ids:
-            return 0
-        pool = pool_for(app)
-        pool.seed_listed_facade_prewarm(list(ids))
-        return len(ids)
+        if ids:
+            # The store head often CONTAINS the carried ids (a pinned or
+            # recently-active handoff session is on it too). Re-queueing them
+            # as list candidates would move a handoff-warmed entry to the end
+            # of the queue pass and mark it list-priority; the handoff already
+            # placed them first, so the fallback adds only ids it did not carry.
+            carried = set(handoff)
+            fresh = [sid for sid in ids if sid not in carried]
+            if fresh:
+                if pool is None:
+                    pool = pool_for(app)
+                pool.seed_listed_facade_prewarm(fresh)
+        return len(dict.fromkeys((*handoff, *ids)))
     except Exception:  # noqa: BLE001 — a warm-up hint must never fail boot
         logger.debug("boot listed facade prewarm unavailable", exc_info=True)
         return 0

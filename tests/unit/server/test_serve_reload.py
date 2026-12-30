@@ -798,3 +798,62 @@ def test_inotify_fds_cross_a_real_exec_only_without_the_hook(mode: str, survivor
         check=True,
     )
     assert result.stdout.strip() == survivors, result.stderr
+
+
+def test_an_operator_move_hands_the_pools_hot_set_to_the_next_image(
+    install: dict[str, Any], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The move writes the warm/focus order right before exec; a returning exec cleans up."""
+    from local_operator.server.utils.desktop_sessions import prewarm_handoff_path
+
+    class HandoffPool(FakePool):
+        def prewarm_handoff_ids(self) -> tuple[str, ...]:
+            return ("c977b809dbfe", "1375449bf925")
+
+    app = _capable_app(fd=19, pool=HandoffPool())
+    setattr(app.state, "config_manager", SimpleNamespace(config_dir=tmp_path))
+    monkeypatch.setattr(serve_reload, "DRAIN_BUDGET_S", 0.0)
+    monkeypatch.setattr(serve_reload, "_smoke", lambda interpreter: None)
+    seen: dict[str, Any] = {}
+
+    def fake_exec(plan: Any) -> None:
+        import json
+
+        path = prewarm_handoff_path(tmp_path)
+        seen["exists_at_exec"] = path.exists()
+        if path.exists():
+            seen["payload"] = json.loads(path.read_text(encoding="utf-8"))
+        seen["exec"] = True
+
+    monkeypatch.setattr(serve_reload, "_exec", fake_exec)
+    asyncio.run(_watch(app).perform())
+    assert seen["exec"] is True
+    assert seen["exists_at_exec"] is True, "the handoff existed when exec ran"
+    assert seen["payload"]["pid"] == os.getpid()
+    assert seen["payload"]["ids"] == ["c977b809dbfe", "1375449bf925"]
+    assert not prewarm_handoff_path(tmp_path).exists(), "a returning exec cleans its handoff up"
+
+
+def test_emergency_restart_also_writes_the_hot_set(
+    install: dict[str, Any], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from local_operator.server.utils.desktop_sessions import prewarm_handoff_path
+
+    class HandoffPool(FakePool):
+        def prewarm_handoff_ids(self) -> tuple[str, ...]:
+            return ("c977b809dbfe",)
+
+    install["current"] = Path(install["loaded"])
+    app = _app(fd=13, pool=HandoffPool())
+    setattr(app.state, "config_manager", SimpleNamespace(config_dir=tmp_path))
+    seen: dict[str, Any] = {}
+
+    def fake_execve(path: str, argv: list[str], env: dict[str, str]) -> None:
+        seen["exists_at_exec"] = prewarm_handoff_path(tmp_path).exists()
+
+    monkeypatch.setattr(os, "set_inheritable", lambda fd, flag: None)
+    monkeypatch.setattr(os, "execve", fake_execve)
+    reason = serve_reload.emergency_restart(app)
+    assert reason == "re-exec returned without replacing the process"  # stubbed exec
+    assert seen["exists_at_exec"] is True, "the watchdog restart carries the hot set too"
+    assert not prewarm_handoff_path(tmp_path).exists()

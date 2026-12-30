@@ -1251,3 +1251,362 @@ async def test_an_open_does_not_wait_behind_the_bounded_prewarm_list(
     finally:
         gate.set()
         await pool.close()
+
+
+async def test_a_move_handoff_is_one_shot_pid_scoped_and_bounded(tmp_path: Path) -> None:
+    """The pre-move marker is staged 0600, consumed once, and never trusted across pids."""
+    import json
+    import time
+
+    write = module.write_prewarm_handoff
+    assert write(tmp_path, ["not-an-id", "../escape"]) == 0
+    assert write(tmp_path, ["c977b809dbfe", "1375449bf925", "c977b809dbfe"]) == 2
+    path = module.prewarm_handoff_path(tmp_path)
+    assert path.exists()
+    assert (path.stat().st_mode & 0o777) == 0o600
+    assert module.consume_prewarm_handoff(tmp_path) == ("c977b809dbfe", "1375449bf925")
+    assert module.consume_prewarm_handoff(tmp_path) == ()
+    assert not path.exists(), "the consumed handoff is removed"
+
+    # A handoff from another process is ignored AND removed (normal restart).
+    write(tmp_path, ["c977b809dbfe"])
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    raw["pid"] = os.getpid() + 1
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    assert module.consume_prewarm_handoff(tmp_path) == ()
+    assert not path.exists(), "a foreign-pid handoff is cleaned up"
+
+    # An expired handoff is ignored and removed too.
+    write(tmp_path, ["c977b809dbfe"])
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    raw["written_at"] = time.time() - module.PREWARM_HANDOFF_MAX_AGE_S - 1.0
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    assert module.consume_prewarm_handoff(tmp_path) == ()
+    assert not path.exists()
+
+
+async def test_the_moved_images_boot_prewarm_warms_the_handoff_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After a serve move, the carried hot session leads the boot queue."""
+    monkeypatch.setattr(module, "WARM_FACADE_DELAY_S", 60.0)  # hold the store head settle
+    seeder = module.DesktopSessions(tmp_path)
+    await seeder.create(str(tmp_path))
+    await seeder.create(str(tmp_path))
+    await seeder.create(str(tmp_path))
+    await seeder.close()
+    listed = module.listed_facade_head_ids(tmp_path)
+    assert len(listed) == 3
+    hot = listed[-1]  # the store-derived head would warm it LAST
+    builds: list[str] = []
+
+    async def cold(session_id: str, *args: Any, **kwargs: Any) -> Any:
+        builds.append(session_id)
+        return _remote()
+
+    monkeypatch.setattr(module.AttachedSession, "cold", cold)
+    monkeypatch.setattr(module.DesktopSessionBridge, "_poll_attention", _idle_attention)
+    assert module.write_prewarm_handoff(tmp_path, [hot]) == 1
+    app = SimpleNamespace(
+        state=SimpleNamespace(config_manager=SimpleNamespace(config_dir=tmp_path), executors=None)
+    )
+    assert await routes.arm_boot_listed_facade_prewarm(app) == 3
+    pool = app.state.desktop_sessions
+    assert isinstance(pool, module.DesktopSessions)
+    try:
+        for _ in range(300):
+            if builds:
+                break
+            await asyncio.sleep(0.01)
+        assert builds[0] == hot, "the carried hot session was built before any list head"
+        timing = module.OpenFrameTiming(0.0)
+        async with pool.session(hot, control_only=True, timing=timing) as opened:
+            assert opened.remote is not None
+        assert timing.facade_s is not None and timing.facade_s * 1000.0 < 50.0
+        assert builds.count(hot) == 1, "the first post-move open reused the warm facade"
+        assert timing.facade_cold_open is False
+        assert not module.prewarm_handoff_path(tmp_path).exists()
+    finally:
+        await pool.close()
+
+
+async def test_prewarm_handoff_ids_orders_focus_then_warm_then_recent_views(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def cold(session_id: str, *args: Any, **kwargs: Any) -> Any:
+        return _remote()
+
+    monkeypatch.setattr(module.AttachedSession, "cold", cold)
+    monkeypatch.setattr(module.DesktopSessionBridge, "_poll_attention", _idle_attention)
+    pool = module.DesktopSessions(tmp_path)
+    try:
+        ids = [await pool.create(str(tmp_path)) for _ in range(4)]
+        for sid in ids[:3]:
+            assert await pool.prewarm_facade(sid) is True
+        pool._mark_warm_focus(ids[0])
+        pool.note_viewed(ids[3])
+        handoff = pool.prewarm_handoff_ids()
+        assert handoff[0] == ids[0], "the focus-protected warm entry leads"
+        assert set(handoff[:3]) == set(ids[:3]), "the warm set is carried first"
+        assert ids[3] in handoff[3:], "the recently viewed session is carried behind it"
+        assert handoff.count(ids[0]) == 1
+    finally:
+        await pool.close()
+
+
+async def test_a_corrupt_or_truncated_handoff_is_consumed_as_empty(tmp_path: Path) -> None:
+    """A torn or non-object payload is ignored AND removed, never a boot failure."""
+    path = module.prewarm_handoff_path(tmp_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    for raw in ("{not json", '["c977b809dbfe"]', '{"pid": 1}', "null", ""):
+        path.write_text(raw, encoding="utf-8")
+        assert module.consume_prewarm_handoff(tmp_path) == ()
+        assert not path.exists(), f"corrupt payload {raw!r} must be cleaned up"
+
+
+async def test_the_handoff_is_invisible_to_the_serve_record_namespace(tmp_path: Path) -> None:
+    """The serve-record scanners glob *.json; the handoff must not look like a record.
+
+    `lop update` runs reaping `serve_registry.scan()` every 0.2 s while the moved
+    daemon boots, and `update._serve_records_under` marks an unparseable *.json
+    entry unreadable (keeping every generation). Both must leave the handoff
+    alone and readable while it exists.
+    """
+    from local_operator import update
+    from local_operator.server import registry as serve_registry
+
+    record = serve_registry.ServeRecord(
+        pid=os.getpid(),
+        host="127.0.0.1",
+        port=54321,
+        instance_id="instance-under-test",
+        version="0.135.31",
+        source_ref="",
+        prefix="/tmp/serve",
+        install_kind="uv-tool",
+        desktop=False,
+    )
+    serve_registry.publish(record, root=tmp_path)
+    assert module.write_prewarm_handoff(tmp_path, ["c977b809dbfe"]) == 1
+    path = module.prewarm_handoff_path(tmp_path)
+    assert path.exists() and path.suffix != ".json"
+
+    rows = serve_registry.scan(tmp_path)
+    assert len(rows) == 1, "only the real serve record is seen"
+    assert path.exists(), "a reaping serve scan must not delete the handoff"
+
+    namespace = update._serve_records_under(tmp_path)
+    assert namespace.unreadable is False, namespace.note
+    assert path.exists()
+    assert module.consume_prewarm_handoff(tmp_path) == ("c977b809dbfe",)
+
+
+async def test_a_handoff_larger_than_the_warm_lru_keeps_its_hot_head(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A >8-id handoff must warm its first 8, never cycle in the tail."""
+    pool = module.DesktopSessions(tmp_path)
+    ids = [await pool.create(str(tmp_path)) for _ in range(module.WARM_FACADE_LIMIT + 8)]
+
+    async def cold(*args: Any, **kwargs: Any) -> Any:
+        return _remote()
+
+    monkeypatch.setattr(module.AttachedSession, "cold", cold)
+    monkeypatch.setattr(module.DesktopSessionBridge, "_poll_attention", _idle_attention)
+    try:
+        # Even a direct caller handing the pool 16 ids keeps the head.
+        assert pool.seed_prewarm_handoff(ids) == module.WARM_FACADE_LIMIT
+        for _ in range(500):
+            if (
+                pool._prewarm_task is None
+                and pool._prewarm_timer is None
+                and not (pool._prewarm_candidates)
+            ):
+                break
+            await asyncio.sleep(0.01)
+        assert list(pool._warm_facades) == ids[: module.WARM_FACADE_LIMIT]
+    finally:
+        await pool.close()
+
+
+async def test_realistic_steady_state_handoff_is_bounded_and_keeps_its_head(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """8 warm + 2 viewed -> the handoff is <=8 and a fresh image keeps all of it."""
+    pool = module.DesktopSessions(tmp_path)
+    ids = [await pool.create(str(tmp_path)) for _ in range(module.WARM_FACADE_LIMIT + 2)]
+
+    async def cold(*args: Any, **kwargs: Any) -> Any:
+        return _remote()
+
+    monkeypatch.setattr(module.AttachedSession, "cold", cold)
+    monkeypatch.setattr(module.DesktopSessionBridge, "_poll_attention", _idle_attention)
+    try:
+        for sid in ids[: module.WARM_FACADE_LIMIT]:
+            assert await pool.prewarm_facade(sid) is True
+        pool.note_viewed(ids[module.WARM_FACADE_LIMIT])
+        pool.note_viewed(ids[-1])
+        handoff = pool.prewarm_handoff_ids()
+        assert len(handoff) == module.WARM_FACADE_LIMIT
+        newest = ids[module.WARM_FACADE_LIMIT - 1]
+        assert handoff[0] == newest, "most-recently-warmed leads"
+    finally:
+        await pool.close()
+
+    # The arriving image over the same store keeps exactly the carried set.
+    fresh = module.DesktopSessions(tmp_path)
+    try:
+        fresh.seed_prewarm_handoff(handoff)
+        for _ in range(500):
+            if (
+                fresh._prewarm_task is None
+                and fresh._prewarm_timer is None
+                and not (fresh._prewarm_candidates)
+            ):
+                break
+            await asyncio.sleep(0.01)
+        assert set(fresh._warm_facades) == set(handoff)
+        assert list(fresh._warm_facades) == list(handoff)
+    finally:
+        await fresh.close()
+
+
+async def test_a_store_head_overlapping_the_handoff_does_not_requeue_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The store head arriving mid-handoff build must not move hot off the front."""
+    monkeypatch.setattr(module, "WARM_FACADE_DELAY_S", 0.0)
+    seeder = module.DesktopSessions(tmp_path)
+    a = await seeder.create(str(tmp_path))
+    b = await seeder.create(str(tmp_path))
+    hot = await seeder.create(str(tmp_path))
+    await seeder.close()
+
+    builds: list[str] = []
+    entered = asyncio.Event()
+    gate = asyncio.Event()
+
+    async def cold(session_id: str, *args: Any, **kwargs: Any) -> Any:
+        builds.append(session_id)
+        if session_id == hot:
+            entered.set()
+            await gate.wait()
+        return _remote()
+
+    monkeypatch.setattr(module.AttachedSession, "cold", cold)
+    monkeypatch.setattr(module.DesktopSessionBridge, "_poll_attention", _idle_attention)
+    monkeypatch.setattr(routes, "listed_facade_head_ids", lambda root: (a, b, hot))
+    assert module.write_prewarm_handoff(tmp_path, [hot]) == 1
+    app = SimpleNamespace(
+        state=SimpleNamespace(config_manager=SimpleNamespace(config_dir=tmp_path), executors=None)
+    )
+    try:
+        arm = asyncio.create_task(routes.arm_boot_listed_facade_prewarm(app))
+        await asyncio.wait_for(entered.wait(), timeout=2.0)
+        # The store-head scan/seed lands while the handoff build is in flight.
+        await asyncio.sleep(0.05)
+        gate.set()
+        await asyncio.wait_for(arm, timeout=2.0)
+        pool = app.state.desktop_sessions
+        assert isinstance(pool, module.DesktopSessions)
+        for _ in range(500):
+            if (
+                pool._prewarm_task is None
+                and pool._prewarm_timer is None
+                and not (pool._prewarm_candidates)
+            ):
+                break
+            await asyncio.sleep(0.01)
+        assert builds == [hot, a, b], "each session built once; the handoff led"
+        assert list(pool._warm_facades) == [hot, a, b]
+        assert pool._warm_priorities.get(hot) == 0
+        await pool.close()
+    finally:
+        gate.set()
+
+
+async def test_prewarm_handoff_ids_is_safe_from_the_watchdog_thread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The emergency restart calls it off the loop; a thread call must not raise."""
+
+    async def cold(*args: Any, **kwargs: Any) -> Any:
+        return _remote()
+
+    monkeypatch.setattr(module.AttachedSession, "cold", cold)
+    monkeypatch.setattr(module.DesktopSessionBridge, "_poll_attention", _idle_attention)
+    pool = module.DesktopSessions(tmp_path)
+    try:
+        sid = await pool.create(str(tmp_path))
+        assert await pool.prewarm_facade(sid) is True
+        handoff = await asyncio.to_thread(pool.prewarm_handoff_ids)
+        assert handoff and handoff[0] == sid
+    finally:
+        await pool.close()
+
+
+async def test_a_list_pass_after_the_handoff_keeps_the_carried_head(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The first list-priority pass after the move must not evict the carried head.
+
+    Handoff order is most-hot first; the protected focus half must be the HEAD
+    (including the just-viewed session), while only the least-hot tail is
+    exposed to list-priority eviction.
+    """
+    pool = module.DesktopSessions(tmp_path)
+    ids = [await pool.create(str(tmp_path)) for _ in range(module.WARM_FACADE_LIMIT + 4)]
+
+    async def cold(*args: Any, **kwargs: Any) -> Any:
+        return _remote()
+
+    monkeypatch.setattr(module.AttachedSession, "cold", cold)
+    monkeypatch.setattr(module.DesktopSessionBridge, "_poll_attention", _idle_attention)
+    try:
+        handoff = list(reversed(ids[: module.WARM_FACADE_LIMIT]))
+        assert pool.seed_prewarm_handoff(handoff) == module.WARM_FACADE_LIMIT
+        for _ in range(500):
+            if (
+                pool._prewarm_task is None
+                and pool._prewarm_timer is None
+                and not (pool._prewarm_candidates)
+            ):
+                break
+            await asyncio.sleep(0.01)
+        assert list(pool._warm_facades) == handoff
+        head = handoff[: module.WARM_FACADE_FOCUS_LIMIT]
+        assert all(
+            pool._effective_warm_priority(sid) == 0 for sid in head
+        ), "the most-hot carried half is focus-protected"
+        assert all(pool._effective_warm_priority(sid) == 1 for sid in handoff[len(head) :])
+
+        # One non-carried list row after the handoff pass drained: the head stays.
+        pool.seed_listed_facade_prewarm([ids[module.WARM_FACADE_LIMIT]])
+        for _ in range(500):
+            if (
+                pool._prewarm_task is None
+                and pool._prewarm_timer is None
+                and not (pool._prewarm_candidates)
+            ):
+                break
+            await asyncio.sleep(0.01)
+        assert set(head) <= set(pool._warm_facades), "the carried head survived the list pass"
+        assert handoff[0] in pool._warm_facades, "the just-viewed session stayed warm"
+
+        # The realistic first sidebar-list poll: non-carried pinned rows first,
+        # then the carried rows. The protected head still stays warm.
+        listed = ids[module.WARM_FACADE_LIMIT :] + handoff
+        pool.schedule_facade_prewarm(listed, delay_s=0.0)
+        for _ in range(500):
+            if (
+                pool._prewarm_task is None
+                and pool._prewarm_timer is None
+                and not (pool._prewarm_candidates)
+            ):
+                break
+            await asyncio.sleep(0.01)
+        assert set(head) <= set(pool._warm_facades), "the carried head survived the list poll"
+        assert handoff[0] in pool._warm_facades
+        assert len(pool._warm_facades) == module.WARM_FACADE_LIMIT
+    finally:
+        await pool.close()

@@ -2587,6 +2587,37 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "os.replace",
         "the .desktop.json.<uuid>.tmp staging FILE -> desktop.json FILE",
     ),
+    # The pre-move facade warm-set handoff (`server/reload.py` writes it just
+    # before an in-place serve exec; the next image consumes it at boot). ONE
+    # fixed-name FILE under `<config>/run/serve/`, the same sibling-of-records
+    # shape as the `generation` counter above. Session ids in the payload are
+    # validated 12-hex JSON DATA only, never joined onto a path; the target is
+    # the literal `PREWARM_HANDOFF_FILENAME` under the run namespace, a FILE by
+    # construction, never a directory and never under sessions/.
+    (
+        "local_operator/server/utils/desktop_sessions.py::write_prewarm_handoff",
+        "os.replace",
+        "same-directory `.prewarm-handoff.*.tmp` FILE -> run/serve/prewarm-handoff "
+        "FILE; fixed run-namespace name, never a directory and never under sessions/",
+    ),
+    (
+        "local_operator/server/utils/desktop_sessions.py::write_prewarm_handoff",
+        "os.unlink",
+        "removes only the `.prewarm-handoff.*.tmp` staging FILE this call created "
+        "on a failed write",
+    ),
+    (
+        "local_operator/server/utils/desktop_sessions.py::consume_prewarm_handoff",
+        "<path>.unlink",
+        "one-shot removal of the fixed run/serve/prewarm-handoff FILE this call "
+        "just read; never a directory and never under sessions/",
+    ),
+    (
+        "local_operator/server/reload.py::_discard_handoff",
+        "<path>.unlink",
+        "removes the fixed run/serve/prewarm-handoff FILE capture_move_handoff "
+        "returned when the exec failed or returned; never a directory, never under sessions/",
+    ),
     # The local publication's in-memory store swap. `<path>.replace` is this
     # guard's heuristic reading of `store.replace(state)` — the receiver is a
     # FrontendStateStore, not a path, and this function's only directory-ish
