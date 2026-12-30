@@ -1,11 +1,14 @@
 """Structure-aware click targeting: let the target's AX tree refine a click point.
 
 The vision planner decides *what* to click (an element ref, or a point it sees
-on the screenshot); the target window's accessibility tree decides *where*
-exactly: a proposed point is mapped from the frame's ``model_visible`` pixels
-into logical desktop space, hit-tested against the tree's element bounds, and
-replaced by the centre of the actionable element at/around it.  A ref-targeted
-click resolves straight to its element's centre.
+on the screenshot); the target window's accessibility tree refines *where* in
+exactly two cases: a click that names an element by ``ref`` resolves to that
+element's centre, and a point that lands *just outside* an activating element
+(within a few logical points of its bounds) snaps to that element's centre.  A
+point already contained in an element is never relocated — where inside the
+element it lands is the model's choice, and it already hits the element.  The
+hit-tested element is always recorded in the click receipt, so text fields,
+sliders and steppers keep their exact caret/thumb position.
 
 This is the general primitive behind precise clicks in any app: no role or
 keyword allowlists, just the element bounds every AX tree already exposes.
@@ -42,8 +45,8 @@ ACTIVATION_AX_ACTIONS: frozenset[str] = frozenset({"press", "open", "confirm", "
 
 #: Additional AX action names that make an element a meaningful click target
 #: without being an activation: value / position controls (text areas, sliders,
-#: steppers, focusable fields). A click inside one of these keeps the model's
-#: exact point — snapping to the centre would move a caret or change a value.
+#: steppers, focusable fields). They are listed in the directory and named in
+#: click receipts, but the near-slop snap never moves a click onto one.
 INTERACTIVE_AX_ACTIONS: frozenset[str] = ACTIVATION_AX_ACTIONS | frozenset(
     {"setvalue", "focus", "increment", "decrement"}
 )
@@ -92,9 +95,10 @@ def is_interactive_node(node: Node) -> bool:
 def is_activation_node(node: Node) -> bool:
     """True when a click *activates* the node (press/open/confirm/pick/default).
 
-    Only activation elements are safe to relocate a click to their centre: for
-    value/position controls (sliders, text areas, steppers) where inside the
-    element the click lands *is* the click's meaning.
+    Activation elements are the only ones the near-slop snap may pull an
+    outside click onto (e.g. a point 2 pt above a button's edge).  Contained
+    points are never relocated, so a text field that also exposes AXPress /
+    AXConfirm (real AXTextField nodes do) still keeps the model's caret point.
     """
     return bool(_normalized_actions(node) & ACTIVATION_AX_ACTIONS)
 
@@ -289,14 +293,16 @@ def ax_target_at_point(
 ) -> AxTarget | None:
     """Resolve the actionable AX element at (or, within slop, near) a logical point.
 
-    Containment: the tightest (smallest-area) element whose bounds contain the
-    point wins; equal-area overlaps (Chrome-style tabs share edge strips) pick
-    the later tree-order node, which is the one painted on top.  A hit on a
-    non-interactive descendant (a label or icon inside a button) climbs to the
-    nearest enabled, interactive ancestor that still contains the point.
-    Fallback: the nearest *activation* element within ``tolerance_px`` — a
-    click just outside a button may snap onto it, never onto a slider or a
-    text area (which would move a caret or change a value).
+    Containment (``matched="contained"``): the tightest (smallest-area) element
+    whose bounds contain the point wins; equal-area overlaps (Chrome-style tabs
+    share edge strips) pick the later tree-order node, which is the one painted
+    on top.  A hit on a non-interactive descendant (a label or icon inside a
+    button) climbs to the nearest enabled, interactive ancestor that still
+    contains the point.  Callers record the element but never move a contained
+    point.
+    Fallback (``matched="near"``): the nearest *activation* element within
+    ``tolerance_px`` — a click just outside a button may snap onto it, never
+    onto a slider or a text area (which would move a caret or change a value).
     """
     if tree is None or not (tree.nodes or ()):
         return None
@@ -470,11 +476,13 @@ def resolve_click_target(
 
     * ``{"kind": "click", "ref": "e75"}`` resolves to the element's centre: the
       planner named the element, so its centre is the click's meaning.
-    * A point landing on/just outside an *activating* AX element (press / open /
-      confirm / pick / default) snaps to that element's centre.
-    * A point inside a value/position control (slider, text area, stepper) is
-      kept exactly as the model placed it — the receipt still names the
-      element, but snapping would move a caret or change a value.
+    * A point that lands *just outside* an activating AX element (press / open /
+      confirm / pick / default, within the near-slop tolerance) snaps to that
+      element's centre.
+    * A point already contained in an element is kept exactly as the model
+      placed it — a contained point already lands on the element, and moving
+      it would relocate a caret (text fields, which also expose AXPress /
+      AXConfirm) or a slider thumb.  The receipt still names the element.
     * Any other action (or a point with no AX element) passes through untouched.
 
     Returns ``(action, record)`` where ``record`` is the step-receipt entry for
@@ -530,7 +538,7 @@ def resolve_click_target(
             desktop_point = frame_point_to_desktop(geometry, float(planned[0]), float(planned[1]))
             if desktop_point is not None:
                 target = ax_target_at_point(tree, desktop_point)
-                if target is not None and target.activates:
+                if target is not None and target.matched == "near" and target.activates:
                     snapped = desktop_point_to_frame_point(geometry, *target.center)
                     if snapped is not None:
                         final = snapped

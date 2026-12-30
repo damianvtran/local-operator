@@ -696,8 +696,10 @@ async def _command_small_target_click(env: ScenarioEnv) -> ScenarioOutcome:
         f"Minerva tab is not active: {_active_tab(after_ref)!r}",
     )
 
-    # 2) Vision point: 25 pt left of the Costs tab centre (inside the 115x41
-    #    frame) snaps to the tab centre, so the click still lands on the tab.
+    # 2) Vision point: 2 pt above the Costs tab's top edge — outside every
+    #    control, inside the 4 pt near slop — snaps to the tab centre, so the
+    #    click still lands on the tab.  (A point *inside* an element is never
+    #    relocated; it already hits the element.)
     shot = await env.call({"op": "observe", "mode": "window_screenshot", "app_id": APP_TABS})
     expect(not shot.is_error, f"tab screenshot failed: {shot.summary()}")
     frame = shot.details.get("frame") or {}
@@ -705,8 +707,8 @@ async def _command_small_target_click(env: ScenarioEnv) -> ScenarioOutcome:
     visible = (geometry or {}).get("model_visible") or {} if isinstance(geometry, Mapping) else {}
     mv_w = int(visible.get("width") or 800)
     mv_h = int(visible.get("height") or 500)
-    aim_x = float(costs_bounds["x"]) + float(costs_bounds["width"]) / 2.0 - 25.0
-    aim_y = float(costs_bounds["y"]) + float(costs_bounds["height"]) / 2.0
+    aim_x = float(costs_bounds["x"]) + float(costs_bounds["width"]) / 2.0
+    aim_y = float(costs_bounds["y"]) - 2.0
     aim_px = int(round(aim_x - 0.5))
     aim_py = int(round(aim_y - 0.5))
     before = len(env.wire("/batch"))
@@ -766,7 +768,7 @@ async def _command_small_target_click(env: ScenarioEnv) -> ScenarioOutcome:
     return ScenarioOutcome(
         notes=(
             f"115x41 tab hit twice: ref click landed ({landed_x:g},{landed_y:g}) "
-            f"in the Minerva tab; edge point ({aim_px},{aim_py}) snapped to the Costs "
+            f"in the Minerva tab; near-edge point ({aim_px},{aim_py}) snapped to the Costs "
             f"centre ({snapped_x:g},{snapped_y:g})"
         )
     )

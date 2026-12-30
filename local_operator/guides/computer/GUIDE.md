@@ -157,11 +157,13 @@ Agents must never run `tccutil reset`, trigger prompts or operate consent UI.
    Each round also carries a compact AX element directory of the target window
    (`ref`, role, label, bounds), so the planner can aim a click at a small
    labelled activation control by `ref` (the runtime clicks the element's exact
-   centre) instead of guessing pixels. A coordinate click inside or just
-   outside an *activating* AX element (press/open/confirm/pick) is snapped to
-   that element's centre; a click inside a slider, text area or other
-   value/position control keeps the exact point (the receipt still names the
-   element). Each step row records its click receipt (`clicks`: planned/final
+   centre) instead of guessing pixels. A coordinate click is kept exactly
+   where the planner put it (the receipt still names the AX element it landed
+   on); only a point that lands just *outside* an activating AX element
+   (press/open/confirm/pick) within a few screen points snaps to that
+   element's centre. A point contained in an element — a text field (even one
+   exposing AXPress/AXConfirm), a slider, a text area — is never relocated.
+   Each step row records its click receipt (`clicks`: planned/final
    frame point, screen point, button/modifiers, AX element) and `changed`,
    which is pixel-exact screenshot identity: an animating UI (caret, clock,
    spinner, composited pointer) reports `changed: true` every step and the

@@ -382,18 +382,36 @@ def test_ref_click_resolves_to_the_exact_element_centre() -> None:
     }
 
 
-def test_vision_point_snaps_to_the_centre_of_the_element_it_landed_on() -> None:
-    # (262, 31) is 7 model px left of the tab centre (~450 logical x): inside
-    # e75 but off-centre; snapping moves it to the exact tab centre.
+def test_vision_point_contained_in_an_element_is_kept_where_it_landed() -> None:
+    # (262, 31) is 7 model px left of the tab centre, still inside e75: the
+    # point already lands on the tab, so it is never relocated to the centre.
     action, record = resolve_click_target(
         {"kind": "click", "x": 262, "y": 31},
         tree=_chrome_tree(),
         geometry=CHROME_GEOMETRY,
     )
-    assert (action["x"], action["y"]) == (273, 31)
+    assert (action["x"], action["y"]) == (262, 31)
+    assert record is not None
+    assert record["source"] == "point"
+    assert record["planned_frame_point"] == [262, 31]
+    assert record["frame_point"] == [262, 31]
+    assert record["element"]["ref"] == "e75"
+    assert record["element"]["name"] == "Minerva | Account"
+    assert record["press_op"] == "press"  # escalation to AXPress is still available
+
+
+def test_vision_point_just_outside_an_activating_element_snaps_to_its_centre() -> None:
+    # (262, 18) maps to logical (442.97, 31.22): 1.8 pt above e75's top edge
+    # (y=33), inside the 4 pt slop and outside every control -> snap to centre.
+    action, record = resolve_click_target(
+        {"kind": "click", "x": 262, "y": 18},
+        tree=_chrome_tree(),
+        geometry=CHROME_GEOMETRY,
+    )
+    assert (action["x"], action["y"]) == (273, 31)  # logical (462, 53.5) = e75 centre
     assert record is not None
     assert record["source"] == "ax_snap"
-    assert record["planned_frame_point"] == [262, 31]
+    assert record["planned_frame_point"] == [262, 18]
     assert record["frame_point"] == [273, 31]
     assert record["element"]["ref"] == "e75"
 
@@ -637,9 +655,11 @@ def test_point_inside_a_text_area_keeps_its_caret_position() -> None:
     assert record["element"]["name"] == "Body"
 
 
-def test_activating_element_still_snaps_a_point_to_its_centre() -> None:
+def test_near_point_outside_a_button_snaps_to_its_centre() -> None:
+    # (140, 417) is logical (140.5, 417.5): 2.5 pt above the Play button's top
+    # edge (y=420), outside every control -> snaps to the button's centre.
     action, record = resolve_click_target(
-        {"kind": "click", "x": 105, "y": 425},
+        {"kind": "click", "x": 140, "y": 417},
         tree=_value_control_tree(),
         geometry=LEGACY_GEOMETRY,
     )
@@ -649,6 +669,99 @@ def test_activating_element_still_snaps_a_point_to_its_centre() -> None:
     assert record is not None
     assert record["source"] == "ax_snap"
     assert record["element"]["ref"] == "e4"
+
+
+def test_contained_point_in_a_button_is_kept_and_still_pressable() -> None:
+    action, record = resolve_click_target(
+        {"kind": "click", "x": 105, "y": 425},
+        tree=_value_control_tree(),
+        geometry=LEGACY_GEOMETRY,
+    )
+    assert (action["x"], action["y"]) == (105, 425)
+    assert record is not None
+    assert record["source"] == "point"
+    assert record["element"]["ref"] == "e4"
+    assert record["press_op"] == "press"
+
+
+def _text_input_tree() -> Tree:
+    """Text inputs with the activation actions real AX nodes carry (incident tree)."""
+    return Tree(
+        kind="full",
+        nodes=(
+            _node("e1", "AXWindow", "Chrome", (0, 0, 1728, 1117)),
+            _node(
+                "e5",
+                "AXTextField",
+                "Address and search bar",
+                (100, 80, 1380, 40),
+                actions=("AXPress", "AXShowMenu"),
+                parent="e1",
+            ),
+            _node(
+                "e6",
+                "AXTextField",
+                "Body",
+                (100, 300, 400, 50),
+                actions=("AXConfirm",),
+                parent="e1",
+            ),
+            _node(
+                "e7",
+                "AXTextArea",
+                "Note",
+                (100, 500, 400, 120),
+                actions=("AXConfirm", "AXShowMenu"),
+                parent="e1",
+            ),
+        ),
+    )
+
+
+def test_address_field_with_press_keeps_the_contained_point() -> None:
+    """Real AXTextField exposes AXPress; a click inside it must stay at (300,95)."""
+    action, record = resolve_click_target(
+        {"kind": "click", "x": 300, "y": 95},
+        tree=_text_input_tree(),
+        geometry=LEGACY_GEOMETRY,
+    )
+    assert (action["x"], action["y"]) == (300, 95)  # not the field centre (790, 100)
+    assert record is not None
+    assert record["source"] == "point"
+    assert record["planned_frame_point"] == [300, 95]
+    assert record["frame_point"] == [300, 95]
+    assert record["element"]["ref"] == "e5"
+    assert record["element"]["role"] == "AXTextField"
+    assert record["element"]["name"] == "Address and search bar"
+    assert record["press_op"] == "press"  # a no-change click could still escalate
+
+
+def test_confirm_text_field_keeps_the_contained_point() -> None:
+    action, record = resolve_click_target(
+        {"kind": "click", "x": 150, "y": 300},
+        tree=_text_input_tree(),
+        geometry=LEGACY_GEOMETRY,
+    )
+    assert (action["x"], action["y"]) == (150, 300)  # not the field centre (300, 325)
+    assert record is not None
+    assert record["source"] == "point"
+    assert record["element"]["ref"] == "e6"
+    assert record["element"]["role"] == "AXTextField"
+    assert record["press_op"] is None
+
+
+def test_confirm_text_area_keeps_the_contained_point() -> None:
+    action, record = resolve_click_target(
+        {"kind": "click", "x": 150, "y": 520},
+        tree=_text_input_tree(),
+        geometry=LEGACY_GEOMETRY,
+    )
+    assert (action["x"], action["y"]) == (150, 520)  # not the area centre (300, 560)
+    assert record is not None
+    assert record["source"] == "point"
+    assert record["element"]["ref"] == "e7"
+    assert record["element"]["role"] == "AXTextArea"
+    assert record["press_op"] is None
 
 
 def test_near_tolerance_never_pulls_a_click_onto_a_value_control() -> None:

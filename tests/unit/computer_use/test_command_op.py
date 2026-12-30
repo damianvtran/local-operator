@@ -1012,14 +1012,14 @@ async def test_command_click_by_element_ref_lands_on_the_exact_element_centre(
 
 
 @pytest.mark.asyncio
-async def test_command_pixel_click_snaps_onto_the_element_under_the_point(
+async def test_command_pixel_click_just_outside_a_button_snaps_onto_its_centre(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A slightly-off vision point inside a small control lands on its centre."""
-    # (0.15, 0.13) -> frame (120, 65) -> logical (120.5, 65.5): inside AXButton "Save"
-    # (100,60 80x32) but 20 pt left of / 11 pt above its (140, 76) centre.
+    """A vision point landing just outside a small control snaps onto its centre."""
+    # (120/799, 58/499) -> frame (120, 58) -> logical (120.5, 58.5): 1.5 pt above
+    # AXButton "Save" (100,60 80x32), outside every control but inside the 4 pt slop.
     replies: list[Any] = [
-        {"done": False, "actions": [{"kind": "click", "x": 0.15, "y": 0.13}]},
+        {"done": False, "actions": [{"kind": "click", "x": 120 / 799, "y": 58 / 499}]},
         {"done": True, "actions": []},
     ]
     async with _command_env(tmp_path, monkeypatch, replies=replies) as (
@@ -1043,13 +1043,13 @@ async def test_command_pixel_click_snaps_onto_the_element_under_the_point(
     steps = res.details["steps"]
     batches = _wire_paths(host, "/batch")
 
-    # Batch 0 is the snapped click: e2's exact centre, not the off-centre guess.
+    # Batch 0 is the snapped click: e2's exact centre, not the near-miss point.
     click = batches[0]["envelope"]["params"]["actions"][0]
     assert click["kind"] == "click"
     assert (click["x"], click["y"]) == (140, 76)
     record = steps[0]["clicks"][0]
     assert record["source"] == "ax_snap"
-    assert record["planned_frame_point"] == [120, 65]
+    assert record["planned_frame_point"] == [120, 58]
     assert record["frame_point"] == [140, 76]
     assert record["screen_point"] == [140.5, 76.5]
     assert record["element"]["ref"] == "e2"
