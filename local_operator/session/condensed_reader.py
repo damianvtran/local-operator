@@ -54,7 +54,10 @@ from pathlib import Path
 from typing import Any, Final, Literal
 
 from local_operator.harness.intent import INTENT_FIELD, sanitize_intent
-from local_operator.harness.rows import visible_transcript_rows
+from local_operator.harness.rows import (
+    is_visible_transcript_row,
+    visible_transcript_rows,
+)
 from local_operator.session import compression, index_read_model
 from local_operator.session import transcript_index as ti
 from local_operator.session.condensed_projection import (
@@ -162,6 +165,13 @@ _APPEND_REPROJECT_MAX_ROWS: Final = 256
 #: the pread/strip/segment-wire work spent proving a giant settled run already
 #: fills the remaining page wire budget (``_settled_run_tail_cost``).
 _TAIL_COST_BATCH_ITEMS: Final = 64
+#: Rows collected older than the point a bounded raw live-tail snapshot page
+#: saturates its wire budget (``_bounded_raw_tail_snapshot``). They keep any
+#: ``attention_started`` marker just older than the kept suffix inside the one
+#: strip pass that stamps ``invocation_start``, and their earliest dropped
+#: visible row consumes a would-be pending marker exactly as the generic
+#: whole-window strip does.
+_RAW_TAIL_LOOKBACK_ROWS: Final = 32
 #: Wall-clock budget for the append-prefix row-bound bailout's streaming read:
 #: unbounded on purpose. A wall-clock stop makes identical reads return
 #: different pages (entries / has_more / next_before_id vary with host speed);
@@ -215,7 +225,16 @@ class _AppendReprojectBoundFallback(_CompanionMismatch):
     treating it as a companion fallback, while :func:`read_condensed_page`
     tells this one apart to serve its cold tail streaming read deterministically
     (no wall-clock stop) instead of the shared wall-clock-budgeted fallback.
+
+    ``fast_page`` optionally carries the exact bounded raw-tail page already
+    assembled from the appended suffix (mirroring what the streaming fallback
+    would return for the same witness), so the bailout does not re-read the
+    suffix a second time.
     """
+
+    def __init__(self, *args: Any, fast_page: CondensedPageResult | None = None) -> None:
+        super().__init__(*args)
+        self.fast_page = fast_page
 
 
 class _DeferredRedo(Exception):
@@ -309,6 +328,11 @@ class CondensedPageResult:
     source_is_plain: bool | None = None
     archive_generation: compression.ArchiveGeneration | None = None
     source_absent: bool = False
+    #: The streaming fallback stopped because the WALL-CLOCK budget elapsed (not
+    #: a deterministic row/byte cap). Such a page may differ between two reads of
+    #: the same witness on a slower/faster host, so it must not be cached by
+    #: witness; the streaming page cache excludes it.
+    wall_budget_hit: bool = False
 
 
 @dataclass(frozen=True)
@@ -2617,6 +2641,64 @@ def _assemble_indexed_page(
             around_id is not None and (target_seq is None or not selection.has_newer)
         )
         if need_suffix:
+            # BOUNDED RAW LIVE-TAIL BAILOUT: when the live journal has grown
+            # past a SETTLED tail run that is already over the re-projection row
+            # bound, a snapshot-budget tail read is guaranteed to take the
+            # append-bound bailout to the streaming fallback (no cached append
+            # base to reuse). Parse ONLY the appended suffix's newest rows that
+            # fill the first-paint wire budget -- the same bounded page the
+            # streaming fallback produces -- instead of decoding and classifying
+            # a multi-megabyte suffix before bailing out anyway.
+            if (
+                live
+                and before_id is None
+                and around_id is None
+                and not hide_cross_session
+                and max_wire_bytes <= CONDENSED_SNAPSHOT_MAX_WIRE_BYTES
+                and append_base is None
+                and runs
+                and runs[-1].settled
+                and runs[-1].last_seq - runs[-1].first_seq + 1 > _APPEND_REPROJECT_MAX_ROWS
+            ):
+                fast_page: CondensedPageResult | None = None
+                try:
+                    with journal.open("rb") as fast_handle:
+                        if os.fstat(fast_handle.fileno()).st_ino == live_inode:
+                            fast_page = _bounded_raw_tail_snapshot(
+                                fast_handle,
+                                end_of_file=live_size,
+                                max_bytes=CONDENSED_SNAPSHOT_BUDGET_BYTES,
+                                wire_budget=max_wire_bytes,
+                                session_id=session_id,
+                                journal_order=journal_order,
+                                supplements=supplements,
+                                diff_bindings=diff_bindings,
+                                inline_ui=inline_ui,
+                                inline_ui_provider_login=inline_ui_provider_login,
+                                inline_ui_image_grid=inline_ui_image_grid,
+                                floor_offset=selection.covered_end,
+                                require_structural=True,
+                            )
+                except OSError:
+                    fast_page = None
+                if fast_page is not None:
+                    try:
+                        end_st = os.stat(journal)
+                        now_sig: tuple[int, int, float] | None = (
+                            end_st.st_ino,
+                            end_st.st_size,
+                            end_st.st_mtime,
+                        )
+                    except OSError:
+                        now_sig = None
+                    raise _AppendReprojectBoundFallback(
+                        "bounded raw live-tail snapshot",
+                        fast_page=replace(
+                            fast_page,
+                            source_signature=live_source if now_sig == live_source else None,
+                            source_is_plain=True,
+                        ),
+                    )
             suffix_entries, suffix_rows = _read_appended_suffix(
                 journal,
                 covered_end=selection.covered_end,
@@ -3607,6 +3689,254 @@ def _can_head_skip_cold_line(raw: bytes) -> bool:
     return any(needle in head for needle in _COLD_SKIP_CUSTOM_TYPES)
 
 
+def _bounded_raw_tail_snapshot(
+    handle: Any,
+    *,
+    end_of_file: int,
+    max_bytes: int,
+    wire_budget: int,
+    session_id: str | None,
+    journal_order: bool,
+    supplements: bool,
+    diff_bindings: bool,
+    inline_ui: bool,
+    inline_ui_provider_login: bool,
+    inline_ui_image_grid: bool,
+    floor_offset: int = 0,
+    require_structural: bool = False,
+    deadline: float | None = None,
+) -> CondensedPageResult | None:
+    """First-paint page for a live raw (unsettled) tail, bounded by the WIRE budget.
+
+    WHY THIS EXISTS. The generic streaming walk below collects whole RUNS (up to
+    ``limit_turns`` / ``max_bytes`` / the wall-clock budget), then projects every
+    collected run through ``durable_record_from_entry`` + ``project_run`` and
+    strips every visible row -- and only afterwards bounds the page to the
+    snapshot wire budget. For a live, unsettled tail (``live=True`` at EOF) the
+    newest run is served RAW, and a dense active run's own rows already fill the
+    compact 256 KiB first-paint budget: everything the walk parsed, projected
+    and stripped beyond the kept suffix was thrown away. Measured on the
+    operator's desktop a first-frame open of a 700K-char active session spent
+    280-1380 ms in that worker, dominated by partitioning/projecting a scanned
+    prefix the bounded page never serves.
+
+    THE CONTRACT THIS PRESERVES IS BYTE IDENTITY WITH THE GENERIC PATH WHENEVER
+    IT ANSWERS:
+
+    - It runs only for a plain-journal tail read (``before_id``/``around_id``
+      None), ``live=True`` (which forces the newest run raw in
+      :func:`_partition_entries_into_runs` irrespective of settlement markers),
+      ``hide_cross_session=False``, and a snapshot-sized wire budget.
+    - It walks backward from EOF with the SAME chunked line iterator and row
+      filters, parsing entries only until the newest run's rows saturate the
+      page budget -- proven by calling the exact same ``_strip_and_clip_entries``
+      + ``_bound_condensed_page`` pair the generic path uses and requiring
+      ``capped_older`` (the cut lies strictly inside the collected suffix). A
+      cheap visible-row estimate gates each attempt so a dense tail pays ONE
+      strip pass, not one per estimate step.
+    - A user-row run boundary ends the scan at that run's oldest row (the user
+      row itself); if the slice saturates the budget the answer is exact. If
+      the slice fits, it is answered only when the run is the journal's entire
+      content from BOF (so no older run can contribute items) and every leading
+      row is served; otherwise the generic walker owns the page unchanged.
+      Settled/anchored/before_id reads keep the generic path.
+    - After saturation it keeps collecting a small lookback of older rows
+      (``_RAW_TAIL_LOOKBACK_ROWS``) so an ``attention_started`` marker just
+      older than the kept suffix is still inside the strip pass (which arms
+      ``invocation_start`` on its following row).
+    - ``floor_offset`` bounds the scan to the appended suffix past a companion's
+      coverage (the append-prefix bailout fast path), and ``require_structural``
+      demands at least one certainly-structural row (``message`` assistant/tool
+      or ``compaction``) in the scanned suffix so the caller can prove the
+      append-prefix merge would have bailed out.
+    - ``deadline`` is the SAME wall-clock budget the generic walk enforces (the
+      caller computes it once before any per-row check). It is tested inside
+      this loop at the generic walker's own points (every 32nd row, after any
+      >64 KiB row, and at chunk boundaries); a wall stop before the page
+      saturates returns ``None`` so the generic walker builds the canonical
+      wall-truncated page with ``wall_budget_hit=True``, and a wall stop after
+      saturation stamps ``wall_budget_hit`` on the returned page so the witness
+      cache never latches a host-speed-dependent result.
+    """
+    scan_limit = min(max_bytes, end_of_file - floor_offset) if floor_offset > 0 else max_bytes
+    if scan_limit <= 0:
+        return None
+    rows_rev: list[TranscriptEntry] = []
+    visible_est = 0
+    saw_structural = False
+    # First definitive attempt once the visible rows seen could plausibly fill
+    # the wire budget; if that attempt still fits, the next needs another
+    # quarter-budget of visible rows.
+    next_check = max(1, int(wire_budget * 1.1))
+    lookback = -1
+    saturated = False
+    reached_bof = False
+    boundary_older = False
+    wall_budget_hit = False
+
+    def _attempt(require_capped: bool = True) -> _BoundedCondensedPage | None:
+        if not rows_rev:
+            return None
+        pairs = list(enumerate(reversed(rows_rev)))
+        binding_view = session_id if diff_bindings and session_id else None
+        memo = StripMemo(supplements=supplements, diff_bindings=binding_view)
+        entries, surviving_raw, entry_seqs = _strip_and_clip_entries(
+            pairs,
+            session_id=session_id,
+            memo=memo,
+            journal_order=False,
+            clip_reason="open_frame_cap",
+        )
+        if not entries:
+            return None
+        bounded = _bound_condensed_page(
+            memo=memo,
+            entries=entries,
+            raw_entries=surviving_raw,
+            entry_seqs=entry_seqs,
+            collapsed_with_seqs=(),
+            max_wire_bytes=wire_budget,
+            around_id=None,
+            target_seq=None,
+            condensed_state="streaming",
+            journal_order=journal_order,
+            include_ordinals=False,
+            journal_generation=None,
+            requested_ordinals=None,
+            missing_ids=None,
+            inline_ui=inline_ui,
+            inline_ui_provider_login=inline_ui_provider_login,
+            inline_ui_image_grid=inline_ui_image_grid,
+        )
+        if require_capped and not bounded.capped_older:
+            return None
+        return bounded
+
+    def _result(bounded: _BoundedCondensedPage, *, has_more: bool) -> CondensedPageResult:
+        return CondensedPageResult(
+            entries=bounded.entries,
+            collapsed_segments=[],
+            has_more=has_more,
+            cursor_missing=False,
+            has_newer=None,
+            next_before_id=bounded.earliest_item_id,
+            condensed_state="streaming",
+            journal_order_state="building" if journal_order else None,
+            inline_ui=bounded.inline_ui,
+            needs_index_refresh=True,
+            wall_budget_hit=wall_budget_hit,
+        )
+
+    for chunk_start, lines in _iter_complete_lines_backward(
+        handle,
+        end_of_file,
+        chunk_bytes=CONDENSED_STREAM_CHUNK_BYTES,
+        max_bytes=scan_limit,
+    ):
+        done = False
+        for line_idx, raw in enumerate(lines):
+            # Same per-row wall-budget checks as the generic walk below.
+            if deadline is not None and line_idx > 0 and (line_idx & 31) == 0:
+                if time.monotonic() >= deadline:
+                    wall_budget_hit = True
+                    done = True
+                    break
+            raw_len = len(raw)
+            if not raw.strip() or _can_head_skip_cold_line(raw):
+                if deadline is not None and raw_len > 65536:
+                    if time.monotonic() >= deadline:
+                        wall_budget_hit = True
+                        done = True
+                        break
+                continue
+            entry = TranscriptEntry.from_json(raw.decode("utf-8", errors="replace"))
+            if entry is None:
+                if deadline is not None and raw_len > 65536:
+                    if time.monotonic() >= deadline:
+                        wall_budget_hit = True
+                        done = True
+                        break
+                continue
+            if entry.type == "compaction" or (
+                entry.type == "message"
+                and isinstance(entry.payload, Mapping)
+                and entry.payload.get("role") in ("assistant", "tool")
+            ):
+                # Guaranteed ``kind != "other"`` in transcript_index._classify,
+                # so the suffix really is structural for the append-prefix merge.
+                saw_structural = True
+            starts_run = _is_run_boundary_entry(entry)[0]
+            rows_rev.append(entry)
+            if is_visible_transcript_row(_wire_entry_dict(entry)):
+                visible_est += len(raw) + 32
+            if starts_run:
+                boundary_older = chunk_start > floor_offset or any(
+                    ln.strip() for ln in lines[line_idx + 1 :]
+                )
+                if not boundary_older and chunk_start == 0 and floor_offset == 0:
+                    reached_bof = True
+                done = True
+                break
+            if deadline is not None and raw_len > 65536:
+                if time.monotonic() >= deadline:
+                    wall_budget_hit = True
+                    done = True
+                    break
+            if not saturated and visible_est >= next_check:
+                if _attempt() is not None:
+                    saturated = True
+                    lookback = _RAW_TAIL_LOOKBACK_ROWS
+                else:
+                    next_check = max(next_check + max(4096, wire_budget // 4), visible_est + 1024)
+            if saturated and lookback > 0:
+                lookback -= 1
+                if lookback == 0:
+                    done = True
+                    break
+        if done:
+            break
+        if chunk_start <= floor_offset:
+            reached_bof = chunk_start == 0 and floor_offset == 0
+            break
+        if end_of_file - chunk_start >= scan_limit:
+            break
+        if deadline is not None and time.monotonic() >= deadline:
+            wall_budget_hit = True
+            break
+    if wall_budget_hit and not saturated:
+        # Let the generic walker shape the canonical wall-truncated page (it
+        # sets ``wall_budget_hit`` and ``has_more`` the same way it always has).
+        return None
+    if require_structural and not saw_structural:
+        return None
+    if saturated:
+        # Strip+bound the COMPLETE collected slice (saturation rows plus any
+        # lookback context): the kept suffix and its invocation_start context
+        # come from the same single strip pass the generic path would run over
+        # its whole window after bounding, so the result is byte-identical.
+        bounded = _attempt()
+        if bounded is None:
+            return None
+        return _result(bounded, has_more=True)
+    fit = _attempt(require_capped=False)
+    if fit is None:
+        return None
+    if fit.capped_older:
+        return _result(fit, has_more=True)
+    # The whole scanned slice fits. It is the exact generic page only when the
+    # scan covered the journal from BOF (so no older run exists), every leading
+    # row was served (so ``next_before_id`` names the same first raw row), and
+    # this was not a bounded suffix scan.
+    if (
+        reached_bof
+        and floor_offset == 0
+        and fit.entries
+        and fit.entries[0].get("id") == rows_rev[-1].id
+    ):
+        return _result(fit, has_more=False)
+    return None
+
+
 def read_condensed_tail_streaming(
     directory: str | Path,
     *,
@@ -3655,11 +3985,6 @@ def read_condensed_tail_streaming(
 
     handle, logical_size, source_is_plain = opened
     with handle:
-        started = time.monotonic()
-        # Reserve part of a tight wall budget for post-walk run partitioning and
-        # wire-budget bounding so total latency stays within ``max_seconds``.
-        budget_s = max(0.01, max_seconds)
-        deadline = started + (budget_s * 0.55 if budget_s <= 0.25 else budget_s)
         limit_clamped = max(1, min(int(limit_turns), CONDENSED_MAX_LIMIT))
         wire_budget = (
             max(1, int(max_wire_bytes))
@@ -3675,6 +4000,14 @@ def read_condensed_tail_streaming(
         forward_entries: list[TranscriptEntry] = []
         has_newer: bool | None = None
         tail_at_eof = before_id is None and around_id is None
+
+        # ONE wall budget for the whole read (anchored forward walk, bounded
+        # raw-tail fast attempt, and generic backward walk). It is computed
+        # BEFORE the first per-row check -- including the fast path's -- so
+        # every path observes the same deadline sample and guarantee.
+        started = time.monotonic()
+        budget_s = max(0.01, max_seconds)
+        deadline = started + (budget_s * 0.55 if budget_s <= 0.25 else budget_s)
 
         if around_id is not None:
             located = _locate_entry_span(handle, end_of_file, around_id)
@@ -3745,6 +4078,50 @@ def read_condensed_tail_streaming(
             scan_end = located[0]
             tail_at_eof = False
 
+        # BOUNDED RAW LIVE-TAIL FAST PATH: a live, unsettled tail page whose
+        # newest run alone saturates the compact snapshot budget is served in
+        # one backward pass bounded by the WIRE budget instead of collecting
+        # and projecting whole runs the final page throws away. ``None`` means
+        # the generic walker below owns this read (multi-run page, short tail,
+        # settled tail, anchored/before_id page, archive, or wider budget).
+        if (
+            before_id is None
+            and around_id is None
+            and tail_at_eof
+            and live
+            and not hide_cross_session
+            and source_is_plain
+            and wire_budget <= CONDENSED_SNAPSHOT_MAX_WIRE_BYTES
+            and end_of_file > 0
+        ):
+            fast = _bounded_raw_tail_snapshot(
+                handle,
+                end_of_file=end_of_file,
+                max_bytes=max_bytes,
+                wire_budget=wire_budget,
+                session_id=session_id,
+                journal_order=journal_order,
+                supplements=supplements,
+                diff_bindings=diff_bindings,
+                inline_ui=inline_ui,
+                inline_ui_provider_login=inline_ui_provider_login,
+                inline_ui_image_grid=inline_ui_image_grid,
+                deadline=deadline,
+            )
+            if fast is not None:
+                end_stat = os.fstat(handle.fileno())
+                if compression.journal_file_stamp(st) != compression.journal_file_stamp(end_stat):
+                    source_sig = None
+                archive_generation = (
+                    proof[0].for_descriptor(end_stat) if source_sig and proof else None
+                )
+                return replace(
+                    fast,
+                    source_signature=source_sig,
+                    source_is_plain=source_is_plain,
+                    archive_generation=archive_generation,
+                )
+
         # Backward streaming walk in 256 KiB chunks.
         target_back_runs = (
             max(1, limit_clamped - max(1, limit_clamped // 2))
@@ -3755,6 +4132,7 @@ def read_condensed_tail_streaming(
         run_heads_seen = 0
         reached_bof = scan_end == 0
         hit_budget = False
+        wall_budget_hit = False
         bytes_scanned = 0
         stop_walk = False
 
@@ -3770,17 +4148,20 @@ def read_condensed_tail_streaming(
                 for line_idx, raw in enumerate(lines):
                     if line_idx > 0 and (line_idx & 31) == 0 and time.monotonic() >= deadline:
                         hit_budget = True
+                        wall_budget_hit = True
                         break
                     raw_len = len(raw)
                     if not raw.strip() or _can_head_skip_cold_line(raw):
                         if raw_len > 65536 and time.monotonic() >= deadline:
                             hit_budget = True
+                            wall_budget_hit = True
                             break
                         continue
                     entry = TranscriptEntry.from_json(raw.decode("utf-8", errors="replace"))
                     if entry is None:
                         if raw_len > 65536 and time.monotonic() >= deadline:
                             hit_budget = True
+                            wall_budget_hit = True
                             break
                         continue
                     backward_rev.append(entry)
@@ -3814,6 +4195,7 @@ def read_condensed_tail_streaming(
                             break
                     if raw_len > 65536 and time.monotonic() >= deadline:
                         hit_budget = True
+                        wall_budget_hit = True
                         break
                 if hit_budget:
                     break
@@ -3826,8 +4208,10 @@ def read_condensed_tail_streaming(
                 if chunk_start == 0:
                     reached_bof = True
                     break
-                if bytes_scanned >= max_bytes or time.monotonic() >= deadline:
+                wall_deadline = time.monotonic() >= deadline
+                if bytes_scanned >= max_bytes or wall_deadline:
                     hit_budget = True
+                    wall_budget_hit = wall_budget_hit or wall_deadline
                     break
             else:
                 if bytes_scanned >= max_bytes and scan_end > max_bytes:
@@ -3857,6 +4241,7 @@ def read_condensed_tail_streaming(
             source_signature=source_sig,
             source_is_plain=source_is_plain,
             archive_generation=archive_generation,
+            wall_budget_hit=wall_budget_hit,
         )
 
     has_more = (not reached_bof) or hit_budget
@@ -4134,6 +4519,7 @@ def read_condensed_tail_streaming(
         source_signature=source_sig,
         source_is_plain=source_is_plain,
         archive_generation=archive_generation,
+        wall_budget_hit=wall_budget_hit,
     )
 
 
@@ -4305,10 +4691,14 @@ def read_condensed_page(
             # recovery. Redo the WHOLE indexed read once, eagerly: a fresh source stat and
             # selection, i.e. exactly the pre-deferral path at a later instant.
             page = _indexed_attempt(defer_older_runs=False)
-    except _AppendReprojectBoundFallback:
+    except _AppendReprojectBoundFallback as exc:
         # The append-prefix last run exceeds the inline re-projection row bound:
         # serve the deterministic cold tail streaming page below (no wall-clock
-        # stop, so identical reads return byte-identical pages).
+        # stop, so identical reads return byte-identical pages). When the
+        # bounded raw-tail fast page was already assembled from the suffix, it
+        # IS that deterministic page for this witness.
+        if exc.fast_page is not None:
+            return exc.fast_page
         page = None
         append_bound_fallback = True
     if page is not None:

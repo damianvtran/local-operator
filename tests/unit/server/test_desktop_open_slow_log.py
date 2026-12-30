@@ -63,6 +63,8 @@ _STAGE_FIELDS = {
     "offload_queue_ms",
     "history_worker_ms",
     "history_resume_ms",
+    "history_read_ms",
+    "history_size_ms",
 }
 _PREHEADER_SUBSTAGES = {
     "locate_ms",
@@ -77,6 +79,8 @@ _HISTORY_SUBSTAGES = {
     "offload_queue_ms",
     "history_worker_ms",
     "history_resume_ms",
+    "history_read_ms",
+    "history_size_ms",
 }
 
 
@@ -199,6 +203,8 @@ def test_the_helper_ignores_a_fast_open_and_formats_numbers_only(
     timing.offload_queue_s = 0.002
     timing.history_worker_s = 0.003
     timing.history_resume_s = 0.0005
+    timing.history_read_s = 0.002
+    timing.history_size_s = 0.001
     with caplog.at_level(logging.WARNING, logger=routes.logger.name):
         routes._log_slow_open("sess-1", timing, now=100.1)  # 100 ms: under threshold
         assert _open_slow_lines(caplog) == []
@@ -210,7 +216,10 @@ def test_the_helper_ignores_a_fast_open_and_formats_numbers_only(
     assert "snap_total_ms=20.0 gen_snapshot_ms=30.0 encode_ms=5.0" in message
     assert "locate_ms=3.0 bridge_lock_ms=1.0 facade_ms=4.0 attach_ms=2.0" in message
     assert "subscribe_ms=1.0 fork_ms=0.5 header_ms=1.5 offload_queue_ms=2.0 " in message
-    assert "history_worker_ms=3.0 history_resume_ms=0.5" in message
+    assert (
+        "history_worker_ms=3.0 history_resume_ms=0.5 history_read_ms=2.0 history_size_ms=1.0"
+        in message
+    )
     # Existing fields stay at the original front of the line: byte-compatible.
     fields = [key for key, _value in _NUMERIC_FIELD.findall(message)]
     assert fields[:9] == [
@@ -236,6 +245,8 @@ def test_the_helper_ignores_a_fast_open_and_formats_numbers_only(
         "offload_queue_ms",
         "history_worker_ms",
         "history_resume_ms",
+        "history_read_ms",
+        "history_size_ms",
     ]
 
 
