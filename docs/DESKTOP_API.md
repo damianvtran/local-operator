@@ -2250,8 +2250,12 @@ across the bind.** When the bridge is local and not a peer row, `remote.is_cold`
 is strictly `True` (non-cold facades keep direct `admit_prompt` so `RuntimeRetiring`
 `409 runtime_retiring` and `TurnInFlight` semantics surface), the session is not
 explicitly stopped, the transcript is empty (absent or zero-byte plain file, no
-archive), there is NO `attachment.json` or `local-team-binding.json`/unbound `mesh.json` stamp (so no
-pending team/agent restore or authority re-authorization), and the request is an
+archive), any `attachment.json` is readable and resolves locally (a team
+attachment carries the completed `local-team-binding.json` create wrote and a
+`validate_target`-resolvable team/agent; a missing, half-written or foreign
+binding, an unreadable attachment, an unresolvable target or an unbound
+`mesh.json` stamp keeps direct admission's restore/`409 unresolved_attachment`),
+and the request is an
 ordinary `mode="prompt"` with no raw `audio`, pinned `queue`/`both` delivery or
 on-screen Computer directive, `POST .../{id}/messages` writes the durable
 `inbox.jsonl` row up front (`wake=True`, `source=user`, `command_id=request_id`,

@@ -1137,3 +1137,135 @@ async def test_an_in_flight_watch_warm_is_joined_not_replaced(
 
             boot.release.set()
             await asyncio.wait_for(first, timeout=5)
+
+
+def _seed_cold_targets(root: Path) -> Any:
+    """Seed a resolvable manager agent + team for a team-attached new chat."""
+    from local_operator.agents import AgentEditFields, AgentRegistry
+    from local_operator.teams import TeamEditFields, TeamRegistry
+
+    AgentRegistry(root).create_agent(
+        AgentEditFields.model_validate({"name": "manager", "description": "Manager"})
+    )
+    AgentRegistry(root).create_agent(
+        AgentEditFields.model_validate({"name": "scout", "description": "Scout"})
+    )
+    return TeamRegistry(root).create_team(TeamEditFields(name="lopdev", manager="manager"))
+
+
+@pytest.mark.asyncio
+async def test_a_team_attached_new_chat_queues_promptly_and_drains_once_in_order(
+    tmp_path: Path,
+) -> None:
+    """A brand-new chat created WITH a valid team target queues inbox-first.
+
+    The operator's 2026-12-30 incident: the new chat was created with the
+    ``lopdev`` team selected, so ``attachment.json`` + ``local-team-binding.json``
+    existed at send time. The old predicate refused every attached chat, sent it
+    down the blocking ``admit_prompt`` path, and the HTTP send waited the whole
+    runtime boot (measured 10.9 s for a boot that admitted 9.25 s in). With the
+    completed local authority and a resolvable target the first prompt queues
+    like a plain one; the boot drain delivers every row once and in order, and a
+    replay adds no second row.
+    """
+    from local_operator.resume import bind_session_attachment
+
+    async with _ColdHarness(tmp_path) as harness:
+        _seed_cold_targets(harness.root)
+        assert bind_session_attachment(
+            harness.directory, agent="", team="lopdev", root=harness.root
+        )
+        assert await desktop_sessions._cold_queue_session_eligible(
+            harness.root,
+            harness.session_id,
+            desktop_sessions.Prompt(request_id=str(uuid.uuid4()), text="hi"),
+        )
+        first_id, second_id = str(uuid.uuid4()), str(uuid.uuid4())
+        boot = _ParkedBoot()
+        async with harness.pool.session(harness.session_id) as bridge:
+            assert bridge.remote is not None and bridge.remote.is_cold
+            bridge.remote._ensure_bound = boot.bind_instance  # type: ignore[method-assign]
+            started = time.perf_counter()
+            first = await asyncio.wait_for(
+                harness.post({"request_id": first_id, "text": "one"}), DEADLOCK_GUARD_S
+            )
+            second = await asyncio.wait_for(
+                harness.post({"request_id": second_id, "text": "two"}), DEADLOCK_GUARD_S
+            )
+            elapsed = time.perf_counter() - started
+            assert first.status_code == 200, first.text
+            assert second.status_code == 200, second.text
+            assert first.json()["result"]["status"] == "queued", first.text
+            assert second.json()["result"]["status"] == "queued", second.text
+            assert not boot.release.is_set()
+            await asyncio.wait_for(boot.entered.wait(), timeout=5)
+            assert boot.calls == [False], "warm must run on the background envelope"
+            assert elapsed < 10, f"queued receipts took {elapsed:.2f}s"
+            rows = peek_inbox(harness.directory)
+            assert [row.command_id for row in rows] == [first_id, second_id]
+            again = await asyncio.wait_for(
+                harness.post({"request_id": first_id, "text": "one"}), DEADLOCK_GUARD_S
+            )
+            assert again.status_code == 200, again.text
+            assert again.json()["result"]["replayed"] is True
+            assert [row.command_id for row in peek_inbox(harness.directory)] == [
+                first_id,
+                second_id,
+            ]
+            boot.release.set()
+            if bridge.warm_task is not None:
+                await asyncio.wait_for(bridge.warm_task, timeout=5)
+
+        handle = _DrainHandle(harness.directory)
+        delivered = await asyncio.wait_for(child_mod._drain_inbox_into(handle), 10)
+        assert delivered == 2, delivered
+        assert [call["text"] for call in handle.calls] == ["one", "two"]
+        assert [call["command_id"] for call in handle.calls] == [first_id, second_id]
+        assert peek_inbox(harness.directory) == []
+
+
+@pytest.mark.asyncio
+async def test_an_agent_attached_new_chat_is_eligible_when_the_profile_resolves(
+    tmp_path: Path,
+) -> None:
+    from local_operator.resume import bind_session_attachment
+
+    async with _ColdHarness(tmp_path) as harness:
+        _seed_cold_targets(harness.root)
+        assert bind_session_attachment(harness.directory, agent="scout", team="", root=harness.root)
+        assert await desktop_sessions._cold_queue_session_eligible(
+            harness.root,
+            harness.session_id,
+            desktop_sessions.Prompt(request_id=str(uuid.uuid4()), text="hi"),
+        )
+
+
+@pytest.mark.asyncio
+async def test_an_unresolved_attached_target_stays_on_direct_admission(
+    tmp_path: Path,
+) -> None:
+    """A target that vanished after create keeps the typed direct refusal."""
+    from local_operator.resume import bind_session_attachment
+    from local_operator.teams import TeamRegistry
+
+    async with _ColdHarness(tmp_path) as harness:
+        team = _seed_cold_targets(harness.root)
+        assert bind_session_attachment(
+            harness.directory, agent="", team="lopdev", root=harness.root
+        )
+        TeamRegistry(harness.root).delete_team(team.id)
+        assert not await desktop_sessions._cold_queue_session_eligible(
+            harness.root,
+            harness.session_id,
+            desktop_sessions.Prompt(request_id=str(uuid.uuid4()), text="hi"),
+        )
+        async with harness.pool.session(harness.session_id, control_only=True) as bridge:
+            out = await desktop_sessions._queue_cold_first_prompt(
+                _fake_request(harness.root),
+                harness.session_id,
+                desktop_sessions.Prompt(request_id=str(uuid.uuid4()), text="hi"),
+                bridge,
+                inline_ui=False,
+            )
+        assert out is None
+        assert peek_inbox(harness.directory) == []
