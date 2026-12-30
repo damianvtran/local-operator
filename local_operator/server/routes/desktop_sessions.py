@@ -14,7 +14,7 @@ import stat
 import sys
 import threading
 import time
-from collections.abc import AsyncIterator, Awaitable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Mapping, Sequence
 from contextlib import aclosing, asynccontextmanager, suppress
 from typing import (
     TYPE_CHECKING,
@@ -1935,46 +1935,92 @@ def host(request: Request) -> DesktopSessions:
     return pool_for(request.app)
 
 
-async def arm_boot_listed_facade_prewarm(app: Any) -> int:
+def arm_boot_handoff_prewarm(app: Any) -> tuple[str, ...]:
+    """Consume and seed the serve-move hot-set handoff SYNCHRONOUSLY at boot.
+
+    Called from the app lifespan as the FIRST prewarm step, before the rest of
+    the boot critical path runs. A serve move (an in-place ``execve`` onto a
+    new build, same pid) leaves nothing of the old image in memory, so the
+    leaving image's one-shot handoff (its pool's warm/focus order, valid only
+    for this pid) is consumed and queued as immediate focus candidates ahead
+    of any store-derived sidebar head.
+
+    This does NOT wait for a background task or a zero-delay timer: it seeds
+    and starts the prewarm pass on the spot so the carried conversation's
+    facade build is under way while the remaining boot setup runs. The moving
+    client reattaches as soon as the daemon is reachable and opens that very
+    conversation within ~1 s; a warm pass that only gets its first loop turn
+    at readiness is guaranteed to lose that race and make the open join it for
+    the whole build (measured ``facade_ms`` 1,153 on a 0.136.3 move). Returns
+    the carried ids (empty when there was no handoff, on an unreadable store,
+    or on any failure -- a warm-up hint must never fail startup).
+    """
+    try:
+        config_dir = app.state.config_manager.config_dir
+    except AttributeError:
+        return ()
+    try:
+        handoff = consume_prewarm_handoff(config_dir)
+        if not handoff:
+            return ()
+        pool = pool_for(app)
+        seeded = pool.seed_prewarm_handoff(handoff)
+        # WARNING so the desktop serve root (WARNING) records that the
+        # arriving image DID consume the leaving image's handoff and how many
+        # ids it queued; the per-id build and the pass summary follow as
+        # ``decision=warm reason=handoff`` / ``handoff warmed`` and the durable
+        # outcome lands in the handoff record's ``warmed`` section.
+        logger.warning(
+            "[facade-prewarm] handoff consumed: %d ids, seeded=%d, first=%s",
+            len(handoff),
+            seeded,
+            handoff[0],
+        )
+        return handoff
+    except Exception:  # noqa: BLE001 — a warm-up hint must never fail boot
+        logger.debug("boot handoff prewarm unavailable", exc_info=True)
+        return ()
+
+
+async def arm_boot_listed_facade_prewarm(app: Any, *, carried: Sequence[str] | None = None) -> int:
     """Seed and arm the sidebar-head facade prewarm from the session store.
 
-    Called once from the app lifespan before the first request is served. A
-    serve move (an in-place ``execve`` onto a new build, same pid) leaves
-    nothing of the old image in memory, so BEFORE deriving the head from the
-    store this consumes the one-shot handoff the leaving image wrote (its
-    pool's warm/focus order, valid only for this pid) and queues those ids
-    first as immediate focus candidates: the conversations that were warm and
-    just in use stay first in line instead of falling behind the store-derived
-    sidebar head (which pinned rows can fill on their own). The store-derived
-    candidates are still derived read-only from the same catalogue listing the
-    sidebar list route reads (pinned local rows first, then the rest of the
-    local non-archived, non-temporary rows, bounded to
+    Called once from the app lifespan before the first request is served. The
+    store-derived candidates are derived read-only from the same catalogue
+    listing the sidebar list route reads (pinned local rows first, then the
+    rest of the local non-archived, non-temporary rows, bounded to
     ``WARM_FACADE_CANDIDATE_LIMIT``), so nothing is written and a fresh
-    install (no sessions, no handoff) creates no pool. The handoff read is one
-    bounded marker file on a boot background task, before the store scan so
-    the queue is armed with no await in between. The ``/v1/desktop/events``
+    install (no sessions, no handoff) creates no pool. The ``/v1/desktop/events``
     activation remains the fallback.
+
+    ``carried`` is the handoff id tuple the lifespan already consumed and
+    seeded synchronously through :func:`arm_boot_handoff_prewarm`; those ids
+    lead the queue and are never re-queued here (the store head often
+    CONTAINS them, and re-queueing would move a handoff-warmed entry to the
+    end of the pass and mark it list-priority). ``None`` keeps the standalone
+    shape for callers that did not arm the handoff separately: consume and
+    seed the one-shot marker here, before the store scan, with no await in
+    between.
     """
     try:
         config_dir = app.state.config_manager.config_dir
     except AttributeError:
         return 0
     try:
-        handoff = consume_prewarm_handoff(config_dir)
-        pool = None
-        if handoff:
-            pool = pool_for(app)
-            seeded = pool.seed_prewarm_handoff(handoff)
-            # WARNING so the desktop serve root (WARNING) records that the
-            # arriving image DID consume the leaving image's handoff and how
-            # many ids it queued; the per-id build and the pass summary follow
-            # as ``decision=warm reason=handoff`` / ``handoff warmed``.
-            logger.warning(
-                "[facade-prewarm] handoff consumed: %d ids, seeded=%d, first=%s",
-                len(handoff),
-                seeded,
-                handoff[0],
-            )
+        handoff: tuple[str, ...]
+        if carried is None:
+            handoff = consume_prewarm_handoff(config_dir)
+            if handoff:
+                pool = pool_for(app)
+                seeded = pool.seed_prewarm_handoff(handoff)
+                logger.warning(
+                    "[facade-prewarm] handoff consumed: %d ids, seeded=%d, first=%s",
+                    len(handoff),
+                    seeded,
+                    handoff[0],
+                )
+        else:
+            handoff = tuple(carried)
         ids = await run_background(
             getattr(app.state, "executors", None), listed_facade_head_ids, config_dir
         )
@@ -1984,9 +2030,10 @@ async def arm_boot_listed_facade_prewarm(app: Any) -> int:
             # as list candidates would move a handoff-warmed entry to the end
             # of the queue pass and mark it list-priority; the handoff already
             # placed them first, so the fallback adds only ids it did not carry.
-            carried = set(handoff)
-            fresh = [sid for sid in ids if sid not in carried]
+            carried_set = set(handoff)
+            fresh = [sid for sid in ids if sid not in carried_set]
             if fresh:
+                pool = getattr(app.state, "desktop_sessions", None)
                 if pool is None:
                     pool = pool_for(app)
                 pool.seed_listed_facade_prewarm(fresh)

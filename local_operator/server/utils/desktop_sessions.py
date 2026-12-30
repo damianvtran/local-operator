@@ -13546,6 +13546,56 @@ def _record_prewarm_handoff_consumed(
         logger.warning("[facade-prewarm] handoff record not updated", exc_info=True)
 
 
+def _record_prewarm_handoff_warmed(
+    config_dir: Path,
+    *,
+    first: str | None = None,
+    first_settled: bool | None = None,
+    first_ms: float | None = None,
+    entries: Sequence[dict[str, Any]] | None = None,
+    seen: int | None = None,
+    warm: int | None = None,
+    pass_ms: float | None = None,
+) -> None:
+    """Merge the arriving image's warm-pass outcome into the handoff record.
+
+    Observe-only, best-effort, and the durable half of "was the carried
+    conversation actually warm when the UI opened it?": the marker itself is
+    gone after consume and the only other trace is the serve log's WARNING
+    lines on a stderr pipe that can lose its reader. ``warmed.first_at`` is
+    stamped when the first carried id's outcome is known (whether it was
+    already warm or finished building), ``first_ms`` is its build time, and
+    ``ids`` carries one bounded ``{id, settled, ms}`` row per carried id once
+    the pass runs. Every failure is swallowed: observing the handoff must
+    never break the warm pass.
+    """
+    try:
+        record = _read_prewarm_handoff_record(config_dir)
+        payload = record.get("warmed")
+        warmed: dict[str, Any] = dict(payload) if isinstance(payload, dict) else {}
+        now = time.time()
+        if first is not None:
+            warmed["first"] = first
+            if first_settled is not None and "first_settled" not in warmed:
+                warmed["first_settled"] = bool(first_settled)
+                warmed["first_at"] = now
+            if first_ms is not None and "first_ms" not in warmed:
+                warmed["first_ms"] = round(float(first_ms), 1)
+        if entries is not None:
+            warmed["ids"] = [dict(entry) for entry in entries]
+        if seen is not None:
+            warmed["seen"] = int(seen)
+        if warm is not None:
+            warmed["warm"] = int(warm)
+        if pass_ms is not None:
+            warmed["ms"] = round(float(pass_ms), 1)
+        warmed["updated_at"] = now
+        record["warmed"] = warmed
+        _write_prewarm_handoff_record(config_dir, record)
+    except Exception:  # noqa: BLE001 — observe-only: never break the warm pass
+        logger.warning("[facade-prewarm] handoff warmed record not updated", exc_info=True)
+
+
 def _clean_handoff_ids(session_ids: Sequence[str]) -> tuple[str, ...]:
     clean: list[str] = []
     seen: set[str] = set()
@@ -17367,9 +17417,13 @@ class DesktopSessions:
         the protected half on the ids that matter and exposes only the
         least-hot tail. Build order stays the handed-off order either way.
 
-        Only a PRE-EXISTING settle timer (one a list/feed activation armed
-        before this) is pulled in; a timer this call just created at zero delay
-        is left alone.
+        THE PASS STARTS NOW, not on a zero-delay timer: this call cancels any
+        pending settle timer -- the one a list/feed activation armed before
+        this, or the zero-delay one the schedule above just created -- and
+        starts the prewarm task directly. With the boot critical path still
+        running, an extra ``call_later(0)`` turn is one more loop pass the
+        handoff build waits behind, and the moving client's first open lands
+        in exactly that window.
         """
         if self._closed or self.retiring_probe():
             return 0
@@ -17378,23 +17432,14 @@ class DesktopSessions:
             return 0
         head = clean[:WARM_FACADE_FOCUS_LIMIT]
         tail = clean[WARM_FACADE_FOCUS_LIMIT:]
-        before_timer = self._prewarm_timer
         self.schedule_facade_prewarm(head, focus=True, delay_s=0.0, reason="handoff")
         if tail:
             self.schedule_facade_prewarm(tail, focus=False, delay_s=0.0, reason="handoff-tail")
         timer = self._prewarm_timer
-        if (
-            timer is not None
-            and timer is before_timer
-            and (self._prewarm_task is None or self._prewarm_task.done())
-        ):
+        if timer is not None and (self._prewarm_task is None or self._prewarm_task.done()):
             timer.cancel()
             self._prewarm_timer = None
-            try:
-                loop = asyncio.get_running_loop()
-            except RuntimeError:
-                return len(clean)
-            self._prewarm_timer = loop.call_later(0.0, self._start_facade_prewarm_task)
+            self._start_facade_prewarm_task()
         return len(clean)
 
     def seed_listed_facade_prewarm(self, session_ids: Sequence[str]) -> None:
@@ -17646,8 +17691,11 @@ class DesktopSessions:
         handoff_seen = 0
         handoff_warmed = 0
         handoff_first_warm = False
+        handoff_entries: list[dict[str, Any]] = []
 
-        def note_handoff(is_handoff: bool, *, ok: bool) -> None:
+        def note_handoff(
+            session_id: str, is_handoff: bool, *, ok: bool, ms: float | None = None
+        ) -> None:
             nonlocal handoff_seen, handoff_warmed, handoff_first_warm
             if not is_handoff:
                 return
@@ -17657,6 +17705,28 @@ class DesktopSessions:
                 handoff_warmed += 1
             if first:
                 handoff_first_warm = ok
+            handoff_entries.append(
+                {
+                    "id": session_id,
+                    "settled": bool(ok),
+                    "ms": None if ms is None else round(float(ms), 1),
+                }
+            )
+            # ONE early write for the first carried id (so a crash mid-pass
+            # still leaves the headline "was the first warm, when, how long"
+            # on disk), then one batched write at pass end -- never a record
+            # rewrite per id on the boot window's event loop (review round 1,
+            # NIT 1).
+            if first:
+                _record_prewarm_handoff_warmed(
+                    self.root,
+                    first=session_id,
+                    first_settled=ok,
+                    first_ms=ms,
+                    entries=handoff_entries,
+                    seen=handoff_seen,
+                    warm=handoff_warmed,
+                )
 
         try:
             #: ``session_id -> priority`` for warm entries already settled in
@@ -17694,7 +17764,7 @@ class DesktopSessions:
                         self._warm_priorities.setdefault(session_id, 1)
                     ranked[session_id] = prio
                     skipped += 1
-                    note_handoff(is_handoff, ok=True)
+                    note_handoff(session_id, is_handoff, ok=True, ms=0.0)
                     continue
                 bridge = self.bridges.get(session_id)
                 if bridge is not None and (
@@ -17705,11 +17775,11 @@ class DesktopSessions:
                     or bridge._closing
                 ):
                     skipped += 1
-                    note_handoff(is_handoff, ok=False)
+                    note_handoff(session_id, is_handoff, ok=False)
                     continue
                 if session_id in self.drafts:
                     skipped += 1
-                    note_handoff(is_handoff, ok=False)
+                    note_handoff(session_id, is_handoff, ok=False)
                     continue
                 victim: str | None = None
                 if len(self._warm_facades) >= WARM_FACADE_LIMIT:
@@ -17723,7 +17793,7 @@ class DesktopSessions:
                             session_id,
                         )
                         skipped += 1
-                        note_handoff(is_handoff, ok=False)
+                        note_handoff(session_id, is_handoff, ok=False)
                         continue
                     victim = self._select_warm_victim(ranked, prio)
                     if victim is None:
@@ -17732,7 +17802,7 @@ class DesktopSessions:
                             session_id,
                         )
                         skipped += 1
-                        note_handoff(is_handoff, ok=False)
+                        note_handoff(session_id, is_handoff, ok=False)
                         if (
                             prio == 0
                             and ranked
@@ -17762,7 +17832,13 @@ class DesktopSessions:
                 # built and registered: a failed build must leave the existing
                 # warm LRU untouched.
                 ok = await self.prewarm_facade(session_id, replace=victim)
-                note_handoff(is_handoff, ok=ok)
+                built_ms = (time.monotonic() - built_at) * 1000.0
+                # SETTLED, not merely registered: a viewer that opened while the
+                # build was in flight claims the facade (``ok`` is False because
+                # it left the idle warm LRU) and is served warm all the same.
+                held = self.bridges.get(session_id)
+                settled = ok or (held is not None and held.remote is not None)
+                note_handoff(session_id, is_handoff, ok=settled, ms=built_ms if settled else None)
                 if ok:
                     warmed += 1
                     # The warmed session's first frame also reads its condensed
@@ -17803,6 +17879,13 @@ class DesktopSessions:
                     handoff_warmed,
                     handoff_seen,
                     "warm" if handoff_first_warm else "cold",
+                )
+                _record_prewarm_handoff_warmed(
+                    self.root,
+                    entries=handoff_entries,
+                    seen=handoff_seen,
+                    warm=handoff_warmed,
+                    pass_ms=(time.monotonic() - started) * 1000.0,
                 )
             if warmed or evicted:
                 # Only a pass that actually built or evicted logs: an idle list

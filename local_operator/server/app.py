@@ -612,26 +612,73 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     # Initialize AgentRegistry with a refresh interval of 3 seconds to ensure
     # changes made by child processes are quickly reflected in the parent process
     app.state.agent_registry = AgentRegistry(config_dir=config_dir, refresh_interval=3.0)
+    # RETIRE THE BOOT HEAP TO CPYTHON'S PERMANENT GENERATION BEFORE ANY WARM
+    # BUILD ALLOCATES. The imported module/route/model graph and the long-lived
+    # application state built above are process-lifetime objects; on CPython
+    # 3.14.0-3.14.4 the incremental collector's mark pass is not incremental and
+    # otherwise walks the whole reachable heap under the GIL on every automatic
+    # collection (see `local_operator.gc_policy` for the measured serve pause).
+    # One collect first frees dead boot cycles so the freeze cannot pin them.
+    # THIS MUST RUN BEFORE THE HANDOFF PREWARM BELOW: the warm build allocates
+    # session graphs (bridge, facade, parsed journal metadata) that later become
+    # unreachable and are collected normally -- freezing them into the
+    # permanent generation would leak them for the daemon's lifetime, once per
+    # serve move (review round 1, MAJOR 1). Everything allocated after this line
+    # (warm facades included) stays collectable.
+    try:
+        from local_operator.gc_policy import freeze_startup_heap
+
+        freeze_startup_heap()
+    except Exception:  # noqa: BLE001 — collector policy must never fail startup
+        logger.debug("startup GC freeze unavailable", exc_info=True)
+
     # AHEAD-OF-TIME FACADE PREWARM AT BOOT, armed as EARLY as app state allows:
     # a serve move execs a new image that shares this pid and nothing else in
     # memory, and a client can open a conversation within the first second of
     # readiness (measured: open 1.2 s after the moved image published its
-    # record). The task first consumes the one-shot hot-set handoff the leaving
-    # image wrote (prewarm-handoff, pid-scoped) and queues it with NO settle
-    # delay, then derives the sidebar head read-only from the session store (the
-    # same catalogue listing the list route reads) as the unchanged fallback.
-    # Runs as a background task so the facade builds overlap the rest of boot;
-    # a fresh install (no sessions, no handoff) creates no pool and writes
-    # nothing. The /v1/desktop/events activation stays as the fallback.
-    # Best-effort: a prewarm hint must never fail startup.
+    # record). The one-shot hot-set handoff the leaving image wrote
+    # (prewarm-handoff, pid-scoped) is consumed and queued with NO settle
+    # delay SYNCHRONOUSLY here, so its build overlaps the rest of boot; the
+    # sidebar head is still derived read-only from the session store (the same
+    # catalogue listing the list route reads) by a background task as the
+    # unchanged fallback. A fresh install (no sessions, no handoff) creates no
+    # pool and writes nothing. The /v1/desktop/events activation stays as the
+    # fallback. Best-effort: a prewarm hint must never fail startup.
+    boot_handoff_carried: tuple[str, ...] = ()
     try:
+        # CONSUME AND SEED THE MOVE HANDOFF HERE, SYNCHRONOUSLY: the arriving
+        # image's first open lands ~1 s after a serve move is reachable, so the
+        # carried conversation's facade build has to be UNDER WAY while the
+        # rest of this lifespan runs -- not parked behind it in a background
+        # task or a zero-delay timer turn (measured 0.136.3 move: the task got
+        # its first loop turn only at readiness; the open then joined the
+        # in-flight build for its whole ~1,153 ms duration).
+        boot_handoff_carried = desktop_sessions.arm_boot_handoff_prewarm(app)
         boot_listed_prewarm_task = asyncio.create_task(
-            desktop_sessions.arm_boot_listed_facade_prewarm(app),
+            desktop_sessions.arm_boot_listed_facade_prewarm(app, carried=boot_handoff_carried),
             name="boot-listed-facade-prewarm",
         )
         app.state.boot_listed_prewarm_task = boot_listed_prewarm_task
     except Exception:  # noqa: BLE001 — a warm-up must never be the failure
         logger.debug("boot listed facade prewarm unavailable", exc_info=True)
+
+    async def _let_handoff_warm_advance() -> None:
+        """Yield the loop between boot setup steps while the handoff warm builds.
+
+        The handoff prewarm's facade build is a chain of off-loop stages
+        (journal proof, state synthesis, restore, install); each completed
+        worker stage needs a loop turn to submit the next one. This lifespan
+        body is otherwise one synchronous stretch from the arm to ``yield``,
+        so those turns never come until the boot is over -- exactly when the
+        moving client's first open arrives. Two ``sleep(0)`` passes hand the
+        loop back without adding latency: one to deliver a finished worker
+        result to the prewarm task, one to let the task queue its next stage.
+        """
+        if not boot_handoff_carried:
+            return
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+
     # AIDA'S BOOT ENSURE — SCHEDULED, NEVER AWAITED HERE. A headless install
     # (no TUI ever opened) must still have her session, pinned and with the
     # cadence armed, so the wake supervisor can start her at 08:30 and the
@@ -749,7 +796,9 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         event_broker=app.state.event_broker,
     )
 
+    await _let_handoff_warm_advance()
     await app.state.scheduler_service.start()
+    await _let_handoff_warm_advance()
 
     # Publish this daemon's rendezvous record: the file that makes a running
     # `lop serve` findable from another process, and makes THIS install
@@ -794,6 +843,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             app.state.mesh_pairing_attest = await pairing_attest.start_service(config_dir)
     except Exception:  # noqa: BLE001 — additive, never a boot gate
         logger.warning("mesh pairing attest listener not started", exc_info=True)
+    await _let_handoff_warm_advance()
     # An announcer is what makes this process a DAEMON rather than merely an app
     # that happens to answer HTTP: `serve_command` announces the address it
     # bound, in-process for the daemon it serves and through the environment
@@ -957,6 +1007,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 reload_task.add_done_callback(serve_reload.observe_reload)
                 app.state.serve_reload = reload_task
 
+    await _let_handoff_warm_advance()
     # THE EVENT-LOOP WATCHDOG (serve wedges of pids 11196 and 9633, 2026-11-11):
     # a thread that dumps every thread's traceback when the loop stops beating
     # and, past a hard bound, re-execs this daemon in place (``loop_watchdog``
@@ -971,6 +1022,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         except Exception:  # noqa: BLE001 — a diagnostic must never fail startup
             logger.warning("serve loop watchdog could not start", exc_info=True)
 
+    await _let_handoff_warm_advance()
     # THE HUB UPDATE RUNNER: one asyncio task per daemon, started AFTER the serve
     # record and the reload task so readiness is never delayed by it (its first
     # tick waits ~45 s; see ``hub_sync.runner``). It runs for a bare-uvicorn daemon
@@ -1004,6 +1056,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         logger.warning("hub update runner could not start", exc_info=True)
         app.state.hub_sync = None
 
+    await _let_handoff_warm_advance()
     # THE TEMPORARY-CHAT SWEEPER. Hosted here too (not only by session
     # processes) so a temporary chat still expires when the desktop is open and
     # every runtime has gone: the delegated sweep runs only inside a session.
@@ -1018,6 +1071,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     except Exception:  # noqa: BLE001 - housekeeping never fails the daemon
         logger.warning("temporary-chat sweeper could not start", exc_info=True)
 
+    await _let_handoff_warm_advance()
     # THE ORPHAN SWEEP (``asks/orphans.py``): settles inbox rows and ask-index
     # entries whose conversation left this device by a path that did not
     # cascade (a manual rm, a crash mid-move), so a "Waiting on you" row can
@@ -1032,6 +1086,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     except Exception:  # noqa: BLE001 - housekeeping never fails the daemon
         logger.warning("orphan sweep could not start", exc_info=True)
 
+    await _let_handoff_warm_advance()
     # RADIENT GUARD BACKGROUND PRODUCERS (slice L3). The loop's every tick
     # first stats ``guard/consent.sqlite3`` and returns when it is absent, so a
     # non-Team install (or a member who never consented) makes zero network
@@ -1047,6 +1102,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     except Exception:  # noqa: BLE001 - Guard telemetry never fails the daemon
         logger.debug("guard producers could not start", exc_info=True)
 
+    await _let_handoff_warm_advance()
     # THE ORG AGENT HUB GATE at daemon start: refresh the cached Radient Team
     # eligibility and enrol new org items, on a daemon thread so readiness
     # never waits on a memberships read. Never raises; ineligible = no-op.
@@ -1064,6 +1120,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         logger.debug("org hub gate refresh could not start", exc_info=True)
     app.state.org_hub_boot_thread = org_hub_thread
 
+    await _let_handoff_warm_advance()
     # The record was created before the autonomous hub producer. Publish safety
     # only AFTER every real hook exists; absent/failed hub startup stays unknown.
     if serve_publisher is not None and reload_watch is not None:
@@ -1073,6 +1130,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         except Exception:  # noqa: BLE001 — failed publication never authorizes reload
             logger.warning("rolling reload capability could not be published", exc_info=True)
 
+    await _let_handoff_warm_advance()
     # DURABLE SETTINGS INTENTS RESUME AT BOOT. A model/effort/fast/cwd pick is
     # written to ``sessions/<id>/settings-intent.json`` and applied in the
     # background; the desktop's self-spawned backend does not outlive an app
@@ -1088,6 +1146,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     except Exception:  # noqa: BLE001 — a resume failure must never fail startup
         logger.warning("settings intents could not be resumed", exc_info=True)
 
+    await _let_handoff_warm_advance()
     # DURABLE ANSWER INTENTS RESUME AT BOOT, for the same reason: an answer
     # accepted with 202 is fsynced to ``<config_dir>/answer-intents/<id>.json`` and
     # applied in the background, so one still pending when the app closed (or
@@ -1101,6 +1160,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     except Exception:  # noqa: BLE001 — a resume failure must never fail startup
         logger.warning("answer intents could not be resumed", exc_info=True)
 
+    await _let_handoff_warm_advance()
     # REMOTE ATTENTION, hosted where no TUI is needed (remote-session parity): a
     # turn that finishes, or a ``notify``, on a mesh node reaches THIS device's
     # inbox when this device started that session. The TUI hosts the same
@@ -1117,6 +1177,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     except Exception:  # noqa: BLE001 — a forwarder must never fail startup
         logger.warning("remote attention watch could not start", exc_info=True)
 
+    await _let_handoff_warm_advance()
     # ONE HUB CONNECTION POOL FOR THE SERVER LOOP. Every desktop Team Bridge
     # read used to open its own TLS connection to the hub (41-124 ms each,
     # bridge-instant-load); binding a pool here lets them reuse sockets. The
@@ -1128,23 +1189,9 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     bind_hub_pool()
     remember_missing_sniffio()
+    await _let_handoff_warm_advance()
 
-    # RETIRE THE BOOT HEAP TO CPYTHON'S PERMANENT GENERATION. The imported
-    # module/route/model graph and the long-lived application state built above
-    # are process-lifetime objects; on CPython 3.14.0-3.14.4 the incremental
-    # collector's mark pass is not incremental and otherwise walks the whole
-    # reachable heap under the GIL on every automatic collection (see
-    # `local_operator.gc_policy` for the measured serve pause). One collect
-    # first frees dead boot cycles so the freeze cannot pin them; anything
-    # allocated after this line (session graphs, transcript indexes, requests)
-    # stays collectable.
-    try:
-        from local_operator.gc_policy import freeze_startup_heap
-
-        freeze_startup_heap()
-    except Exception:  # noqa: BLE001 — collector policy must never fail startup
-        logger.debug("startup GC freeze unavailable", exc_info=True)
-
+    await _let_handoff_warm_advance()
     # TWO-WAVE PAINT-AWARE BOOT WARMUP COORDINATOR.
     # On an announced daemon (real ``lop serve`` / desktop backend / reload
     # child), all five warmers stagger behind initial yield + active paint holds
@@ -1200,6 +1247,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         idle_update_task = asyncio.create_task(
             desktop_idle_update.run(app, settings_intents_resume), name="desktop-idle-update"
         )
+    await _let_handoff_warm_advance()
     yield
     app.state.boot_sidebar_ready = None
     warmup_cancelled.set()
