@@ -11910,8 +11910,25 @@ async def test_the_desktop_route_signs_only_a_card_it_can_rebuild(answers_api, s
         assert result.status_code == 200, result.text
         assert remote.decisions == [("a-site", card["question_id"], "approve")]
     else:
-        assert result.status_code == 409, result.text
-        assert "did not sign" in result.json()["detail"]
+        # The refusal is the route's own, either synchronously (settled inside
+        # the grace) or recorded on the durable intent when a first-use read
+        # (i18n catalogue + card crypto) outlasts the grace and the POST
+        # answers the acceptance instead.
+        if result.status_code == 202:
+            from local_operator.server.routes.desktop_answer_intents import (
+                ensure_answer_applier,
+            )
+
+            settled = await ensure_answer_applier(app).wait_settled(
+                "0123456789ab", result.json()["result"]["intent_id"], 5.0
+            )
+            assert settled is not None and settled["state"] == "failed", settled
+            refusal = settled["detail"]["detail"]
+            assert settled["detail"]["http_status"] == 409, settled
+        else:
+            refusal = result.json()["detail"]
+            assert result.status_code == 409, result.text
+        assert "did not sign" in str(refusal)
         assert remote.decisions == []
     assert remote.calls == []
 

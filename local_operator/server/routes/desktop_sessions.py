@@ -39,6 +39,7 @@ from fastapi import (
     Request,
     UploadFile,
 )
+from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import (
@@ -7473,9 +7474,7 @@ def _doorless_ask_target(root: pathlib.Path, session_id: str, ask_id: str) -> st
     return "deleted" if session_gone(root, session_id) else None
 
 
-async def _answer_deleted_owner(
-    request: Request, session_id: str, body: Answer
-) -> CRUDResponse[AnswerReceipt]:
+async def _answer_deleted_owner(request: Request, session_id: str, body: Answer) -> dict[str, Any]:
     """Settle an ask whose conversation no longer exists, locally (shared contract).
 
     Dismiss and Decline are the operator putting a row away, and there is no
@@ -7496,12 +7495,10 @@ async def _answer_deleted_owner(
         raise HTTPException(409, _wd.conversation_deleted().envelope(code="conversation_deleted"))
     word = "dismissed" if body.dismiss is True else "declined"
     await orphans.settle_deleted_ask(store_root(request), session_id, str(body.ask_id or ""))
-    return reply({"detail": word, "consent_bearing": None})
+    return {"detail": word, "consent_bearing": None}
 
 
-async def _answer_delegated_ask(
-    request: Request, session_id: str, body: Answer
-) -> CRUDResponse[AnswerReceipt]:
+async def _answer_delegated_ask(request: Request, session_id: str, body: Answer) -> dict[str, Any]:
     """Answer, decline or dismiss a SUBAGENT's indexed ask without the pool door.
 
     The same two doors the phone's cold ask route uses (``mobile/daemon.py``),
@@ -7534,7 +7531,7 @@ async def _answer_delegated_ask(
     if body.dismiss is True:
         outcome = await dismiss_cold(root, session_id, ask_id, by="desktop", reason=body.reason)
         if outcome.get("ok"):
-            return reply({"detail": "dismissed", "consent_bearing": None})
+            return {"detail": "dismissed", "consent_bearing": None}
         if str(outcome.get("code") or "") != "ask_owner_present":
             raise _dismissal_refusal(outcome.get("error"))
     # An engage failure (no provider, a runtime that died in the gap) reaches
@@ -7582,7 +7579,7 @@ async def _answer_delegated_ask(
     # Never consent: this backend did not start that runtime with an operator
     # proof, so the runtime stamps the answer ``unverified`` (incident a-48e3).
     consent = None if (body.decline or body.dismiss) else False
-    return reply({"detail": str(detail), "consent_bearing": consent})
+    return {"detail": str(detail), "consent_bearing": consent}
 
 
 @router.post(
@@ -7631,52 +7628,147 @@ async def _ask_door(gate: Any) -> AsyncIterator[Any]:
         await gate.__aexit__(None, None, None)
 
 
-def _with_doorless_ask_arms(through_door: Callable[..., Awaitable[Any]]) -> Any:
-    """Wrap the answers handler: the pool door first, then the doorless ask arms.
+async def apply_answer_anywhere(session_id: str, body: Answer, request: Any) -> dict[str, Any]:
+    """Apply an answer: the pool door first, then the doorless ask arms.
 
-    Every request runs the original handler exactly as before. Only when its
-    door answers "unknown session" for a QUEUED ASK (``ask_id``) does the route
-    look further (``_doorless_ask_target``): a subagent's indexed ask, or an ask
-    whose conversation is gone. Anything else keeps the door's 404 unchanged.
+    Every answer runs :func:`apply_answer` exactly as before. Only when its door
+    answers "unknown session" for a QUEUED ASK (``ask_id``) does this look
+    further (``_doorless_ask_target``): a subagent's indexed ask, or an ask whose
+    conversation is gone. Anything else keeps the door's 404 unchanged.
     Operator report 2026-11-24 (ask a-00ac): those two cases answered 404 on
     Answer, Decline and Dismiss alike, so the Notifications row was stuck.
 
-    ``functools.wraps`` keeps the handler's name and signature, which is what
-    FastAPI reads for the body model and what the latch walk keys routes by.
+    A coroutine rather than the decorator this replaces: the SAME apply path now
+    runs from the background answer applier (``server/utils/answer_intents.py``)
+    against a request-shaped shim, so the durable path cannot drift from the
+    route.
     """
+    try:
+        return await apply_answer(session_id, body, request)
+    except _AskOwnerUnknown:
+        pass
+    doorless = await run_interactive(
+        request, _doorless_ask_target, store_root(request), session_id, str(body.ask_id or "")
+    )
+    if doorless is None:
+        raise HTTPException(404, _wd.requested_not_found().envelope())
+    async with errors(request):
+        if doorless == "deleted":
+            # A local settle of a row with nothing behind it: safe on a
+            # latched daemon too, so the door's latch is not consulted.
+            return await _answer_deleted_owner(request, session_id, body)
+        # The delegated arm can ENGAGE a runtime, so the latch applies to it
+        # exactly as it does to the door (``DesktopSessions.assert_admitting``).
+        admitting = getattr(host(request), "assert_admitting", None)
+        if callable(admitting):
+            admitting()
+        return await _answer_delegated_ask(request, session_id, body)
 
-    @functools.wraps(through_door)
-    async def answer(session_id: str, body: Answer, request: Request):
-        try:
-            return await through_door(session_id, body, request)
-        except _AskOwnerUnknown:
-            pass
-        doorless = await run_interactive(
-            request, _doorless_ask_target, store_root(request), session_id, str(body.ask_id or "")
+
+#: How long a POST /answers holds the connection waiting for the owner's ack
+#: before answering the ACCEPTANCE and letting the durable applier finish.
+#: An idle owner acks a gate in single-digit ms while a session loop blocked by
+#: a long synchronous step held the old 17 s budget to a 503 (durable
+#: interaction rows: 4 of 15 answers). 75 ms keeps the fast path — the same 200
+#: receipt and the same refusals — and answers the slow path well inside the
+#: ~100 ms acceptance budget.
+ANSWER_GRACE_S = 0.075
+
+
+def _answer_applier(request: Any) -> Any:
+    """This process's answer applier (``routes.desktop_answer_intents``)."""
+    from local_operator.server.routes.desktop_answer_intents import (
+        ensure_answer_applier,
+    )
+
+    return ensure_answer_applier(request.app)
+
+
+def _settled_answer_response(intent: Mapping[str, Any]) -> Any:
+    """The synchronous reply for an intent that already settled inside the grace."""
+    if intent.get("state") == "applied":
+        return reply(intent.get("result"))
+    recorded = intent.get("detail")
+    if isinstance(recorded, Mapping) and recorded.get("http_status") is not None:
+        raise HTTPException(int(recorded["http_status"]), recorded.get("detail"))
+    error = intent.get("error")
+    recorded_error = error if isinstance(error, Mapping) else {}
+    code = str(recorded_error.get("code") or "runtime_unreachable")
+    text = str(recorded_error.get("text") or "")
+    raise HTTPException(503, _wd.desktop_refusal(error=text).envelope(code=code))
+
+
+async def _accept_answer_intent(
+    request: Request, session_id: str, kind: str, body: Mapping[str, Any]
+) -> Any:
+    """Persist the answer, then answer the caller: the receipt, or the acceptance.
+
+    WAIT A GRACE, NEVER ON THE OWNER LOOP. The intent is fsynced first and the
+    background applier starts on it immediately; this only waits
+    ``ANSWER_GRACE_S`` for the terminal state so an owner that IS responsive
+    keeps today's exact 200 receipt (and today's refusals, replayed from the
+    recorded refusal). Past the grace the caller gets 202 with the intent id and
+    its state; the outcome lands in the durable intent, the ``answer_intent``
+    feed frame and ``GET /v1/desktop/answer-intents``.
+    """
+    from local_operator.server.utils.answer_intents import valid_session_key
+
+    if not valid_session_key(session_id):
+        # The old door's 404 shape for an id no store can name (the queue file
+        # is per session id): unknown is unknown, never a 500.
+        raise HTTPException(404, _wd.requested_not_found().envelope())
+    applier = _answer_applier(request)
+    created, intent = await applier.submit(session_id, kind, body)
+    settled = await applier.wait_settled(session_id, str(intent["id"]), ANSWER_GRACE_S)
+    if settled is not None:
+        return _settled_answer_response(settled)
+    # Reuse ``reply()``'s envelope for the acceptance body rather than spelling
+    # a new message literal here (the module's i18n literal ceiling is full).
+    accepted = reply(
+        AnswerReceipt(
+            detail="accepted",
+            state=str(intent.get("state") or "pending"),
+            intent_id=str(intent["id"]),
+            seq=int(intent.get("seq") or 0),
+            replayed=not created,
         )
-        if doorless is None:
-            raise HTTPException(404, _wd.requested_not_found().envelope())
-        async with errors(request):
-            if doorless == "deleted":
-                # A local settle of a row with nothing behind it: safe on a
-                # latched daemon too, so the door's latch is not consulted.
-                return await _answer_deleted_owner(request, session_id, body)
-            # The delegated arm can ENGAGE a runtime, so the latch applies to it
-            # exactly as it does to the door (``DesktopSessions.assert_admitting``).
-            admitting = getattr(host(request), "assert_admitting", None)
-            if callable(admitting):
-                admitting()
-            return await _answer_delegated_ask(request, session_id, body)
-
-    return answer
+    )
+    accepted.status = 202
+    return JSONResponse(status_code=202, content=jsonable_encoder(accepted))
 
 
 @router.post(
-    "/v1/desktop/sessions/{session_id}/answers", response_model=CRUDResponse[AnswerReceipt]
+    "/v1/desktop/sessions/{session_id}/answers",
+    response_model=CRUDResponse[AnswerReceipt],
+    # Only the fields a receipt actually set reach the wire: the
+    # durable-acceptance fields the AnswerReceipt model gained
+    # (``state``/``intent_id``/``seq``/``replayed``) must not appear on the
+    # synchronous 200 body. The ACCEPTANCE body is a JSONResponse (202) written
+    # directly, so it is unaffected.
+    response_model_exclude_unset=True,
 )
-@_with_doorless_ask_arms
 async def answer(session_id: str, body: Answer, request: Request):
-    """Answer the pending gate, or refuse because this process is leaving.
+    """Accept an answer durably; the owner acknowledges it in the background.
+
+    The durable-intent shape the settings picks already use: the answer is
+    fsynced as an intent (``server/utils/answer_intents.py``) and applied by the
+    process applier in acceptance order, retried through a busy owner loop until
+    the session loop acks. A responsive owner still answers inside the grace with
+    the exact receipt/refusal this route always returned.
+    """
+    return await _accept_answer_intent(
+        request, session_id, "answer", body.model_dump(exclude_none=True)
+    )
+
+
+async def apply_answer(session_id: str, body: Answer, request: Request) -> dict[str, Any]:
+    """Apply one answer to its owner and return the route's result payload.
+
+    THE ONE APPLY PATH: the durable applier (``utils/answer_intents.py``) calls
+    it through ``apply_answer_anywhere`` with a request-shaped shim, and the
+    accept-within-grace design means the HTTP route no longer calls it itself.
+
+    Answers the pending gate, or refuses because this process is leaving.
 
     Refused by the pool's door (``DesktopSessions.session``) like the two routes
     above, and the reason is NOT that this path can start a runtime — it cannot:
@@ -7722,9 +7814,9 @@ async def answer(session_id: str, body: Answer, request: Request):
         {"control_only": True} if body.ask_id is not None else {}
     )
     gate = host(request).session(session_id, **session_options)
-    # A queued ask's "unknown session" is raised as ``_AskOwnerUnknown`` so the
-    # wrapper (``_with_doorless_ask_arms``) can try the doorless arms; a gate
-    # answer keeps the plain door and its 404.
+    # A queued ask's "unknown session" is raised as ``_AskOwnerUnknown`` so
+    # ``apply_answer_anywhere`` can try the doorless arms; a gate answer keeps
+    # the plain door and its 404.
     door = _ask_door(gate) if body.ask_id is not None else gate
     async with errors(request), door as bridge:
         assert bridge.remote is not None
@@ -7745,9 +7837,10 @@ async def answer(session_id: str, body: Answer, request: Request):
             if body.dismiss is True:
                 # PUT IT AWAY (SA-D5). Its own door, because a dismissal must not
                 # bind: see ``_dismiss_queued_ask`` for the order and the §14 cost.
-                return reply(
-                    {"detail": await _dismiss_queued_ask(request, session_id, bridge, body)}
-                )
+                return {
+                    "detail": await _dismiss_queued_ask(request, session_id, bridge, body),
+                    "consent_bearing": None,
+                }
             try:
                 # ``images`` is passed ONLY when the body carries some, so a
                 # text-only answer calls the facade exactly as it always did —
@@ -7778,7 +7871,7 @@ async def answer(session_id: str, body: Answer, request: Request):
                     # instead (``_decide_card_without_prompt``).
                     decided = await _decide_card_without_prompt(request, bridge, target)
                     if decided is not None:
-                        return reply({"detail": decided})
+                        return {"detail": decided, "consent_bearing": None}
                     verdict = await bridge.remote.bridge_decide(*target)
                     if isinstance(verdict, Mapping) and not verdict.get("ok", True):
                         from local_operator.session.errors import (
@@ -7797,7 +7890,7 @@ async def answer(session_id: str, body: Answer, request: Request):
                                 | {"still_pending": True},
                             ) from None
                         raise ValueError(message)
-                    return reply({"detail": "decided"})
+                    return {"detail": "decided", "consent_bearing": None}
                 detail = await bridge.remote.ask_respond(
                     body.ask_id,
                     body.answers,
@@ -7862,7 +7955,7 @@ async def answer(session_id: str, body: Answer, request: Request):
                     stamped = bool(callable(probe) and probe())
                 consent_bearing = stamped
             _bump_list_epoch(host(request))
-            return reply({"detail": str(detail), "consent_bearing": consent_bearing})
+            return {"detail": str(detail), "consent_bearing": consent_bearing}
         if body.epoch != bridge.remote.frontend_state.epoch:
             raise HTTPException(409, _wd.answer_epoch_mismatch().envelope())
         if body.request_id.startswith("prv_"):
@@ -7889,7 +7982,7 @@ async def answer(session_id: str, body: Answer, request: Request):
                     detail["state"], _pa.unavailable_reason
                 )
                 raise HTTPException(409, reason().envelope(code="profile_action_unavailable"))
-            return reply({"detail": detail["state"]})
+            return {"detail": detail["state"], "consent_bearing": None}
         try:
             detail = await bridge.remote.answer_gate(
                 body.request_id,
@@ -7910,7 +8003,7 @@ async def answer(session_id: str, body: Answer, request: Request):
         except RuntimeError:
             raise HTTPException(409, _wd.question_no_longer_pending().envelope()) from None
         _bump_list_epoch(host(request))
-        return reply({"detail": detail})
+        return {"detail": detail, "consent_bearing": None}
 
 
 class AnswerBatch(Input):
@@ -7940,14 +8033,33 @@ def _answer_batch_item_error(request_id: str, status: int, detail: Any) -> dict[
     return item
 
 
-@router.post("/v1/desktop/sessions/{session_id}/answers/batch")
-async def answer_batch(session_id: str, body: AnswerBatch, request: Request):
+async def apply_answer_batch(
+    session_id: str,
+    body: AnswerBatch,
+    request: Any,
+    *,
+    progress: list[str] | None = None,
+) -> dict[str, Any]:
     """Approve or deny N parked approval gates in one round trip.
 
     Each item goes through ``bridge.remote.answer_gate`` individually so the
     runtime's single-winner ``approval_answer`` rule decides every gate exactly
     as a single `/answers` approval does; a stale or unknown id refuses only
     itself, never its siblings. Approval-only (no queued-ask `ask_id` shape).
+
+    The items are issued IN THE ORDER THE BATCH NAMED THEM: one intent is one
+    ordered operation (the durable applier runs it as a unit), so two concurrent
+    control envelopes against one session loop bought nothing but a race in the
+    recorded order.
+
+    A TRANSIENT owner failure (a lost acknowledgement, an unreachable owner, a
+    retiring runtime) is NOT an item refusal: it propagates to the surrounding
+    ``errors()`` ladder and out of here, so the durable applier retries the
+    batch (the single-answer contract). ``progress`` carries the request ids an
+    earlier attempt of THIS SAME intent already had acknowledged — a retry skips
+    them (the gate is gone and it was this intent that settled it) and appends
+    each id as its item is acknowledged here, so a re-attempt never reports an
+    item it already applied as failed.
     """
     deadline = time.monotonic() + DESKTOP_ANSWER_BUDGET_S
     from local_operator.guard.session_scope import is_session_sealed
@@ -7996,31 +8108,39 @@ async def answer_batch(session_id: str, body: AnswerBatch, request: Request):
                     request_id, 409, {**envelope, "text": str(error) or envelope.get("text")}
                 )
 
-        gathered = await asyncio.gather(
-            *(answer_one(request_id) for request_id in body.request_ids),
-            return_exceptions=True,
-        )
+        already = set(progress or ())
         results: list[dict[str, Any]] = []
-        for request_id, outcome in zip(body.request_ids, gathered, strict=True):
-            if isinstance(outcome, BaseException):
-                results.append(
-                    {
-                        "request_id": request_id,
-                        "ok": False,
-                        "status": 500,
-                        "detail": str(outcome) or "answer failed",
-                    }
-                )
-            else:
-                results.append(outcome)
+        for request_id in body.request_ids:
+            if request_id in already:
+                # Acknowledged by an earlier attempt of THIS intent (a retry
+                # after a transient owner failure): the gate is already gone,
+                # and it is applied, not failed. Never re-answered.
+                results.append({"request_id": request_id, "ok": True})
+                continue
+            item = await answer_one(request_id)
+            results.append(item)
+            if progress is not None and item.get("ok"):
+                progress.append(request_id)
         _bump_list_epoch(host(request))
-        return reply(
-            {
-                "epoch": str(remote.frontend_state.epoch),
-                "results": results,
-                "answered": sum(1 for r in results if r["ok"]),
-            }
-        )
+        return {
+            "epoch": str(remote.frontend_state.epoch),
+            "results": results,
+            "answered": sum(1 for r in results if r["ok"]),
+        }
+
+
+@router.post("/v1/desktop/sessions/{session_id}/answers/batch")
+async def answer_batch(session_id: str, body: AnswerBatch, request: Request):
+    """Accept a batch of approval answers for durable, in-order application.
+
+    One intent: its items apply in the order the batch named them, retried
+    through a busy owner loop like a single answer. Same acceptance contract as
+    ``/answers``: the 200 summary inside the grace, otherwise 202 with the
+    intent id and ``GET /v1/desktop/answer-intents`` for the outcome.
+    """
+    return await _accept_answer_intent(
+        request, session_id, "batch", body.model_dump(exclude_none=True)
+    )
 
 
 class AskAggregate(Input):

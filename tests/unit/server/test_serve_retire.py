@@ -1214,26 +1214,12 @@ REFUSAL_MATRIX: tuple[_DoorRoute, ...] = (
             "args": "",
         },
     ),
-    _DoorRoute(
-        "answer",
-        "POST",
-        "/v1/desktop/sessions/{session_id}/answers",
-        {
-            "epoch": "epoch",
-            "request_id": "01234567-89ab-cdef-0123-456789abcdef",
-            "approved": True,
-        },
-    ),
-    _DoorRoute(
-        "answer_batch",
-        "POST",
-        "/v1/desktop/sessions/{session_id}/answers/batch",
-        {
-            "epoch": "epoch",
-            "request_ids": ["01234567-89ab-cdef-0123-456789abcdef"],
-            "approved": True,
-        },
-    ),
+    # NOTE: the two answer routes are DELIBERATELY not rows. They became durable
+    # acceptances (``utils/answer_intents.py``): the POST fsyncs an intent and
+    # answers 202 without touching the door, and the background applier reaches
+    # the door — where the latch still refuses it (``daemon_retiring``, retried
+    # within the intent's budget and resumed by the successor from the same
+    # durable file). They are listed in ``BACKGROUND_DOOR`` below.
     _DoorRoute(
         "watch",
         "POST",
@@ -1364,6 +1350,13 @@ REFUSAL_MATRIX: tuple[_DoorRoute, ...] = (
 #: test below can assert the whole plane rather than a subset of it; each still
 #: has a ``REFUSAL_MATRIX`` row driving the real latch.
 GATED_WITHOUT_THE_DOOR = frozenset({"create_session", "draft_mint", "checkpoints"})
+
+#: Module functions that obtain a session bridge but are NOT routes: the
+#: answers' background applier runs the same apply functions the routes used to
+#: run inline (``utils/answer_intents.BridgeAnswerDriver``). They are walked by
+#: ``_door_handlers`` like any other door-reaching function; named here so the
+#: completeness check stays exact without pretending they are HTTP endpoints.
+BACKGROUND_DOOR = frozenset({"apply_answer", "apply_answer_batch"})
 
 _DESKTOP_ROUTER_MODULES = (
     "local_operator.server.routes.desktop_sessions",
@@ -1572,9 +1565,14 @@ def test_the_refusal_matrix_covers_every_route_that_reaches_the_door() -> None:
     for module in _router_modules():
         reached |= _door_handlers(module)
     covered = {row.endpoint for row in REFUSAL_MATRIX}
-    assert reached | set(GATED_WITHOUT_THE_DOOR) == covered, (
+    assert (
+        BACKGROUND_DOOR <= reached
+    ), f"the background answer applier still reaches the door: {sorted(BACKGROUND_DOOR - reached)}"
+    assert (reached - BACKGROUND_DOOR) | set(GATED_WITHOUT_THE_DOOR) == covered, (
         "REFUSAL_MATRIX must cover exactly the routes that reach the door "
-        f"(walked: {sorted(reached)}, gated otherwise: {sorted(GATED_WITHOUT_THE_DOOR)}, "
+        f"(walked: {sorted(reached - BACKGROUND_DOOR)}, "
+        f"background-only: {sorted(BACKGROUND_DOOR)}, "
+        f"gated otherwise: {sorted(GATED_WITHOUT_THE_DOOR)}, "
         f"covered: {sorted(covered)})"
     )
     unknown = sorted(endpoint for endpoint in covered if endpoint not in plane)

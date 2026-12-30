@@ -61,6 +61,7 @@ from local_operator.server.routes import (
     credentials,
     desktop_account_profile,
     desktop_aida,
+    desktop_answer_intents,
     desktop_approvals,
     desktop_catalogues,
     desktop_claim,
@@ -1052,6 +1053,19 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     except Exception:  # noqa: BLE001 — a resume failure must never fail startup
         logger.warning("settings intents could not be resumed", exc_info=True)
 
+    # DURABLE ANSWER INTENTS RESUME AT BOOT, for the same reason: an answer
+    # accepted with 202 is fsynced to ``<config_dir>/answer-intents/<id>.json`` and
+    # applied in the background, so one still pending when the app closed (or
+    # when a retiring daemon handed over) is re-armed here.
+    answer_intents_resume: asyncio.Task[int] | None = None
+    try:
+        answer_intents_resume = asyncio.create_task(
+            desktop_answer_intents.resume_answer_intents(app),
+            name="answer-intents-resume",
+        )
+    except Exception:  # noqa: BLE001 — a resume failure must never fail startup
+        logger.warning("answer intents could not be resumed", exc_info=True)
+
     # REMOTE ATTENTION, hosted where no TUI is needed (remote-session parity): a
     # turn that finishes, or a ``notify``, on a mesh node reaches THIS device's
     # inbox when this device started that session. The TUI hosts the same
@@ -1183,6 +1197,13 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         if applier is not None:
             await applier.close()
             app.state.settings_applier = None
+        if answer_intents_resume is not None:
+            answer_intents_resume.cancel()
+            await asyncio.gather(answer_intents_resume, return_exceptions=True)
+        answer_applier = getattr(app.state, "answer_applier", None)
+        if answer_applier is not None:
+            await answer_applier.close()
+            app.state.answer_applier = None
         # The boot warms are optional work nobody waits on: stop them first, so a
         # model warm parked in a provider read cannot keep issuing requests while
         # the server drains (PR #2992 review MINOR-1). Never raises.
@@ -2038,6 +2059,7 @@ app.include_router(settings.router)
 app.include_router(location.router)
 app.include_router(desktop_sessions.router)
 app.include_router(desktop_settings_intents.router)
+app.include_router(desktop_answer_intents.router)
 app.include_router(desktop_catalogues.router)
 app.include_router(desktop_profiles.router)
 app.include_router(desktop_profile_proposals.router)

@@ -561,7 +561,7 @@ async def test_a78c0_recovery_give_up_triggers_cold_bind_and_succeeds(tmp_path: 
 
 
 @pytest.mark.asyncio
-async def test_dead_unspawnable_owner_returns_503_unreachable_and_never_writes_asks_log(
+async def test_dead_unspawnable_owner_records_unreachable_and_never_writes_asks_log(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Security negative control: unsigned HTTP answer NEVER writes directly to ``asks.jsonl``."""
@@ -595,13 +595,32 @@ async def test_dead_unspawnable_owner_returns_503_unreachable_and_never_writes_a
             json={"ask_id": "a-sec-neg", "answers": {"q0": ["yes"]}},
         )
 
-    assert response.status_code == 503, response.text
-    detail = response.json()["detail"]
-    assert detail["code"] == "runtime_unreachable", detail
-    assert "retryable" not in detail, detail
-    # Security invariant: zero answer events were appended directly to asks.jsonl.
-    events = ask_store.read_events(session_dir)
-    assert [e["kind"] for e in events] == [ask_store.EVENT_QUEUED], events
+        # DURABLE ACCEPTANCE: the POST is an intent (202) applied in the
+        # background; the dead owner's disposition is recorded on the intent —
+        # ``runtime_unreachable`` (a 503), never ``runtime_busy``.
+        from local_operator.server.routes.desktop_answer_intents import (
+            ensure_answer_applier,
+        )
+
+        applier = ensure_answer_applier(harness.app)
+        try:
+            assert response.status_code == 202, response.text
+            intent_id = response.json()["result"]["intent_id"]
+            deadline = time.monotonic() + 10.0
+            record = None
+            while time.monotonic() < deadline:
+                record = applier.store.get(harness.session_id, intent_id)
+                if record is not None and record.get("error"):
+                    break
+                await asyncio.sleep(0.02)
+            assert record is not None and record.get("error"), record
+            assert record["error"]["code"] == "runtime_unreachable", record["error"]
+            assert record["error"]["status"] == 503, record["error"]
+        finally:
+            await applier.close()
+        # Security invariant: zero answer events were appended directly to asks.jsonl.
+        events = ask_store.read_events(session_dir)
+        assert [e["kind"] for e in events] == [ask_store.EVENT_QUEUED], events
 
 
 # ---------------------------------------------------------------------------
