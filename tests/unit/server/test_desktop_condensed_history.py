@@ -2534,3 +2534,54 @@ async def test_cancelled_condensed_opens_never_run_a_queued_read(
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
         executors.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_archive_only_condensed_flight_key_carries_its_source_witness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An archive-only session coalesces on the ARCHIVE witness, not request args alone.
+
+    There is no plain transcript.jsonl, so the streaming witness is absent; the
+    raw flight key must still carry the resolved source's stat so two concurrent
+    identical opens cannot merge across an archive replacement.
+    """
+    from local_operator.session import compression, condensed_page_cache, open_io
+
+    condensed_page_cache.reset_condensed_page_cache()
+    sid = "c0de0000c0a3"
+    sdir = _make_dense_journal(tmp_path, sid, turns=2, tools_per_turn=2)
+    outcome = compression.compress_session(sdir)
+    assert outcome.status == "compressed", outcome
+    assert not (sdir / TRANSCRIPT_FILENAME).exists()
+    archive = compression.archive_path(sdir)
+    assert archive is not None
+
+    keys: list[tuple[Any, ...]] = []
+    real_coalesced = open_io.offload_coalesced
+
+    async def recording(key: Any, fn: Any, /, *args: Any, **kwargs: Any) -> Any:
+        keys.append(key)
+        return await real_coalesced(key, fn, *args, **kwargs)
+
+    monkeypatch.setattr(open_io, "offload_coalesced", recording)
+    bridge = DesktopSessionBridge(tmp_path, sid, str(tmp_path))
+    first = await bridge.history(condensed=True, limit=2)
+    second = await bridge.history(condensed=True, limit=2)
+    assert first["entries"] == second["entries"]
+    assert len(keys) == 2
+    assert keys[0][0] == keys[1][0] == "condensed-raw"
+    witness = keys[0][2]
+    assert isinstance(witness, tuple) and witness[0] == archive.name
+    stat = archive.stat()
+    assert witness[1:4] == (stat.st_ino, stat.st_size, stat.st_mtime_ns)
+    assert keys[1] == keys[0], "same archive witness -> same flight key"
+
+    # Replace the archive (new mtime): the raw flight key must move with it.
+    bumped = stat.st_mtime_ns + 1_000_000
+    os.utime(archive, ns=(stat.st_atime_ns, bumped))
+    assert (await bridge.history(condensed=True, limit=2))["entries"] == first["entries"]
+    assert len(keys) == 3
+    assert keys[2][0] == "condensed-raw"
+    assert keys[2][2] is not None and keys[2][2][3] == bumped
+    assert keys[2] != keys[0], "a replaced archive witness must not coalesce with the old one"

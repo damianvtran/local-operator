@@ -85,11 +85,7 @@ async def _run(root: Path, *, opens: int, workers: int, mode: str) -> dict[str, 
         OpenFrameTiming,
     )
     from local_operator.server.utils.executors import ServerExecutors
-    from local_operator.session import (
-        condensed_page_cache,
-        index_read_model,
-        open_io,
-    )
+    from local_operator.session import condensed_page_cache, index_read_model, open_io
     from local_operator.session import transcript_index as ti
 
     # Bench isolation: never spawn background index/order writers.

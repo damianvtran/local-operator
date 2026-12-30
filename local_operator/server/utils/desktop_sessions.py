@@ -7806,13 +7806,41 @@ class DesktopSessionBridge:
             # ``open_io.offload_coalesced``). The flight key is the cache key
             # the page would be stored under -- its request arguments plus the
             # source witness -- so differing witnesses never merge.
+            raw_witness: tuple[Any, ...] | None = None
+            if cache_key is None and streaming_key is None:
+                # An archive-only session (no plain transcript.jsonl) has no
+                # streaming witness, but its archive can still be replaced:
+                # observe the resolved source (plain or archive) so two
+                # identical opens cannot coalesce ACROSS a replacement.
+                try:
+                    raw_source = compression.observe_transcript_source(
+                        self.root / "sessions" / self.session_id, plain_only=False
+                    )
+                except OSError:
+                    raw_source = None
+                if raw_source is not None:
+                    raw_name, raw_stat = raw_source
+                    raw_witness = (
+                        raw_name,
+                        raw_stat.st_ino,
+                        raw_stat.st_size,
+                        raw_stat.st_mtime_ns,
+                        head.state,
+                    )
+                    if head.state == "stale":
+                        raw_stale_pub = head.value
+                        raw_witness = raw_witness + (
+                            raw_stale_pub.signature,
+                            raw_stale_pub.token_id,
+                            raw_stale_pub.identity,
+                        )
             flight_key: tuple[Any, ...] = (
                 ("condensed-indexed", cache_key)
                 if cache_key is not None
                 else (
                     ("condensed-streaming", streaming_key)
                     if streaming_key is not None
-                    else ("condensed-raw", request_key)
+                    else ("condensed-raw", request_key, raw_witness)
                 )
             )
             candidate: tuple[Any, CondensedPageMeta] | None = None
