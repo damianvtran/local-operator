@@ -257,9 +257,7 @@ async def test_fence_split_across_text_blocks_is_left_unchanged(env: dict[str, P
     midpoint = len(body) // 2
     part1 = "Lead.\n\n```lop-ui\n" + body[:midpoint]
     part2 = body[midpoint:] + "\n```\n\nTail."
-    message = Message(
-        role="assistant", content=[TextContent(text=part1), TextContent(text=part2)]
-    )
+    message = Message(role="assistant", content=[TextContent(text=part1), TextContent(text=part2)])
     message._inline_ui_source_version = 1
     journal = Transcript(env["dir"])
     try:
@@ -288,9 +286,7 @@ async def test_block_boundary_that_breaks_the_joined_fence_is_not_rewritten(
     before.write_bytes(PNG)
     part1 = "Lead with no newline"
     part2 = _grid_fence([{"src": str(before)}])
-    message = Message(
-        role="assistant", content=[TextContent(text=part1), TextContent(text=part2)]
-    )
+    message = Message(role="assistant", content=[TextContent(text=part1), TextContent(text=part2)])
     message._inline_ui_source_version = 1
     journal = Transcript(env["dir"])
     try:
@@ -312,9 +308,7 @@ async def test_fence_inside_one_of_two_blocks_still_pins(env: dict[str, Path]) -
     before.write_bytes(PNG)
     part1 = "Intro prose.\n\n"
     part2 = _grid_fence([{"src": str(before)}])
-    message = Message(
-        role="assistant", content=[TextContent(text=part1), TextContent(text=part2)]
-    )
+    message = Message(role="assistant", content=[TextContent(text=part1), TextContent(text=part2)])
     message._inline_ui_source_version = 1
     journal = Transcript(env["dir"])
     try:
@@ -327,6 +321,6 @@ async def test_fence_inside_one_of_two_blocks_still_pins(env: dict[str, Path]) -
     blocks = row.inline_ui_source_blocks
     assert len(blocks) == 2 and blocks[0] == (0, part1)
     assert blocks[1][0] == 1
-    assert json.loads(
-        blocks[1][1].split("```lop-ui\n", 1)[1].split("\n```", 1)[0]
-    )["images"] == [{"src": str(pinned), "label": "before.png"}]
+    assert json.loads(blocks[1][1].split("```lop-ui\n", 1)[1].split("\n```", 1)[0])["images"] == [
+        {"src": str(pinned), "label": "before.png"}
+    ]

@@ -1779,9 +1779,7 @@ def _pin_image_grid_blocks(
     rewritten_joined = rewrite_image_grid_srcs(joined, pin)
     if rewritten_joined == joined:
         return blocks
-    per_block = tuple(
-        (index, rewrite_image_grid_srcs(text, pin)) for index, text in blocks
-    )
+    per_block = tuple((index, rewrite_image_grid_srcs(text, pin)) for index, text in blocks)
     if "".join(text for _, text in per_block) != rewritten_joined:
         # A fence spans a block boundary (or a boundary breaks the joined
         # fence): per-block rewrites cannot reproduce what readers project, so
