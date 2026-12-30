@@ -11145,6 +11145,7 @@ def test_real_mp3_waveform_http_writes_and_serves_sidecar(tmp_path, monkeypatch,
     from fastapi.testclient import TestClient
 
     from local_operator.server.app import app
+    from local_operator.server.routes import desktop_sessions as routes
     from local_operator.session.attachments import (
         ATTACHMENTS_DIRNAME,
         AttachmentStore,
@@ -11176,6 +11177,9 @@ def test_real_mp3_waveform_http_writes_and_serves_sidecar(tmp_path, monkeypatch,
     monkeypatch.setattr(
         app.state, "config_manager", SimpleNamespace(config_dir=tmp_path), raising=False
     )
+    # The boot sidebar can independently prewarm this session while the MP3
+    # decodes. Give it an empty listing so any bridge comes from a request.
+    monkeypatch.setattr(routes, "listed_facade_head_ids", lambda root: ())
     pool = DesktopSessions(tmp_path)
     monkeypatch.setattr(app.state, "desktop_sessions", pool, raising=False)
     path = f"/v1/desktop/sessions/0123456789ab/attachments/{digest}/waveform"
@@ -11189,14 +11193,20 @@ def test_real_mp3_waveform_http_writes_and_serves_sidecar(tmp_path, monkeypatch,
         assert payload["version"] == 1 and payload["bars"] == 240
         assert len(payload["peaks"]) == 240 and max(payload["peaks"]) > 0
         assert store.get_peaks(digest) == payload
+        assert pool.bridges == {}, "waveform recovery must not start a session owner"
+        # Lifespan only closes the current pool. Check each pool before close
+        # clears its bridges, and retire the first on the app's event loop.
+        assert client.portal is not None
+        client.portal.call(pool.close)
         # A resumed/cold owner and subsequent requests use the persisted repair.
         # Mutate the already-monkeypatched attribute in place rather than calling
         # monkeypatch.setattr twice on Starlette's State (which stores attributes
         # in _state rather than __dict__, so two setattr calls push two delattr
         # undos and raise KeyError on teardown under pytest 9 + starlette 1.10).
-        app.state.desktop_sessions = DesktopSessions(tmp_path)
+        cold_pool = DesktopSessions(tmp_path)
+        app.state.desktop_sessions = cold_pool
         assert client.get(path, headers={"Authorization": "Bearer token"}).json() == payload
-    assert pool.bridges == {}, "waveform recovery must not start a session owner"
+        assert cold_pool.bridges == {}, "waveform replay must not start a session owner"
 
 
 @pytest.mark.asyncio
