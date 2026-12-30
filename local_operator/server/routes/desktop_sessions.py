@@ -125,9 +125,7 @@ from local_operator.server.utils.desktop_receipts import (
 from local_operator.server.utils.desktop_sessions import (
     ADMISSION_FAILED_FRAME,
     CHILD_PAGE_LIMIT,
-    DESKTOP_MARKER_NAME,
     FAILED_ADMISSION_STATUS,
-    SESSION_ID,
     SUBSCRIBER_COUNT,
     WARM_FACADE_CANDIDATE_LIMIT,
     DesktopSessionBridge,
@@ -5173,37 +5171,7 @@ async def _order_only_snapshot(
     caller falls through to the full peer-source bridge path.
     """
     async with errors(request):
-        if not SESSION_ID.fullmatch(session_id):
-            raise KeyError("Unknown session")
-        resolve_row = False
-        remote_row: Any = None
-        epoch = "order-only"
-        seq = 0
-        cold = True
-        cold_reason: Literal["no-runtime", "owner-silent", "owner-leaving"] | None = "no-runtime"
-        async with pool.lock:
-            draft = pool._draft_for(session_id)
-            bridge = pool.bridges.get(session_id)
-            if bridge is not None and draft is None and bridge.draft is not None:
-                if (
-                    session_id not in pool._materialising
-                    and not (pool.root / "sessions" / session_id / DESKTOP_MARKER_NAME).is_file()
-                ):
-                    raise KeyError("Unknown session")
-            if bridge is not None:
-                pool.assert_admitting()
-                remote_row = bridge.remote_row
-                epoch = bridge.epoch
-                seq = bridge.sequence
-                cold = bridge.remote is None or bridge.remote.is_cold
-                cold_reason = "no-runtime" if cold else None
-            elif draft is not None:
-                pool.assert_admitting()
-            else:
-                resolve_row = True
-        if resolve_row:
-            remote_row = await run_open_meta(request, pool._checkpoint_row, session_id)
-            pool.assert_admitting()
+        remote_row, epoch, seq, cold, cold_reason = await pool.order_only_admission(session_id)
 
         if remote_row is not None:
             if peer_journal_source:

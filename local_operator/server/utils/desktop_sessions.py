@@ -18493,6 +18493,53 @@ class DesktopSessions:
             self.root, session_id, executors=self._executors
         )
 
+    async def order_only_admission(self, session_id: str) -> tuple[
+        SessionRow | None,
+        str,
+        int,
+        bool,
+        Literal["no-runtime", "owner-silent", "owner-leaving"] | None,
+    ]:
+        """Admit a lightweight ``order_only=1`` read without building a bridge.
+
+        Mirrors :meth:`checkpoints`'s door-equivalent admission (malformed/unknown
+        404, lapsed-draft 404, retiring 503, peer placement) while reading a
+        resident bridge's lightweight envelope metadata inside the pool module so
+        route handlers never reach ``pool.bridges`` directly.
+        """
+        if not SESSION_ID.fullmatch(session_id):
+            raise KeyError("Unknown session")
+        resolve_row = False
+        remote_row: SessionRow | None = None
+        epoch = "order-only"
+        seq = 0
+        cold = True
+        cold_reason: Literal["no-runtime", "owner-silent", "owner-leaving"] | None = "no-runtime"
+        async with self.lock:
+            draft = self._draft_for(session_id)
+            bridge = self.bridges.get(session_id)
+            if bridge is not None and draft is None and bridge.draft is not None:
+                if (
+                    session_id not in self._materialising
+                    and not (self.root / "sessions" / session_id / DESKTOP_MARKER_NAME).is_file()
+                ):
+                    raise KeyError("Unknown session")
+            if bridge is not None:
+                self.assert_admitting()
+                remote_row = bridge.remote_row
+                epoch = bridge.epoch
+                seq = bridge.sequence
+                cold = bridge.remote is None or bridge.remote.is_cold
+                cold_reason = "no-runtime" if cold else None
+            elif draft is not None:
+                self.assert_admitting()
+            else:
+                resolve_row = True
+        if resolve_row:
+            remote_row = await run_open_meta(self._executors, self._checkpoint_row, session_id)
+            self.assert_admitting()
+        return remote_row, epoch, seq, cold, cold_reason
+
     #: Short upper bound on resident watch RPCs so a wedged runtime cannot hold
     #: ``bridge.watch_lock`` or stall ``_resident_heartbeat`` across beats.
     _RESIDENT_WATCH_TIMEOUT_S = 2.5
