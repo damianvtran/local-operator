@@ -536,6 +536,11 @@ class UsageCacheStore:
         if wal_aware and not read_only:
             raise ValueError("wal_aware requires read_only=True")
         self._db_path = Path(db_path) if db_path is not None else default_cache_path()
+        # Cache the escaped SQLite read-only URI once (keyed on ``self._db_path``)
+        # so ``_connect_routing_reader`` skips ``Path.absolute().as_uri()`` /
+        # ``urllib.parse.quote`` on every connect.
+        self._ro_uri_path: Path = self._db_path
+        self._ro_uri: str = self._db_path.absolute().as_uri() + "?mode=ro"
         #: Identity of this process in lease rows, so a release only frees a
         #: lease THIS process took.
         self._holder = f"{os.getpid()}:{uuid.uuid4().hex[:8]}"
@@ -843,7 +848,10 @@ class UsageCacheStore:
                 return None
             # Escape ?/#/spaces before appending URI flags. The routing path
             # must not reinterpret a legitimate explicit root as SQLite options.
-            uri = self._db_path.absolute().as_uri() + "?mode=ro"
+            if self._ro_uri_path != self._db_path:
+                self._ro_uri_path = self._db_path
+                self._ro_uri = self._db_path.absolute().as_uri() + "?mode=ro"
+            uri = self._ro_uri
             # This is synchronous optional ranking evidence, not a UI fetch:
             # never inherit the writer/display's multi-second busy allowance.
             # ``check_same_thread``: the AuthStore that owns this reader ranks

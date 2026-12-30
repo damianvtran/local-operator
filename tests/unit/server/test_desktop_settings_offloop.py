@@ -1,12 +1,15 @@
-"""Off-loop guarantees, D18 AuthStore safety, and parallel leak-free ``/v1/models``.
+"""Off-loop guarantees, thread-safe AuthStore reads, and parallel leak-free ``/v1/models``.
 
-Covers Workstream 4b invariants using structural assertions (thread identity,
+Covers off-loop invariants using structural assertions (thread identity,
 ``threading.Barrier`` concurrency proof, controller close counts, cache hit
 counts, and negative controls — no brittle wall-clock ceilings):
 
-1. D18 regression: ``AuthStore`` SQLite reads execute strictly on the event
-   loop while heavy disk/JSON catalogue assembly runs on the interactive
-   worker pool, with exact ``connected`` flags and stat-validated caching.
+1. Off-loop ``desktop_catalogues.py``: ``AuthStore`` uses
+   ``_SerializedConnection`` (``check_same_thread=False`` + ``RLock``), so both
+   ``AuthStore`` SQLite reads and disk/JSON catalogue assembly execute together
+   on the interactive worker pool (preventing ``auth.db`` contention from
+   stalling ``MainThread``) while preserving exact ``connected`` flags (no D18
+   ``ProgrammingError`` degradation) and stat-validated caching.
 2. Off-loop sync I/O in ``settings.py``, ``config.py``, ``desktop_preferences.py``
    (stat-cached, creates nothing on read), ``capabilities.py``, and
    ``command-entities`` (model/team/agent).
@@ -18,7 +21,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import sqlite3
 import threading
 import time
 from pathlib import Path
@@ -136,14 +138,14 @@ async def offloop_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 
 # ---------------------------------------------------------------------------
-# 1. D18-Safe Off-Loop desktop_catalogues.py
+# 1. Off-Loop desktop_catalogues.py (AuthStore + Catalogue Assembly)
 # ---------------------------------------------------------------------------
 
 
-async def test_desktop_models_d18_authstore_stays_on_loop_while_catalogue_builds_offloop(
+async def test_desktop_models_authstore_and_catalogue_build_offloop_without_d18_degradation(
     offloop_app, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Real AuthStore reads stay on the event loop; disk/JSON assembly runs on interactive pool."""
+    """Real AuthStore reads and disk/JSON assembly both run off-loop on ``lop-io-fast``."""
     client, app, root = offloop_app
     loop_thread = threading.get_ident()
 
@@ -152,25 +154,30 @@ async def test_desktop_models_d18_authstore_stays_on_loop_while_catalogue_builds
         await client.put("/v1/auth/providers/deepseek/key", json={"value": "sk-synthetic-not-real"})
     ).status_code == 200
 
-    # Enforce strict D18 thread affinity on desktop_catalogues reads: if ANY
-    # worker thread calls AuthStore.list_credentials, raise the exact
-    # sqlite3.ProgrammingError that triggered the D18 "everything is connected"
-    # defect.
+    # Record which thread executes AuthStore.list_credentials: AuthStore uses
+    # _SerializedConnection (check_same_thread=False + RLock), so worker-thread
+    # reads must succeed with exact connected flags (never D18 degradation) and
+    # never touch MainThread.
     real_list_credentials = AuthStore.list_credentials
-    auth_threads: list[int] = []
+    auth_threads: list[tuple[int, str]] = []
 
-    def loop_only_list_credentials(self, *args: Any, **kwargs: Any):
-        tid = threading.get_ident()
-        auth_threads.append(tid)
-        if tid != loop_thread:
-            raise sqlite3.ProgrammingError(
-                "SQLite objects created in a thread can only be used in that same thread."
-            )
+    def spy_list_credentials(self, *args: Any, **kwargs: Any):
+        auth_threads.append((threading.get_ident(), threading.current_thread().name))
         return real_list_credentials(self, *args, **kwargs)
 
-    monkeypatch.setattr(AuthStore, "list_credentials", loop_only_list_credentials)
+    monkeypatch.setattr(AuthStore, "list_credentials", spy_list_credentials)
 
-    # Record which thread executes disk/JSON catalogue assembly.
+    # Record which thread executes _read_auth_catalogue_state and disk/JSON
+    # catalogue assembly — both must share one off-loop lop-io-fast hop.
+    read_auth_threads: list[tuple[int, str]] = []
+    real_read_auth = desktop_catalogues._read_auth_catalogue_state
+
+    def spy_read_auth(controller: Any):
+        read_auth_threads.append((threading.get_ident(), threading.current_thread().name))
+        return real_read_auth(controller)
+
+    monkeypatch.setattr(desktop_catalogues, "_read_auth_catalogue_state", spy_read_auth)
+
     assembly_threads: list[tuple[int, str]] = []
     real_assemble = desktop_catalogues._assemble_initial_catalogue_offloop
 
@@ -195,16 +202,20 @@ async def test_desktop_models_d18_authstore_stays_on_loop_while_catalogue_builds
     assert connected_remote == {"deepseek"}, connected_remote
     assert any(not row["connected"] for row in result["models"])
 
-    # AuthStore ran strictly on the event loop; assembly ran on lop-io-fast worker.
-    assert auth_threads and all(tid == loop_thread for tid in auth_threads)
+    # Both AuthStore reads and catalogue assembly ran off MainThread on one lop-io-fast hop.
+    assert auth_threads
+    assert all(tid != loop_thread and name.startswith("lop-io-fast") for tid, name in auth_threads)
+    assert len(read_auth_threads) == 1
     assert len(assembly_threads) == 1
+    assert read_auth_threads[0] == assembly_threads[0]
     assert assembly_threads[0][0] != loop_thread
     assert assembly_threads[0][1].startswith("lop-io-fast")
 
-    # Verify sibling `/command-entities?command=model` obeys the exact same D18 split.
+    # Verify sibling `/command-entities?command=model` obeys the exact same off-loop invariant.
     ws = root / "workspace"
     ws.mkdir(parents=True, exist_ok=True)
     session_id = await app.state.desktop_sessions.create(str(ws))
+    auth_calls_before = len(auth_threads)
     ent_resp = await client.get(
         f"/v1/desktop/sessions/{session_id}/command-entities", params={"command": "model"}
     )
@@ -218,8 +229,14 @@ async def test_desktop_models_d18_authstore_stays_on_loop_while_catalogue_builds
         not in {"ollama", "lmstudio", "vllm", "llamacpp", "openai-compatible", "test", "mock"}
     }
     assert ent_connected_remote == {"deepseek"}
+    ent_auth_threads = auth_threads[auth_calls_before:]
+    assert ent_auth_threads
+    assert all(tid != loop_thread for tid, _ in ent_auth_threads), ent_auth_threads
+    assert len(read_auth_threads) == 2
     assert len(assembly_threads) == 2
+    assert read_auth_threads[1] == assembly_threads[1]
     assert assembly_threads[1][0] != loop_thread
+    assert assembly_threads[1][1].startswith("lop-io-fast")
 
 
 async def test_desktop_models_stat_caches_discovery_json_and_invalidates_on_edit(

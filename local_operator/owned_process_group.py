@@ -39,6 +39,7 @@ from __future__ import annotations
 import copy
 import ctypes
 import errno
+import logging
 import math
 import os
 import signal
@@ -2141,3 +2142,100 @@ class OwnedGroup:
             anchor=result.anchor,
         )
         return self.last
+
+
+#: Environment variable controlling the POSIX nice offset applied to agent tool
+#: child process groups. Unset defaults to ``DEFAULT_TOOL_NICE`` (+5) so heavy
+#: agent tool workloads (compilers, test runners, bundlers) yield CPU gently to
+#: ``lop serve`` and interactive UI without starving. Explicit ``0``, ``off``,
+#: ``false``, ``no``, or empty string disables renicing.
+TOOL_NICE_ENV = "LOCAL_OPERATOR_TOOL_NICE"
+DEFAULT_TOOL_NICE = 5
+MAX_TOOL_NICE = 19
+_TOOL_NICE_DISABLED = frozenset({"", "0", "off", "false", "no"})
+_logger = logging.getLogger(__name__)
+
+
+def tool_nice_value() -> int:
+    """Resolve the POSIX nice value for agent tool subprocess groups.
+
+    Reads ``LOCAL_OPERATOR_TOOL_NICE``:
+    - unset -> ``DEFAULT_TOOL_NICE`` (``5``)
+    - ``""``, ``"0"``, ``"off"``, ``"false"``, ``"no"`` (case-insensitive) -> ``0`` (disabled)
+    - integer -> clamped to ``0..19``
+    - unparseable string -> falls back to ``DEFAULT_TOOL_NICE`` (``5``) with a debug log
+    """
+    raw = os.environ.get(TOOL_NICE_ENV)
+    if raw is None:
+        return DEFAULT_TOOL_NICE
+    token = raw.strip().lower()
+    if token in _TOOL_NICE_DISABLED:
+        return 0
+    try:
+        value = int(token)
+    except ValueError:
+        _logger.debug(
+            "Invalid %s=%r; falling back to default nice %d",
+            TOOL_NICE_ENV,
+            raw,
+            DEFAULT_TOOL_NICE,
+        )
+        return DEFAULT_TOOL_NICE
+    return max(0, min(MAX_TOOL_NICE, value))
+
+
+def apply_tool_nice(pid: int) -> bool:
+    """Gently lower scheduling priority of a detached tool subprocess group.
+
+    Called from the parent immediately after spawning a tool child with
+    ``start_new_session=True`` (so ``PGID == pid``). Applying nice from the
+    parent via ``os.setpriority`` avoids ``preexec_fn``, which is unsafe in
+    multi-threaded Python and disables ``posix_spawn``.
+
+    Targets ``PRIO_PGRP`` first so the leader and any already-forked members in
+    its group receive the priority (inherited by all subsequent descendants),
+    with a ``PRIO_PROCESS`` fallback if ``PRIO_PGRP`` fails with ``ESRCH`` or
+    ``EPERM`` while the child is transitioning process groups. Never raises;
+    returns ``True`` when priority was applied and ``False`` when disabled,
+    unsupported, excluded (``<= 1``, self, or own process group), or denied by
+    the kernel/sandbox.
+    """
+    if os.name != "posix":
+        return False
+    nice = tool_nice_value()
+    if nice <= 0:
+        return False
+    # Never pass 0 (which means the calling process/group to setpriority),
+    # negative values, pid 1, this process, or our own process group.
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
+        return False
+    if pid == os.getpid():
+        return False
+    getpgrp = getattr(os, "getpgrp", None)
+    if getpgrp is not None:
+        try:
+            if pid == getpgrp():
+                return False
+        except OSError:
+            pass
+    setpriority = getattr(os, "setpriority", None)
+    prio_pgrp = getattr(os, "PRIO_PGRP", None)
+    if setpriority is None or prio_pgrp is None:
+        return False
+    try:
+        setpriority(prio_pgrp, pid, nice)
+        return True
+    except OSError as exc:
+        if not isinstance(exc, (ProcessLookupError, PermissionError)) and exc.errno not in (
+            errno.ESRCH,
+            errno.EPERM,
+        ):
+            return False
+    prio_process = getattr(os, "PRIO_PROCESS", None)
+    if prio_process is None:
+        return False
+    try:
+        setpriority(prio_process, pid, nice)
+        return True
+    except OSError:
+        return False

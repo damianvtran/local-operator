@@ -516,3 +516,120 @@ def test_a_watch_constructor_failure_falls_back_and_keeps_the_worker(tmp_path, m
     warnings = [r for r in caplog.records if "journal watch stopped" in r.getMessage()]
     assert len(warnings) == 1
     assert warnings[0].exc_info is not None  # a non-OSError keeps its traceback
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS kqueue watch is Darwin-only")
+def test_macos_kqueue_watch_tracks_sessions_ignores_scratchpad_and_leaks_zero_fds(
+    tmp_path: Path,
+) -> None:
+    """Real macOS ``MacSessionWatch`` replaces recursive watchdog with zero scratchpad wakes."""
+    import shutil
+
+    sessions = _deep_sessions(tmp_path)
+    fds_before = len(os.listdir("/dev/fd"))
+    seen: list[str] = []
+    index, dirty = _indexer(tmp_path)
+
+    def _record(sid: str) -> None:
+        dirty.append(sid)
+        seen.append(sid)
+
+    index._mark_dirty = _record  # type: ignore[method-assign]
+    # Note: autouse ``_no_recursive_watchdog`` is active; passing proves watchdog is NOT used.
+    index._start_observer()
+    watch = index._observer
+    try:
+        assert isinstance(watch, session_watch.MacSessionWatch)
+        assert index.observer_failed is False
+        assert watch.watch_count() == 1 + len(SESSIONS)
+        assert watch.fd_count() <= 1 + 2 * session_watch.MAC_MAX_HOT_SESSIONS
+
+        # 1. Create a new session dir -> detected promptly.
+        late = "dddddddddddd"
+        late_dir = sessions / late
+        late_dir.mkdir()
+        assert _until(lambda: late in seen, timeout=2.0)
+
+        # 2. Create & append ``transcript.jsonl`` -> detected promptly.
+        _drain_until_quiet(seen, quiet=0.15)
+        (late_dir / "transcript.jsonl").write_text('{"id":"1"}\n', encoding="utf-8")
+        assert _until(lambda: late in seen, timeout=2.0)
+        _drain_until_quiet(seen, quiet=0.15)
+        with (late_dir / "transcript.jsonl").open("a", encoding="utf-8") as fh:
+            fh.write('{"id":"2"}\n')
+        assert _until(lambda: late in seen, timeout=2.0)
+
+        # 3. Atomic replace of ``subagent-roster.v1.json`` -> detected promptly.
+        _drain_until_quiet(seen, quiet=0.15)
+        tmp_roster = late_dir / ".subagent-roster.v1.json.tmp"
+        tmp_roster.write_text('{"children": []}', encoding="utf-8")
+        os.replace(tmp_roster, late_dir / "subagent-roster.v1.json")
+        assert _until(lambda: late in seen, timeout=2.0)
+
+        # 4. Write + rename directories inside ``scratchpad/**`` -> ZERO events!
+        _drain_until_quiet(seen, quiet=0.15)
+        owner = SESSIONS[0]
+        pad_rig = sessions / owner / "scratchpad" / "rig0"
+        (pad_rig / "evidence" / "deep.txt").write_text("noise", encoding="utf-8")
+        moved_dir = sessions / owner / "scratchpad" / "rig0-moved"
+        pad_rig.rename(moved_dir)
+        (moved_dir / "new.txt").write_text("more noise", encoding="utf-8")
+        time.sleep(0.25)
+        assert seen == [], f"scratchpad writes/moves must never fire events: {seen!r}"
+
+        # 5. Deleting a session directory -> detected promptly.
+        shutil.rmtree(late_dir)
+        assert _until(lambda: late in seen, timeout=2.0)
+    finally:
+        index._stop_observer()
+
+    assert watch.watch_count() == 0
+    assert watch.fd_count() == 0
+    assert len(os.listdir("/dev/fd")) == fds_before, "MacSessionWatch leaked file descriptors"
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS kqueue watch is Darwin-only")
+def test_macos_kqueue_watch_bounds_hot_lru_and_catches_cold_session_on_sweep(
+    tmp_path: Path,
+) -> None:
+    """Hot LRU stays capped (<= 64 sessions / <= 129 FDs); cold edits land on shallow sweep."""
+    sessions = tmp_path / "sessions"
+    sessions.mkdir()
+    names = [f"{i:012x}" for i in range(70)]
+    base_time = time.time() - 1000.0
+    for idx, sid in enumerate(names):
+        sdir = sessions / sid
+        sdir.mkdir()
+        tx = sdir / "transcript.jsonl"
+        tx.write_text('{"id":"init"}\n', encoding="utf-8")
+        os.utime(sdir, (base_time + idx, base_time + idx))
+
+    fds_before = len(os.listdir("/dev/fd"))
+    seen: list[str] = []
+    # 1. Default 64-session bound with 70 sessions on disk.
+    watch_default = session_watch.MacSessionWatch(sessions, seen.append, sweep_interval_s=0.15)
+    watch_default.start()
+    try:
+        assert watch_default.watch_count() == 1 + session_watch.MAC_MAX_HOT_SESSIONS
+        assert watch_default.fd_count() <= 1 + 2 * session_watch.MAC_MAX_HOT_SESSIONS
+        # Oldest session (index 0) is cold (outside the 64-hot LRU).
+        cold_sid = names[0]
+        assert (sessions / cold_sid) not in watch_default.watched_paths()
+        # Creating a 71st session evicts the oldest hot session instead of growing FDs.
+        extra_sid = "ffffffffffff"
+        (sessions / extra_sid).mkdir()
+        assert _until(lambda: extra_sid in seen, timeout=2.0)
+        assert watch_default.watch_count() == 1 + session_watch.MAC_MAX_HOT_SESSIONS
+        assert watch_default.fd_count() <= 1 + 2 * session_watch.MAC_MAX_HOT_SESSIONS
+
+        # Editing the cold session's transcript is caught by the shallow sweep (and promoted).
+        seen.clear()
+        with (sessions / cold_sid / "transcript.jsonl").open("a", encoding="utf-8") as fh:
+            fh.write('{"id":"cold-append"}\n')
+        assert _until(lambda: cold_sid in seen, timeout=2.0)
+        assert (sessions / cold_sid) in watch_default.watched_paths()
+    finally:
+        watch_default.stop()
+
+    assert watch_default.fd_count() == 0
+    assert len(os.listdir("/dev/fd")) == fds_before, "MacSessionWatch leaked FDs after LRU eviction"

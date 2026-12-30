@@ -60,6 +60,7 @@ from local_operator.server.models.desktop_session_files import (
 from local_operator.server.models.schemas import CRUDResponse
 from local_operator.server.routes.desktop_sessions import errors, host, reply
 from local_operator.server.utils import remote_session_files
+from local_operator.server.utils.executors import run_background
 from local_operator.session import compression, user_attachments
 from local_operator.session_files import ledger, service
 from local_operator.session_files.family import family_for
@@ -106,7 +107,13 @@ async def _family(
     return await family_for(config_dir, session_id, directory, scope=scope, budget_s=budget_s)
 
 
-def _kick(config_dir: Path, session_id: str, scope: str, family: service.Family) -> None:
+def _kick(
+    config_dir: Path,
+    session_id: str,
+    scope: str,
+    family: service.Family,
+    executors: Any = None,
+) -> None:
     """Finish a ``building`` scan in the background, once per (session, scope)."""
     key = (str(config_dir), session_id, scope)
     running = _IN_FLIGHT.get(key)
@@ -115,7 +122,8 @@ def _kick(config_dir: Path, session_id: str, scope: str, family: service.Family)
 
     async def _run() -> None:
         try:
-            await asyncio.to_thread(
+            await run_background(
+                executors,
                 service.complete_in_background,
                 config_dir,
                 family,
@@ -240,7 +248,7 @@ async def list_session_files(
             _wd.session_files_bad_cursor().envelope(code="session_files_bad_cursor"),
         ) from None
     if answer["state"] == "building":
-        _kick(config_dir, session_id, query.scope, family)
+        _kick(config_dir, session_id, query.scope, family, request.app)
     return reply(answer)
 
 
@@ -324,7 +332,8 @@ async def list_user_attachments(session_id: SessionID, request: Request):
     if directory is None:
         return reply(UserAttachmentsListing())
     try:
-        listing = await asyncio.to_thread(
+        listing = await run_background(
+            request.app,
             user_attachments.list_user_attachments,
             directory,
             deny=service.make_deny(_config_dir(request)),

@@ -835,3 +835,58 @@ async def test_first_http_cwd_and_real_registry_readers_run_off_loop(api, monkey
         assert registry_threads and all(thread != loop_thread for thread in registry_threads)
     else:
         assert registry_threads == [], "desktop marker does not need runtime fallback"
+
+
+async def test_session_files_kick_and_user_attachments_dispatch_on_background_executor(
+    api, monkeypatch
+) -> None:
+    """``_kick`` (``complete_in_background``) and ``list_user_attachments`` use ``lop-io-bg``."""
+    import asyncio
+
+    from local_operator.server.utils.executors import ServerExecutors
+
+    client, app, root = api
+    directory = _session(root)
+    write_journal(directory, [assistant("ordinary", 1, [])])
+
+    executors = ServerExecutors(interactive_workers=1, background_workers=2)
+    app.state.executors = executors
+    try:
+        bg_threads: list[str] = []
+        attach_threads: list[str] = []
+
+        def spy_bg(*args, **kwargs):
+            bg_threads.append(threading.current_thread().name)
+
+        real_attach = desktop_session_files.user_attachments.list_user_attachments
+
+        def spy_attach(*args, **kwargs):
+            attach_threads.append(threading.current_thread().name)
+            return real_attach(*args, **kwargs)
+
+        monkeypatch.setattr(desktop_session_files.service, "complete_in_background", spy_bg)
+        monkeypatch.setattr(
+            desktop_session_files.user_attachments, "list_user_attachments", spy_attach
+        )
+
+        # 1. _kick dispatches complete_in_background onto executors.background (lop-io-bg).
+        family = desktop_session_files.service.Family(
+            session_id=SESSION,
+            session_dir=directory,
+        )
+        desktop_session_files._kick(root, SESSION, "family", family, app)
+        key = (str(root), SESSION, "family")
+        task = desktop_session_files._IN_FLIGHT.get(key)
+        assert task is not None
+        await asyncio.wait_for(task, timeout=5.0)
+        assert bg_threads and all(t.startswith("lop-io-bg") for t in bg_threads), bg_threads
+
+        # 2. GET .../user-attachments dispatches list_user_attachments onto lop-io-bg.
+        resp = await client.get(f"/v1/desktop/sessions/{SESSION}/user-attachments")
+        assert resp.status_code == 200, resp.text
+        assert attach_threads and all(
+            t.startswith("lop-io-bg") for t in attach_threads
+        ), attach_threads
+    finally:
+        app.state.executors = None
+        executors.shutdown(wait=True)

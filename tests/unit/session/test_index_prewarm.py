@@ -1190,3 +1190,83 @@ def test_the_replay_selection_skips_cached_entries_before_spending_its_limit(tmp
         assert prewarm.sessions_needing_replay(root, limit=1) == ["older"]
     finally:
         replay_cache.replay_cache().clear()
+
+
+@pytest.mark.asyncio
+async def test_start_session_warm_and_index_prewarm_dispatch_onto_background_executor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Passing ``executors`` routes ``start_session_warm`` and ``start_index_prewarm``
+    onto ``lop-io-bg`` rather than spilling onto ``lop-io-default``."""
+    import threading
+
+    from local_operator.server.utils.executors import ServerExecutors
+    from local_operator.session import index_read_model
+    from local_operator.session import transcript_index as ti
+
+    monkeypatch.setattr(index_read_model, "schedule_materialize", lambda *_a, **_kw: None)
+
+    root = tmp_path
+    journal(root, "s1", mtime=1_000.0)
+    journal(root, "s2", mtime=2_000.0)
+
+    refresh_threads: list[str] = []
+    anchor_threads: list[str] = []
+    select_threads: list[str] = []
+
+    real_refresh = ti.refresh_index
+    real_anchor = prewarm.write_tail_anchor
+    real_select = prewarm.sessions_needing_warm
+
+    def spy_refresh(cfg, sid):
+        refresh_threads.append(threading.current_thread().name)
+        return real_refresh(cfg, sid)
+
+    def spy_anchor(cfg, sid):
+        anchor_threads.append(threading.current_thread().name)
+        return real_anchor(cfg, sid)
+
+    def spy_select(cfg, **kwargs):
+        select_threads.append(threading.current_thread().name)
+        return real_select(cfg, **kwargs)
+
+    monkeypatch.setattr(ti, "refresh_index", spy_refresh)
+    monkeypatch.setattr(prewarm, "write_tail_anchor", spy_anchor)
+    monkeypatch.setattr(prewarm, "sessions_needing_warm", spy_select)
+    monkeypatch.setattr(prewarm, "warm_model_metadata", lambda *_a, **_kw: asyncio.sleep(0, 0))
+    monkeypatch.setattr(prewarm, "warm_replay_cache", lambda *_a, **_kw: asyncio.sleep(0, 0))
+
+    executors = ServerExecutors(interactive_workers=1, background_workers=2)
+    try:
+        assert prewarm.start_session_warm(root, "s1", executors=executors) is True
+        in_flight = ti.in_flight_refresh(root, "s1")
+        if in_flight is not None:
+            await asyncio.wait_for(in_flight, timeout=10.0)
+        for pending in list(prewarm._TASKS):
+            await asyncio.wait_for(pending, timeout=10.0)
+
+        assert refresh_threads and all(
+            t.startswith("lop-io-bg") for t in refresh_threads
+        ), refresh_threads
+        assert anchor_threads and all(
+            t.startswith("lop-io-bg") for t in anchor_threads
+        ), anchor_threads
+        assert ti._REFRESH_EXECUTORS.get() is None
+
+        refresh_threads.clear()
+        anchor_threads.clear()
+        task = prewarm.start_index_prewarm(root, executors=executors)
+        assert task is not None
+        await asyncio.wait_for(task, timeout=10.0)
+        assert select_threads and all(
+            t.startswith("lop-io-bg") for t in select_threads
+        ), select_threads
+        assert refresh_threads and all(
+            t.startswith("lop-io-bg") for t in refresh_threads
+        ), refresh_threads
+        assert anchor_threads and all(
+            t.startswith("lop-io-bg") for t in anchor_threads
+        ), anchor_threads
+    finally:
+        await prewarm.cancel_prewarm()
+        executors.shutdown(wait=True)

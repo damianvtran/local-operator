@@ -781,3 +781,73 @@ def test_grandchild_family_member_materialises_to_the_url_sessions_scratchpad(wo
     assert (
         Path(receipt["path"]).parent == (world.session_dir / "scratchpad" / "generated").resolve()
     )
+
+
+def test_make_deny_uses_at_most_one_realpath_per_unique_path_and_blocks_symlinks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``make_deny`` calls ``realpath`` <=1x per unique path, 0x on memo hit, and blocks links."""
+    config = tmp_path / ".local-operator"
+    pad = config / "sessions" / "a1b2c3d4e5f6" / "scratchpad"
+    pad.mkdir(parents=True)
+    monkeypatch.setenv("LOCAL_OPERATOR_CONFIG_DIR", str(config))
+    monkeypatch.delenv("LOCAL_OPERATOR_SCRATCHPAD", raising=False)
+
+    normal = tmp_path / "work" / "report.md"
+    normal.parent.mkdir(parents=True)
+    normal.write_text("ok", encoding="utf-8")
+    pad_ok = pad / "chart.png"
+    pad_ok.write_bytes(b"png")
+    pad_env = pad / ".env"
+    pad_env.write_text("SECRET=1", encoding="utf-8")
+
+    # Symlinks targeting sensitive files must still be denied!
+    secret_env = tmp_path / "work" / ".env"
+    secret_env.write_text("API_KEY=1", encoding="utf-8")
+    link_to_env = tmp_path / "work" / "harmless.txt"
+    link_to_env.symlink_to(secret_env)
+
+    master_key = config / "master.key"
+    master_key.write_text("key-bytes", encoding="utf-8")
+    link_to_master = pad / "report.txt"
+    link_to_master.symlink_to(master_key)
+
+    memo: dict[str, bool] = {}
+    deny = service.make_deny(config, memo=memo)
+    # Prime roots once, then count realpath calls per deny() invocation.
+    assert deny(str(normal)) is False
+
+    real_realpath = os.path.realpath
+    calls: list[str] = []
+
+    def counting_realpath(p: Any) -> str:
+        calls.append(os.fspath(p))
+        return real_realpath(p)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os.path, "realpath", counting_realpath)
+
+        # 1. Memo hit: ZERO realpath syscalls!
+        assert deny(str(normal)) is False
+        assert calls == []
+
+        # 2. Fresh normal scratchpad path: EXACTLY 1 realpath syscall, allowed.
+        assert deny(str(pad_ok)) is False
+        assert len(calls) == 1
+        assert deny(str(pad_ok)) is False
+        assert len(calls) == 1
+
+        # 3. Written sensitive filename inside scratchpad: 0 realpaths, denied immediately.
+        calls.clear()
+        assert deny(str(pad_env)) is True
+        assert calls == []
+
+        # 4. Symlink to .env: 1 realpath, DENIED.
+        calls.clear()
+        assert deny(str(link_to_env)) is True
+        assert len(calls) == 1
+
+        # 5. Scratchpad symlink to config/master.key: 1 realpath, DENIED.
+        calls.clear()
+        assert deny(str(link_to_master)) is True
+        assert len(calls) == 1

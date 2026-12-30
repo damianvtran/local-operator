@@ -448,3 +448,32 @@ def test_audio_settlement_custom_row_uses_existing_artifact_index():
         ]
     )
     assert list(scan.records) == [f"a:{DIGEST}"]
+
+
+def test_file_scan_cooperative_yield_and_allowed_path_cache() -> None:
+    """``FileScan.feed`` yields every stride and caches both allowed and denied paths."""
+    from local_operator.session_files import scan as scan_mod
+
+    yields: list[int] = []
+    deny_calls: list[str] = []
+
+    def counting_deny(path: str) -> bool:
+        deny_calls.append(path)
+        return path.endswith(".env")
+
+    scanner = scan_mod.FileScan(cwd="/work", home="/home/u", deny=counting_deny)
+    token = scan_mod.COOPERATIVE_YIELD.set(lambda: yields.append(scanner.rows))
+    try:
+        filler = b'{"id":"x","ts":1,"type":"message","payload":{"role":"assistant","content":[]}}'
+        for i in range(2500):
+            scanner.feed(i, filler)
+    finally:
+        scan_mod.COOPERATIVE_YIELD.reset(token)
+
+    assert yields == [1000, 2000]
+    # Both allowed and denied paths are memoised per FileScan instance.
+    assert scanner._denied_path("/work/a.txt") is False
+    assert scanner._denied_path("/work/a.txt") is False
+    assert scanner._denied_path("/work/.env") is True
+    assert scanner._denied_path("/work/.env") is True
+    assert deny_calls == ["/work/a.txt", "/work/.env"]

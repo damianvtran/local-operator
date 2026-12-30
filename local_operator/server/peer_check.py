@@ -466,6 +466,8 @@ _OFF_FADDR = 296
 _OFF_LADDR = 312
 _SOCKINFO_TCP = 2
 _INI_IPV4 = 0x1
+_STRUCT_KIND = struct.Struct("<i")
+_STRUCT_PORT = struct.Struct("<I")
 # Large enough for Electron main + renderers + CLI + TUI + ~25 active session
 # processes so routine loopback clients do not evict each other out of the fast
 # hint lane into full-process scans.
@@ -481,10 +483,10 @@ _HINT_LRU_SIZE = 64
 HINTS_STORE_FILENAME = "peer-check-hints.json"
 
 
-def _mac_addr(raw: bytes, offset: int, vflag: int) -> Address:
+def _mac_addr(raw: bytes | memoryview, offset: int, vflag: int) -> Address:
     if vflag & _INI_IPV4:
-        return ipaddress.IPv4Address(raw[offset + 12 : offset + 16])
-    addr = ipaddress.IPv6Address(raw[offset : offset + 16])
+        return ipaddress.IPv4Address(bytes(raw[offset + 12 : offset + 16]))
+    addr = ipaddress.IPv6Address(bytes(raw[offset : offset + 16]))
     return addr.ipv4_mapped or addr
 
 
@@ -544,12 +546,14 @@ class MacLibprocLookup:
                 with self._store_lock:
                     _save_hint_pids(hints_store, self._uid, loaded)
 
-    def _buffers(self) -> tuple[Any, Any]:
+    def _buffers(self) -> tuple[Any, Any, memoryview]:
         bufs = getattr(self._local, "bufs", None)
         if bufs is None:
+            sbuf = ctypes.create_string_buffer(_SOCKET_FDINFO_SIZE)
             bufs = (
                 (ctypes.c_uint32 * 2 * 1024)(),
-                ctypes.create_string_buffer(_SOCKET_FDINFO_SIZE),
+                sbuf,
+                memoryview(sbuf).cast("B"),
             )
             self._local.bufs = bufs
         return bufs
@@ -580,7 +584,7 @@ class MacLibprocLookup:
         measured ~2-3 ms of a ~10 ms full scan at load average 92).
         """
         self._local.last_pid_dead = False
-        fds, sbuf = self._buffers()
+        fds, sbuf, sbuf_view = self._buffers()
         while True:
             # Clear errno first: a live process with zero open descriptors
             # returns got == 0 with errno == 0 and must NOT be treated as dead.
@@ -593,7 +597,9 @@ class MacLibprocLookup:
             if got < ctypes.sizeof(fds):
                 break
             fds = (ctypes.c_uint32 * 2 * (len(fds) * 2))()  # table full: grow, re-read
-            self._local.bufs = (fds, sbuf)
+            self._local.bufs = (fds, sbuf, sbuf_view)
+        unpack_kind = _STRUCT_KIND.unpack_from
+        unpack_port = _STRUCT_PORT.unpack_from
         for k in range(got // 8):
             if tick is not None and k % _FD_TICK_STRIDE == 0:
                 tick()
@@ -605,17 +611,16 @@ class MacLibprocLookup:
                 < _SOCKET_FDINFO_SIZE
             ):
                 continue
-            raw = sbuf.raw
-            if struct.unpack_from("<i", raw, _OFF_KIND)[0] != _SOCKINFO_TCP:
+            if unpack_kind(sbuf_view, _OFF_KIND)[0] != _SOCKINFO_TCP:
                 continue
-            lport = socket.ntohs(struct.unpack_from("<I", raw, _OFF_LPORT)[0] & 0xFFFF)
-            fport = socket.ntohs(struct.unpack_from("<I", raw, _OFF_FPORT)[0] & 0xFFFF)
+            lport = socket.ntohs(unpack_port(sbuf_view, _OFF_LPORT)[0] & 0xFFFF)
+            fport = socket.ntohs(unpack_port(sbuf_view, _OFF_FPORT)[0] & 0xFFFF)
             if (lport, fport) not in ports:
                 continue
-            vflag = raw[_OFF_VFLAG]
+            vflag = sbuf_view[_OFF_VFLAG]
             yield (
-                (_mac_addr(raw, _OFF_LADDR, vflag), lport),
-                (_mac_addr(raw, _OFF_FADDR, vflag), fport),
+                (_mac_addr(sbuf_view, _OFF_LADDR, vflag), lport),
+                (_mac_addr(sbuf_view, _OFF_FADDR, vflag), fport),
             )
 
     def _pid_owns(
@@ -1147,13 +1152,21 @@ class PeerGate:
     ) -> tuple[concurrent.futures.ThreadPoolExecutor, concurrent.futures.ThreadPoolExecutor]:
         with self._executor_lock:
             if self._executor is None or self._hint_executor is None:
+                from local_operator.server.serve_qos import prioritize_worker_thread
+
                 # Dedicated, so a connection flood cannot starve the app's own
-                # default executor (design "Thread pool pressure").
+                # default executor (design "Thread pool pressure"). Promoted to
+                # user-initiated QoS in ``lop serve`` so admission checks do
+                # not invert GIL priority behind batch workloads on macOS.
                 self._executor = concurrent.futures.ThreadPoolExecutor(
-                    max_workers=2, thread_name_prefix="peer-uid-check"
+                    max_workers=2,
+                    thread_name_prefix="peer-uid-check",
+                    initializer=prioritize_worker_thread,
                 )
                 self._hint_executor = concurrent.futures.ThreadPoolExecutor(
-                    max_workers=1, thread_name_prefix="peer-uid-hint"
+                    max_workers=1,
+                    thread_name_prefix="peer-uid-hint",
+                    initializer=prioritize_worker_thread,
                 )
             return self._executor, self._hint_executor
 

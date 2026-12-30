@@ -19,6 +19,7 @@ import sys
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from local_operator import owned_process_group
 from local_operator.harness.jobs import BashScopeReceipt
 
 # Run the already-loaded literal, not a script found via the project, PATH,
@@ -79,7 +80,7 @@ class Lease:
             if options.get("start_new_session") is not True or not os.path.isabs(sys.executable):
                 raise OSError("scoped bash needs an isolated interpreter and a new session")
             fd = self._child.fileno()
-            return await asyncio.create_subprocess_exec(
+            proc = await asyncio.create_subprocess_exec(
                 sys.executable,
                 "-I",
                 "-S",
@@ -93,6 +94,12 @@ class Lease:
                 stderr=asyncio.subprocess.PIPE,
                 **{**options, "pass_fds": (*options.get("pass_fds", ()), fd)},
             )
+        # Apply gentle nice to the keeper's session/process group before
+        # ``launch()`` spawns the payload so the payload and all its
+        # descendants inherit it without touching ``preexec_fn``.
+        if proc.returncode is None:
+            owned_process_group.apply_tool_nice(proc.pid)
+        return proc
 
     async def launch(
         self, argv: Sequence[str], env: Mapping[str, str], lease_fds: tuple[int, ...]

@@ -93,7 +93,9 @@ from local_operator.session.tail_anchor import (
 )
 from local_operator.session.transcript import TRANSCRIPT_FILENAME
 from local_operator.session.transcript_index import (
+    _REFRESH_EXECUTORS,
     _read_resume_head,
+    _run_off_loop,
     _sig_matches,
     companion_first,
     probe_index,
@@ -103,6 +105,12 @@ from local_operator.session.transcript_index import (
 #: Unpatched reference so :func:`sessions_needing_warm` uses the cheap head-only
 #: check in production while still honouring tests that monkeypatch ``probe_index``.
 _DEFAULT_PROBE_INDEX = probe_index
+
+
+async def _run_bg(executors: Any, fn: Callable[..., _T], *args: Any, **kwargs: Any) -> _T:
+    """Run one prewarm disk/parse probe on ``executors.background`` (fallback: ``to_thread``)."""
+    return await _run_off_loop(executors, ("background",), fn, *args, **kwargs)
+
 
 if TYPE_CHECKING:
     # The return annotation of ``_cold_replay_key`` names it, so it must be BOUND for
@@ -417,7 +425,7 @@ def _cold_replay_key(directory: Path) -> "ReplayKey | None":
     )
 
 
-def start_session_warm(root: str | Path, session_id: str) -> bool:
+def start_session_warm(root: str | Path, session_id: str, *, executors: Any = None) -> bool:
     """Warm ONE session's index now — the per-session path — and return at once.
 
     WHY IT EXISTS. The queue above covers the newest journals once, at core start. A
@@ -442,6 +450,7 @@ def start_session_warm(root: str | Path, session_id: str) -> bool:
     if reason is not None:
         logger.debug("session warm skipped (%s)", reason)
         return False
+    exec_token = _REFRESH_EXECUTORS.set(executors) if executors is not None else None
     try:
         # The module-level import, deliberately: a local one would shadow the name
         # every other call in this file goes through, and with it the seam a test
@@ -450,16 +459,21 @@ def start_session_warm(root: str | Path, session_id: str) -> bool:
     except Exception:  # noqa: BLE001 — a hint must never be the failure of a request
         logger.debug("session warm could not be scheduled", exc_info=True)
         return False
+    finally:
+        if exec_token is not None:
+            _REFRESH_EXECUTORS.reset(exec_token)
     # THE ANCHOR WRITE RIDES ALONG, on its own task: it is a whole-file scan for a
     # checkpointless journal and must not run on the request's time any more than the
     # index scan does. Held in ``_TASKS`` so the loop cannot collect it mid-flight.
-    anchor_task = asyncio.get_running_loop().create_task(_write_anchor(root, session_id))
+    anchor_task = asyncio.get_running_loop().create_task(
+        _write_anchor(root, session_id, executors=executors)
+    )
     _TASKS.add(anchor_task)
     anchor_task.add_done_callback(_TASKS.discard)
     return True
 
 
-async def _write_anchor(root: str | Path, session_id: str) -> None:
+async def _write_anchor(root: str | Path, session_id: str, *, executors: Any = None) -> None:
     """Write one session's tail anchor, with the queue's own exception contract.
 
     WHY IT IS WRAPPED (review round 4, F19): this runs on a task nobody retrieves, so
@@ -471,7 +485,7 @@ async def _write_anchor(root: str | Path, session_id: str) -> None:
     callable in a test.
     """
     try:
-        await asyncio.to_thread(write_tail_anchor, root, session_id)
+        await _run_bg(executors, write_tail_anchor, root, session_id)
     except Exception:  # noqa: BLE001 — an unwritable anchor is a slower read, not a failure
         logger.debug("tail anchor not written for %s", session_id, exc_info=True)
 
@@ -701,7 +715,9 @@ def _rewritten_since_record(directory: Path, journal: os.stat_result) -> bool:
     )
 
 
-async def warm_index_cache(root: str | Path, *, limit: int = PREWARM_JOURNALS) -> int:
+async def warm_index_cache(
+    root: str | Path, *, limit: int = PREWARM_JOURNALS, executors: Any = None
+) -> int:
     """Warm up to ``limit`` journals, one at a time; returns how many were started.
 
     SEQUENTIAL ON PURPOSE. The scan is CPU-bound in this process and the daemon is
@@ -717,64 +733,75 @@ async def warm_index_cache(root: str | Path, *, limit: int = PREWARM_JOURNALS) -
     if reason is not None:
         logger.debug("index prewarm skipped (%s)", reason)
         return 0
-    candidates = await asyncio.to_thread(sessions_needing_warm, root, limit=limit)
-    # DEGRADED MODE: a host that is already busy gets ONE journal this pass instead
-    # of a refused queue, and the pass after it — the next core start, or a request
-    # that asks for its own session (:func:`start_session_warm`) — can do one more.
-    measured_load = load_per_cpu()
-    if measured_load is not None and measured_load >= PREWARM_HARD_LOAD_PER_CPU:
-        candidates = []
-        logger.debug(
-            "index prewarm skipped degraded slot (load: %.2f per CPU >= %.1f)",
-            measured_load,
-            PREWARM_HARD_LOAD_PER_CPU,
-        )
-    else:
-        already_busy = pace_reason(load=measured_load)
-        if already_busy is not None:
-            candidates = candidates[:1]
-            logger.debug("index prewarm degraded (%s): one journal this pass", already_busy)
-    started = 0
-    for position, session_id in enumerate(candidates):
-        # AFTER the first, not before it: the degraded pass is allowed the one
-        # journal it came for.
-        later = pace_reason() if position else None
-        if later is not None:
-            logger.debug("index prewarm dropped after %d journals (%s)", started, later)
-            break
-        try:
-            await asyncio.to_thread(write_tail_anchor, root, session_id)
-        except Exception:  # noqa: BLE001 — an unwritable anchor is a slower read, not a failure
-            logger.debug("tail anchor not written for %s", session_id, exc_info=True)
-        if await asyncio.to_thread(_companion_answers, root, session_id):
-            # The anchor half above still ran (cheap, and persisted); only the
-            # whole-index hydration is skipped — see ``_companion_answers``.
-            logger.debug("index prewarm: %s served by its companion; no hydration", session_id)
-            await asyncio.sleep(0)
-            continue
-        try:
-            task, was_started = start_refresh(root, session_id)
-            await task
-        except Exception:  # noqa: BLE001 — one unreadable journal must not end the warm
-            logger.debug("index prewarm failed for %s", session_id, exc_info=True)
-            await asyncio.sleep(0)
-            continue
-        started += 1 if was_started else 0
-        await asyncio.sleep(0)
-    logger.debug("index prewarm started %d refresh(es)", started)
-    # THE REPLAY PASS RAINS LAST and on purpose: the index scan is bounded and cheap
-    # (single-digit to tens of ms) while the replay parse is the heavy one, so the
-    # cheap work lands first and a host that turns busy mid-startup still got its
-    # indexes even if the replays are dropped. Neither pass is ever on a request's
-    # time; both reuse the existing single-flights.
+    exec_token = _REFRESH_EXECUTORS.set(executors) if executors is not None else None
     try:
-        await warm_replay_cache(root, limit=min(limit, PREWARM_REPLAYS))
-    except Exception:  # noqa: BLE001 — the preheat is an optimisation, never the answer
-        logger.debug("replay prewarm unavailable", exc_info=True)
-    return started
+        candidates = await _run_bg(executors, sessions_needing_warm, root, limit=limit)
+        # DEGRADED MODE: a host that is already busy gets ONE journal this pass instead
+        # of a refused queue, and the pass after it — the next core start, or a request
+        # that asks for its own session (:func:`start_session_warm`) — can do one more.
+        measured_load = load_per_cpu()
+        if measured_load is not None and measured_load >= PREWARM_HARD_LOAD_PER_CPU:
+            candidates = []
+            logger.debug(
+                "index prewarm skipped degraded slot (load: %.2f per CPU >= %.1f)",
+                measured_load,
+                PREWARM_HARD_LOAD_PER_CPU,
+            )
+        else:
+            already_busy = pace_reason(load=measured_load)
+            if already_busy is not None:
+                candidates = candidates[:1]
+                logger.debug("index prewarm degraded (%s): one journal this pass", already_busy)
+        started = 0
+        for position, session_id in enumerate(candidates):
+            # AFTER the first, not before it: the degraded pass is allowed the one
+            # journal it came for.
+            later = pace_reason() if position else None
+            if later is not None:
+                logger.debug("index prewarm dropped after %d journals (%s)", started, later)
+                break
+            try:
+                await _run_bg(executors, write_tail_anchor, root, session_id)
+            except Exception:  # noqa: BLE001 — an unwritable anchor is a slower read, not a failure
+                logger.debug("tail anchor not written for %s", session_id, exc_info=True)
+            if await _run_bg(executors, _companion_answers, root, session_id):
+                # The anchor half above still ran (cheap, and persisted); only the
+                # whole-index hydration is skipped — see ``_companion_answers``.
+                logger.debug("index prewarm: %s served by its companion; no hydration", session_id)
+                await asyncio.sleep(0)
+                continue
+            try:
+                task, was_started = start_refresh(root, session_id)
+                await task
+            except Exception:  # noqa: BLE001 — one unreadable journal must not end the warm
+                logger.debug("index prewarm failed for %s", session_id, exc_info=True)
+                await asyncio.sleep(0)
+                continue
+            started += 1 if was_started else 0
+            await asyncio.sleep(0)
+        logger.debug("index prewarm started %d refresh(es)", started)
+        # THE REPLAY PASS RAINS LAST and on purpose: the index scan is bounded and cheap
+        # (single-digit to tens of ms) while the replay parse is the heavy one, so the
+        # cheap work lands first and a host that turns busy mid-startup still got its
+        # indexes even if the replays are dropped. Neither pass is ever on a request's
+        # time; both reuse the existing single-flights.
+        try:
+            await (
+                warm_replay_cache(root, limit=min(limit, PREWARM_REPLAYS), executors=executors)
+                if executors is not None
+                else warm_replay_cache(root, limit=min(limit, PREWARM_REPLAYS))
+            )
+        except Exception:  # noqa: BLE001 — the preheat is an optimisation, never the answer
+            logger.debug("replay prewarm unavailable", exc_info=True)
+        return started
+    finally:
+        if exec_token is not None:
+            _REFRESH_EXECUTORS.reset(exec_token)
 
 
-async def warm_replay_cache(root: str | Path, *, limit: int = PREWARM_REPLAYS) -> int:
+async def warm_replay_cache(
+    root: str | Path, *, limit: int = PREWARM_REPLAYS, executors: Any = None
+) -> int:
     """Materialize up to ``limit`` journals' cold replays; returns how many landed.
 
     THE COMPANION PASS TO :func:`warm_index_cache`, over the SAME newest journals,
@@ -809,7 +836,7 @@ async def warm_replay_cache(root: str | Path, *, limit: int = PREWARM_REPLAYS) -
     if reason is not None:
         logger.debug("replay prewarm skipped (%s)", reason)
         return 0
-    candidates = await asyncio.to_thread(sessions_needing_replay, root, limit=limit)
+    candidates = await _run_bg(executors, sessions_needing_replay, root, limit=limit)
     already_busy = pace_reason()
     if already_busy is not None:
         candidates = candidates[:1]
@@ -830,10 +857,10 @@ async def warm_replay_cache(root: str | Path, *, limit: int = PREWARM_REPLAYS) -
             logger.debug("replay prewarm dropped after %d journals (%s)", started, later)
             break
         directory = sessions_dir / session_id
-        key = await asyncio.to_thread(_cold_replay_key, directory)
+        key = await _run_bg(executors, _cold_replay_key, directory)
         if key is None:
             continue
-        record_path = await asyncio.to_thread(_record_path_to_file, root, session_id, key)
+        record_path = await _run_bg(executors, _record_path_to_file, root, session_id, key)
         # ``load_cold_replay`` IS the reader's own single-flight: a user who opens
         # this session while its preheat is in flight JOINS this task instead of
         # starting a second parse, and a key already materialized is answered from
@@ -842,7 +869,8 @@ async def warm_replay_cache(root: str | Path, *, limit: int = PREWARM_REPLAYS) -
         try:
             replay = await load_cold_replay(
                 key,
-                lambda directory=directory, key=key, record_path=record_path: asyncio.to_thread(
+                lambda directory=directory, key=key, record_path=record_path: _run_bg(
+                    executors,
                     build_cold_replay,
                     directory,
                     key=key,
@@ -1159,6 +1187,7 @@ async def warm_model_metadata(
     *,
     limit: int = PREWARM_MODELS,
     budget_s: float = PREWARM_MODELS_BUDGET_S,
+    executors: Any = None,
 ) -> int:
     """Resolve recently active conversations' models at boot; returns how many resolved.
 
@@ -1201,7 +1230,7 @@ async def warm_model_metadata(
         logger.debug("model prewarm skipped (%s)", reason)
         return 0
     started = time.monotonic()
-    candidates = await asyncio.to_thread(_newest_journals, root, limit=limit)
+    candidates = await _run_bg(executors, _newest_journals, root, limit=limit)
     resolved = 0
     for position, session_id in enumerate(candidates):
         stop = pace_reason() if position else None
@@ -1259,7 +1288,7 @@ async def cancel_prewarm() -> None:
         logger.debug("listing lease release failed at shutdown", exc_info=True)
 
 
-def start_index_prewarm(root: str | Path) -> asyncio.Task[Any] | None:
+def start_index_prewarm(root: str | Path, *, executors: Any = None) -> asyncio.Task[Any] | None:
     """Spawn :func:`warm_index_cache` off the hot path; ``None`` when skipped.
 
     NEVER RAISES and NEVER BLOCKS: the caller is the daemon's ``lifespan``, where
@@ -1275,12 +1304,20 @@ def start_index_prewarm(root: str | Path) -> asyncio.Task[Any] | None:
             logger.debug("index prewarm not started (%s)", reason)
             return None
         loop = asyncio.get_running_loop()
-        task = loop.create_task(warm_index_cache(root))
+        task = loop.create_task(
+            warm_index_cache(root, executors=executors)
+            if executors is not None
+            else warm_index_cache(root)
+        )
         # ITS OWN TASK, not a step of the index queue: the index and replay passes
         # take seconds on a real store, and the model warm is mostly a network
         # wait that overlaps them for free. Queued behind them, a first click a
         # few seconds after boot would still pay the fetch.
-        model_task = loop.create_task(warm_model_metadata(root))
+        model_task = loop.create_task(
+            warm_model_metadata(root, executors=executors)
+            if executors is not None
+            else warm_model_metadata(root)
+        )
     except Exception:  # noqa: BLE001 — a warm-up must never be the failure
         logger.debug("index prewarm unavailable at startup", exc_info=True)
         return None

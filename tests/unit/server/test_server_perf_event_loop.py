@@ -45,14 +45,16 @@ from tests.unit.server.app_state import restored_app_state
 
 
 def test_server_executors_right_sized_default_worker_counts() -> None:
-    expected_interactive = min(6, max(4, (os.cpu_count() or 4) // 2))
+    expected_interactive = min(4, max(3, (os.cpu_count() or 4) // 2))
     assert _default_interactive_workers() == expected_interactive
     executors = ServerExecutors()
     try:
         assert executors.interactive._max_workers == expected_interactive
-        assert executors.snapshot._max_workers == 4
-        assert executors.background._max_workers == 4
+        assert executors.snapshot._max_workers == 3
+        assert executors.background._max_workers == 2
+        assert executors.meta._max_workers == 3
         assert executors.search._max_workers == 2
+        assert executors.mesh._max_workers == 2
         assert executors.health._max_workers == 1
     finally:
         executors.shutdown(wait=True, cancel_futures=True)

@@ -6,6 +6,7 @@ import ctypes
 import logging
 import sys
 import threading
+from typing import Any
 
 # <sys/qos.h> and <mach/task_policy.h>. TASK_CATEGORY_POLICY carries one integer.
 _USER_INITIATED = 0x19
@@ -14,9 +15,38 @@ _CATEGORY_POLICY = 1
 _UNSPECIFIED = 0
 _DEFAULT_APPLICATION = 7
 
+#: Set to ``True`` ONLY when :func:`prioritize_serve_loop` succeeds in a
+#: dedicated CLI/desktop ``lop serve`` process. Keeps tests and in-process CLI
+#: callers from ever mutating thread QoS.
+_SERVE_QOS_ACTIVE: bool = False
+_WORKER_QOS_LOCK = threading.Lock()
+_WORKER_SET_QOS: Any = None
+_WORKER_SET_QOS_CHECKED: bool = False
+
+
+def _get_worker_set_qos() -> Any:
+    """Resolve and cache ``pthread_set_qos_class_self_np`` once per process."""
+    global _WORKER_SET_QOS, _WORKER_SET_QOS_CHECKED
+    if _WORKER_SET_QOS_CHECKED:
+        return _WORKER_SET_QOS
+    with _WORKER_QOS_LOCK:
+        if _WORKER_SET_QOS_CHECKED:
+            return _WORKER_SET_QOS
+        try:
+            lib = ctypes.CDLL(None)
+            fn = lib.pthread_set_qos_class_self_np
+            fn.argtypes = [ctypes.c_uint, ctypes.c_int]
+            fn.restype = ctypes.c_int
+            _WORKER_SET_QOS = fn
+        except (AttributeError, OSError, ValueError, ctypes.ArgumentError):
+            _WORKER_SET_QOS = None
+        _WORKER_SET_QOS_CHECKED = True
+        return _WORKER_SET_QOS
+
 
 def prioritize_serve_loop() -> bool:
     """Request user-initiated QoS only in a dedicated CLI or desktop serve process."""
+    global _SERVE_QOS_ACTIVE
     if sys.platform != "darwin" or threading.current_thread() is not threading.main_thread():
         return False
 
@@ -30,9 +60,36 @@ def prioritize_serve_loop() -> bool:
         lib = ctypes.CDLL(None)
         # Borrow our existing send right. No mach_thread_self() port to release.
         task = ctypes.c_uint.in_dll(lib, "mach_task_self_")
-        return _apply_policy(lib, task)
+        applied = _apply_policy(lib, task)
+        if applied:
+            _SERVE_QOS_ACTIVE = True
+        return applied
     except (AttributeError, OSError, ValueError, ctypes.ArgumentError):
         logging.getLogger(__name__).debug("serve scheduling unavailable", exc_info=True)
+        return False
+
+
+def prioritize_worker_thread() -> bool:
+    """Promote a latency-critical ``lop serve`` worker thread to user-initiated QoS.
+
+    Eliminates macOS XNU GIL priority inversion between ``MainThread`` (PRI 37,
+    ``QOS_CLASS_USER_INITIATED``) and latency-critical pool workers (otherwise
+    PRI 29-31, preempted behind batch workloads while holding CPython's GIL).
+
+    Strict boundary: no-op unless ``sys.platform == "darwin"`` and
+    :func:`prioritize_serve_loop` already succeeded in this process
+    (:data:`_SERVE_QOS_ACTIVE`), so tests and in-process CLI callers never
+    mutate QoS. Never touches task category policy and never raises.
+    """
+    if sys.platform != "darwin" or not _SERVE_QOS_ACTIVE:
+        return False
+    try:
+        set_qos = _get_worker_set_qos()
+        if set_qos is None:
+            return False
+        return bool(set_qos(_USER_INITIATED, 0) == 0)
+    except (AttributeError, OSError, ValueError, ctypes.ArgumentError):
+        logging.getLogger(__name__).debug("worker thread QoS unavailable", exc_info=True)
         return False
 
 

@@ -214,7 +214,14 @@ def display_path(absolute: str, cwd: str, home: str) -> str:
     return os.path.basename(absolute) or absolute
 
 
-def make_deny(config_dir: str | Path) -> Callable[[str], bool]:
+_DENY_MEMO_CAP: Final = 8192
+
+
+def make_deny(
+    config_dir: str | Path,
+    *,
+    memo: dict[str, bool] | None = None,
+) -> Callable[[str], bool]:
     """The sensitive-path predicate, tuned for an INVENTORY rather than a preview.
 
     The Highlights denylist (``supplements.denylist``) denies the whole config directory and
@@ -224,11 +231,31 @@ def make_deny(config_dir: str | Path) -> Callable[[str], bool]:
     inside a session scratchpad is re-judged WITHOUT the config-dir prefix (credential-shaped
     names such as ``.env`` or ``id_rsa`` stay denied); every other config-dir path (the secret
     store, ``master.key``, ``audit.log``) stays denied by the original rule.
+
+    Per-path cost: computes ``os.path.realpath(path)`` at most ONCE for an uncached path
+    (0 times if already denied on its written spelling). Callers running a bounded scan pass
+    or indexer batch may supply a fresh ``memo`` dict (bounded at ``_DENY_MEMO_CAP``) so
+    repeated mentions of the same path inside a single pass hit in O(1) without keeping
+    long-lived symlink verdicts across batches.
     """
+    from local_operator.paths import config_dir as live_config_dir
     from local_operator.supplements import denylist
+    from local_operator.tools.search_guard import SCRATCHPAD_ENV
 
     sessions_root = os.path.join(os.path.realpath(str(config_dir)), "sessions") + os.sep
     sessions_raw = os.path.join(os.path.abspath(str(config_dir)), "sessions") + os.sep
+    cached_roots_key: tuple[str, str] | None = None
+    cached_roots: list[tuple[str, str]] = []
+
+    def _current_roots() -> list[tuple[str, str]]:
+        nonlocal cached_roots_key, cached_roots
+        key = (str(live_config_dir()), os.environ.get(SCRATCHPAD_ENV, "").strip())
+        if key != cached_roots_key:
+            cached_roots = denylist._live_roots()
+            cached_roots_key = key
+            if memo is not None:
+                memo.clear()
+        return cached_roots
 
     def _scratch_relative(path: str) -> str | None:
         for root in (sessions_root, sessions_raw):
@@ -238,19 +265,44 @@ def make_deny(config_dir: str | Path) -> Callable[[str], bool]:
                     return os.sep + os.path.join("scratchpad", *parts[2:])
         return None
 
+    def _spelling_denied(spelling: str, roots: list[tuple[str, str]]) -> bool:
+        rule = denylist.is_sensitive(spelling, resolve=False, roots=roots)
+        if not rule:
+            return False
+        relative = _scratch_relative(spelling)
+        if rule in (denylist.RULE_CONFIG_DIR, denylist.RULE_SCRATCHPAD) and relative:
+            if not denylist.is_sensitive(relative, resolve=False, roots=roots):
+                return False
+        return True
+
     def deny(path: str) -> bool:
-        # Exempt the scratchpad independently in BOTH spellings. Exempting only the
-        # written name would launder a harmless report.txt link to config/master.key.
-        for spelling in (path, os.path.realpath(path)):
-            rule = denylist.is_sensitive(spelling)
-            if not rule:
-                continue
-            relative = _scratch_relative(spelling)
-            if rule in (denylist.RULE_CONFIG_DIR, denylist.RULE_SCRATCHPAD) and relative:
-                if not denylist.is_sensitive(relative):
-                    continue
-            return True
-        return False
+        if memo is not None:
+            hit = memo.get(path)
+            if hit is not None:
+                return hit
+        roots = _current_roots()
+        expanded = os.path.expanduser(path)
+        if not os.path.isabs(expanded):
+            expanded = os.path.join(os.getcwd(), expanded)
+        written = os.path.normpath(expanded)
+        # Check the written spelling first without hitting the filesystem:
+        # already-sensitive names (e.g. ``.env``, ``id_rsa``) fail in 0 realpaths.
+        if _spelling_denied(written, roots):
+            result = True
+        else:
+            # Exempt the scratchpad independently in BOTH spellings. Exempting only
+            # the written name would launder a harmless report.txt link to
+            # config/master.key — compute ``realpath`` at most ONCE per uncached path.
+            try:
+                resolved = os.path.realpath(written)
+            except (OSError, ValueError):
+                resolved = written
+            result = resolved != written and _spelling_denied(resolved, roots)
+        if memo is not None:
+            if len(memo) >= _DENY_MEMO_CAP:
+                memo.clear()
+            memo[path] = result
+        return result
 
     return deny
 
@@ -773,7 +825,7 @@ def list_files(
     :data:`DEFAULT_BUDGET_S` and finishes in the background when the state is ``building``.
     """
     home = home if home is not None else str(Path.home())
-    deny = make_deny(config_dir)
+    deny = make_deny(config_dir, memo={})
     states = advance(config_dir, family, query.scope, budget_s=budget_s, home=home, deny=deny)
     merged = merge(states, home=home, deny=deny, revision_scope=query.scope)
     # Discovery and listing are two bounded passes. If this pass advanced the parent,
@@ -1005,7 +1057,7 @@ def materialise(
     if not _ID_RE.match(file_id or ""):
         raise MaterialiseError("file_not_found")
     home = home if home is not None else str(Path.home())
-    deny = make_deny(config_dir)
+    deny = make_deny(config_dir, memo={})
     # Unbudgeted: a row id only exists because a listing already scanned this family, so the cache
     # is warm; scanning to completion beats answering "not found" about a row the user can see.
     states = advance(config_dir, family, "family", budget_s=None, home=home, deny=deny)
