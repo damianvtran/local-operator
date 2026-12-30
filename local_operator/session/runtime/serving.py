@@ -5536,11 +5536,7 @@ class ServingSessionHandle(SessionHandle):
                 rows = []
                 reconcile = False
                 for id_, (descriptor, source) in list(pending.items()):
-                    if (
-                        id_ not in asked
-                        and source[0] == answer.source[0]
-                        and source[1] > answer.source[1]
-                    ):
+                    if id_ not in asked and answer.appended_after_scan(source):
                         # Written after the read above: the next pass covers it.
                         # A row that WAS asked about is always settled here, so a
                         # file that shrank cannot keep this loop running.
