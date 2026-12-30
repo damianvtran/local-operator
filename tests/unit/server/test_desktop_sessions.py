@@ -8286,6 +8286,13 @@ async def _open_and_release(pool: DesktopSessions, session_id: str) -> str:
         return session_id
 
 
+def _make_markerless(root: Path, sid: str) -> None:
+    """Turn a seeded session into the markerless shape the off-loop lookup covers."""
+    directory = root / "sessions" / sid
+    (directory / "desktop.json").unlink()
+    (directory / "transcript.jsonl").write_text("")
+
+
 def _park_marker_read(
     monkeypatch: pytest.MonkeyPatch, session_id: str
 ) -> tuple[threading.Event, threading.Event]:
@@ -8323,6 +8330,7 @@ async def test_a_parked_lookup_does_not_delay_another_sessions_open(tmp_path, mo
     pool = DesktopSessions(tmp_path)
     parked_sid = await pool.create(str(tmp_path))
     other_sid = await pool.create(str(tmp_path))
+    _make_markerless(tmp_path, parked_sid)
     entered, release = _park_marker_read(monkeypatch, parked_sid)
 
     parked = asyncio.create_task(_open_and_release(pool, parked_sid))
@@ -8347,6 +8355,7 @@ async def test_a_parked_lookup_does_not_delay_an_already_warm_session(tmp_path, 
     pool = DesktopSessions(tmp_path)
     warm_sid = await pool.create(str(tmp_path))
     cold_sid = await pool.create(str(tmp_path))
+    _make_markerless(tmp_path, cold_sid)
     async with pool.session(warm_sid) as warm:
         resident = warm
 
@@ -8374,6 +8383,7 @@ async def test_two_cold_callers_share_one_lookup_and_one_bridge(tmp_path, monkey
     """
     pool = DesktopSessions(tmp_path)
     session_id = await pool.create(str(tmp_path))
+    _make_markerless(tmp_path, session_id)
     entered, release = threading.Event(), threading.Event()
     original = module.read_desktop_marker
 

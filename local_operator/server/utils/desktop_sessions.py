@@ -32,6 +32,7 @@ from collections.abc import (
     AsyncIterator,
     Awaitable,
     Callable,
+    Coroutine,
     Mapping,
     Sequence,
 )
@@ -3121,6 +3122,14 @@ class DesktopSessionBridge:
         #: bridge that watched the failure is discarded by the eviction and
         #: restart paths this flag exists to cover (review round 3, MAJOR-1).
         self.cwd_unconfirmed = cwd_unconfirmed
+        #: Off-loop ``_cwd_is_unconfirmed`` probe handed over by the pool when
+        #: the bridge was built; settled inside ``acquire`` beside the facade
+        #: build so it never sits on the cold-open locate stage.
+        self._pending_unconfirmed_task: asyncio.Task[bool] | None = None
+        #: Re-runnable probe factory kept for the life of an unresolved cold
+        #: open's cwd doubt, so a failed probe is retried by the next acquire
+        #: instead of leaving the bridge resident with ``cwd_unconfirmed=False``.
+        self._unconfirmed_probe: Callable[[], Coroutine[Any, Any, bool]] | None = None
         #: The registered draft this bridge was built for, or ``None`` for a
         #: session resolved from its own directory (spec §1.3). Read ONLY by
         #: :meth:`_ensure_facade`, for the birth selection: a draft has no marker
@@ -3592,6 +3601,34 @@ class DesktopSessionBridge:
                         phases["facade_ms"] = max(0.0, (time.monotonic() - facade_at) * 1000)
                     if open_timing is not None:
                         open_timing.facade_s = max(0.0, time.monotonic() - timing_facade_at)
+                pending_unconfirmed = self._pending_unconfirmed_task
+                if pending_unconfirmed is not None or self._unconfirmed_probe is not None:
+                    # The pool's cold-open path started this probe before the
+                    # bridge was built; every acquirer joins it HERE beside the
+                    # facade build. The task stays on the bridge until it
+                    # resolves so a second concurrent acquirer cannot skip the
+                    # doubt as settled; a failure clears it but keeps the probe
+                    # factory, so the next acquire retries rather than reading
+                    # the lost doubt as confirmed.
+                    while True:
+                        if pending_unconfirmed is None:
+                            probe = self._unconfirmed_probe
+                            if probe is None:
+                                break
+                            pending_unconfirmed = asyncio.create_task(probe())
+                            self._pending_unconfirmed_task = pending_unconfirmed
+                        try:
+                            self.cwd_unconfirmed = bool(await asyncio.shield(pending_unconfirmed))
+                        except asyncio.CancelledError:
+                            raise
+                        except BaseException:
+                            if self._pending_unconfirmed_task is pending_unconfirmed:
+                                self._pending_unconfirmed_task = None
+                            raise
+                        if self._pending_unconfirmed_task is pending_unconfirmed:
+                            self._pending_unconfirmed_task = None
+                        self._unconfirmed_probe = None
+                        break
                 if open_timing is not None:
                     # One cheap diagnostic line per interactive open so the
                     # prewarm hit rate is trackable live (the ``[open-slow]``
@@ -5022,6 +5059,11 @@ class DesktopSessionBridge:
 
     async def close(self, *, terminal_frame: tuple[str, dict[str, Any]] | None = None) -> None:
         self._closing = True
+        pending_unconfirmed = self._pending_unconfirmed_task
+        self._pending_unconfirmed_task = None
+        self._unconfirmed_probe = None
+        if pending_unconfirmed is not None and not pending_unconfirmed.done():
+            pending_unconfirmed.cancel()
         cancelled_frontend_drain = self._cancel_frontend_drain()
         self._order_pending.clear()
         if self._order_correction is not None:
@@ -7751,6 +7793,10 @@ class DesktopSessionBridge:
         if result is None and streaming_key is not None:
             result = cache.get(streaming_key)
         result_size: int | None = None
+        # A cache hit runs no worker this open, so every worker-only timing
+        # field keeps its documented None ("the stage ran nowhere on this
+        # open") contract; the stage-level history_s is still measured around
+        # this method by the snapshot path.
         if result is None:
             candidate: tuple[Any, CondensedPageMeta] | None = None
             if cache_key is None and head.state == "stale":
@@ -12976,6 +13022,11 @@ class _DesktopPeerRowsRefresher:
                 await task
 
 
+#: Marker size cap for the synchronous locate fast path: a desktop marker is a
+#: tiny JSON document; anything larger takes the ordinary off-loop flight.
+_LOCATE_FAST_MARKER_MAX_BYTES = 64 * 1024
+
+
 def _stat_sig(path: Path) -> tuple[int, int, int, int] | None:
     """Cheap stat fingerprint ``(ino, mtime_ns, ctime_ns, size)``, creating nothing."""
     try:
@@ -13273,6 +13324,18 @@ class DesktopSessions:
         self._locate_flights: dict[
             str, tuple[asyncio.AbstractEventLoop, asyncio.Task[_LocatedSession]]
         ] = {}
+        #: Memoized fast-path locate results: ``session id -> (witness, located)``.
+        #: The witness is the session directory + ``desktop.json`` stat signature,
+        #: so a moved/deleted marker or directory misses and re-runs the lookup.
+        #: Populated only for marker-present local sessions (the common open
+        #: path); a markerless/checkpoint session still takes the off-loop
+        #: flight because its lookup may walk the journal.
+        self._locate_cache: dict[str, tuple[tuple[Any, ...], _LocatedSession]] = {}
+        #: In-flight or freshly-scheduled open-frame history warms started ahead
+        #: of a click (route prefetch and facade-prewarm follow-up). Bounded by
+        #: construction (one per open timing, one per warmed facade); tracked so
+        #: ``close()`` cancels them with the host.
+        self._history_warm_tasks: set[asyncio.Task[Any]] = set()
         # Whether the DAEMON this pool serves has LATCHED against new work, asked
         # rather than cached: the answer changes once, mid-life, and both the
         # refusal (``assert_admitting``) and every bridge this pool hands out
@@ -16210,6 +16273,56 @@ class DesktopSessions:
         # nothing when the caller supplied nothing).
         return _LocatedSession("", None, row)
 
+    def _locate_fast(self, session_id: str) -> _LocatedSession | None:
+        """Answer a marker-present local lookup synchronously, or ``None``.
+
+        ``None`` means \"use the off-loop single-flight lookup\" (markerless,
+        oversize marker, refused door, checkpoint fallback, peer, or a write
+        witnessed since the memo was filled).
+
+        WHY. On a cold open after a serve move the ``locate`` flight is one
+        thread-pool hop (two on the bridge-building path: lookup + cwd
+        confirmation) whose own work is sub-millisecond marker/stat reads. Under
+        the CPU+GIL pressure a fresh serve process has while its boot prewarms
+        are running, every one of those hops pays the loop's scheduling delay —
+        measured live as ``locate_ms`` 226-506 on a first open while the same
+        lookup alone runs in 0.6 ms. The marker-present path is two small local
+        reads (directory stat + ``desktop.json``) plus the origin predicate, so
+        answering it here removes the hop entirely; markerless sessions (whose
+        lookup may walk the journal for a checkpoint) and the peer fallback keep
+        the off-loop flight unchanged.
+
+        The memo is keyed by the directory + marker stat signature, so a move,
+        an external delete or a hand edit of the marker misses and re-resolves
+        through the flight (which is also what applies the refusal ladder).
+        """
+        path = self.root / "sessions" / session_id
+        dir_sig = _stat_sig(path)
+        if dir_sig is None:
+            return None
+        marker = path / DESKTOP_MARKER_NAME
+        marker_sig = _stat_sig(marker)
+        if marker_sig is None or marker_sig[3] > _LOCATE_FAST_MARKER_MAX_BYTES:
+            return None
+        # Ask the door BEFORE the memo: the origin predicate is one small
+        # sidecar read, and a refusal must never be served from a cached entry.
+        if not _door_may_open(path):
+            return None
+        # The origin sidecar is part of the witness because origin backfills
+        # preserve the directory mtime by design (``mark_session_origin``).
+        witness = (dir_sig, marker_sig, _stat_sig(path / _resume_mod.ORIGIN_NAME))
+        cached = self._locate_cache.get(session_id)
+        if cached is not None and cached[0] == witness:
+            return cached[1]
+        stored = read_desktop_marker(path)
+        cwd = stored.get("cwd") if isinstance(stored, dict) else None
+        if not isinstance(cwd, str) or not cwd:
+            # Checkpoint fallback: may read the journal, keep it off the loop.
+            return None
+        located = _LocatedSession(cwd, cwd)
+        self._locate_cache[session_id] = (witness, located)
+        return located
+
     def _locate_flight(
         self, session_id: str, locate: Callable[[], _LocatedSession | None]
     ) -> asyncio.Task[_LocatedSession]:
@@ -16615,6 +16728,7 @@ class DesktopSessions:
     def _forget_prewarm_state(self, session_id: str) -> None:
         """Drop every prewarm decision recorded for a forgotten session."""
         self._warm_facades.pop(session_id, None)
+        self._locate_cache.pop(session_id, None)
         self._warm_priorities.pop(session_id, None)
         self._warm_focus_at.pop(session_id, None)
         self._recent_views.pop(session_id, None)
@@ -17108,6 +17222,13 @@ class DesktopSessions:
                 note_handoff(is_handoff, ok=ok)
                 if ok:
                     warmed += 1
+                    # The warmed session's first frame also reads its condensed
+                    # page; fill that cache now instead of on the click. Await
+                    # it so only one background page read runs at a time and
+                    # the next candidate's cold build never fights it for GIL.
+                    warm_task = self.warm_open_history(session_id)
+                    if warm_task is not None:
+                        await asyncio.shield(warm_task)
                     if victim is not None and victim_was_warm and victim not in self._warm_facades:
                         evicted += 1
                         logger.warning(
@@ -17190,6 +17311,97 @@ class DesktopSessions:
         if bridge is None:
             return False
         return self._register_warm_facade(session_id, bridge, replace=replace)
+
+    #: The desktop renderer's negotiated first-paint read shape, used to warm
+    #: the condensed page cache for a session ahead of its first open (the same
+    #: flags ``/events`` receives from the desktop client).
+    _OPEN_HISTORY_SHAPE: dict[str, Any] = {
+        "open_frame": True,
+        "condensed": True,
+        "display_mode": "by-turn",
+        "journal_order": True,
+        "supplements": True,
+        "diff_bindings": True,
+        "inline_ui": True,
+    }
+
+    def warm_open_history(self, session_id: str) -> asyncio.Task[Any] | None:
+        """Warm the desktop first-paint page for a freshly prewarmed facade.
+
+        The facade handoff after a serve move already builds the bridge ahead of
+        the click; its FIRST FRAME also reads the condensed page. Doing that
+        read here (off the click) leaves the first open's history stage a cache
+        hit, bounded by ``condensed_page_cache``'s own entry/byte LRU.
+
+        Runs only after a prewarm build finished, so it never competes with an
+        interactive cold acquire: the CPU is spent while nobody is clicking
+        and the click pays the cache-hit path.
+        """
+        if self._closed or self._interactive_opens > 0:
+            return None
+        resident = self.bridges.get(session_id)
+        if (
+            resident is None
+            or resident.remote is None
+            or not resident._facade_prewarmed
+            or resident.users > 0
+        ):
+            # Only a live warm-facade entry has a first paint to warm, and a
+            # click already opening it owns the read.
+            return None
+        return self._schedule_open_history_warm(session_id, self._OPEN_HISTORY_SHAPE)
+
+    def _schedule_open_history_warm(
+        self, session_id: str, read_options: Mapping[str, Any]
+    ) -> asyncio.Task[Any] | None:
+        try:
+            task = asyncio.create_task(
+                self._warm_open_history_task(session_id, dict(read_options)),
+                name=f"open-history-warm:{session_id}",
+            )
+        except RuntimeError:
+            return None
+        self._history_warm_tasks.add(task)
+
+        def settled(done: asyncio.Task[Any]) -> None:
+            self._history_warm_tasks.discard(done)
+            if not done.cancelled():
+                done.exception()
+
+        task.add_done_callback(settled)
+        return task
+
+    async def _warm_open_history_task(self, session_id: str, read_options: dict[str, Any]) -> None:
+        # Obtain the prewarmed bridge THROUGH THE DOOR (``session(prewarm=True)``),
+        # like every other caller of a bridge in this module. The same bridge a
+        # click will receive computes the request key from the same cold facade,
+        # so the condensed page lands under exactly the key that click looks up,
+        # and the guard's single-construction-site contract stays intact.
+        try:
+            async with self.session(session_id, prewarm=True) as bridge:
+                if bridge.users > 0 or not bridge._facade_prewarmed:
+                    # A click consumed the warm facade while this task queued:
+                    # its own read is the one to run, not a duplicate.
+                    return
+                await bridge.history(
+                    limit=None,
+                    entry_times=bool(read_options.get("entry_times", False)),
+                    open_frame=bool(read_options.get("open_frame", False)),
+                    condensed=bool(read_options.get("condensed", False)),
+                    display_mode=read_options.get("display_mode", "by-turn"),
+                    hide_cross_session=bool(read_options.get("hide_cross_session", False)),
+                    snapshot_budget=True,
+                    journal_order=bool(read_options.get("journal_order", False)),
+                    order_ids=read_options.get("order_ids"),
+                    peer_journal_source=bool(read_options.get("peer_journal_source", False)),
+                    supplements=bool(read_options.get("supplements", False)),
+                    diff_bindings=bool(read_options.get("diff_bindings", False)),
+                    inline_ui=bool(read_options.get("inline_ui", False)),
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 — an ahead-of-time warm is only a cache fill
+            logger.debug("open-history warm failed for %s", session_id, exc_info=True)
 
     def _register_warm_facade(
         self,
@@ -17446,6 +17658,7 @@ class DesktopSessions:
             await self._yield_to_interactive_opens(session_id)
         bridge: DesktopSessionBridge | None = None
         flight: asyncio.Task[_LocatedSession] | None = None
+        located: _LocatedSession | None = None
         # ``taken`` rather than an unconditional release in the ``finally``: a
         # caller whose LOCK ACQUISITION is cancelled never incremented the count,
         # and decrementing anyway would release ANOTHER caller's reservation —
@@ -17586,10 +17799,16 @@ class DesktopSessions:
                     # session has no marker, so it is SHARED rather than repeated: a
                     # second request for the same cold session awaits this one read
                     # instead of paying a second full parse, and one session therefore
-                    # cannot be built twice.
-                    flight = self._locate_flight(
-                        session_id, functools.partial(self._locate, session_id)
-                    )
+                    # cannot be built twice. A marker-present local session answers
+                    # synchronously here (``_locate_fast``) so the cold first open
+                    # after a serve move pays no thread-pool hop for two small reads.
+                    fast = self._locate_fast(session_id)
+                    if fast is None:
+                        flight = self._locate_flight(
+                            session_id, functools.partial(self._locate, session_id)
+                        )
+                    else:
+                        located = fast
             if doomed is not None:
                 # M1's close, outside the pool lock (``forget``'s rule): the
                 # draft this bridge was born of is gone and the id never became
@@ -17608,6 +17827,7 @@ class DesktopSessions:
                 # except in the guarded section, and the handout taken above is
                 # what keeps this bridge out of the eviction path meanwhile.
                 located = await asyncio.shield(flight)
+                assert located is not None
                 self.assert_admitting()  # THE REFUSAL, before anything is built
                 # THE BRIDGE THE SHARED LOOKUP WENT ON TO BUILD, read WITHOUT the
                 # pool lock — and that read is safe precisely because of the
@@ -17636,22 +17856,39 @@ class DesktopSessions:
                             ):
                                 evicted = self.bridges.pop(session_id)
                         raise PeerSessionOwnerChanged
-                if bridge is None:
-                    # Reconstructed from the durable evidence BEFORE the bridge can
-                    # be handed out, so the doubt survives the eviction and restart
-                    # paths that rebuild it (review round 3, MAJOR-1). Off the loop
-                    # — it reads the run directory through discovery — and off the
-                    # lock, because it is I/O on the path this method exists to
-                    # shorten. Only reached when this caller is the one that builds
-                    # the bridge (or lost the race to build it).
-                    unconfirmed = await run_open_meta(
-                        self._executors,
-                        _cwd_is_unconfirmed,
-                        self.root,
-                        session_id,
-                        located.marker_cwd,
-                        located.cwd,
-                    )
+            else:
+                if located is not None:
+                    self.assert_admitting()
+            if bridge is None:
+                assert located is not None
+                unconfirmed_task: asyncio.Task[bool] | None = None
+                unconfirmed_probe: Callable[[], Coroutine[Any, Any, bool]] | None = None
+                if located.remote_row is None:
+                    # Started off-loop and settled inside ``acquire`` beside
+                    # the facade build, so this probe (it scans the run-dir
+                    # records) is overlapped rather than paid serially in
+                    # ``locate_s``. The factory is kept on the bridge too so a
+                    # failed probe is retried by the next acquire.
+                    async def probe_cwd() -> bool:
+                        return await run_open_meta(
+                            self._executors,
+                            _cwd_is_unconfirmed,
+                            self.root,
+                            session_id,
+                            located.marker_cwd,
+                            located.cwd,
+                        )
+
+                    unconfirmed_probe = probe_cwd
+                    unconfirmed_task = asyncio.create_task(probe_cwd())
+
+                    def _consume(done: asyncio.Task[bool]) -> None:
+                        if not done.cancelled():
+                            done.exception()
+
+                    unconfirmed_task.add_done_callback(_consume)
+                attached_unconfirmed = False
+                try:
                     async with self.lock:
                         # Re-read rather than assume: two concurrent cold callers both
                         # reach here and only the first may build. The second finds the
@@ -17694,14 +17931,23 @@ class DesktopSessions:
                                 session_id,
                                 located.cwd,
                                 retiring=self.retiring_probe,
-                                cwd_unconfirmed=unconfirmed,
+                                cwd_unconfirmed=False,
                                 remote_row=located.remote_row,
                                 executors=self._executors,
                                 attention_coordinator=self.attention_coordinator,
                                 on_computer_escalation=self._schedule_computer_escalation_announce,
                                 on_facade_detached=self._note_facade_detached,
                             )
+                            if unconfirmed_task is not None and unconfirmed_probe is not None:
+                                bridge._pending_unconfirmed_task = unconfirmed_task
+                                bridge._unconfirmed_probe = unconfirmed_probe
+                                attached_unconfirmed = True
                             self.bridges[session_id] = bridge
+                finally:
+                    if unconfirmed_task is not None and not attached_unconfirmed:
+                        unconfirmed_task.cancel()
+                        with contextlib.suppress(BaseException):
+                            await unconfirmed_task
             assert bridge is not None  # resolved above: either found or built
             # Between building and attaching, so it covers both arms that build:
             # this conversation's PREVIOUS bridge may have been evicted a moment
@@ -18228,6 +18474,13 @@ class DesktopSessions:
         self._cold_open_focus.clear()
         self._listed_ids = ()
         self._listed_ids_complete = True
+        self._locate_cache.clear()
+        warm_tasks = list(self._history_warm_tasks)
+        self._history_warm_tasks.clear()
+        for task in warm_tasks:
+            task.cancel()
+        if warm_tasks:
+            await asyncio.gather(*warm_tasks, return_exceptions=True)
         self._warm_facades.clear()
         self._warm_priorities.clear()
         self._warm_focus_at.clear()

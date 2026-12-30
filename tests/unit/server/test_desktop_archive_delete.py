@@ -644,6 +644,9 @@ async def test_a_delete_during_a_cold_open_is_not_served_either(
     """
     client, root = archive_api
     _session(root, MINE)
+    # Markerless: the race is inside the off-loop lookup flight, which is what a
+    # marker-present open now answers synchronously (fast path).
+    (root / "sessions" / MINE / "desktop.json").unlink()
     await _speak(root, MINE, "delete me while you are opening me")
     pool = DesktopSessions(root)
 
