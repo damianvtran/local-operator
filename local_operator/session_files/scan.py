@@ -46,6 +46,7 @@ imports the session runtime.
 
 from __future__ import annotations
 
+import contextvars
 import json
 import os
 import re
@@ -111,6 +112,15 @@ MAX_CALL_OUTPUTS: Final = 16
 
 #: Callouts kept per anchor (the contract itself bounds ``files`` at 12 and ``more`` at 20).
 MAX_ANCHOR_PATHS: Final = 40
+
+#: Optional per-stride cooperative GIL yield callback installed by background
+#: scan callers (e.g. ``LibraryIndexer.process_dirty``) so scanning a 487 MB
+#: transcript never starves ``MainThread``. ``None`` on foreground/test paths.
+COOPERATIVE_YIELD: contextvars.ContextVar[Callable[[], None] | None] = contextvars.ContextVar(
+    "session_files_cooperative_yield", default=None
+)
+#: Yield once every N lines fed into :meth:`FileScan.feed`.
+_COOPERATIVE_YIELD_STRIDE: Final = 1000
 
 _INTENT_MAX_CHARS: Final = 80
 
@@ -396,6 +406,7 @@ class FileScan:
         self.truncated = False
         self.dropped = 0
         self._denied: set[str] = set()
+        self._allowed: set[str] = set()
 
     # -- feeding -----------------------------------------------------------------------------
 
@@ -406,6 +417,10 @@ class FileScan:
     def feed(self, seq: int, line: bytes) -> None:
         """Consume one COMPLETE journal line (ordinal ``seq``) and advance :attr:`rows`."""
         self.rows = seq + 1
+        if self.rows % _COOPERATIVE_YIELD_STRIDE == 0:
+            yield_fn = COOPERATIVE_YIELD.get()
+            if yield_fn is not None:
+                yield_fn()
         # ``in`` is a memchr: the three probes below cost nothing on the ~95% of rows that are
         # prose, state snapshots and spend ledgers.
         if b'"tool_calls"' in line:
@@ -777,10 +792,14 @@ class FileScan:
             return False
         if path in self._denied:
             return True
+        if path in self._allowed:
+            return False
         if self._deny(path):
             if len(self._denied) < MAX_RECORDS:
                 self._denied.add(path)
             return True
+        if len(self._allowed) < MAX_RECORDS:
+            self._allowed.add(path)
         return False
 
     def _note_path(

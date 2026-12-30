@@ -516,3 +516,321 @@ def test_a_watch_constructor_failure_falls_back_and_keeps_the_worker(tmp_path, m
     warnings = [r for r in caplog.records if "journal watch stopped" in r.getMessage()]
     assert len(warnings) == 1
     assert warnings[0].exc_info is not None  # a non-OSError keeps its traceback
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS kqueue watch is Darwin-only")
+def test_macos_kqueue_watch_tracks_sessions_ignores_scratchpad_and_leaks_zero_fds(
+    tmp_path: Path,
+) -> None:
+    """Real macOS ``MacSessionWatch`` replaces recursive watchdog with zero scratchpad wakes."""
+    import shutil
+
+    sessions = _deep_sessions(tmp_path)
+    fds_before = len(os.listdir("/dev/fd"))
+    seen: list[str] = []
+    index, dirty = _indexer(tmp_path)
+
+    def _record(sid: str) -> None:
+        dirty.append(sid)
+        seen.append(sid)
+
+    index._mark_dirty = _record  # type: ignore[method-assign]
+    # Note: autouse ``_no_recursive_watchdog`` is active; passing proves watchdog is NOT used.
+    index._start_observer()
+    watch = index._observer
+    try:
+        assert isinstance(watch, session_watch.MacSessionWatch)
+        assert index.observer_failed is False
+        assert watch.watch_count() == 1 + len(SESSIONS)
+        assert watch.fd_count() <= 1 + 2 * session_watch.MAC_MAX_HOT_SESSIONS
+
+        # 1. Create a new session dir -> detected promptly.
+        late = "dddddddddddd"
+        late_dir = sessions / late
+        late_dir.mkdir()
+        assert _until(lambda: late in seen, timeout=2.0)
+
+        # 2. Create & append ``transcript.jsonl`` -> detected promptly.
+        _drain_until_quiet(seen, quiet=0.15)
+        (late_dir / "transcript.jsonl").write_text('{"id":"1"}\n', encoding="utf-8")
+        assert _until(lambda: late in seen, timeout=2.0)
+        _drain_until_quiet(seen, quiet=0.15)
+        with (late_dir / "transcript.jsonl").open("a", encoding="utf-8") as fh:
+            fh.write('{"id":"2"}\n')
+        assert _until(lambda: late in seen, timeout=2.0)
+
+        # 3. Atomic replace of ``subagent-roster.v1.json`` -> detected promptly.
+        _drain_until_quiet(seen, quiet=0.15)
+        tmp_roster = late_dir / ".subagent-roster.v1.json.tmp"
+        tmp_roster.write_text('{"children": []}', encoding="utf-8")
+        os.replace(tmp_roster, late_dir / "subagent-roster.v1.json")
+        assert _until(lambda: late in seen, timeout=2.0)
+
+        # 4. Write + rename directories inside ``scratchpad/**`` -> ZERO events!
+        _drain_until_quiet(seen, quiet=0.15)
+        owner = SESSIONS[0]
+        pad_rig = sessions / owner / "scratchpad" / "rig0"
+        (pad_rig / "evidence" / "deep.txt").write_text("noise", encoding="utf-8")
+        moved_dir = sessions / owner / "scratchpad" / "rig0-moved"
+        pad_rig.rename(moved_dir)
+        (moved_dir / "new.txt").write_text("more noise", encoding="utf-8")
+        time.sleep(0.25)
+        assert seen == [], f"scratchpad writes/moves must never fire events: {seen!r}"
+
+        # 5. Deleting a session directory -> detected promptly.
+        shutil.rmtree(late_dir)
+        assert _until(lambda: late in seen, timeout=2.0)
+    finally:
+        index._stop_observer()
+
+    assert watch.watch_count() == 0
+    assert watch.fd_count() == 0
+    assert len(os.listdir("/dev/fd")) == fds_before, "MacSessionWatch leaked file descriptors"
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS kqueue watch is Darwin-only")
+def test_macos_kqueue_watch_bounds_hot_lru_and_catches_cold_session_on_sweep(
+    tmp_path: Path,
+) -> None:
+    """Hot LRU stays capped (<= 64 sessions / <= 129 FDs); cold edits land on shallow sweep."""
+    sessions = tmp_path / "sessions"
+    sessions.mkdir()
+    names = [f"{i:012x}" for i in range(70)]
+    base_time = time.time() - 1000.0
+    for idx, sid in enumerate(names):
+        sdir = sessions / sid
+        sdir.mkdir()
+        tx = sdir / "transcript.jsonl"
+        tx.write_text('{"id":"init"}\n', encoding="utf-8")
+        os.utime(sdir, (base_time + idx, base_time + idx))
+
+    fds_before = len(os.listdir("/dev/fd"))
+    seen: list[str] = []
+    # 1. Default 64-session bound with 70 sessions on disk.
+    watch_default = session_watch.MacSessionWatch(sessions, seen.append, sweep_interval_s=0.15)
+    watch_default.start()
+    try:
+        assert watch_default.watch_count() == 1 + session_watch.MAC_MAX_HOT_SESSIONS
+        assert watch_default.fd_count() <= 1 + 2 * session_watch.MAC_MAX_HOT_SESSIONS
+        # Oldest session (index 0) is cold (outside the 64-hot LRU).
+        cold_sid = names[0]
+        assert (sessions / cold_sid) not in watch_default.watched_paths()
+        # Creating a 71st session evicts the oldest hot session instead of growing FDs.
+        extra_sid = "ffffffffffff"
+        (sessions / extra_sid).mkdir()
+        assert _until(lambda: extra_sid in seen, timeout=2.0)
+        assert watch_default.watch_count() == 1 + session_watch.MAC_MAX_HOT_SESSIONS
+        assert watch_default.fd_count() <= 1 + 2 * session_watch.MAC_MAX_HOT_SESSIONS
+
+        # Editing the cold session's transcript is caught by the shallow sweep (and promoted).
+        seen.clear()
+        with (sessions / cold_sid / "transcript.jsonl").open("a", encoding="utf-8") as fh:
+            fh.write('{"id":"cold-append"}\n')
+        assert _until(lambda: cold_sid in seen, timeout=2.0)
+        assert (sessions / cold_sid) in watch_default.watched_paths()
+    finally:
+        watch_default.stop()
+
+    assert watch_default.fd_count() == 0
+    assert len(os.listdir("/dev/fd")) == fds_before, "MacSessionWatch leaked FDs after LRU eviction"
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS kqueue watch is Darwin-only")
+def test_macos_kqueue_watch_rename_fd_reuse_does_not_blind_watcher(tmp_path: Path) -> None:
+    """MAJOR-1: stale kevent on a recycled FD integer must never unwatch the new session."""
+    sessions = tmp_path / "sessions"
+    sessions.mkdir()
+    current = "000000000000"
+    (sessions / current).mkdir()
+    (sessions / current / "transcript.jsonl").write_text('{"id":"0"}\n', encoding="utf-8")
+
+    fds_before = len(os.listdir("/dev/fd"))
+    seen: list[str] = []
+    # Long sweep interval guarantees detection comes from live kqueue events, not sweeps.
+    watch = session_watch.MacSessionWatch(sessions, seen.append, sweep_interval_s=30.0)
+    watch.start()
+    try:
+        for trial in range(1, 11):
+            nxt = f"{trial:012x}"
+            seen.clear()
+            os.rename(sessions / current, sessions / nxt)
+            assert _until(
+                lambda target=nxt: target in seen, timeout=2.0
+            ), f"trial {trial}: rename to {nxt} not detected"
+            _drain_until_quiet(seen, quiet=0.05)
+            # ``nxt`` must remain watched (never unwatched by ``current``'s stale kevent).
+            assert (
+                sessions / nxt
+            ) in watch.watched_paths(), f"trial {trial}: {nxt} was dropped after FD-reuse rename"
+            seen.clear()
+            with (sessions / nxt / "transcript.jsonl").open("a", encoding="utf-8") as fh:
+                fh.write(f'{{"id":"{trial}"}}\n')
+            assert _until(
+                lambda target=nxt: target in seen, timeout=2.0
+            ), f"trial {trial}: watcher blinded to transcript writes on {nxt}"
+            current = nxt
+    finally:
+        watch.stop()
+
+    assert watch.fd_count() == 0
+    assert len(os.listdir("/dev/fd")) == fds_before
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS kqueue watch is Darwin-only")
+def test_macos_kqueue_watch_cold_sweep_runs_under_continuous_hot_traffic(tmp_path: Path) -> None:
+    """MAJOR-2: continuous hot-session writes must never starve the cold-session sweep."""
+    sessions = tmp_path / "sessions"
+    sessions.mkdir()
+    cold_sid = "000000000001"
+    hot_sid = "000000000002"
+    base_time = time.time() - 500.0
+    for idx, sid in enumerate((cold_sid, hot_sid)):
+        sdir = sessions / sid
+        sdir.mkdir()
+        (sdir / "transcript.jsonl").write_text('{"id":"init"}\n', encoding="utf-8")
+        os.utime(sdir, (base_time + idx * 100.0, base_time + idx * 100.0))
+
+    fds_before = len(os.listdir("/dev/fd"))
+    seen: list[str] = []
+    watch = session_watch.MacSessionWatch(
+        sessions, seen.append, max_hot_sessions=1, sweep_interval_s=0.1
+    )
+    watch.start()
+    try:
+        assert (sessions / hot_sid) in watch.watched_paths()
+        assert (sessions / cold_sid) not in watch.watched_paths()
+        _drain_until_quiet(seen, quiet=0.05)
+        seen.clear()
+
+        # Mutate the cold session, then hammer the hot session faster than ``sweep_interval_s``.
+        with (sessions / cold_sid / "transcript.jsonl").open("a", encoding="utf-8") as fh:
+            fh.write('{"id":"cold-edit"}\n')
+
+        hot_tx = sessions / hot_sid / "transcript.jsonl"
+        deadline = time.monotonic() + 2.0
+        writes = 0
+        while time.monotonic() < deadline and cold_sid not in seen:
+            with hot_tx.open("a", encoding="utf-8") as fh:
+                fh.write(f'{{"id":"hot-{writes}"}}\n')
+            writes += 1
+            time.sleep(0.02)
+
+        assert cold_sid in seen, f"cold session starved despite {writes} hot writes"
+        assert hot_sid in seen
+    finally:
+        watch.stop()
+
+    assert watch.fd_count() == 0
+    assert len(os.listdir("/dev/fd")) == fds_before
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS kqueue watch is Darwin-only")
+def test_macos_kqueue_watch_stop_close_race_never_writes_closed_fd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MAJOR-3 (race 1): ``stop()`` and ``_close_all()`` serialize ``_kill_w`` write vs close."""
+    sessions = tmp_path / "sessions"
+    sessions.mkdir()
+    (sessions / "aaaaaaaaaaaa").mkdir()
+
+    fds_before = len(os.listdir("/dev/fd"))
+    bad_writes: list[tuple[int, OSError]] = []
+    real_write = os.write
+
+    def checked_write(fd: int, data: bytes) -> int:
+        try:
+            return real_write(fd, data)
+        except OSError as exc:
+            # EBADF here would mean ``stop()`` wrote after ``_close_all()`` closed ``_kill_w``.
+            if exc.errno == errno.EBADF:
+                bad_writes.append((fd, exc))
+            raise
+
+    with monkeypatch.context() as mp:
+        mp.setattr(session_watch.os, "write", checked_write)
+        for _ in range(15):
+            watch = session_watch.MacSessionWatch(sessions, lambda _sid: None, sweep_interval_s=5.0)
+            watch.start()
+            barrier = threading.Barrier(2)
+
+            def _do_close(w: session_watch.MacSessionWatch = watch) -> None:
+                barrier.wait()
+                w._close_all()
+
+            closer = threading.Thread(target=_do_close)
+            closer.start()
+            barrier.wait()
+            watch.stop()
+            closer.join(timeout=2.0)
+
+    assert bad_writes == [], f"stop() wrote to a closed _kill_w fd: {bad_writes!r}"
+    assert len(os.listdir("/dev/fd")) == fds_before
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS kqueue watch is Darwin-only")
+def test_macos_kqueue_watch_aborted_add_and_attach_leak_zero_fds(tmp_path: Path) -> None:
+    """MAJOR-3 (race 2): concurrent stop or eviction during open closes the new FD immediately."""
+    sessions = tmp_path / "sessions"
+    sessions.mkdir()
+    s1 = "aaaaaaaaaaaa"
+    s2 = "bbbbbbbbbbbb"
+    (sessions / s1).mkdir()
+    (sessions / s2).mkdir()
+
+    fds_before = len(os.listdir("/dev/fd"))
+
+    # Keep the reader thread parked so the test drives ``_attach_transcript_fd``
+    # and ``_add_hot_session`` deterministically against the real kqueue/FDs.
+    watch = session_watch.MacSessionWatch(sessions, lambda _sid: None, sweep_interval_s=30.0)
+
+    def _parked_run() -> None:
+        watch._stop.wait()
+
+    watch._run = _parked_run  # type: ignore[method-assign]
+    watch.start()
+    try:
+        # Case A: ``_attach_transcript_fd`` races with LRU eviction/unwatch of ``s1``.
+        entry = watch._hot[s1]
+        (sessions / s1 / "transcript.jsonl").write_text('{"id":"1"}\n', encoding="utf-8")
+        orig_register = watch._register_vnode
+        attach_hooks = 0
+
+        def evict_during_attach(fd: int, fflags: int, token: int) -> bool:
+            nonlocal attach_hooks
+            attach_hooks += 1
+            ok = orig_register(fd, fflags, token)
+            # Evict ``s1`` right after opening & registering ``tx_fd``, before storing.
+            watch._unwatch_session(s1, keep_cold_stamp=False)
+            return ok
+
+        watch._register_vnode = evict_during_attach  # type: ignore[method-assign]
+        fds_mid = len(os.listdir("/dev/fd"))
+        watch._attach_transcript_fd(s1, entry)
+        assert attach_hooks == 1
+        assert entry.transcript_fd is None
+        assert s1 not in watch._hot
+        # ``s1``'s dir_fd was closed by ``_unwatch_session`` and ``tx_fd`` was closed on discard.
+        assert len(os.listdir("/dev/fd")) == fds_mid - 1
+
+        # Case B: ``_add_hot_session`` races with ``stop()``/``_close_all()`` during open.
+        s3 = "cccccccccccc"
+        (sessions / s3).mkdir()
+        add_hooks = 0
+
+        def close_during_add(fd: int, fflags: int, token: int) -> bool:
+            nonlocal add_hooks
+            add_hooks += 1
+            ok = orig_register(fd, fflags, token)
+            watch._stop.set()
+            watch._close_all()
+            return ok
+
+        watch._register_vnode = close_during_add  # type: ignore[method-assign]
+        assert watch._add_hot_session(s3) is False
+        assert add_hooks == 1
+        assert s3 not in watch._hot
+        assert watch.fd_count() == 0
+    finally:
+        watch.stop()
+
+    assert len(os.listdir("/dev/fd")) == fds_before, "aborted add/attach leaked file descriptors"

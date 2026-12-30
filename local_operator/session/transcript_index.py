@@ -134,7 +134,7 @@ import zlib
 from bisect import bisect_left, bisect_right
 from collections import OrderedDict
 from collections.abc import Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from copy import copy as _shallow_copy
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -6057,6 +6057,68 @@ def refresh_index(config_dir: str | Path, session_id: str) -> TranscriptIndex | 
         return _refresh_index_locked(config_dir, session_id)
 
 
+#: Unpatched reference so :func:`start_refresh` honours unit tests that
+#: monkeypatch ``refresh_index`` while offloading huge real journals to
+#: ``local_operator.session.index_builder`` in production.
+_ORIGINAL_REFRESH_INDEX = refresh_index
+#: Journals at or above this size (32 MiB) offload background refreshes to the
+#: ``index_builder`` subprocess (``os.nice(10)``, machine-wide lock, zero GIL
+#: contention in ``lop serve``, and full memory release on exit).
+_SUBPROCESS_BUILD_MIN_BYTES: int = 32 * 1024 * 1024
+#: Grace period after ``terminate()`` before ``kill()`` when a subprocess build
+#: is cancelled.
+_SUBPROCESS_REAP_TIMEOUT_S: float = 2.0
+
+
+async def _run_index_builder_subprocess(
+    config_dir: str | Path,
+    session_id: str,
+) -> int | None:
+    """Run ``local_operator.session.index_builder`` out of process and return exit code.
+
+    Returns ``None`` if the child could not be spawned (``OSError``), letting
+    the caller fall back cleanly to an in-process refresh. On cancellation,
+    terminates and reaps the child (escalating to ``kill()`` past
+    :data:`_SUBPROCESS_REAP_TIMEOUT_S`) so no orphan builder leaks.
+    """
+    from local_operator.interpreter import python_argv
+    from local_operator.procstate import detached_popen_kwargs
+    from local_operator.session.journal_order import _builder_env
+
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *python_argv("-m", "local_operator.session.index_builder"),
+            str(config_dir),
+            session_id,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+            env=_builder_env(),
+            **detached_popen_kwargs(),
+        )
+    except OSError:
+        logger.debug(
+            "transcript index builder spawn failed for session %s; falling back in-process",
+            session_id,
+            exc_info=True,
+        )
+        return None
+    try:
+        return await proc.wait()
+    except asyncio.CancelledError:
+        if proc.returncode is None:
+            with suppress(ProcessLookupError):
+                proc.terminate()
+            try:
+                await asyncio.wait_for(proc.wait(), _SUBPROCESS_REAP_TIMEOUT_S)
+            except (TimeoutError, OSError):
+                with suppress(ProcessLookupError):
+                    proc.kill()
+                with suppress(OSError):
+                    await proc.wait()
+        raise
+
+
 #: How long a builder waits for another builder of the SAME session before it
 #: scans on its own (see :func:`refresh_index`). Sized above the slowest build
 #: measured, so a waiter behind a healthy build still dedups: a cold scan of the
@@ -7387,19 +7449,62 @@ def start_refresh(
             # route's ``a.wire.frame kind=snapshot`` row says whether the scan
             # started before or after the first frame was written.
             open_trace.mark("index.refresh_start", session=session_id, deferred=hold is not None)
-        # Set in THIS task's own context, which ``to_thread`` copies into the
-        # worker: only this refresh yields, and ``refresh_index``'s signature
-        # (which tests and callers substitute) stays two-argument.
-        _YIELD_TO.set(_yield_to_other_opens(key, config_dir, session_id))
-        _PREVIOUS_INDEX.set(previous_index)
-        try:
-            result = await _run_off_loop(
-                refresh_executors, ("background",), refresh_index, config_dir, session_id
+        result: TranscriptIndex | None = None
+        offloaded = False
+        if (
+            refresh_index is _ORIGINAL_REFRESH_INDEX
+            and os.environ.get("LOCAL_OPERATOR_INDEX_SUBPROCESS") != "0"
+        ):
+            journal_stat = await _run_off_loop(
+                refresh_executors,
+                ("meta", "background"),
+                _stat_or_none,
+                _journal_path(config_dir, session_id),
             )
-        finally:
-            # Drop the strong reference immediately once the worker finishes
-            # instead of keeping a prior multi-MB TranscriptIndex pinned.
-            _PREVIOUS_INDEX.set(None)
+            if journal_stat is not None and journal_stat.st_size >= _SUBPROCESS_BUILD_MIN_BYTES:
+                from local_operator.session import index_builder
+
+                returncode = await _run_index_builder_subprocess(config_dir, session_id)
+                if returncode == 0:
+                    offloaded = True
+                    result = await _run_off_loop(
+                        refresh_executors,
+                        ("background",),
+                        read_index,
+                        config_dir,
+                        session_id,
+                    )
+                elif returncode == index_builder.EXIT_BUSY:
+                    # Another builder holds the machine-wide lock; do NOT fall
+                    # back to an in-process huge-journal parse (defeats GIL
+                    # isolation). Existing index/prefix keeps serving.
+                    logger.debug(
+                        "transcript index builder busy for session %s; "
+                        "skipping in-process huge-journal parse",
+                        session_id,
+                    )
+                    return None
+                elif returncode is not None:
+                    logger.warning(
+                        "transcript index builder exited %d for session %s; "
+                        "falling back in-process",
+                        returncode,
+                        session_id,
+                    )
+        if not offloaded:
+            # Set in THIS task's own context, which ``to_thread`` copies into the
+            # worker: only this refresh yields, and ``refresh_index``'s signature
+            # (which tests and callers substitute) stays two-argument.
+            _YIELD_TO.set(_yield_to_other_opens(key, config_dir, session_id))
+            _PREVIOUS_INDEX.set(previous_index)
+            try:
+                result = await _run_off_loop(
+                    refresh_executors, ("background",), refresh_index, config_dir, session_id
+                )
+            finally:
+                # Drop the strong reference immediately once the worker finishes
+                # instead of keeping a prior multi-MB TranscriptIndex pinned.
+                _PREVIOUS_INDEX.set(None)
         if result is not None:
             from local_operator.session import index_read_model
 

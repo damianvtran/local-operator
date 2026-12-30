@@ -97,7 +97,7 @@ from pydantic import (
 )
 from rich.cells import cell_len
 
-from local_operator import heavy_lease, heavy_scope, memory_guard
+from local_operator import heavy_lease, heavy_scope, memory_guard, owned_process_group
 from local_operator.agent_shell import AGENT_SHELL_ENV, MAY_DELEGATE_ENV
 from local_operator.atomic_files import (
     atomic_write_text,
@@ -6777,6 +6777,17 @@ async def _execute_bash(
             guard_spawned.record(
                 spawned.pid, getattr(context, "session_id", None) if context else None, spawned
             )
+        # Deprioritize detached tool shell groups gently from the parent so
+        # compilers/test-runners yield CPU to ``lop serve`` and the UI (never
+        # ``preexec_fn``, which is unsafe in multi-threaded Python and disables
+        # ``posix_spawn``). Scoped leases apply it inside ``service.spawn``
+        # before launching any payload.
+        if (
+            service is None
+            and options.get("start_new_session") is True
+            and spawned.returncode is None
+        ):
+            owned_process_group.apply_tool_nice(spawned.pid)
         return spawned
 
     def _scoped_start_abort_line() -> str:

@@ -37,6 +37,7 @@ and is the property ``session/peer_rows.py`` states for itself.
 from __future__ import annotations
 
 import logging
+import math
 from pathlib import Path
 from typing import Any, Literal
 
@@ -187,7 +188,7 @@ def peer_catalogue(root: Path | None = None) -> dict[str, Any]:
     reported 4 for a peer holding 2, for every reader of this field, while the sidebar
     (which counts its own grouped rows) said 2.
     """
-    from local_operator.session.peer_rows import peer_session_rows
+    from local_operator.session import peer_rows
 
     if not has_any_network(root):
         return {"self_device_id": None, "peers": [], "degraded": []}
@@ -199,8 +200,17 @@ def peer_catalogue(root: Path | None = None) -> dict[str, Any]:
     # same reason (``session.peer_rows.peer_session_rows``), so this is the second half
     # of one rule rather than a second rule — QA round 1, Q1 measured 4 here for a
     # device holding 2 conversations it shared two networks with.
+    #
+    # Reuse any already-cached peer listing (fresh OR stale while
+    # ``_DesktopPeerRowsRefresher`` refreshes off-path) instead of blocking
+    # ``lop-io-mesh`` in a redundant 12 s ``net_catalog`` fan-out on
+    # ``GET /v1/desktop/peers``. Cold/seeded-only caches still perform one read.
     held: dict[str, set[str]] = {}
-    for row in peer_session_rows(root):
+    age = peer_rows.listing_age_s(root)
+    listing_kwargs: dict[str, Any] = (
+        {"cached_only": True} if age is not None and math.isfinite(age) else {}
+    )
+    for row in peer_rows.peer_session_rows(root, **listing_kwargs):
         device = str(getattr(row, "owner_device", "") or "")
         session_id = str(getattr(row, "id", "") or "")
         if device and session_id:

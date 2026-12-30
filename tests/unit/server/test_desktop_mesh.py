@@ -3084,3 +3084,53 @@ async def test_peer_refresher_kick_skips_redundant_refresh_when_fresh(
         await pool.close()
         executors.shutdown(wait=True)
         peer_rows.clear_cache()
+
+
+def test_peer_catalogue_reuses_stale_cached_listing_without_redundant_fanout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``peer_catalogue`` reuses a finite cached listing (fresh or stale) instead of
+    triggering a second blocking ``net_catalog`` relay fan-out."""
+    from local_operator.server.utils import desktop_mesh as dm_utils
+    from local_operator.session import peer_rows
+
+    (tmp_path / "network" / "networks").mkdir(parents=True, exist_ok=True)
+    _join(
+        monkeypatch,
+        FakeRelay(
+            {
+                "net_peer_ls": [
+                    {
+                        "device_id": PEER,
+                        "name": "build-box",
+                        "network_id": NET_ONE,
+                        "reachable": True,
+                        "reason": "",
+                        "last_seen_at": 1789400123.4,
+                    }
+                ]
+            }
+        ),
+    )
+    peer_rows.clear_cache()
+    peer_rows._CACHE[str(tmp_path)] = peer_rows.ListingSnapshot(
+        started=time.monotonic() - (peer_rows.LISTING_TTL_S + 60.0),
+        rows=(_peer_row(id="c" * 12), _peer_row(id="d" * 12)),
+        unanswered=(),
+        read_at_ms=int(time.time() * 1000),
+    )
+
+    fanout_calls = 0
+
+    def spy_read(*args: Any, **kwargs: Any) -> Any:
+        nonlocal fanout_calls
+        fanout_calls += 1
+        return (), (), None
+
+    monkeypatch.setattr(peer_rows, "_read", spy_read)
+    try:
+        result = dm_utils.peer_catalogue(tmp_path)
+        assert fanout_calls == 0, "stale cached listing must not trigger redundant net_catalog dial"
+        assert result["peers"][0]["session_count"] == 2
+    finally:
+        peer_rows.clear_cache()

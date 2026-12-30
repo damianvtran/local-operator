@@ -216,3 +216,41 @@ def test_permissions_yield_committed_truth_or_unknown_never_stale_main(tmp_path,
         reader.close()
         target.chmod(original_mode)
         writer.close()
+
+
+def test_routing_reader_caches_ro_uri_and_refreshes_on_db_path_change(tmp_path, monkeypatch):
+    """_connect_routing_reader reuses cached RO URI instead of quoting as_uri() per connect."""
+    writer, key, _ = held_writer(tmp_path / "with spaces" / "usage_cache.db")
+    reader = UsageCacheStore(writer.db_path, read_only=True, wal_aware=True)
+    other_writer, other_key, _ = held_writer(tmp_path / "other?root" / "usage_cache.db")
+
+    as_uri_calls = 0
+    real_as_uri = Path.as_uri
+
+    def spy_as_uri(self: Path) -> str:
+        nonlocal as_uri_calls
+        as_uri_calls += 1
+        return real_as_uri(self)
+
+    monkeypatch.setattr(Path, "as_uri", spy_as_uri)
+    try:
+        # Initial connect + repeated close/reconnect on unchanged _db_path: zero as_uri calls.
+        assert fraction(reader, key) == 1.0
+        reader.close()
+        assert fraction(reader, key) == 1.0
+        reader.close()
+        assert fraction(reader, key) == 1.0
+        assert as_uri_calls == 0
+
+        # Mutating _db_path recomputes and caches the new URI exactly once.
+        reader.close()
+        reader._db_path = other_writer.db_path
+        assert fraction(reader, other_key) == 1.0
+        assert as_uri_calls == 1
+        reader.close()
+        assert fraction(reader, other_key) == 1.0
+        assert as_uri_calls == 1
+    finally:
+        reader.close()
+        other_writer.close()
+        writer.close()

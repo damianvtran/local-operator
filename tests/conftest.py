@@ -148,6 +148,17 @@ _AMBIENT_VARS = (
     # assert. Scrubbed; the sensor-specific cells set it explicitly via
     # monkeypatch.
     "LOCAL_OPERATOR_SIGINFO_SENSOR",
+    # The >=32 MiB transcript-index subprocess offload escape hatch
+    # (``session/transcript_index.py``). An inherited ``0`` would force every
+    # index-refresh test onto the in-process path instead of the shipped
+    # subprocess boundary; cells exercising the override set it via monkeypatch.
+    "LOCAL_OPERATOR_INDEX_SUBPROCESS",
+    # The POSIX nice override/escape hatch for spawned tool process groups
+    # (``owned_process_group.TOOL_NICE_ENV``). Inheriting an operator's value
+    # (e.g. ``0``/``off`` or a custom priority) would change the renice choice
+    # that process-group tests assert; cells covering overrides set it via
+    # monkeypatch.
+    "LOCAL_OPERATOR_TOOL_NICE",
     # The open-frame trace names a real output file, read once at import.
     # Inheriting it could append test timings to the operator's trace; tests
     # that exercise tracing must opt in with their own isolated output path.

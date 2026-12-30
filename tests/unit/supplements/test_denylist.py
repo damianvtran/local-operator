@@ -319,3 +319,20 @@ def test_cross_host_attachment_reference_allowed_while_other_config_paths_refuse
         guard(f"see /home/ec2-user/.local-operator/attachments/../{digest}.png")
     with pytest.raises(MemoryError, match="Sensitive path refused"):
         guard(f"see /home/ec2-user/.ssh/.local-operator/attachments/{digest}.png")
+
+
+def test_is_sensitive_resolve_false_skips_realpath_when_caller_resolved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``resolve=False`` with precomputed ``roots`` invokes zero ``os.path.realpath`` calls."""
+    target = tmp_path / "notes.md"
+    target.write_text("hi", encoding="utf-8")
+    roots = denylist._live_roots()
+
+    def _forbid_realpath(_p: object) -> str:
+        raise AssertionError("os.path.realpath must not be called when resolve=False & roots given")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os.path, "realpath", _forbid_realpath)
+        assert is_sensitive(target, resolve=False, roots=roots) == ""
+        assert is_sensitive(tmp_path / ".env", resolve=False, roots=roots) == denylist.RULE_NAME

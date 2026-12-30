@@ -60,7 +60,10 @@ import select
 import struct
 import sys
 import threading
+import time
+from collections import OrderedDict
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
@@ -142,6 +145,38 @@ _READ_SIZE: Final = 64 * 1024
 def supported() -> bool:
     """Whether this host can use the shallow inotify watch (Linux only)."""
     return sys.platform.startswith("linux")
+
+
+#: Maximum hot session directories watched simultaneously via macOS ``kqueue``
+#: ``EVFILT_VNODE`` (at most ``1 + 2 * 64 = 129`` ``O_EVTONLY`` FDs total).
+MAC_MAX_HOT_SESSIONS: Final = 64
+#: Cold-session shallow stat sweep interval while recent activity occurred.
+MAC_SWEEP_ACTIVE_S: Final = 15.0
+#: Cold-session shallow stat sweep interval when idle.
+MAC_SWEEP_IDLE_S: Final = 60.0
+_MAC_ACTIVE_WINDOW_S: Final = 120.0
+#: Shallow filenames statted per session root on macOS (never descends into
+#: ``scratchpad/`` or any nested subtree).
+_MAC_INDEXED_FILENAMES: Final = (
+    "transcript.jsonl",
+    "transcript.jsonl.zst",
+    "transcript.jsonl.gz",
+    "subagent-roster.v1.json",
+    "title.json",
+    "origin.json",
+    "desktop.json",
+)
+
+
+def mac_supported() -> bool:
+    """Whether this host can use the shallow macOS ``kqueue`` watch."""
+    return (
+        sys.platform == "darwin"
+        and callable(getattr(select, "kqueue", None))
+        and callable(getattr(select, "kevent", None))
+        and isinstance(getattr(select, "KQ_FILTER_VNODE", None), int)
+        and isinstance(getattr(select, "KQ_FILTER_READ", None), int)
+    )
 
 
 class _Syscalls:
@@ -482,3 +517,649 @@ class SessionDirWatch:
                 return
         if session is not None:
             self._on_session(session)
+
+
+@dataclass
+class _HotSession:
+    """Open ``O_EVTONLY`` vnode descriptors for one hot macOS session."""
+
+    dir_fd: int
+    dir_token: int
+    transcript_fd: int | None = None
+    transcript_token: int | None = None
+
+
+_StatTuple = tuple[int, int, int]
+_SessionStamp = tuple[_StatTuple | None, ...]
+
+
+def _stat_file_tuple(path: Path) -> _StatTuple | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (int(st.st_ino), int(st.st_size), int(st.st_mtime_ns))
+
+
+class MacSessionWatch:
+    """Shallow macOS ``kqueue`` watch on ``sessions/`` + bounded LRU of hot sessions.
+
+    WHY THIS REPLACES ``watchdog`` ``FSEventsObserver(recursive=True)`` ON MACOS.
+    ``watchdog``'s macOS FSEvents emitter calls ``os.walk()`` inside
+    ``generate_sub_moved_events`` whenever a directory moves anywhere under
+    ``sessions/`` — including ``sessions/<sid>/scratchpad/**`` worktrees and
+    build trees (measured live: 1,744 GIL waits / 5 s inside ``lop serve``).
+
+    ``MacSessionWatch`` watches ONLY:
+    * ``sessions/`` (1 ``O_EVTONLY`` FD): detects top-level session creation,
+      deletion, and rename immediately via shallow ``os.scandir(sessions)``;
+    * up to ``max_hot_sessions`` (default 64) most-recently-active sessions,
+      each with 1 ``O_EVTONLY`` FD on ``sessions/<sid>`` (catches atomic
+      replaces of ``title.json``, ``subagent-roster.v1.json``, archives) and 1
+      ``O_EVTONLY`` FD on ``sessions/<sid>/transcript.jsonl`` when present
+      (catches ``O_APPEND`` writes, which do not fire directory ``NOTE_WRITE``
+      on macOS) — at most ``2 * 64 + 1 = 129`` vnode FDs total;
+    * a periodic shallow stat sweep on ``kqueue.control`` timeout (15 s active,
+      60 s idle) over cold sessions outside the 64-FD hot LRU, statting only
+      indexed root files and NEVER descending into ``scratchpad/``.
+
+    All macOS-only ``os``/``select`` constants are fetched via ``getattr`` so
+    cross-platform AST checks (``test_windows_posix_calls``) stay clean.
+    """
+
+    def __init__(
+        self,
+        root: Path,
+        on_session: Callable[[str], None],
+        *,
+        on_overflow: Callable[[], None] | None = None,
+        on_failure: Callable[[OSError], None] | None = None,
+        max_hot_sessions: int = MAC_MAX_HOT_SESSIONS,
+        sweep_interval_s: float | None = None,
+    ) -> None:
+        self.root = Path(root)
+        self._on_session = on_session
+        self._on_overflow = on_overflow
+        self._on_failure = on_failure
+        self._max_hot_sessions = max(1, int(max_hot_sessions))
+        self._sweep_interval_s = sweep_interval_s
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._kq: Any = None
+        self._root_fd: int | None = None
+        self._kill_r: int | None = None
+        self._kill_w: int | None = None
+        self._known_dirs: set[str] = set()
+        self._hot: OrderedDict[str, _HotSession] = OrderedDict()
+        # Maps open vnode fd -> (monotonic_token, session_id, kind). Every
+        # kevent carries its registration token in ``udata`` so a stale event
+        # from a closed FD whose integer was recycled in the same ``kevent``
+        # batch (e.g. ``os.rename(s1, s2)``) is ignored instead of mis-dispatched.
+        self._fd_map: dict[int, tuple[int, str, str]] = {}
+        self._next_token: int = 1
+        self._kill_token: int = 0
+        self._root_token: int = 0
+        self._hot_stamps: dict[str, _SessionStamp] = {}
+        self._cold_stamps: dict[str, _SessionStamp] = {}
+        self._last_event_at = time.monotonic()
+        self._failed = False
+
+        # Resolve kqueue/vnode constants once via getattr for cross-platform safety.
+        self._kqueue_ctor: Any = getattr(select, "kqueue", None)
+        self._kevent_ctor: Any = getattr(select, "kevent", None)
+        self._filter_vnode: int = int(getattr(select, "KQ_FILTER_VNODE", 0))
+        self._filter_read: int = int(getattr(select, "KQ_FILTER_READ", 0))
+        self._ev_add_clear: int = int(getattr(select, "KQ_EV_ADD", 0)) | int(
+            getattr(select, "KQ_EV_CLEAR", 0)
+        )
+        self._note_write: int = int(getattr(select, "KQ_NOTE_WRITE", 0))
+        self._note_extend: int = int(getattr(select, "KQ_NOTE_EXTEND", 0))
+        self._note_rename: int = int(getattr(select, "KQ_NOTE_RENAME", 0))
+        self._note_delete: int = int(getattr(select, "KQ_NOTE_DELETE", 0))
+        self._note_attrib: int = int(getattr(select, "KQ_NOTE_ATTRIB", 0))
+        o_evtonly = int(getattr(os, "O_EVTONLY", 0))
+        o_cloexec = int(getattr(os, "O_CLOEXEC", 0))
+        self._open_flags: int = (o_evtonly if o_evtonly else os.O_RDONLY) | o_cloexec
+
+    # -- lifecycle ----------------------------------------------------------
+
+    def _alloc_token(self) -> int:
+        with self._lock:
+            token = self._next_token
+            self._next_token += 1
+            return token
+
+    def start(self) -> None:
+        """Open kqueue, seed root + top-N hot sessions, and start the reader thread."""
+        if not callable(self._kqueue_ctor) or not callable(self._kevent_ctor):
+            raise OSError(errno.ENOSYS, "kqueue unavailable on this platform")
+        kq: Any = self._kqueue_ctor()
+        self._kq = kq
+        try:
+            kill_r, kill_w = os.pipe()
+            os.set_blocking(kill_r, False)
+            os.set_blocking(kill_w, False)
+            self._kill_r = kill_r
+            self._kill_w = kill_w
+            self._kill_token = self._alloc_token()
+            kq.control(
+                [
+                    self._kevent_ctor(
+                        kill_r,
+                        filter=self._filter_read,
+                        flags=self._ev_add_clear,
+                        udata=self._kill_token,
+                    )
+                ],
+                0,
+                0,
+            )
+
+            root_fd = self._open_evtonly(self.root)
+            if root_fd is None:
+                raise OSError(errno.ENOENT, os.strerror(errno.ENOENT), str(self.root))
+            self._root_fd = root_fd
+            self._root_token = self._alloc_token()
+            root_fflags = (
+                self._note_write | self._note_rename | self._note_delete | self._note_extend
+            )
+            kq.control(
+                [
+                    self._kevent_ctor(
+                        root_fd,
+                        filter=self._filter_vnode,
+                        flags=self._ev_add_clear,
+                        fflags=root_fflags,
+                        udata=self._root_token,
+                    )
+                ],
+                0,
+                0,
+            )
+
+            # Seed top-level session directories ordered by mtime (newest hot).
+            dirs = self._list_session_dirs_with_mtime()
+            self._known_dirs = {name for name, _mtime in dirs}
+            dirs.sort(key=lambda pair: pair[1], reverse=True)
+            hot_seed = dirs[: self._max_hot_sessions]
+            cold_seed = dirs[self._max_hot_sessions :]
+            # Insert oldest-first so the newest session sits at the LRU tail.
+            for name, _mtime in reversed(hot_seed):
+                self._add_hot_session(name)
+            for name, _mtime in cold_seed:
+                self._cold_stamps[name] = self._shallow_stat(name)
+
+            self._last_event_at = time.monotonic()
+            self._thread = threading.Thread(target=self._run, name="library-watch", daemon=True)
+            self._thread.start()
+        except BaseException:
+            self._thread = None
+            self._close_all()
+            raise
+
+    def stop(self, timeout: float = 2.0) -> None:
+        self._stop.set()
+        # Hold ``self._lock`` across reading and writing ``_kill_w`` (opened
+        # non-blocking via ``os.set_blocking(..., False)``) and pair with
+        # closing ``_kill_w`` under the same lock in ``_close_all`` so a
+        # concurrent shutdown can never write ``b"!"`` into a closed/reused FD.
+        with self._lock:
+            kill_w = self._kill_w
+            if kill_w is not None:
+                try:
+                    os.write(kill_w, b"!")
+                except OSError:
+                    pass
+        thread = self._thread
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout)
+        self._close_all()
+
+    def join(self, timeout: float | None = None) -> None:
+        """Duck-types watchdog's ``Observer.join`` for the indexer's shutdown path."""
+        thread = self._thread
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout)
+
+    def watch_count(self) -> int:
+        """Watched session count plus root (matches :meth:`SessionDirWatch.watch_count`)."""
+        with self._lock:
+            if self._kq is None:
+                return 0
+            return (1 if self._root_fd is not None else 0) + len(self._hot)
+
+    def fd_count(self) -> int:
+        """Number of open ``O_EVTONLY`` vnode descriptors currently held."""
+        with self._lock:
+            if self._kq is None:
+                return 0
+            total = 1 if self._root_fd is not None else 0
+            for entry in self._hot.values():
+                total += 1 + (1 if entry.transcript_fd is not None else 0)
+            return total
+
+    def watched_paths(self) -> list[Path]:
+        with self._lock:
+            paths = [self.root] if self._root_fd is not None else []
+            return paths + [self.root / name for name in sorted(self._hot)]
+
+    # -- vnode fd management ------------------------------------------------
+
+    def _open_evtonly(self, path: Path) -> int | None:
+        try:
+            return os.open(os.fsencode(path), self._open_flags)
+        except OSError as exc:
+            if exc.errno in BUDGET_ERRNOS:
+                raise
+            return None
+
+    def _register_vnode(self, fd: int, fflags: int, token: int) -> bool:
+        with self._lock:
+            kq = self._kq
+            stopped = self._stop.is_set()
+        if kq is None or stopped:
+            return False
+        try:
+            kq.control(
+                [
+                    self._kevent_ctor(
+                        fd,
+                        filter=self._filter_vnode,
+                        flags=self._ev_add_clear,
+                        fflags=fflags,
+                        udata=token,
+                    )
+                ],
+                0,
+                0,
+            )
+            return True
+        except ValueError:
+            # ``kq`` was closed concurrently during shutdown.
+            return False
+        except OSError as exc:
+            if exc.errno in BUDGET_ERRNOS:
+                raise
+            return False
+
+    def _list_session_dirs_with_mtime(self) -> list[tuple[str, float]]:
+        out: list[tuple[str, float]] = []
+        with os.scandir(self.root) as entries:
+            for entry in entries:
+                try:
+                    if not entry.is_dir(follow_symlinks=False):
+                        continue
+                    mtime = float(entry.stat(follow_symlinks=False).st_mtime)
+                except OSError:
+                    continue
+                out.append((entry.name, mtime))
+        return out
+
+    def _shallow_stat(self, session_id: str) -> _SessionStamp:
+        session_dir = self.root / session_id
+        return tuple(_stat_file_tuple(session_dir / name) for name in _MAC_INDEXED_FILENAMES)
+
+    def _attach_transcript_fd(self, session_id: str, entry: _HotSession) -> None:
+        with self._lock:
+            if (
+                self._stop.is_set()
+                or self._kq is None
+                or self._hot.get(session_id) is not entry
+                or entry.transcript_fd is not None
+            ):
+                return
+        tx_fd = self._open_evtonly(self.root / session_id / "transcript.jsonl")
+        if tx_fd is None:
+            return
+        tx_token = self._alloc_token()
+        tx_fflags = (
+            self._note_write
+            | self._note_extend
+            | self._note_rename
+            | self._note_delete
+            | self._note_attrib
+        )
+        if not self._register_vnode(tx_fd, tx_fflags, tx_token):
+            try:
+                os.close(tx_fd)
+            except OSError:
+                pass
+            return
+        # Re-check lifecycle and eviction state under lock before storing so a
+        # concurrent ``stop()``/``_close_all()`` or LRU eviction never leaks ``tx_fd``.
+        discard_fd: int | None = None
+        with self._lock:
+            if (
+                self._stop.is_set()
+                or self._kq is None
+                or self._hot.get(session_id) is not entry
+                or entry.transcript_fd is not None
+            ):
+                discard_fd = tx_fd
+            else:
+                entry.transcript_fd = tx_fd
+                entry.transcript_token = tx_token
+                self._fd_map[tx_fd] = (tx_token, session_id, "transcript")
+        if discard_fd is not None:
+            try:
+                os.close(discard_fd)
+            except OSError:
+                pass
+
+    def _detach_transcript_fd(self, entry: _HotSession) -> None:
+        with self._lock:
+            tx_fd, entry.transcript_fd = entry.transcript_fd, None
+            tx_token, entry.transcript_token = entry.transcript_token, None
+            if tx_fd is not None:
+                mapped = self._fd_map.get(tx_fd)
+                if mapped is not None and mapped[0] == tx_token:
+                    self._fd_map.pop(tx_fd, None)
+        if tx_fd is not None:
+            try:
+                os.close(tx_fd)
+            except OSError:
+                pass
+
+    def _add_hot_session(self, session_id: str) -> bool:
+        with self._lock:
+            if self._stop.is_set() or self._kq is None:
+                return False
+            existing = self._hot.get(session_id)
+            if existing is not None:
+                self._hot.move_to_end(session_id)
+        if existing is not None:
+            self._attach_transcript_fd(session_id, existing)
+            return True
+
+        while True:
+            with self._lock:
+                if self._stop.is_set() or self._kq is None:
+                    return False
+                if len(self._hot) < self._max_hot_sessions:
+                    evicted_id: str | None = None
+                else:
+                    evicted_id = next(iter(self._hot))
+            if evicted_id is None:
+                break
+            self._unwatch_session(evicted_id, keep_cold_stamp=True)
+
+        dir_fd = self._open_evtonly(self.root / session_id)
+        if dir_fd is None:
+            return False
+        dir_token = self._alloc_token()
+        dir_fflags = self._note_write | self._note_rename | self._note_delete
+        if not self._register_vnode(dir_fd, dir_fflags, dir_token):
+            try:
+                os.close(dir_fd)
+            except OSError:
+                pass
+            return False
+
+        entry = _HotSession(dir_fd=dir_fd, dir_token=dir_token)
+        # Re-check lifecycle state under lock before storing so a concurrent
+        # ``stop()``/``_close_all()`` after a ``join()`` timeout never leaks ``dir_fd``.
+        discard_fd: int | None = None
+        with self._lock:
+            if self._stop.is_set() or self._kq is None or session_id in self._hot:
+                discard_fd = dir_fd
+            else:
+                self._hot[session_id] = entry
+                self._fd_map[dir_fd] = (dir_token, session_id, "dir")
+                self._cold_stamps.pop(session_id, None)
+        if discard_fd is not None:
+            try:
+                os.close(discard_fd)
+            except OSError:
+                pass
+            return False
+
+        self._attach_transcript_fd(session_id, entry)
+        stamp = self._shallow_stat(session_id)
+        with self._lock:
+            if not self._stop.is_set() and self._hot.get(session_id) is entry:
+                self._hot_stamps[session_id] = stamp
+        return True
+
+    def _unwatch_session(self, session_id: str, *, keep_cold_stamp: bool = False) -> None:
+        dir_fd: int | None = None
+        tx_fd: int | None = None
+        with self._lock:
+            entry = self._hot.pop(session_id, None)
+            if entry is not None:
+                dir_fd = entry.dir_fd
+                tx_fd, entry.transcript_fd = entry.transcript_fd, None
+                tx_token, entry.transcript_token = entry.transcript_token, None
+                mapped_dir = self._fd_map.get(dir_fd)
+                if mapped_dir is not None and mapped_dir[0] == entry.dir_token:
+                    self._fd_map.pop(dir_fd, None)
+                if tx_fd is not None:
+                    mapped_tx = self._fd_map.get(tx_fd)
+                    if mapped_tx is not None and mapped_tx[0] == tx_token:
+                        self._fd_map.pop(tx_fd, None)
+            stamp = self._hot_stamps.pop(session_id, None)
+        if keep_cold_stamp:
+            self._cold_stamps[session_id] = (
+                stamp if stamp is not None else self._shallow_stat(session_id)
+            )
+        else:
+            self._cold_stamps.pop(session_id, None)
+        for fd in (tx_fd, dir_fd):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+    def _close_all(self) -> None:
+        fds_to_close: list[int] = []
+        with self._lock:
+            kq, self._kq = self._kq, None
+            if self._root_fd is not None:
+                fds_to_close.append(self._root_fd)
+                self._root_fd = None
+            for entry in self._hot.values():
+                tx_fd, entry.transcript_fd = entry.transcript_fd, None
+                entry.transcript_token = None
+                if tx_fd is not None:
+                    fds_to_close.append(tx_fd)
+                fds_to_close.append(entry.dir_fd)
+            self._hot.clear()
+            self._fd_map.clear()
+            self._hot_stamps.clear()
+            self._cold_stamps.clear()
+            if self._kill_r is not None:
+                fds_to_close.append(self._kill_r)
+                self._kill_r = None
+            # Close ``_kill_w`` INSIDE ``self._lock`` so ``stop()`` (which
+            # holds ``self._lock`` across ``os.write(_kill_w, b"!")``) can
+            # never race against closing and recycling ``_kill_w``.
+            kill_w, self._kill_w = self._kill_w, None
+            if kill_w is not None:
+                try:
+                    os.close(kill_w)
+                except OSError:
+                    pass
+        for fd in fds_to_close:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if kq is not None:
+            try:
+                kq.close()
+            except OSError:
+                pass
+
+    def _fail(self, error: OSError) -> None:
+        if self._failed:
+            return
+        self._failed = True
+        self._stop.set()
+        self._close_all()
+        if self._on_failure is not None:
+            self._on_failure(error)
+
+    # -- event loop ---------------------------------------------------------
+
+    def _sweep_timeout(self) -> float:
+        if self._sweep_interval_s is not None:
+            return max(0.01, float(self._sweep_interval_s))
+        if time.monotonic() - self._last_event_at < _MAC_ACTIVE_WINDOW_S:
+            return MAC_SWEEP_ACTIVE_S
+        return MAC_SWEEP_IDLE_S
+
+    def _handle_root_change(self) -> None:
+        try:
+            with os.scandir(self.root) as entries:
+                current = {e.name for e in entries if e.is_dir(follow_symlinks=False)}
+        except OSError as exc:
+            self._fail(exc)
+            return
+        added = current - self._known_dirs
+        removed = self._known_dirs - current
+        self._known_dirs = current
+        for sid in sorted(removed):
+            self._unwatch_session(sid, keep_cold_stamp=False)
+            self._on_session(sid)
+        for sid in sorted(added):
+            try:
+                self._add_hot_session(sid)
+            except OSError as exc:
+                self._fail(exc)
+                return
+            self._on_session(sid)
+
+    def _shallow_sweep(self) -> None:
+        """Shallow stat pass over cold sessions outside the 64-FD hot LRU."""
+        self._handle_root_change()
+        if self._stop.is_set() or self._failed:
+            return
+        with self._lock:
+            hot_ids = set(self._hot)
+        cold_ids = sorted(self._known_dirs - hot_ids)
+        for sid in cold_ids:
+            if self._stop.is_set():
+                return
+            stamp = self._shallow_stat(sid)
+            if stamp != self._cold_stamps.get(sid):
+                self._cold_stamps[sid] = stamp
+                self._last_event_at = time.monotonic()
+                try:
+                    self._add_hot_session(sid)
+                except OSError as exc:
+                    self._fail(exc)
+                    return
+                self._on_session(sid)
+
+    def _run(self) -> None:
+        kill_r_fd = self._kill_r
+        kill_token = self._kill_token
+        root_fd = self._root_fd
+        root_token = self._root_token
+        next_sweep_at = time.monotonic() + self._sweep_timeout()
+        try:
+            while not self._stop.is_set():
+                with self._lock:
+                    kq = self._kq
+                if kq is None:
+                    break
+                # Bound ``kq.control`` wait by a monotonic sweep deadline so
+                # continuous hot-session traffic can never starve cold sessions.
+                now = time.monotonic()
+                sweep_interval = self._sweep_timeout()
+                if next_sweep_at > now + sweep_interval:
+                    next_sweep_at = now + sweep_interval
+                remaining = max(0.0, next_sweep_at - now)
+                try:
+                    events = kq.control(None, 64, remaining)
+                except InterruptedError:
+                    continue
+                except ValueError:
+                    # ``kq`` was closed concurrently during shutdown.
+                    break
+                except OSError as error:
+                    if not self._stop.is_set():
+                        self._fail(error)
+                    break
+                if self._stop.is_set():
+                    break
+                for ev in events:
+                    if self._stop.is_set():
+                        break
+                    ident = int(ev.ident)
+                    fflags = int(ev.fflags)
+                    ev_token = int(ev.udata)
+                    if ident == kill_r_fd and ev_token == kill_token:
+                        return
+                    if ident == root_fd and ev_token == root_token:
+                        self._last_event_at = time.monotonic()
+                        if fflags & (self._note_delete | self._note_rename):
+                            self._fail(
+                                OSError(
+                                    errno.ENOENT,
+                                    "sessions directory went away",
+                                    str(self.root),
+                                )
+                            )
+                            return
+                        self._handle_root_change()
+                        continue
+                    with self._lock:
+                        target = self._fd_map.get(ident)
+                    if target is None:
+                        continue
+                    token, sid, kind = target
+                    if ev_token != token:
+                        # Stale event from a closed FD whose integer was
+                        # recycled within the same ``kevent`` batch.
+                        continue
+                    self._last_event_at = time.monotonic()
+                    try:
+                        self._dispatch_session_event(sid, kind, fflags)
+                    except OSError as error:
+                        self._fail(error)
+                        return
+                    except Exception:  # noqa: BLE001 - a callback bug must not kill the watch
+                        logger.warning(
+                            "library: macOS journal watch event handling failed", exc_info=True
+                        )
+                if not self._stop.is_set() and time.monotonic() >= next_sweep_at:
+                    try:
+                        self._shallow_sweep()
+                    except Exception:  # noqa: BLE001 - keep watcher alive
+                        logger.warning("library: macOS cold sweep failed", exc_info=True)
+                    next_sweep_at = time.monotonic() + self._sweep_timeout()
+        finally:
+            self._close_all()
+
+    def _dispatch_session_event(self, sid: str, kind: str, fflags: int) -> None:
+        if kind == "dir":
+            if fflags & (self._note_delete | self._note_rename):
+                self._known_dirs.discard(sid)
+                self._unwatch_session(sid, keep_cold_stamp=False)
+                self._on_session(sid)
+                return
+            with self._lock:
+                entry = self._hot.get(sid)
+                if entry is not None:
+                    self._hot.move_to_end(sid)
+            if entry is not None:
+                self._attach_transcript_fd(sid, entry)
+            new_stamp = self._shallow_stat(sid)
+            old_stamp = self._hot_stamps.get(sid)
+            if new_stamp != old_stamp:
+                self._hot_stamps[sid] = new_stamp
+                self._on_session(sid)
+            return
+
+        # kind == "transcript": in-place append, attribute change, or rotation/compression.
+        with self._lock:
+            entry = self._hot.get(sid)
+            if entry is not None:
+                self._hot.move_to_end(sid)
+        if entry is not None and fflags & (self._note_delete | self._note_rename):
+            self._detach_transcript_fd(entry)
+            self._attach_transcript_fd(sid, entry)
+        self._hot_stamps[sid] = self._shallow_stat(sid)
+        self._on_session(sid)

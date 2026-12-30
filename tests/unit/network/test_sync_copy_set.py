@@ -2156,6 +2156,19 @@ _COMPUTED_PATH_CONSTANTS: dict[str, dict[str, str]] = {
             "for the real values and fails if the copy set misses one"
         ),
     },
+    "local_operator/library/session_watch.py": {
+        "_MAC_INDEXED_FILENAMES": (
+            "the fixed tuple of existing session-root filenames statted by "
+            "``MacSessionWatch`` during shallow macOS kqueue sweeps (read-only watch "
+            "list, never writes new entry types). Every element (``transcript.jsonl``, "
+            "``transcript.jsonl.zst``, ``transcript.jsonl.gz``, ``title.json``, "
+            "``origin.json``, ``desktop.json`` in ``sync.COPY_SET_NAMES``, and "
+            "``subagent-roster.v1.json`` in ``sync.NEVER_COPIED``) is already "
+            "classified by the copy set; "
+            "``test_mac_session_watch_indexed_filenames_are_all_classified`` verifies "
+            "the live tuple stays covered"
+        ),
+    },
 }
 
 #: The computed-name shape the derivation can still make a candidate: a container of
@@ -2386,6 +2399,16 @@ def test_the_transcripts_archive_forms_are_in_the_copy_set() -> None:
     assert compression.QUARANTINE_NAME.startswith(".") and compression.QUARANTINE_NAME.endswith(
         ".quarantine"
     )
+
+
+def test_mac_session_watch_indexed_filenames_are_all_classified() -> None:
+    """Every root filename watched by ``MacSessionWatch`` is already classified."""
+    from local_operator.library import session_watch
+
+    unclassified = sorted(
+        name for name in session_watch._MAC_INDEXED_FILENAMES if not _classified(name)
+    )
+    assert unclassified == [], f"unclassified watched session-root filenames: {unclassified}"
 
 
 # ---------------------------------------------------------------------------

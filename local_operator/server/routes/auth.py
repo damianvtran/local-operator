@@ -192,159 +192,165 @@ def _secret(body: SecretInput) -> str:
 
 
 @router.get("/v1/auth/providers", response_model=CRUDResponse)
-async def providers(host: DesktopAuth = Depends(get_desktop_auth)):
-    controller = host.controller()
-    try:
-        # The registry VIEW, assembled once (``ProviderController.view_rows``),
-        # rather than derived per field here: `configured`, `has_credential`,
-        # `stored_credentials`, `state` and `identity` are one credential read,
-        # and the TUI's pickers render the same row -- so the census cannot
-        # answer "needs login" where `/login ` says "env key".
-        view = controller.view_rows()
-        if view is None:
-            # No degradation exists for this route: the census IS a credential
-            # read, so "cannot tell" has to be an error rather than an empty
-            # list that reads as "no credentials anywhere". 503 rather than the
-            # 500 this used to raise through the stack: a locked or missing
-            # store is an environment fact the client may retry, not a bug it
-            # should report.
-            raise HTTPException(
-                503,
-                w.store_unreadable().envelope(),
-            )
-        from local_operator.providers.login_catalog import picker_description
+async def providers(request: Request, host: DesktopAuth = Depends(get_desktop_auth)):
+    def _build_providers() -> list[dict[str, Any]]:
+        controller = host.controller()
+        try:
+            # The registry VIEW, assembled once (``ProviderController.view_rows``),
+            # rather than derived per field here: `configured`, `has_credential`,
+            # `stored_credentials`, `state` and `identity` are one credential read,
+            # and the TUI's pickers render the same row -- so the census cannot
+            # answer "needs login" where `/login ` says "env key".
+            view = controller.view_rows()
+            if view is None:
+                # No degradation exists for this route: the census IS a credential
+                # read, so "cannot tell" has to be an error rather than an empty
+                # list that reads as "no credentials anywhere". 503 rather than the
+                # 500 this used to raise through the stack: a locked or missing
+                # store is an environment fact the client may retry, not a bug it
+                # should report.
+                raise HTTPException(
+                    503,
+                    w.store_unreadable().envelope(),
+                )
+            from local_operator.providers.login_catalog import picker_description
 
-        rows = []
-        for view_row in view:
-            provider = view_row.definition
-            storage_id = credential_provider_id(provider.id)
-            if storage_id != provider.id or provider.wire == "mock":
-                continue
-            storage = get_provider_definition(storage_id) or provider
-            methods = [
-                {
-                    "id": method.id,
-                    "label": (
-                        picker_description(method.id)
-                        if method.id == "google-ai-ultra"
-                        else method.name
-                    ),
-                    "kind": method.login_kind,
-                    # Registry-declared flavours already carry distinct ids
-                    # (`openai-device`, `zai-oauth`), so their chooser key is
-                    # just that id. The field exists so EVERY method has one
-                    # stable key, rather than the renderer guessing which
-                    # providers happen to need one.
-                    "method_id": method.id,
-                    "requires_secret_input": method.paste_prompt_required,
-                    "paste_fallback": method.paste_code_flow,
-                    # Per METHOD, because the route decides the spelling: a Kimi
-                    # OAuth grant reaches a host that names K3 `k3`, a Kimi key
-                    # one that names it `kimi-k3`.
-                    "suggested_model": _suggestion(
-                        storage_id, oauth=method.login_kind != "api_key"
-                    ),
-                }
-                for method in PROVIDER_REGISTRY
-                if credential_provider_id(method.id) == storage_id and method.login is not None
-            ]
-            if storage.env_keys is not None and not any(m["kind"] == "api_key" for m in methods):
-                # A SYNTHESIZED method, so it needs a key distinct from the
-                # browser/device method it sits beside. Both used to be `id:
-                # provider.id`, so anthropic shipped two methods called
-                # "anthropic": the React key collided and
-                # `find(c => c.id === methodId)` always resolved the FIRST
-                # match, leaving the API-key panel unreachable (design D2).
-                #
-                # `method_id` is the CHOOSER identity; `id` stays the provider
-                # the flow acts on. They are genuinely two different things and
-                # were only ever equal by coincidence -- `auth.key` and
-                # `auth.start` resolve a PROVIDER through
-                # `credential_provider_id`, which knows nothing about a
-                # per-method suffix, so overloading `id` here would send a saved
-                # key to a provider that does not exist.
-                methods.append(
+            rows = []
+            for view_row in view:
+                provider = view_row.definition
+                storage_id = credential_provider_id(provider.id)
+                if storage_id != provider.id or provider.wire == "mock":
+                    continue
+                storage = get_provider_definition(storage_id) or provider
+                methods = [
+                    {
+                        "id": method.id,
+                        "label": (
+                            picker_description(method.id)
+                            if method.id == "google-ai-ultra"
+                            else method.name
+                        ),
+                        "kind": method.login_kind,
+                        # Registry-declared flavours already carry distinct ids
+                        # (`openai-device`, `zai-oauth`), so their chooser key is
+                        # just that id. The field exists so EVERY method has one
+                        # stable key, rather than the renderer guessing which
+                        # providers happen to need one.
+                        "method_id": method.id,
+                        "requires_secret_input": method.paste_prompt_required,
+                        "paste_fallback": method.paste_code_flow,
+                        # Per METHOD, because the route decides the spelling: a Kimi
+                        # OAuth grant reaches a host that names K3 `k3`, a Kimi key
+                        # one that names it `kimi-k3`.
+                        "suggested_model": _suggestion(
+                            storage_id, oauth=method.login_kind != "api_key"
+                        ),
+                    }
+                    for method in PROVIDER_REGISTRY
+                    if credential_provider_id(method.id) == storage_id and method.login is not None
+                ]
+                if storage.env_keys is not None and not any(
+                    m["kind"] == "api_key" for m in methods
+                ):
+                    # A SYNTHESIZED method, so it needs a key distinct from the
+                    # browser/device method it sits beside. Both used to be `id:
+                    # provider.id`, so anthropic shipped two methods called
+                    # "anthropic": the React key collided and
+                    # `find(c => c.id === methodId)` always resolved the FIRST
+                    # match, leaving the API-key panel unreachable (design D2).
+                    #
+                    # `method_id` is the CHOOSER identity; `id` stays the provider
+                    # the flow acts on. They are genuinely two different things and
+                    # were only ever equal by coincidence -- `auth.key` and
+                    # `auth.start` resolve a PROVIDER through
+                    # `credential_provider_id`, which knows nothing about a
+                    # per-method suffix, so overloading `id` here would send a saved
+                    # key to a provider that does not exist.
+                    methods.append(
+                        {
+                            "id": provider.id,
+                            "method_id": f"{provider.id}:api-key",
+                            "label": "API key",
+                            "kind": "api_key",
+                            "requires_secret_input": True,
+                            "paste_fallback": False,
+                            "suggested_model": _suggestion(storage_id),
+                        }
+                    )
+                # The featured OpenAI card leads with ChatGPT before sign-in.
+                # Once connected, Make default must follow the actual route, not
+                # offer a subscription model to a key-only account.
+                if storage_id == "openai" and not view_row.has_credential:
+                    suggestion = suggested_model_for(storage_id, oauth=True)
+                elif storage_id in ("openai", "google-vertex"):
+                    suggestion = stored_route_suggestion(storage_id, host.store)
+                else:
+                    suggestion = suggested_model_for(storage_id)
+                rows.append(
                     {
                         "id": provider.id,
-                        "method_id": f"{provider.id}:api-key",
-                        "label": "API key",
-                        "kind": "api_key",
-                        "requires_secret_input": True,
-                        "paste_fallback": False,
-                        "suggested_model": _suggestion(storage_id),
+                        "name": provider.name,
+                        # The clean title, server-owned: a client shows `brand`
+                        # beside the id without re-deriving it from `name` (the
+                        # parenthetical is a login-flavour qualifier, not a brand).
+                        "brand": provider_brand(provider),
+                        # The registry's WIRE fact, sorted for a stable wire (the
+                        # field is a frozenset, whose iteration order is not).
+                        "capabilities": sorted(provider.capabilities),
+                        # The MACHINE state of the TUI's three-plus-two states (see
+                        # `ProviderController.view_rows`): copy stays per-surface,
+                        # the fact does not.
+                        "state": view_row.state,
+                        # The stored account's label, when there is EXACTLY one
+                        # credential row; null for multi-account and for anything
+                        # unknown -- never invented from the dedupe key.
+                        "identity": view_row.identity,
+                        # Same count as `stored_credentials`, under the name the
+                        # account list reads.
+                        "account_count": view_row.account_count,
+                        "auth_methods": methods,
+                        "storage_id": storage_id,
+                        "search_aliases": list(provider.search_aliases),
+                        "login_kind": provider.login_kind,
+                        "accepts_api_key": storage.accepts_api_key,
+                        "local": provider.allows_missing_api_key,
+                        "credential_name": env_key_name(storage_id),
+                        "paste_required": provider.paste_prompt_required,
+                        "paste_supported": provider.accepts_paste_prompt,
+                        # Configured is not verified: this census never refreshes a
+                        # grant or contacts a provider just because Settings opened.
+                        "configured": view_row.usable,
+                        # `configured` for a LOCAL provider means only "needs no
+                        # credential", which is not "reachable" -- nothing here has
+                        # contacted the server. Rendering the two as one fact put a
+                        # green "Connected" badge on five local providers with
+                        # nothing listening (design D1 / UX U1). Callers that want
+                        # to state reachability must probe, on an explicit action.
+                        "credential_optional": provider.allows_missing_api_key,
+                        # A credential the app could actually run on, from the store
+                        # OR the environment -- `stored_credentials` counts only the
+                        # store, so an env-key provider reads as 0 while being fully
+                        # usable, and grouping on that count alone would mislabel it.
+                        "has_credential": view_row.has_credential,
+                        "stored_credentials": view_row.stored_credentials,
+                        "base_url": provider.base_url,
+                        "suggested_model": (
+                            {"id": suggestion.id, "name": suggestion.name}
+                            if suggestion is not None
+                            else None
+                        ),
                     }
                 )
-            # The featured OpenAI card leads with ChatGPT before sign-in.
-            # Once connected, Make default must follow the actual route, not
-            # offer a subscription model to a key-only account.
-            if storage_id == "openai" and not view_row.has_credential:
-                suggestion = suggested_model_for(storage_id, oauth=True)
-            elif storage_id in ("openai", "google-vertex"):
-                suggestion = stored_route_suggestion(storage_id, host.store)
-            else:
-                suggestion = suggested_model_for(storage_id)
-            rows.append(
-                {
-                    "id": provider.id,
-                    "name": provider.name,
-                    # The clean title, server-owned: a client shows `brand`
-                    # beside the id without re-deriving it from `name` (the
-                    # parenthetical is a login-flavour qualifier, not a brand).
-                    "brand": provider_brand(provider),
-                    # The registry's WIRE fact, sorted for a stable wire (the
-                    # field is a frozenset, whose iteration order is not).
-                    "capabilities": sorted(provider.capabilities),
-                    # The MACHINE state of the TUI's three-plus-two states (see
-                    # `ProviderController.view_rows`): copy stays per-surface,
-                    # the fact does not.
-                    "state": view_row.state,
-                    # The stored account's label, when there is EXACTLY one
-                    # credential row; null for multi-account and for anything
-                    # unknown -- never invented from the dedupe key.
-                    "identity": view_row.identity,
-                    # Same count as `stored_credentials`, under the name the
-                    # account list reads.
-                    "account_count": view_row.account_count,
-                    "auth_methods": methods,
-                    "storage_id": storage_id,
-                    "search_aliases": list(provider.search_aliases),
-                    "login_kind": provider.login_kind,
-                    "accepts_api_key": storage.accepts_api_key,
-                    "local": provider.allows_missing_api_key,
-                    "credential_name": env_key_name(storage_id),
-                    "paste_required": provider.paste_prompt_required,
-                    "paste_supported": provider.accepts_paste_prompt,
-                    # Configured is not verified: this census never refreshes a
-                    # grant or contacts a provider just because Settings opened.
-                    "configured": view_row.usable,
-                    # `configured` for a LOCAL provider means only "needs no
-                    # credential", which is not "reachable" -- nothing here has
-                    # contacted the server. Rendering the two as one fact put a
-                    # green "Connected" badge on five local providers with
-                    # nothing listening (design D1 / UX U1). Callers that want
-                    # to state reachability must probe, on an explicit action.
-                    "credential_optional": provider.allows_missing_api_key,
-                    # A credential the app could actually run on, from the store
-                    # OR the environment -- `stored_credentials` counts only the
-                    # store, so an env-key provider reads as 0 while being fully
-                    # usable, and grouping on that count alone would mislabel it.
-                    "has_credential": view_row.has_credential,
-                    "stored_credentials": view_row.stored_credentials,
-                    "base_url": provider.base_url,
-                    "suggested_model": (
-                        {"id": suggestion.id, "name": suggestion.name}
-                        if suggestion is not None
-                        else None
-                    ),
-                }
-            )
-            if view_row.sign_in_required is not None:
-                # Explicit false is meaningful; None is not applicable and is
-                # omitted rather than emitted as null. No grant data leaves here.
-                rows[-1]["sign_in_required"] = view_row.sign_in_required
-        return _reply({"providers": rows})
-    finally:
-        controller.close()
+                if view_row.sign_in_required is not None:
+                    # Explicit false is meaningful; None is not applicable and is
+                    # omitted rather than emitted as null. No grant data leaves here.
+                    rows[-1]["sign_in_required"] = view_row.sign_in_required
+            return rows
+        finally:
+            controller.close()
+
+    rows = await run_interactive(request, _build_providers)
+    return _reply({"providers": rows})
 
 
 def _dead_radient_reason_and_org(
@@ -528,11 +534,11 @@ async def remove_account(
             # The same gate close as `lop logout radient` (agent review R2): the org
             # Agent Hub must not stay advertised for an account that was removed.
             host.store.org_hub_signed_out()
+        from local_operator.providers.auth_cli import _invalidate_cached_listing
+
+        _invalidate_cached_listing(row.provider)
 
     await run_interactive(request, _remove)
-    from local_operator.providers.auth_cli import _invalidate_cached_listing
-
-    _invalidate_cached_listing(row.provider)
     return _reply(
         {"id": account_id}, "Stored account removed. Environment credentials are unchanged."
     )
@@ -680,20 +686,23 @@ async def save_key(
         )
     # AuthStore owns alias translation and source precedence. Use the same
     # login tier as the terminal; do not create a renderer-owned secret store.
-    await run_interactive(
-        request,
-        host.store.upsert_credential,
-        storage_id,
-        {"type": "api_key", "source": "login", "key": secret},
-    )
-    from local_operator.providers.auth_cli import _invalidate_cached_listing
+    # Run the credential write, cached listing invalidation, and first-run
+    # default application together on ``executors.interactive`` (never on
+    # MainThread or ``lop-io-default``).
 
-    _invalidate_cached_listing(storage_id)
-    # `oauth=False`: this stored a KEY, even under a provider whose own login is
-    # OAuth, and the key's host decides the suggested model's spelling.
-    applied = await asyncio.to_thread(
-        apply_desktop_login_defaults, host.config_manager, storage_id, oauth=False
-    )
+    def _persist_and_apply_defaults() -> dict[str, Any] | None:
+        host.store.upsert_credential(
+            storage_id,
+            {"type": "api_key", "source": "login", "key": secret},
+        )
+        from local_operator.providers.auth_cli import _invalidate_cached_listing
+
+        _invalidate_cached_listing(storage_id)
+        # `oauth=False`: this stored a KEY, even under a provider whose own login is
+        # OAuth, and the key's host decides the suggested model's spelling.
+        return apply_desktop_login_defaults(host.config_manager, storage_id, oauth=False)
+
+    applied = await run_interactive(request, _persist_and_apply_defaults)
     # A saved key strands and un-strands providers exactly as a sign-in does, so
     # the same repair runs here (see utils/desktop_rehome): without it, the user
     # who fixes their setup by pasting a key would keep every open session on the
@@ -766,14 +775,50 @@ async def probe_provider(provider_id: str, host: DesktopAuth = Depends(get_deskt
 
 
 @router.delete("/v1/auth/providers/{provider_id}/credentials", response_model=CRUDResponse)
-async def logout(provider_id: str, host: DesktopAuth = Depends(get_desktop_auth)):
-    controller = host.controller()
+async def logout(
+    provider_id: str,
+    request: Request,
+    host: DesktopAuth = Depends(get_desktop_auth),
+):
+    from local_operator.providers import controller as _controller_mod
+    from local_operator.providers.controller import ProviderController
+
+    def _logout_offloop() -> Any | None:
+        controller = host.controller()
+        is_standard = (
+            isinstance(controller, ProviderController)
+            and type(controller).logout is ProviderController.logout
+            and "logout" not in getattr(controller, "__dict__", {})
+        )
+        if not is_standard:
+            return controller
+        try:
+            definition = get_provider_definition(provider_id)
+            if definition is None:
+                raise ValueError(f"Unknown provider: {provider_id}")
+            targets = {provider_id, definition.store_credentials_as or provider_id}
+            removed = 0
+            for target in sorted(targets):
+                removed += controller.auth_store.delete_credentials_for_provider(
+                    target, disabled_cause="logged-out"
+                )
+            if removed == 0:
+                raise ValueError(f"No stored credentials for '{provider_id}'.")
+            for storage_id in sorted({credential_provider_id(t) for t in targets}):
+                _controller_mod._invalidate_cached_listing(storage_id)
+            return None
+        finally:
+            controller.close()
+
     try:
-        await controller.logout(provider_id)
+        custom_controller = await run_interactive(request, _logout_offloop)
+        if custom_controller is not None:
+            try:
+                await custom_controller.logout(provider_id)
+            finally:
+                custom_controller.close()
     except ValueError:
         raise HTTPException(422, w.credentials_missing().envelope())
-    finally:
-        controller.close()
     return _reply({}, "Stored credentials removed. Environment credentials are unchanged.")
 
 
@@ -965,7 +1010,7 @@ async def bedrock_connect(
         inp = _bedrock_input(body)
     except blogin.InputInvalid as error:
         raise _invalid_input(error) from None
-    region = await asyncio.to_thread(blogin.effective_region, inp)
+    region = await run_interactive(request, blogin.effective_region, inp)
     verdict = await blogin.check_input(inp, region)
     if verdict.valid is False:
         raise _bedrock_refusal(
@@ -974,13 +1019,16 @@ async def bedrock_connect(
             w.provider_refusal(error=verdict.reason or ""),
         )
     row = blogin.build_row(inp, region)
-    stored = await run_interactive(request, host.store.upsert_credential, "bedrock", row)
-    from local_operator.providers.auth_cli import _invalidate_cached_listing
 
-    _invalidate_cached_listing("bedrock")
-    applied = await asyncio.to_thread(
-        apply_desktop_login_defaults, host.config_manager, "bedrock", oauth=False
-    )
+    def _persist_bedrock() -> tuple[Any, dict[str, Any] | None]:
+        stored_row = host.store.upsert_credential("bedrock", row)
+        from local_operator.providers.auth_cli import _invalidate_cached_listing
+
+        _invalidate_cached_listing("bedrock")
+        defaults = apply_desktop_login_defaults(host.config_manager, "bedrock", oauth=False)
+        return stored_row, defaults
+
+    stored, applied = await run_interactive(request, _persist_bedrock)
     from local_operator.server.utils.desktop_rehome import (
         rehome_after_login,
         with_rehome_count,
@@ -1016,7 +1064,11 @@ class BedrockSsoBody(BaseModel):
 
 
 @router.post("/v1/auth/providers/bedrock/sso-login", response_model=CRUDResponse)
-async def bedrock_sso_login(body: BedrockSsoBody, host: DesktopAuth = Depends(get_desktop_auth)):
+async def bedrock_sso_login(
+    body: BedrockSsoBody,
+    request: Request,
+    host: DesktopAuth = Depends(get_desktop_auth),
+):
     """Start ``aws sso login`` / ``aws login`` for a profile (design §7 route 5).
 
     Explicit user action only (a button press). Returns an ordinary
@@ -1032,20 +1084,26 @@ async def bedrock_sso_login(body: BedrockSsoBody, host: DesktopAuth = Depends(ge
     keys = _bedrock_keys()
     if not bprofiles.valid_profile_input(body.profile):
         raise _bedrock_refusal(422, "bedrock_input_invalid", keys.input_invalid(field="profile"))
+
+    def _inspect_profile() -> tuple[Any, str, Any]:
+        found = bprofiles.list_profiles()
+        matched = next((p for p in found if p.name == body.profile), None)
+        if matched is None:
+            return None, "", None
+        cmd = bprofiles.login_command(matched.name, matched.kind) or ""
+        return matched, cmd, sso_login.refusal(matched.kind)
+
     try:
-        found = await asyncio.to_thread(bprofiles.list_profiles)
+        profile, command, refusal = await run_interactive(request, _inspect_profile)
     except Exception as error:  # noqa: BLE001
         detail = str(error).strip()[:500] or type(error).__name__
         raise _bedrock_refusal(
             500, "bedrock_context_failed", keys.context_failed(detail=detail)
         ) from None
-    profile = next((p for p in found if p.name == body.profile), None)
     if profile is None:
         raise _bedrock_refusal(
             422, "bedrock_profile_not_found", keys.profile_not_found(profile=body.profile)
         )
-    command = bprofiles.login_command(profile.name, profile.kind) or ""
-    refusal = sso_login.refusal(profile.kind)
     if refusal == "not_sso":
         raise _bedrock_refusal(
             422, "bedrock_sso_not_applicable", keys.sso_not_applicable(profile=profile.name)

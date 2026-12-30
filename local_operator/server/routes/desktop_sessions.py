@@ -238,6 +238,8 @@ from local_operator.supplements.contract import (
     supplement_read_options,
 )
 
+_DEFAULT_START_SESSION_WARM = start_session_warm
+
 
 def _cloud_cache():
     from local_operator.server.utils.cloud_facade import cloud_listing_cache
@@ -9011,7 +9013,11 @@ async def warm(session_id: str, body: Warm, request: Request):
         # same refresh (``checkpoints_view`` -> ``start_refresh``), so the index half
         # usually JOINS a build that is already running. It is the anchor write the
         # stacked anchor change adds here that is new work on every open.
-        start_session_warm(store_root(request), session_id)
+        warm_executors = getattr(request.app.state, "executors", None)
+        if warm_executors is not None and start_session_warm is _DEFAULT_START_SESSION_WARM:
+            start_session_warm(store_root(request), session_id, executors=warm_executors)
+        else:
+            start_session_warm(store_root(request), session_id)
         return reply({"state": await bridge.warm()})
 
 

@@ -45,15 +45,17 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, ParamSpec, TypeVar
 
+from local_operator.server.serve_qos import prioritize_worker_thread
+
 _P = ParamSpec("_P")
 _T = TypeVar("_T")
 
 
 def _default_interactive_workers() -> int:
-    # Right-sized for CPython's single GIL: 4-6 interactive workers give enough
-    # overlap for SQLite and filesystem I/O without building a 14-thread GIL
-    # convoy on multi-core Macs.
-    return min(6, max(4, (os.cpu_count() or 4) // 2))
+    # Right-sized for CPython's single GIL: 3-4 interactive workers overlap
+    # SQLite and filesystem I/O without building a multi-thread GIL convoy on
+    # high-core-count Macs under heavy host load.
+    return min(4, max(3, (os.cpu_count() or 4) // 2))
 
 
 class ServerExecutors:
@@ -67,21 +69,19 @@ class ServerExecutors:
         # (``AttentionStore.state``, ``index_read_model.summary``) and
         # ``_OpeningHistoryCut.invalidated`` onto ``background``; 4 workers
         # ensure two stalled/abandoned reads cannot starve concurrent first
-        # frames.
+        # frames. Never demoted to UTILITY QoS because demoting any
+        # GIL-sharing thread worsens XNU priority inversion.
         background_workers: int = 4,
-        # One snapshot() open fans out short off-loop reads (history, attention,
-        # cold asks, stored title) plus frame encoding; 4 workers still prevent
-        # self-queueing while halving GIL contention vs 8.
-        snapshot_workers: int = 4,
+        # One snapshot() open fans out short off-loop reads plus frame encoding;
+        # 3 workers prevent self-queueing while keeping total GIL waiters lean
+        # (abandoned bounded reads run on ``background``, leaving ``snapshot``
+        # free for history load and fallback SSE serialization).
+        snapshot_workers: int = 3,
         # Cold-open metadata (session locate, birth selection, fork instant,
         # tail-live flag) is milliseconds of marker/stat work on the first-frame
-        # path of EVERY open. It used to share ``snapshot`` with whole-journal
-        # parses and page builds, so one busy session could queue another
-        # session's open behind seconds of work (live v0.135.12 at host load
-        # ~600: locate_ms 16,267.8 while snapshot workers were saturated). Its
-        # own small lane, sized for concurrent opens, keeps those reads off
-        # both the loop and the heavy parse queue.
-        meta_workers: int = 4,
+        # path of EVERY open. Isolated from heavy snapshot parses on a lean
+        # 3-worker user-initiated QoS lane.
+        meta_workers: int = 3,
         search_workers: int = 2,
         mesh_workers: int = 2,
     ) -> None:
@@ -96,9 +96,14 @@ class ServerExecutors:
         search_count = max(1, int(search_workers))
         mesh_count = max(1, int(mesh_workers))
 
+        # Promote ONLY latency-critical pools to ``QOS_CLASS_USER_INITIATED``
+        # (matching ``MainThread`` PRI 37 in ``lop serve``) so XNU never
+        # preempts a worker holding CPython's GIL behind lower-priority batch
+        # processes. Non-latency pools stay at default QoS (never UTILITY).
         self.interactive = ThreadPoolExecutor(
             max_workers=interactive_count,
             thread_name_prefix="lop-io-fast",
+            initializer=prioritize_worker_thread,
         )
         self.background = ThreadPoolExecutor(
             max_workers=background_count,
@@ -107,14 +112,20 @@ class ServerExecutors:
         self.snapshot = ThreadPoolExecutor(
             max_workers=snapshot_count,
             thread_name_prefix="lop-io-snap",
+            initializer=prioritize_worker_thread,
         )
         self.meta = ThreadPoolExecutor(
             max_workers=meta_count,
             thread_name_prefix="lop-io-meta",
+            initializer=prioritize_worker_thread,
         )
         # A single lazy worker: probes join one read and should never queue
         # behind a burst of session work, even on the default executor.
-        self.health = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lop-io-health")
+        self.health = ThreadPoolExecutor(
+            max_workers=1,
+            thread_name_prefix="lop-io-health",
+            initializer=prioritize_worker_thread,
+        )
         # Dedicated 1-worker pool for ``buildwatch.OffLoopBuildRead`` inside
         # ``server/retire.py``. Never shares ``self.health`` so a stalled disk
         # probe cannot block ``/health``, and isolated from ``lop-io-default``

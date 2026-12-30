@@ -3289,3 +3289,150 @@ def test_the_per_row_index_records_carry_no_instance_dict() -> None:
     kept += [cp.CondenseRecord, cp.RawRunRow]
     for cls in kept:
         assert cls.__dictoffset__ == 0, f"{cls.__name__} instances carry a __dict__"
+
+
+@pytest.mark.asyncio
+async def test_start_refresh_offloads_large_journals_to_index_builder_subprocess(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Journals >= ``_SUBPROCESS_BUILD_MIN_BYTES`` offload to ``index_builder`` child."""
+    write_rows(
+        tmp_path,
+        [user("sub-u1", 1.0, "x" * 600), assistant("sub-a1", 1.1, "y" * 600)],
+    )
+    assert journal_path(tmp_path).stat().st_size >= 1024
+    monkeypatch.setattr(ti, "_SUBPROCESS_BUILD_MIN_BYTES", 1024)
+
+    in_proc_calls = 0
+    real_locked = ti._refresh_index_locked
+
+    def spy_locked(*args, **kwargs):
+        nonlocal in_proc_calls
+        in_proc_calls += 1
+        return real_locked(*args, **kwargs)
+
+    monkeypatch.setattr(ti, "_refresh_index_locked", spy_locked)
+
+    task, started = ti.start_refresh(tmp_path, SID)
+    assert started is True
+    loaded = await asyncio.wait_for(task, timeout=30.0)
+    assert loaded is not None
+    assert loaded.scan.rows == 2
+    assert in_proc_calls == 0, "huge journal refresh must run in index_builder subprocess"
+
+
+@pytest.mark.asyncio
+async def test_start_refresh_subprocess_busy_returns_none_without_in_process_parse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``index_builder.EXIT_BUSY`` skips in-process fallback so huge parses never hit GIL."""
+    from local_operator.session import index_builder
+
+    write_rows(
+        tmp_path,
+        [user("busy-u1", 1.0, "x" * 600), assistant("busy-a1", 1.1, "y" * 600)],
+    )
+    monkeypatch.setattr(ti, "_SUBPROCESS_BUILD_MIN_BYTES", 1024)
+
+    async def busy_child(_root, _sid):
+        return index_builder.EXIT_BUSY
+
+    in_proc_calls = 0
+
+    def spy_locked(*args, **kwargs):
+        nonlocal in_proc_calls
+        in_proc_calls += 1
+        return None
+
+    monkeypatch.setattr(ti, "_run_index_builder_subprocess", busy_child)
+    monkeypatch.setattr(ti, "_refresh_index_locked", spy_locked)
+
+    task, started = ti.start_refresh(tmp_path, SID)
+    assert started is True
+    assert await asyncio.wait_for(task, timeout=5.0) is None
+    assert in_proc_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_start_refresh_subprocess_cancellation_terminates_and_reaps_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cancelling a subprocess refresh terminates and reaps the child without leaking it."""
+    import sys
+
+    write_rows(
+        tmp_path,
+        [user("can-u1", 1.0, "x" * 600), assistant("can-a1", 1.1, "y" * 600)],
+    )
+    monkeypatch.setattr(ti, "_SUBPROCESS_BUILD_MIN_BYTES", 1024)
+
+    spawned: list[asyncio.subprocess.Process] = []
+    started_event = asyncio.Event()
+    real_exec = asyncio.create_subprocess_exec
+
+    async def sleeping_exec(*args, **kwargs):
+        proc = await real_exec(
+            sys.executable,
+            "-c",
+            "import time; time.sleep(30)",
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        spawned.append(proc)
+        started_event.set()
+        return proc
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", sleeping_exec)
+
+    task, started = ti.start_refresh(tmp_path, SID)
+    assert started is True
+    await asyncio.wait_for(started_event.wait(), timeout=5.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=5.0)
+    assert len(spawned) == 1
+    assert spawned[0].returncode is not None, "cancelled builder subprocess must be reaped"
+
+
+@pytest.mark.asyncio
+async def test_start_refresh_runs_in_process_below_threshold_or_when_monkeypatched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Small journals (< threshold) and monkeypatched ``refresh_index`` stay in-process."""
+    from local_operator.session import index_read_model
+
+    monkeypatch.setattr(index_read_model, "schedule_materialize", lambda *_a, **_kw: None)
+    write_rows(
+        tmp_path,
+        [user("sm-u1", 1.0, "x" * 600), assistant("sm-a1", 1.1, "y" * 600)],
+    )
+    sub_calls = 0
+
+    async def spy_sub(_root, _sid):
+        nonlocal sub_calls
+        sub_calls += 1
+        return 0
+
+    monkeypatch.setattr(ti, "_run_index_builder_subprocess", spy_sub)
+
+    # 1. Below default 32 MiB threshold -> in-process, 0 subprocess spawns.
+    task, _ = ti.start_refresh(tmp_path, SID)
+    loaded = await asyncio.wait_for(task, timeout=10.0)
+    assert loaded is not None and loaded.scan.rows == 2
+    assert sub_calls == 0
+
+    # 2. Above threshold BUT refresh_index is monkeypatched -> honours patch, 0 subprocesses.
+    monkeypatch.setattr(ti, "_SUBPROCESS_BUILD_MIN_BYTES", 1024)
+    patched_calls = 0
+    real_refresh = ti.refresh_index
+
+    def patched_refresh(root, sid):
+        nonlocal patched_calls
+        patched_calls += 1
+        return real_refresh(root, sid)
+
+    monkeypatch.setattr(ti, "refresh_index", patched_refresh)
+    task2, _ = ti.start_refresh(tmp_path, SID)
+    loaded2 = await asyncio.wait_for(task2, timeout=10.0)
+    assert loaded2 is not None and patched_calls == 1 and sub_calls == 0

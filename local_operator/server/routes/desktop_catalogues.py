@@ -67,13 +67,13 @@ _ANALYTICS_SWEEP_IN_FLIGHT: set[str] = set()
 
 @dataclasses.dataclass(frozen=True)
 class _AuthCatalogueState:
-    """Event-loop snapshot of AuthStore state needed to build a catalogue off-loop.
+    """Snapshot of AuthStore state needed to build a catalogue off-loop.
 
-    D18 invariant: ``AuthStore`` holds a SQLite connection owned by the
-    event-loop thread. Reading ``usable_providers()`` and OAuth account scopes
-    here (~0.02 ms) keeps all AuthStore SQLite access strictly on the event loop
-    while letting the heavy disk/JSON/pricing catalogue assembly execute safely
-    on ``executors.interactive``.
+    ``AuthStore`` uses ``_SerializedConnection`` (``check_same_thread=False``
+    guarded by an ``RLock``), so both this snapshot and the subsequent
+    disk/JSON/pricing catalogue assembly execute off ``MainThread`` in a single
+    ``executors.interactive`` worker call without risking event-loop stalls on
+    ``auth.db`` contention.
     """
 
     usable: set[str] | None
@@ -135,7 +135,7 @@ def _listing_cache_fingerprint(cache_dir: pathlib.Path) -> tuple[tuple[str, Stat
 
 
 def _read_auth_catalogue_state(controller: Any) -> _AuthCatalogueState:
-    """Read AuthStore facts on the event loop before offloading catalogue I/O."""
+    """Read AuthStore facts (runs off-loop on ``executors.interactive``)."""
     from local_operator.providers.controller import ProviderController, _chat_providers
 
     usable = controller.usable_providers()
@@ -430,7 +430,7 @@ def _assemble_initial_catalogue_offloop(
 def _read_live_auth_snapshot(
     controller: Any,
 ) -> tuple[set[str] | None, set[str] | None, set[str] | None]:
-    """Read AuthStore facts on the event loop for ``live=True`` failure analysis."""
+    """Read AuthStore facts off-loop for ``live=True`` failure analysis."""
     usable = controller.usable_providers()
     try:
         stored_rows = controller.auth_store.list_credentials(provider=None)
@@ -460,7 +460,7 @@ def _finish_live_catalogue_offloop(
 
     Moves the encrypted secret-store scan (``stored_provider_env_keys``),
     ``config.yml`` read, shared-catalogue receipt check, and dict projection
-    off the event loop without touching ``AuthStore`` from a worker thread.
+    off the event loop on ``executors.interactive``.
     """
     from local_operator.paths import config_dir as default_config_dir
     from local_operator.providers import shared_catalogue
@@ -697,96 +697,13 @@ async def models(
     current: str | None = Query(default=None, max_length=256),
     auth: DesktopAuth = Depends(get_desktop_auth),
 ):
-    controller = auth.controller()
-    try:
-        failures: dict[str, str] = {}
-        provider_status: dict[str, dict[str, str]] = {}
-        if live:
-            # THE PICKER'S OWN CADENCE, never discovery's 24 h default. This read
-            # is the user pressing "Refresh from providers": they are asking NOW,
-            # and a document inside the hard TTL is otherwise served from disk
-            # without a request -- which is how a model the provider published
-            # since the last fetch fails to appear on the very click meant to find
-            # it. `PICKER_TTL_S` is the same constant the TUI's
-            # `_refresh_catalogue` and the mobile daemon pass, for the same
-            # reason; a document YOUNGER than the cadence is still served as-is,
-            # because the cadence bounds the refetch rather than removing it.
-            from local_operator.providers.controller import (
-                PICKER_TTL_S,
-                ProviderController,
-            )
+    if not live:
 
-            entries, statuses = await controller.live_catalogue(ttl_s=PICKER_TTL_S)
-            # Called on the CLASS, as the mobile daemon does: it is a pure
-            # function of ``statuses``, and the route's stand-in controllers
-            # (tests, older embedders) predate the method (code review R1-1).
-            provider_status = ProviderController.provider_notices(statuses)
-            standard_live = (
-                isinstance(controller, ProviderController)
-                and type(controller).catalogue_failures is ProviderController.catalogue_failures
-            )
-            if standard_live:
-                # D18-safe split: read AuthStore rows on the event loop (~0.02 ms),
-                # then offload the secret-store scan (`stored_provider_env_keys`),
-                # config.yml read, shared-catalogue receipt check, access split,
-                # and dict serialization onto `executors.interactive`.
-                usable, stored, oauth_providers = _read_live_auth_snapshot(controller)
-                (
-                    projected,
-                    failures,
-                    credentials_known,
-                    hidden,
-                ) = await run_interactive(
-                    request.app,
-                    _finish_live_catalogue_offloop,
-                    entries=entries,
-                    statuses=statuses,
-                    config_dir=controller.config_dir,
-                    usable=usable,
-                    stored=stored,
-                    oauth_providers=oauth_providers,
-                    scope=scope,
-                    current=current,
-                )
-            else:
-                failures = controller.catalogue_failures(entries, statuses)
-                usable = controller.usable_providers()
-                if usable is not None:
-                    shared_provider = getattr(controller, "shared_catalogue_provider", None)
-                    shared = shared_provider() if callable(shared_provider) else None
-                    if isinstance(shared, str) and shared:
-                        usable = usable | {shared}
-                credentials_known = usable is not None
-
-                def _project_stub_live() -> tuple[list[dict[str, Any]], int]:
-                    hidden_count = 0
-                    filtered = entries
-                    if scope == "usable":
-                        from local_operator.providers.catalogue import split_by_access
-
-                        filtered, hidden_count = split_by_access(
-                            entries, usable=usable, current=current
-                        )
-                    # Same empty-query order as the standard live path
-                    # (``_rank_catalogue_entries``) so a stub controller's
-                    # rows cannot diverge from a real controller's.
-                    filtered = _rank_catalogue_entries(list(filtered))
-                    return (
-                        [_desktop_model_row(row) for row in filtered],
-                        hidden_count,
-                    )
-
-                projected, hidden = await run_interactive(request.app, _project_stub_live)
-        else:
-            # D18-safe off-loop split: read AuthStore SQLite state
-            # (`usable_providers()` and OAuth account scopes) on the event loop
-            # (~0.02 ms) so a worker thread NEVER touches the event-loop-owned
-            # SQLite connection, then offload the heavy disk/JSON/pricing
-            # catalogue assembly onto `executors.interactive`.
-            auth_state = _read_auth_catalogue_state(controller)
-            if auth_state.standard:
-
-                def _build_initial_payload() -> tuple[list[dict[str, Any]], bool, int]:
+        def _build_initial_models() -> tuple[list[dict[str, Any]], bool, int]:
+            controller = auth.controller()
+            try:
+                auth_state = _read_auth_catalogue_state(controller)
+                if auth_state.standard:
                     built_entries, effective_usable = _assemble_initial_catalogue_offloop(
                         auth_state
                     )
@@ -804,10 +721,6 @@ async def models(
                     rows = [_desktop_model_row(row) for row in built_entries]
                     return rows, known, hidden_count
 
-                projected, credentials_known, hidden = await run_interactive(
-                    request.app, _build_initial_payload
-                )
-            else:
                 entries = controller.initial_catalogue()
                 usable = auth_state.usable
                 if usable is not None:
@@ -815,28 +728,107 @@ async def models(
                     shared = shared_provider() if callable(shared_provider) else None
                     if isinstance(shared, str) and shared:
                         usable = usable | {shared}
-                credentials_known = usable is not None
+                known = usable is not None
+                hidden_count = 0
+                filtered = entries
+                if scope == "usable":
+                    from local_operator.providers.catalogue import split_by_access
 
-                def _project_stub_initial() -> tuple[list[dict[str, Any]], int]:
-                    hidden_count = 0
-                    filtered = entries
-                    if scope == "usable":
-                        from local_operator.providers.catalogue import split_by_access
-
-                        filtered, hidden_count = split_by_access(
-                            entries, usable=usable, current=current
-                        )
-                    filtered = _rank_catalogue_entries(list(filtered))
-                    return (
-                        [_desktop_model_row(row) for row in filtered],
-                        hidden_count,
+                    filtered, hidden_count = split_by_access(
+                        entries, usable=usable, current=current
                     )
+                filtered = _rank_catalogue_entries(list(filtered))
+                return [_desktop_model_row(row) for row in filtered], known, hidden_count
+            finally:
+                controller.close()
 
-                projected, hidden = await run_interactive(request.app, _project_stub_initial)
+        projected, credentials_known, hidden = await run_interactive(
+            request.app, _build_initial_models
+        )
         return reply(
             {
                 "models": projected,
-                "source": "live" if live else "initial",
+                "source": "initial",
+                "errors": {},
+                "credentials_known": credentials_known,
+                "scope": scope,
+                "hidden": hidden,
+                "provider_status": {},
+            }
+        )
+
+    controller = auth.controller()
+    try:
+        # THE PICKER'S OWN CADENCE, never discovery's 24 h default. This read
+        # is the user pressing "Refresh from providers": they are asking NOW,
+        # and a document inside the hard TTL is otherwise served from disk
+        # without a request -- which is how a model the provider published
+        # since the last fetch fails to appear on the very click meant to find
+        # it. `PICKER_TTL_S` is the same constant the TUI's
+        # `_refresh_catalogue` and the mobile daemon pass, for the same
+        # reason; a document YOUNGER than the cadence is still served as-is,
+        # because the cadence bounds the refetch rather than removing it.
+        from local_operator.providers.controller import PICKER_TTL_S, ProviderController
+
+        entries, statuses = await controller.live_catalogue(ttl_s=PICKER_TTL_S)
+        # Called on the CLASS, as the mobile daemon does: it is a pure
+        # function of ``statuses``, and the route's stand-in controllers
+        # (tests, older embedders) predate the method (code review R1-1).
+        provider_status = ProviderController.provider_notices(statuses)
+        standard_live = (
+            isinstance(controller, ProviderController)
+            and type(controller).catalogue_failures is ProviderController.catalogue_failures
+        )
+
+        def _finish_live() -> tuple[list[dict[str, Any]], dict[str, str], bool, int]:
+            if standard_live:
+                # AuthStore uses ``_SerializedConnection`` (``check_same_thread=False``),
+                # so the auth snapshot, secret-store scan, config.yml read,
+                # shared-catalogue receipt check, access split, and dict
+                # serialization all execute off MainThread in one worker call.
+                usable, stored, oauth_providers = _read_live_auth_snapshot(controller)
+                return _finish_live_catalogue_offloop(
+                    entries=entries,
+                    statuses=statuses,
+                    config_dir=controller.config_dir,
+                    usable=usable,
+                    stored=stored,
+                    oauth_providers=oauth_providers,
+                    scope=scope,
+                    current=current,
+                )
+            stub_failures = controller.catalogue_failures(entries, statuses)
+            usable = controller.usable_providers()
+            if usable is not None:
+                shared_provider = getattr(controller, "shared_catalogue_provider", None)
+                shared = shared_provider() if callable(shared_provider) else None
+                if isinstance(shared, str) and shared:
+                    usable = usable | {shared}
+            known = usable is not None
+            hidden_count = 0
+            filtered = entries
+            if scope == "usable":
+                from local_operator.providers.catalogue import split_by_access
+
+                filtered, hidden_count = split_by_access(entries, usable=usable, current=current)
+            # Same empty-query order as the standard live path
+            # (``_rank_catalogue_entries``) so a stub controller's
+            # rows cannot diverge from a real controller's.
+            filtered = _rank_catalogue_entries(list(filtered))
+            return (
+                [_desktop_model_row(row) for row in filtered],
+                stub_failures,
+                known,
+                hidden_count,
+            )
+
+        projected, failures, credentials_known, hidden = await run_interactive(
+            request.app, _finish_live
+        )
+        return reply(
+            {
+                "models": projected,
+                "source": "live",
                 "errors": failures,
                 "credentials_known": credentials_known,
                 "scope": scope,
@@ -2096,38 +2088,34 @@ async def entities(
         rows: list[dict[str, Any]] = []
         current: Any = None
         if spec.name == "model":
-            controller = auth.controller()
-            try:
-                # D18-safe off-loop split: read AuthStore state on the event
-                # loop (~0.02 ms) so a worker thread never touches the
-                # loop-bound SQLite connection, then offload the disk/JSON
-                # catalogue assembly onto ``executors.interactive``.
-                auth_state = _read_auth_catalogue_state(controller)
-                if auth_state.standard:
 
-                    def _build_model_entities() -> list[dict[str, Any]]:
+            def _build_model_entities() -> list[dict[str, Any]]:
+                controller = auth.controller()
+                try:
+                    # Both AuthStore reads (thread-safe via ``_SerializedConnection``)
+                    # and disk/JSON catalogue assembly run together on
+                    # ``executors.interactive`` so ``auth.db`` contention never
+                    # blocks MainThread.
+                    auth_state = _read_auth_catalogue_state(controller)
+                    if auth_state.standard:
                         built_entries, _usable = _assemble_initial_catalogue_offloop(auth_state)
                         return [
                             dataclasses.asdict(row) | {"value": row.selector}
                             for row in built_entries
                         ]
-
-                    rows = await run_interactive(request.app, _build_model_entities)
-                else:
                     entries = controller.initial_catalogue()
                     # Ranked like the standard branch above (which inherits
                     # the order from ``_assemble_initial_catalogue_offloop``)
                     # so the composer's inline list cannot diverge.
-                    rows = await run_interactive(
-                        request.app,
-                        lambda: [
-                            dataclasses.asdict(row) | {"value": row.selector}
-                            for row in _rank_catalogue_entries(list(entries))
-                        ],
-                    )
-                current = state.selected_model
-            finally:
-                controller.close()
+                    return [
+                        dataclasses.asdict(row) | {"value": row.selector}
+                        for row in _rank_catalogue_entries(list(entries))
+                    ]
+                finally:
+                    controller.close()
+
+            rows = await run_interactive(request.app, _build_model_entities)
+            current = state.selected_model
         elif spec.name == "effort":
             # Runtime-resolved capabilities can differ from the static model-id
             # registry (aggregator listings and explicit model overrides).

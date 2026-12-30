@@ -245,6 +245,21 @@ async def _wait_for_paint_clear(max_wait_s: float) -> None:
             await asyncio.sleep(min(remaining, 0.05))
 
 
+def _invoke_start_index_prewarm(config_dir: Path, executors: ServerExecutors) -> None:
+    """Invoke ``start_index_prewarm``, passing ``executors`` when supported."""
+    import inspect
+
+    from local_operator.session.index_prewarm import start_index_prewarm
+
+    params = inspect.signature(start_index_prewarm).parameters
+    if "executors" in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    ):
+        start_index_prewarm(config_dir, executors=executors)  # type: ignore[call-arg]
+    else:
+        start_index_prewarm(config_dir)
+
+
 async def _boot_warmup_coordinator(
     app: FastAPI,
     config_dir: Path,
@@ -437,9 +452,7 @@ async def _boot_warmup_coordinator(
             if cancelled.is_set():
                 return
             try:
-                from local_operator.session.index_prewarm import start_index_prewarm
-
-                start_index_prewarm(config_dir)
+                _invoke_start_index_prewarm(config_dir, executors)
             except Exception:  # noqa: BLE001 — a warm-up must never be the failure
                 logger.debug("index prewarm unavailable at startup", exc_info=True)
 
@@ -1147,9 +1160,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.library_indexer = None
     if not stagger_all:
         try:
-            from local_operator.session.index_prewarm import start_index_prewarm
-
-            start_index_prewarm(config_dir)
+            _invoke_start_index_prewarm(config_dir, executors)
         except Exception:  # noqa: BLE001 — a warm-up must never be the failure
             logger.debug("index prewarm unavailable at startup", exc_info=True)
         try:

@@ -401,8 +401,8 @@ async def test_server_executors_lane_isolation_contextvars_and_fallback() -> Non
         # Saturate ALL background workers and verify interactive completes immediately.
         bg_workers = executors.background._max_workers
         assert bg_workers == 4
-        assert executors.snapshot._max_workers == 4
-        assert executors.meta._max_workers == 4
+        assert executors.snapshot._max_workers == 3
+        assert executors.meta._max_workers == 3
         all_blocked = threading.Barrier(bg_workers + 1)
         release = threading.Event()
 
@@ -560,7 +560,8 @@ async def test_boot_warmup_coordinator_respects_paint_holds_and_serializes_waves
         events.append(("wave2:bytecode", threading.current_thread().name))
         wave2_bytecode_entered.set()
 
-    def fake_start_prewarm(root: Path) -> None:
+    def fake_start_prewarm(root: Path, *, executors: Any = None) -> None:
+        assert executors is executors_instance
         events.append(("wave2:index_prewarm", threading.current_thread().name))
 
     def fake_is_running(root: Path) -> bool:
@@ -597,6 +598,7 @@ async def test_boot_warmup_coordinator_respects_paint_holds_and_serializes_waves
 
     probe_app = FastAPI()
     executors = ServerExecutors()
+    executors_instance = executors
     cancelled = threading.Event()
     owned: list[Any] = [None]
     release_hold_1 = transcript_index.hold_paint(tmp_path, "sess-paint-1")

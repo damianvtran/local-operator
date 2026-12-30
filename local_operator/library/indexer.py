@@ -60,6 +60,7 @@ from local_operator.library.store import (
     release_keepers,
 )
 from local_operator.session_files import ledger
+from local_operator.session_files import scan as files_scan
 from local_operator.session_files import service as files_service
 
 logger = logging.getLogger(__name__)
@@ -582,6 +583,7 @@ class LibraryIndexer:
         self._observer: Any = None
         self._cwd_cache: dict[str, str] = {}
         self._batch_realpath_cache: dict[str, str] | None = None
+        self._batch_deny: Any = None
         self._deny: Any = None
         # Reentrant: ``start`` holds it while calling ``_start_thumb_worker``,
         # which takes it again to stay race-free with a takeover.
@@ -832,6 +834,15 @@ class LibraryIndexer:
             # index reads, from one close-on-exec fd.
             self._start_session_watch(root)
             return
+        if session_watch.mac_supported():
+            # MACOS NEVER USES RECURSIVE WATCHDOG FSEVENTS. watchdog's macOS
+            # emitter runs ``os.walk()`` in ``generate_sub_moved_events`` over
+            # moved directories inside ``sessions/*/scratchpad/**``, burning
+            # thousands of GIL acquisitions inside ``lop serve``. The shallow
+            # kqueue watch watches only ``sessions/`` + a bounded 64-session LRU
+            # (<= 129 O_EVTONLY FDs) and never descends into ``scratchpad/``.
+            self._start_mac_session_watch(root)
+            return
         observer: Any = None
         try:
             from watchdog.observers import Observer
@@ -840,8 +851,6 @@ class LibraryIndexer:
             # this module does not import watchdog at module scope. A host
             # without the package still runs the app — it falls back to the
             # slow reconcile instead of failing to import the Library.
-            # Recursive is right HERE (macOS FSEvents, Windows
-            # ReadDirectoryChangesW): both watch a tree as one kernel object.
             handler: Any = _JournalHandler(root, self._mark_dirty)
             observer = Observer()
             observer.schedule(handler, str(root), recursive=True)
@@ -860,6 +869,21 @@ class LibraryIndexer:
             logger.warning(
                 "library: journal watch unavailable; using slow reconcile", exc_info=True
             )
+
+    def _start_mac_session_watch(self, root: Path) -> None:
+        try:
+            watch = session_watch.MacSessionWatch(
+                root,
+                self._mark_dirty,
+                on_overflow=self.wake,
+                on_failure=self._session_watch_failed,
+            )
+            watch.start()
+        except Exception as error:  # noqa: BLE001 - fall back to the timer, never to a crash
+            self._session_watch_failed(error)
+            return
+        self._observer = watch
+        self.observer_failed = False
 
     def _start_session_watch(self, root: Path) -> None:
         # Construction is inside the try: it loads libc through ctypes, and a
@@ -1007,7 +1031,21 @@ class LibraryIndexer:
 
         scanned = 0
         self._batch_realpath_cache = {}
-        token = ledger.YIELD_TO.set(transcript_index.yield_to_any_open())
+        # Fresh per-batch denylist memo: cuts repeated realpath() churn across
+        # mentions inside a 487 MB transcript scan to O(1) while guaranteeing
+        # symlink changes between batches are always re-checked.
+        batch_memo: dict[str, bool] = {}
+        self._batch_deny = files_service.make_deny(self.config_dir, memo=batch_memo)
+        open_yield = transcript_index.yield_to_any_open()
+        on_worker = threading.current_thread() is self._thread
+
+        def _cooperative_yield() -> None:
+            open_yield()
+            if on_worker and not self._stop.is_set():
+                time.sleep(0.001)
+
+        token = ledger.YIELD_TO.set(open_yield)
+        coop_token = files_scan.COOPERATIVE_YIELD.set(_cooperative_yield)
         try:
             for session_id in session_ids:
                 if self._stop.is_set():
@@ -1021,6 +1059,8 @@ class LibraryIndexer:
                 self._rest(time.thread_time() - started)
         finally:
             self._batch_realpath_cache = None
+            self._batch_deny = None
+            files_scan.COOPERATIVE_YIELD.reset(coop_token)
             ledger.YIELD_TO.reset(token)
         return scanned
 
@@ -1114,7 +1154,7 @@ class LibraryIndexer:
             title=title_key,
             cwd=self._cwd(session_id, session_dir),
             home=self.home,
-            deny=self._deny or files_service.make_deny(self.config_dir),
+            deny=self._batch_deny or self._deny or files_service.make_deny(self.config_dir),
             budget_s=None,
         )
         if entry is None:
@@ -1509,6 +1549,7 @@ class LibraryIndexer:
             )
         scanned = 0
         self._batch_realpath_cache = {}
+        self._batch_deny = files_service.make_deny(self.config_dir, memo={})
         try:
             for session_id, _mtime, title, _flag in visible:
                 session_dir = self.config_dir / "sessions" / session_id
@@ -1518,6 +1559,7 @@ class LibraryIndexer:
                     scanned += 1
         finally:
             self._batch_realpath_cache = None
+            self._batch_deny = None
         self._maybe_finish_backfill()
         return scanned
 

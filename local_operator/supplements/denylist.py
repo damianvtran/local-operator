@@ -276,24 +276,34 @@ def _rule_for(
     return ""
 
 
-def is_sensitive(path: str | os.PathLike[str], *, cwd: str | None = None) -> str:
+def is_sensitive(
+    path: str | os.PathLike[str],
+    *,
+    cwd: str | None = None,
+    resolve: bool = True,
+    roots: list[tuple[str, str]] | None = None,
+) -> str:
     """The id of the rule that denies ``path``, or ``""`` when it is allowed.
 
     ``cwd`` anchors a relative path (a tool call's argument); ``~`` is expanded. The check
-    is made on the path AS WRITTEN (made absolute and normalised, symlinks NOT followed) and
-    on its RESOLVED form; the first denial wins, as-written first so a sensitive link name is
-    reported as itself. A path that cannot be resolved (permission, loop) is judged on its
-    written form alone -- failing closed here would hide every file behind an unreadable
-    parent, and the caller's own ``stat`` already refuses what it cannot read.
+    is made on the path AS WRITTEN (made absolute and normalised, symlinks NOT followed) and,
+    when ``resolve`` is True (the default), on its RESOLVED form; the first denial wins,
+    as-written first so a sensitive link name is reported as itself. Callers that have
+    already resolved ``path`` (or are checking a synthetic relative spelling such as
+    ``/scratchpad/...``) can pass ``resolve=False`` (and precomputed ``roots``) to avoid
+    redundant ``os.path.realpath()`` syscalls. A path that cannot be resolved (permission,
+    loop) is judged on its written form alone -- failing closed here would hide every file
+    behind an unreadable parent, and the caller's own ``stat`` already refuses what it
+    cannot read.
     """
     raw = os.fspath(path)
     expanded = os.path.expanduser(raw)
     if not os.path.isabs(expanded):
         expanded = os.path.join(cwd or os.getcwd(), expanded)
     written = os.path.normpath(expanded)
-    roots = _live_roots()
-    verdict = _rule_for(written, roots)
-    if verdict:
+    active_roots = _live_roots() if roots is None else roots
+    verdict = _rule_for(written, active_roots)
+    if verdict or not resolve:
         return verdict
     try:
         resolved = os.path.realpath(written)
@@ -301,7 +311,7 @@ def is_sensitive(path: str | os.PathLike[str], *, cwd: str | None = None) -> str
         return ""
     if resolved == written:
         return ""
-    return _rule_for(resolved, roots)
+    return _rule_for(resolved, active_roots)
 
 
 #: The two ROOT rules the supplements carve-out may lift. Every other rule (names, suffixes,
