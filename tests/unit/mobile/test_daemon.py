@@ -1328,6 +1328,7 @@ def test_spawn_dir_gate_admits_cloud_workspace_only_in_cloud_runner(tmp_path, mo
     monkeypatch.delenv("LOP_CLOUD_WORKSPACE", raising=False)
     assert daemon_mod._CLOUD_WORKSPACE_DEFAULT == "/workspace"
     default_root = daemon_mod._cloud_spawn_root()
+    assert default_root is not None
     assert default_root == Path(daemon_mod._CLOUD_WORKSPACE_DEFAULT).expanduser().resolve()
     assert _spawn_dir_allowed(default_root / "repo")
 
