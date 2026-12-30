@@ -20,6 +20,7 @@ import asyncio
 import json
 import re
 import sqlite3
+import uuid
 from pathlib import Path
 
 # ``httpx2`` under the familiar name, as tests/unit/mcp/test_grant_diagnostics.py does:
@@ -1246,3 +1247,39 @@ def test_start_targets_degrades_on_registry_failure_and_is_gated(tmp_path, monke
     assert reply.json() == {"agents": [], "teams": [], "degraded": True}
     anonymous = TestClient(build_app(r.daemon), follow_redirects=False)
     assert anonymous.get("/api/start-targets").status_code in (401, 403)
+
+
+def test_cloud_runner_daemon_admits_exported_workspace_for_keyed_start(tmp_path, monkeypatch):
+    """Window B: the cloud runner's daemon answered HTTP 400
+    ``invalid_start_directory`` to the desktop's keyed start with cwd=/workspace
+    — HOME is /workspace/home and TMPDIR /workspace/tmp there, so the home/tmp
+    gate refused the runner's own workspace root. With the runner's
+    LOP_CLOUD_SESSION_ID marker and the LOP_CLOUD_WORKSPACE it now exports, the
+    same keyed body admits and spawns; dropping the marker is the old 400."""
+    from local_operator.mobile import daemon as daemon_mod
+
+    r = rig(tmp_path, monkeypatch)
+    home = tmp_path / "home"
+    home.mkdir()
+    workspace = tmp_path / "workspace"
+    repo = workspace / "repo"
+    repo.mkdir(parents=True)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    # The task's HOME is /workspace/home (not tmp_path) and its TMPDIR is a
+    # sibling of the workspace: pin a fake tmp so no ancestor allows it trivially.
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(daemon_mod, "_tmp_dir", lambda: str(scratch.resolve()))
+    monkeypatch.setenv("LOP_CLOUD_SESSION_ID", "cloud-session-abc")
+    monkeypatch.setenv("LOP_CLOUD_WORKSPACE", str(workspace))
+
+    accepted = r.start(body(cwd=str(repo), create_request_id=str(uuid.uuid4())))
+    assert accepted.status_code == 200, accepted.text
+    assert r.spawns and r.spawns[0][0] == str(repo.resolve())
+
+    # Negative control: remove the cloud-runner marker — the same keyed body is
+    # refused with the exact code the live window hit.
+    monkeypatch.delenv("LOP_CLOUD_SESSION_ID")
+    refused = r.start(body(cwd=str(repo), create_request_id=str(uuid.uuid4())))
+    assert refused.status_code == 400, refused.text
+    assert refused.json()["code"] == "invalid_start_directory"

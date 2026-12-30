@@ -2004,6 +2004,13 @@ class CloudRunnerSupervisor:
         # All mutable state under /workspace (root fs is read-only in Fargate).
         os.environ["TMPDIR"] = str(scratch_tmp)
         os.environ["LOCAL_OPERATOR_CONFIG_DIR"] = str(self.config_dir)
+        # The daemon's spawn gate admits the owner's home and TMPDIR; in this
+        # task those are /workspace/home and /workspace/tmp while the desktop
+        # asks sessions to start in the runner's workspace root (/workspace) —
+        # the same root the supervisor clones, snapshots and defaults to. The
+        # task definition does not set LOP_CLOUD_WORKSPACE, so export it here
+        # for the in-process daemon to admit exactly the workspace we own.
+        os.environ["LOP_CLOUD_WORKSPACE"] = str(self.workspace_root)
         write_runner_config(self.config_dir, self.origin)
 
         # Heap-only setenv AFTER step-3 probes: `/proc/self/environ` still shows

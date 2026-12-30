@@ -1148,6 +1148,44 @@ print("RESULT:" + json.dumps(out))
     }
 
 
+def test_step5_exports_cloud_workspace_root_for_the_spawn_gate(tmp_path, monkeypatch):
+    """The daemon's spawn gate admits HOME + TMPDIR; in the cloud task those are
+    /workspace/home and /workspace/tmp while the desktop starts sessions in the
+    runner's workspace root. Step 5 must export LOP_CLOUD_WORKSPACE with the
+    supervisor's own workspace_root BEFORE the daemon factory builds the app."""
+    for key in (
+        "TMPDIR",
+        "LOCAL_OPERATOR_CONFIG_DIR",
+        "RADIENT_API_BASE_URL",
+        "RADIENT_API_KEY",
+        "LOP_CLOUD_WORKSPACE",
+    ):
+        monkeypatch.setenv(key, "")
+
+    workspace = tmp_path / "workspace"
+    seen: dict[str, Any] = {}
+
+    def factory(password: str) -> tuple[Any, Any]:
+        seen["password"] = password
+        seen["workspace"] = os.environ.get("LOP_CLOUD_WORKSPACE")
+        seen["tmpdir"] = os.environ.get("TMPDIR")
+        return SimpleNamespace(password=None), None
+
+    sup = CloudRunnerSupervisor(
+        shared_client=_mock_shared(),
+        workspace_root=workspace,
+        config_dir=tmp_path / "config",
+        daemon_factory=factory,
+        start_servers=False,
+        skip_bootstrap_env=True,
+    )
+    asyncio.run(sup._step5_start_mobile_daemon())
+    assert seen["workspace"] == str(workspace)
+    assert os.environ["LOP_CLOUD_WORKSPACE"] == str(workspace)
+    assert seen["tmpdir"] == str(workspace / "tmp")
+    assert seen["password"] == sup._mobile_password
+
+
 # -- Gateway max_stream_seconds + connector_ready lambda --------------------
 
 
