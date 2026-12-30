@@ -40,6 +40,7 @@ from local_operator.session.runtime.server import RuntimeServer
 from local_operator.session.runtime.serving import ServingSessionHandle
 from local_operator.session.runtime.types import ASK_ATTACHMENTS_CAPABILITY
 from tests.e2e.harness import ScriptedStream, build_session, text_turn
+from tests.unit.server.answer_outcomes import settled_answer
 
 pytestmark = pytest.mark.e2e
 
@@ -150,14 +151,26 @@ async def test_an_image_answer_reaches_the_durable_row_and_the_model(
         assert queue is not None, "the queued arm must be live"
         first = queue.enqueue(_questions(), None)["details"]["ask_id"]
 
-        # 1. THE IMAGE ANSWER, over real HTTP.
-        answered = await client.post(
-            target + "/answers",
-            json={
-                "ask_id": first,
-                "answers": {"q1": ["the screenshot"]},
-                "images": [{"question_id": "q1", "data_b64": image_b64, "mime_type": "image/png"}],
-            },
+        # 1. THE IMAGE ANSWER, over real HTTP. #6089: the POST may answer 202
+        # past the 75 ms grace; assert the settled durable outcome.
+        answered = await settled_answer(
+            app,
+            sid,
+            await client.post(
+                target + "/answers",
+                json={
+                    "ask_id": first,
+                    "answers": {"q1": ["the screenshot"]},
+                    "images": [
+                        {
+                            "question_id": "q1",
+                            "data_b64": image_b64,
+                            "mime_type": "image/png",
+                        }
+                    ],
+                },
+            ),
+            timeout=30.0,
         )
         assert answered.status_code == 200, answered.text
         row_id = ask_store.response_row_id(first)
@@ -205,8 +218,13 @@ async def test_an_image_answer_reaches_the_durable_row_and_the_model(
         )[
             "details"
         ]["ask_id"]
-        text_only = await client.post(
-            target + "/answers", json={"ask_id": second, "answers": {"q1": ["A"]}}
+        text_only = await settled_answer(
+            app,
+            sid,
+            await client.post(
+                target + "/answers", json={"ask_id": second, "answers": {"q1": ["A"]}}
+            ),
+            timeout=30.0,
         )
         assert text_only.status_code == 200, text_only.text
         await until(lambda: len(stream.requests) >= 2 and not session.is_streaming)
@@ -226,19 +244,24 @@ async def test_an_image_answer_reaches_the_durable_row_and_the_model(
         )[
             "details"
         ]["ask_id"]
-        refused = await client.post(
-            target + "/answers",
-            json={
-                "ask_id": third,
-                "answers": {"q1": ["x"]},
-                "images": [
-                    {
-                        "question_id": "q1",
-                        "data_b64": base64.b64encode(b"definitely not an image").decode(),
-                        "mime_type": "image/png",
-                    }
-                ],
-            },
+        refused = await settled_answer(
+            app,
+            sid,
+            await client.post(
+                target + "/answers",
+                json={
+                    "ask_id": third,
+                    "answers": {"q1": ["x"]},
+                    "images": [
+                        {
+                            "question_id": "q1",
+                            "data_b64": base64.b64encode(b"definitely not an image").decode(),
+                            "mime_type": "image/png",
+                        }
+                    ],
+                },
+            ),
+            timeout=30.0,
         )
         assert refused.status_code == 409, refused.text
         assert "could not be read" in refused.json()["detail"], refused.json()

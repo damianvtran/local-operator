@@ -316,8 +316,11 @@ async def http_owner(root, session, monkeypatch):
             headers={"Authorization": "Bearer profile-continuation-fixture"},
             timeout=5,
         ) as http:
-            yield http, "/v1/desktop/sessions/" + live.record.session_id
+            yield http, "/v1/desktop/sessions/" + live.record.session_id, app
     finally:
+        applier = getattr(app.state, "answer_applier", None)
+        if applier is not None:
+            await applier.close()
         server.should_exit = True
         await task
         sock.close()
@@ -367,18 +370,28 @@ async def test_signed_team_inverse_unknown_is_closed_http_pending_and_never_rear
             raise OSError("primary signed TEAM publish/recovery fault")
         return replace(source, target)
 
-    async with http_owner(root, session, monkeypatch) as (http, url):
+    from tests.unit.server.answer_outcomes import settled_answer
+
+    async with http_owner(root, session, monkeypatch) as (http, url, app):
+        sid = url.rsplit("/", 1)[-1]
         ready = await http.post(url + "/profile-action-status", json=query)
         assert ready.status_code == 200 and ready.json()["result"]["state"] == "available"
         with monkeypatch.context() as fault:
             fault.setattr(os, "replace", fail_publish)
-            answer = await http.post(
-                url + "/answers",
-                json={
-                    "epoch": session.frontend_state.epoch,
-                    "request_id": action["action_id"],
-                    "approved": True,
-                },
+            # #6089: settle a 202 inside the fault context so the patched
+            # os.replace is still active for the background apply.
+            answer = await settled_answer(
+                app,
+                sid,
+                await http.post(
+                    url + "/answers",
+                    json={
+                        "epoch": session.frontend_state.epoch,
+                        "request_id": action["action_id"],
+                        "approved": True,
+                    },
+                ),
+                timeout=15.0,
             )
             assert answer.status_code == 200, answer.text
             state = await http.post(url + "/profile-action-status", json=query)
@@ -386,13 +399,18 @@ async def test_signed_team_inverse_unknown_is_closed_http_pending_and_never_rear
             fresh = ProfileActions("team-fault", root)
             assert fresh.status(**query)["state"] == "pending"
             count = len(attempts)
-            duplicate = await http.post(
-                url + "/answers",
-                json={
-                    "epoch": session.frontend_state.epoch,
-                    "request_id": action["action_id"],
-                    "approved": True,
-                },
+            duplicate = await settled_answer(
+                app,
+                sid,
+                await http.post(
+                    url + "/answers",
+                    json={
+                        "epoch": session.frontend_state.epoch,
+                        "request_id": action["action_id"],
+                        "approved": True,
+                    },
+                ),
+                timeout=15.0,
             )
             assert duplicate.status_code == 200 and len(attempts) == count
             journal = root / "profile-transactions" / ("revert_" + action["action_id"] + ".json")
@@ -401,14 +419,20 @@ async def test_signed_team_inverse_unknown_is_closed_http_pending_and_never_rear
         assert registry.get_team(team.id).instructions == "Approved."
         recovered = await http.post(url + "/profile-action-status", json=query)
         assert recovered.status_code == 200 and recovered.json()["result"]["state"] == "pending"
-        await http.post(
-            url + "/answers",
-            json={
-                "epoch": session.frontend_state.epoch,
-                "request_id": action["action_id"],
-                "approved": True,
-            },
+        retried = await settled_answer(
+            app,
+            sid,
+            await http.post(
+                url + "/answers",
+                json={
+                    "epoch": session.frontend_state.epoch,
+                    "request_id": action["action_id"],
+                    "approved": True,
+                },
+            ),
+            timeout=15.0,
         )
+        assert retried.status_code == 200, retried.text
         assert TeamRegistry(root).get_team(team.id).instructions == "Approved."
 
 

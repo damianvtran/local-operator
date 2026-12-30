@@ -98,8 +98,12 @@ def test_core_smoke_and_e2e_packs_exist_in_real_repo() -> None:
 
     missing_unit = [p for p in merge_gate_plan.CORE_SMOKE_PACK if not (REPO / p).is_file()]
     missing_e2e = [p for p in merge_gate_plan.CORE_E2E_SMOKE if not (REPO / p).is_file()]
+    missing_server_e2e = [
+        p for p in merge_gate_plan.DESKTOP_SERVER_E2E_SMOKE if not (REPO / p).is_file()
+    ]
     assert not missing_unit, f"missing CORE_SMOKE_PACK files: {missing_unit}"
     assert not missing_e2e, f"missing CORE_E2E_SMOKE files: {missing_e2e}"
+    assert not missing_server_e2e, f"missing DESKTOP_SERVER_E2E_SMOKE files: {missing_server_e2e}"
 
     for source in merge_gate_plan.STATIC_SOURCE_READERS:
         assert (REPO / source).is_file(), f"missing static reader source: {source}"
@@ -218,6 +222,85 @@ def test_tier2_non_hub_prod_skips_e2e_for_non_tui_and_runs_e2e_smoke_for_tui(
     assert tui.e2e_mode == "smoke"
     assert tui.e2e_shards == (0,)
     assert "tests/e2e/test_tui_e2e.py" in tui.e2e_targets
+
+
+def test_tier2_server_only_changes_run_desktop_e2e_smoke_on_one_linux_shard(
+    tmp_path: Path,
+) -> None:
+    """PR #6089 regression: a server-only PR must never merge with `e2e=skip`.
+
+    #6089 changed only `local_operator/server/` + unit tests, planned Tier 2
+    `e2e=skip` (`run_e2e=False`), and skipped `tui-e2e` on its merge gate before
+    turning main red on `test_desktop_ask_control_only.py`. Server-only changes
+    must stay Tier 2 (no macOS, no full 2-shard e2e matrix) while running the
+    desktop HTTP/ask e2e files on the single Linux smoke shard.
+    """
+    pr6089_files = [
+        "local_operator/server/app.py",
+        "local_operator/server/models/desktop_sessions.py",
+        "local_operator/server/routes/desktop_answer_intents.py",
+        "local_operator/server/routes/desktop_sessions.py",
+        "local_operator/server/utils/answer_intents.py",
+        "local_operator/server/utils/desktop_feed.py",
+        "tests/unit/server/test_answer_refusal_disposition.py",
+        "tests/unit/server/test_desktop_answer_intents.py",
+        "tests/unit/server/test_desktop_sessions.py",
+    ]
+    p = merge_gate_plan.plan(REPO, event="pull_request", base="HEAD^", changed_paths=pr6089_files)
+    assert p.tier == "2" and p.lane == "tiered", p.reason
+    assert p.run_e2e is True and p.e2e_mode == "smoke", p.reason
+    assert p.e2e_shards == (0,)
+    assert len(p.e2e_targets) <= merge_gate_plan.MAX_SMOKE_E2E_FILES
+    for target in merge_gate_plan.DESKTOP_SERVER_E2E_SMOKE:
+        assert target in p.e2e_targets
+    for smoke in merge_gate_plan.CORE_E2E_SMOKE:
+        assert smoke in p.e2e_targets
+
+    # Single desktop answer route file on a minimal synthetic repo.
+    repo = _make_repo(tmp_path)
+    _write(
+        repo,
+        "local_operator/server/routes/desktop_sessions.py",
+        "async def answer():\n    return 1\n",
+    )
+    _write(
+        repo,
+        "tests/unit/server/test_desktop_sessions.py",
+        "from local_operator.server.routes.desktop_sessions import answer\n\n"
+        "def test_a():\n    assert answer\n",
+    )
+    single = merge_gate_plan.plan(
+        repo,
+        event="pull_request",
+        base="HEAD^",
+        changed_paths=["local_operator/server/routes/desktop_sessions.py"],
+    )
+    assert single.tier == "2", single.reason
+    assert single.run_e2e is True and single.e2e_mode == "smoke"
+    assert single.e2e_shards == (0,)
+
+    # Server + non-server prod change stays e2e-armed (union only grows).
+    combined = merge_gate_plan.plan(
+        REPO,
+        event="pull_request",
+        base="HEAD^",
+        changed_paths=[
+            "local_operator/server/routes/desktop_sessions.py",
+            "local_operator/asks/queue.py",
+        ],
+    )
+    assert combined.run_e2e is True and combined.e2e_mode == "smoke"
+    assert set(p.e2e_targets) <= set(combined.e2e_targets)
+
+    # Pure docs stay Tier 0 skip with no e2e at all.
+    docs = merge_gate_plan.plan(
+        REPO,
+        event="pull_request",
+        base="HEAD^",
+        changed_paths=["docs/guide.md"],
+    )
+    assert docs.tier == "0" and docs.lane == "skip"
+    assert docs.run_e2e is False and docs.e2e_mode == "skip" and docs.e2e_targets == ()
 
 
 def test_tier2_unplaced_prod_file_escalates_safely_to_tier3b(tmp_path: Path) -> None:
