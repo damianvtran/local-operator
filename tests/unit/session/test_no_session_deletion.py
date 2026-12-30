@@ -1097,6 +1097,22 @@ _ALLOWED_ROWS: tuple[tuple[str | int, ...], ...] = (
         "Removes only this call's own mkstemp temporary FILE after a failed write; "
         "unlink rejects directories",
     ),
+    # Durable answer intents: <config_dir>/answer-intents/<id>.json is written
+    # tmp + fsync + replace in the config-root answer-intents/ directory, a
+    # sibling of sessions/ (never inside one), like the settings intent store.
+    (
+        "local_operator/server/utils/answer_intents.py::AnswerIntentStore.save",
+        "os.replace",
+        "Publishes this call's mkstemp .answer-intent.*.tmp FILE onto the "
+        "answer-intents/<id>.json FILE; replace rejects a directory target and the "
+        "session directory itself is never a source or target",
+    ),
+    (
+        "local_operator/server/utils/answer_intents.py::AnswerIntentStore.save",
+        "os.unlink",
+        "Removes only this call's own mkstemp temporary FILE after a failed write; "
+        "unlink refuses directories and never touches sessions/",
+    ),
     # Flat derived settings-intents index under <config_dir>/settings-intents/
     # (sibling of sessions/, never inside sessions/): marker files are validated
     # by valid_session_id() and sentinel publication uses a sibling mkstemp FILE.

@@ -7711,27 +7711,30 @@ async def _accept_answer_intent(
     its state; the outcome lands in the durable intent, the ``answer_intent``
     feed frame and ``GET /v1/desktop/answer-intents``.
     """
+    from local_operator.server.utils.answer_intents import valid_session_key
+
+    if not valid_session_key(session_id):
+        # The old door's 404 shape for an id no store can name (the queue file
+        # is per session id): unknown is unknown, never a 500.
+        raise HTTPException(404, _wd.requested_not_found().envelope())
     applier = _answer_applier(request)
     created, intent = await applier.submit(session_id, kind, body)
     settled = await applier.wait_settled(session_id, str(intent["id"]), ANSWER_GRACE_S)
     if settled is not None:
         return _settled_answer_response(settled)
-    return JSONResponse(
-        status_code=202,
-        content=jsonable_encoder(
-            CRUDResponse(
-                status=202,
-                message="Desktop session result.",
-                result=AnswerReceipt(
-                    detail="accepted",
-                    state=str(intent.get("state") or "pending"),
-                    intent_id=str(intent["id"]),
-                    seq=int(intent.get("seq") or 0),
-                    replayed=not created,
-                ),
-            )
-        ),
+    # Reuse ``reply()``'s envelope for the acceptance body rather than spelling
+    # a new message literal here (the module's i18n literal ceiling is full).
+    accepted = reply(
+        AnswerReceipt(
+            detail="accepted",
+            state=str(intent.get("state") or "pending"),
+            intent_id=str(intent["id"]),
+            seq=int(intent.get("seq") or 0),
+            replayed=not created,
+        )
     )
+    accepted.status = 202
+    return JSONResponse(status_code=202, content=jsonable_encoder(accepted))
 
 
 @router.post(
@@ -7811,9 +7814,9 @@ async def apply_answer(session_id: str, body: Answer, request: Request) -> dict[
         {"control_only": True} if body.ask_id is not None else {}
     )
     gate = host(request).session(session_id, **session_options)
-    # A queued ask's "unknown session" is raised as ``_AskOwnerUnknown`` so the
-    # wrapper (``_with_doorless_ask_arms``) can try the doorless arms; a gate
-    # answer keeps the plain door and its 404.
+    # A queued ask's "unknown session" is raised as ``_AskOwnerUnknown`` so
+    # ``apply_answer_anywhere`` can try the doorless arms; a gate answer keeps
+    # the plain door and its 404.
     door = _ask_door(gate) if body.ask_id is not None else gate
     async with errors(request), door as bridge:
         assert bridge.remote is not None
@@ -8030,7 +8033,13 @@ def _answer_batch_item_error(request_id: str, status: int, detail: Any) -> dict[
     return item
 
 
-async def apply_answer_batch(session_id: str, body: AnswerBatch, request: Any) -> dict[str, Any]:
+async def apply_answer_batch(
+    session_id: str,
+    body: AnswerBatch,
+    request: Any,
+    *,
+    progress: list[str] | None = None,
+) -> dict[str, Any]:
     """Approve or deny N parked approval gates in one round trip.
 
     Each item goes through ``bridge.remote.answer_gate`` individually so the
@@ -8042,6 +8051,15 @@ async def apply_answer_batch(session_id: str, body: AnswerBatch, request: Any) -
     ordered operation (the durable applier runs it as a unit), so two concurrent
     control envelopes against one session loop bought nothing but a race in the
     recorded order.
+
+    A TRANSIENT owner failure (a lost acknowledgement, an unreachable owner, a
+    retiring runtime) is NOT an item refusal: it propagates to the surrounding
+    ``errors()`` ladder and out of here, so the durable applier retries the
+    batch (the single-answer contract). ``progress`` carries the request ids an
+    earlier attempt of THIS SAME intent already had acknowledged — a retry skips
+    them (the gate is gone and it was this intent that settled it) and appends
+    each id as its item is acknowledged here, so a re-attempt never reports an
+    item it already applied as failed.
     """
     deadline = time.monotonic() + DESKTOP_ANSWER_BUDGET_S
     from local_operator.guard.session_scope import is_session_sealed
@@ -8090,21 +8108,19 @@ async def apply_answer_batch(session_id: str, body: AnswerBatch, request: Any) -
                     request_id, 409, {**envelope, "text": str(error) or envelope.get("text")}
                 )
 
+        already = set(progress or ())
         results: list[dict[str, Any]] = []
         for request_id in body.request_ids:
-            try:
-                results.append(await answer_one(request_id))
-            except asyncio.CancelledError:
-                raise
-            except Exception as error:  # noqa: BLE001 — recorded as that item's failure
-                results.append(
-                    {
-                        "request_id": request_id,
-                        "ok": False,
-                        "status": 500,
-                        "detail": str(error) or "answer failed",
-                    }
-                )
+            if request_id in already:
+                # Acknowledged by an earlier attempt of THIS intent (a retry
+                # after a transient owner failure): the gate is already gone,
+                # and it is applied, not failed. Never re-answered.
+                results.append({"request_id": request_id, "ok": True})
+                continue
+            item = await answer_one(request_id)
+            results.append(item)
+            if progress is not None and item.get("ok"):
+                progress.append(request_id)
         _bump_list_epoch(host(request))
         return {
             "epoch": str(remote.frontend_state.epoch),

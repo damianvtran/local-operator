@@ -754,6 +754,15 @@ _DERIVED_DECLARATIONS: dict[str, tuple[int, str]] = {
         "cache rebuilt from each session's ``INTENT_FILE`` (which IS a session entry and "
         "is classified in the copy set).",
     ),
+    "local_operator/server/utils/answer_intents.py": (
+        2,
+        "``INTENTS_DIRNAME`` ('answer-intents') and ``INTENT_SUFFIX`` ('.json'): the "
+        "durable answer queue lives at <config>/answer-intents/<id>.json -- a CONFIG-ROOT "
+        "sibling of sessions/ (deliberately never inside a session directory: an answer "
+        "can address a deleted conversation, and creating sessions/<id>/ would make a "
+        "gone session look present to every is_dir() reader), so no session copy "
+        "carries it.",
+    ),
     "local_operator/disk_pressure.py": (
         1,
         "``RECEIPT_DIRNAME`` ('disk-reclaim-receipts'): lives at the DEVICE-level "

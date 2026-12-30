@@ -55,8 +55,16 @@ class _Remote:
         self.delays: list[float] = []
         #: The first N calls raise the owner-busy ack timeout (lost ack).
         self.busy_calls = 0
+        #: Per-request-id lost-ack counts (a batch item whose ack is lost).
+        self.busy_ids: dict[str, int] = {}
         #: When set, every call raises this RuntimeError (gate gone).
         self.refusal = ""
+        #: ``(ask_id, decline, revise)`` for the queued-ask door; the first
+        #: ``ask_busy`` calls raise the owner-busy ack timeout (lost ack) and
+        #: every later call raises ``ask_refusal`` when set (asks log sentence).
+        self.ask_calls: list[tuple[str, bool, bool]] = []
+        self.ask_busy = 0
+        self.ask_refusal = ""
 
     async def answer_gate(self, request_id: str, **kwargs: Any) -> str:
         self.calls.append((request_id, dict(kwargs)))
@@ -65,6 +73,9 @@ class _Remote:
             await asyncio.sleep(delay)
         if self.blocked:
             await self.release.wait()
+        if self.busy_ids.get(request_id, 0) > 0:
+            self.busy_ids[request_id] -= 1
+            raise _OwnerBusy("the owner is busy; the acknowledgement expired")
         if self.busy_calls > 0:
             self.busy_calls -= 1
             raise _OwnerBusy("the owner is busy; the acknowledgement expired")
@@ -73,6 +84,26 @@ class _Remote:
         if request_id.startswith("prv_"):
             return "approved"
         return "approved" if kwargs.get("approved") is True else "answered"
+
+    async def ask_respond(
+        self,
+        ask_id: str,
+        answers: Any = None,
+        *,
+        decline: bool = False,
+        revise: bool = False,
+        images: Any = None,
+    ) -> str:
+        del images
+        self.ask_calls.append((ask_id, decline, revise))
+        if self.ask_busy > 0:
+            self.ask_busy -= 1
+            raise _OwnerBusy("the owner is busy; the acknowledgement expired")
+        if self.ask_refusal:
+            raise RuntimeError(self.ask_refusal)
+        if decline:
+            return "declined"
+        return "revised" if revise else "answered"
 
 
 class _Pool:
@@ -409,3 +440,106 @@ async def test_the_answer_intents_route_reads_the_bounded_status(tmp_path, monke
         row = listed.json()["result"]["intents"][SID][0]
         assert row["state"] == "applied"
         assert row["result"] == {"detail": "approved", "consent_bearing": None}
+
+
+async def test_a_busy_owner_batch_retries_and_applies_each_item_once(tmp_path, monkeypatch) -> None:
+    """M1: a transient owner failure inside a batch retries it, never settles applied-0.
+
+    Item ``b`` loses its acknowledgement on the first call: the attempt aborts
+    as owner-busy (503) and the applier retries the batch. Item ``a`` — already
+    acknowledged by the first attempt — is SKIPPED on the retry (recorded in the
+    intent's ``progress``), never re-answered as a gone gate.
+    """
+    async with answer_env(tmp_path, monkeypatch) as (client, _app, applier, remote, _pool):
+        remote.busy_ids["b"] = 1
+        remote.delays = [0.15]  # attempt 1 outlives the grace -> the POST is a 202
+        result = await client.post(
+            f"/v1/desktop/sessions/{SID}/answers/batch",
+            json={"epoch": "epoch-1", "request_ids": ["a", "b", "c"], "approved": True},
+        )
+        assert result.status_code == 202, result.text
+        intent_id = result.json()["result"]["intent_id"]
+
+        settled = await applier.wait_settled(SID, intent_id, 5.0)
+        assert settled is not None and settled["state"] == "applied", settled
+        assert settled["attempts"] == 2
+        assert settled["result"]["answered"] == 3
+        assert [row["ok"] for row in settled["result"]["results"]] == [True, True, True]
+        assert [row["request_id"] for row in settled["result"]["results"]] == ["a", "b", "c"]
+        assert [call[0] for call in remote.calls] == ["a", "b", "b", "c"]
+
+
+async def test_an_ask_answer_that_lost_its_ack_is_recorded_applied_not_failed(
+    tmp_path, monkeypatch
+) -> None:
+    """M2: the aqued-ask answer landed, the ack was lost, the retry sees 'already answered'."""
+    async with answer_env(tmp_path, monkeypatch) as (client, _app, applier, remote, _pool):
+        remote.ask_busy = 1
+        remote.ask_refusal = "already answered by desktop."
+
+        result = await client.post(
+            f"/v1/desktop/sessions/{SID}/answers",
+            json={"ask_id": "a-1", "answers": {"q0": ["yes"]}},
+        )
+        assert result.status_code in (200, 202), result.text
+        intents = applier.store.list(SID)
+        assert len(intents) == 1
+        settled = await applier.wait_settled(SID, intents[0]["id"], 5.0)
+        assert settled is not None and settled["state"] == "applied", settled
+        assert settled["result"] == {"detail": "answered", "consent_bearing": False}
+        assert [call[0] for call in remote.ask_calls] == ["a-1", "a-1"]
+        assert settled["attempts"] == 2
+        assert settled["may_have_landed"] is True
+
+
+async def test_an_ask_interrupted_mid_attempt_is_recovered_as_applied_when_answered(
+    tmp_path, monkeypatch
+) -> None:
+    """Crash recovery: an 'applying' intent is re-queued as possibly-landed, and the
+    ask log's 'already answered by desktop.' then means THIS answer landed."""
+    from local_operator.server.routes.desktop_sessions import Answer
+
+    async with answer_env(tmp_path, monkeypatch) as (_client, _app, applier, remote, _pool):
+        remote.ask_refusal = "already answered by desktop."
+        body = Answer(ask_id="a-1", answers={"q0": ["yes"]}).model_dump(exclude_none=True)
+        created, intent = applier.store.submit(SID, "answer", body)
+        assert created
+        # The process died between the attempt and its terminal write.
+        applier.store.mark(SID, intent["id"], state="applying", attempts=1)
+
+        resumed = await applier.resume()
+        assert resumed == 1
+        settled = await applier.wait_settled(SID, intent["id"], 5.0)
+        assert settled is not None and settled["state"] == "applied", settled
+        assert settled["result"] == {"detail": "answered", "consent_bearing": False}
+        assert settled["may_have_landed"] is True
+        assert len(remote.ask_calls) == 1
+
+
+async def test_an_answered_by_another_surface_refusal_stays_a_terminal_failure(
+    tmp_path, monkeypatch
+) -> None:
+    """The negative half of M2: someone ELSE's answer is never reported as ours."""
+    async with answer_env(tmp_path, monkeypatch) as (client, _app, applier, remote, _pool):
+        remote.ask_busy = 1
+        remote.ask_refusal = "already answered by phone."
+
+        result = await client.post(
+            f"/v1/desktop/sessions/{SID}/answers",
+            json={"ask_id": "a-1", "answers": {"q0": ["yes"]}},
+        )
+        assert result.status_code in (409, 202), result.text
+        intents = applier.store.list(SID)
+        assert len(intents) == 1
+        settled = await applier.wait_settled(SID, intents[0]["id"], 5.0)
+        assert settled is not None and settled["state"] == "failed", settled
+        assert settled["detail"]["http_status"] == 409
+        assert settled["detail"]["detail"] == "already answered by phone."
+
+
+async def test_an_invalid_session_id_is_refused_404_not_500(tmp_path, monkeypatch) -> None:
+    async with answer_env(tmp_path, monkeypatch) as (client, _app, _applier, remote, _pool):
+        result = await client.post("/v1/desktop/sessions/bad.id/answers", json=_gate_body())
+        assert result.status_code == 404, result.text
+        assert result.json()["detail"]["code"] == _wd.requested_not_found().code
+        assert remote.calls == []

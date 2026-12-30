@@ -1060,7 +1060,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     answer_intents_resume: asyncio.Task[int] | None = None
     try:
         answer_intents_resume = asyncio.create_task(
-            desktop_answer_intents.ensure_answer_applier(app).resume(),
+            desktop_answer_intents.resume_answer_intents(app),
             name="answer-intents-resume",
         )
     except Exception:  # noqa: BLE001 — a resume failure must never fail startup

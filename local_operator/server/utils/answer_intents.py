@@ -72,11 +72,17 @@ SCHEMA = 1
 INTENTS_DIRNAME = "answer-intents"
 INTENT_SUFFIX = ".json"
 
-#: Session ids the store will name a directory for. The pool's own door owns the
+#: Session ids the store will name a queue file for. The pool's own door owns the
 #: real shape of an id; this only keeps a path traversal out of the store (the
 #: settings store narrows to hex ids, but the answers routes have always accepted
 #: whatever id the pool accepted, and the tests use short ids like ``s1``).
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def valid_session_key(session_id: str) -> bool:
+    """Whether the store can name a queue file for ``session_id`` (route guard)."""
+    return bool(_SESSION_ID_RE.fullmatch(session_id))
+
 
 #: Attempt delays after a retryable failure: immediate, then the settings
 #: applier's measured ladder (a busy refusal hints 2 s, a parked switch landed
@@ -182,7 +188,7 @@ class AnswerIntentStore:
         self._lock = threading.RLock()
 
     def path(self, session_id: str) -> Path:
-        if not _SESSION_ID_RE.fullmatch(session_id):
+        if not valid_session_key(session_id):
             raise ValueError(f"invalid session id {session_id!r}")
         return self.root / f"{session_id}{INTENT_SUFFIX}"
 
@@ -280,6 +286,7 @@ class AnswerIntentStore:
                 # A prior attempt that ended in a lost acknowledgement may have
                 # landed: see ``classify_http_refusal``.
                 "may_have_landed": False,
+                "progress": [],
                 "created_at": _iso(stamp),
                 "updated_at": _iso(stamp),
                 "deadline_at": stamp + (budget if budget is not None else budget_seconds()),
@@ -395,6 +402,11 @@ class ApplyOutcome:
     http_status: int | None = None
     detail: Any = None
     may_have_landed: bool = False
+    #: Batch progress carried across a retry: the request ids an earlier attempt
+    #: of this intent already had acknowledged. The applier stores it on the
+    #: intent so the next attempt skips them instead of re-answering a gate it
+    #: already settled.
+    progress: list[str] | None = None
 
 
 class AnswerDriver(Protocol):
@@ -623,6 +635,7 @@ class AnswerApplier:
                 if outcome.http_status is not None
                 else None
             )
+            progress_fields = {"progress": outcome.progress} if outcome.progress is not None else {}
             if outcome.status == "terminal":
                 final = await self._call(
                     self.store.mark,
@@ -632,10 +645,11 @@ class AnswerApplier:
                     error=error_row,
                     detail=detail_row,
                     result=None,
+                    **progress_fields,
                 )
                 self._finish(session_id, intent_id, final)
                 return
-            fields: dict[str, Any] = {"state": "pending", "error": error_row}
+            fields: dict[str, Any] = {"state": "pending", "error": error_row, **progress_fields}
             if outcome.may_have_landed or marked.get("may_have_landed"):
                 fields["may_have_landed"] = True
             await self._call(self.store.mark, session_id, intent_id, durable=False, **fields)
@@ -649,6 +663,7 @@ class AnswerApplier:
                     state="failed",
                     error={**error_row, "retryable": False},
                     detail=detail_row,
+                    **progress_fields,
                 )
                 self._finish(session_id, intent_id, final)
                 return
@@ -705,6 +720,64 @@ def _settled_gate_detail(body: Mapping[str, Any]) -> str:
     return "answered"
 
 
+def _is_ask_intent(intent: Mapping[str, Any]) -> bool:
+    """A QUEUED-ask intent (``ask_id``): answer, decline, revise or dismiss."""
+    body = intent.get("body")
+    return intent.get("kind") == "answer" and isinstance(body, Mapping) and bool(body.get("ask_id"))
+
+
+def _ask_intent_kind(body: Mapping[str, Any]) -> str:
+    if body.get("dismiss") is True:
+        return "dismiss"
+    if body.get("decline") is True:
+        return "decline"
+    if body.get("revise") is True:
+        return "revise"
+    return "answer"
+
+
+def _ask_settled_sentences() -> dict[str, frozenset[str]]:
+    """The ask's own refusal words per intent kind, DERIVED from ``asks.render``.
+
+    Those sentences are the frozen contract every surface shows, so the matcher
+    asks the renderer for them rather than spelling copies here: a wording move
+    in ``asks/render.py`` moves this with it.
+    """
+    from local_operator.asks import render, store
+
+    return {
+        # A desktop answer is recorded ``by="desktop"``; an older log may carry
+        # no surface, which renders as the unattributed sentence.
+        "answer": frozenset(
+            {
+                render.refusal_copy(
+                    {"status": store.STATUS_ANSWERED, "answered_by": {"surface": "desktop"}}
+                ),
+                render.refusal_copy({"status": store.STATUS_ANSWERED}),
+            }
+        ),
+        "revise": frozenset({render.REVISED_ALREADY_DELIVERED}),
+        "decline": frozenset({render.refusal_copy({"status": store.STATUS_DECLINED})}),
+        "dismiss": frozenset({render.refusal_copy({"status": store.STATUS_DISMISSED})}),
+    }
+
+
+def _settled_ask_result(kind: str) -> dict[str, Any]:
+    """The receipt for an ask whose answer landed on a possibly-landed attempt.
+
+    The route's own vocabulary and consent rule: answer/revise can never claim
+    consent from a retry (no proof was presented, fail closed: False); a decline
+    or a dismissal is never consent (None).
+    """
+    detail = {
+        "answer": "answered",
+        "revise": "revised",
+        "decline": "declined",
+        "dismiss": "dismissed",
+    }[kind]
+    return {"detail": detail, "consent_bearing": None if kind in {"decline", "dismiss"} else False}
+
+
 def classify_http_refusal(exc: Any, intent: Mapping[str, Any]) -> ApplyOutcome:
     """Map the apply route's HTTPException onto retry vs terminal.
 
@@ -714,10 +787,20 @@ def classify_http_refusal(exc: Any, intent: Mapping[str, Any]) -> ApplyOutcome:
     refusal a retry cannot change: sealed session, epoch mismatch, gate/ask gone,
     operator authority required, unknown session.
 
-    ONE AMBIGUITY, resolved the way the facade resolves it: a gate intent whose
+    ONE AMBIGUITY, resolved the way the facade resolves it: a GATE intent whose
     earlier attempt ended in a lost acknowledgement (``may_have_landed``) and
     whose gate is now gone was settled by that attempt (``_settled_gate_receipt``
     in ``session/attached.py``), so it is recorded applied rather than failed.
+
+    THE SAME REASONING FOR A QUEUED ASK (``ask_id``): the ask log's refusal is a
+    sentence whose state names who won. An intent whose earlier attempt may have
+    landed, refused with the state THAT intent's own answer produces (an answer
+    refused "already answered" by this desktop or unattributed; a decline refused
+    "you already declined this."; a dismissal refused "you already dismissed
+    this."; a revision refused "already delivered") landed its answer and lost
+    the acknowledgement — recorded applied. Any other state (expired, withdrawn,
+    answered by a different surface, dismissed/declined by someone else) stays
+    the honest terminal refusal.
     """
     from local_operator.i18n.keys import wire_errors_desktop as _wd
     from local_operator.server.routes.desktop_sessions import RUNTIME_BUSY
@@ -746,6 +829,10 @@ def classify_http_refusal(exc: Any, intent: Mapping[str, Any]) -> ApplyOutcome:
             "applied",
             result={"detail": _settled_gate_detail(body), "consent_bearing": None},
         )
+    if status == 409 and bool(intent.get("may_have_landed")) and _is_ask_intent(intent):
+        kind = _ask_intent_kind(intent.get("body") or {})
+        if text.strip() in _ask_settled_sentences()[kind]:
+            return ApplyOutcome("applied", result=_settled_ask_result(kind))
     return ApplyOutcome("terminal", code or "refused", text, http_status=status, detail=exc.detail)
 
 
@@ -800,15 +887,30 @@ class BridgeAnswerDriver:
         request = _shim(self.app, session_id)
         body = intent.get("body") or {}
         kind = str(intent.get("kind") or "answer")
+        progress: list[str] | None = None
         try:
             if kind == "batch":
                 batch = ds.AnswerBatch.model_validate(body)
-                result = await ds.apply_answer_batch(session_id, batch, request)
+                # A retry resumes from the items an earlier attempt already had
+                # acknowledged (stored on the intent): they are not re-answered.
+                progress = list(intent.get("progress") or [])
+                result = await ds.apply_answer_batch(session_id, batch, request, progress=progress)
             else:
                 validated = ds.Answer.model_validate(body)
                 result = await ds.apply_answer_anywhere(session_id, validated, request)
         except HTTPException as exc:
-            return classify_http_refusal(exc, intent)
+            outcome = classify_http_refusal(exc, intent)
+            if progress is not None and outcome.status == "retry":
+                outcome = ApplyOutcome(
+                    "retry",
+                    outcome.code,
+                    outcome.message,
+                    http_status=outcome.http_status,
+                    detail=outcome.detail,
+                    may_have_landed=outcome.may_have_landed,
+                    progress=progress,
+                )
+            return outcome
         except asyncio.CancelledError:
             raise
         except Exception as error:  # noqa: BLE001 — classified, never dropped

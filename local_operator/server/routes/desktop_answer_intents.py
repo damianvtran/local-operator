@@ -13,6 +13,7 @@ baseline a client reads on boot and on each feed reconnect because the
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query, Request
@@ -21,6 +22,8 @@ from local_operator.server.desktop import require_desktop
 from local_operator.server.models.schemas import CRUDResponse
 from local_operator.server.utils.answer_intents import AnswerApplier, BridgeAnswerDriver
 from local_operator.server.utils.executors import get_executors
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["Desktop answer intents"], dependencies=[Depends(require_desktop)])
 
@@ -53,6 +56,21 @@ def ensure_answer_applier(app: Any) -> AnswerApplier:
     )
     app.state.answer_applier = applier
     return applier
+
+
+async def resume_answer_intents(app: Any) -> int:
+    """Boot hook: re-arm every queue left active, and never leak a task failure.
+
+    A bare ``create_task(resume())`` leaves an unretrieved task exception when the
+    resume raises (and then an "exception was never retrieved" at shutdown); this
+    logs it the way the lazily created applier's other failures are logged and
+    reports 0 sessions instead.
+    """
+    try:
+        return await ensure_answer_applier(app).resume()
+    except Exception:  # noqa: BLE001 - a resume failure must never fail startup
+        logger.warning("answer intents could not be resumed", exc_info=True)
+        return 0
 
 
 @router.get("/v1/desktop/answer-intents", response_model=CRUDResponse[dict[str, Any]])
