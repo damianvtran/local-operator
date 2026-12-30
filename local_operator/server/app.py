@@ -598,6 +598,26 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     # Initialize AgentRegistry with a refresh interval of 3 seconds to ensure
     # changes made by child processes are quickly reflected in the parent process
     app.state.agent_registry = AgentRegistry(config_dir=config_dir, refresh_interval=3.0)
+    # AHEAD-OF-TIME FACADE PREWARM AT BOOT, armed as EARLY as app state allows:
+    # a serve move execs a new image that shares this pid and nothing else in
+    # memory, and a client can open a conversation within the first second of
+    # readiness (measured: open 1.2 s after the moved image published its
+    # record). The task first consumes the one-shot hot-set handoff the leaving
+    # image wrote (prewarm-handoff.json, pid-scoped) and queues it with NO settle
+    # delay, then derives the sidebar head read-only from the session store (the
+    # same catalogue listing the list route reads) as the unchanged fallback.
+    # Runs as a background task so the facade builds overlap the rest of boot;
+    # a fresh install (no sessions, no handoff) creates no pool and writes
+    # nothing. The /v1/desktop/events activation stays as the fallback.
+    # Best-effort: a prewarm hint must never fail startup.
+    try:
+        boot_listed_prewarm_task = asyncio.create_task(
+            desktop_sessions.arm_boot_listed_facade_prewarm(app),
+            name="boot-listed-facade-prewarm",
+        )
+        app.state.boot_listed_prewarm_task = boot_listed_prewarm_task
+    except Exception:  # noqa: BLE001 — a warm-up must never be the failure
+        logger.debug("boot listed facade prewarm unavailable", exc_info=True)
     # AIDA'S BOOT ENSURE — SCHEDULED, NEVER AWAITED HERE. A headless install
     # (no TUI ever opened) must still have her session, pinned and with the
     # cadence armed, so the wake supervisor can start her at 08:30 and the
@@ -741,23 +761,6 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     # `/health` said against the record it dialled from. Process-scoped and
     # random, never persisted — it identifies THIS process, not the install.
     app.state.instance_id = secrets.token_urlsafe(32)
-    # AHEAD-OF-TIME FACADE PREWARM AT BOOT: derive the sidebar head read-only
-    # from the session store (the same catalogue listing the list route reads)
-    # and warm those cold facades before the client's first open arrives. After
-    # a reload the in-memory list is gone and the prewarm used to start only
-    # when the event feed re-attached, racing the open. Runs as a background
-    # task so the store scan overlaps the rest of boot and the reconnect; no
-    # file is written and a fresh install (no sessions) creates no pool. The
-    # /v1/desktop/events activation stays as the fallback. Best-effort: a
-    # prewarm hint must never fail startup.
-    try:
-        boot_listed_prewarm_task = asyncio.create_task(
-            desktop_sessions.arm_boot_listed_facade_prewarm(app),
-            name="boot-listed-facade-prewarm",
-        )
-        app.state.boot_listed_prewarm_task = boot_listed_prewarm_task
-    except Exception:  # noqa: BLE001 — a warm-up must never be the failure
-        logger.debug("boot listed facade prewarm unavailable", exc_info=True)
     # THE MESH PAIRING ATTESTATION LISTENER (`network.pairing_attest`): ONE per serve,
     # at `<config>/run/attest/mesh-pairing.sock`, macOS only. Without it every pairing
     # card answer is refused (`pairing_needs_app`) — fail closed, never a boot gate.
