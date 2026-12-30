@@ -722,3 +722,48 @@ async def test_badge_burst_shares_pending_reads_but_not_auth_or_old_results(desk
     assert modes.count((False, True)) == 2
     assert modes.count((False, False)) == 1
     await asyncio.gather(*list(desktop_code_requests._FETCH_KICKS.values()))
+
+
+@pytest.mark.asyncio
+async def test_failed_badge_projection_still_rescans_a_stale_index(desktop, monkeypatch):
+    """A broken derived row must not prevent the journal from repairing it."""
+    import asyncio
+
+    client, root = desktop
+    _seed_urls_session(root, [PR])
+    directory = root / "sessions" / SESSION
+    ledger.refresh(root, SESSION, directory, context=CWD)
+    path = ledger.index_path(root, SESSION)
+    index = json.loads(path.read_text(encoding="utf-8"))
+    assert len(index["rows"]) == 1
+    index["updated_at"] = "invalid"
+    path.write_text(json.dumps(index), encoding="utf-8")
+    journal = directory / "transcript.jsonl"
+    row = json.loads(journal.read_text(encoding="utf-8"))
+    row["id"] = "a2"
+    row["payload"]["content"] = [{"text": PR.replace("/1904", "/1905")}]
+    with journal.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(row) + "\n")
+
+    # Hold the real scanner until the first response fails, so it cannot race
+    # the broken projection and make a missing repair indistinguishable from a hit.
+    release = asyncio.Event()
+
+    async def context(cwd: str) -> HostContext:
+        await release.wait()
+        return CWD
+
+    monkeypatch.setattr(desktop_code_requests, "load_context_async", context)
+    url = f"/v1/desktop/sessions/{SESSION}/code-requests?summary_only=1"
+    try:
+        with pytest.raises(ValueError, match="invalid"):
+            await client.get(url)
+        scan = desktop_code_requests._IN_FLIGHT.get((str(root), SESSION))
+        assert scan is not None, "failed projection must not suppress journal repair"
+    finally:
+        release.set()
+    assert await scan
+    response = await client.get(url)
+    assert response.status_code == 200
+    assert response.json()["result"]["total_count"] == 2
+    await asyncio.gather(*list(desktop_code_requests._FETCH_KICKS.values()))

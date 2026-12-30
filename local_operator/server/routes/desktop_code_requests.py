@@ -536,12 +536,25 @@ def _poll_reads(app: Any) -> SharedReads:
 
 
 def _read_poll(
-    config_dir: Path, session_id: str, include_tool_mentions: bool, summary_only: bool
-) -> tuple[dict[str, Any], list[Mapping[str, Any]], bool] | None:
+    loop: asyncio.AbstractEventLoop,
+    config_dir: Path,
+    session_id: str,
+    include_tool_mentions: bool,
+    summary_only: bool,
+) -> tuple[dict[str, Any], list[Mapping[str, Any]]] | None:
     """One worker hop, including the potentially large wire projection."""
     if not _session_exists(config_dir, session_id):
         return None
     scan_state, needs_scan = _scan_state(config_dir, session_id)
+    if needs_scan:
+        # Dispatch repair before projecting the stale index. A corrupt field
+        # can make every read fail until this scan replaces it. Only the loop
+        # may start or join scan tasks, even though the poll runs on a worker.
+        loop.call_soon_threadsafe(
+            lambda: _start_scan(
+                config_dir, _session_dir(config_dir, session_id), session_id, force=False
+            )
+        )
     listing, rows = _listing_with_raw(
         config_dir,
         session_id,
@@ -549,7 +562,7 @@ def _read_poll(
         scan_state=scan_state,
         summary_only=summary_only,
     )
-    return listing.model_dump(), rows, needs_scan
+    return listing.model_dump(), rows
 
 
 @router.get(
@@ -583,12 +596,18 @@ async def code_requests(
     expand = not summary_only and include == "mentions_tool"
 
     async def read() -> dict[str, Any] | None:
-        result = await run_background(app, _read_poll, config_dir, session_id, expand, summary_only)
+        result = await run_background(
+            app,
+            _read_poll,
+            asyncio.get_running_loop(),
+            config_dir,
+            session_id,
+            expand,
+            summary_only,
+        )
         if result is None:
             return None
-        payload, raw_rows, needs_scan = result
-        if needs_scan:
-            _start_scan(config_dir, _session_dir(config_dir, session_id), session_id, force=False)
+        payload, raw_rows = result
         # Schedule once per read, not once per waiting client. The plan can reuse
         # these rows without rereading the ledger or delaying the HTTP response.
         _schedule_fetch_kick(app, config_dir, session_id, raw_rows)
