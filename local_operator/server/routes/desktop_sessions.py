@@ -837,9 +837,11 @@ class Notified(Input):
 
 #: Renderer receipt stamps are epoch milliseconds (bounded to well past any
 #: plausible clock, ~year 5138) or short spans; strict JSON numbers only, so a
-#: string, boolean, NaN or Infinity is refused before the handler runs.
-ReceiptEpochMs = Annotated[StrictFloat, Field(ge=0, le=1e14)]
-ReceiptSpanMs = Annotated[StrictFloat, Field(ge=0, le=3_600_000)]
+#: string, boolean, NaN or Infinity is refused before the handler runs. The
+#: bounds come from `interaction_timing` so the route and the logger agree on
+#: the exact ceilings (a value accepted here is never dropped on write).
+ReceiptEpochMs = Annotated[StrictFloat, Field(ge=0, le=interaction_timing.MAX_RECEIPT_EPOCH_MS)]
+ReceiptSpanMs = Annotated[StrictFloat, Field(ge=0, le=interaction_timing.MAX_RECEIPT_SPAN_MS)]
 ReceiptChars = Annotated[StrictInt, Field(ge=0, le=100_000_000)]
 
 
@@ -8751,9 +8753,7 @@ async def asks(request: Request):
         return reply({"asks": rows})
 
 
-@router.post(
-    "/v1/desktop/interactions/receipt", response_model=CRUDResponse[dict[str, Any]]
-)
+@router.post("/v1/desktop/interactions/receipt", response_model=CRUDResponse[dict[str, Any]])
 async def interaction_receipt(body: OpenReceipt):
     """Record ONE renderer-side open receipt, keyed by its stream id.
 
@@ -8774,11 +8774,7 @@ async def interaction_receipt(body: OpenReceipt):
     unknown keys, any text field) are refused 422 by the model before this runs.
     """
     recorded = interaction_timing.record_receipt(body.model_dump(exclude_none=True))
-    return CRUDResponse(
-        status=200,
-        message="Desktop interaction receipt.",
-        result={"recorded": recorded},
-    )
+    return reply({"recorded": recorded})
 
 
 @router.post("/v1/desktop/sessions/{session_id}/seen", response_model=CRUDResponse[AttentionState])

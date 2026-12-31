@@ -308,6 +308,22 @@ async def test_receipt_route_records_a_bounded_row_keyed_by_stream_id(tmp_path, 
 
 
 @pytest.mark.asyncio
+async def test_a_span_at_the_route_cap_is_accepted_and_recorded(tmp_path, monkeypatch):
+    """The route model and the logger share ONE span cap: a value the route
+    accepts must never be silently dropped on write."""
+    from httpx import ASGITransport, AsyncClient
+
+    monkeypatch.setattr(timing, "log_dir", lambda: tmp_path)
+    app = _receipt_app()
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post(RECEIPT_PATH, json=_valid_body(main_observer_ms=3_600_000))
+    assert response.status_code == 200
+    await timing.flush()
+    [row] = [json.loads(line) for line in (tmp_path / timing.LOG_NAME).read_text().splitlines()]
+    assert row["main_observer_ms"] == 3_600_000.0
+
+
+@pytest.mark.asyncio
 async def test_receipt_route_rejects_junk_cheaply_and_writes_nothing(tmp_path, monkeypatch):
     from httpx import ASGITransport, AsyncClient
 
@@ -323,6 +339,7 @@ async def test_receipt_route_rejects_junk_cheaply_and_writes_nothing(tmp_path, m
         _valid_body(click_ms=1e20),
         _valid_body(click_ms="1700000000000"),
         _valid_body(click_ms=True),
+        _valid_body(main_fold_ms=3_600_001),
         _valid_body(main_fold_ms=10**9),
         _valid_body(chars=-1),
         _valid_body(chars=3.5),

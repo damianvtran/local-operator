@@ -81,6 +81,12 @@ _pending: deque[dict[str, Any]] = deque(maxlen=128)
 _writer: asyncio.Task[None] | None = None
 _log: RequestLog | None = None
 
+#: Renderer receipt bounds, the ONE authority shared with the route model so a
+#: value the route accepts is never silently dropped by the logger: epoch-ms
+#: stamps up to ~year 5138 and spans up to one hour.
+MAX_RECEIPT_EPOCH_MS = 1e14
+MAX_RECEIPT_SPAN_MS = 3_600_000
+
 _STREAM_ID = re.compile(r"[0-9a-f]{32}")
 _SESSION_ID = re.compile(r"(?:[0-9a-f]{12}|[0-9a-f]{32})")
 _RECEIPT_EPOCH_FIELDS = (
@@ -124,7 +130,10 @@ async def _drain() -> None:
         if _writer is asyncio.current_task():
             _writer = None
             if _pending:
-                _writer = asyncio.create_task(_drain(), context=contextvars.Context())
+                try:
+                    _writer = asyncio.create_task(_drain(), context=contextvars.Context())
+                except RuntimeError:
+                    pass  # loop closing: the bounded queue keeps rows for flush
 
 
 def _enqueue(row: dict[str, Any]) -> None:
@@ -151,9 +160,7 @@ async def flush() -> None:
             pass
 
 
-def _record(
-    op: str, status: int, start: float, fields: Mapping[str, Any] | None = None
-) -> None:
+def _record(op: str, status: int, start: float, fields: Mapping[str, Any] | None = None) -> None:
     row: dict[str, Any] = {
         "op": op,
         "ms": round((time.monotonic() - start) * 1000, 1),
@@ -201,11 +208,11 @@ def record_receipt(fields: Mapping[str, Any]) -> bool:
         "session": session_id,
     }
     for key in _RECEIPT_EPOCH_FIELDS:
-        number = _bounded_number(fields.get(key), 1e14)
+        number = _bounded_number(fields.get(key), MAX_RECEIPT_EPOCH_MS)
         if number is not None:
             row[key] = number
     for key in _RECEIPT_SPAN_FIELDS:
-        number = _bounded_number(fields.get(key), 1_000_000)
+        number = _bounded_number(fields.get(key), MAX_RECEIPT_SPAN_MS)
         if number is not None:
             row[key] = number
     chars = fields.get("chars")
