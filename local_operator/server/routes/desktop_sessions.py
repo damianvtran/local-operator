@@ -5153,18 +5153,19 @@ async def draft_mint(body: DraftMint, request: Request):
         )
 
 
-def _resolve_order_only_history(
+def _resolve_order_only_history_with_source(
     root: pathlib.Path,
     session_id: str,
     order_ids: list[str],
-) -> tuple[dict[str, Any], bool]:
-    """Resolve ONLY ``order_ids`` coordinates off-loop without reading transcript rows.
+) -> tuple[dict[str, Any], bool, tuple[int, int, float] | None]:
+    """Resolve ``order_ids`` coordinates off-loop, returning ``(history, needs_refresh, source)``.
 
     Consults the resident index first (two ``stat``s) and the persisted SQLite
     read-model companion second (bounded ``IN`` lookup via
-    :func:`index_read_model.order_facts`). Returns ``(history_dict, needs_refresh)``
-    so the async route can arm a non-blocking single-flight background refresh
-    only when neither source can attest the live journal yet.
+    :func:`index_read_model.order_facts`). Returns the observed journal
+    ``source`` witness alongside ``needs_refresh`` so a resident bridge can arm
+    ``_schedule_order_correction`` and publish ``journal_order_ready`` when the
+    refresh lands.
     """
     ids = list(dict.fromkeys(order_ids))
     answer: dict[str, Any] = {
@@ -5178,12 +5179,12 @@ def _resolve_order_only_history(
     if observed is None:
         answer["journal_order_state"] = "unavailable"
         answer["reconcile"] = False
-        return answer, False
+        return answer, False, None
     st = observed[1]
     source = (st.st_ino, st.st_size, st.st_mtime)
     if transcript_index.apply_journal_order(root, session_id, answer, source, ids):
         answer["reconcile"] = False
-        return answer, False
+        return answer, False, source
     projected = index_read_model.order_facts(
         root,
         session_id,
@@ -5194,10 +5195,22 @@ def _resolve_order_only_history(
     )
     if projected.state == "ready" and index_read_model.apply_order(answer, projected.value):
         answer["reconcile"] = False
-        return answer, False
+        return answer, False, source
     answer["journal_order_state"] = "building"
     answer["reconcile"] = False
-    return answer, True
+    return answer, True, source
+
+
+def _resolve_order_only_history(
+    root: pathlib.Path,
+    session_id: str,
+    order_ids: list[str],
+) -> tuple[dict[str, Any], bool]:
+    """Backward-compatible 2-tuple wrapper over :func:`_resolve_order_only_history_with_source`."""
+    answer, needs_refresh, _source = _resolve_order_only_history_with_source(
+        root, session_id, order_ids
+    )
+    return answer, needs_refresh
 
 
 async def _order_only_snapshot(
@@ -5220,6 +5233,7 @@ async def _order_only_snapshot(
     async with errors(request):
         remote_row, epoch, seq, cold, cold_reason = await pool.order_only_admission(session_id)
 
+        source: tuple[int, int, float] | None = None
         if remote_row is not None:
             if peer_journal_source:
                 return None
@@ -5232,22 +5246,31 @@ async def _order_only_snapshot(
             }
             needs_refresh = False
         else:
-            history, needs_refresh = await run_open_meta(
+            history, needs_refresh, source = await run_open_meta(
                 request,
-                _resolve_order_only_history,
+                _resolve_order_only_history_with_source,
                 pool.root,
                 session_id,
                 list(order_ids or ()),
             )
 
         if needs_refresh:
-            try:
-                task, _started = transcript_index.start_refresh(pool.root, session_id)
-                task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
-            except Exception:  # noqa: BLE001 — degrade honestly when refresh cannot arm
-                logger.debug("order_only: background refresh could not start", exc_info=True)
-                history["journal_order_state"] = "unavailable"
-                history["reconcile"] = True
+            armed = await pool.schedule_order_correction_if_resident(
+                session_id,
+                history,
+                source=source,
+                extra_ids=list(order_ids or ()),
+            )
+            if not armed:
+                try:
+                    task, _started = transcript_index.start_refresh(pool.root, session_id)
+                    task.add_done_callback(
+                        lambda done: None if done.cancelled() else done.exception()
+                    )
+                except Exception:  # noqa: BLE001 — degrade honestly when refresh cannot arm
+                    logger.debug("order_only: background refresh could not start", exc_info=True)
+                    history["journal_order_state"] = "unavailable"
+                    history["reconcile"] = True
 
         frame: dict[str, Any] = {
             "session_id": session_id,
@@ -10716,7 +10739,7 @@ async def desktop_events(request: Request):
         if released:
             return
         released = True
-        engine.unsubscribe(subscription)
+        await engine.unsubscribe_off_loop(subscription)
 
     async def stream():
         try:
@@ -10757,12 +10780,13 @@ async def desktop_presence(
     engine = feed(request)
     if body.subscription_id not in engine.subscribers:
         raise HTTPException(404, _wd.feed_subscription_unknown().envelope())
-    engine.presence.update(
+    await engine.presence.update_off_loop(
         body.subscription_id,
         can_notify=bool(body.can_notify),
         can_notify_kinds=list(body.can_notify_kinds),
         session_id=body.session_id,
         window=body.window.model_dump(),
+        executors=getattr(request.app.state, "executors", None) or engine._executors,
         **body.desk_fields(),
     )
     return reply(PresenceReceipt(lease_seconds=int(PRESENCE_TTL_S)))

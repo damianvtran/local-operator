@@ -64,6 +64,7 @@ from local_operator.types import (
     ExecutionType,
     ProcessResponseStatus,
 )
+from local_operator.yaml_io import yaml_safe_load
 
 
 def _dill() -> Any:
@@ -998,7 +999,7 @@ class AgentRegistry:
         from local_operator.agent_avatar import _read_manifest_text
 
         def _load_agent_yaml(path: Path) -> AgentData:
-            agent_data = yaml.safe_load(_read_manifest_text(path))
+            agent_data = yaml_safe_load(_read_manifest_text(path))
             return AgentData.model_validate(agent_data)
 
         sep = os.sep
@@ -2825,7 +2826,7 @@ class AgentRegistry:
 
                 # Load the agent.yml file
                 with open(agent_yml_path, "r", encoding="utf-8") as f:
-                    agent_data = yaml.safe_load(f)
+                    agent_data = yaml_safe_load(f)
 
                 if not isinstance(agent_data, dict):
                     raise ValueError("Invalid agent metadata in agent.yml")
@@ -3376,7 +3377,7 @@ class AgentRegistry:
                         # last_message is a slice of the conversation and
                         # must not ride in a published archive. Rewrite a
                         # copy rather than mutating the live profile.
-                        payload = yaml.safe_load(item.read_text(encoding="utf-8")) or {}
+                        payload = yaml_safe_load(item.read_text(encoding="utf-8")) or {}
                         if isinstance(payload, dict):
                             payload["last_message"] = ""
                             # The picture file is skipped above, so its metadata
@@ -3702,7 +3703,7 @@ def _read_hub_profile_from_zip(zip_path: Path) -> Tuple[str, str]:
                 found_prompt = True
             elif base == "agent.yml" and not found_meta:
                 try:
-                    meta = yaml.safe_load(archive.read(member).decode("utf-8", errors="replace"))
+                    meta = yaml_safe_load(archive.read(member).decode("utf-8", errors="replace"))
                 except Exception:  # noqa: BLE001 - a malformed listing is refused below
                     meta = None
                 if isinstance(meta, dict):

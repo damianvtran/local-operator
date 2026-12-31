@@ -223,13 +223,15 @@ def write_runner_config(config_dir: Path, origin: str) -> Path:
     """Atomically write `config.yml` with nested `values` (mode 0600, no secrets)."""
     import yaml
 
+    from local_operator.yaml_io import yaml_safe_load
+
     config_dir = Path(config_dir)
     config_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     path = config_dir / "config.yml"
     existing: dict[str, Any] = {}
     if path.exists():
         try:
-            loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+            loaded = yaml_safe_load(path.read_text(encoding="utf-8"))
             if isinstance(loaded, dict) and isinstance(loaded.get("values"), dict):
                 existing = dict(loaded["values"])
         except Exception:  # noqa: BLE001 — malformed prior file never blocks fresh values

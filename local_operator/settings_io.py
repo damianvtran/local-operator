@@ -53,6 +53,8 @@ import json
 import logging
 import math
 import os
+import threading
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
@@ -117,6 +119,7 @@ from local_operator.ui_console.policy import (
     DEFAULT_USER_RESERVED,
 )
 from local_operator.web_defaults import WEB_SEARCH_PROVIDER_IDS
+from local_operator.yaml_io import yaml_safe_load
 
 if TYPE_CHECKING:  # pragma: no cover - typing only, never imported at runtime
     from local_operator.config import ConfigManager
@@ -8240,6 +8243,26 @@ def _require_readable_config(manager: "ConfigManager") -> None:
     require_readable_config_path(getattr(manager, "config_file", None))
 
 
+#: Bounded thread-safe cache of config files verified readable by
+#: :func:`require_readable_config_path`, keyed by ``os.fspath(config_file)`` ->
+#: ``(st_dev, st_ino, st_mtime_ns, st_ctime_ns, st_size, st_mode)``.
+#: Only VALID files are cached; missing, unreadable, empty, non-UTF-8, or
+#: malformed files are evicted and re-checked on every call so repairs and
+#: errors are always observed immediately.
+_READABLE_CONFIG_CACHE_MAX = 256
+_READABLE_CONFIG_CACHE_LOCK = threading.Lock()
+_READABLE_CONFIG_CACHE: OrderedDict[str, tuple[int, int, int, int, int, int]] = OrderedDict()
+
+
+def _readable_config_stat_sig(st: os.stat_result) -> tuple[int, int, int, int, int, int]:
+    return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_mode)
+
+
+def _evict_readable_config_cache(path_str: str) -> None:
+    with _READABLE_CONFIG_CACHE_LOCK:
+        _READABLE_CONFIG_CACHE.pop(path_str, None)
+
+
 def require_readable_config_path(config_file: Path | None) -> None:
     """Guard a relocated root BEFORE constructing a reload-capable manager.
 
@@ -8248,9 +8271,30 @@ def require_readable_config_path(config_file: Path | None) -> None:
     """
     if config_file is None:
         return
+    path_str = os.fspath(config_file)
     try:
-        raw = config_file.read_text(encoding="utf-8")
+        st = os.stat(path_str)
+    except FileNotFoundError:
+        _evict_readable_config_cache(path_str)
+        return
+    except OSError:
+        # A permissions or I/O problem is not a corrupt config. Let the write
+        # proceed and fail on its own terms, so the caller reports the real
+        # errno rather than a misleading "unreadable config".
+        _evict_readable_config_cache(path_str)
+        return
+    sig = _readable_config_stat_sig(st)
+    with _READABLE_CONFIG_CACHE_LOCK:
+        if _READABLE_CONFIG_CACHE.get(path_str) == sig:
+            _READABLE_CONFIG_CACHE.move_to_end(path_str)
+            return
+    try:
+        with open(path_str, "r", encoding="utf-8") as handle:
+            fstat_before = _readable_config_stat_sig(os.fstat(handle.fileno()))
+            raw = handle.read()
+            fstat_after = _readable_config_stat_sig(os.fstat(handle.fileno()))
     except UnicodeDecodeError as error:
+        _evict_readable_config_cache(path_str)
         # A non-UTF-8 file is unreadable in exactly the sense this function
         # means, and it must say so through this type. `UnicodeDecodeError` is a
         # `ValueError` subclass, so uncaught it was caught one branch EARLIER by
@@ -8263,23 +8307,36 @@ def require_readable_config_path(config_file: Path | None) -> None:
             f"{config_file} is not valid UTF-8 text ({error.reason} at byte {error.start})"
         ) from error
     except FileNotFoundError:
+        _evict_readable_config_cache(path_str)
         return
     except OSError:
         # A permissions or I/O problem is not a corrupt config. Let the write
         # proceed and fail on its own terms, so the caller reports the real
         # errno rather than a misleading "unreadable config".
+        _evict_readable_config_cache(path_str)
         return
     if not raw.strip():
+        _evict_readable_config_cache(path_str)
         raise ConfigUnreadableError(f"{config_file} is empty")
     try:
-        loaded = yaml.safe_load(raw)
+        loaded = yaml_safe_load(raw)
     except yaml.YAMLError as error:
+        _evict_readable_config_cache(path_str)
         raise ConfigUnreadableError(f"{config_file} could not be parsed: {error}") from error
     if loaded is not None and not isinstance(loaded, Mapping):
+        _evict_readable_config_cache(path_str)
         raise ConfigUnreadableError(
             f"{config_file} is not a configuration mapping "
             f"(top level is {type(loaded).__name__})"
         )
+    # Only cache when the descriptor stat did not change mid-read, so a
+    # concurrent write is never cached under the old file's signature.
+    if fstat_before == fstat_after:
+        with _READABLE_CONFIG_CACHE_LOCK:
+            _READABLE_CONFIG_CACHE[path_str] = fstat_before
+            _READABLE_CONFIG_CACHE.move_to_end(path_str)
+            while len(_READABLE_CONFIG_CACHE) > _READABLE_CONFIG_CACHE_MAX:
+                _READABLE_CONFIG_CACHE.popitem(last=False)
 
 
 @serialized_config_write

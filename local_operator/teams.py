@@ -94,6 +94,7 @@ from local_operator.model.suggestion import ModelNotice, resolve_model_suggestio
 from local_operator.procstate import O_BINARY
 from local_operator.stat_cache import StatFileCache
 from local_operator.types import TeamRegistryLockTimeout, TeamRegistryRecoveryError
+from local_operator.yaml_io import yaml_safe_load
 
 if TYPE_CHECKING:
     from local_operator.network.team_follow_publisher import OwnerLookup, StagedOutbox
@@ -113,7 +114,7 @@ def _clone_team(team: "Team") -> "Team":
 
 def _load_team_yaml(path: Path) -> "Team | None":
     with path.open("r", encoding="utf-8") as handle:
-        data = yaml.safe_load(handle) or {}
+        data = yaml_safe_load(handle) or {}
     if not isinstance(data, dict):
         return None
     # Lenient on the member overrides: a hand-edited ``tier``/``effort`` word
@@ -1594,7 +1595,8 @@ class TeamRegistry:
     def _load(self) -> None:
         loaded: dict[str, Team] = {}
         try:
-            children = list(self.teams_dir.iterdir())
+            with os.scandir(self.teams_dir) as scan:
+                children = list(scan)
         except OSError:
             self._teams = {}
             self._briefs_loaded = set()
@@ -1615,13 +1617,17 @@ class TeamRegistry:
             # then saved back over the authored ones). Names are validated to
             # ``[A-Za-z0-9._-]`` and ids are uuid4, so no legitimate row can
             # start with a dot.
-            if child.name.startswith("."):
+            child_name = child.name
+            if child_name.startswith("."):
                 continue
             try:
-                validate_team_id(child.name)
+                validate_team_id(child_name)
             except ValueError:
                 continue
-            if not child.is_dir():
+            try:
+                if not child.is_dir(follow_symlinks=False):
+                    continue
+            except OSError:
                 continue
             # R5-1: the directory name IS the row's address — briefs are read
             # from ``teams/<dir>/`` and deletion removes ``teams/<dir>/``. A
@@ -1629,26 +1635,26 @@ class TeamRegistry:
             # a hand-moved directory) would make the cache key disagree with
             # where the files actually live, so it is skipped as invalid
             # rather than trusted.
-            path = child / "team.yml"
+            path_str = os.path.join(child.path, "team.yml")
             try:
-                linfo = os.lstat(path)
+                linfo = os.lstat(path_str)
             except OSError:
                 continue
             if stat_is_link(linfo) or not stat.S_ISREG(linfo.st_mode):
                 continue
             try:
                 team = _TEAM_YAML_CACHE.get_or_load(
-                    path,
+                    path_str,
                     _load_team_yaml,
                     copy_fn=_clone_team,
                     stat_result=linfo,
                 )
                 if team is None:
                     continue
-                if team.id != child.name:
+                if team.id != child_name:
                     logger.warning(
                         "ignoring team directory %s: metadata id %s does not match",
-                        child.name,
+                        child_name,
                         team.id,
                     )
                     continue
@@ -1659,7 +1665,7 @@ class TeamRegistry:
                 # Skip silently; the next refresh sees the new revision.
                 continue
             except Exception as exc:  # noqa: BLE001 — one bad file must not hide the rest
-                logger.warning("invalid team metadata in %s: %s", child.name, exc)
+                logger.warning("invalid team metadata in %s: %s", child_name, exc)
         self._teams = loaded
         # A refresh replaces every model with metadata-only instances. Keeping
         # an old loaded marker would return blank briefs from the replacement.
@@ -2901,7 +2907,7 @@ def _parse_metadata_text(text: str | None) -> Team | None:
     if not text:
         return None
     try:
-        data = yaml.safe_load(text) or {}
+        data = yaml_safe_load(text) or {}
     except yaml.YAMLError:
         return None
     if not isinstance(data, dict):

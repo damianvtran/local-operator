@@ -36,6 +36,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from local_operator.server.utils.executors import run_interactive
 from local_operator.session.runtime.presence import (
     PRESENCE_BEAT_S,
     PRESENCE_TTL_S,
@@ -126,15 +127,54 @@ class DesktopDeliveryPublisher:
         self.instance_id = uuid.uuid4().hex
         self.claims: dict[str, PresenceClaim] = {}
         self._beat_task: asyncio.Task[None] | None = None
-        #: Protects ``claims``, ``_write_gen``, ``_closed``, ``_last_pruned_at``,
-        #: and final publish/unlink so an off-loop worker write can never
-        #: resurrect a dropped or closed presence record.
+        #: Protects strictly in-memory state (``claims``, ``_write_gen``,
+        #: ``_closed``, ``_last_pruned_at``, ``_beat_task``). NEVER held across
+        #: any disk syscall so loop readers/mutators never stall on filesystem I/O.
         self._lock = threading.Lock()
+        #: Serialises filesystem mutations (``os.replace``, ``unlink``,
+        #: ``ensure_delivery_dir``, ``_prune_dead_records``). Lock order:
+        #: ``_io_lock`` may wrap brief ``_lock`` snapshots; ``_lock`` must never
+        #: be held while acquiring ``_io_lock``.
+        self._io_lock = threading.Lock()
         self._write_gen = 0
         self._closed = False
         self._last_pruned_at = 0.0
 
     # -- the route's two entry points --------------------------------------
+
+    @staticmethod
+    def _build_claim(
+        *,
+        can_notify: bool,
+        can_notify_kinds: list[str] | None = None,
+        session_id: str = "",
+        window: dict[str, Any] | None = None,
+        idle_s: int | None = None,
+        locked: bool | None = None,
+        idle_trusted: bool | None = None,
+        away_after_s: int | None = None,
+    ) -> PresenceClaim:
+        state = window if isinstance(window, dict) else {}
+        raw_kinds = can_notify_kinds if isinstance(can_notify_kinds, list) else []
+        desk = None
+        if any(value is not None for value in (idle_s, locked, idle_trusted, away_after_s)):
+            desk = materialise_desk_report(
+                received_at=time.time(),
+                idle_s=idle_s,
+                locked=locked,
+                idle_trusted=idle_trusted,
+                away_after_s=away_after_s,
+            )
+        return PresenceClaim(
+            desk=desk,
+            can_notify=bool(can_notify),
+            kinds=frozenset(str(kind) for kind in raw_kinds if isinstance(kind, str)),
+            has_window=bool(state.get("exists")),
+            session_id=str(session_id or ""),
+            focused=bool(state.get("focused")),
+            visible=bool(state.get("visible")),
+            minimized=bool(state.get("minimized")),
+        )
 
     def update(
         self,
@@ -157,32 +197,20 @@ class DesktopDeliveryPublisher:
         carries no ``desk`` key at all, i.e. exactly today's shape. The values
         are never logged (ADR 0008 §3.1 privacy).
 
-        Called from ``POST /v1/desktop/presence``, which is why it must not
-        raise: a malformed window object degrades to "not attended" rather than
-        failing the app's heartbeat. The alternative — a 422 for a state field
-        — would let a client's stale field list revoke the very presence the
-        route exists to establish.
+        Called from synchronous callers and unit tests; async HTTP routes use
+        :meth:`update_off_loop` so MainThread never blocks on disk I/O. Must
+        not raise: a malformed window object degrades to "not attended" rather
+        than failing the app's heartbeat.
         """
-        state = window if isinstance(window, dict) else {}
-        raw_kinds = can_notify_kinds if isinstance(can_notify_kinds, list) else []
-        desk = None
-        if any(value is not None for value in (idle_s, locked, idle_trusted, away_after_s)):
-            desk = materialise_desk_report(
-                received_at=time.time(),
-                idle_s=idle_s,
-                locked=locked,
-                idle_trusted=idle_trusted,
-                away_after_s=away_after_s,
-            )
-        claim = PresenceClaim(
-            desk=desk,
-            can_notify=bool(can_notify),
-            kinds=frozenset(str(kind) for kind in raw_kinds if isinstance(kind, str)),
-            has_window=bool(state.get("exists")),
-            session_id=str(session_id or ""),
-            focused=bool(state.get("focused")),
-            visible=bool(state.get("visible")),
-            minimized=bool(state.get("minimized")),
+        claim = self._build_claim(
+            can_notify=can_notify,
+            can_notify_kinds=can_notify_kinds,
+            session_id=session_id,
+            window=window,
+            idle_s=idle_s,
+            locked=locked,
+            idle_trusted=idle_trusted,
+            away_after_s=away_after_s,
         )
         with self._lock:
             if self._closed:
@@ -192,6 +220,49 @@ class DesktopDeliveryPublisher:
             gen = self._write_gen
         self._write(expected_gen=gen)
         self._ensure_beat()
+
+    async def update_off_loop(
+        self,
+        subscription_id: str,
+        *,
+        can_notify: bool,
+        can_notify_kinds: list[str] | None = None,
+        session_id: str = "",
+        window: dict[str, Any] | None = None,
+        idle_s: int | None = None,
+        locked: bool | None = None,
+        idle_trusted: bool | None = None,
+        away_after_s: int | None = None,
+        executors: Any = None,
+    ) -> None:
+        """Async variant of :meth:`update` that persists off the event loop.
+
+        Mutates ``claims`` and bumps ``_write_gen`` synchronously under
+        ``_lock``, arms the beat task on the loop, then offloads disk I/O
+        (with ``prune=False`` so hot requests never sweep sibling records)
+        while still awaiting persistence before the HTTP handler replies 200.
+        """
+        claim = self._build_claim(
+            can_notify=can_notify,
+            can_notify_kinds=can_notify_kinds,
+            session_id=session_id,
+            window=window,
+            idle_s=idle_s,
+            locked=locked,
+            idle_trusted=idle_trusted,
+            away_after_s=away_after_s,
+        )
+        with self._lock:
+            if self._closed:
+                return
+            self.claims[subscription_id] = claim
+            self._write_gen += 1
+            gen = self._write_gen
+        self._ensure_beat()
+        if executors is not None:
+            await run_interactive(executors, self._write, expected_gen=gen, prune=False)
+        else:
+            await asyncio.to_thread(self._write, expected_gen=gen, prune=False)
 
     def drop(self, subscription_id: str) -> None:
         """Revoke one subscription's claim, on its socket's disconnect.
@@ -210,7 +281,7 @@ class DesktopDeliveryPublisher:
                 return
             self._write_gen += 1
             gen = self._write_gen
-        self._write(expected_gen=gen)
+        self._write(expected_gen=gen, prune=False)
 
     @staticmethod
     def _cancel_task_threadsafe(beat_task: asyncio.Task[None]) -> None:
@@ -250,14 +321,15 @@ class DesktopDeliveryPublisher:
             self._beat_task = None
             self._write_gen += 1
             self.claims.clear()
+        if beat_task is not None:
+            self._cancel_task_threadsafe(beat_task)
+        with self._io_lock:
             try:
                 self._record_path().unlink()
             except OSError:
                 # Best-effort by contract, like ``unpublish_viewer``: an exit path
                 # must not raise over a missing file.
                 pass
-        if beat_task is not None:
-            self._cancel_task_threadsafe(beat_task)
 
     def _record_path(self) -> Path:
         """This instance's own record. The ONLY delivery path this class may remove."""
@@ -325,7 +397,7 @@ class DesktopDeliveryPublisher:
                     self._write_gen += 1
                     gen = self._write_gen
                     empty = not self.claims
-                await asyncio.to_thread(self._write, expected_gen=gen)
+                await asyncio.to_thread(self._write, expected_gen=gen, prune=True)
                 if empty:
                     # Nothing left to assert. Stop ticking; the next claim
                     # restarts the loop.
@@ -438,7 +510,7 @@ class DesktopDeliveryPublisher:
             self._last_pruned_at = now
             return True
 
-    def _write(self, *, expected_gen: int | None = None) -> None:
+    def _write(self, *, expected_gen: int | None = None, prune: bool = True) -> None:
         """Materialise this instance's record, or withdraw it when nothing is left.
 
         Written on every change AND on the beat, so a reader's 45 s TTL is
@@ -448,81 +520,93 @@ class DesktopDeliveryPublisher:
         about its own live subscriptions; it is not a machine-wide answer, and
         the reader is what unions several of them. So there is no cross-process
         state to merge here, and no writer can clobber another's.
+
+        Disk I/O is serialised strictly under ``self._io_lock`` while
+        ``self._lock`` is taken only for brief in-memory snapshots/checks, so
+        concurrent MainThread readers (``claims_snapshot``, ``present``,
+        ``kinds``) and in-memory claim updates never block on filesystem calls,
+        yet a stale worker write can never resurrect a dropped or closed record.
         """
-        with self._lock:
-            if self._closed:
-                return
-            gen = self._write_gen if expected_gen is None else expected_gen
-            if gen != self._write_gen:
-                return
-            claims = list(self.claims.values())
-            kinds = sorted({kind for claim in claims if claim.can_notify for kind in claim.kinds})
-        # BEFORE the early return below: a publisher whose own claims have all
-        # gone is still the right process to sweep a sibling that died without
-        # cleaning up, so the sweep must not depend on this instance having
-        # anything to say. Throttled after the initial beat (``PRUNE_INTERVAL_S``).
-        if self._should_prune():
-            self._prune_dead_records()
-        if not claims:
+        with self._io_lock:
             with self._lock:
-                if self._closed or self._write_gen != gen:
+                if self._closed:
                     return
+                gen = self._write_gen if expected_gen is None else expected_gen
+                if gen != self._write_gen:
+                    return
+                claims = list(self.claims.values())
+                kinds = sorted(
+                    {kind for claim in claims if claim.can_notify for kind in claim.kinds}
+                )
+            # BEFORE the early return below: a publisher whose own claims have all
+            # gone is still the right process to sweep a sibling that died without
+            # cleaning up, so the sweep must not depend on this instance having
+            # anything to say. Hot request paths pass ``prune=False``; periodic
+            # beats and sync callers sweep throttled by ``PRUNE_INTERVAL_S``.
+            if prune and self._should_prune():
+                self._prune_dead_records()
+            if not claims:
+                with self._lock:
+                    if self._closed or self._write_gen != gen:
+                        return
                 try:
                     self._record_path().unlink()
                 except OSError:
                     pass
-            return
+                return
 
-        # Staged in the record's OWN directory so the replace stays on one
-        # filesystem, and created 0700 with the parent. THIS is the writer, so
-        # this is where the directory is asked for (see ``presence.delivery_dir``).
-        directory = ensure_delivery_dir(self.root)
-        # The newest claim's window is the one reported: one app, one window
-        # (a second instance is refused by the app itself), so "which window is
-        # attended" has exactly one answer within this process, and picking the
-        # freshest beat makes a replacement window's state take effect
-        # immediately.
-        newest = max(claims, key=lambda claim: claim.seen_at)
-        now_wall = time.time()
-        payload: dict[str, Any] = {
-            "pid": os.getpid(),
-            "instance_id": self.instance_id,
-            "can_notify": any(claim.can_notify for claim in claims),
-            "can_notify_kinds": kinds,
-            "subscribers": len(claims),
-            "window": {
-                "exists": newest.has_window,
-                "focused": newest.focused,
-                "visible": newest.visible,
-                "minimized": newest.minimized,
-            },
-            # NO SESSION WITHOUT A WINDOW. A windowless app is not displaying
-            # anything, and a reader that honoured a stale id would treat a
-            # closed window's last conversation as "on screen" — suppressing
-            # the banner for the one session the user cannot see (round 1, m2).
-            "session_id": newest.session_id if newest.has_window and newest.can_notify else "",
-            "written_at": now_wall,
-            "heartbeat_at": now_wall,
-        }
-        # ADR 0008: one entry per claim that sent desk fields, unioned by the
-        # reader and judged per entry ("any"). The key is OMITTED, not empty,
-        # when no claim reported, so a legacy-only server writes today's record
-        # byte-for-byte and the reader's legacy fallback is unambiguous.
-        desk = [claim.desk.as_record() for claim in claims if claim.desk is not None]
-        if desk:
-            payload["desk"] = desk
-        fd, tmp = tempfile.mkstemp(dir=directory, prefix=".delivery.", suffix=".tmp")
-        published = False
-        try:
-            with os.fdopen(fd, "w") as handle:
-                json.dump(payload, handle)
-            os.chmod(tmp, 0o600)
-            with self._lock:
-                if self._closed or self._write_gen != gen:
-                    return
+            # Staged in the record's OWN directory so the replace stays on one
+            # filesystem, and created 0700 with the parent. THIS is the writer, so
+            # this is where the directory is asked for (see ``presence.delivery_dir``).
+            directory = ensure_delivery_dir(self.root)
+            # The newest claim's window is the one reported: one app, one window
+            # (a second instance is refused by the app itself), so "which window is
+            # attended" has exactly one answer within this process, and picking the
+            # freshest beat makes a replacement window's state take effect
+            # immediately.
+            newest = max(claims, key=lambda claim: claim.seen_at)
+            now_wall = time.time()
+            payload: dict[str, Any] = {
+                "pid": os.getpid(),
+                "instance_id": self.instance_id,
+                "can_notify": any(claim.can_notify for claim in claims),
+                "can_notify_kinds": kinds,
+                "subscribers": len(claims),
+                "window": {
+                    "exists": newest.has_window,
+                    "focused": newest.focused,
+                    "visible": newest.visible,
+                    "minimized": newest.minimized,
+                },
+                # NO SESSION WITHOUT A WINDOW. A windowless app is not displaying
+                # anything, and a reader that honoured a stale id would treat a
+                # closed window's last conversation as "on screen" — suppressing
+                # the banner for the one session the user cannot see (round 1, m2).
+                "session_id": (
+                    newest.session_id if newest.has_window and newest.can_notify else ""
+                ),
+                "written_at": now_wall,
+                "heartbeat_at": now_wall,
+            }
+            # ADR 0008: one entry per claim that sent desk fields, unioned by the
+            # reader and judged per entry ("any"). The key is OMITTED, not empty,
+            # when no claim reported, so a legacy-only server writes today's record
+            # byte-for-byte and the reader's legacy fallback is unambiguous.
+            desk = [claim.desk.as_record() for claim in claims if claim.desk is not None]
+            if desk:
+                payload["desk"] = desk
+            fd, tmp = tempfile.mkstemp(dir=directory, prefix=".delivery.", suffix=".tmp")
+            published = False
+            try:
+                with os.fdopen(fd, "w") as handle:
+                    json.dump(payload, handle)
+                os.chmod(tmp, 0o600)
+                with self._lock:
+                    if self._closed or self._write_gen != gen:
+                        return
                 os.replace(tmp, self._record_path())
                 published = True
-        finally:
-            if not published:
-                with contextlib.suppress(OSError):
-                    os.unlink(tmp)
+            finally:
+                if not published:
+                    with contextlib.suppress(OSError):
+                        os.unlink(tmp)

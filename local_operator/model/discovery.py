@@ -41,6 +41,7 @@ import math
 import os
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, Literal
@@ -56,6 +57,8 @@ from local_operator.model.catalogue import (
     MISS_REFETCH_MIN_AGE_S,
     SOFT_TTL_S,
     Listing,
+    ListingStatSig,
+    _cached_sig_for_payload,
     collect_unavailable,
     default_cache_dir,
     invalidate,
@@ -74,6 +77,7 @@ from local_operator.providers.registry import (
     credential_provider_id,
     get_provider_definition,
 )
+from local_operator.stat_cache import clone_json
 
 logger = logging.getLogger("local_operator.model.discovery")
 
@@ -2307,6 +2311,107 @@ def _cache_key(
     return f"{storage_id}.listing"
 
 
+_ROWS_CACHE_MAX = 64
+_ROWS_CACHE_LOCK = threading.Lock()
+#: (os.fspath(listing_path), expected_capture) -> (stat_sig, immutable rows tuple)
+_ROWS_CACHE: OrderedDict[tuple[str, int], tuple[ListingStatSig, tuple[DiscoveredModel, ...]]] = (
+    OrderedDict()
+)
+
+_RELAYED_LADDERS_CACHE_MAX = 16
+_RELAYED_LADDERS_CACHE_LOCK = threading.Lock()
+#: os.fspath(openrouter_listing_path) -> (stat_sig, {model_id: reasoning_efforts})
+_RELAYED_LADDERS_CACHE: OrderedDict[str, tuple[ListingStatSig, dict[str, tuple[str, ...]]]] = (
+    OrderedDict()
+)
+
+_BORROWED_ROWS_CACHE_MAX = 32
+_BORROWED_ROWS_CACHE_LOCK = threading.Lock()
+#: (provider_id, source_path, openrouter_path) -> (source_sig, openrouter_sig, rows)
+_BORROWED_ROWS_CACHE: OrderedDict[
+    tuple[str, str, str], tuple[ListingStatSig, ListingStatSig, tuple[DiscoveredModel, ...]]
+] = OrderedDict()
+
+
+def clear_rows_cache() -> None:
+    """Drop in-process stat-validated listing-row and relayed-effort caches."""
+    with _ROWS_CACHE_LOCK:
+        _ROWS_CACHE.clear()
+    with _RELAYED_LADDERS_CACHE_LOCK:
+        _RELAYED_LADDERS_CACHE.clear()
+    with _BORROWED_ROWS_CACHE_LOCK:
+        _BORROWED_ROWS_CACHE.clear()
+
+
+def _copy_rows(rows: tuple[DiscoveredModel, ...]) -> list[DiscoveredModel]:
+    """Return a fresh list of frozen rows, cloning any nested mutable dict fields.
+
+    ``DiscoveredModel`` is a frozen dataclass whose fields are almost entirely
+    immutable primitives/tuples; only ``bedrock_metadata``, ``modalities``, and
+    ``variants`` hold dicts. Cloning only those when non-``None`` gives full
+    mutation isolation with near-zero cost on aggregator rows (where all three
+    are ``None``).
+    """
+    return [
+        (
+            dataclasses.replace(
+                row,
+                bedrock_metadata=(
+                    clone_json(row.bedrock_metadata) if row.bedrock_metadata is not None else None
+                ),
+                modalities=clone_json(row.modalities) if row.modalities is not None else None,
+                variants=clone_json(row.variants) if row.variants is not None else None,
+            )
+            if (
+                row.bedrock_metadata is not None
+                or row.modalities is not None
+                or row.variants is not None
+            )
+            else row
+        )
+        for row in rows
+    ]
+
+
+def _cached_rows_for_listing(
+    key: str,
+    expected_capture: int,
+    payload: Mapping[str, object] | None,
+    *,
+    cache_dir: Path | None,
+) -> tuple[list[DiscoveredModel] | None, tuple[str, ListingStatSig] | None]:
+    """Parse listing rows once per ``(path, stat_sig, capture)``, returning fresh copies.
+
+    Only caches when ``payload`` is identity-verified against ``catalogue``'s
+    live stat-validated cache entry for ``key``, so monkeypatched synthetic
+    payloads and mid-flight replacements never collide with cached rows.
+    """
+    if payload is None:
+        return None, None
+    token = _cached_sig_for_payload(key, payload, cache_dir=cache_dir)
+    if token is None:
+        return _rows_from_payload(payload, expected_capture), None
+    path_str, sig = token
+    cache_key = (path_str, expected_capture)
+    with _ROWS_CACHE_LOCK:
+        cached = _ROWS_CACHE.get(cache_key)
+        if cached is not None and cached[0] == sig:
+            _ROWS_CACHE.move_to_end(cache_key)
+            return _copy_rows(cached[1]), token
+    rows = _rows_from_payload(payload, expected_capture)
+    if rows is None:
+        with _ROWS_CACHE_LOCK:
+            _ROWS_CACHE.pop(cache_key, None)
+        return None, None
+    frozen_rows = tuple(rows)
+    with _ROWS_CACHE_LOCK:
+        _ROWS_CACHE[cache_key] = (sig, frozen_rows)
+        _ROWS_CACHE.move_to_end(cache_key)
+        while len(_ROWS_CACHE) > _ROWS_CACHE_MAX:
+            _ROWS_CACHE.popitem(last=False)
+    return _copy_rows(frozen_rows), token
+
+
 def _rows_from_payload(
     payload: Mapping[str, object] | None, expected_capture: int
 ) -> list[DiscoveredModel] | None:
@@ -2634,9 +2739,9 @@ def _cached_available_models(
         custom_openrouter = _openrouter_custom_endpoint(definition, endpoint)
         if custom_openrouter is not None:
             key = endpoint_cache_key(key, custom_openrouter)
-    listing = peek_listing(key, cache_dir=cache_dir)
+    listing = peek_listing(key, cache_dir=cache_dir, copy_payload=False)
     capture = listing_capture_version(storage_id)
-    live_rows = _rows_from_payload(listing.payload, capture)
+    live_rows, _token = _cached_rows_for_listing(key, capture, listing.payload, cache_dir=cache_dir)
     authoritative = _listing_replaces_static(
         storage_id,
         live_rows,
@@ -2714,7 +2819,10 @@ def offered_model_ids(
     capture = listing_capture_version(storage_id)
     for key in sorted(keys):
         try:
-            rows = _rows_from_payload(peek_listing(key, cache_dir=directory).payload, capture)
+            listing = peek_listing(key, cache_dir=directory, copy_payload=False)
+            rows, _token = _cached_rows_for_listing(
+                key, capture, listing.payload, cache_dir=directory
+            )
         except Exception:  # noqa: BLE001 — an unreadable document is not an answer
             continue
         if rows:
@@ -3000,7 +3108,7 @@ def _available_models(
         # by the invalidate-and-re-enter below rather than here.
         if want_id is None or age_s < MISS_REFETCH_MIN_AGE_S:
             return False
-        mapped = _rows_from_payload(document, capture)
+        mapped, _token = _cached_rows_for_listing(key, capture, document, cache_dir=cache_dir)
         return mapped is not None and not _lists_id(mapped, want_id)
 
     def refetch_if(document: Mapping[str, object], age_s: float) -> bool:
@@ -3035,9 +3143,10 @@ def _available_models(
         refetch_if=refetch_if,
         revalidate=revalidate,
         deadline=listing_deadline,
+        copy_payload=False,
     )
     payload = listing.payload
-    live_rows = _rows_from_payload(payload, capture)
+    live_rows, source_token = _cached_rows_for_listing(key, capture, payload, cache_dir=cache_dir)
     if live_rows is None:
         if payload is not None:
             # A document `read_listing` could read but this reader cannot use:
@@ -3064,9 +3173,12 @@ def _available_models(
                 cache_dir=cache_dir,
                 revalidate=revalidate,
                 deadline=listing_deadline,
+                copy_payload=False,
             )
             payload = listing.payload
-            live_rows = _rows_from_payload(payload, capture)
+            live_rows, source_token = _cached_rows_for_listing(
+                key, capture, payload, cache_dir=cache_dir
+            )
         if live_rows is None:
             # Neither a listing nor a cache: the registry is all there is.
             return merge_models(rows, None), "static"
@@ -3082,7 +3194,13 @@ def _available_models(
     # DeepSeek documents /models as its complete current inventory, not a partial
     # entitlement snapshot. Keep legacy aliases only for offline fallback/manual
     # selectors; unioning them here resurrects retired models after a good fetch.
-    live_rows = _borrow_relayed_efforts(provider_id, live_rows, cache_dir=cache_dir, client=client)
+    live_rows = _borrow_relayed_efforts(
+        provider_id,
+        live_rows,
+        cache_dir=cache_dir,
+        client=client,
+        _source_token=source_token,
+    )
     authoritative_live = _listing_replaces_static(
         provider_id, live_rows, account_scoped=account_scoped
     )
@@ -3191,6 +3309,27 @@ def _warm_relayed_effort_source(cache_dir: Path | None) -> None:
     thread.start()
 
 
+def _relayed_effort_source_rows_with_token(
+    *, cache_dir: Path | None, client: httpx.Client | None
+) -> tuple[list[DiscoveredModel], tuple[str, ListingStatSig] | None]:
+    """OpenRouter's rows plus its live listing stat token, or ``([], None)``."""
+    try:
+        source_key = _cache_key(RELAYED_EFFORT_SOURCE)
+        listing = peek_listing(source_key, cache_dir=cache_dir, copy_payload=False)
+        rows, token = _cached_rows_for_listing(
+            source_key,
+            listing_capture_version(RELAYED_EFFORT_SOURCE),
+            listing.payload,
+            cache_dir=cache_dir,
+        )
+        if (not rows or listing.age_s > DEFAULT_TTL_S) and client is None:
+            _warm_relayed_effort_source(cache_dir)
+        return (rows or []), (token if rows else None)
+    except Exception as exc:  # noqa: BLE001 — a display dial is never worth a failed listing
+        logger.debug("no %s ladders to borrow: %s", RELAYED_EFFORT_SOURCE, exc)
+        return [], None
+
+
 def _relayed_effort_source_rows(
     *, cache_dir: Path | None, client: httpx.Client | None
 ) -> list[DiscoveredModel]:
@@ -3207,15 +3346,43 @@ def _relayed_effort_source_rows(
     deciding what the network does, so no request is started on its behalf; no
     production caller passes one. Never raises.
     """
-    try:
-        listing = peek_listing(_cache_key(RELAYED_EFFORT_SOURCE), cache_dir=cache_dir)
-        rows = _rows_from_payload(listing.payload, listing_capture_version(RELAYED_EFFORT_SOURCE))
-        if (not rows or listing.age_s > DEFAULT_TTL_S) and client is None:
-            _warm_relayed_effort_source(cache_dir)
-        return rows or []
-    except Exception as exc:  # noqa: BLE001 — a display dial is never worth a failed listing
-        logger.debug("no %s ladders to borrow: %s", RELAYED_EFFORT_SOURCE, exc)
-        return []
+    rows, _token = _relayed_effort_source_rows_with_token(cache_dir=cache_dir, client=client)
+    return rows
+
+
+_DEFAULT_RELAYED_EFFORT_SOURCE_ROWS = _relayed_effort_source_rows
+
+
+def _relayed_effort_ladders(
+    *, cache_dir: Path | None, client: httpx.Client | None
+) -> tuple[dict[str, tuple[str, ...]], tuple[str, ListingStatSig] | None]:
+    """Return ``({model_id: ladder}, openrouter_token)`` with stat-keyed caching."""
+    if _relayed_effort_source_rows is not _DEFAULT_RELAYED_EFFORT_SOURCE_ROWS:
+        ladders = {
+            row.id: row.reasoning_efforts
+            for row in _relayed_effort_source_rows(cache_dir=cache_dir, client=client)
+            if row.reasoning_efforts
+        }
+        return ladders, None
+    source_rows, token = _relayed_effort_source_rows_with_token(cache_dir=cache_dir, client=client)
+    if not source_rows:
+        return {}, None
+    if token is not None:
+        path_str, sig = token
+        with _RELAYED_LADDERS_CACHE_LOCK:
+            cached = _RELAYED_LADDERS_CACHE.get(path_str)
+            if cached is not None and cached[0] == sig:
+                _RELAYED_LADDERS_CACHE.move_to_end(path_str)
+                return cached[1], token
+    ladders = {row.id: row.reasoning_efforts for row in source_rows if row.reasoning_efforts}
+    if token is not None:
+        path_str, sig = token
+        with _RELAYED_LADDERS_CACHE_LOCK:
+            _RELAYED_LADDERS_CACHE[path_str] = (sig, ladders)
+            _RELAYED_LADDERS_CACHE.move_to_end(path_str)
+            while len(_RELAYED_LADDERS_CACHE) > _RELAYED_LADDERS_CACHE_MAX:
+                _RELAYED_LADDERS_CACHE.popitem(last=False)
+    return ladders, token
 
 
 def _borrow_relayed_efforts(
@@ -3224,6 +3391,7 @@ def _borrow_relayed_efforts(
     *,
     cache_dir: Path | None,
     client: httpx.Client | None,
+    _source_token: tuple[str, ListingStatSig] | None = None,
 ) -> list[DiscoveredModel]:
     """``live_rows`` with a missing effort ladder filled from OpenRouter's row.
 
@@ -3250,21 +3418,43 @@ def _borrow_relayed_efforts(
     """
     if provider_id not in RELAYED_EFFORT_PROVIDERS:
         return live_rows
-    silent = [
-        row
+    silent_ids = {
+        row.id
         for row in live_rows
         if row.reasoning_efforts is None and not is_meta_route_id(row.id, provider_id)
-    ]
-    if not silent:
-        return live_rows
-    silent_ids = {row.id for row in silent}
-    ladders = {
-        row.id: row.reasoning_efforts
-        for row in _relayed_effort_source_rows(cache_dir=cache_dir, client=client)
-        if row.reasoning_efforts
     }
+    if not silent_ids:
+        return live_rows
+    ladders, openrouter_token = _relayed_effort_ladders(cache_dir=cache_dir, client=client)
     if not ladders:
         return live_rows
+    if _source_token is not None and openrouter_token is not None:
+        src_path, src_sig = _source_token
+        or_path, or_sig = openrouter_token
+        borrow_key = (provider_id, src_path, or_path)
+        with _BORROWED_ROWS_CACHE_LOCK:
+            cached_borrowed = _BORROWED_ROWS_CACHE.get(borrow_key)
+            if (
+                cached_borrowed is not None
+                and cached_borrowed[0] == src_sig
+                and cached_borrowed[1] == or_sig
+            ):
+                _BORROWED_ROWS_CACHE.move_to_end(borrow_key)
+                return _copy_rows(cached_borrowed[2])
+        borrowed = tuple(
+            (
+                dataclasses.replace(row, reasoning_efforts=ladders[row.id])
+                if row.reasoning_efforts is None and row.id in silent_ids and row.id in ladders
+                else row
+            )
+            for row in live_rows
+        )
+        with _BORROWED_ROWS_CACHE_LOCK:
+            _BORROWED_ROWS_CACHE[borrow_key] = (src_sig, or_sig, borrowed)
+            _BORROWED_ROWS_CACHE.move_to_end(borrow_key)
+            while len(_BORROWED_ROWS_CACHE) > _BORROWED_ROWS_CACHE_MAX:
+                _BORROWED_ROWS_CACHE.popitem(last=False)
+        return _copy_rows(borrowed)
     return [
         (
             dataclasses.replace(row, reasoning_efforts=ladders[row.id])

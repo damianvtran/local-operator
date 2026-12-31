@@ -2538,9 +2538,10 @@ def _loaded_elsewhere(root: Path, agents: Any, role_id: str, agent: Path) -> str
 
     from local_operator.agent_avatar import _read_manifest_text
     from local_operator.agents import AgentData
+    from local_operator.yaml_io import yaml_safe_load
 
     def manifest(path: Path) -> Any:
-        return yaml.safe_load(_read_manifest_text(path))
+        return yaml_safe_load(_read_manifest_text(path))
 
     try:
         entries = sorted((root / "agents").iterdir())

@@ -1407,9 +1407,9 @@ def _read_gh_hosts(home: Path | None = None) -> dict[str, Any]:
     if len(raw) > _GH_HOSTS_READ_LIMIT:
         raise GithubGhError("unusable", "the gh CLI's hosts file is unexpectedly large")
     try:
-        import yaml
+        from local_operator.yaml_io import yaml_safe_load
 
-        parsed = yaml.safe_load(raw.decode("utf-8"))
+        parsed = yaml_safe_load(raw.decode("utf-8"))
     except Exception as exc:  # noqa: BLE001 — malformed is its own answer
         raise GithubGhError(
             "unusable", f"the gh CLI's hosts file is not valid YAML ({exc.__class__.__name__})"

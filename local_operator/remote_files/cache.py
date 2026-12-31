@@ -68,11 +68,10 @@ def configured_budget(root: Path) -> int:
     out of range reads as the default.
     """
     try:
-        import yaml
-
         from local_operator.config import CONFIG_FILE_NAME
+        from local_operator.yaml_io import yaml_safe_load
 
-        data = yaml.safe_load((Path(root) / CONFIG_FILE_NAME).read_text(encoding="utf-8"))
+        data = yaml_safe_load((Path(root) / CONFIG_FILE_NAME).read_text(encoding="utf-8"))
     except Exception:  # noqa: BLE001 — a missing or broken config is the default
         return REMOTE_FILES_CACHE_BYTES
     value: Any = data

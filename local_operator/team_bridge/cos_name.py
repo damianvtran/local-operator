@@ -385,7 +385,9 @@ def _memoised_definition(path: Path, yaml: Any, role_name: str) -> Mapping[str, 
         entry = _DEFINITION_MEMO.get(path)
     if entry is not None and entry[0] == fingerprint:
         return None if entry[1] is None else copy.deepcopy(entry[1])
-    definition = yaml.safe_load(path.read_text(encoding="utf-8"))
+    from local_operator.yaml_io import yaml_safe_load
+
+    definition = yaml_safe_load(path.read_text(encoding="utf-8"))
     matched: Mapping[str, Any] | None = None
     if isinstance(definition, Mapping):
         raw_name = definition.get("name")

@@ -87,9 +87,11 @@ def _load_config_values_yaml(path: pathlib.Path) -> dict[str, Any] | None:
     """Parse ``config.yml``'s ``values`` mapping without creating files."""
     import yaml
 
+    from local_operator.yaml_io import yaml_safe_load
+
     try:
         raw = path.read_text(encoding="utf-8")
-        data = yaml.safe_load(raw)
+        data = yaml_safe_load(raw)
     except (OSError, yaml.YAMLError):
         return None
     if not isinstance(data, dict):

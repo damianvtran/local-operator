@@ -519,7 +519,10 @@ def _read_config_values(path: Path) -> dict[str, Any] | None:
     and keep the last good snapshot, never look like "every key was deleted".
     """
     try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        data = yaml.load(
+            path.read_text(encoding="utf-8"),
+            Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader),
+        )
     except FileNotFoundError:
         return {}
     except (OSError, yaml.YAMLError):
@@ -1105,10 +1108,14 @@ class DesktopFeed:
         self.subscribers.pop(subscription.id, None)
         self.presence.drop(subscription.id)
 
-    async def _unsubscribe_off_loop(self, subscription: FeedSubscription) -> None:
+    async def unsubscribe_off_loop(self, subscription: FeedSubscription) -> None:
         """Async variant of :meth:`unsubscribe` that keeps ``presence.drop`` off the loop."""
         self.subscribers.pop(subscription.id, None)
-        await asyncio.to_thread(self.presence.drop, subscription.id)
+        await run_interactive(self._executors, self.presence.drop, subscription.id)
+
+    async def _unsubscribe_off_loop(self, subscription: FeedSubscription) -> None:
+        """Backward-compatible alias for :meth:`unsubscribe_off_loop`."""
+        await self.unsubscribe_off_loop(subscription)
 
     async def events(self, subscription: FeedSubscription) -> AsyncIterator[dict[str, Any]]:
         """Yield ``open`` then every subsequent frame, with heartbeats.
@@ -1140,7 +1147,7 @@ class DesktopFeed:
                     subscription.queued_bytes -= subscription.queued_sizes.popleft()
                 yield frame
         finally:
-            await self._unsubscribe_off_loop(subscription)
+            await self.unsubscribe_off_loop(subscription)
 
     async def close(self) -> None:
         """Stop the poller and withdraw the lease. Idempotent."""

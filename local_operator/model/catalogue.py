@@ -63,11 +63,13 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Iterator
+from collections import OrderedDict
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any, Callable
 
 from local_operator.procstate import O_BINARY
+from local_operator.stat_cache import clone_json
 
 logger = logging.getLogger("local_operator.model.catalogue")
 
@@ -191,12 +193,14 @@ def purge_legacy_documents(cache_dir: Path | None = None) -> None:
     cannot match a current document name, so the sweep is idempotent by
     construction rather than by remembering that it ran, and it stays correct if
     the cache directory is cleared or copied between machines. A missing
-    directory globs to nothing rather than raising, so a first run is a no-op.
+    directory scans to nothing rather than raising, so a first run is a no-op.
     """
     directory = cache_dir or default_cache_dir()
     try:
-        for stale in directory.glob(_LEGACY_DOCUMENT_GLOB):
-            stale.unlink(missing_ok=True)
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if entry.name.endswith(".models.json"):
+                    Path(entry.path).unlink(missing_ok=True)
     except OSError as exc:  # pragma: no cover - read-only or unreadable cache dir
         # Reclaiming disk is never worth failing a session start over.
         logger.debug("could not purge legacy catalogue documents: %s", exc)
@@ -224,18 +228,192 @@ def purge_stranded_temp_files(cache_dir: Path | None = None) -> None:
     directory = cache_dir or default_cache_dir()
     cutoff = time.time() - _STRANDED_TEMP_MIN_AGE_S
     try:
-        for stranded in directory.glob(_STRANDED_TEMP_GLOB):
-            try:
-                if stranded.stat().st_mtime < cutoff:
-                    stranded.unlink(missing_ok=True)
-            except OSError:
-                # Renamed or removed between the glob and the stat: not ours.
-                continue
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                name = entry.name
+                if name.endswith(".tmp") and ".listing.json." in name:
+                    try:
+                        if entry.stat().st_mtime < cutoff:
+                            Path(entry.path).unlink(missing_ok=True)
+                    except OSError:
+                        # Renamed or removed between the scan and the stat: not ours.
+                        continue
     except OSError as exc:  # pragma: no cover - read-only or unreadable cache dir
         logger.debug("could not purge stranded catalogue temp files: %s", exc)
 
 
-def _read_cache(path: Path) -> tuple[dict[str, Any] | None, float]:
+#: ``(st_dev, st_ino, st_mtime_ns, st_ctime_ns, st_size)`` identifying one
+#: listing file revision on disk. Including ``st_ctime_ns`` alongside
+#: ``st_mtime_ns`` catches in-place same-size rewrites even if mtime is reset.
+ListingStatSig = tuple[int, int, int, int, int]
+
+_LISTING_CACHE_MAX = 64
+_LISTING_CACHE_LOCK = threading.Lock()
+#: os.fspath(path) -> (stat_sig, payload_dict, fetched_at)
+_LISTING_CACHE: OrderedDict[str, tuple[ListingStatSig, dict[str, Any], float]] = OrderedDict()
+
+_CLEAN_SWEEP_MAX = 64
+_CLEAN_SWEEP_LOCK = threading.Lock()
+#: os.fspath(cache_dir) -> (st_dev, st_ino, st_mtime_ns) observed with zero legacy/temp files
+_CLEAN_SWEEP_DIRS: OrderedDict[str, tuple[int, int, int]] = OrderedDict()
+
+
+def _listing_stat_sig(st: os.stat_result) -> ListingStatSig:
+    return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+
+
+def _evict_listing_cache(path: Path | str) -> None:
+    path_str = os.fspath(path)
+    with _LISTING_CACHE_LOCK:
+        _LISTING_CACHE.pop(path_str, None)
+
+
+def clear_listing_cache() -> None:
+    """Drop in-process parsed listing payloads and directory sweep memos."""
+    with _LISTING_CACHE_LOCK:
+        _LISTING_CACHE.clear()
+    with _CLEAN_SWEEP_LOCK:
+        _CLEAN_SWEEP_DIRS.clear()
+
+
+def _cached_sig_for_payload(
+    key: str,
+    payload: Mapping[str, object] | None,
+    *,
+    cache_dir: Path | None = None,
+) -> tuple[str, ListingStatSig] | None:
+    """Return ``(path_str, stat_sig)`` iff ``payload`` is the live cached doc for ``key``.
+
+    Identity-checked (``entry_payload is payload``) AND stat-validated so a
+    monkeypatched ``read_listing``/``peek_listing`` returning a synthetic dict
+    or a file modified/deleted on disk never collides with a cached parse.
+    """
+    if payload is None:
+        return None
+    path_str = os.fspath(_cache_path(key, cache_dir))
+    try:
+        sig = _listing_stat_sig(os.stat(path_str))
+    except OSError:
+        _evict_listing_cache(path_str)
+        return None
+    with _LISTING_CACHE_LOCK:
+        entry = _LISTING_CACHE.get(path_str)
+        if entry is not None and entry[0] == sig and entry[1] is payload:
+            _LISTING_CACHE.move_to_end(path_str)
+            return path_str, sig
+    return None
+
+
+def _maybe_sweep_cache_dir(cache_dir: Path | None) -> None:
+    """Run legacy/stranded sweeps unless ``cache_dir`` is unchanged since a clean pass.
+
+    A shared cache directory can hold hundreds of unrelated skill-index files,
+    so running two ``Path.glob`` passes on every ``read_listing`` cost ~16 ms
+    per call. Memoizing a clean pass by directory ``(st_dev, st_ino,
+    st_mtime_ns)`` reduces steady-state reads to one ``os.stat`` while still
+    immediately sweeping whenever any file is added/removed or a young temp
+    file is waiting to age past :data:`_STRANDED_TEMP_MIN_AGE_S`.
+    """
+    directory = cache_dir or default_cache_dir()
+    dir_str = os.fspath(directory)
+    try:
+        st = os.stat(dir_str)
+    except OSError:
+        return
+    sig = (st.st_dev, st.st_ino, st.st_mtime_ns)
+    with _CLEAN_SWEEP_LOCK:
+        if _CLEAN_SWEEP_DIRS.get(dir_str) == sig:
+            _CLEAN_SWEEP_DIRS.move_to_end(dir_str)
+            return
+    has_legacy = False
+    has_tmp = False
+    try:
+        with os.scandir(dir_str) as entries:
+            for entry in entries:
+                name = entry.name
+                if name.endswith(".models.json"):
+                    has_legacy = True
+                elif name.endswith(".tmp") and ".listing.json." in name:
+                    has_tmp = True
+    except OSError:
+        return
+    if has_legacy:
+        purge_legacy_documents(directory)
+    if has_tmp:
+        purge_stranded_temp_files(directory)
+    # Only record clean when no temp files were observed: a young temp file
+    # ages past ``_STRANDED_TEMP_MIN_AGE_S`` without changing dir mtime.
+    if not has_tmp:
+        try:
+            st_after = os.stat(dir_str)
+        except OSError:
+            return
+        with _CLEAN_SWEEP_LOCK:
+            _CLEAN_SWEEP_DIRS[dir_str] = (st_after.st_dev, st_after.st_ino, st_after.st_mtime_ns)
+            _CLEAN_SWEEP_DIRS.move_to_end(dir_str)
+            while len(_CLEAN_SWEEP_DIRS) > _CLEAN_SWEEP_MAX:
+                _CLEAN_SWEEP_DIRS.popitem(last=False)
+
+
+def _age_from_fetched_at(fetched_at: float) -> float:
+    age = time.time() - fetched_at
+    # `not (age >= 0)` rather than `age < 0`, so NaN lands here too. A NaN
+    # `fetched_at` is reachable: `json.loads` accepts the bare literal, and
+    # `float("NaN")` accepts the string. Under `age < 0` it fell through as a NaN
+    # age, which then compared False against the TTL and so happened to be
+    # treated as stale — the right outcome by accident of IEEE comparison rather
+    # than by this function's stated rule, and it printed "using stale catalogue
+    # (nans old)" on the way past.
+    if not (age >= 0):
+        return float("inf")
+    return age
+
+
+def _read_cache_entry(path: Path) -> tuple[dict[str, Any] | None, float, ListingStatSig | None]:
+    """Stat-cached read returning ``(shared_payload, age_seconds, stat_sig)``.
+
+    The returned ``payload`` is shared inside :data:`_LISTING_CACHE`; callers
+    that may mutate or expose it must copy via :func:`_read_cache` (default
+    ``copy_payload=True``).
+    """
+    path_str = os.fspath(path)
+    try:
+        st = os.stat(path_str)
+    except OSError:
+        _evict_listing_cache(path_str)
+        return None, float("inf"), None
+    sig = _listing_stat_sig(st)
+    with _LISTING_CACHE_LOCK:
+        entry = _LISTING_CACHE.get(path_str)
+        if entry is not None and entry[0] == sig:
+            _LISTING_CACHE.move_to_end(path_str)
+            return entry[1], _age_from_fetched_at(entry[2]), sig
+    try:
+        with open(path_str, "r", encoding="utf-8") as handle:
+            fstat_before = _listing_stat_sig(os.fstat(handle.fileno()))
+            raw_text = handle.read()
+            fstat_after = _listing_stat_sig(os.fstat(handle.fileno()))
+        raw = json.loads(raw_text)
+        payload = raw["payload"]
+        fetched_at = float(raw["fetched_at"])
+    except (OSError, ValueError, KeyError, TypeError):
+        _evict_listing_cache(path_str)
+        return None, float("inf"), None
+    if not isinstance(payload, dict):
+        _evict_listing_cache(path_str)
+        return None, float("inf"), None
+    cached_sig: ListingStatSig | None = None
+    if fstat_before == fstat_after:
+        cached_sig = fstat_before
+        with _LISTING_CACHE_LOCK:
+            _LISTING_CACHE[path_str] = (fstat_before, payload, fetched_at)
+            _LISTING_CACHE.move_to_end(path_str)
+            while len(_LISTING_CACHE) > _LISTING_CACHE_MAX:
+                _LISTING_CACHE.popitem(last=False)
+    return payload, _age_from_fetched_at(fetched_at), cached_sig
+
+
+def _read_cache(path: Path, *, copy_payload: bool = True) -> tuple[dict[str, Any] | None, float]:
     """Return ``(payload, age_seconds)``; ``(None, inf)`` when unusable.
 
     A corrupt cache is treated as absent rather than raised: this is an
@@ -248,26 +426,16 @@ def _read_cache(path: Path) -> tuple[dict[str, Any] | None, float]:
     another machine — would pin the catalogue forever with no way to recover
     short of deleting the file by hand. Refetching once is the cheap direction
     to be wrong in.
+
+    When ``copy_payload=True`` (the default), a fresh isolated clone is
+    returned so caller mutations can never corrupt :data:`_LISTING_CACHE`.
+    Strictly read-only internal callers (such as ``model.discovery``) may pass
+    ``copy_payload=False``.
     """
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        payload = raw["payload"]
-        fetched_at = float(raw["fetched_at"])
-    except (OSError, ValueError, KeyError, TypeError):
-        return None, float("inf")
-    if not isinstance(payload, dict):
-        return None, float("inf")
-    age = time.time() - fetched_at
-    # `not (age >= 0)` rather than `age < 0`, so NaN lands here too. A NaN
-    # `fetched_at` is reachable: `json.loads` accepts the bare literal, and
-    # `float("NaN")` accepts the string. Under `age < 0` it fell through as a NaN
-    # age, which then compared False against the TTL and so happened to be
-    # treated as stale — the right outcome by accident of IEEE comparison rather
-    # than by this function's stated rule, and it printed "using stale catalogue
-    # (nans old)" on the way past.
-    if not (age >= 0):
-        return payload, float("inf")
-    return payload, age
+    payload, age, _sig = _read_cache_entry(path)
+    if payload is None:
+        return None, age
+    return (clone_json(payload) if copy_payload else payload), age
 
 
 def _write_cache(path: Path, payload: dict[str, Any]) -> None:
@@ -307,6 +475,7 @@ def _write_cache(path: Path, payload: dict[str, Any]) -> None:
         os.chmod(tmp, 0o644 & ~_umask())
         tmp.replace(path)
         tmp = None
+        _evict_listing_cache(path)
     except OSError as exc:  # pragma: no cover - disk full, read-only home
         logger.debug("could not cache %s catalogue: %s", path.name, exc)
     finally:
@@ -820,7 +989,7 @@ def _clear_failure(path: Path) -> None:
         _last_failure.pop(str(path), None)
 
 
-def peek_listing(key: str, *, cache_dir: Path | None = None) -> Listing:
+def peek_listing(key: str, *, cache_dir: Path | None = None, copy_payload: bool = True) -> Listing:
     """The document on disk, read-only: no fetch, no revalidation, no sweep.
 
     For a fetch thunk that wants to send ``If-None-Match``: it reads the previous
@@ -829,7 +998,7 @@ def peek_listing(key: str, *, cache_dir: Path | None = None) -> Listing:
     "validated just now". Kept separate from :func:`read_listing` so the thunk
     cannot recurse into the reader that is calling it.
     """
-    payload, age = _read_cache(_cache_path(key, cache_dir))
+    payload, age = _read_cache(_cache_path(key, cache_dir), copy_payload=copy_payload)
     return Listing(payload=payload, age_s=age)
 
 
@@ -843,6 +1012,7 @@ def read_listing(
     refetch_if: Callable[[dict[str, Any], float], bool] | None = None,
     revalidate: Callable[[], dict[str, Any]] | None = None,
     deadline: float | None = None,
+    copy_payload: bool = True,
 ) -> Listing:
     """A provider's ``list_models()`` payload, stale-while-revalidate.
 
@@ -916,11 +1086,10 @@ def read_listing(
     """
     # Swept here because this module owns the naming scheme: a caller cannot know
     # which document names went dead, and a dead name has no reader left to
-    # notice it. Costs one directory read once the sweep has nothing to match.
-    purge_legacy_documents(cache_dir)
-    purge_stranded_temp_files(cache_dir)
+    # notice it. Costs one directory stat once a clean sweep has been observed.
+    _maybe_sweep_cache_dir(cache_dir)
     path = _cache_path(key, cache_dir)
-    payload, age = _read_cache(path)
+    payload, age = _read_cache(path, copy_payload=copy_payload)
     if payload is not None and age < ttl_s:
         if refetch_if is None or not refetch_if(payload, age):
             refreshing = False
@@ -987,7 +1156,7 @@ def read_listing(
                 # 2193-2230 ms) — its attempt is already over, so polling 2 s for
                 # the document it never wrote would be the stall this fixes.
                 lease.await_peer_briefly(deadline=deadline)
-        payload, age = _read_cache(path)
+        payload, age = _read_cache(path, copy_payload=copy_payload)
         # The attempt we waited on FAILED moments ago in this process (it recorded
         # the failure before releasing): answer as the backoff branch above does
         # rather than re-issuing the request it just made. Only an in-process
@@ -1092,6 +1261,7 @@ def invalidate(key: str, *, cache_dir: Path | None = None) -> None:
     """
     path = _cache_path(key, cache_dir)
     _clear_failure(path)
+    _evict_listing_cache(path)
     try:
         path.unlink(missing_ok=True)
     except OSError as exc:  # pragma: no cover - read-only cache dir
@@ -1129,6 +1299,7 @@ def invalidate_documents(storage_id: str, *, cache_dir: Path | None = None) -> i
     try:
         for document in directory.glob(f"{storage_id}.*listing.json"):
             _clear_failure(document)
+            _evict_listing_cache(document)
             try:
                 document.unlink(missing_ok=True)
                 dropped += 1
